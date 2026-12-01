@@ -1,5 +1,19 @@
 # Reevaluation of the existing issues
 
+## Primary goal and playability update — 1 December 2026
+
+All 21 implementation issues serve one goal: make the target title playable on
+Windows x86-64 PCs through a Rust-based PS5 translation layer. The
+[playability contract](PLAYABILITY.md) strengthens NW-15 with actual interactive
+gameplay, progression, save/relaunch/load, fidelity, cold/warm frame pacing, input
+latency and endurance gates. Missing evidence blocks the playable claim. NW-15 owns
+the service/blocker inventory and integrated acceptance; each foundation issue
+identifies the gameplay outcome it enables. Promote measured performance blockers
+when they prevent acceptance. General-purpose compatibility remains outside scope.
+
+The mapping below records the Rust reset reevaluation; its historical observations
+are not evidence that the new playability gates have passed.
+
 Reviewed all 16 live issues (overview plus NW-01 through NW-15) on 1 December 2026.
 They were open when inspected. Preserve existing issue numbers, assignments and
 discussion history; rewrite scope and dependencies. No suspected reference defect
@@ -38,13 +52,15 @@ source import as historical work; its uncompleted C++ checks are not retroactive
 The GPU-selected-call task is P1 until demonstrated as the next execution blocker;
 the old title-specific wording had no supplied replay evidence. Wave semantics stay
 P0 because they shape the compiler/backend contract. Narrow atomics, extra texture
-formats and RT extensions remain conditional on evidence. Optimizations remain P2.
+formats and RT extensions remain conditional on evidence. Optimizations start at P2
+and are promoted when measurements show they block the playability contract.
 
 NW-01 now validates Rust reproducibility. NW-02 supplies the independent harness.
 NW-17 is the CPU memory/kernel contract; NW-03/04 extend it to GPU residency/coherence.
 NW-19 brings up host-authored Vulkan workloads; NW-20 proves guest shader translation.
 NW-18 and NW-21 separately cover guest queues and host synchronization/lifetime.
-NW-15 includes the new loader/kernel integration and required title services.
+NW-15 includes loader/kernel integration, required title services and every gate in
+the playability contract. Its completion cannot be inferred from boot or scene replay.
 
 The archived C++ test names are references, not runnable Rust acceptance commands.
 New tests must establish the same properties in the new runtime. Conditional issues

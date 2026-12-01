@@ -1,5 +1,5 @@
 name: Target-title test result
-description: Report a reproducible Neonwake boot, rendering, audio, input or runtime result.
+description: Report target-title gameplay, progression, save/load, fidelity or performance evidence.
 title: "[RESULT] "
 body:
   - type: markdown
@@ -27,6 +27,20 @@ body:
     attributes:
       label: Reproduction and expected result
       description: Give repeatable steps using synthetic inputs or sanitized descriptions.
+    validations:
+      required: true
+  - type: textarea
+    id: playability
+    attributes:
+      label: Playability gates and coverage
+      description: Follow docs/PLAYABILITY.md. Give neutral scenario IDs and pass/fail/untested for startup, input, progression, save/relaunch/load, streaming/audio, fidelity, frame pacing, latency, endurance and memory. Distinguish intermediate results from a playable claim. Keep title build and scenario identities private.
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Performance and endurance evidence
+      description: Give resolution/settings, cold/warm cache state, per-segment FPS and p50/p95/p99/worst frame interval, stalls, input latency method/sample count, run durations and memory budgets/peaks/trends. Mark unavailable measurements untested; report loading separately and link blockers.
     validations:
       required: true
   - type: textarea

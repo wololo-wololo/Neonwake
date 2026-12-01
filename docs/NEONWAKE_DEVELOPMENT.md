@@ -1,5 +1,10 @@
 # Developing Neonwake in Rust
 
+Build toward playing the target title on Windows x86-64 PCs. Each contribution must
+identify the [playability gate](PLAYABILITY.md) it enables or the demonstrated blocker
+it resolves. Synthetic fixtures establish prerequisites; integrated gameplay evidence
+is required for a playable claim. Keep the title unnamed in all shared artifacts.
+
 The active tree is a new Cargo workspace. It does not build or link the historical
 C++ runtime. The CLI reports bootstrap status only. The standalone `nw-memory` crate
 implements the [CPU memory contract](MEMORY_CONTRACT.md); live guest execution and
