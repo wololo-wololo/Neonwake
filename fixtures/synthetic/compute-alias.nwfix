@@ -1,0 +1,33 @@
+neonwake-fixture 1 synthetic
+# Self-authored. Expected values below were worked out by hand, not recorded.
+requires synthetic
+
+# Backing 0: inputs 1, 2, 3, 0xffffffff. Backing 1: output, filled with 0xaa.
+backing hex=010000000200000003000000ffffffff
+backing size=32 fill=0xaa
+
+# Backing 1 is split across two adjacent mappings and aliased at 0x30000.
+map va=0x10000 size=16 backing=0 offset=0 access=r
+map va=0x20000 size=16 backing=1 offset=0 access=rw
+map va=0x20010 size=16 backing=1 offset=16 access=rw
+map va=0x30000 size=32 backing=1 offset=0 access=r
+
+# Payload 0: x -> ((x + 5) * 3) ^ 0xff, wrapping.
+payload kind=synthetic-shader hex=0100000005000000030000000300000002000000ff000000
+# Payload 1: dispatch 4 words 0x10000 -> 0x20008 (crosses the mapping boundary),
+# then copy 2 words 0x30008 -> 0x20000 (reads the dispatch output via the alias).
+payload kind=synthetic-commands hex=0307574e0000000000000100000000000800020000000000040000000206574e0800030000000000000002000000000002000000
+# Payload 2: fill 1 word at 0x20018 with 0x12345678, then copy 1 word
+# 0x10004 -> 0x2001c.
+payload kind=synthetic-commands hex=0105574e180002000000000001000000785634120206574e04000100000000001c0002000000000001000000
+
+# Each write must be visible to the submission after it, and not before.
+write backing=0 offset=0 hex=0a000000
+submit queue=0 payload=1 work=2
+write backing=0 offset=4 hex=00010000
+submit queue=0 payload=2 work=2
+
+# Inputs 10, 2, 3, 0xffffffff give 0xd2, 0xea, 0xe7, 0xf3 at offset 8.
+expect backing=1 offset=0 hex=d2000000ea000000d2000000ea000000e7000000f30000007856341200010000
+expect backing=0 offset=0 hex=0a0000000001000003000000ffffffff
+end

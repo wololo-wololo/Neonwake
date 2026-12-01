@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "neonwake"
 version = "0.1.0"
+dependencies = [
+ "nw-replay",
+]
+
+[[package]]
+name = "nw-replay"
+version = "0.1.0"

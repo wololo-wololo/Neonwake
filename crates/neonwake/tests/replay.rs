@@ -1,0 +1,61 @@
+//! Runs the real binary, so every replay happens in a fresh process.
+
+use std::process::{Command, Output};
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/synthetic/compute-alias.nwfix"
+);
+
+fn neonwake(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_neonwake"))
+        .args(args)
+        .output()
+        .expect("the neonwake binary should start")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn fresh_processes_reproduce_the_same_passing_report() {
+    let (first, second) = (
+        neonwake(&["replay", FIXTURE]),
+        neonwake(&["replay", FIXTURE]),
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
+    assert!(stdout(&first).contains(r#""verdict": "pass""#));
+    assert_eq!(first.stdout, second.stdout);
+}
+
+#[test]
+fn injected_faults_fail_the_process() {
+    for fault in ["missing-backing", "skipped-work"] {
+        let output = neonwake(&["replay", FIXTURE, "--inject", fault]);
+        assert_eq!(output.status.code(), Some(1), "{fault}");
+        assert!(stdout(&output).contains(&format!(r#""reason":"{fault}""#)));
+    }
+}
+
+#[test]
+fn malformed_input_fails() {
+    let output = neonwake(&["replay", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("malformed-fixture"));
+}
+
+#[test]
+fn private_arguments_are_never_echoed() {
+    for (args, code) in [
+        (&["replay", "private-name.nwfix"][..], 3),
+        (&["replay", FIXTURE, "--inject", "private-name"], 2),
+        (&["private-name"], 2),
+    ] {
+        let output = neonwake(args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout(&output).contains("private-name"));
+        assert!(!stderr.contains("private-name"));
+    }
+}
