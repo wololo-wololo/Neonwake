@@ -1,8 +1,9 @@
 # Developing Neonwake in Rust
 
 The active tree is a new Cargo workspace. It does not build or link the historical
-C++ runtime. The CLI reports bootstrap status only; all runtime and graphics modules
-in the [architecture](RUST_ARCHITECTURE.md) are planned unless explicitly implemented.
+C++ runtime. The CLI reports bootstrap status only. The standalone `nw-memory` crate
+implements the [CPU memory contract](MEMORY_CONTRACT.md); live guest execution and
+graphics remain planned.
 
 ## Build the bootstrap
 
@@ -19,6 +20,7 @@ cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
+cargo test --workspace --locked
 cargo run --locked -p neonwake -- --status
 ```
 
