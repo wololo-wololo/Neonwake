@@ -79,6 +79,7 @@ The JSON report on standard output contains:
 The executor is currently always `synthetic-cpu`, so the GPU is `null`, the cache is
 `cold` and the ray-tracing counts are zero. NW-19 must replace these with measured
 values. `build_inputs` covers the crates, Cargo files and toolchain file, not fixtures.
+Both it and `commit` are `unknown` unless the workspace is the root of its Git repository.
 
 `completeness` (`replay-complete`, `partial` or `untested`) is separate from `verdict`: a
 run can finish and still fail. Reports never contain paths, names or input text. Unless

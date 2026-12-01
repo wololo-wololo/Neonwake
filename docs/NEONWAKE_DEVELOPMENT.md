@@ -48,7 +48,9 @@ Layer settings files and environment variables can override that request. Before
 check, the command therefore records three probes on each supported device, which are
 never submitted. Each has one known hazard: copy to copy, copy to shader, or shader to
 copy. Validation must report that hazard, or no checks run and the result is untested.
-Any other message is left for the real checks, so a bug is reported as a failure. The
+Any other message is left for the real checks, so a bug is reported as a failure. If a
+device returns an error during a probe, the run stops, and that probe is listed as a
+failure for that device. The
 GPU tests also require that each probe reports nothing else. The probes prove that synchronization validation detects these hazards.
 They do not prove that every core check is on, or that no other message is filtered.
 Shader tracking is a heuristic that can miss accesses or report false positives. Remove
@@ -57,10 +59,15 @@ any layer overrides before acceptance runs.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The probes passed, and every check on every supported device returned the exact bytes with no validation warnings or errors, including during teardown |
-| 1 | A check on a supported device failed, even if the run stopped early |
-| 3 | Untested: no completed check failed, but validation was not proven, setup failed or no device is supported |
+| 1 | A check failed, or a probe returned a device error, on a supported device, even if the run stopped early |
+| 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device is supported |
 
-The JSON always includes completed results, and `setup_error` if the run stopped early.
+The device list is saved at the start. Every probe and check confirms the number of
+devices and the identity of the one it uses, including its UUID. The UUID is never
+reported, because it can identify a machine. A device can still change after it was
+last checked.
+
+The JSON always includes completed check results and probe failures, and `setup_error` if the run stopped early.
 If validation reports anything before the commands are submitted, they never are. If
 completion can't be confirmed, the GPU objects are deliberately leaked rather than
 destroyed while possibly in use.
