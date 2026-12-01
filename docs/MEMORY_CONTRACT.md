@@ -46,7 +46,9 @@ rounded storage extents, summed mapped virtual extents and pending operations.
 It does not invent resident/committed physical-byte counts: Linux overcommit and
 page residency require separate OS telemetry. Model aliases have no mapped OS extent.
 Create/map/protect reserve metadata, perform the OS call without the address-space
-lock, then commit or roll back. Drop is best effort; nw-host also exposes consuming
+lock, then commit or roll back. The exception is an OS protection call that fails:
+some pages may already have changed, so the mapping allows no access until a later
+change succeeds. Drop is best effort; nw-host also exposes consuming
 close operations that return OS errors. Closing a backing with live owners returns
 WouldBlock; it consumes only that owner, leaving views valid.
 

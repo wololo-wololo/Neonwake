@@ -37,7 +37,7 @@ observations, not CI limits:
 
 With no unrelated waiters, an event round trip is about 1 us slower, because each wait
 now registers itself. In exchange, unrelated waiters have little effect. The combined
-workspace has 91 passing tests on Windows, with 3 GPU tests ignored.
+workspace has 95 passing tests on Windows, with 3 GPU tests ignored.
 
 ## Acceptance evidence (`a722ff21`)
 

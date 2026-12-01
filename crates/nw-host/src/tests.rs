@@ -92,3 +92,25 @@ fn unaligned_windows_alias_the_same_bytes() {
     part.read(3, &mut bytes[..1]).unwrap();
     assert_eq!(bytes[0], 5);
 }
+
+#[test]
+fn a_failed_protection_call_blocks_access_until_one_succeeds() {
+    let b = Backing::new(16).unwrap();
+    let mut view = b.view(0, 16, Protection::ReadWrite).unwrap();
+    let alias = b.view(0, 16, Protection::ReadWrite).unwrap();
+    view.write(0, &[4]).unwrap();
+    FAIL.set("protect_call");
+    assert!(view.protect(Protection::Read).is_err());
+    FAIL.set("");
+    // The OS may have changed some pages, so no access is safe.
+    assert_eq!(view.protection(), Protection::None);
+    assert!(view.read(0, &mut [0]).is_err());
+    assert!(view.write(0, &[5]).is_err());
+    alias.write(0, &[6]).unwrap();
+
+    view.protect(Protection::Read).unwrap();
+    let mut out = [0];
+    view.read(0, &mut out).unwrap();
+    assert_eq!(out, [6]);
+    assert!(view.write(0, &[7]).is_err());
+}

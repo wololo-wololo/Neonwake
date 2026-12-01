@@ -37,7 +37,9 @@ priority inheritance are unsupported, never silently approximated.
 ## Workers, TLS and teardown
 
 Kernel owns native join handles. Workers can start other workers with
-ThreadContext::spawn until shutdown starts. Registration precedes worker execution; states are
+ThreadContext::spawn until shutdown starts. If a thread can't be created, its task
+is dropped after the control mutex is released. Managed workers can join exited
+workers until every worker has exited. Other threads may get Shutdown instead. Registration precedes worker execution; states are
 Created, Running and Exited, and a successful join removes the handle. Self-join and
 double join fail. Panics are caught and returned as ThreadPanicked. Before Exited is
 published, guest TLS values are cleared and owned mutexes are marked owner-dead.

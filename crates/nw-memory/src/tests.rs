@@ -199,3 +199,31 @@ fn small_aliases_use_small_views_and_keep_backing_offsets() {
         assert_eq!(bytes, [1, 2, 3]);
     }
 }
+
+#[test]
+fn a_failed_protection_change_is_never_treated_as_accessible() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(8, backend);
+        let b = m.allocate(8).unwrap();
+        let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+        storage::FAIL.set("protect_call");
+        assert_eq!(m.protect(view, Protection::Read), Err(Error::Host(-124)));
+        storage::FAIL.set("");
+
+        // Every path must reject it, including a publication that could never
+        // be published.
+        assert_eq!(m.read_exact(GuestVa(0), &mut [0]), Err(Error::Permission));
+        assert_eq!(m.write_exact(GuestVa(0), &[1]), Err(Error::Permission));
+        let lease = m.lease(view).unwrap();
+        assert_eq!(lease.read(GuestVa(0), &mut [0]), Err(Error::Permission));
+        drop(lease);
+        let publication = m.begin_publication(view, range(), 0);
+        assert_eq!(publication.err(), Some(Error::Permission));
+
+        // A later successful change restores access.
+        m.protect(view, Protection::ReadWrite).unwrap();
+        m.write_exact(GuestVa(0), &[1]).unwrap();
+        m.unmap(view).unwrap();
+        m.shutdown().unwrap();
+    }
+}

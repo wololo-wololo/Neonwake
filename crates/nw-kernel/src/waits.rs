@@ -29,6 +29,13 @@ pub struct Waits {
     pub keys: BTreeSet<(WaitKey, u64)>,
     /// Manual-clock deadlines only. Real deadlines use a timed wait.
     deadlines: BTreeSet<(Duration, u64)>,
+    /// Every waiter that was signalled. Threads can also wake by themselves,
+    /// so tests can't tell this from which threads woke.
+    #[cfg(test)]
+    pub notified: BTreeSet<u64>,
+    /// What every waiter so far has waited for.
+    #[cfg(test)]
+    pub history: BTreeMap<u64, [Option<WaitKey>; 2]>,
 }
 
 impl Waits {
@@ -41,6 +48,8 @@ impl Waits {
         self.next = id.checked_add(1).ok_or(Error::Overflow)?;
         let wake = Arc::new(Condvar::new());
         self.blocked.insert(id, wake.clone());
+        #[cfg(test)]
+        self.history.insert(id, keys);
         self.keys
             .extend(keys.into_iter().flatten().map(|key| (key, id)));
         self.deadlines.extend(deadline.map(|time| (time, id)));
@@ -62,9 +71,11 @@ impl Waits {
         }
     }
 
-    fn notify(&self, id: u64) {
+    fn notify(&mut self, id: u64) {
         if let Some(wake) = self.blocked.get(&id) {
             wake.notify_one();
+            #[cfg(test)]
+            self.notified.insert(id);
         }
     }
 
@@ -95,9 +106,11 @@ impl Waits {
     }
 
     /// Wakes every blocked thread, for shutdown.
-    pub fn wake_everyone(&self) {
+    pub fn wake_everyone(&mut self) {
         for wake in self.blocked.values() {
             wake.notify_one();
         }
+        #[cfg(test)]
+        self.notified.extend(self.blocked.keys());
     }
 }

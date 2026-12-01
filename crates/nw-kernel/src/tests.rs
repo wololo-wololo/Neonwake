@@ -3,6 +3,10 @@ use std::sync::mpsc;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+thread_local! {
+    pub static FAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[test]
 fn shutdown_interrupts_worker_joins_and_drop_releases_service_objects() {
     let k = Kernel::new(true);
@@ -317,14 +321,6 @@ fn poisoned_service_returns_error() {
     assert_eq!(s.event(Reset::Auto, false), Err(Error::Poisoned));
 }
 
-/// Arrival numbers of the threads waiting for `key`. A thread gets a new number
-/// each time it waits, so an unchanged list means that none of them woke.
-fn waiting_for(s: &Services, key: WaitKey) -> Vec<u64> {
-    let state = s.0.state.lock().unwrap();
-    let keys = state.waits.keys.iter();
-    keys.filter(|(k, _)| *k == key).map(|&(_, id)| id).collect()
-}
-
 #[test]
 fn wakeups_reach_only_their_target() {
     let k = Kernel::new(true);
@@ -342,9 +338,6 @@ fn wakeups_reach_only_their_target() {
         .unwrap();
     }
     waiting(&s, 4);
-    let before = waiting_for(&s, quiet_key);
-    assert_eq!(before.len(), 4);
-
     // An event, a cancellation, a manual deadline and worker exits.
     let event = s.event(Reset::Auto, false).unwrap();
     let token = s.cancel_token().unwrap();
@@ -366,7 +359,18 @@ fn wakeups_reach_only_their_target() {
         assert_eq!(s.join(worker.unwrap(), None), Ok(value));
     }
 
-    assert_eq!(waiting_for(&s, quiet_key), before);
+    {
+        // Threads can also wake by themselves, and then wait again with a new
+        // ID. So check every signal that was sent, not which threads woke.
+        let state = s.0.state.lock().unwrap();
+        let signalled = |key| {
+            let mut ids = state.waits.notified.iter();
+            ids.any(|id| state.waits.history[id].contains(&Some(key)))
+        };
+        assert!(!signalled(quiet_key));
+        assert!(signalled(WaitKey::Event(event)));
+        assert!(signalled(WaitKey::Cancel(token)));
+    }
     k.shutdown(LIMIT).unwrap();
     let state = s.0.state.lock().unwrap();
     assert!(state.waits.blocked.is_empty() && state.waits.keys.is_empty());
@@ -508,4 +512,53 @@ fn panicking_payload_drop_still_records_the_exit() {
         .unwrap();
     assert_eq!(s.join(next, Some(deadline)), Err(Error::OwnerDied));
     k.shutdown(LIMIT).unwrap();
+}
+
+#[test]
+fn a_task_that_cannot_start_is_dropped_outside_the_lock() {
+    struct Closer(Services, EventHandle, mpsc::Sender<Result<(), Error>>);
+    impl Drop for Closer {
+        fn drop(&mut self) {
+            // This needs the kernel lock, so it must not be held here. Report
+            // that as an error instead of deadlocking the test.
+            let free = self.0.0.state.try_lock().is_ok();
+            let result = if free {
+                self.0.close_event(self.1)
+            } else {
+                Err(Error::Busy)
+            };
+            self.2.send(result).unwrap();
+        }
+    }
+    let k = Kernel::new(true);
+    let s = k.services();
+    let event = s.event(Reset::Manual, false).unwrap();
+    let (send, dropped) = mpsc::channel();
+    let closer = Closer(s.clone(), event, send);
+    FAIL_SPAWN.set(true);
+    let result = k.spawn(move |_| {
+        let _closer = &closer;
+        Ok(0)
+    });
+    FAIL_SPAWN.set(false);
+    assert!(matches!(result, Err(Error::Host(_))));
+    assert_eq!(dropped.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(s.signal(event), Err(Error::InvalidHandle));
+
+    // Nothing is left behind, so new workers and shutdown still work.
+    assert_eq!(s.0.state.lock().unwrap().running, 0);
+    let worker = k.spawn(|_| Ok(3)).unwrap();
+    assert_eq!(s.join(worker, None), Ok(3));
+    k.shutdown(LIMIT).unwrap();
+}
+
+#[test]
+fn joins_after_shutdown_removed_the_worker_return_shutdown() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let worker = k.spawn(|_| Ok(7)).unwrap();
+    // A handle that was never valid is different until shutdown starts.
+    assert_eq!(s.join(ThreadHandle(0), None), Err(Error::InvalidHandle));
+    k.shutdown(LIMIT).unwrap();
+    assert_eq!(s.join(worker, None), Err(Error::Shutdown));
 }

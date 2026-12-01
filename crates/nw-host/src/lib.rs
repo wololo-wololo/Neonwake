@@ -150,7 +150,8 @@ pub struct View {
     // Safety invariant: `bias + len == window`.
     bias: usize,
     len: usize,
-    // Safety invariant: the mapping allows at least this access.
+    // Safety invariant: the mapping allows at least this access. It is `None`
+    // when a failed change has left the real access unknown.
     protection: Protection,
     closed: bool,
 }
@@ -218,32 +219,49 @@ impl View {
         Ok(())
     }
 
+    /// If the OS call fails, some pages may already have changed. The view then
+    /// allows no access until a later change succeeds.
     pub fn protect(&mut self, protection: Protection) -> io::Result<()> {
         let _guard = self.owner.lock.lock().map_err(|_| poisoned())?;
         failure("protect")?;
+        self.protection = Protection::None;
+        failure("protect_call")?;
         // SAFETY: by the field invariants, this is the whole live mapping.
-        // `&mut self` and the backing lock exclude other access to it, and later
-        // access is checked against the new protection.
+        // `&mut self` and the backing lock exclude other access to it. Later
+        // access is checked against `self.protection`, which is `None` unless
+        // this succeeds.
         unsafe { platform::protect(self.base, self.window, protection) }?;
         self.protection = protection;
         Ok(())
     }
+    /// The access this view allows, which is `None` after a failed change.
+    pub fn protection(&self) -> Protection {
+        self.protection
+    }
     /// Unmaps the view and reports any failure. Either way, the mapping is never
     /// used or unmapped again. If unmapping fails, it is deliberately leaked.
     pub fn close(mut self) -> io::Result<()> {
-        self.unmap()
+        // SAFETY: this consumes `self`, and `Drop` only calls `unmap` again,
+        // which then does nothing.
+        unsafe { self.unmap() }
     }
 
-    fn unmap(&mut self) -> io::Result<()> {
+    /// Unmaps the view. Does nothing if this was already called.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the view is never accessed again, even if
+    /// this fails. Only dropping it or calling this again is allowed.
+    unsafe fn unmap(&mut self) -> io::Result<()> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
         count(0, -1);
         // SAFETY: `closed` was false, so this value owned this live mapping, and
-        // `&mut self` excludes other use. Every caller is consuming or dropping
-        // `self`, so it can't be accessed again. Setting `closed` first means that
-        // it is unmapped at most once, even if this fails.
+        // `&mut self` excludes other use now. This function's precondition
+        // excludes later use. Setting `closed` first means that it is unmapped
+        // at most once, even if this fails.
         unsafe { platform::unmap(self.base, self.window) }
     }
 
@@ -264,6 +282,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        let _ = self.unmap();
+        // SAFETY: `self` is being dropped, so it can't be accessed again.
+        let _ = unsafe { self.unmap() };
     }
 }

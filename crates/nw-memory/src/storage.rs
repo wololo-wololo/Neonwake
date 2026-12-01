@@ -63,8 +63,28 @@ impl View {
             Self::Model { .. } => 0,
         }
     }
+    /// The access the view really allows, even after a failed change.
+    pub fn protection(&self) -> Protection {
+        match self {
+            Self::Host(v) => match v.protection() {
+                nw_host::Protection::None => Protection::None,
+                nw_host::Protection::Read => Protection::Read,
+                nw_host::Protection::ReadWrite => Protection::ReadWrite,
+            },
+            Self::Model { protection, .. } => *protection,
+        }
+    }
     pub fn protect(&mut self, p: Protection) -> Result<(), Error> {
         failure("protect")?;
+        #[cfg(test)]
+        if FAIL.with(|f| f.get() == "protect_call") {
+            // Act like an OS call that failed partway.
+            match self {
+                Self::Host(v) => v.protect(nw_host::Protection::None).map_err(host)?,
+                Self::Model { protection, .. } => *protection = Protection::None,
+            }
+            return Err(Error::Host(-124));
+        }
         match self {
             Self::Host(v) => v.protect(p.host()).map_err(host),
             Self::Model { protection, .. } => {

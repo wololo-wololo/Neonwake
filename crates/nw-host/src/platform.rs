@@ -76,7 +76,9 @@ mod imp {
     ///
     /// The caller must ensure that `p` and `size` are exactly those of a live
     /// mapping from [`map`], and that nothing accesses it during the call.
-    /// Afterwards, nothing may access it in a way that `protection` forbids.
+    /// If this succeeds, nothing may access it in a way that `protection`
+    /// forbids. If it fails, the access to every page is unknown, so nothing may
+    /// access the mapping until a later call succeeds.
     pub unsafe fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
         let flags = match protection {
             Protection::None => PAGE_NOACCESS,
@@ -207,7 +209,9 @@ mod imp {
     ///
     /// The caller must ensure that `p` and `size` are exactly those of a live
     /// mapping from [`map`], and that nothing accesses it during the call.
-    /// Afterwards, nothing may access it in a way that `protection` forbids.
+    /// If this succeeds, nothing may access it in a way that `protection`
+    /// forbids. If it fails, the access to every page is unknown, so nothing may
+    /// access the mapping until a later call succeeds.
     pub unsafe fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
         let flags = match protection {
             Protection::None => libc::PROT_NONE,

@@ -65,6 +65,13 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, Error> {
 fn recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+fn start_thread(body: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+    #[cfg(test)]
+    if tests::FAIL_SPAWN.get() {
+        return Err(std::io::Error::other("injected spawn failure"));
+    }
+    thread::Builder::new().name("nw-worker".into()).spawn(body)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reset {
     Manual,
@@ -306,16 +313,24 @@ impl Services {
         &self,
         task: impl FnOnce(ThreadContext) -> Result<u64, Error> + Send + 'static,
     ) -> Result<ThreadHandle, Error> {
+        // If the thread can't start, dropping the task may run code that uses
+        // the kernel. This copy is declared before `s`, so it's dropped after
+        // the lock is released. Otherwise, the worker takes the task from it.
+        let task = Arc::new(Mutex::new(Some(task)));
         // Held until the join handle is stored, so the worker can't exit first
         // and shutdown can't miss it.
         let mut s = lock(&self.0.state)?;
         Self::open(&s)?;
         let id = ThreadHandle(next()?);
         let services = self.clone();
-        let join = thread::Builder::new()
-            .name("nw-worker".into())
-            .spawn(move || services.run(id, task))
-            .map_err(host)?;
+        let slot = task.clone();
+        let join = start_thread(move || {
+            let task = recover(&slot).take();
+            if let Some(task) = task {
+                services.run(id, task);
+            }
+        })
+        .map_err(host)?;
         s.running += 1;
         s.workers.insert(
             id,
@@ -621,7 +636,11 @@ impl Services {
     pub fn join(&self, id: ThreadHandle, deadline: Option<Duration>) -> Result<u64, Error> {
         let s = lock(&self.0.state)?;
         let mut w = self.wait_until(s, Some(WaitKey::Worker(id)), deadline, None, |s| {
-            let w = s.workers.get(&id).ok_or(Error::InvalidHandle)?;
+            let Some(w) = s.workers.get(&id) else {
+                // Shutdown may have removed it while this thread was blocked.
+                Self::open(s)?;
+                return Err(Error::InvalidHandle);
+            };
             if w.native == Some(thread::current().id()) {
                 return Err(Error::SelfJoin);
             }

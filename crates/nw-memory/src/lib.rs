@@ -582,10 +582,12 @@ impl Memory {
             }
             e
         };
-        let result = lock(&e.view).and_then(|mut v| v.protect(protection));
-        if result.is_ok() {
-            e.protection.store(protection as u8, Ordering::Release);
-        }
+        let result = lock(&e.view).and_then(|mut v| {
+            let result = v.protect(protection);
+            // A failed change can still remove access, so use what's left.
+            e.protection.store(v.protection() as u8, Ordering::Release);
+            result
+        });
         lock(&e.backing.access)?.editing = false;
         e.backing.wake.notify_all();
         result
