@@ -1,5 +1,9 @@
 # CPU memory contract (issue #18, first implementation)
 
+The remaining implementation is specified in the
+[detailed issue #18 plan](ISSUE_18_IMPLEMENTATION_PLAN.md). That plan describes future
+work; this document describes the current implementation.
+
 `nw-memory` is a standalone, dependency-free CPU model shared by future replay and
 loader consumers. It does not depend on either consumer or Vulkan. It is not yet a
 guest address-space implementation backed by OS virtual memory.
