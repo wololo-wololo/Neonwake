@@ -7,6 +7,7 @@ mod gpu;
 mod messages;
 
 use std::ffi::CStr;
+use std::fmt;
 
 use ash::ext::{debug_utils, layer_settings};
 use ash::{Entry, Instance, vk};
@@ -49,6 +50,17 @@ impl From<vk::Result> for Error {
     }
 }
 
+/// Tells identical devices apart. It can identify a machine, so it must never
+/// be reported, and its `Debug` output hides it.
+#[derive(PartialEq)]
+struct DeviceUuid([u8; vk::UUID_SIZE]);
+
+impl fmt::Debug for DeviceUuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Properties that are only queried on Vulkan 1.3 devices.
 #[derive(Debug, PartialEq)]
 pub struct Details {
@@ -68,9 +80,7 @@ pub struct Details {
     pub non_coherent_atom_size: u64,
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
-    /// Tells identical devices apart. Private, as it can identify a machine, so
-    /// reports must not include it.
-    uuid: [u8; vk::UUID_SIZE],
+    uuid: DeviceUuid,
 }
 
 #[derive(Debug, PartialEq)]
@@ -341,7 +351,7 @@ impl Context {
                 .into_iter()
                 .filter_map(|(name, supported)| (!supported).then_some(name))
                 .collect(),
-            uuid: properties11.device_uuid,
+            uuid: DeviceUuid(properties11.device_uuid),
             subgroup_size: properties11.subgroup_size,
             min_subgroup_size: properties13.min_subgroup_size,
             max_subgroup_size: properties13.max_subgroup_size,
@@ -398,7 +408,7 @@ mod tests {
             details: missing.map(|missing| Details {
                 features: Vec::new(),
                 missing,
-                uuid: [0; vk::UUID_SIZE],
+                uuid: DeviceUuid([0; vk::UUID_SIZE]),
                 subgroup_size: 0,
                 min_subgroup_size: 0,
                 max_subgroup_size: 0,
@@ -411,6 +421,18 @@ mod tests {
                 formats: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn debug_output_hides_the_device_uuid() {
+        let debug = |byte| {
+            let mut profile = profile(Some(Vec::new()));
+            profile.details.as_mut().unwrap().uuid = DeviceUuid([byte; vk::UUID_SIZE]);
+            format!("{profile:?} {profile:#?}")
+        };
+        // Output that doesn't depend on the UUID can't reveal any of it.
+        assert_eq!(debug(1), debug(2));
+        assert!(debug(1).contains("<redacted>"));
     }
 
     #[test]

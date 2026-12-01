@@ -117,6 +117,8 @@ impl Probe {
 
     /// Verifies every supported device and returns the first error. Device
     /// errors are added to `failures`, so they aren't reported as untested.
+    /// So are core validation errors, as they can stop the layer from tracking
+    /// the faulty command and reporting the hazard.
     fn verify_all(
         self,
         probes: Vec<CheckResult>,
@@ -128,7 +130,8 @@ impl Probe {
                 && let Err(error) = self.verify(&result)
             {
                 proof = proof.and(Err(error));
-                if error != Error::ValidationUnavailable {
+                let invalid = result.messages.iter().any(|id| id.starts_with("VUID-"));
+                if invalid || error != Error::ValidationUnavailable {
                     failures.push(result);
                 }
             }
@@ -892,10 +895,23 @@ mod tests {
     }
 
     #[test]
+    fn core_errors_that_hide_a_probe_hazard_are_failures() {
+        let vuid = "VUID-vkCmdDispatch-None-08600";
+        let mut results = Vec::new();
+        let probes = vec![result(Err(Error::Validation), &[vuid])];
+
+        let error = Probe::CopyToShader.verify_all(probes, &mut results).err();
+
+        assert_eq!(error, Some(Error::ValidationUnavailable));
+        assert_eq!(results[0].messages, [vuid]);
+        assert_eq!(CheckRun { results, error }.passed(), Some(false));
+    }
+
+    #[test]
     fn device_list_changes_are_detected() {
         let device = |id| {
             let mut profile = crate::tests::profile(Some(Vec::new()));
-            profile.details.as_mut().unwrap().uuid[0] = id;
+            profile.details.as_mut().unwrap().uuid.0[0] = id;
             profile
         };
         // Identical apart from the UUID, like two cards of the same model.
