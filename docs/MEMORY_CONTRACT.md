@@ -1,0 +1,123 @@
+# Memory contract (#18)
+
+`nw-memory` is the canonical CPU memory service. Memory::new uses actual shared OS
+storage through nw-host; with_backend(Model) uses Vec storage with the same ownership
+implementation. Both run the same tests. Neither consumer nor Vulkan is a
+dependency. See [validation](ISSUE_18_VALIDATION.md) and [kernel services](KERNEL_CONTRACT.md).
+
+## Identity, bounds and mapping
+
+GuestVa is a guest address, never a host pointer. BackingId and MappingGeneration
+are opaque, process-unique, non-reused identities. Mapping is an extent/generation
+handle. Operation identities remain private to single-owner tokens. Content versions
+are checked monotonic u64 counters; they are not mapping identities. Fixtures use
+logical IDs and recreate runtime identities on replay.
+
+Ranges are checked, half-open and nonempty. Zero-length mapping and CPU copy
+operations return EmptyRange. Overflow, capacity, permission, stale/foreign mapping,
+unknown backing, contention, shutdown and OS failure have distinct results.
+No invalid extent is clamped. Backing capacity is charged once; aliases share bytes.
+
+Nonoverlapping guest mappings are indexed by start in a BTreeMap. Single-mapping
+resolve is O(log n), allocates nothing and does not grant access. A later lease must
+still validate its generation. Exact address-based copies span adjacent mappings;
+they validate every segment, permission, version increment and access reservation
+before copying. Holes, inaccessible segments, stale entries and contention leave
+bytes/output unchanged. Destination aliases are written in increasing guest-address
+order; if they overlap in backing storage, later segments win. A transaction bumps
+each affected backing version once. Multi-segment copies allocate temporary segment
+metadata; reusable CpuLease copies do not allocate after backing creation.
+
+One backing owns one Windows unnamed page-file section or Linux close-on-exec
+memfd. Each alias maps only the window that holds its range, at a host-selected
+address. The window starts at the OS allocation granularity (normally 64 KiB on
+Windows, one page on Linux), and the view keeps the offset of its range within it.
+This supports unaligned aliases without copying. The cost of mapping, protecting and
+unmapping, and the address space used, depend on the size of the alias, not its
+backing. Guest mappings never replace an existing host address range.
+
+None/Read/ReadWrite are real OS protections on independent host views, as well as
+checked-copy permissions. No executable/RWX profile is provided. Logical subranges
+and padding remain inaccessible through the memory API; adjacent guest permissions
+do not imply a native, contiguous guest address layout. OS protection is page sized.
+
+stats() separates requested logical bytes (including allocation reservations),
+rounded storage extents, summed mapped virtual extents and pending operations.
+It does not invent resident/committed physical-byte counts: Linux overcommit and
+page residency require separate OS telemetry. Model aliases have no mapped OS extent.
+Create/map/protect reserve metadata, perform the OS call without the address-space
+lock, then commit or roll back. The exception is an OS protection call that fails:
+some pages may already have changed, so the mapping allows no access until a later
+change succeeds. Drop is best effort; nw-host also exposes consuming
+close operations that return OS errors. Closing a backing with live owners returns
+WouldBlock; it consumes only that owner, leaving views valid.
+
+## Ownership and lock order
+
+Lock order is address-space metadata, then backing access locks in BackingId order,
+then view/storage locks. Never acquire address-space metadata while holding a
+backing/view lock. Bulk copies release address-space and backing metadata locks;
+owned leases or temporary copy reservations exclude conflicting access instead.
+Disjoint backings have independent storage locks. No callback, file I/O, kernel
+wait or external producer runs while memory metadata locks are held.
+
+CpuLease owns an Arc pin and may move between host threads. Read leases coexist;
+exclusive leases serialize CPU read-modify-write transactions across all aliases.
+lease/lease_read wait for conflicting CPU leases; try_lease returns Busy.
+External ownership and protection changes return Busy immediately. Do not retain
+a CPU lease while waiting for another operation that needs that backing. Exact
+copies never wait while owning another backing. Exact reads share a backing with
+other reads; exact writes need exclusive access. Both return Busy on a conflict.
+Publication checks its mapping's protection after the backing is known to be idle,
+so a concurrent protection change can't be missed. Unmap/protect/free never implicitly
+wait for CPU or producer work. Poisoned locks fail explicitly.
+
+Writes coalesce dirty backing-byte intervals. At more than 64 disjoint intervals,
+tracking conservatively becomes the whole backing. Its 65-entry storage is allocated
+once. This is invalidation metadata, not GPU residency/coherence or consumption ACKs.
+
+## Publication and shutdown
+
+Available -> unsubmitted Publication -> submitted Completion -> publish or confirmed
+cancellation -> Available. A publication records mapping, backing, exact produced
+extent, expected content version and private operation identity. One outstanding
+producer per backing excludes every CPU alias; at most 1,024 operations may be queued.
+The caller supplies staging bytes; the service does not allocate unbounded producer
+buffers. Invalid length/version or duplicate completion cannot mutate guest memory.
+Only the declared bytes are copied; neighbors survive.
+
+Dropping unsubmitted Publication cancels it. Dropping submitted Completion does
+**not** complete/cancel work: the operation remains visible and prevents retirement.
+The token is not Clone. Completion methods require exclusive token access and reject
+reuse. Different backings may complete in any order. Actual completion evidence is
+the producer's responsibility; the deterministic test producer stages bytes and gives
+its one completion authority to its worker. No device pointer is exposed. Vulkan
+fence/timeline validation belongs to #22 and must precede calling publish/cancel.
+
+Shutdown rejects new work and wakes CPU waiters, then returns Busy while any lease,
+allocation reservation, mapping reservation or publication remains. Existing owners
+may finish/cancel/release and retry shutdown. Successful shutdown releases views
+before backing handles, outside metadata locks, and is idempotent. A host view is
+unmapped at most once: if the OS reports a failure, the view is leaked, not retried. Dropping the
+service cannot create a native use-after-free: native/device pointers are not part
+of its safe API. A lost submitted authority intentionally has no force-retire escape.
+
+## Native access and faults
+
+Safe memory APIs only copy; they never return Rust slices over guest-controlled
+storage. nw-host::View::with_pointer is an unsafe synchronous adapter with bounds,
+protection, no-alias/reentry and no-pointer-escape requirements. It owns the view and
+locks all aliases for the callback. A returned pointer must not be used afterward;
+native workers must stop before callback return. The future loader needs its own
+validated mapping/pinning adapter before exposing native guest execution.
+
+The preallocated single-slot fault mailbox uses only target-supported atomics. It
+never allocates, formats, locks, waits or calls the kernel in record(). Nested/full
+recording sets a sticky overflow flag; overflow invalidates recovery. The ordinary
+runtime drains the record and uses validate_fault to recheck address and generation.
+Old records cannot select a replacement mapping. This is transport, not an installed
+handler or permission to resume an unchanged faulting instruction. Context parking,
+resume/retry rules and live OS handlers belong to #17.
+
+Fatal process OOM during Rust bookkeeping is not represented as a recoverable host
+allocation error. Explicit backing allocation failures are recoverable and tested.

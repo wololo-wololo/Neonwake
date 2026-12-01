@@ -1,20 +1,26 @@
-# Neonwake: fresh Rust runtime roadmap
+# Neonwake: playing the target title with Rust
+
+The primary goal is to make the target title playable on Windows x86-64 PCs through
+a Rust-based PS5 translation layer. Every milestone serves this single-title goal;
+general-purpose compatibility is outside scope. The [playability contract](PLAYABILITY.md)
+defines completion: interactive gameplay, progression, reliable save/load, required
+fidelity, responsive controls and sustained performance on a documented host profile.
 
 Revised 1 December 2026. Build the runtime, guest GPU front end, shader compiler,
 memory model and Vulkan backend in Rust. Use direct Vulkan through ash. Preserve
 KytyPS5 only as historical research/comparison material; no C++ production bridge.
 
-The active tree is a minimal status CLI, not an executable translation layer. The
+The active tree contains a status CLI and standalone CPU memory contracts, not an
+executable translation layer. The
 historical import is preserved at `c4b95202ba1e07071efaee85168bcecb76af253f`.
 No title boot, GPU fidelity, FPS or hardware requirement is established.
 
 ## Architecture and evidence
 
-The [research and architecture](https://github.com/wololo-wololo/Neonwake/blob/rust/fresh-runtime-plan/docs/RUST_ARCHITECTURE.md)
+The [research and architecture](RUST_ARCHITECTURE.md)
 contains the source-backed decision, alternatives and contracts. The
-[issue reevaluation](https://github.com/wololo-wololo/Neonwake/blob/rust/fresh-runtime-plan/docs/ISSUE_REEVALUATION.md)
-maps every previous issue. These documents belong to the Rust reset branch; the
-source reset is prepared for review rather than silently merged into main.
+[issue reevaluation](ISSUE_REEVALUATION.md)
+maps every previous issue. The Rust reset is the active implementation direction.
 Key external foundations are [ash](https://github.com/ash-rs/ash),
 [Rust's unsafe-code rules](https://doc.rust-lang.org/reference/behavior-considered-undefined.html),
 [Vulkan synchronization](https://docs.vulkan.org/guide/latest/synchronization_examples.html),
@@ -32,8 +38,10 @@ Rust improves host structure; it does not supply guest GPU semantics or prove sp
 4. Add required image publication, waves and demonstrated shader/format semantics.
 5. Implement correct software RT and verified hardware ray-query translation;
    integrate the actual title boot-to-scene path with input/audio/I/O services.
-6. Pass matched-scene and sustained-run gates. Optimize individually correct replay
-   workloads when profiling justifies it; performance may unblock sustained runs.
+6. Pass every [playability gate](PLAYABILITY.md), including real gameplay progression,
+   save/relaunch/load, cold/warm performance, input latency and interactive endurance.
+   Promote measured optimization whenever it blocks these gates; a replay or stable
+   scene alone cannot establish playability.
 
 No GPU hardware is needed to start parser/IR/state-model work. Actual GPU execution
 and private title evidence remain separate gates. Missing inputs mean untested.
@@ -61,11 +69,11 @@ and private title evidence remain separate gates. Missing inputs mean untested.
 - [ ] [NW-20 #21](https://github.com/wololo-wololo/Neonwake/issues/21) — Build the Rust guest ISA to SPIR-V compiler vertical slice
 - [ ] [NW-21 #22](https://github.com/wololo-wololo/Neonwake/issues/22) — Implement Rust GPU scheduling, visibility and deferred lifetime
 
-### M2 - Rust ray tracing and title validation
+### M2 - Target-title gameplay, fidelity and playability
 
 - [ ] [NW-10 #11](https://github.com/wololo-wololo/Neonwake/issues/11) — Establish Rust software RT and validated Vulkan ray-query equivalence
 - [ ] [NW-11 #12](https://github.com/wololo-wololo/Neonwake/issues/12) — Extend Rust RT only for a demonstrated unsupported workload
-- [ ] [NW-15 #16](https://github.com/wololo-wololo/Neonwake/issues/16) — Validate the Rust runtime from guest boot through sustained target scenes
+- [ ] [NW-15 #16](https://github.com/wololo-wololo/Neonwake/issues/16) — Make the target title playable: gameplay, saves, progression and sustained performance
 
 ### M3 - Measured Rust performance
 
@@ -75,14 +83,16 @@ and private title evidence remain separate gates. Missing inputs mean untested.
 
 ## Priorities, ownership and limits
 
-P0 is foundational work or the next demonstrated blocker. P1 contains subsequent
+P0 is foundational work or the next demonstrated blocker to playing the target title. P1 contains subsequent
 semantic coverage and fidelity; promote it when evidence makes it the next blocker.
-P2 is measured optimization. Dependencies describe acceptance, not scheduling of
+P2 is measured optimization; promote it when a measured failure blocks the playability
+contract. M3 work can therefore be required before M2 playability acceptance.
+Dependencies describe acceptance, not scheduling of
 independent fixture development. Unknown guest behavior remains explicitly unsupported.
 
 Suggested two-person split: runtime/memory for wololo-wololo; compiler/backend for
-Joaovitor404silva, subject to availability. Existing assignments are retained; new
-foundation issues start unassigned. No collaborator access is changed. Both review
+Joaovitor404silva, subject to availability. Current issue assignments are retained;
+ownership of new blockers is recorded explicitly. No collaborator access is changed. Both review
 the memory/submission interface. This is a work split, not automated agent delegation.
 
 A full rewrite is substantially larger than patching KytyPS5 and initially loses
