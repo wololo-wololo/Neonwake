@@ -7,5 +7,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+nw-memory = { path = "../nw-memory" }
+nw-shader = { path = "../nw-shader" }
+nw-gpu = { path = "../nw-gpu" }
+
 [lints]
 workspace = true

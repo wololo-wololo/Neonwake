@@ -6,7 +6,8 @@ it resolves. Synthetic fixtures establish prerequisites; integrated gameplay evi
 is required for a playable claim. Keep the title unnamed in all shared artifacts.
 
 The active tree is a new Cargo workspace. It does not build or link the historical
-C++ runtime. The CLI reports bootstrap status only. The standalone `nw-memory` crate
+C++ runtime. The CLI reports bootstrap status and inspects raw shader/PM4 snapshots.
+The standalone `nw-memory` crate
 implements the [CPU memory contract](MEMORY_CONTRACT.md); live guest execution and
 graphics remain planned.
 
@@ -39,6 +40,35 @@ separately. A successful CLI build establishes none of the last three. Add focus
 tests alongside real implementations. Shared reports include commit, tool versions,
 GPU/driver when relevant, commands, pass/fail/skip counts and supported feature profile.
 Private captures belong under ignored `local/` or `captures/`, never in CI artifacts.
+
+## Inspect raw code and command snapshots
+
+```powershell
+cargo run --locked -p neonwake -- --inspect-shader local/synthetic-shader.bin
+cargo run --locked -p neonwake -- --inspect-pm4 local/synthetic-commands.bin
+```
+
+Both commands accept raw little-endian dwords, with a 1 MiB input limit. They print
+counts and bounded failure offsets, never paths or file contents. Shader inspection
+is a linear walk of named instructions, not control-flow validation, translation or
+execution. PM4 inspection checks framing only; unknown opcodes and custom NOPs remain
+visible to library consumers and are not approved for execution. Neither command
+accepts an ELF/SELF container. Keep private captures under ignored `local/`.
+
+The [RPS5E reuse review](RPS5E_REUSE.md) records the source revision, modifications,
+tests and later integration gates for these components.
+
+## Compile a synthetic shader
+
+```powershell
+cargo run --locked -p neonwake -- --compile-shader local/synthetic-shader.bin
+```
+
+This compiles to verified SSA under an explicit compute/wave32/no-user-SGPR profile
+at code base `0x1000`, with strict MODE handling. The input limit is 64 KiB, with
+at most 1,024 control-flow instructions. Real shaders require their actual launch
+metadata through the library API. It does not emit SPIR-V or execute on the GPU.
+See [shader integration](SHADER_COMPILER.md) for snapshot and descriptor contracts.
 
 ## Recover the historical reference
 

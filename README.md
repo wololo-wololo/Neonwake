@@ -22,7 +22,9 @@ Rust wrapper around KytyPS5's renderer.
 ## Current status
 
 **Stage: Rust bootstrap and architecture.** The workspace currently contains a small
-status CLI and a standalone CPU memory contract with alias and mapping tests. It cannot
+status/inspection CLI, CPU memory contracts, RDNA decoding, CFG/SSA translation,
+shader optimization and resource planning, a synthetic CPU shader interpreter,
+and PM4 packet framing. Canonical-memory snapshots supply compiler inputs. It cannot
 load or execute a guest program or render a frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.
 
@@ -39,6 +41,9 @@ historical research and regression ideas; it is not linked into the new runtime.
 - [Playability contract](docs/PLAYABILITY.md): the project's completion criteria.
 - [Issue reevaluation](docs/ISSUE_REEVALUATION.md): disposition of every earlier issue.
 - [Development guide](docs/NEONWAKE_DEVELOPMENT.md): bootstrap commands and reference recovery.
+- [RPS5E review and reuse](docs/RPS5E_REUSE.md): imported shader compiler and PM4 components,
+  provenance, limitations and the next reusable subsystems.
+- [Shader compiler integration](docs/SHADER_COMPILER.md): memory boundaries, tests and next gates.
 - [Live implementation plan](https://github.com/wololo-wololo/Neonwake/issues/1).
 
 ```powershell
@@ -46,8 +51,8 @@ cargo run --locked -p neonwake -- --status
 ```
 
 Use the pinned toolchain in `rust-toolchain.toml`. Windows executable builds also need
-the MSVC linker and Windows SDK. The bootstrap has no external crate dependencies and
-does not require a Vulkan SDK; later GPU stages will add their own prerequisites.
+the MSVC linker and Windows SDK. The shader crate pins `smallvec` 1.16.6 under
+its MIT license. These CPU tools do not require a Vulkan SDK.
 
 ## Contributing
 
@@ -68,6 +73,9 @@ licenses before adding them. Historical provenance is recorded in
   [Kyty](https://github.com/InoriRus/Kyty): historical implementation references.
 - [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue): inspiration for the single-title scope.
 - [shadPS4](https://github.com/shadps4-emu/shadPS4): related public research reference.
+- [RPS5E](https://github.com/keklick1337/rps5e): adapted RDNA compiler, resource planning, synthetic interpreter and PM4
+  definitions, credited in [RPS5E_PROVENANCE.json](RPS5E_PROVENANCE.json) and
+  [the reuse review](docs/RPS5E_REUSE.md).
 
 Neonwake is not affiliated with Sony Interactive Entertainment or a game's publisher
 or developer. It distributes no games or copyrighted system software.

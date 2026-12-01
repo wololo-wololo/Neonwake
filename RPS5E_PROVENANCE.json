@@ -1,0 +1,461 @@
+{
+  "repository": "https://github.com/keklick1337/rps5e",
+  "revision": "22e26be3326a3d06fe1f5dd937a0fa8fcf996196",
+  "review_date": "2026-12-01",
+  "license": "GPL-2.0-only",
+  "files": [
+    {
+      "source": "crates/ps5shader/src/decode.rs",
+      "destination": "crates/nw-shader/src/decode.rs",
+      "source_sha256": "1b50729a364f472ff80809538cc411dc37e968d5728f28620316274672873ce1"
+    },
+    {
+      "source": "crates/ps5shader/src/ir_types.rs",
+      "destination": "crates/nw-shader/src/ir_types.rs",
+      "source_sha256": "74c7278b979a987caba3504741760325ebcda68af7a71534c43f24ad20892c12"
+    },
+    {
+      "source": "crates/ps5shader/src/opcode.rs",
+      "destination": "crates/nw-shader/src/opcode.rs",
+      "source_sha256": "9c6eef7e34a486bdb7f95f6e98488a224ad6b90ebd4a21b6fd66abf0bcf2f6d1"
+    },
+    {
+      "source": "crates/ps5hle/src/agc/pm4/mod.rs",
+      "destination": "crates/nw-gpu/src/pm4.rs",
+      "source_sha256": "0e79805af578b1c39b4d5b82f7b98daab9a01a9e8cb73300628743dc93bd1c81"
+    },
+    {
+      "source": "crates/ps5shader/tests/decode_rdna_only.rs",
+      "destination": "crates/nw-shader/tests/rdna.rs",
+      "source_sha256": "ea6beb8b48e130925c6d4d7248831bb543b8849e4069e3c21ee031b414fa133f"
+    },
+    {
+      "source": "crates/ps5shader/tests/golden.rs",
+      "destination": "crates/nw-shader/tests/encodings.rs",
+      "source_sha256": "32fc4a48259bec5ffd25599e6cf787fd7bd3cc513537a6061aa8fa4e9dc1d72e",
+      "selection": [
+        "scalar_memory",
+        "dpp_forms",
+        "vop3p"
+      ]
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/calls.rs",
+      "destination": "crates/nw-shader/src/cfg/calls.rs",
+      "source_sha256": "1269248e4bc656d616084fe16c9f44311da11a24eda6d89069ab5d14041266cb"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/dom.rs",
+      "destination": "crates/nw-shader/src/cfg/dom.rs",
+      "source_sha256": "fa63cc26ea6856b8c3185214c48c0474d46c0a8a6dde5da70142be8aeefe395c"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/graph.rs",
+      "destination": "crates/nw-shader/src/cfg/graph.rs",
+      "source_sha256": "fef404c4f60dd4dd52bcb26e197baf44cac082a84bd5772f693ea2b6bda29629"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/link.rs",
+      "destination": "crates/nw-shader/src/cfg/link.rs",
+      "source_sha256": "e5b174a795130654783aa8a46243365fd9701275592151e85db427c23cbeba13"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/mod.rs",
+      "destination": "crates/nw-shader/src/cfg/mod.rs",
+      "source_sha256": "6add47c1c1ba72db029395dc8dfdf4fe0b36157602178552104e6977e4e754f0"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/structurize.rs",
+      "destination": "crates/nw-shader/src/cfg/structurize.rs",
+      "source_sha256": "1edb571bfb88397b62bd6ddba4be5591cede0a5c3d0d84960b30e539d80ac5e6"
+    },
+    {
+      "source": "crates/ps5shader/src/cfg/structurize_tests.rs",
+      "destination": "crates/nw-shader/src/cfg/structurize_tests.rs",
+      "source_sha256": "b8a88c109ed172c3ef7dd5e2cf012c3563fb08fd2536fa35435d2c2cee72c578"
+    },
+    {
+      "source": "crates/ps5shader/src/disasm.rs",
+      "destination": "crates/nw-shader/src/disasm.rs",
+      "source_sha256": "dbe28a69e5babe50621a1ff0a73152d06b8b34cad30262a915232c223f913973"
+    },
+    {
+      "source": "crates/ps5shader/src/fxhash.rs",
+      "destination": "crates/nw-shader/src/fxhash.rs",
+      "source_sha256": "6929f99e85a77777c67787ae793d0545359af7f316768c21b6d8d5054ff146b0"
+    },
+    {
+      "source": "crates/ps5shader/src/inline_constants.rs",
+      "destination": "crates/nw-shader/src/inline_constants.rs",
+      "source_sha256": "827ab12a93e928decf6aed92d496410f8f9146d9040d067e3cdb6d26ee4b8cc1"
+    },
+    {
+      "source": "crates/ps5shader/src/interp/buffer.rs",
+      "destination": "crates/nw-shader/src/interp/buffer.rs",
+      "source_sha256": "d29febe446ee0140a23e72c180d0047fa3e25ef11a8905f919d3bc1eabfd4675"
+    },
+    {
+      "source": "crates/ps5shader/src/interp/eval.rs",
+      "destination": "crates/nw-shader/src/interp/eval.rs",
+      "source_sha256": "0f614ec5d7e1fc88330e254d151ca9645782493212f61bdadf70535f4a2ce14b"
+    },
+    {
+      "source": "crates/ps5shader/src/interp/mod.rs",
+      "destination": "crates/nw-shader/src/interp/mod.rs",
+      "source_sha256": "1f3ba6444e62d092e9137462814661c052564a691995c25997ff915826731d19"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/branch.rs",
+      "destination": "crates/nw-shader/src/ir/branch.rs",
+      "source_sha256": "92c877fc69a7f7933aed3df38a47037255342dad240e762946f0908738ae7990"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/cfg.rs",
+      "destination": "crates/nw-shader/src/ir/cfg.rs",
+      "source_sha256": "bdd33cd3f5fbe0b9dd572ee664c635808310136ed3483cf15789646ab8e205b2"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/exec_full.rs",
+      "destination": "crates/nw-shader/src/ir/exec_full.rs",
+      "source_sha256": "e3b3ae7095b156f51a834e0e7f17e86e661edff5aa593e2fac4fe40a1364720b"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/mod.rs",
+      "destination": "crates/nw-shader/src/ir/mod.rs",
+      "source_sha256": "3af7d2609acee40cd70ad128e3e647ccfdb803e6574a72c1e92118797edba582"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/movrel.rs",
+      "destination": "crates/nw-shader/src/ir/movrel.rs",
+      "source_sha256": "452aaf440256cbd6655619f3cee2a90d8b17330d112480d236d588981f5385cc"
+    },
+    {
+      "source": "crates/ps5shader/src/ir/wave64_half_mask.rs",
+      "destination": "crates/nw-shader/src/ir/wave64_half_mask.rs",
+      "source_sha256": "0b7d7be755f53ea211087116be6b27ac1ab7e4513dedfd9ee7ab5b4fe9e6c989"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/dce.rs",
+      "destination": "crates/nw-shader/src/opt/dce.rs",
+      "source_sha256": "fd3fc53dd22d37612254bb9373b224aa947729c1df8405eaf3da35a1243b4b88"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/denorm.rs",
+      "destination": "crates/nw-shader/src/opt/denorm.rs",
+      "source_sha256": "ef92cd09cbea0d3a55cb4df31e109f8c8f62063f27933b44273cc262fba170ce"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/exec_runs.rs",
+      "destination": "crates/nw-shader/src/opt/exec_runs.rs",
+      "source_sha256": "ab3289279ff6505545297a97b3711180b6d6959d39ec22813473e92c7f3802cc"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/fold.rs",
+      "destination": "crates/nw-shader/src/opt/fold.rs",
+      "source_sha256": "b12d980e6b12dfce0e34b2ddb776965f453803e5cafb734423662e69dfdd9ff2"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/lanes.rs",
+      "destination": "crates/nw-shader/src/opt/lanes.rs",
+      "source_sha256": "45fd3fdefc5fd4be2d9e1b8b3230d1bf261845f3a33f0516a6b126f41fbfa65e"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/mod.rs",
+      "destination": "crates/nw-shader/src/opt/mod.rs",
+      "source_sha256": "ccafb5e0613b86af0d48e273cd14792172061228a40f5af03067618de7a02511"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/rt_loops.rs",
+      "destination": "crates/nw-shader/src/opt/rt_loops.rs",
+      "source_sha256": "f85e3b138222b8331a045d06cda045409f777e97166e48b37d9b0ed13a323ff1"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/split_phis.rs",
+      "destination": "crates/nw-shader/src/opt/split_phis.rs",
+      "source_sha256": "cd682b225c738cd928cd879b512593534a927912b00409c194392e3ef498e346"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/uniform.rs",
+      "destination": "crates/nw-shader/src/opt/uniform.rs",
+      "source_sha256": "fa5b8828b9669d6bdc0adbb98ef2003449692bdf4b907359d875a0e457d0facb"
+    },
+    {
+      "source": "crates/ps5shader/src/opt/wave64_masks.rs",
+      "destination": "crates/nw-shader/src/opt/wave64_masks.rs",
+      "source_sha256": "8fc6f4a4b9ed000da222053fda8d5152f6997d3b2adbd3c6b2e4577b8e7e5bd2"
+    },
+    {
+      "source": "crates/ps5shader/src/program.rs",
+      "destination": "crates/nw-shader/src/program.rs",
+      "source_sha256": "c782821ac259bd2949323f69c995266ec318ba0ad14f1e5abb052f604f90920a"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/binding.rs",
+      "destination": "crates/nw-shader/src/resources/binding.rs",
+      "source_sha256": "f310293d212018b301775137123abdedba900d1bef9a4d6a88c11520af1fe688"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/branches.rs",
+      "destination": "crates/nw-shader/src/resources/branches.rs",
+      "source_sha256": "bfa4186c55fd3fbba503e8cf3d6421fc766b3e036be16f0a3b88bbea22b09b9e"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/builder.rs",
+      "destination": "crates/nw-shader/src/resources/builder.rs",
+      "source_sha256": "f6685222ce2cccebe0e5ffee319cbfcb62029707ec695df26600879563f5796f"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/cache.rs",
+      "destination": "crates/nw-shader/src/resources/cache.rs",
+      "source_sha256": "6ccf6062da5c8fee2ebe9c62e5ae374c816e93ed3c3832569a4d5f0a3bc8e3bf"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/candidates.rs",
+      "destination": "crates/nw-shader/src/resources/candidates.rs",
+      "source_sha256": "209ef5f6a293e9f485f43fb172641ad4be1491d95c941b8716070ba2d5ff4cf0"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/device_ranges.rs",
+      "destination": "crates/nw-shader/src/resources/device_ranges.rs",
+      "source_sha256": "436b292a86ccf3ed53deb9cd787180942b2c702c0f2bdb27119e737c5a8c8002"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/evaluator.rs",
+      "destination": "crates/nw-shader/src/resources/evaluator.rs",
+      "source_sha256": "d0a61937bcff9873d0da0efe53ad328d66ff9c27f2a6f3003d1b8aa7fa3616d6"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/format.rs",
+      "destination": "crates/nw-shader/src/resources/format.rs",
+      "source_sha256": "010e96f9d7c5c53c9077b0d7a83c74681f63c1bfdd40ab5d77558cf173632536"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/graph.rs",
+      "destination": "crates/nw-shader/src/resources/graph.rs",
+      "source_sha256": "d20bdd0ce3a5191fb9f6d413fb9f7ac91263bd43b030ad52f4e605c7c6372e9d"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/info.rs",
+      "destination": "crates/nw-shader/src/resources/info.rs",
+      "source_sha256": "e56505e0f4070c252406cfc6c047908001236d81d447f778fba9a938b07b4823"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/materialize.rs",
+      "destination": "crates/nw-shader/src/resources/materialize.rs",
+      "source_sha256": "69998824645782206c33669dcf34f9f1abf0e5f06718184fcab50d338bfe9843"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/memory.rs",
+      "destination": "crates/nw-shader/src/resources/memory.rs",
+      "source_sha256": "58692a5a33826875e6f490ffa79e1d29c11b2580db8d3c16cb492e1f0fe674b1"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/metadata.rs",
+      "destination": "crates/nw-shader/src/resources/metadata.rs",
+      "source_sha256": "b3db85f0ba383300966aacbd5fe25b2262fc0280bf0277b8dd0e8e9af4c6a5ae"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/mod.rs",
+      "destination": "crates/nw-shader/src/resources/mod.rs",
+      "source_sha256": "aa6a347ebaeb4a4fb2e6d9f35778f9bd31b8eaf93a331bfb641ec52ada9de349"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/pixel_inputs.rs",
+      "destination": "crates/nw-shader/src/resources/pixel_inputs.rs",
+      "source_sha256": "a90cd027540ff5654664c155c598163e3e25501ef7bf465e93431f73874587be"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/plan.rs",
+      "destination": "crates/nw-shader/src/resources/plan.rs",
+      "source_sha256": "787c1ce9690cf544bd8865924aff1dc2eb3bd1ecacdd2cf959ca5f8afab31e66"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/replay.rs",
+      "destination": "crates/nw-shader/src/resources/replay.rs",
+      "source_sha256": "1cdb0ad2a1554c0aa684ec8a137f34ba958d163cf32413aa83cee26b6557bc5d"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/request.rs",
+      "destination": "crates/nw-shader/src/resources/request.rs",
+      "source_sha256": "e77c774127905c75a68922ea09b9c99688ab0910252ce0e99ef228c352e845cd"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/selector.rs",
+      "destination": "crates/nw-shader/src/resources/selector.rs",
+      "source_sha256": "2749f46ad512d11f3bcf6161937f4bbf6e1f0c95ef6380745bb1f0f5b104891b"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/table_reads.rs",
+      "destination": "crates/nw-shader/src/resources/table_reads.rs",
+      "source_sha256": "cefe8e45efc515bd575d3ae424a0a1bf4b5a400f52b67e4cd095af83e716b5ee"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/tests/provenance.rs",
+      "destination": "crates/nw-shader/src/resources/tests/provenance.rs",
+      "source_sha256": "b89ef49eae79c92c4f7fa0991e800cc85d6ebc5b7b1ffcc749eb4cdac3fd7b6f"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/tests.rs",
+      "destination": "crates/nw-shader/src/resources/tests.rs",
+      "source_sha256": "687bc20830cc38a46ecaf4cff3937a99d8ff107a01380cacc592949a35ef3264"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/tracker.rs",
+      "destination": "crates/nw-shader/src/resources/tracker.rs",
+      "source_sha256": "3d58adccbc43ac868ea48348fe01c8085a414ec46ad9b3bd5d2668aa35fdebff"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/uses.rs",
+      "destination": "crates/nw-shader/src/resources/uses.rs",
+      "source_sha256": "fd0a94a456349db8a1c51bdfd2f97f0b8550a7f5cb277525501ec52f497b9a7c"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/validator.rs",
+      "destination": "crates/nw-shader/src/resources/validator.rs",
+      "source_sha256": "33ebddc22ece7252e70e4e080a625985631b69036303d091ea29ff6d235b77bf"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/value.rs",
+      "destination": "crates/nw-shader/src/resources/value.rs",
+      "source_sha256": "46f4fd0ea425d576ed86dcd084469760a4a78230e5c15d353f41d14bdb02f84d"
+    },
+    {
+      "source": "crates/ps5shader/src/resources/vertex_fetch.rs",
+      "destination": "crates/nw-shader/src/resources/vertex_fetch.rs",
+      "source_sha256": "763fb878311a34990c3bcec128b3a759ec8c73efa714de2437920f65addc9d63"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/build.rs",
+      "destination": "crates/nw-shader/src/ssa/build.rs",
+      "source_sha256": "7a7b768b708d6ddf366e2588a8d575057bb8c3752968d40baf6b9610ae54745b"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/func.rs",
+      "destination": "crates/nw-shader/src/ssa/func.rs",
+      "source_sha256": "7ee39f2f7ee73ab55c26f379d3c19800c9ceb200fcbcf1b7d7f9134ee343f5aa"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/mod.rs",
+      "destination": "crates/nw-shader/src/ssa/mod.rs",
+      "source_sha256": "e5b97ece08ac070b04a8f4395f8fe6c647e1796beb2c7fac35bbd39ac25589fa"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/op.rs",
+      "destination": "crates/nw-shader/src/ssa/op.rs",
+      "source_sha256": "e8ccd0782bcc32555103929eb7070014aa5c3590f5730987c9ac64f4697e2672"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/print.rs",
+      "destination": "crates/nw-shader/src/ssa/print.rs",
+      "source_sha256": "1061ddd817cc6313a6c9e8a80cb6fefe665617e89966fcdabf15b898d5471a46"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/types.rs",
+      "destination": "crates/nw-shader/src/ssa/types.rs",
+      "source_sha256": "fdae90a519ee23c22a62bf5ab23751f1ccb8082ffd98abdfdd94f3b9825a8230"
+    },
+    {
+      "source": "crates/ps5shader/src/ssa/verify.rs",
+      "destination": "crates/nw-shader/src/ssa/verify.rs",
+      "source_sha256": "c3587c6748159ee91cb34f2cd9d6c9e9c50084c9dab04ee32d4a1585077288b5"
+    },
+    {
+      "source": "crates/ps5shader/src/testing.rs",
+      "destination": "crates/nw-shader/src/testing.rs",
+      "source_sha256": "69da45cc402a69277a6650ef6f870f6e18d6a04fdada192555c83d1592096143"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/bind.rs",
+      "destination": "crates/nw-shader/src/translate/bind.rs",
+      "source_sha256": "5e19d74c3dad641dacda5012b961b9d2c902ce5a1ba4f8dfc3655267905d2046"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/extra.rs",
+      "destination": "crates/nw-shader/src/translate/extra.rs",
+      "source_sha256": "5c2e43b0ef40f0b999a1c7da7e1457319867c0c8d233b8f150c7a63b33ad985e"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/float.rs",
+      "destination": "crates/nw-shader/src/translate/float.rs",
+      "source_sha256": "a85b8afbef84ee884ac5d95277158db2340a7c8042bdc8ee18d7f2ba0537fcd8"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/memory.rs",
+      "destination": "crates/nw-shader/src/translate/memory.rs",
+      "source_sha256": "60129e72f4566ed6aeb494bd41ae7d47b8040eac692ab0f379a69c83f6623413"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/mod.rs",
+      "destination": "crates/nw-shader/src/translate/mod.rs",
+      "source_sha256": "0944f96be96092a89db0e627364bf1e7ef745e30f0f3e14cf50c0cabf7f1de43"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/operand.rs",
+      "destination": "crates/nw-shader/src/translate/operand.rs",
+      "source_sha256": "19f593861cff9335561ccbeb1084cf9fa7907519f2d9e5959e16350a67b0dcf8"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/rounding.rs",
+      "destination": "crates/nw-shader/src/translate/rounding.rs",
+      "source_sha256": "1bf74d58101900b8a75c95299c75835477fb6459c3aa45aff7b5a29266f0c2ee"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/scalar.rs",
+      "destination": "crates/nw-shader/src/translate/scalar.rs",
+      "source_sha256": "7c7489a8f0fc72834fa190ecac828bdddec9b3fb0da399040cea346ba85110fc"
+    },
+    {
+      "source": "crates/ps5shader/src/translate/vector.rs",
+      "destination": "crates/nw-shader/src/translate/vector.rs",
+      "source_sha256": "7a9807a1b509243a6e82dc672c9357cbc6515021753b0c4202047de2935954f1"
+    },
+    {
+      "source": "crates/ps5shader/tests/semantics_basic.rs",
+      "destination": "crates/nw-shader/tests/semantics_basic.rs",
+      "source_sha256": "4dfdb30fb367b6670fa93541a974c98dcf3c2d3fc7046dce659735e54f235e89"
+    },
+    {
+      "source": "crates/ps5shader/tests/control_flow_loop_selection.rs",
+      "destination": "crates/nw-shader/tests/control_flow_loop_selection.rs",
+      "source_sha256": "7e8c2559f8c997e3b9f0abf070ae2b4cabe6c41a9c9898ae1a7afe75d9973a51"
+    },
+    {
+      "source": "crates/ps5shader/tests/opt_passes.rs",
+      "destination": "crates/nw-shader/tests/opt_passes.rs",
+      "source_sha256": "ec5d215f606bbd5d0389d4a52ca52157177b21c45729eee21dd3d8955411eeb6"
+    },
+    {
+      "source": "crates/ps5shader/tests/shader_mode_registers.rs",
+      "destination": "crates/nw-shader/tests/shader_mode_registers.rs",
+      "source_sha256": "4acc580c595d89a4be7443b036e3e84e75deb72aca19c3c711d84145e8ea41bc"
+    },
+    {
+      "source": "crates/ps5shader/tests/setpc_dword_table.rs",
+      "destination": "crates/nw-shader/tests/setpc_dword_table.rs",
+      "source_sha256": "1e6e518c68e0351f6209e43eb2bf50b336796700df7a4b8aca7c1118c28449c4"
+    },
+    {
+      "source": "crates/ps5shader/tests/exec_runs.rs",
+      "destination": "crates/nw-shader/tests/exec_runs.rs",
+      "source_sha256": "de1a5454d2ce7ab060f01f7db79a07659ae8b6feb43dd3f27ed70131c8b6815a"
+    }
+  ],
+  "license_source_sha256": "00ef63062e2e05671b88dd18aad65044dccdb9660e3b76209bc41cfe714ff343",
+  "modifications": [
+    "Subset extraction; no runtime, binaries or captured corpus imported.",
+    "Crate-private unchecked decoder constructor and private PM4 masking builder.",
+    "Checked instruction next_pc, Rust 2024 lint fixes, rustfmt and dated notices.",
+    "Selected synthetic tests adapted to nw_shader; strict public boundary and CLI are new code.",
+    "Import the pure shader library and six handwritten semantics suites; adapt code/descriptor reads to bounded canonical-memory snapshots; harden decoding bounds and extended CFG budgets; retain interpreter as a synthetic oracle only. Rename environment variables, apply Rust 2024 lint/format adaptations and preserve source notices."
+  ],
+  "dependencies": [
+    {
+      "name": "smallvec",
+      "version": "1.16.6",
+      "selected_license": "MIT",
+      "license_file": "LICENSES/smallvec-1.16.6-MIT.txt",
+      "license_sha256": "0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9",
+      "registry_checksum": "see Cargo.lock"
+    }
+  ]
+}
