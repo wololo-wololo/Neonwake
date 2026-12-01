@@ -1,0 +1,16 @@
+[package]
+name = "nw-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Used under MIT; see docs/DEPENDENCIES.md. `loaded` finds Vulkan at run time,
+# so building does not need the Vulkan SDK.
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
+
+[lints]
+workspace = true

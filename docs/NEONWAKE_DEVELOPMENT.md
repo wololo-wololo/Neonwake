@@ -27,8 +27,13 @@ cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
 
 See [replay fixtures](REPLAY_FIXTURES.md) for the fixture format, report and exit codes.
 
-These commands apply once the Rust reset is in the checked-out revision. The initial
-workspace has no external dependencies. Commit `Cargo.lock`; add exact dependency
+`neonwake vulkan-info` lists each Vulkan device's features, limits, subgroup properties
+and selected formats as JSON. It creates no logical device and runs no GPU work. Exit
+code 0 means at least one device meets the proposed base profile. Exit code 3 means
+none does, or Vulkan is unavailable. Neither result is evidence of title compatibility.
+
+These commands apply once the Rust reset is in the checked-out revision. External
+dependencies and their licences are listed in [dependencies](DEPENDENCIES.md). Commit `Cargo.lock`; add exact dependency
 versions and their license/provenance records with each implementation PR. Crate names
 in the design are boundaries, not instructions to create empty packages in advance.
 
