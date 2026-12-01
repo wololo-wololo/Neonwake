@@ -1,0 +1,13 @@
+[package]
+name = "nw-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nw-memory = { path = "../nw-memory" }
+
+[lints]
+workspace = true
