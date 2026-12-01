@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod fixture;
+pub mod json;
 mod memory;
 mod replay;
 mod report;

@@ -1,0 +1,876 @@
+//! Validated offscreen checks with host-authored work and exact expected bytes.
+//! They do not test guest shader translation.
+
+use std::io::Cursor;
+
+use ash::vk;
+
+use crate::gpu::{Buffer, Gpu, Object};
+use crate::{Context, Error, Profile};
+
+const WORDS: u32 = 16 << 10;
+/// Must match `local_size_x` in `sentinel.comp`.
+const GROUP_WORDS: u32 = 64;
+/// Width and height of the triangle's target, as `triangle.vert` expects.
+const EXTENT: u32 = 64;
+const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+const COPY_READ: Access = (Stage::COPY, AccessFlags::TRANSFER_READ);
+const COPY_WRITE: Access = (Stage::COPY, AccessFlags::TRANSFER_WRITE);
+const HOST_READ: Access = (Stage::HOST, AccessFlags::HOST_READ);
+const COLOR_WRITE: Access = (
+    Stage::COLOR_ATTACHMENT_OUTPUT,
+    AccessFlags::COLOR_ATTACHMENT_WRITE,
+);
+const SHADER_WRITE: Access = (Stage::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_WRITE);
+
+use vk::AccessFlags2 as AccessFlags;
+use vk::BufferUsageFlags as Usage;
+use vk::MemoryPropertyFlags as Memory;
+use vk::PipelineStageFlags2 as Stage;
+type Access = (Stage, AccessFlags);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Check {
+    Copy,
+    Compute,
+    Triangle,
+}
+
+impl Check {
+    const ALL: [Self; 3] = [Self::Copy, Self::Compute, Self::Triangle];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copy => "buffer-round-trip",
+            Self::Compute => "compute-sentinel",
+            Self::Triangle => "offscreen-triangle",
+        }
+    }
+
+    /// Exact output, worked out on the CPU. It is never empty.
+    fn expected(self) -> Vec<u8> {
+        match self {
+            Self::Copy => input_words().flat_map(u32::to_le_bytes).collect(),
+            Self::Compute => (0..)
+                .zip(input_words())
+                .map(|(i, word)| word.wrapping_mul(3).wrapping_add(i) ^ 0xa5a5_a5a5)
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            Self::Triangle => (0..EXTENT)
+                .flat_map(|y| (0..EXTENT).map(move |x| x + 2 * y <= 62))
+                .flat_map(|covered| match covered {
+                    true => [0xff, 0x00, 0x33, 0x99],
+                    false => [0x00, 0x00, 0x00, 0xff],
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A recording with one known hazard, used to prove that validation works. It
+/// is never submitted. Every other dependency is kept, so that only the named
+/// hazard can be reported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Probe {
+    CopyToCopy,
+    CopyToShader,
+    ShaderToCopy,
+}
+
+impl Probe {
+    const ALL: [Self; 3] = [Self::CopyToCopy, Self::CopyToShader, Self::ShaderToCopy];
+
+    fn check(self) -> Check {
+        match self {
+            Self::CopyToCopy => Check::Copy,
+            Self::CopyToShader | Self::ShaderToCopy => Check::Compute,
+        }
+    }
+
+    fn hazard(self) -> &'static str {
+        match self {
+            Self::CopyToShader => "SYNC-HAZARD-WRITE-AFTER-WRITE",
+            Self::CopyToCopy | Self::ShaderToCopy => "SYNC-HAZARD-READ-AFTER-WRITE",
+        }
+    }
+
+    /// Fails unless validation reported this hazard. Other messages can come
+    /// from a real bug in the shared recording code. They don't mean that
+    /// validation is broken, so the real check must run and report that bug.
+    fn verify(self, result: &CheckResult) -> Result<(), Error> {
+        let detected = result.messages.iter().any(|id| id == self.hazard());
+        match result.result {
+            Err(Error::Validation) if detected => Ok(()),
+            Err(Error::Validation) | Ok(_) => Err(Error::ValidationUnavailable),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// A non-repeating pattern, so that shifted or partial copies fail.
+fn input_words() -> impl Iterator<Item = u32> {
+    (0..WORDS).map(|word| word.wrapping_mul(0x9e37_79b1))
+}
+
+/// Result of one check on one device.
+#[derive(Debug)]
+pub struct CheckResult {
+    pub name: &'static str,
+    pub profile: Profile,
+    /// Whether the bytes matched, or why the check did not complete.
+    pub result: Result<bool, Error>,
+    /// IDs of validation warnings and errors, including any from teardown.
+    pub messages: Vec<String>,
+}
+
+impl CheckResult {
+    pub fn passed(&self) -> bool {
+        self.result == Ok(true) && self.messages.is_empty()
+    }
+}
+
+/// Returns the only pipeline from a creation call that requested one.
+fn single(
+    result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+) -> Result<vk::Pipeline, Error> {
+    // With one pipeline requested, a failure creates none, so nothing leaks.
+    Ok(result.map_err(|(_, error)| error)?[0])
+}
+
+/// # Safety
+///
+/// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 and only
+/// uses capabilities that every Vulkan device supports.
+///
+/// If this succeeds, the module is live until `gpu` is dropped.
+unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
+    let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(|_| Error::InvalidShader)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(&code);
+    // SAFETY: `vkCreateShaderModule` needs a live device and valid, supported,
+    // aligned SPIR-V. `Gpu::device` and the precondition give the first two,
+    // and `read_spv` returns aligned words.
+    let module = unsafe { gpu.device().create_shader_module(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `module` is.
+    unsafe { gpu.own(Object::Shader(module)) };
+    Ok(module)
+}
+
+/// # Safety
+///
+/// The caller must ensure that each set layout is a live child of this device
+/// that `gpu` owns.
+///
+/// If this succeeds, the layout is live until `gpu` is dropped.
+unsafe fn pipeline_layout(
+    gpu: &mut Gpu,
+    sets: &[vk::DescriptorSetLayout],
+) -> Result<vk::PipelineLayout, Error> {
+    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(sets);
+    // SAFETY: `vkCreatePipelineLayout` needs a live device and live set
+    // layouts, given by `Gpu::device` and the precondition. Each caller passes
+    // at most one set, which is always within limits.
+    let layout = unsafe { gpu.device().create_pipeline_layout(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
+    // `layout` is new, and the precondition covers the set layouts.
+    unsafe { gpu.own(Object::PipelineLayout(layout)) };
+    Ok(layout)
+}
+
+/// Records a dispatch that transforms each word of `words` in place.
+///
+/// # Safety
+///
+/// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
+/// is recording outside rendering. `words` must be a buffer of `gpu` with
+/// storage usage and exactly `WORDS * 4` bytes. Earlier commands must have
+/// initialized it, and must be synchronized with both compute shader storage
+/// reads and writes, unless the commands are never submitted.
+unsafe fn record_compute(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    words: Buffer,
+) -> Result<(), Error> {
+    let kind = vk::DescriptorType::STORAGE_BUFFER;
+    let bindings = [vk::DescriptorSetLayoutBinding::default()
+        .descriptor_type(kind)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
+    // bindings. One storage buffer is always within limits.
+    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
+    unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    let set_layouts = [set_layout];
+    // SAFETY: `gpu` owns the live `set_layout`.
+    let layout = unsafe { pipeline_layout(gpu, &set_layouts) }?;
+
+    let sizes = [vk::DescriptorPoolSize {
+        ty: kind,
+        descriptor_count: 1,
+    }];
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&sizes);
+    // SAFETY: `vkCreateDescriptorPool` needs a live device and non-zero counts,
+    // which are set above.
+    let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
+    unsafe { gpu.own(Object::DescriptorPool(pool)) };
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&set_layouts);
+    // SAFETY: `vkAllocateDescriptorSets` needs a live pool with enough space,
+    // exclusive access to it, and live layouts. The pool is new, local and big
+    // enough for this one set, and the layout is live. The pool frees the set.
+    let sets = unsafe { gpu.device().allocate_descriptor_sets(&info) }?;
+    let buffers = [vk::DescriptorBufferInfo::default()
+        .buffer(words.handle)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [vk::WriteDescriptorSet::default()
+        .dst_set(sets[0])
+        .descriptor_type(kind)
+        .buffer_info(&buffers)];
+    // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use, a
+    // matching binding, and a live, bound buffer with the right usage and a
+    // valid range. The set is new, binding 0 matches, and the preconditions
+    // cover `words`. Its 64 KiB at offset 0 are always within limits.
+    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+
+    // SAFETY: `sentinel.comp` was compiled for Vulkan 1.3, passed `spirv-val`
+    // and only uses the basic `Shader` capability.
+    let module = unsafe { shader(gpu, include_bytes!("../shaders/sentinel.comp.spv")) }?;
+    let infos = [vk::ComputePipelineCreateInfo::default()
+        .layout(layout)
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main"),
+        )];
+    // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
+    // entry point, a layout that matches the shader, and a workgroup within
+    // limits. The shader defines `main` and one storage buffer at set 0, binding
+    // 0, as above. Its 64 invocations are always allowed.
+    let pipeline = single(unsafe {
+        gpu.device()
+            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
+    })?;
+    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
+    // `pipeline` is new, and `gpu` owns its layout and module.
+    unsafe { gpu.own(Object::Pipeline(pipeline)) };
+
+    let bind_point = vk::PipelineBindPoint::COMPUTE;
+    let device = gpu.device();
+    // SAFETY:
+    // 1. `vkCmdBindPipeline` and 2. `vkCmdBindDescriptorSets` need a recording
+    //    command buffer with compute support, and live, compatible objects. The
+    //    preconditions and `begin` give the first, and the objects above share
+    //    one layout.
+    // 3. `vkCmdDispatch` also needs all resources bound, group counts within
+    //    limits, and no out-of-bounds access. Everything was bound above, 256
+    //    groups are always allowed, and 256 * 64 invocations each use one of
+    //    the `WORDS` words.
+    // All three need exclusive access to the command pool, which `&mut Gpu`
+    // gives. The precondition on earlier commands prevents a data hazard.
+    unsafe {
+        device.cmd_bind_pipeline(commands, bind_point, pipeline);
+        device.cmd_bind_descriptor_sets(commands, bind_point, layout, 0, &sets, &[]);
+        device.cmd_dispatch(commands, WORDS / GROUP_WORDS, 1, 1);
+    }
+    Ok(())
+}
+
+/// Creates the pipeline that draws the triangle.
+///
+/// # Safety
+///
+/// The caller must only use the pipeline with dynamic rendering to one
+/// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
+///
+/// If this succeeds, the pipeline is live until `gpu` is dropped.
+unsafe fn triangle_pipeline(gpu: &mut Gpu) -> Result<vk::Pipeline, Error> {
+    // SAFETY: no set layouts are passed.
+    let layout = unsafe { pipeline_layout(gpu, &[]) }?;
+    // SAFETY: both shaders were compiled for Vulkan 1.3, passed `spirv-val` and
+    // only use the basic `Shader` capability.
+    let (vertex, fragment) = unsafe {
+        (
+            shader(gpu, include_bytes!("../shaders/triangle.vert.spv"))?,
+            shader(gpu, include_bytes!("../shaders/triangle.frag.spv"))?,
+        )
+    };
+    let stage = |stage, module| {
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(stage)
+            .module(module)
+            .name(c"main")
+    };
+    let stages = [
+        stage(vk::ShaderStageFlags::VERTEX, vertex),
+        stage(vk::ShaderStageFlags::FRAGMENT, fragment),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewports = [vk::Viewport {
+        width: EXTENT as f32,
+        height: EXTENT as f32,
+        max_depth: 1.0,
+        ..Default::default()
+    }];
+    let scissors = [area()];
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(&viewports)
+        .scissors(&scissors);
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let formats = [FORMAT];
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let infos = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&rasterization)
+        .multisample_state(&multisample)
+        .color_blend_state(&blend)
+        .layout(layout)
+        .push_next(&mut rendering)];
+    // SAFETY: `vkCreateGraphicsPipelines` needs live objects, existing entry
+    // points with matching interfaces, complete state within limits, and
+    // `dynamicRendering`, as there is no render pass. Both shaders define
+    // `main`, have no vertex inputs or resources, and the only fragment output
+    // matches the attachment. The state needs no optional feature, color
+    // attachment support for `FORMAT` is mandatory, and `Gpu::device` gives the
+    // feature. All borrowed state outlives the call.
+    let pipeline = single(unsafe {
+        gpu.device()
+            .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
+    })?;
+    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
+    // `pipeline` is new, and `gpu` owns its layout and modules.
+    unsafe { gpu.own(Object::Pipeline(pipeline)) };
+    Ok(pipeline)
+}
+
+fn area() -> vk::Rect2D {
+    vk::Rect2D::default().extent(vk::Extent2D {
+        width: EXTENT,
+        height: EXTENT,
+    })
+}
+
+/// Creates the triangle's render target and a view of it.
+///
+/// # Safety-usable invariant
+///
+/// The image is a new single-sampled `FORMAT` image of `EXTENT` by `EXTENT`
+/// pixels, with color-attachment and transfer-source usage, bound memory and
+/// the `UNDEFINED` layout. Both handles are live until `gpu` is dropped.
+fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(FORMAT)
+        .extent(vk::Extent3D {
+            width: EXTENT,
+            height: EXTENT,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+    // SAFETY: `vkCreateImage` needs a live device and a supported format, usage
+    // and size. Vulkan requires `FORMAT` to support these uses with optimal
+    // tiling, and 64x64 is always within limits. The defaults are exclusive
+    // sharing and the `UNDEFINED` layout.
+    let image = unsafe { gpu.device().create_image(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `image` is.
+    unsafe { gpu.own(Object::Image(image)) };
+    // SAFETY: `vkGetImageMemoryRequirements` needs a live image of this device.
+    let needs = unsafe { gpu.device().get_image_memory_requirements(image) };
+    // SAFETY: `needs` came from an image of this device.
+    let memory = unsafe { gpu.allocate(needs, Memory::DEVICE_LOCAL) }?;
+    // SAFETY: `vkBindImageMemory` needs an unbound image and memory of an
+    // allowed type, with enough space at an aligned offset. Both handles are
+    // new, `allocate` guarantees the type and size, and 0 is aligned.
+    unsafe { gpu.device().bind_image_memory(image, memory, 0) }?;
+
+    let info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(FORMAT)
+        .subresource_range(color_range());
+    // SAFETY: `vkCreateImageView` needs a live, bound image with a compatible
+    // usage, type, format and range. All of them match the image created above.
+    let view = unsafe { gpu.device().create_image_view(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
+    // `view` is new, and `gpu` owns its image.
+    unsafe { gpu.own(Object::View(view)) };
+    Ok((image, view))
+}
+
+fn color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+
+/// Records the triangle and a copy of its pixels to `readback`.
+///
+/// # Safety
+///
+/// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
+/// is recording outside rendering. `readback` must be an unused buffer of `gpu`
+/// with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+unsafe fn record_triangle(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    readback: Buffer,
+) -> Result<(), Error> {
+    use vk::ImageLayout as Layout;
+
+    // SAFETY: the pipeline is only used below, with the attachment it requires.
+    let pipeline = unsafe { triangle_pipeline(gpu) }?;
+    let (image, view) = target(gpu)?;
+    let transition = |source: Access, target: Access, old, new| {
+        [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(source.0)
+            .src_access_mask(source.1)
+            .dst_stage_mask(target.0)
+            .dst_access_mask(target.1)
+            .old_layout(old)
+            .new_layout(new)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(color_range())]
+    };
+    let to_color = transition(
+        (Stage::NONE, AccessFlags::NONE),
+        COLOR_WRITE,
+        Layout::UNDEFINED,
+        Layout::COLOR_ATTACHMENT_OPTIMAL,
+    );
+    let to_copy = transition(
+        COLOR_WRITE,
+        COPY_READ,
+        Layout::COLOR_ATTACHMENT_OPTIMAL,
+        Layout::TRANSFER_SRC_OPTIMAL,
+    );
+    let to_color = vk::DependencyInfo::default().image_memory_barriers(&to_color);
+    let to_copy = vk::DependencyInfo::default().image_memory_barriers(&to_copy);
+    let attachments = [vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        })];
+    let rendering = vk::RenderingInfo::default()
+        .render_area(area())
+        .layer_count(1)
+        .color_attachments(&attachments);
+    let regions = [vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width: EXTENT,
+            height: EXTENT,
+            depth: 1,
+        })];
+
+    let device = gpu.device();
+    // SAFETY: every command needs a recording command buffer whose queue family
+    // supports it, given by the preconditions and `begin`, and exclusive access
+    // to the command pool, given by `&mut Gpu`. Borrowed data outlives its call.
+    // 1. The first barrier needs `synchronization2` and the image's current
+    //    layout. `Gpu::device` gives the feature, and `target` says the layout
+    //    is `UNDEFINED`.
+    // 2. Rendering needs `dynamicRendering` and an attachment that matches its
+    //    layout, usage and area. These come from `Gpu::device`, the first
+    //    barrier and `target`.
+    // 3. The draw needs a matching pipeline with all its state set. Its formats
+    //    and sample count match, all its state is static, and it uses no vertex
+    //    buffers or descriptors. Rendering then ends in the same buffer.
+    // 4. The second barrier is recorded outside rendering, starts from the
+    //    layout set by the first, and makes the color writes visible to copies.
+    // 5. The copy needs matching layout, usage and ranges. The second barrier
+    //    and `target` cover the image. `readback` is big enough for tightly
+    //    packed 4-byte pixels, and nothing else uses it.
+    unsafe {
+        device.cmd_pipeline_barrier2(commands, &to_color);
+        device.cmd_begin_rendering(commands, &rendering);
+        device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        device.cmd_draw(commands, 3, 1, 0, 0);
+        device.cmd_end_rendering(commands);
+        device.cmd_pipeline_barrier2(commands, &to_copy);
+        device.cmd_copy_image_to_buffer(
+            commands,
+            image,
+            Layout::TRANSFER_SRC_OPTIMAL,
+            readback.handle,
+            &regions,
+        );
+    }
+    Ok(())
+}
+
+/// Records upload -> local -> readback, with a dispatch on the local buffer if
+/// `compute` is set. `probe` leaves its one hazard unprotected.
+///
+/// # Safety
+///
+/// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
+/// is recording outside rendering. `readback` must be an unused buffer of `gpu`
+/// with `TRANSFER_DST` usage and exactly `WORDS * 4` bytes. Nothing may have
+/// been submitted on `gpu`, and the commands must never be submitted if
+/// `probe` is set.
+unsafe fn record_words(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    readback: Buffer,
+    compute: bool,
+    probe: Option<Probe>,
+) -> Result<(), Error> {
+    let input: Vec<u8> = input_words().flat_map(u32::to_le_bytes).collect();
+    // SAFETY: `input` has `WORDS * 4` bytes, which is not zero, and both usages
+    // are non-empty sets of transfer and storage flags.
+    let (upload, local) = unsafe {
+        (
+            gpu.buffer(input.len(), Usage::TRANSFER_SRC, Memory::HOST_VISIBLE)?,
+            gpu.buffer(
+                input.len(),
+                Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::STORAGE_BUFFER,
+                Memory::DEVICE_LOCAL,
+            )?,
+        )
+    };
+    // SAFETY: `upload` is a new, unmapped, host-visible buffer of `gpu` with
+    // `input.len()` bytes, and nothing has been submitted.
+    unsafe { gpu.upload(upload, &input) }?;
+
+    let region = [vk::BufferCopy::default().size(input.len() as u64)];
+    // SAFETY: `vkCmdCopyBuffer` needs a recording command buffer that supports
+    // transfers, exclusive access to its pool, live and bound buffers with
+    // matching usage, and non-empty ranges inside both. The preconditions,
+    // `begin` and `&mut Gpu` give the first two. `buffer` gives the rest, as
+    // these are two separate buffers of `input.len()` bytes.
+    unsafe {
+        gpu.device()
+            .cmd_copy_buffer(commands, upload.handle, local.handle, &region)
+    };
+    // The shader updates each word in place, so it reads and writes storage.
+    let shader = (
+        Stage::COMPUTE_SHADER,
+        AccessFlags::SHADER_STORAGE_READ | AccessFlags::SHADER_STORAGE_WRITE,
+    );
+    let next = match probe {
+        None if compute => Some(shader),
+        None | Some(Probe::CopyToShader) => Some(COPY_READ),
+        Some(Probe::CopyToCopy) => None,
+        // Also cover the final copy, so only its hazard with the shader is left.
+        Some(Probe::ShaderToCopy) => Some((shader.0 | COPY_READ.0, shader.1 | COPY_READ.1)),
+    };
+    if let Some(next) = next {
+        // SAFETY: `Gpu::barrier` needs a recording command buffer and valid
+        // stage and access pairs. The preconditions give the first, and copy
+        // and compute stages with these accesses are always available.
+        unsafe { gpu.barrier(commands, COPY_WRITE, next) };
+    }
+    if compute {
+        // SAFETY: `local` is a storage buffer of `gpu` with `WORDS * 4` bytes.
+        // The copy initialized it. Without a probe, the barrier synchronizes
+        // that copy with the shader's storage reads and writes. With one, the
+        // commands are never submitted, by the precondition.
+        unsafe { record_compute(gpu, commands, local) }?;
+        if probe != Some(Probe::ShaderToCopy) {
+            // SAFETY: as for the first barrier.
+            unsafe { gpu.barrier(commands, SHADER_WRITE, COPY_READ) };
+        }
+    }
+    // SAFETY: as for the first copy. `readback` is a separate buffer with the
+    // right usage and size, by the preconditions. The last barrier made `local`
+    // visible to this copy, except in a recording that is never submitted.
+    unsafe {
+        gpu.device()
+            .cmd_copy_buffer(commands, local.handle, readback.handle, &region)
+    };
+    Ok(())
+}
+
+/// Runs `check` and returns the `size` bytes it read back.
+///
+/// # Safety
+///
+/// The caller must ensure that the arguments meet the requirements of
+/// [`Gpu::new`] and that `size` is the length of `check.expected()`.
+unsafe fn run(
+    context: Context,
+    physical: vk::PhysicalDevice,
+    family: u32,
+    check: Check,
+    size: usize,
+    probe: Option<Probe>,
+) -> Result<Vec<u8>, Error> {
+    let messages = context.messages();
+    // SAFETY: this function's preconditions include those of `Gpu::new`.
+    let mut gpu = unsafe { Gpu::new(context, physical, family) }?;
+    // SAFETY: expected output is never empty, so `size` is not zero, and the
+    // usage is one transfer flag.
+    let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;
+    let commands = gpu.begin()?;
+    let compute = check == Check::Compute;
+    // SAFETY: `commands` is recording outside rendering, by `begin`. `readback`
+    // is new, with the required usage. By the precondition, its size is
+    // `EXTENT * EXTENT * 4` for the triangle and `WORDS * 4` otherwise. Nothing
+    // has been submitted, and nothing will be if `probe` is set.
+    unsafe {
+        match check {
+            Check::Triangle => record_triangle(&mut gpu, commands, readback)?,
+            _ => record_words(&mut gpu, commands, readback, compute, probe)?,
+        }
+    }
+    // SAFETY: `commands` is still recording, outside rendering. Copy and host
+    // stages with these accesses are always available.
+    unsafe { gpu.barrier(commands, COPY_WRITE, HOST_READ) };
+    // SAFETY: `vkEndCommandBuffer` needs a recording command buffer outside
+    // rendering and queries, and exclusive access to its pool. The first is as
+    // above, no queries are used, and `gpu` is a local that is not shared.
+    unsafe { gpu.device().end_command_buffer(commands) }?;
+    // Never submit a recording with a known hazard or a validation message.
+    if probe.is_some() || !messages.is_empty() {
+        return Err(Error::Validation);
+    }
+    // SAFETY: recording ended without errors, so `commands` is executable. It
+    // came from `gpu` and has not been submitted. The recording functions add
+    // every barrier when `probe` is `None`, as it is here, and submission makes the
+    // earlier host write visible. `gpu` owns every object used, and this is its
+    // first submission.
+    unsafe { gpu.submit(commands) }?;
+    // SAFETY: `readback` is an unmapped, host-visible buffer of `gpu`. The
+    // completed copy wrote all `size` bytes, the last barrier made them
+    // available to the host, and nothing is pending.
+    unsafe { gpu.download(readback) }
+}
+
+fn check_device(
+    index: usize,
+    check: Check,
+    probe: Option<Probe>,
+) -> Result<Option<CheckResult>, Error> {
+    let context = Context::new(true)?;
+    let Some(&physical) = context.devices()?.get(index) else {
+        return Ok(None);
+    };
+    let messages = context.messages();
+    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
+    // invariant of `devices`.
+    let profile = unsafe { context.profile(physical) };
+    // SAFETY: as above.
+    let family = unsafe { context.graphics_compute_family(physical) };
+    let result = match family {
+        Some(family) if profile.is_supported() => {
+            let expected = check.expected();
+            // SAFETY: `physical` was enumerated from `context`. A supported
+            // profile means Vulkan 1.3 with `synchronization2` and
+            // `dynamicRendering`, and `family` came from this device's graphics
+            // and compute families. The size is `expected.len()`.
+            unsafe { run(context, physical, family, check, expected.len(), probe) }
+                .map(|output| output == expected)
+        }
+        _ => Err(Error::UnsupportedDevice),
+    };
+    Ok(Some(CheckResult {
+        name: check.name(),
+        profile,
+        result,
+        // Read last, so that messages from teardown are included.
+        messages: messages.take(),
+    }))
+}
+
+/// Runs `check` on every device, each with its own instance. Results completed
+/// before an error stay in `results`.
+fn check_all(
+    check: Check,
+    probe: Option<Probe>,
+    results: &mut Vec<CheckResult>,
+) -> Result<(), Error> {
+    for index in 0.. {
+        match check_device(index, check, probe)? {
+            Some(result) => results.push(result),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Proves on every supported device that validation reports each known hazard.
+/// External settings can turn validation off, which would look like a clean run.
+fn prove_validation() -> Result<(), Error> {
+    for probe in Probe::ALL {
+        let mut results = Vec::new();
+        check_all(probe.check(), Some(probe), &mut results)?;
+        results
+            .iter()
+            .filter(|result| result.profile.is_supported())
+            .try_for_each(|result| probe.verify(result))?;
+    }
+    Ok(())
+}
+
+fn run_checks(results: &mut Vec<CheckResult>) -> Result<(), Error> {
+    prove_validation()?;
+    Check::ALL
+        .into_iter()
+        .try_for_each(|check| check_all(check, None, results))
+}
+
+/// Every completed result, plus the error that stopped the run early, if any.
+#[derive(Debug)]
+pub struct CheckRun {
+    pub results: Vec<CheckResult>,
+    pub error: Option<Error>,
+}
+
+impl CheckRun {
+    /// `Some(false)` if any supported device failed, even if the run stopped
+    /// early. `None` if it is untested: it stopped early without a failure, or
+    /// no device is supported. `Some(true)` only if every check passed.
+    pub fn passed(&self) -> Option<bool> {
+        let mut supported = self
+            .results
+            .iter()
+            .filter(|result| result.profile.is_supported())
+            .peekable();
+        let untested = self.error.is_some() || supported.peek().is_none();
+        if supported.any(|result| !result.passed()) {
+            Some(false)
+        } else if untested {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+
+/// Proves that validation works, then runs every check on every device. Each
+/// run gets its own instance, so its messages are separate and include teardown.
+pub fn check_devices() -> CheckRun {
+    let mut results = Vec::new();
+    let error = run_checks(&mut results).err();
+    CheckRun { results, error }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_outputs_match_hand_calculated_values() {
+        let compute = Check::Compute.expected();
+        assert_eq!(compute.len(), WORDS as usize * 4);
+        // Word 0: 0 ^ 0xa5a5a5a5. Word 1: (0x9e3779b1 * 3 + 1) ^ 0xa5a5a5a5,
+        // where the sum wraps to 0xdaa66d14.
+        assert_eq!(compute[..4], 0xa5a5_a5a5_u32.to_le_bytes());
+        assert_eq!(compute[4..8], 0x7f03_c8b1_u32.to_le_bytes());
+
+        let triangle = Check::Triangle.expected();
+        assert_eq!(triangle.len(), (EXTENT * EXTENT * 4) as usize);
+        let covered = triangle.chunks(4).filter(|pixel| pixel[0] == 0xff);
+        // Rows 0 to 31 cover 63, 61, ..., 1 pixels, which is 32 squared.
+        assert_eq!(covered.count(), 1024);
+    }
+
+    fn result(result: Result<bool, Error>, messages: &[&str]) -> CheckResult {
+        CheckResult {
+            name: "test",
+            profile: crate::tests::profile(Some(Vec::new())),
+            result,
+            messages: messages.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn probes_need_their_own_hazard_but_tolerate_others() {
+        let wrong = "SYNC-HAZARD-WRITE-AFTER-READ";
+        for probe in Probe::ALL {
+            let verify = |outcome, messages: &[&str]| probe.verify(&result(outcome, messages));
+            let rejected = Err(Error::Validation);
+            let unavailable = Err(Error::ValidationUnavailable);
+            assert_eq!(verify(rejected, &[probe.hazard()]), Ok(()));
+            assert_eq!(verify(rejected, &[]), unavailable);
+            assert_eq!(verify(rejected, &[wrong]), unavailable);
+            assert_eq!(verify(rejected, &[wrong, probe.hazard()]), Ok(()));
+            assert_eq!(verify(Ok(true), &[probe.hazard()]), unavailable);
+            let other = Error::NoMemoryType;
+            assert_eq!(verify(Err(other), &[]), Err(other));
+        }
+    }
+
+    #[test]
+    fn early_errors_never_hide_failures_or_pass() {
+        let lost = Error::Vulkan(vk::Result::ERROR_DEVICE_LOST);
+        let setup = Some(Error::ValidationUnavailable);
+        let passed = |results, error| CheckRun { results, error }.passed();
+        let pass = || result(Ok(true), &[]);
+
+        assert_eq!(passed(vec![pass()], None), Some(true));
+        assert_eq!(passed(vec![pass()], setup), None);
+        assert_eq!(passed(vec![], None), None);
+        assert_eq!(passed(vec![], setup), None);
+        for failure in [
+            result(Err(lost), &[]),
+            result(Ok(false), &[]),
+            result(Ok(true), &["message"]),
+        ] {
+            assert_eq!(passed(vec![pass(), failure], setup), Some(false));
+        }
+        let mut unsupported = result(Err(Error::UnsupportedDevice), &[]);
+        unsupported.profile = crate::tests::profile(None);
+        assert_eq!(passed(vec![unsupported], None), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn checks_are_exact_and_validation_is_proven_and_clean() {
+        let run = check_devices();
+        assert_eq!(run.passed(), Some(true), "{run:#?}");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn every_probe_reports_only_its_hazard_before_submission() {
+        for probe in Probe::ALL {
+            let mut results = Vec::new();
+            check_all(probe.check(), Some(probe), &mut results).unwrap();
+            results.retain(|result| result.profile.is_supported());
+            assert!(!results.is_empty());
+            for result in &results {
+                assert_eq!(probe.verify(result), Ok(()), "{probe:?}: {result:#?}");
+                // Correct recordings have no other hazard that could hide a
+                // missed one.
+                assert_eq!(result.messages, [probe.hazard()], "{probe:?}");
+            }
+        }
+    }
+}

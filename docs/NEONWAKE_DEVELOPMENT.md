@@ -27,8 +27,64 @@ cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
 
 See [replay fixtures](REPLAY_FIXTURES.md) for the fixture format, report and exit codes.
 
-These commands apply once the Rust reset is in the checked-out revision. The initial
-workspace has no external dependencies. Commit `Cargo.lock`; add exact dependency
+`neonwake vulkan-info` lists each Vulkan device's features, limits, subgroup properties
+and selected formats as JSON. It creates no logical device and runs no GPU work. Exit
+code 0 means at least one device meets the proposed base profile. Exit code 3 means
+none does, or Vulkan is unavailable. Neither result is evidence of title compatibility.
+
+`neonwake vulkan-check` runs three host-authored checks on every supported device and
+compares every output byte with values worked out on the CPU:
+
+- `buffer-round-trip` copies 64 KiB from host memory to device-local memory and back.
+- `compute-sentinel` also transforms each word with a compute shader.
+- `offscreen-triangle` draws to a 64x64 image. No pixel center is on an edge, so every
+  pixel has one correct value.
+
+These checks test the backend, not guest shader translation. The command needs the
+Khronos validation layer, for example from the Vulkan SDK. It requests core and
+synchronization validation, including tracking of shader accesses.
+
+Layer settings files and environment variables can override that request. Before any
+check, the command therefore records three probes on each supported device, which are
+never submitted. Each has one known hazard: copy to copy, copy to shader, or shader to
+copy. Validation must report that hazard, or no checks run and the result is untested.
+Any other message is left for the real checks, so a bug is reported as a failure. The
+GPU tests also require that each probe reports nothing else. The probes prove that synchronization validation detects these hazards.
+They do not prove that every core check is on, or that no other message is filtered.
+Shader tracking is a heuristic that can miss accesses or report false positives. Remove
+any layer overrides before acceptance runs.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The probes passed, and every check on every supported device returned the exact bytes with no validation warnings or errors, including during teardown |
+| 1 | A check on a supported device failed, even if the run stopped early |
+| 3 | Untested: no completed check failed, but validation was not proven, setup failed or no device is supported |
+
+The JSON always includes completed results, and `setup_error` if the run stopped early.
+If validation reports anything before the commands are submitted, they never are. If
+completion can't be confirmed, the GPU objects are deliberately leaked rather than
+destroyed while possibly in use.
+
+The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
+does not cover them. They run the full command logic and each probe. To run them:
+
+```powershell
+cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
+```
+
+Compiled shaders are committed next to their GLSL source, so building does not need
+shader tools. After editing a shader, rebuild and validate it, then commit both files.
+The current ones were built with `glslc` from Vulkan SDK 1.4.363.0 (shaderc v2026.4).
+CI does not check that the two match. In `crates/nw-vulkan/shaders`, run this for each
+shader:
+
+```powershell
+glslc --target-env=vulkan1.3 -O -o sentinel.comp.spv sentinel.comp
+spirv-val --target-env vulkan1.3 sentinel.comp.spv
+```
+
+These commands apply once the Rust reset is in the checked-out revision. External
+dependencies and their licences are listed in [dependencies](DEPENDENCIES.md). Commit `Cargo.lock`; add exact dependency
 versions and their license/provenance records with each implementation PR. Crate names
 in the design are boundaries, not instructions to create empty packages in advance.
 

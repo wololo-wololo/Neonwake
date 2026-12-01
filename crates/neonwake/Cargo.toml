@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 nw-replay = { path = "../nw-replay" }
+nw-vulkan = { path = "../nw-vulkan" }
 
 [lints]
 workspace = true

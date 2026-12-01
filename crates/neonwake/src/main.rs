@@ -2,7 +2,9 @@
 
 use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
+use nw_replay::json::{list, optional, quote};
 use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
+use nw_vulkan::{Details, Profile};
 
 fn read_input(path: &OsStr) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -28,6 +30,88 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
     }
 }
 
+fn details_json(details: &Details) -> String {
+    let features = list(&details.features, |(name, supported)| {
+        format!(r#"{{"name":{},"supported":{supported}}}"#, quote(name))
+    });
+    let formats = list(&details.formats, |(name, bits)| {
+        format!(r#"{{"name":{},"optimal_tiling_bits":{bits}}}"#, quote(name))
+    });
+    let subgroup = format!(
+        r#"{{"size":{},"min_size":{},"max_size":{},"stage_bits":{},"operation_bits":{}}}"#,
+        details.subgroup_size,
+        details.min_subgroup_size,
+        details.max_subgroup_size,
+        details.subgroup_stages,
+        details.subgroup_operations
+    );
+    let limits = format!(
+        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
+        details.max_storage_buffer_range,
+        details.max_compute_shared_memory,
+        details.min_storage_buffer_alignment,
+        details.non_coherent_atom_size
+    );
+    let missing = list(&details.missing, |name| quote(name));
+    format!(
+        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"limits":{limits},"formats":{formats}}}"#
+    )
+}
+
+fn profile_json(profile: &Profile) -> String {
+    let [major, minor, patch] = profile.api;
+    format!(
+        r#"{{"vendor":{},"device":{},"driver":{},"api":"{major}.{minor}.{patch}","base_profile_supported":{},"details":{}}}"#,
+        profile.vendor,
+        profile.device,
+        profile.driver,
+        profile.is_supported(),
+        optional(profile.details.as_ref(), details_json)
+    )
+}
+
+fn run_vulkan_info() -> ExitCode {
+    let profiles = match nw_vulkan::discover() {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            eprintln!("Vulkan discovery is unavailable: {error:?}");
+            return ExitCode::from(3);
+        }
+    };
+    println!(r#"{{"devices":{}}}"#, list(&profiles, profile_json));
+    if profiles.iter().any(Profile::is_supported) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+fn run_vulkan_check() -> ExitCode {
+    let run = nw_vulkan::check_devices();
+    let checks = list(&run.results, |check| {
+        let verdict = match check.profile.is_supported() {
+            true if check.passed() => Verdict::Pass,
+            true => Verdict::Fail,
+            false => Verdict::Untested,
+        };
+        format!(
+            r#"{{"check":{},"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
+            quote(check.name),
+            quote(verdict.name()),
+            quote(&format!("{:?}", check.result)),
+            list(&check.messages, |message| quote(message)),
+            profile_json(&check.profile)
+        )
+    });
+    let error = optional(run.error, |error| quote(&format!("{error:?}")));
+    println!(r#"{{"setup_error":{error},"checks":{checks}}}"#);
+    match run.passed() {
+        Some(true) => ExitCode::SUCCESS,
+        Some(false) => ExitCode::from(1),
+        None => ExitCode::from(3),
+    }
+}
+
 fn unsupported_command() -> ExitCode {
     // Do not echo arguments: they may contain a private title name or local path.
     eprintln!("Unsupported command. Use --help. Guest execution is not implemented.");
@@ -41,13 +125,16 @@ fn main() -> ExitCode {
         [] | ["--help" | "-h"] => println!(
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
-             neonwake replay <fixture> [--inject missing-backing | skipped-work]\n\
-             Replay exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
+             neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
+             neonwake vulkan-info | vulkan-check\n\
+             Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
-            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: not implemented\nTarget-title compatibility: unverified"
+            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and host-authored offscreen checks only\nTarget-title compatibility: unverified"
         ),
+        ["vulkan-info"] => return run_vulkan_info(),
+        ["vulkan-check"] => return run_vulkan_check(),
         ["replay", _] => return run_replay(&args[1], None),
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {
