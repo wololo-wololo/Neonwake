@@ -6,7 +6,7 @@ use std::io::Cursor;
 use ash::vk;
 
 use crate::gpu::{Buffer, Gpu, Object};
-use crate::{Context, Error, Profile};
+use crate::{Context, Error, Profile, profiles};
 
 const WORDS: u32 = 16 << 10;
 /// Must match `local_size_x` in `sentinel.comp`.
@@ -81,6 +81,14 @@ enum Probe {
 impl Probe {
     const ALL: [Self; 3] = [Self::CopyToCopy, Self::CopyToShader, Self::ShaderToCopy];
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::CopyToCopy => "probe-copy-to-copy",
+            Self::CopyToShader => "probe-copy-to-shader",
+            Self::ShaderToCopy => "probe-shader-to-copy",
+        }
+    }
+
     fn check(self) -> Check {
         match self {
             Self::CopyToCopy => Check::Copy,
@@ -105,6 +113,30 @@ impl Probe {
             Err(Error::Validation) | Ok(_) => Err(Error::ValidationUnavailable),
             Err(error) => Err(error),
         }
+    }
+
+    /// Verifies every supported device and returns the first error. Device
+    /// errors are added to `failures`, so they aren't reported as untested.
+    /// So are core validation errors, as they can stop the layer from tracking
+    /// the faulty command and reporting the hazard.
+    fn verify_all(
+        self,
+        probes: Vec<CheckResult>,
+        failures: &mut Vec<CheckResult>,
+    ) -> Result<(), Error> {
+        let mut proof = Ok(());
+        for result in probes {
+            if result.profile.is_supported()
+                && let Err(error) = self.verify(&result)
+            {
+                proof = proof.and(Err(error));
+                let invalid = result.messages.iter().any(|id| id.starts_with("VUID-"));
+                if invalid || error != Error::ValidationUnavailable {
+                    failures.push(result);
+                }
+            }
+        }
+        proof
     }
 }
 
@@ -672,19 +704,35 @@ unsafe fn run(
     unsafe { gpu.download(readback) }
 }
 
+/// Fails unless the device at `index` and the device count match `expected`.
+/// Checking each index once compares the whole list in linear time.
+fn same_device(
+    expected: &[Profile],
+    index: usize,
+    count: usize,
+    profile: &Profile,
+) -> Result<(), Error> {
+    if count == expected.len() && expected.get(index) == Some(profile) {
+        Ok(())
+    } else {
+        Err(Error::DevicesChanged)
+    }
+}
+
 fn check_device(
+    expected: &[Profile],
     index: usize,
     check: Check,
     probe: Option<Probe>,
-) -> Result<Option<CheckResult>, Error> {
+) -> Result<CheckResult, Error> {
     let context = Context::new(true)?;
-    let Some(&physical) = context.devices()?.get(index) else {
-        return Ok(None);
-    };
+    let devices = context.devices()?;
+    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
     let messages = context.messages();
     // SAFETY: `physical` was enumerated from `context`, by the safety-usable
     // invariant of `devices`.
     let profile = unsafe { context.profile(physical) };
+    same_device(expected, index, devices.len(), &profile)?;
     // SAFETY: as above.
     let family = unsafe { context.graphics_compute_family(physical) };
     let result = match family {
@@ -699,50 +747,47 @@ fn check_device(
         }
         _ => Err(Error::UnsupportedDevice),
     };
-    Ok(Some(CheckResult {
-        name: check.name(),
+    Ok(CheckResult {
+        name: probe.map_or(check.name(), Probe::name),
         profile,
         result,
         // Read last, so that messages from teardown are included.
         messages: messages.take(),
-    }))
+    })
 }
 
-/// Runs `check` on every device, each with its own instance. Results completed
-/// before an error stay in `results`.
+/// Runs `check` on every expected device, each with its own instance. Results
+/// completed before an error stay in `results`.
 fn check_all(
+    expected: &[Profile],
     check: Check,
     probe: Option<Probe>,
     results: &mut Vec<CheckResult>,
 ) -> Result<(), Error> {
-    for index in 0.. {
-        match check_device(index, check, probe)? {
-            Some(result) => results.push(result),
-            None => break,
-        }
+    for index in 0..expected.len() {
+        results.push(check_device(expected, index, check, probe)?);
     }
     Ok(())
 }
 
 /// Proves on every supported device that validation reports each known hazard.
 /// External settings can turn validation off, which would look like a clean run.
-fn prove_validation() -> Result<(), Error> {
+fn prove_validation(expected: &[Profile], results: &mut Vec<CheckResult>) -> Result<(), Error> {
     for probe in Probe::ALL {
-        let mut results = Vec::new();
-        check_all(probe.check(), Some(probe), &mut results)?;
-        results
-            .iter()
-            .filter(|result| result.profile.is_supported())
-            .try_for_each(|result| probe.verify(result))?;
+        let mut probes = Vec::new();
+        let setup = check_all(expected, probe.check(), Some(probe), &mut probes);
+        // Verify completed probes first, so a setup error can't hide a failure.
+        probe.verify_all(probes, results).and(setup)?;
     }
     Ok(())
 }
 
 fn run_checks(results: &mut Vec<CheckResult>) -> Result<(), Error> {
-    prove_validation()?;
+    let expected = profiles(true)?;
+    prove_validation(&expected, results)?;
     Check::ALL
         .into_iter()
-        .try_for_each(|check| check_all(check, None, results))
+        .try_for_each(|check| check_all(&expected, check, None, results))
 }
 
 /// Every completed result, plus the error that stopped the run early, if any.
@@ -828,6 +873,77 @@ mod tests {
     }
 
     #[test]
+    fn probe_device_errors_are_failures_even_after_missing_proof() {
+        let probe = Probe::CopyToShader;
+        let lost = Error::Vulkan(vk::Result::ERROR_DEVICE_LOST);
+        let undetected = || result(Err(Error::Validation), &[]);
+        let mut unsupported = result(Err(lost), &[]);
+        unsupported.profile = crate::tests::profile(None);
+
+        let mut results = Vec::new();
+        let probes = vec![unsupported, undetected(), result(Err(lost), &[])];
+        let error = probe.verify_all(probes, &mut results).err();
+        assert_eq!(error, Some(Error::ValidationUnavailable));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].result, Err(lost));
+        assert_eq!(CheckRun { results, error }.passed(), Some(false));
+
+        let mut results = Vec::new();
+        let error = probe.verify_all(vec![undetected()], &mut results).err();
+        assert_eq!(error, Some(Error::ValidationUnavailable));
+        assert_eq!(CheckRun { results, error }.passed(), None);
+    }
+
+    #[test]
+    fn core_errors_that_hide_a_probe_hazard_are_failures() {
+        let vuid = "VUID-vkCmdDispatch-None-08600";
+        let mut results = Vec::new();
+        let probes = vec![result(Err(Error::Validation), &[vuid])];
+
+        let error = Probe::CopyToShader.verify_all(probes, &mut results).err();
+
+        assert_eq!(error, Some(Error::ValidationUnavailable));
+        assert_eq!(results[0].messages, [vuid]);
+        assert_eq!(CheckRun { results, error }.passed(), Some(false));
+    }
+
+    #[test]
+    fn device_list_changes_are_detected() {
+        let device = |id| {
+            let mut profile = crate::tests::profile(Some(Vec::new()));
+            profile.details.as_mut().unwrap().uuid.0[0] = id;
+            profile
+        };
+        // Identical apart from the UUID, like two cards of the same model.
+        let expected = [device(1), device(2)];
+        let same = |index, count, id| same_device(&expected, index, count, &device(id));
+        let changed = Err(Error::DevicesChanged);
+        assert_eq!(same(0, 2, 1), Ok(()));
+        assert_eq!(same(1, 2, 2), Ok(()));
+        assert_eq!(same(0, 1, 1), changed, "removed");
+        assert_eq!(same(0, 3, 1), changed, "added");
+        assert_eq!(same(0, 2, 2), changed, "reordered");
+        assert_eq!(same(2, 2, 2), changed, "out of range");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn missing_device_stops_the_run_without_a_pass() {
+        let mut expected = profiles(true).unwrap();
+        let mut results = Vec::new();
+        check_all(&expected, Check::Copy, None, &mut results).unwrap();
+        assert_eq!(results.len(), expected.len());
+
+        // The next check expects one more device than the system now has.
+        expected.push(crate::tests::profile(Some(Vec::new())));
+        let error = check_all(&expected, Check::Compute, None, &mut results).err();
+
+        assert_eq!(error, Some(Error::DevicesChanged));
+        assert_eq!(results.len(), expected.len() - 1, "results are kept");
+        assert_eq!(CheckRun { results, error }.passed(), None);
+    }
+
+    #[test]
     fn early_errors_never_hide_failures_or_pass() {
         let lost = Error::Vulkan(vk::Result::ERROR_DEVICE_LOST);
         let setup = Some(Error::ValidationUnavailable);
@@ -860,9 +976,10 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
     fn every_probe_reports_only_its_hazard_before_submission() {
+        let expected = profiles(true).unwrap();
         for probe in Probe::ALL {
             let mut results = Vec::new();
-            check_all(probe.check(), Some(probe), &mut results).unwrap();
+            check_all(&expected, probe.check(), Some(probe), &mut results).unwrap();
             results.retain(|result| result.profile.is_supported());
             assert!(!results.is_empty());
             for result in &results {
