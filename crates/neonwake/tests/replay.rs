@@ -46,6 +46,17 @@ fn malformed_input_fails() {
 }
 
 #[test]
+fn vulkan_info_reports_devices_or_untested() {
+    // CI machines may have no GPU or Vulkan loader, which must not be a crash.
+    let output = neonwake(&["vulkan-info"]);
+    match output.status.code() {
+        Some(0) => assert!(stdout(&output).contains(r#""base_profile_supported":true"#)),
+        Some(3) => assert!(!stdout(&output).contains(r#""base_profile_supported":true"#)),
+        code => panic!("unexpected exit code {code:?}"),
+    }
+}
+
+#[test]
 fn private_arguments_are_never_echoed() {
     for (args, code) in [
         (&["replay", "private-name.nwfix"][..], 3),

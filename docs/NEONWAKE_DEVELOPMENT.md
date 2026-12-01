@@ -27,8 +27,30 @@ cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
 
 See [replay fixtures](REPLAY_FIXTURES.md) for the fixture format, report and exit codes.
 
-These commands apply once the Rust reset is in the checked-out revision. The initial
-workspace has no external dependencies. Commit `Cargo.lock`; add exact dependency
+`neonwake vulkan-info` lists each Vulkan device's features, limits, subgroup properties
+and selected formats as JSON. It creates no logical device and runs no GPU work. Exit
+code 0 means at least one device meets the proposed base profile. Exit code 3 means
+none does, or Vulkan is unavailable. Neither result is evidence of title compatibility.
+
+`neonwake vulkan-check` copies 64 KiB from host memory to device-local memory and back
+on every supported device. It needs the Khronos validation layer, for example from the
+Vulkan SDK, with core and synchronization validation. It exits with 0 if every supported
+device returns the exact bytes with no validation warnings or errors, including during
+teardown. It exits with 1 if any supported device fails, and with 3 if the check could
+not be set up or no device is supported. If validation reports anything before the
+commands are submitted, they never are. If completion can't be confirmed, the GPU
+objects are deliberately leaked rather than destroyed while possibly in use.
+
+The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
+does not cover them. One omits a required barrier and checks that validation reports
+the hazard before submission. To run them:
+
+```powershell
+cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
+```
+
+These commands apply once the Rust reset is in the checked-out revision. External
+dependencies and their licences are listed in [dependencies](DEPENDENCIES.md). Commit `Cargo.lock`; add exact dependency
 versions and their license/provenance records with each implementation PR. Crate names
 in the design are boundaries, not instructions to create empty packages in advance.
 

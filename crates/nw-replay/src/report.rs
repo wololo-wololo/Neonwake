@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::fixture::{Capability, FORMAT_VERSION, Limitation, Origin, Region};
+use crate::json::{list, optional, quote};
 use crate::{Diagnostic, Injection, Reason, named_enum};
 
 const MAX_DIAGNOSTICS: usize = 16;
@@ -65,21 +66,6 @@ pub struct Report {
     pub outputs: Vec<Output>,
     pub diagnostics: Vec<Diagnostic>,
     pub suppressed: usize,
-}
-
-fn quote(text: &str) -> String {
-    // Build metadata is the only text not fixed at compile time in this crate.
-    let safe = |c: &char| matches!(c, ' '..='~') && !matches!(c, '"' | '\\');
-    format!("\"{}\"", text.chars().filter(safe).collect::<String>())
-}
-
-fn list<T>(items: impl IntoIterator<Item = T>, format: impl Fn(T) -> String) -> String {
-    let items: Vec<_> = items.into_iter().map(format).collect();
-    format!("[{}]", items.join(","))
-}
-
-fn optional<T>(value: Option<T>, format: impl Fn(T) -> String) -> String {
-    value.map_or_else(|| "null".to_owned(), format)
 }
 
 fn hex(bytes: &[u8]) -> String {
