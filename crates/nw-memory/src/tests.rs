@@ -96,3 +96,106 @@ fn poisoned_metadata_and_version_overflow_are_explicit() {
     .join();
     assert_eq!(m.allocate(1), Err(Error::Poisoned));
 }
+
+#[test]
+fn publication_rechecks_protection_after_a_concurrent_change() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(8, backend);
+        let b = m.allocate(8).unwrap();
+        let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+        let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+        // Stop the publication at the backing lock, then finish a protection
+        // change before it continues.
+        let access = entry.backing.access.lock().unwrap();
+        let other = m.clone();
+        let (started, running) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            other.begin_publication(view, range(), 0).err()
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The worker keeps the address-space lock while it waits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while m.0.space.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "publication did not start");
+            std::thread::yield_now();
+        }
+        // Let incorrect code read the old protection. Correct code can't fail
+        // here, whatever the timing.
+        std::thread::sleep(Duration::from_millis(50));
+        entry
+            .view
+            .lock()
+            .unwrap()
+            .protect(Protection::Read)
+            .unwrap();
+        entry
+            .protection
+            .store(Protection::Read as u8, Ordering::Release);
+        drop(access);
+
+        assert_eq!(worker.join().unwrap(), Some(Error::Permission));
+        assert_eq!(m.pending_operations(), Ok(0));
+        m.protect(view, Protection::ReadWrite).unwrap();
+        drop(m.begin_publication(view, range(), 0).unwrap());
+    }
+}
+
+#[test]
+fn exact_reads_share_backings_but_exclude_writes() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(8, backend);
+        let b = m.allocate(8).unwrap();
+        let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+        let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+        let mut bytes = [1; 8];
+
+        let reading = m.lease_read(view).unwrap();
+        m.read_exact(GuestVa(0), &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 8]);
+        assert_eq!(m.write_exact(GuestVa(0), &[9]), Err(Error::Busy));
+        // The exact read released only its own reservation.
+        assert_eq!(entry.backing.access.lock().unwrap().readers, 1);
+        drop(reading);
+
+        let writing = m.lease(view).unwrap();
+        assert_eq!(m.read_exact(GuestVa(0), &mut bytes), Err(Error::Busy));
+        drop(writing);
+        m.write_exact(GuestVa(0), &[9]).unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        m.read_exact(GuestVa(0), &mut [0; 8]).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(!entry.backing.access.lock().unwrap().busy());
+    }
+}
+
+#[test]
+fn small_aliases_use_small_views_and_keep_backing_offsets() {
+    let size = 16 << 20;
+    let offset = (size - 9) as u64;
+    let target = ByteRange::new(GuestVa(0x1000), 8).unwrap();
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(size, backend);
+        let b = m.allocate(size).unwrap();
+        m.map(target, b, offset, Protection::ReadWrite).unwrap();
+        // Windows maps 64 KiB steps; every host uses far less than the backing.
+        assert!(m.stats().unwrap().mapped_view_bytes <= 256 << 10);
+
+        m.write_exact(GuestVa(0x1002), &[1, 2, 3]).unwrap();
+        let start = offset as usize + 2;
+        assert_eq!(m.dirty_ranges(b), Ok(vec![(start, start + 3)]));
+        let whole = ByteRange::new(GuestVa(0x1000_0000), size as u64).unwrap();
+        m.map(whole, b, 0, Protection::Read).unwrap();
+        let mut bytes = [0; 3];
+        m.read_exact(GuestVa(0x1000_0000 + start as u64), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
+    }
+}

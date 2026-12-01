@@ -22,8 +22,9 @@ Rust wrapper around KytyPS5's renderer.
 ## Current status
 
 **Stage: Rust bootstrap and architecture.** The workspace currently contains a small
-status CLI, a CPU-only [synthetic replay harness](docs/REPLAY_FIXTURES.md) and a
-standalone [CPU memory contract](docs/MEMORY_CONTRACT.md). It can also list Vulkan
+status CLI, a CPU-only [synthetic replay harness](docs/REPLAY_FIXTURES.md), a
+host-backed [memory service](docs/MEMORY_CONTRACT.md) and
+[synthetic kernel services](docs/KERNEL_CONTRACT.md). It can also list Vulkan
 device capabilities and run validated copy, compute and offscreen triangle checks.
 It cannot load or execute a guest program or render a guest frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.

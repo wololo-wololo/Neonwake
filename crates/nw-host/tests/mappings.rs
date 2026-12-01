@@ -5,9 +5,10 @@ use nw_host::{
 
 #[test]
 fn aliases_survive_backing_owner_and_independent_protection() {
-    let b = Backing::new(nw_host::page_size() + 3).unwrap();
-    let a = b.view(Protection::ReadWrite).unwrap();
-    let mut alias = b.view(Protection::ReadWrite).unwrap();
+    let size = nw_host::page_size() + 3;
+    let b = Backing::new(size).unwrap();
+    let a = b.view(0, size, Protection::ReadWrite).unwrap();
+    let mut alias = b.view(0, size, Protection::ReadWrite).unwrap();
     drop(b);
     a.write(3, &[1, 2, 3, 4]).unwrap();
     let mut bytes = [0; 4];
@@ -33,7 +34,7 @@ fn aliases_survive_backing_owner_and_independent_protection() {
 fn native_protection_is_enforced_in_subprocess() {
     if std::env::var_os("NW_PROTECTION_CHILD").is_some() {
         let b = Backing::new(nw_host::page_size()).unwrap();
-        let view = b.view(Protection::Read).unwrap();
+        let view = b.view(0, nw_host::page_size(), Protection::Read).unwrap();
         // SAFETY: deliberately violates OS write protection in an isolated child;
         // memory is live/in bounds and no Rust references alias the byte. Expected
         // OS access violation terminates this process, never the parent test runner.

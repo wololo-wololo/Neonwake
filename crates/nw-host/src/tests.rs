@@ -23,11 +23,11 @@ fn allocation_mapping_and_protection_failures_release_owners() {
     assert_eq!(b.rounded_bytes(), page_size());
     for point in ["map", "protect"] {
         FAIL.set(point);
-        assert!(b.view(Protection::ReadWrite).is_err());
+        assert!(b.view(0, 16, Protection::ReadWrite).is_err());
         assert_eq!(LIVE.get(), (1, 0));
     }
     FAIL.set("");
-    let mut v = b.view(Protection::ReadWrite).unwrap();
+    let mut v = b.view(0, 16, Protection::ReadWrite).unwrap();
     FAIL.set("protect");
     assert!(v.protect(Protection::None).is_err());
     v.write(0, &[4]).unwrap();
@@ -43,7 +43,7 @@ fn allocation_mapping_and_protection_failures_release_owners() {
 #[test]
 fn explicit_close_rejects_live_aliases_and_poison_is_observable() {
     let b = Backing::new(1).unwrap();
-    let v = b.view(Protection::ReadWrite).unwrap();
+    let v = b.view(0, 1, Protection::ReadWrite).unwrap();
     assert_eq!(b.close().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = v.owner.lock.lock().unwrap();
@@ -52,4 +52,43 @@ fn explicit_close_rejects_live_aliases_and_poison_is_observable() {
     assert!(v.read(0, &mut [0]).is_err());
     v.close().unwrap();
     assert_eq!(LIVE.get(), (0, 0));
+}
+
+#[test]
+fn views_map_only_their_aligned_window() {
+    let step = platform::granularity();
+    let b = Backing::new(step * 64).unwrap();
+    for offset in [0, 1, step - 1, step, step * 33 + 5, step * 64 - 4] {
+        let view = b.view(offset, 4, Protection::ReadWrite).unwrap();
+        // Less than one step before the range, plus the range itself. This
+        // doesn't depend on the size of the backing.
+        assert!(view.mapped_bytes() <= step + page_size(), "{offset}");
+        // SAFETY: the callback only compares the pointer and doesn't access it.
+        let (aligned, len) =
+            unsafe { view.with_pointer(|p, len| (p.addr() % step == offset % step, len)) }.unwrap();
+        assert!(aligned);
+        assert_eq!(len, 4);
+        assert!(view.write(1, &[0; 4]).is_err(), "past the view's range");
+        view.close().unwrap();
+    }
+    for (offset, len) in [(0, 0), (step * 64, 1), (step * 64 - 1, 2), (usize::MAX, 2)] {
+        assert!(b.view(offset, len, Protection::Read).is_err());
+    }
+    b.close().unwrap();
+    assert_eq!(LIVE.get(), (0, 0));
+}
+
+#[test]
+fn unaligned_windows_alias_the_same_bytes() {
+    let step = platform::granularity();
+    let b = Backing::new(step * 3).unwrap();
+    let whole = b.view(0, step * 3, Protection::ReadWrite).unwrap();
+    // This range crosses a granularity boundary.
+    let part = b.view(step * 2 - 2, 4, Protection::Read).unwrap();
+    whole.write(step * 2 - 3, &[1, 2, 3, 4, 5, 6]).unwrap();
+    let mut bytes = [0; 4];
+    part.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [2, 3, 4, 5]);
+    part.read(3, &mut bytes[..1]).unwrap();
+    assert_eq!(bytes[0], 5);
 }

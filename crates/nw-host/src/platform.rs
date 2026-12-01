@@ -12,13 +12,21 @@ mod imp {
         },
     };
     pub type Handle = HANDLE;
+    fn system_info() -> SYSTEM_INFO {
+        // SAFETY: every field of SYSTEM_INFO is an integer, a raw pointer or a
+        // union of integers, so all-zero bytes are valid.
+        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: GetSystemInfo needs a pointer valid for writes of SYSTEM_INFO,
+        // which the exclusive reference provides.
+        unsafe { GetSystemInfo(&mut info) };
+        info
+    }
     pub fn page_size() -> usize {
-        // SAFETY: SYSTEM_INFO is an output POD and the function initializes it.
-        unsafe {
-            let mut info: SYSTEM_INFO = std::mem::zeroed();
-            GetSystemInfo(&mut info);
-            info.dwPageSize as usize
-        }
+        system_info().dwPageSize as usize
+    }
+    /// Required alignment of mapping offsets, which is larger than a page.
+    pub fn granularity() -> usize {
+        system_info().dwAllocationGranularity as usize
     }
     pub fn create(size: usize) -> io::Result<Handle> {
         // SAFETY: unnamed page-file object; null security/name pointers; checked size.
@@ -38,27 +46,61 @@ mod imp {
             Ok(h)
         }
     }
-    pub fn map(h: Handle, size: usize) -> io::Result<NonNull<u8>> {
-        // SAFETY: live mapping handle, zero aligned offset and validated extent.
-        let p = unsafe { MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) };
+    /// Maps `size` bytes at `offset` as readable and writable.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the handle is live and came from [`create`],
+    /// that `offset` is a multiple of [`granularity`], and that `size` is not zero
+    /// and `offset + size` is at most the size passed to `create`.
+    ///
+    /// If this succeeds, the caller owns a new mapping of `size` bytes, rounded up
+    /// to whole pages, which stays live until [`unmap`].
+    pub unsafe fn map(h: Handle, offset: usize, size: usize) -> io::Result<NonNull<u8>> {
+        // SAFETY: MapViewOfFile needs a live section handle that allows this
+        // access, an offset aligned to the granularity and a range inside the
+        // section. `create` makes the section readable and writable, and the
+        // preconditions give the rest.
+        let p = unsafe {
+            MapViewOfFile(
+                h,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                ((offset as u64) >> 32) as u32,
+                offset as u32,
+                size,
+            )
+        };
         NonNull::new(p.Value.cast()).ok_or_else(io::Error::last_os_error)
     }
-    pub fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
+    /// # Safety
+    ///
+    /// The caller must ensure that `p` and `size` are exactly those of a live
+    /// mapping from [`map`], and that nothing accesses it during the call.
+    /// Afterwards, nothing may access it in a way that `protection` forbids.
+    pub unsafe fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
         let flags = match protection {
             Protection::None => PAGE_NOACCESS,
             Protection::Read => PAGE_READONLY,
             Protection::ReadWrite => PAGE_READWRITE,
         };
         let mut old = 0;
-        // SAFETY: page-aligned live view, extent within its allocation; no active access.
+        // SAFETY: VirtualProtect needs committed pages in one allocation and a
+        // writable `old`. The preconditions give a whole live view, and pages of a
+        // page-file section are committed. The caller excludes other access.
         if unsafe { VirtualProtect(p.as_ptr().cast(), size, flags, &mut old) } == 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
         }
     }
-    pub fn unmap(p: NonNull<u8>, _size: usize) -> io::Result<()> {
-        // SAFETY: called exactly once for this owned live mapped view.
+    /// # Safety
+    ///
+    /// The caller must own the live mapping that [`map`] returned for `p` and
+    /// `size`. Nothing may use it during or after the call, and it must not be
+    /// unmapped again, even if this fails.
+    pub unsafe fn unmap(p: NonNull<u8>, _size: usize) -> io::Result<()> {
+        // SAFETY: UnmapViewOfFile needs the base address of a live view that
+        // nothing still uses, which the preconditions give.
         if unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: p.as_ptr().cast(),
@@ -70,8 +112,13 @@ mod imp {
             Ok(())
         }
     }
-    pub fn close(h: Handle) -> io::Result<()> {
-        // SAFETY: called exactly once after the final owner releases the handle.
+    /// # Safety
+    ///
+    /// The caller must own the live handle, which came from [`create`]. It must
+    /// not be used or closed again, even if this fails. Existing mappings stay live.
+    pub unsafe fn close(h: Handle) -> io::Result<()> {
+        // SAFETY: CloseHandle needs an open handle that is not used again, which
+        // the preconditions give.
         if unsafe { CloseHandle(h) } == 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -90,6 +137,10 @@ mod imp {
         assert!(size > 0, "host page size unavailable");
         size as usize
     }
+    /// Required alignment of mapping offsets.
+    pub fn granularity() -> usize {
+        page_size()
+    }
     pub fn create(size: usize) -> io::Result<Handle> {
         let length = libc::off_t::try_from(size)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -99,19 +150,36 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         if let Err(error) = crate::failure("resize") {
-            let _ = close(fd);
+            // SAFETY: this function owns the new descriptor and returns here.
+            let _ = unsafe { close(fd) };
             return Err(error);
         }
         // SAFETY: owned valid descriptor and representable nonnegative size.
         if unsafe { libc::ftruncate(fd, length) } != 0 {
             let error = io::Error::last_os_error();
-            let _ = close(fd);
+            // SAFETY: this function owns the new descriptor and returns here.
+            let _ = unsafe { close(fd) };
             return Err(error);
         }
         Ok(fd)
     }
-    pub fn map(fd: Handle, size: usize) -> io::Result<NonNull<u8>> {
-        // SAFETY: live descriptor sized to size, aligned zero offset; no fixed address.
+    /// Maps `size` bytes at `offset` as readable and writable.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the handle is live and came from [`create`],
+    /// that `offset` is a multiple of [`granularity`], and that `size` is not zero
+    /// and `offset + size` is at most the size passed to `create`.
+    ///
+    /// If this succeeds, the caller owns a new mapping of `size` bytes, rounded up
+    /// to whole pages, which stays live until [`unmap`].
+    pub unsafe fn map(fd: Handle, offset: usize, size: usize) -> io::Result<NonNull<u8>> {
+        let offset = libc::off_t::try_from(offset)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: mmap needs a live descriptor that allows this access, a non-zero
+        // size and a page-aligned offset. memfd descriptors allow reads and writes,
+        // and the preconditions give the rest and keep the range inside the file.
+        // Without MAP_FIXED, no existing mapping is replaced.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -119,7 +187,7 @@ mod imp {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 fd,
-                0,
+                offset,
             )
         };
         if p == libc::MAP_FAILED {
@@ -135,29 +203,47 @@ mod imp {
             Err(io::Error::other("null host mapping"))
         }
     }
-    pub fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
+    /// # Safety
+    ///
+    /// The caller must ensure that `p` and `size` are exactly those of a live
+    /// mapping from [`map`], and that nothing accesses it during the call.
+    /// Afterwards, nothing may access it in a way that `protection` forbids.
+    pub unsafe fn protect(p: NonNull<u8>, size: usize, protection: Protection) -> io::Result<()> {
         let flags = match protection {
             Protection::None => libc::PROT_NONE,
             Protection::Read => libc::PROT_READ,
             Protection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
         };
-        // SAFETY: live page-aligned mapping, valid extent, exclusive access.
+        // SAFETY: mprotect needs a page-aligned range of mapped pages. The
+        // preconditions give a whole live mapping and exclude other access.
         if unsafe { libc::mprotect(p.as_ptr().cast(), size, flags) } != 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
         }
     }
-    pub fn unmap(p: NonNull<u8>, size: usize) -> io::Result<()> {
-        // SAFETY: this mapping is owned and unmapped exactly once.
+    /// # Safety
+    ///
+    /// The caller must own the live mapping that [`map`] returned for `p` and
+    /// `size`. Nothing may use it during or after the call, and it must not be
+    /// unmapped again, even if this fails.
+    pub unsafe fn unmap(p: NonNull<u8>, size: usize) -> io::Result<()> {
+        // SAFETY: munmap needs a page-aligned range that nothing still uses. The
+        // preconditions give the exact range of an owned mapping.
         if unsafe { libc::munmap(p.as_ptr().cast(), size) } != 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
         }
     }
-    pub fn close(fd: Handle) -> io::Result<()> {
-        // SAFETY: owned descriptor closed once; never retry close on EINTR.
+    /// # Safety
+    ///
+    /// The caller must own the live handle, which came from [`create`]. It must
+    /// not be used or closed again, even if this fails. Existing mappings stay live.
+    pub unsafe fn close(fd: Handle) -> io::Result<()> {
+        // SAFETY: close needs an owned descriptor that is not used again, which
+        // the preconditions give. Even after EINTR, retrying could close a
+        // reused descriptor.
         if unsafe { libc::close(fd) } != 0 {
             Err(io::Error::last_os_error())
         } else {

@@ -35,7 +35,7 @@ fn shutdown_interrupts_worker_joins_and_drop_releases_service_objects() {
 fn waiting(s: &Services, count: usize) {
     let deadline = Instant::now() + LIMIT;
     let mut state = s.0.state.lock().unwrap();
-    while state.waiters < count {
+    while state.waits.blocked.len() < count {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .expect("waiter did not register");
@@ -137,7 +137,7 @@ fn absolute_deadlines_cancellation_and_terminal_priority() {
         .unwrap();
     waiting(&s, 1);
     // Spurious notification does not consume/restart the absolute deadline.
-    s.0.wake.notify_all();
+    s.0.state.lock().unwrap().waits.wake_everyone();
     s.advance(deadline).unwrap();
     s.join(w, None).unwrap();
     let w = k
@@ -286,6 +286,8 @@ fn tls_isolation_key_destruction_join_and_panic() {
     let w = k.spawn(|_| panic!("synthetic failure")).unwrap();
     assert_eq!(s.join(w, None), Err(Error::ThreadPanicked));
     assert_eq!(lookup_import("unsupported"), Err(Error::UnsupportedService));
+    // This crate doesn't provide memory, so it must not claim to.
+    assert_eq!(lookup_import("nw.memory"), Err(Error::UnsupportedService));
 }
 
 #[test]
@@ -313,4 +315,197 @@ fn poisoned_service_returns_error() {
     })
     .join();
     assert_eq!(s.event(Reset::Auto, false), Err(Error::Poisoned));
+}
+
+/// Arrival numbers of the threads waiting for `key`. A thread gets a new number
+/// each time it waits, so an unchanged list means that none of them woke.
+fn waiting_for(s: &Services, key: WaitKey) -> Vec<u64> {
+    let state = s.0.state.lock().unwrap();
+    let keys = state.waits.keys.iter();
+    keys.filter(|(k, _)| *k == key).map(|&(_, id)| id).collect()
+}
+
+#[test]
+fn wakeups_reach_only_their_target() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let quiet = s.event(Reset::Manual, false).unwrap();
+    let quiet_key = WaitKey::Event(quiet);
+    for _ in 0..4 {
+        k.spawn(move |c| {
+            assert_eq!(
+                c.services().wait_event(quiet, None, None),
+                Err(Error::Shutdown)
+            );
+            Ok(0)
+        })
+        .unwrap();
+    }
+    waiting(&s, 4);
+    let before = waiting_for(&s, quiet_key);
+    assert_eq!(before.len(), 4);
+
+    // An event, a cancellation, a manual deadline and worker exits.
+    let event = s.event(Reset::Auto, false).unwrap();
+    let token = s.cancel_token().unwrap();
+    let deadline = Duration::from_secs(1);
+    let workers = [
+        k.spawn(move |c| c.services().wait_event(event, None, None).map(|()| 1)),
+        k.spawn(move |c| {
+            let result = c.services().sleep_until(Duration::MAX, Some(token));
+            assert_eq!(result, Err(Error::Cancelled));
+            Ok(2)
+        }),
+        k.spawn(move |c| c.services().sleep_until(deadline, None).map(|()| 3)),
+    ];
+    waiting(&s, 7);
+    s.signal(event).unwrap();
+    s.cancel(token).unwrap();
+    s.advance(deadline).unwrap();
+    for (worker, value) in workers.into_iter().zip(1..) {
+        assert_eq!(s.join(worker.unwrap(), None), Ok(value));
+    }
+
+    assert_eq!(waiting_for(&s, quiet_key), before);
+    k.shutdown(LIMIT).unwrap();
+    let state = s.0.state.lock().unwrap();
+    assert!(state.waits.blocked.is_empty() && state.waits.keys.is_empty());
+}
+
+#[test]
+fn abandoned_wakeups_pass_to_the_next_waiter() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let event = s.event(Reset::Auto, false).unwrap();
+    let mutex = s.mutex().unwrap();
+    let token = s.cancel_token().unwrap();
+    let wait = move |c: &ThreadContext, on_mutex: bool, cancel| {
+        if on_mutex {
+            c.mutex_lock(mutex, None, cancel)?;
+            c.mutex_unlock(mutex)
+        } else {
+            c.services().wait_event(event, None, cancel)
+        }
+    };
+    for (on_mutex, key) in [
+        (false, WaitKey::Event(event)),
+        (true, WaitKey::Mutex(mutex)),
+    ] {
+        // Keep the mutex locked until both threads are waiting.
+        recover(&s.0.state).cancelled.insert(token, false);
+        recover(&s.0.state).mutexes.get_mut(&mutex).unwrap().owner = Some(ThreadHandle(0));
+        let first = k
+            .spawn(move |c| {
+                assert_eq!(wait(&c, on_mutex, Some(token)), Err(Error::Cancelled));
+                Ok(1)
+            })
+            .unwrap();
+        waiting(&s, 1);
+        let second = k
+            .spawn(move |c| wait(&c, on_mutex, None).map(|()| 2))
+            .unwrap();
+        waiting(&s, 2);
+        {
+            // Wake the first thread, but cancel it before it can run.
+            let mut state = s.0.state.lock().unwrap();
+            state.events.get_mut(&event).unwrap().signaled = true;
+            state.mutexes.get_mut(&mutex).unwrap().owner = None;
+            assert!(state.waits.wake_one(key));
+            state.cancelled.insert(token, true);
+        }
+        assert_eq!(s.join(first, None), Ok(1));
+        // Without the hand-over, nothing would wake the second thread. Limit the
+        // wait in real time, as the service clock is manual.
+        let limit = Instant::now() + LIMIT;
+        while s.thread_state(second) != Ok(ThreadState::Exited) {
+            assert!(Instant::now() < limit, "wake-up was lost");
+            thread::yield_now();
+        }
+        assert_eq!(s.join(second, None), Ok(2));
+    }
+    k.shutdown(LIMIT).unwrap();
+}
+
+#[test]
+fn workers_can_spawn_until_shutdown_starts() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let key = s.tls_key().unwrap();
+    let parent = k
+        .spawn(move |c| {
+            c.tls_set(key, 1)?;
+            let child = c.spawn(move |c| {
+                assert_eq!(c.tls_get(key)?, None);
+                Ok(5)
+            })?;
+            Ok(c.services().join(child, None)? + c.tls_get(key)?.unwrap_or(0))
+        })
+        .unwrap();
+    assert_eq!(s.join(parent, None), Ok(6));
+
+    let (ready, received) = mpsc::channel();
+    let (send, results) = mpsc::channel();
+    let gate = s.event(Reset::Manual, false).unwrap();
+    k.spawn(move |c| {
+        ready.send(()).unwrap();
+        assert_eq!(
+            c.services().wait_event(gate, None, None),
+            Err(Error::Shutdown)
+        );
+        send.send(c.spawn(|_| Ok(0)).err()).unwrap();
+        Ok(0)
+    })
+    .unwrap();
+    received.recv_timeout(LIMIT).unwrap();
+    k.shutdown(LIMIT).unwrap();
+    assert_eq!(results.recv_timeout(LIMIT), Ok(Some(Error::Shutdown)));
+}
+
+#[test]
+fn exited_workers_stay_joinable_while_the_kernel_drops() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let gate = s.event(Reset::Manual, false).unwrap();
+    let finished = k.spawn(|_| Ok(7)).unwrap();
+    let limit = Instant::now() + LIMIT;
+    while s.thread_state(finished) != Ok(ThreadState::Exited) {
+        assert!(Instant::now() < limit);
+        thread::yield_now();
+    }
+    let (send, results) = mpsc::channel();
+    k.spawn(move |c| {
+        let _ = c.services().wait_event(gate, None, None);
+        send.send(c.services().join(finished, None)).unwrap();
+        Ok(0)
+    })
+    .unwrap();
+    waiting(&s, 1);
+    drop(k);
+    assert_eq!(results.recv_timeout(LIMIT), Ok(Ok(7)));
+}
+
+#[test]
+fn panicking_payload_drop_still_records_the_exit() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("payload drop");
+        }
+    }
+    let k = Kernel::default();
+    let s = k.services();
+    let mutex = s.mutex().unwrap();
+    let worker = k
+        .spawn(move |c| {
+            c.mutex_lock(mutex, None, None)?;
+            std::panic::panic_any(Bomb)
+        })
+        .unwrap();
+    let deadline = s.deadline_after(LIMIT).unwrap();
+    assert_eq!(s.join(worker, Some(deadline)), Err(Error::ThreadPanicked));
+    let next = k
+        .spawn(move |c| c.mutex_lock(mutex, None, None).map(|()| 0))
+        .unwrap();
+    assert_eq!(s.join(next, Some(deadline)), Err(Error::OwnerDied));
+    k.shutdown(LIMIT).unwrap();
 }

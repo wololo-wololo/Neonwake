@@ -7,9 +7,10 @@ is required for a playable claim. Keep the title unnamed in all shared artifacts
 
 The active tree is a new Cargo workspace. It does not build or link the historical
 C++ runtime. The CLI reports status, replays CPU-only synthetic fixtures through
-`nw-replay` and runs host-authored Vulkan checks. The standalone `nw-memory` crate
-implements the [CPU memory contract](MEMORY_CONTRACT.md). Live guest execution and
-guest graphics remain planned.
+`nw-replay` and runs host-authored Vulkan checks. `nw-memory` implements the
+[memory contract](MEMORY_CONTRACT.md) on OS mappings from `nw-host`, and `nw-kernel`
+provides [synthetic kernel services](KERNEL_CONTRACT.md). The CLI and replay don't
+use these yet. Live guest execution and guest graphics remain planned.
 
 ## Build the bootstrap
 

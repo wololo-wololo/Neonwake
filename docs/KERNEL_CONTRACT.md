@@ -1,15 +1,17 @@
 # Synthetic kernel services (#18)
 
 nw-kernel supplies explicit M0 semantics. It is not a console ABI implementation.
-Its dependency points toward nw-memory, with no reverse dependency and no graphics
-callbacks. Unknown imports return UnsupportedService; the synthetic registry lists
-only nw.memory, nw.thread, nw.tls, nw.event, nw.mutex, nw.clock and nw.file.
+It does not depend on nw-memory, which is used only by its consumer tests, or on
+graphics. nw-memory does not depend on it either. Unknown imports return UnsupportedService; the synthetic registry lists
+only nw.thread, nw.tls, nw.event, nw.mutex, nw.clock and nw.file.
 
 ## Objects and waits
 
 Typed process-unique handles are never reused; a foreign/closed handle cannot reach
 a replacement object. One control mutex protects small object tables/predicates.
-Condition-variable loops block rather than spin. Bulk memory copies, file syscalls,
+Each blocked thread has its own condition variable, so a wake-up reaches only
+the threads it is meant for, in O(log n) each. If a woken thread times out or is
+cancelled while its event or mutex is available, the next waiter is woken instead. Bulk memory copies, file syscalls,
 thread callbacks and native joins run outside this mutex.
 
 Manual events stay signaled until reset and wake all eligible waiters. Auto events
@@ -21,9 +23,9 @@ deadline, and absence after registration wins over readiness/timeout. These are
 synthetic rules, not an inferred target title contract.
 
 Deadlines are absolute Durations from a service-local monotonic origin. The real
-clock uses Instant; the manual clock advances only via advance(), which wakes all
-waiters. Overflow is rejected. Spurious wakeups retain the original deadline.
-Cancel tokens wake the same condition variable immediately. Closing a token makes
+clock uses Instant; the manual clock advances only via advance(), which wakes the
+threads whose deadlines have passed. Overflow is rejected. Spurious wakeups retain the original deadline.
+Cancelling a token immediately wakes the threads that are waiting with it. Closing a token makes
 its future use invalid. Thread join has a deadline and is interrupted by shutdown
 when its target is still running; an already exited target may still be joined.
 
@@ -34,7 +36,8 @@ priority inheritance are unsupported, never silently approximated.
 
 ## Workers, TLS and teardown
 
-Kernel owns native join handles. Registration precedes worker execution; states are
+Kernel owns native join handles. Workers can start other workers with
+ThreadContext::spawn until shutdown starts. Registration precedes worker execution; states are
 Created, Running and Exited, and a successful join removes the handle. Self-join and
 double join fail. Panics are caught and returned as ThreadPanicked. Before Exited is
 published, guest TLS values are cleared and owned mutexes are marked owner-dead.
@@ -47,7 +50,8 @@ Managed tasks must cooperate with stop requests. Kernel::shutdown uses a real
 monotonic timeout even when service time is manual. It rejects new work, wakes waits,
 waits for workers and registered file I/O, then joins outside locks and releases
 service resources. A timeout retains every unresolved worker/I/O owner for retry.
-Drop requests shutdown and joins; it can block for an uncooperative worker. There
+Drop uses the same steps without a timeout, so exited workers stay joinable until
+every worker has exited. It can block for an uncooperative worker. There
 is no safe forced termination/detachment shortcut.
 
 When composing services, stop kernel producers first, complete or confirm-cancel
@@ -80,7 +84,10 @@ fresh logical-ID mappings, runs a controlled worker publication and reads an ali
 loader builds adjacent image segments, applies a cross-segment relocation and seals
 the header read-only. Neither fixture executes guest instructions or Vulkan.
 
-Proposed #3 handoff: schema version 1; logical backing/view IDs; size, guest extent,
+The #3 fixture format is already defined in [replay fixtures](REPLAY_FIXTURES.md),
+as version 1. It has its own test model and does not use nw-memory yet. These
+consumer tests are not a second format. Using nw-memory for replay needs: logical
+backing/view IDs; size, guest extent,
 backing offset and protection; ordered CPU writes and staged producer completion or
 confirmed cancellation; exact expected output bytes/errors; no raw host pointers or
 process-local handles. The fixtures are executable examples, not agreement from

@@ -1,5 +1,5 @@
 //! Logical fixture IDs are rebuilt into opaque handles on every replay.
-use nw_kernel::{Kernel, Reset, Service, lookup_import};
+use nw_kernel::{Kernel, Reset};
 use nw_memory::{Backend, ByteRange, Error, GuestVa, Memory, Protection};
 use std::{sync::mpsc, time::Duration};
 
@@ -65,7 +65,6 @@ fn replay_producer_publishes_to_the_same_canonical_service() {
 #[test]
 fn loader_consumer_copies_relocates_and_protects_without_kernel_callbacks() {
     for backend in [Backend::Model, Backend::Host] {
-        assert_eq!(lookup_import("nw.memory"), Ok(Service::Memory));
         let m = Memory::with_backend(32, backend);
         let image = m.allocate(32).unwrap();
         let header = m

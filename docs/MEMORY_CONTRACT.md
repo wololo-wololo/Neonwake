@@ -2,8 +2,7 @@
 
 `nw-memory` is the canonical CPU memory service. Memory::new uses actual shared OS
 storage through nw-host; with_backend(Model) uses Vec storage with the same ownership
-implementation. The reference module preserves the earlier, independently locked
-Vec implementation as a conformance oracle. Neither consumer nor Vulkan is a
+implementation. Both run the same tests. Neither consumer nor Vulkan is a
 dependency. See [validation](ISSUE_18_VALIDATION.md) and [kernel services](KERNEL_CONTRACT.md).
 
 ## Identity, bounds and mapping
@@ -30,11 +29,12 @@ each affected backing version once. Multi-segment copies allocate temporary segm
 metadata; reusable CpuLease copies do not allocate after backing creation.
 
 One backing owns one Windows unnamed page-file section or Linux close-on-exec
-memfd. Each alias maps the whole backing at a host-selected address and retains its
-logical offset. This implements unaligned aliases without copying or unaligned OS
-view offsets. It is conservative in virtual address consumption: a tiny alias of a
-large backing reserves a large host view. Bounded-window views are a future measured
-optimization. Guest mappings never replace an existing host address range.
+memfd. Each alias maps only the window that holds its range, at a host-selected
+address. The window starts at the OS allocation granularity (normally 64 KiB on
+Windows, one page on Linux), and the view keeps the offset of its range within it.
+This supports unaligned aliases without copying. The cost of mapping, protecting and
+unmapping, and the address space used, depend on the size of the alias, not its
+backing. Guest mappings never replace an existing host address range.
 
 None/Read/ReadWrite are real OS protections on independent host views, as well as
 checked-copy permissions. No executable/RWX profile is provided. Logical subranges
@@ -64,7 +64,10 @@ exclusive leases serialize CPU read-modify-write transactions across all aliases
 lease/lease_read wait for conflicting CPU leases; try_lease returns Busy.
 External ownership and protection changes return Busy immediately. Do not retain
 a CPU lease while waiting for another operation that needs that backing. Exact
-copies never wait while owning another backing. Unmap/protect/free never implicitly
+copies never wait while owning another backing. Exact reads share a backing with
+other reads; exact writes need exclusive access. Both return Busy on a conflict.
+Publication checks its mapping's protection after the backing is known to be idle,
+so a concurrent protection change can't be missed. Unmap/protect/free never implicitly
 wait for CPU or producer work. Poisoned locks fail explicitly.
 
 Writes coalesce dirty backing-byte intervals. At more than 64 disjoint intervals,
@@ -92,7 +95,8 @@ fence/timeline validation belongs to #22 and must precede calling publish/cancel
 Shutdown rejects new work and wakes CPU waiters, then returns Busy while any lease,
 allocation reservation, mapping reservation or publication remains. Existing owners
 may finish/cancel/release and retry shutdown. Successful shutdown releases views
-before backing handles, outside metadata locks, and is idempotent. Dropping the
+before backing handles, outside metadata locks, and is idempotent. A host view is
+unmapped at most once: if the OS reports a failure, the view is leaked, not retried. Dropping the
 service cannot create a native use-after-free: native/device pointers are not part
 of its safe API. A lost submitted authority intentionally has no force-retire escape.
 

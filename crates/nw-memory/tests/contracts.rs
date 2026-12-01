@@ -181,8 +181,3 @@ corpus!(model, nw_memory, |limit| nw_memory::Memory::with_backend(
     limit,
     nw_memory::Backend::Model
 ));
-corpus!(
-    reference,
-    nw_memory::reference,
-    nw_memory::reference::Memory::new
-);

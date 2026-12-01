@@ -7,10 +7,9 @@ struct FileOperation {
 
 impl Drop for FileOperation {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.services.0.state.lock() {
-            s.active_io -= 1;
-            self.services.0.wake.notify_all();
-        }
+        // Must always be counted, or shutdown would wait forever.
+        recover(&self.services.0.state).active_io -= 1;
+        self.services.0.idle.notify_all();
     }
 }
 

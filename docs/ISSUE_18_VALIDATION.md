@@ -5,7 +5,41 @@ M0 memory/kernel foundation described in the [plan](ISSUE_18_IMPLEMENTATION_PLAN
 Review the host/memory commit before the kernel/consumer commit. The PR records the
 exact tested revision and CI run URLs, avoiding a self-referential commit hash here.
 
-## Acceptance evidence
+## Changes after independent review
+
+The evidence below describes `a722ff21`. An independent review then found problems
+that were fixed when #24 and #28 were combined with main. Where they differ, this
+section is current:
+
+- Publication rechecks protection after it takes the backing lock. Before, a race
+  with `protect` could leave a publication that could never be published.
+- Host views map only their aligned window. The table below compares the results.
+- Each blocked kernel thread has its own wake-up. Worker exit no longer checks every
+  mutex, and each check during shutdown no longer goes through every worker.
+- Exact reads can run at the same time. Workers can start other workers. Dropping the
+  kernel keeps finished results joinable until every worker has exited. A panic payload
+  whose own drop panics can't prevent an exit from being recorded.
+- nw-host's platform calls are now `unsafe`, with documented preconditions. A failed
+  unmap is never retried.
+- The duplicate reference memory model and the `nw.memory` import, which wasn't
+  connected to anything, were removed. The shared tests now run on Model and Host.
+
+Windows x86-64, Rust 1.98.1, release build, one run of each version. Mapping times are
+means of 50 operations on a 4 KiB alias. Round trips are means of 2,000. These are
+observations, not CI limits:
+
+| Workload | `a722ff21` code | Fixed |
+| --- | --- | --- |
+| Map (Read), backing of 1 / 64 / 256 MiB | 4.3 / 143.4 / 547.6 us | 2.6 / 2.5 / 2.5 us |
+| Protect (Read to ReadWrite), same backings | 3.3 / 100.8 / 391.0 us | 0.5 / 0.4 / 0.4 us |
+| Unmap, same backings | 4.8 / 155.5 / 584.9 us | 1.1 / 0.9 / 0.9 us |
+| Event round trip with 0 / 50 / 200 unrelated waiters | 0.5 / 10.4 / 24.2 us | 1.4 / 1.6 / 1.6 us |
+
+With no unrelated waiters, an event round trip is about 1 us slower, because each wait
+now registers itself. In exchange, unrelated waiters have little effect. The combined
+workspace has 91 passing tests on Windows, with 3 GPU tests ignored.
+
+## Acceptance evidence (`a722ff21`)
 
 | Stage | Implementation and executable evidence |
 | --- | --- |
@@ -84,13 +118,13 @@ medians on the same controlled host before drawing regression conclusions.
   a restricted synchronous unsafe host adapter, and bounded fault transport only.
 - #22 supplies genuine Vulkan completion evidence; #4–#6 own GPU residency and
   coherence. The staged producer test proves CPU-side ownership/publication only.
-- Views currently map whole backings; physical residency telemetry, bounded-window
-  views, sparse commitment and native executable profiles are not implemented.
+- Physical residency telemetry, sparse commitment and native executable profiles
+  are not implemented.
 - Synchronous regular-file I/O and worker shutdown are cooperative. Uncooperative
   host code can delay Drop indefinitely; explicit shutdown reports Timeout/Busy.
 - Target import inventory and gameplay/input/audio/persistence acceptance require
   local title evidence. There is no writable save filesystem or claimed playability.
-- #2's second-contributor reproduction is still a separate gate.
+- #2 is closed. A second contributor has reproduced the build.
 
 Keep #18 open for the outstanding integration/target-evidence requirements in its
 current issue description. This report establishes the implemented M0 service subset,

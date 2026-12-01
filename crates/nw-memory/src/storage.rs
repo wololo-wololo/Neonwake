@@ -14,9 +14,14 @@ pub enum Storage {
     Host(nw_host::Backing),
     Model(Arc<Mutex<Vec<u8>>>),
 }
+/// A mapped range. Offsets are relative to its start.
 pub enum View {
     Host(nw_host::View),
-    Model(Arc<Mutex<Vec<u8>>>, Protection),
+    Model {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        start: usize,
+        protection: Protection,
+    },
 }
 impl Storage {
     pub fn rounded_bytes(&self, logical: usize) -> usize {
@@ -37,21 +42,33 @@ impl Storage {
             }
         }
     }
-    pub fn view(&self, p: Protection) -> Result<View, Error> {
+    /// `offset + len` must be within the backing.
+    pub fn view(&self, offset: usize, len: usize, p: Protection) -> Result<View, Error> {
         failure("map")?;
         match self {
-            Self::Host(b) => Ok(View::Host(b.view(p.host()).map_err(host)?)),
-            Self::Model(b) => Ok(View::Model(b.clone(), p)),
+            Self::Host(b) => Ok(View::Host(b.view(offset, len, p.host()).map_err(host)?)),
+            Self::Model(b) => Ok(View::Model {
+                bytes: b.clone(),
+                start: offset,
+                protection: p,
+            }),
         }
     }
 }
 impl View {
+    /// Host address space used. Model views use none.
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Host(v) => v.mapped_bytes(),
+            Self::Model { .. } => 0,
+        }
+    }
     pub fn protect(&mut self, p: Protection) -> Result<(), Error> {
         failure("protect")?;
         match self {
             Self::Host(v) => v.protect(p.host()).map_err(host),
-            Self::Model(_, old) => {
-                *old = p;
+            Self::Model { protection, .. } => {
+                *protection = p;
                 Ok(())
             }
         }
@@ -59,11 +76,16 @@ impl View {
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
         match self {
             Self::Host(v) => v.read(offset, out).map_err(host),
-            Self::Model(b, p) => {
-                if *p == Protection::None {
+            Self::Model {
+                bytes,
+                start,
+                protection,
+            } => {
+                if *protection == Protection::None {
                     return Err(Error::Permission);
                 }
-                out.copy_from_slice(&lock(b)?[offset..offset + out.len()]);
+                let offset = start + offset;
+                out.copy_from_slice(&lock(bytes)?[offset..offset + out.len()]);
                 Ok(())
             }
         }
@@ -71,11 +93,16 @@ impl View {
     pub fn write(&self, offset: usize, input: &[u8]) -> Result<(), Error> {
         match self {
             Self::Host(v) => v.write(offset, input).map_err(host),
-            Self::Model(b, p) => {
-                if *p != Protection::ReadWrite {
+            Self::Model {
+                bytes,
+                start,
+                protection,
+            } => {
+                if *protection != Protection::ReadWrite {
                     return Err(Error::Permission);
                 }
-                lock(b)?[offset..offset + input.len()].copy_from_slice(input);
+                let offset = start + offset;
+                lock(bytes)?[offset..offset + input.len()].copy_from_slice(input);
                 Ok(())
             }
         }
