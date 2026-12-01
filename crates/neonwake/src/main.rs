@@ -4,7 +4,7 @@ use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
 use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
-use nw_vulkan::{Details, Profile};
+use nw_vulkan::{CopyCheck, Details, Profile};
 
 fn read_input(path: &OsStr) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -70,20 +70,52 @@ fn profile_json(profile: &Profile) -> String {
     )
 }
 
+fn vulkan_unavailable(error: nw_vulkan::Error) -> ExitCode {
+    eprintln!("Vulkan check is untested: {error:?}");
+    ExitCode::from(3)
+}
+
 fn run_vulkan_info() -> ExitCode {
-    match nw_vulkan::discover() {
-        Ok(profiles) => {
-            println!(r#"{{"devices":{}}}"#, list(&profiles, profile_json));
-            if profiles.iter().any(Profile::is_supported) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(3)
-            }
-        }
-        Err(error) => {
-            eprintln!("Vulkan discovery is unavailable: {error:?}");
-            ExitCode::from(3)
-        }
+    let profiles = match nw_vulkan::discover() {
+        Ok(profiles) => profiles,
+        Err(error) => return vulkan_unavailable(error),
+    };
+    println!(r#"{{"devices":{}}}"#, list(&profiles, profile_json));
+    if profiles.iter().any(Profile::is_supported) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+/// Fails if any supported device fails. Unsupported devices are not tested.
+fn run_vulkan_check() -> ExitCode {
+    let checks = match nw_vulkan::check_copies() {
+        Ok(checks) => checks,
+        Err(error) => return vulkan_unavailable(error),
+    };
+    let report = list(&checks, |check| {
+        let verdict = match check.profile.is_supported() {
+            true if check.passed() => Verdict::Pass,
+            true => Verdict::Fail,
+            false => Verdict::Untested,
+        };
+        format!(
+            r#"{{"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
+            quote(verdict.name()),
+            quote(&format!("{:?}", check.result)),
+            list(&check.messages, |message| quote(message)),
+            profile_json(&check.profile)
+        )
+    });
+    println!(r#"{{"check":"buffer-round-trip","devices":{report}}}"#);
+    let mut supported = checks.iter().filter(|check| check.profile.is_supported());
+    if supported.clone().next().is_none() {
+        ExitCode::from(3)
+    } else if supported.all(CopyCheck::passed) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -101,14 +133,15 @@ fn main() -> ExitCode {
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
-             neonwake vulkan-info\n\
-             Replay exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
+             neonwake vulkan-info | vulkan-check\n\
+             Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
-            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery only\nTarget-title compatibility: unverified"
+            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and buffer copy check only\nTarget-title compatibility: unverified"
         ),
         ["vulkan-info"] => return run_vulkan_info(),
+        ["vulkan-check"] => return run_vulkan_check(),
         ["replay", _] => return run_replay(&args[1], None),
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {

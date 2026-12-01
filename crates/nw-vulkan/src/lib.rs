@@ -1,6 +1,19 @@
-//! Vulkan capability discovery. It creates no logical device and runs no GPU work.
+//! Vulkan capability discovery and validated backend checks.
+//!
+//! [`discover`] creates no logical device and runs no GPU work.
 
+mod check;
+mod messages;
+
+use std::ffi::CStr;
+
+use ash::ext::{debug_utils, validation_features};
 use ash::{Entry, Instance, vk};
+
+pub use check::{CopyCheck, check_copies};
+use messages::Messages;
+
+const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -8,6 +21,15 @@ pub enum Error {
     LoaderUnavailable,
     /// The loader does not support Vulkan 1.3 instances.
     InstanceVersion,
+    /// The Khronos validation layer is not available.
+    ValidationUnavailable,
+    /// Validation rejected the work, so it was not submitted.
+    Validation,
+    /// The device does not meet the proposed base profile.
+    UnsupportedDevice,
+    /// No usable memory type has the required properties.
+    NoMemoryType,
+    EmptyInput,
     Vulkan(vk::Result),
 }
 
@@ -61,23 +83,39 @@ impl Profile {
 
 /// Destroys the instance before the loader that provides its functions.
 struct Context {
-    // Safety invariant: live, created by `_entry`, with no live child objects.
+    // Safety invariant: live child of `instance`, if present.
+    messenger: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    // Safety invariant: live, created by `_entry`, with no live child objects
+    // when this value is dropped, other than `messenger`.
     instance: Instance,
+    // Safety invariant: every messenger of `instance` reports to this list.
+    messages: Messages,
     _entry: Entry,
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
+        if let Some((functions, messenger)) = self.messenger.take() {
+            // SAFETY: `vkDestroyDebugUtilsMessengerEXT` needs a live messenger,
+            // no concurrent use and no callback in progress. The field invariant
+            // and `&mut self` cover the first two. Callbacks only run during
+            // Vulkan calls, and no other call can be using this instance.
+            unsafe { functions.destroy_debug_utils_messenger(messenger, None) };
+        }
         // SAFETY: `vkDestroyInstance` needs a live instance, no remaining child
-        // objects and no concurrent use. The field invariant gives the first
-        // two, and `&mut self` the third. No custom allocator was used to create
-        // it. `_entry` is dropped after this body, so the loader is still loaded.
+        // objects and no concurrent use. The field invariant and the messenger's
+        // destruction above give the first two, and `&mut self` the third. No
+        // custom allocator was used to create it. This call may still report
+        // messages. `messages` and `_entry` are dropped after this body, so both
+        // the list and the loader are still alive.
         unsafe { self.instance.destroy_instance(None) };
     }
 }
 
 impl Context {
-    fn new() -> Result<Self, Error> {
+    /// With `validate`, fails unless core and synchronization validation can be
+    /// requested. Whether they work is checked by the missing-barrier test.
+    fn new(validate: bool) -> Result<Self, Error> {
         // SAFETY: `Entry::load` needs the system Vulkan library to be a
         // conforming loader whose initialization is sound. That is a trust
         // assumption about the host that cannot be checked here.
@@ -87,21 +125,106 @@ impl Context {
         if version.unwrap_or(vk::API_VERSION_1_0) < vk::API_VERSION_1_3 {
             return Err(Error::InstanceVersion);
         }
+        if validate {
+            // SAFETY: as for the version query above.
+            let layers = unsafe { entry.enumerate_instance_layer_properties() }?;
+            let is_validation =
+                |l: &vk::LayerProperties| l.layer_name_as_c_str() == Ok(VALIDATION_LAYER);
+            if !layers.iter().any(is_validation) {
+                return Err(Error::ValidationUnavailable);
+            }
+        }
+
+        let messages = Messages::default();
         let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let info = vk::InstanceCreateInfo::default().application_info(&application);
-        // SAFETY: `info` and the `application` it borrows are valid and outlive
-        // the call. No layers, extensions, `pNext` chain or allocator are used.
-        // `Context` takes ownership, so the instance is destroyed exactly once.
+        let layers = [VALIDATION_LAYER.as_ptr()];
+        let extensions = [
+            debug_utils::NAME.as_ptr(),
+            validation_features::NAME.as_ptr(),
+        ];
+        let enabled = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut features =
+            vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled);
+        // SAFETY: `messenger_info` needs a clone of `messages` to outlive the
+        // instance. If creation fails, there is no instance, and this local
+        // outlives the call. If it succeeds, `Context` owns both and drops the
+        // list after destroying the instance. Leaking one leaks the other.
+        let mut instance_messenger = unsafe { messages.messenger_info() };
+        let mut info = vk::InstanceCreateInfo::default().application_info(&application);
+        if validate {
+            info = info
+                .enabled_layer_names(&layers)
+                .enabled_extension_names(&extensions)
+                .push_next(&mut features)
+                .push_next(&mut instance_messenger);
+        }
+        // SAFETY: `vkCreateInstance` needs valid info whose pointers outlive the
+        // call. Everything `info` refers to is a local or a static C string. If
+        // chained, the two structures are distinct and correctly typed, and the
+        // extensions they need are requested. Missing layers or extensions cause
+        // an error. `Context` takes ownership, so the instance is destroyed once.
         let instance = unsafe { entry.create_instance(&info, None) }?;
-        Ok(Self {
+        let mut context = Self {
+            messenger: None,
             instance,
+            messages,
             _entry: entry,
-        })
+        };
+        if validate {
+            let functions = debug_utils::Instance::new(&context._entry, &context.instance);
+            // SAFETY: as for `instance_messenger`. `context` owns the list and
+            // destroys this messenger before dropping it.
+            let info = unsafe { context.messages.messenger_info() };
+            // SAFETY: `vkCreateDebugUtilsMessengerEXT` needs a live instance with
+            // `VK_EXT_debug_utils` enabled and valid info, all set up above. The
+            // handle is stored in its owning field, which keeps its invariant.
+            let messenger = unsafe { functions.create_debug_utils_messenger(&info, None) }?;
+            context.messenger = Some((functions, messenger));
+        }
+        Ok(context)
     }
 
-    fn profile(&self, device: vk::PhysicalDevice) -> Profile {
-        // SAFETY: `device` was enumerated from this live instance, and this is a
-        // core Vulkan 1.0 query with no other preconditions.
+    /// Returns a handle to the message list that can outlive this context.
+    fn messages(&self) -> Messages {
+        self.messages.clone()
+    }
+
+    /// # Safety-usable invariant
+    ///
+    /// Every returned handle was enumerated from `self.instance`.
+    fn devices(&self) -> Result<Vec<vk::PhysicalDevice>, Error> {
+        // SAFETY: `vkEnumeratePhysicalDevices` needs a live instance, which the
+        // field invariant gives.
+        Ok(unsafe { self.instance.enumerate_physical_devices() }?)
+    }
+
+    /// Returns a queue family that supports both graphics and compute.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `device` was enumerated from `self.instance`.
+    ///
+    /// Any returned index is a queue family of `device` with both flags.
+    unsafe fn graphics_compute_family(&self, device: vk::PhysicalDevice) -> Option<u32> {
+        let required = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+        // SAFETY: this core Vulkan 1.0 query needs a physical device of a live
+        // instance, given by the precondition and the field invariant.
+        let families = unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(device)
+        };
+        (0..)
+            .zip(families)
+            .find(|(_, family)| family.queue_flags.contains(required))
+            .map(|(index, _)| index)
+    }
+
+    /// # Safety
+    ///
+    /// The caller must ensure that `device` was enumerated from `self.instance`.
+    unsafe fn profile(&self, device: vk::PhysicalDevice) -> Profile {
+        // SAFETY: this core Vulkan 1.0 query needs a physical device of a live
+        // instance, given by the precondition and the field invariant.
         let base = unsafe { self.instance.get_physical_device_properties(device) };
         let api = base.api_version;
         Profile {
@@ -113,13 +236,23 @@ impl Context {
                 vk::api_version_minor(api),
                 vk::api_version_patch(api),
             ],
-            details: (api >= vk::API_VERSION_1_3).then(|| self.details(device, &base.limits)),
+            details: (api >= vk::API_VERSION_1_3).then(|| {
+                // SAFETY: `device` is from this instance, by this function's
+                // precondition, and its Vulkan version was just checked.
+                unsafe { self.details(device, &base.limits) }
+            }),
         }
     }
 
-    /// Must only be called for a Vulkan 1.3 device. The structures chained below
-    /// would be ignored by an older one, which would report nothing as supported.
-    fn details(&self, device: vk::PhysicalDevice, limits: &vk::PhysicalDeviceLimits) -> Details {
+    /// # Safety
+    ///
+    /// The caller must ensure that `device` was enumerated from `self.instance`
+    /// and supports Vulkan 1.3.
+    unsafe fn details(
+        &self,
+        device: vk::PhysicalDevice,
+        limits: &vk::PhysicalDeviceLimits,
+    ) -> Details {
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -145,16 +278,8 @@ impl Context {
                 .get_physical_device_properties2(device, &mut properties)
         };
 
-        // SAFETY: `device` belongs to this live instance, and this is a core
-        // Vulkan 1.0 query with no other preconditions.
-        let families = unsafe {
-            self.instance
-                .get_physical_device_queue_family_properties(device)
-        };
-        let graphics_compute = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-        let has_queue = families
-            .iter()
-            .any(|family| family.queue_flags.contains(graphics_compute));
+        // SAFETY: `device` is from this instance, by this function's precondition.
+        let has_queue = unsafe { self.graphics_compute_family(device) }.is_some();
 
         let required = [
             ("graphics-compute-queue", has_queue),
@@ -222,13 +347,15 @@ impl Context {
 
 /// Reports every Vulkan device in loader order, including unsupported ones.
 pub fn discover() -> Result<Vec<Profile>, Error> {
-    let context = Context::new()?;
-    // SAFETY: the instance stays alive until `context` is dropped, after every
-    // use of these handles. None of them leaves this function.
-    let devices = unsafe { context.instance.enumerate_physical_devices() }?;
-    Ok(devices
+    let context = Context::new(false)?;
+    Ok(context
+        .devices()?
         .into_iter()
-        .map(|device| context.profile(device))
+        .map(|device| {
+            // SAFETY: by the safety-usable invariant of `devices`, `device` was
+            // enumerated from `context`, which is still alive.
+            unsafe { context.profile(device) }
+        })
         .collect())
 }
 
