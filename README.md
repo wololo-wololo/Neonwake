@@ -24,9 +24,11 @@ Rust wrapper around KytyPS5's renderer.
 **Stage: Rust bootstrap and architecture.** The workspace currently contains a small
 status CLI, a CPU-only [synthetic replay harness](docs/REPLAY_FIXTURES.md), a
 host-backed [memory service](docs/MEMORY_CONTRACT.md) and
-[synthetic kernel services](docs/KERNEL_CONTRACT.md). It can also list Vulkan
-device capabilities and run validated copy, compute and offscreen triangle checks.
-It cannot load or execute a guest program or render a guest frame. Rust graphics,
+[synthetic kernel services](docs/KERNEL_CONTRACT.md). A
+[shader compiler](docs/SHADER_COMPILER.md) turns supported RDNA code into verified SSA,
+but not SPIR-V, and a PM4 reader splits streams into packets without running them. It
+can also list Vulkan device capabilities and run validated copy, compute and offscreen
+triangle checks. It cannot load or execute a guest program or render a guest frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.
 
 The previous C++ import is preserved in Git history at
@@ -42,6 +44,9 @@ historical research and regression ideas; it is not linked into the new runtime.
 - [Playability contract](docs/PLAYABILITY.md): the project's completion criteria.
 - [Issue reevaluation](docs/ISSUE_REEVALUATION.md): disposition of every earlier issue.
 - [Development guide](docs/NEONWAKE_DEVELOPMENT.md): bootstrap commands and reference recovery.
+- [RPS5E review and reuse](docs/RPS5E_REUSE.md): imported shader compiler and PM4 components,
+  provenance, limitations and the next reusable subsystems.
+- [Shader compiler integration](docs/SHADER_COMPILER.md): memory boundaries, tests and next gates.
 - [Live implementation plan](https://github.com/wololo-wololo/Neonwake/issues/1).
 
 ```powershell
@@ -71,6 +76,9 @@ licenses before adding them. Historical provenance is recorded in
   [Kyty](https://github.com/InoriRus/Kyty): historical implementation references.
 - [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue): inspiration for the single-title scope.
 - [shadPS4](https://github.com/shadps4-emu/shadPS4): related public research reference.
+- [RPS5E](https://github.com/keklick1337/rps5e): adapted RDNA compiler, resource planning, synthetic interpreter and PM4
+  definitions, credited in [RPS5E_PROVENANCE.json](RPS5E_PROVENANCE.json) and
+  [the reuse review](docs/RPS5E_REUSE.md).
 
 Neonwake is not affiliated with Sony Interactive Entertainment or a game's publisher
 or developer. It distributes no games or copyrighted system software.
