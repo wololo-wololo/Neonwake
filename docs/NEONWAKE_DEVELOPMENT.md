@@ -1,114 +1,56 @@
-# Developing Neonwake
+# Developing Neonwake in Rust
 
-Neonwake starts from KytyPS5 commit
-`86a5da13e483b4f7dd506f7a8332dc714fe66dca` (30 November 2026). The import joins
-Neonwake's original history and the full ancestry of that revision. Emulator source,
-tests, CMake files, vendored libraries and submodule pins are unchanged at import.
-Neonwake's README, development tooling and issue form describe this project's scope.
+The active tree is a new Cargo workspace. It does not build or link the historical
+C++ runtime. The CLI reports bootstrap status only; all runtime and graphics modules
+in the [architecture](RUST_ARCHITECTURE.md) are planned unless explicitly implemented.
 
-The target title has no source-code port available to this project. Changes belong in
-the compatibility runtime. Follow the unnamed-title and sanitized-report policy in
-the [README](../README.md).
+## Build the bootstrap
 
-## Clone and start a task
+Install rustup and the platform linker. On Windows x64, install Visual Studio Build
+Tools with the C++ workload and Windows SDK (needed by the Rust MSVC target, not a
+C++ emulator). On Linux x64, install a C linker/toolchain. The repository pins Rust
+1.98.1, the toolchain already available during the reset; this is not a claim that it
+is the latest release. Do not silently track `stable` in CI.
 
 ```powershell
-git clone --recurse-submodules https://github.com/wololo-wololo/Neonwake.git
+git clone https://github.com/wololo-wololo/Neonwake.git
 cd Neonwake
-git switch -c work/memory-first-access
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo run --locked -p neonwake -- --status
 ```
 
-For an existing checkout, run `git pull --ff-only` on main and then
-`git submodule update --init --recursive`. Do not use `git submodule update --remote`:
-that follows dependency branches rather than the committed revisions.
+These commands apply once the Rust reset is in the checked-out revision. The initial
+workspace has no external dependencies. Commit `Cargo.lock`; add exact dependency
+versions and their license/provenance records with each implementation PR. Crate names
+in the design are boundaries, not instructions to create empty packages in advance.
 
-Keep one task per branch and open a PR against Neonwake's main branch. Link its issue,
-record the tested commit, and attach sanitized test results. Contributors without push
-access can fork Neonwake and submit a PR from their fork. Repository access is managed
-separately from this source import.
+CPU tests, SPIR-V validation, actual GPU tests and guest execution must be reported
+separately. A successful CLI build establishes none of the last three. Add focused
+tests alongside real implementations. Shared reports include commit, tool versions,
+GPU/driver when relevant, commands, pass/fail/skip counts and supported feature profile.
+Private captures belong under ignored `local/` or `captures/`, never in CI artifacts.
 
-## Windows x64 prerequisites
+## Recover the historical reference
 
-These requirements come from the pinned upstream README and workflow, not a successful
-local build of this import:
+The complete imported tree is retained at
+`c4b95202ba1e07071efaee85168bcecb76af253f`, whose upstream baseline is
+`86a5da13e483b4f7dd506f7a8332dc714fe66dca`. `UPSTREAM_BASELINE.json` describes that
+historical tree, not dependencies of the Rust workspace. No history is rewritten.
 
-- Git, Python 3, CMake 3.22.1 or newer, and Ninja.
-- Visual Studio 2022 / Build Tools 2022 with Desktop development with C++, a Windows SDK,
-  and C++ Clang tools for Windows. Use `clang-cl`, not `cl.exe`.
-- `glslangValidator` or `glslang` on PATH. An installed Vulkan SDK may provide it;
-  the upstream CI installs `glslang[tools,opt]:x64-windows` using vcpkg.
-- For the launcher: Qt 6 for MSVC 2022 x64 with Concurrent, Network and Widgets.
-  The imported CI selects Qt 6.10.3. Pass your installation prefix to the script below.
-- For GPU execution: a Vulkan 1.3-capable GPU and driver. RT and individual GPU tests
-  have additional feature requirements; a skipped test is not a pass.
-
-Open the **x64 Native Tools Command Prompt for VS 2022**, then start PowerShell from
-that prompt, or use an equivalent x64 Developer PowerShell. Ensure `clang-cl` is on
-PATH (the VS LLVM x64 bin directory or an installed compatible LLVM toolchain).
+Inspect a file without changing the active tree:
 
 ```powershell
-# Verify the environment without configuring or compiling.
-.\scripts\build-windows.ps1 -QtPrefix 'C:\Qt\6.10.3\msvc2022_64' -CheckOnly
-
-# Build the launcher, emulator and issue #2 test executables; run five CPU tests.
-.\scripts\build-windows.ps1 -QtPrefix 'C:\Qt\6.10.3\msvc2022_64'
-
-# Alternatively, build the emulator/tests without the Qt launcher.
-.\scripts\build-windows.ps1 -WithoutLauncher
+git show c4b95202ba1e07071efaee85168bcecb76af253f:src/graphics/guest_gpu/graphicsRun.h
 ```
 
-The helper validates prerequisites and submodule state, configures Release with fork
-provenance and BUILD_TESTING enabled, builds explicitly named targets, then runs the
-five CPU tests below. It does not install system dependencies or run any game. It
-records versions and the checkout revision under the ignored build directory. CMake
-also fetches pinned upstream dependencies and font resources, so initial configuration
-requires network access. See `3rdparty/CMakeLists.txt` for these pins and hashes.
+For a runnable comparison, make a separate clone and check out that revision, then
+initialize its submodules and follow its own development guide. Keep reference builds
+outside the Rust workspace. The old baseline CI run is historical evidence only;
+neither its success nor failure validates the Rust runtime.
 
-The default build directory is `_Build/neonwake-windows`. The launcher build can be
-staged with:
-
-```powershell
-cmake --install _Build/neonwake-windows --prefix _Build/neonwake-windows/install
-```
-
-## Validation and reporting
-
-The helper builds `memory_tracker_tests`, `page_manager_tests`,
-`virtual_memory_allocation_tests`, `resource_tracking_tests`,
-`resource_materialization_tests` and `shader_recompiler_compute_tests`.
-CTest names for the five CPU tests omit the `_tests` suffix. The helper uses an
-anchored selection and `--no-tests=error`, so accidentally selecting no tests fails.
-
-GPU validation is explicit and must run on a suitable local GPU:
-
-```powershell
-.\_Build\neonwake-windows\shader_recompiler_compute_tests.exe --ray-tracing-only
-.\_Build\neonwake-windows\shader_recompiler_compute_tests.exe --bvh-mirror-only
-.\_Build\neonwake-windows\shader_recompiler_compute_tests.exe --scheduler-only
-.\_Build\neonwake-windows\shader_recompiler_compute_tests.exe --image-overlap-only
-.\_Build\neonwake-windows\shader_recompiler_compute_tests.exe --buffer-cache-gc-only
-```
-
-Record exact commands, configuration, commit, GPU/driver, pass/fail/skip counts and
-sanitized logs. Inspect feature skips even when an executable returns success.
-Hosted CI does not establish hardware RT coverage or target-title compatibility.
-Keep game inputs and identifying captures private. A missing local game input means
-the boot boundary is **not tested**, not a boot failure in the imported runtime.
-
-The inherited build workflow covers Windows, Linux and macOS. Its fork metadata uses
-the current repository; its release job is restricted to the upstream repository and
-will not publish Neonwake releases. See the
-[pinned upstream build guide](https://github.com/KytyPS5/KytyPS5/blob/86a5da13e483b4f7dd506f7a8332dc714fe66dca/README.md#building)
-for other platforms. Future toolchain reproducibility work should pin and validate
-hosted tool versions; upstream runner images and package resolution are not immutable.
-
-## Provenance and current limits
-
-`UPSTREAM_BASELINE.json` records the source commit and every direct submodule SHA.
-Gitlinks remain the authoritative dependency pins; recursive initialization restores
-their own nested pins. Existing copyright and license files remain in place. The
-top-level GPL-2.0 text is the upstream copy.
-
-The source import is one part of issue #2. It does not claim successful compilation,
-passing runtime/GPU tests, a working target-title boot, or a second-contributor build.
-Those outcomes must be recorded with evidence in the issue as they become available.
+Do not treat the old renderer as a correctness oracle. Compare independent synthetic
+expectations first, historical results second, and console evidence where available.
+Ported code or tests retain applicable notices; a fresh tree is not a clean-room claim.

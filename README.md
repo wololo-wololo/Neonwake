@@ -1,98 +1,66 @@
 # Neonwake
 
-[![Status](https://img.shields.io/badge/status-source%20baseline-orange.svg)](#current-status)
-[![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
+Neonwake is a single-title PlayStation 5 translation-layer project being built afresh
+in **Rust**, including its runtime, guest GPU command processor, shader translator,
+memory model, and Vulkan graphics backend. General-purpose compatibility is outside
+the project's scope.
 
-**Neonwake is a single-title PlayStation 5 translation-layer project.** Inspired by
-[Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue), its goal is to get one specific
-PlayStation 5 game running, with [KytyPS5](https://github.com/KytyPS5/KytyPS5) as the
-technical foundation.
-
-Work is driven by what the target title needs to boot, render, and run. General-purpose
-game compatibility is outside the project's scope.
+The selected graphics approach is direct Vulkan through `ash`, with explicit guest
+memory ownership and replay-driven development. This is a new implementation, not a
+Rust wrapper around KytyPS5's renderer.
 
 > [!IMPORTANT]
-> **Keep the target title unnamed.** Refer to it as "the target title" in code, comments,
-> commits, branches, pull requests, issues, logs, and screenshots. Do not include its name
-> or series, and remove identifying paths and details before sharing diagnostics.
-
-## What single-title means here
-
-- **One title sets the priorities.** Changes should address a concrete problem that affects
-  the target title.
-- **Other games are outside the scope.** Compatibility with unrelated titles is not a
-  development goal.
-- **Title-specific workarounds are welcome.** Clearly document temporary patches, skipped
-  operations, and debug switches, including their purpose and known limitations.
-- **General improvements belong upstream.** Changes that benefit the wider emulator should
-  also be considered for [KytyPS5](https://github.com/KytyPS5/KytyPS5).
+> Keep the target title unnamed in code, commits, issues, logs and screenshots.
+> Use "the target title" and remove identifying paths and details from shared reports.
+> Never attach game files, proprietary captures, firmware or keys.
 
 ## Current status
 
-**Stage: source baseline imported.** The repository contains KytyPS5's emulator source,
-build scripts, tests and dependency pins at audited revision
-[`86a5da13e483b4f7dd506f7a8332dc714fe66dca`](https://github.com/KytyPS5/KytyPS5/commit/86a5da13e483b4f7dd506f7a8332dc714fe66dca).
-The import preserves upstream history and notices. This is a development baseline,
-not a verified playable release.
+**Stage: Rust bootstrap and architecture.** The workspace currently contains a small
+status CLI. It cannot load or execute a guest program or render a frame. Rust graphics,
+title boot, fidelity, performance and hardware requirements remain unverified.
 
-Neonwake does not yet have verified boot, rendering, performance, or platform results.
-Progress reported by Vicky-Blue or KytyPS5 belongs to those projects and is not a Neonwake
-compatibility claim.
+The previous C++ import is preserved in Git history at
+[`c4b95202ba1e07071efaee85168bcecb76af253f`](https://github.com/wololo-wololo/Neonwake/commit/c4b95202ba1e07071efaee85168bcecb76af253f).
+Its source and build system have been removed from the active tree. KytyPS5 supplies
+historical research and regression ideas; it is not linked into the new runtime.
 
-## Development direction
+## Start here
 
-- Establish the source baseline and a reproducible build.
-- Record the target title's boot behavior and identify the first blocker.
-- Improve rendering correctness, stability, and performance based on reproducible results.
-- Track temporary workarounds separately from underlying fixes.
-
-The foundation is KytyPS5's C++ translation layer and Vulkan renderer. Start with the
-[development guide](docs/NEONWAKE_DEVELOPMENT.md) for cloning, Windows builds, focused
-tests and source provenance. The [overview issue](https://github.com/wololo-wololo/Neonwake/issues/1)
-tracks the implementation order. [Issue #2](https://github.com/wololo-wololo/Neonwake/issues/2)
-remains open until the build and runtime baseline checks are verified.
+- [Research and architecture](docs/RUST_ARCHITECTURE.md): decisions, source evidence,
+  memory/shader/RT contracts, alternatives and unresolved feasibility questions.
+- [Roadmap](docs/ROADMAP.md): implementation order and measurable gates.
+- [Issue reevaluation](docs/ISSUE_REEVALUATION.md): disposition of every earlier issue.
+- [Development guide](docs/NEONWAKE_DEVELOPMENT.md): bootstrap commands and reference recovery.
+- [Live implementation plan](https://github.com/wololo-wololo/Neonwake/issues/1).
 
 ```powershell
-git clone --recurse-submodules https://github.com/wololo-wololo/Neonwake.git
-cd Neonwake
+cargo run --locked -p neonwake -- --status
 ```
 
-## Bugs and issues
-
-Use [Neonwake issues](https://github.com/wololo-wololo/Neonwake/issues) to track work and
-report problems affecting the target title. Include the tested commit, relevant hardware
-and operating system, reproduction steps, and the expected and observed behavior.
-
-Scrub logs and screenshots of the title's identity and private paths. Never attach game
-files, dumps, firmware, or keys.
+Use the pinned toolchain in `rust-toolchain.toml`. Windows executable builds also need
+the MSVC linker and Windows SDK. The bootstrap has no external crate dependencies and
+does not require a Vulkan SDK; later GPU stages will add their own prerequisites.
 
 ## Contributing
 
-Keep each pull request focused on one problem. Explain why the target title needs the
-change and provide evidence of the result, such as a sanitized log or a focused regression
-test. Mark workarounds clearly and explain what would allow their removal.
-
-AI-assisted contributions are welcome. Contributors remain responsible for understanding,
-reviewing, and testing everything they submit.
-
-## Project boundaries
-
-Neonwake is not affiliated with Sony Interactive Entertainment, PlayStation, or any game's
-publisher or developer. This repository does not distribute games or copyrighted system
-software. Use only game files you have obtained legally.
+Make focused changes with a linked issue, tested revision, commands and evidence.
+Keep unsupported behavior explicit. Skipped draws, placeholder memory, disabled
+required RT, and missing writes cannot count as success. Document workarounds and
+their removal conditions. AI-assisted contributions are welcome; contributors remain
+responsible for understanding, reviewing and testing their work.
 
 ## License and credits
 
-Neonwake is licensed under the [GNU General Public License version 2](LICENSE)
-(`GPL-2.0-only`).
+Neonwake retains [GPL-2.0-only](LICENSE). Starting new source does not relicense its
+history. Preserve applicable notices for any reused code and review dependency
+licenses before adding them. Historical provenance is recorded in
+[UPSTREAM_BASELINE.json](UPSTREAM_BASELINE.json) and [LICENSES](LICENSES).
 
-This README adapts the project structure and single-title approach of
-[Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue), which is licensed under GPL-2.0-only.
+- [KytyPS5](https://github.com/KytyPS5/KytyPS5) and
+  [Kyty](https://github.com/InoriRus/Kyty): historical implementation references.
+- [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue): inspiration for the single-title scope.
+- [shadPS4](https://github.com/shadps4-emu/shadPS4): related public research reference.
 
-- [KytyPS5](https://github.com/KytyPS5/KytyPS5) — the translation-layer foundation.
-- [InoriRus/Kyty](https://github.com/InoriRus/Kyty) — the original project underlying KytyPS5.
-- [shadPS4](https://github.com/shadps4-emu/shadPS4) — acknowledged by Vicky-Blue as a reference
-  for memory behavior, GPU resources, and media playback.
-
-Imported source retains its existing copyright notices and applicable third-party
-licenses. Preserve them in subsequent changes and distributions.
+Neonwake is not affiliated with Sony Interactive Entertainment or a game's publisher
+or developer. It distributes no games or copyrighted system software.
