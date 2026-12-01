@@ -1,0 +1,38 @@
+name: Target-title test result
+description: Report a reproducible Neonwake boot, rendering, audio, input or runtime result.
+title: "[RESULT] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Refer only to "the target title".
+        Remove names, serials, identifying paths and images before sharing evidence.
+        Never attach game files, proprietary dumps, firmware or keys.
+  - type: input
+    id: revision
+    attributes:
+      label: Tested Neonwake commit
+      description: Include the exact commit and any local patches or debug switches.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host and configuration
+      description: OS, CPU, GPU, driver, RAM/VRAM, build configuration and relevant settings.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction and expected result
+      description: Give repeatable steps using synthetic inputs or sanitized descriptions.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Observed result and evidence
+      description: Include sanitized logs, exact test commands, pass/fail/skip counts and the first failing stage. Keep identifying captures private.
+    validations:
+      required: true

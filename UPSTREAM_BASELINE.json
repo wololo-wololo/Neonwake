@@ -1,0 +1,84 @@
+{
+  "repository": "https://github.com/KytyPS5/KytyPS5.git",
+  "commit": "86a5da13e483b4f7dd506f7a8332dc714fe66dca",
+  "import_date": "2026-12-01",
+  "strategy": "Merge upstream ancestry with Neonwake history; retain exact source and dependency pins.",
+  "submodules": [
+    {
+      "path": "3rdparty/LibAtrac9",
+      "commit": "ec8899dadf393f655f2871a94e0fe4b3d6220c9a",
+      "url": "https://github.com/shadps4-emu/ext-LibAtrac9.git"
+    },
+    {
+      "path": "3rdparty/SDL3",
+      "commit": "fa2c02bb6e21974a89ea9824bc53c9932abe5f9c",
+      "url": "https://github.com/libsdl-org/SDL.git"
+    },
+    {
+      "path": "3rdparty/SPIRV-Headers",
+      "commit": "01e0577914a75a2569c846778c2f93aa8e6feddd",
+      "url": "https://github.com/KhronosGroup/SPIRV-Headers.git"
+    },
+    {
+      "path": "3rdparty/SPIRV-Tools",
+      "commit": "7f2d9ee926f98fc77a3ed1e1e0f113b8c9c49458",
+      "url": "https://github.com/KhronosGroup/SPIRV-Tools.git"
+    },
+    {
+      "path": "3rdparty/Vulkan-Headers",
+      "commit": "2fa203425eb4af9dfc6b03f97ef72b0b5bcb8350",
+      "url": "https://github.com/KhronosGroup/Vulkan-Headers.git"
+    },
+    {
+      "path": "3rdparty/VulkanMemoryAllocator",
+      "commit": "a1d434708c217b2a6c7b365f1fe41fa03a562e59",
+      "url": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git"
+    },
+    {
+      "path": "3rdparty/ffmpeg-core",
+      "commit": "9ac4cfd195f192ed8b08566f49c28dbb48d08341",
+      "url": "https://github.com/KytyPS5/ext-ffmpeg-core.git"
+    },
+    {
+      "path": "3rdparty/fmt",
+      "commit": "11ddbcb7898d2d3445d431a54814367b21dee6ad",
+      "url": "https://github.com/fmtlib/fmt.git"
+    },
+    {
+      "path": "3rdparty/imgui",
+      "commit": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "url": "https://github.com/ocornut/imgui.git"
+    },
+    {
+      "path": "3rdparty/magic_enum",
+      "commit": "1384769c66bd16ec9bb1353f45fe8ec8ccc12dbd",
+      "url": "https://github.com/Neargye/magic_enum.git"
+    },
+    {
+      "path": "3rdparty/nlohmann_json",
+      "commit": "272411c5e6ea45919af7673524e74e60c62116df",
+      "url": "https://github.com/nlohmann/json.git"
+    },
+    {
+      "path": "3rdparty/openal-soft",
+      "commit": "b2c48f7718ef3fcf67921a8b6534c4914e328970",
+      "url": "https://github.com/kcat/openal-soft.git"
+    },
+    {
+      "path": "3rdparty/spdlog",
+      "commit": "8671ca4d492c8ee1cdfd3dd88afb9f88dd268178",
+      "url": "https://github.com/gabime/spdlog.git"
+    },
+    {
+      "path": "3rdparty/tracy",
+      "commit": "30997d5ca6bb632cc10807a1da8a6d3de0aeeb3c",
+      "url": "https://github.com/wolfpld/tracy.git"
+    },
+    {
+      "path": "3rdparty/xxHash",
+      "commit": "e573d4d2aaeaba0f3e5a0a9a54144a1f2b4b56e7",
+      "url": "https://github.com/Cyan4973/xxHash.git"
+    }
+  ],
+  "additional_dependencies": "See pinned 3rdparty/CMakeLists.txt for FetchContent commits and downloaded resource hashes."
+}

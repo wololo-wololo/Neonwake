@@ -1,12 +1,12 @@
 # Neonwake
 
-[![Status](https://img.shields.io/badge/status-project%20setup-orange.svg)](#current-status)
+[![Status](https://img.shields.io/badge/status-source%20baseline-orange.svg)](#current-status)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
 **Neonwake is a single-title PlayStation 5 translation-layer project.** Inspired by
 [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue), its goal is to get one specific
 PlayStation 5 game running, with [KytyPS5](https://github.com/KytyPS5/KytyPS5) as the
-intended technical foundation.
+technical foundation.
 
 Work is driven by what the target title needs to boot, render, and run. General-purpose
 game compatibility is outside the project's scope.
@@ -29,9 +29,11 @@ game compatibility is outside the project's scope.
 
 ## Current status
 
-**Stage: repository setup.** This repository currently contains the project README and
-license. Emulator source code, build scripts, tests, and release binaries have not yet
-been added.
+**Stage: source baseline imported.** The repository contains KytyPS5's emulator source,
+build scripts, tests and dependency pins at audited revision
+[`86a5da13e483b4f7dd506f7a8332dc714fe66dca`](https://github.com/KytyPS5/KytyPS5/commit/86a5da13e483b4f7dd506f7a8332dc714fe66dca).
+The import preserves upstream history and notices. This is a development baseline,
+not a verified playable release.
 
 Neonwake does not yet have verified boot, rendering, performance, or platform results.
 Progress reported by Vicky-Blue or KytyPS5 belongs to those projects and is not a Neonwake
@@ -44,10 +46,16 @@ compatibility claim.
 - Improve rendering correctness, stability, and performance based on reproducible results.
 - Track temporary workarounds separately from underlying fixes.
 
-The intended foundation is KytyPS5's C++ translation layer and Vulkan renderer. Build and
-run instructions will be added when Neonwake's source baseline is available. For the
-existing projects, consult the [KytyPS5 documentation](https://github.com/KytyPS5/KytyPS5#building)
-and [Vicky-Blue documentation](https://github.com/wololo-wololo/VIcky-Blue#building).
+The foundation is KytyPS5's C++ translation layer and Vulkan renderer. Start with the
+[development guide](docs/NEONWAKE_DEVELOPMENT.md) for cloning, Windows builds, focused
+tests and source provenance. The [overview issue](https://github.com/wololo-wololo/Neonwake/issues/1)
+tracks the implementation order. [Issue #2](https://github.com/wololo-wololo/Neonwake/issues/2)
+remains open until the build and runtime baseline checks are verified.
+
+```powershell
+git clone --recurse-submodules https://github.com/wololo-wololo/Neonwake.git
+cd Neonwake
+```
 
 ## Bugs and issues
 
@@ -81,10 +89,10 @@ Neonwake is licensed under the [GNU General Public License version 2](LICENSE)
 This README adapts the project structure and single-title approach of
 [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue), which is licensed under GPL-2.0-only.
 
-- [KytyPS5](https://github.com/KytyPS5/KytyPS5) — the intended translation-layer foundation.
+- [KytyPS5](https://github.com/KytyPS5/KytyPS5) — the translation-layer foundation.
 - [InoriRus/Kyty](https://github.com/InoriRus/Kyty) — the original project underlying KytyPS5.
 - [shadPS4](https://github.com/shadps4-emu/shadPS4) — acknowledged by Vicky-Blue as a reference
   for memory behavior, GPU resources, and media playback.
 
-When source code is imported, its existing copyright notices and applicable third-party
-licenses must be preserved.
+Imported source retains its existing copyright notices and applicable third-party
+licenses. Preserve them in subsequent changes and distributions.
