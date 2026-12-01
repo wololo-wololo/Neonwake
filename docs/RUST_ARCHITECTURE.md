@@ -1,5 +1,12 @@
 # Fresh Rust runtime: research and architecture
 
+The primary goal is to make the target title playable on Windows x86-64 PCs through
+a Rust-based PS5 translation layer. This architecture serves that single-title goal;
+general-purpose compatibility is outside scope. The [playability contract](PLAYABILITY.md)
+is the integrated acceptance standard, including gameplay progression, save/load,
+responsive input, fidelity and sustained performance. Synthetic and replay results
+are intermediate evidence only.
+
 Decision date: **1 December 2026**. Status: selected implementation direction, not a
 validated emulator. The user selected a fresh Rust runtime, with KytyPS5 retained in
 Git history. The bootstrap CLI is implemented; the subsystems below are planned.
@@ -255,7 +262,7 @@ blend/logic operations and raster state in the first graphics-state conformance 
 | Guest compiler vertical slice | Guest compute output and guest triangle match independent expected results and validate as SPIR-V | Reduce the subset and inspect the first divergent IR/pass. |
 | RT translation | Software reference and enabled hardware path agree on controlled rays; unsupported patterns remain visible | Retain correct software path; performance and new layout work remain separate. |
 | Integrated title replay | Complete local dependencies, no skipped required work, first divergent pass identified | Missing input means untested; missing semantics gets a focused blocker. |
-| Fidelity and sustained operation | Matched trusted reference, three 30-minute runs, bounded memory, no strict errors | Do not call it playable/fidelity-verified; investigate specific artifacts or stalls. |
+| Target-title playability | All [playability gates](PLAYABILITY.md): progression, save/relaunch/load, trusted fidelity, cold/warm frame pacing, input latency, three 30-minute runs and a two-hour session within memory budgets | Missing or failing gates block the playable claim; track the next gameplay blocker and limit claims to tested coverage. |
 
 CPU CI: formatting/lints, parsers, address/range properties, memory-state tests,
 semantic IR tests and malformed-input fuzzing. Use Miri only on suitable pure Rust
@@ -279,10 +286,13 @@ first guest execution and guest-rendered vertical slices pass. With two contribu
 one can own runtime/memory and one compiler/backend; review shared contracts together
 and avoid simultaneous rewrites of every subsystem.
 
-Keep P0 focused on those slices and the next proven blocker. Conditional image/RT
+Keep P0 focused on those slices and the next proven blocker to playing the target title. Conditional image/RT
 issues can close as not required with evidence, but baseline Rust implementations
 cannot be declared complete because the old implementation passed. Delay pipeline,
-RT and residency optimizations until the relevant output is correct. If complete
+RT and residency optimizations until the relevant output is correct, then promote
+them whenever measured performance blocks the playability contract. Required input,
+audio, persistence, progression and I/O services are integration blockers owned by
+NW-15, not optional post-rendering polish. If complete
 backing is infeasible, the guest ISA cannot be translated faithfully, or the execution
 boundary fails, record a design revision before spending effort on later polish.
 

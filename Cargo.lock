@@ -36,6 +36,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-memory"
+version = "0.1.0"
+
+[[package]]
 name = "nw-replay"
 version = "0.1.0"
 

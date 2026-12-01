@@ -57,11 +57,21 @@ fn vulkan_info_reports_devices_or_untested() {
 }
 
 #[test]
+fn status_does_not_claim_guest_execution_or_compatibility() {
+    let output = neonwake(&["--status"]);
+    assert!(output.status.success());
+    let status = stdout(&output);
+    assert!(status.contains("Guest execution: not implemented"));
+    assert!(status.contains("Target-title compatibility: unverified"));
+}
+
+#[test]
 fn private_arguments_are_never_echoed() {
     for (args, code) in [
         (&["replay", "private-name.nwfix"][..], 3),
         (&["replay", FIXTURE, "--inject", "private-name"], 2),
         (&["private-name"], 2),
+        (&["--game", "private-name"], 2),
     ] {
         let output = neonwake(args);
         assert_eq!(output.status.code(), Some(code), "{args:?}");
