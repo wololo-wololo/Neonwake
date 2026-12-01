@@ -8,7 +8,7 @@
 
 use super::plan::ShaderResourcePlan;
 use super::value::{ValueId, ValueKind, evaluate_operation};
-use crate::fxhash::HashMap;
+use crate::hash::HashMap;
 use crate::inline_constants;
 use std::cell::RefCell;
 

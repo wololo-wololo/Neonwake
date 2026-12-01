@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions may correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! SplitDescriptorPhis: an image read whose descriptor is a phi of
 //! different static descriptors (chosen by control flow) is duplicated once
@@ -12,7 +14,7 @@
 //! side effects, so executing every copy is harmless.
 
 use crate::cfg::dom;
-use crate::fxhash::HashMap;
+use crate::hash::HashMap;
 use crate::ssa::build::block_successors;
 use crate::ssa::*;
 
@@ -53,7 +55,7 @@ fn collect_phis(func: &Function, v: Value, depth: u32, out: &mut Vec<Value>) {
 }
 
 struct Ctx<'a> {
-    idom: &'a [usize],
+    dominance: &'a dom::Dominance,
     pos: Vec<(usize, usize)>,
     at_block: usize,
     at_index: usize,
@@ -71,7 +73,7 @@ impl Ctx<'_> {
         if b == self.at_block {
             i < self.at_index
         } else {
-            dom::dominates(self.idom, b, self.at_block)
+            self.dominance.dominates(b, self.at_block)
         }
     }
 }
@@ -230,7 +232,8 @@ fn split_one(func: &mut Function, v: Value) -> bool {
         return false;
     };
     let succs = block_successors(func);
-    let idom = dom::dominators(&succs, func.entry.index());
+    let entry = func.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
     let mut pos = vec![(usize::MAX, 0); func.values.len()];
     for &b in &func.order {
         for (i, &x) in func.block(b).insts.iter().enumerate() {
@@ -239,7 +242,7 @@ fn split_one(func: &mut Function, v: Value) -> bool {
     }
     let (at_block, at_index) = pos[v.index()];
     let ctx = Ctx {
-        idom: &idom,
+        dominance: &dominance,
         pos,
         at_block,
         at_index,

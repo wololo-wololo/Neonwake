@@ -8,8 +8,7 @@
 //! with a flat guest memory, LDS, per-invocation scratch and captured
 //! exports. It is the reference for unit tests of instruction semantics.
 //!
-//! The one divergent branch it accepts is the shape the ExecRunGrouping
-//! pass ([`crate::opt::exec_runs`]) creates: a selection whose only arm is
+//! The one divergent branch it accepts is a selection whose only arm is
 //! per-invocation arithmetic. Every invocation runs the arm (it has no
 //! effects) and the join's phis pick per invocation.
 

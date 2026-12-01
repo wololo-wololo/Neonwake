@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Embedded vertex fetch: finds the attribute-table and buffer-table walks of
 //! a vertex prolog and the buffer loads they end in, so the host can bind

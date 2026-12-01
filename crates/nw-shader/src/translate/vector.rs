@@ -1461,21 +1461,11 @@ impl<'a> Translator<'a> {
     /// VGPR `base + offset` (uniform offset). An index at or past the
     /// window reads v0 (measured on RDNA2).
     fn relative_read(&mut self, base: u32, offset: Value) -> Value {
-        if super::relative_pick_enabled() {
-            let window: Vec<Value> = (base..self.vector_limit)
-                .map(|reg| self.vgpr(reg))
-                .collect();
-            let fallback = self.vgpr(0);
-            return self.b().pick(offset, &window, fallback);
-        }
-        let mut acc = self.vgpr(0);
-        for reg in base..self.vector_limit {
-            let k = self.b().u32(reg - base);
-            let hit = self.b().icmp(ICmp::Eq, offset, k);
-            let v = self.vgpr(reg);
-            acc = self.b().select(hit, v, acc);
-        }
-        acc
+        let window: Vec<Value> = (base..self.vector_limit)
+            .map(|reg| self.vgpr(reg))
+            .collect();
+        let fallback = self.vgpr(0);
+        self.b().pick(offset, &window, fallback)
     }
 
     /// Write VGPR `base + offset` under EXEC and the DPP write mask (and
@@ -1488,7 +1478,7 @@ impl<'a> Translator<'a> {
         dm: &DstMods,
         enable: Option<Value>,
     ) {
-        if dm.dpp.is_none() && super::relative_pick_enabled() {
+        if dm.dpp.is_none() {
             // EXEC (and `enable`) decide the value once: lanes that do not
             // write keep the register's own value, so each register then
             // needs only its index test.

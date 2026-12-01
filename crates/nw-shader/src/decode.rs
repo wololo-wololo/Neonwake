@@ -449,8 +449,13 @@ fn decode_sopk(word: u32) -> Result<Opcode, InstructionError> {
 }
 
 /// SDWA (0xF9), DPP16 (0xFA), DPP8 (0xE9/0xEA) or literal (0xFF) src0.
+/// SRC0 selects DPP8, SDWA or DPP, whose control dword follows.
+fn vop_modifier(src0: u32) -> bool {
+    matches!(src0, 0xE9 | 0xEA | 0xF9 | 0xFA)
+}
+
 fn vop_src0_extra(src0: u32) -> bool {
-    matches!(src0, 0xE9 | 0xEA | 0xF9 | 0xFA | 0xFF)
+    vop_modifier(src0) || src0 == 0xFF
 }
 
 fn decode_vop1(word: u32) -> Result<(Opcode, usize), InstructionError> {
@@ -553,9 +558,12 @@ pub fn vop1_opcode(opcode: u32) -> Option<Opcode> {
 fn decode_vop2(word: u32) -> Result<(Opcode, usize), InstructionError> {
     let opcode = (word >> 25) & 0x3F;
     // FMAMK/FMAAK/MADMK/MADAK carry a literal dword after the opcode word.
-    let size = if matches!(opcode, 0x20 | 0x21 | 0x2C | 0x2D | 0x37 | 0x38)
-        || vop_src0_extra(word & 0x1FF)
-    {
+    let literal = matches!(opcode, 0x20 | 0x21 | 0x2C | 0x2D | 0x37 | 0x38);
+    // SDWA and DPP use that dword, so these opcodes would lose an operand.
+    if literal && vop_modifier(word & 0x1FF) {
+        return Err(unknown(Encoding::Vop2, opcode, word));
+    }
+    let size = if literal || vop_src0_extra(word & 0x1FF) {
         2
     } else {
         1

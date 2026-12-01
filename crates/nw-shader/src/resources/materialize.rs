@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 and KytyPS5 (both GPL-2.0-only),
+// Copyright the AnyPS5 and KytyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Per-draw materialisation: resolve a plan against one draw's inputs into
 //! concrete descriptor words ([`ResourceSnapshot`]) and the module-affecting
@@ -1014,20 +1016,17 @@ fn materialize_indirect_image(
     // (the heap's records from offset 0 on), reading its keys itself.
     let entries = scalar_buffer_size(heap) / TABLE_ENTRY_BYTES;
     let host_map = || {
-        (bindless_tables_enabled()
-            && bindless_eligible(image)
-            && entries <= BINDLESS_MAP_MAX_ENTRIES)
-            .then(|| {
-                let mut words = [0u32; 4];
-                words.copy_from_slice(heap);
-                IndirectImageTable {
-                    keys: vec![0],
-                    candidates: vec![0],
-                    descriptors: vec![vec![0; 8]],
-                    bindless: Some((words, 0, entries as u32)),
-                    ..Default::default()
-                }
-            })
+        (bindless_eligible(image) && entries <= BINDLESS_MAP_MAX_ENTRIES).then(|| {
+            let mut words = [0u32; 4];
+            words.copy_from_slice(heap);
+            IndirectImageTable {
+                keys: vec![0],
+                candidates: vec![0],
+                descriptors: vec![vec![0; 8]],
+                bindless: Some((words, 0, entries as u32)),
+                ..Default::default()
+            }
+        })
     };
     let material_stride = (material[1] >> 16) & 0x3FFF;
     if material_stride != indirect.selector_stride {
@@ -1227,14 +1226,6 @@ pub const BINDLESS_TABLE_SLOTS: usize = 16;
 /// Most records of a table selected through the host table map.
 pub const BINDLESS_MAP_MAX_ENTRIES: u64 = 1 << 20;
 
-/// `NEONWAKE_BINDLESS_TABLES=0`: a bindless table too large to bind per draw
-/// (whose keys the draw does not narrow) fails the draw instead of being
-/// selected through the host table map.
-pub fn bindless_tables_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("NEONWAKE_BINDLESS_TABLES").is_ok_and(|v| v == "0"))
-}
-
 /// A table image the host table map can select: sampled and read-only,
 /// with a 256-bit T# and a view the program can declare without its
 /// descriptor (not multisampled). Its view is the instruction's dimension
@@ -1332,9 +1323,7 @@ fn materialize_table_image(
     let base_of = |d: &[u32]| (d[0] as u64 | ((d[1] as u64) << 32)) & ADDRESS_MASK;
     // Selected through the host table map: the program reads each
     // record's image, whatever its class or shape.
-    let bindless = bindless_tables_enabled()
-        && bindless_eligible(image)
-        && entries <= BINDLESS_MAP_MAX_ENTRIES;
+    let bindless = bindless_eligible(image) && entries <= BINDLESS_MAP_MAX_ENTRIES;
     let host_map = || {
         let mut words = [0u32; 4];
         words.copy_from_slice(heap);

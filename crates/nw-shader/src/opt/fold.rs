@@ -7,7 +7,7 @@
 //! plus dominator-scoped common subexpression elimination.
 
 use crate::cfg::dom;
-use crate::fxhash::HashMap;
+use crate::hash::HashMap;
 use crate::interp::eval::{EvalError, eval};
 use crate::ssa::build::block_successors;
 use crate::ssa::*;

@@ -11,7 +11,7 @@
 use super::func::*;
 use super::op::*;
 use crate::cfg::dom;
-use crate::fxhash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 /// Successor lists indexed by block index (only blocks in `order`).
 pub fn block_successors(func: &Function) -> Vec<Vec<usize>> {

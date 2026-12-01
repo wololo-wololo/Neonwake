@@ -58,21 +58,8 @@ pub struct CacheStatistics {
     pub replay_recycled: u64,
 }
 
-/// Templates kept per plan (one per specialization signature); 8 with
-/// `NEONWAKE_LAYOUT_INTERN=0` (a plan sampling many texture formats and
-/// swizzles rebuilt its templates over and over).
-fn max_templates() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        if std::env::var("NEONWAKE_LAYOUT_INTERN")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-        {
-            8
-        } else {
-            16
-        }
-    })
-}
+/// Templates kept per plan (one per specialization signature).
+const MAX_TEMPLATES: usize = 16;
 
 /// Snapshots handed out by patched replays that are kept for reuse: one
 /// nobody else holds any more is written over by a later patch.
@@ -83,9 +70,6 @@ const RECYCLED_SNAPSHOTS: usize = 32;
 fn take_recycled(
     recycled: &mut std::collections::VecDeque<Arc<ResourceSnapshot>>,
 ) -> Option<Arc<ResourceSnapshot>> {
-    if !recycle_enabled() {
-        return None;
-    }
     // The most recently recycled free snapshot (its memory is the most
     // likely still cached). The count (a plain load) passes over
     // snapshots still held without the atomic exchange of `Arc::get_mut`.
@@ -99,22 +83,10 @@ fn recycle(
     recycled: &mut std::collections::VecDeque<Arc<ResourceSnapshot>>,
     snapshot: Arc<ResourceSnapshot>,
 ) {
-    if !recycle_enabled() {
-        return;
-    }
     if recycled.len() >= RECYCLED_SNAPSHOTS {
         recycled.pop_front();
     }
     recycled.push_back(snapshot);
-}
-
-/// `NEONWAKE_PATCH_IN_PLACE=0`: every patched replay allocates its snapshot.
-fn recycle_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("NEONWAKE_PATCH_IN_PLACE")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-    })
 }
 
 struct Template {
@@ -269,7 +241,7 @@ pub struct ResourceMaterializationCache {
     old: HashMap<u64, Vec<Entry>>,
     statistics: CacheStatistics,
     /// Replay state per plan id.
-    plans: HashMap<u64, PlanReplay, crate::fxhash::FxBuildHasher>,
+    plans: HashMap<u64, PlanReplay, crate::hash::BuildHasher>,
     replay: ReplayState,
 }
 
@@ -422,7 +394,7 @@ impl ReplayState {
                 last_snapshot: snapshot.clone(),
             },
         );
-        templates.truncate(max_templates());
+        templates.truncate(MAX_TEMPLATES);
         statistics.replay_templates += 1;
         statistics.misses += 1;
         Some(Ok((snapshot, specialization)))

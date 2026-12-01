@@ -316,15 +316,13 @@ fn decode_segment_through(
         let opcode = instruction.opcode;
         let call = crate::cfg::calls::is_call(&instruction) && opcode == Opcode::SSwappcB64;
         instructions.push(instruction);
-        if call {
-            let window = Program::new(address, instructions.clone());
-            if let Some(target) =
-                crate::cfg::graph::direct_setpc_target(&window, instructions.len() - 1)
-                && target > pc as u64
-                && target < u32::MAX as u64
-            {
-                furthest_forward_target = furthest_forward_target.max(target as u32);
-            }
+        if call
+            && let Some(target) =
+                crate::cfg::graph::direct_setpc_target(&instructions, instructions.len() - 1)
+            && target > pc as u64
+            && target < u32::MAX as u64
+        {
+            furthest_forward_target = furthest_forward_target.max(target as u32);
         }
         pc += bytes;
 

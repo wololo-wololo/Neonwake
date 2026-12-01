@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions may correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! MODE round fields (MODE[1:0] f32, MODE[3:2] f16/f64) through the control
 //! flow graph: `s_round_mode`, `s_setreg_imm32_b32` and `s_setreg_b32` of

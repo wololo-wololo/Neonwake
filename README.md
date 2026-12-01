@@ -73,12 +73,19 @@ licenses before adding them. Historical provenance is recorded in
 [UPSTREAM_BASELINE.json](UPSTREAM_BASELINE.json) and [LICENSES](LICENSES).
 
 - [KytyPS5](https://github.com/KytyPS5/KytyPS5) and
-  [Kyty](https://github.com/InoriRus/Kyty): historical implementation references.
+  [Kyty](https://github.com/InoriRus/Kyty): historical implementation references. Parts of
+  the imported resource tracking, materialization and provenance tests also correspond
+  to KytyPS5 (GPL-2.0-only, Copyright the KytyPS5 contributors). KytyPS5 is based on
+  Kyty (MIT, Copyright (c) 2021 InoriRus), whose notice is [kept here](LICENSES/Kyty-MIT.txt).
+- [AnyPS5](https://github.com/boykopovar/AnyPS5) (GPL-2.0-only, Copyright the AnyPS5
+  contributors): parts of the imported control-flow, float and resource code and tests
+  correspond to it.
 - [Vicky-Blue](https://github.com/wololo-wololo/VIcky-Blue): inspiration for the single-title scope.
 - [shadPS4](https://github.com/shadps4-emu/shadPS4): related public research reference.
 - [RPS5E](https://github.com/keklick1337/rps5e): adapted RDNA compiler, resource planning, synthetic interpreter and PM4
   definitions, credited in [RPS5E_PROVENANCE.json](RPS5E_PROVENANCE.json) and
-  [the reuse review](docs/RPS5E_REUSE.md).
+  [the reuse review](docs/RPS5E_REUSE.md). The earlier source of much of this code is
+  unknown. The record lists each match we found, and how sure we are.
 
 Neonwake is not affiliated with Sony Interactive Entertainment or a game's publisher
 or developer. It distributes no games or copyrighted system software.

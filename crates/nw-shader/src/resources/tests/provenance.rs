@@ -2,8 +2,10 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to KytyPS5 (GPL-2.0-only),
+// Copyright the KytyPS5 contributors; see RPS5E_PROVENANCE.json.
 
-//! Scalar-provenance cases (ported from another emulator's test suite and
+//! Scalar-provenance cases (some correspond to KytyPS5's tests, and are
 //! re-expressed as gfx10 programs where the decoder can express them).
 
 use super::*;

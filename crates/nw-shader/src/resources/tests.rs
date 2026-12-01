@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Value-graph and planning tests on hand-assembled programs.
 
@@ -1152,13 +1154,11 @@ fn replay_patches_reuse_only_snapshots_no_one_holds() {
         );
     }
     assert_eq!(*held, kept, "a snapshot still held is left alone");
-    if std::env::var("NEONWAKE_PATCH_IN_PLACE").is_err() {
-        assert!(
-            cache.statistics().replay_recycled > 100,
-            "{:?}",
-            cache.statistics()
-        );
-    }
+    assert!(
+        cache.statistics().replay_recycled > 100,
+        "{:?}",
+        cache.statistics()
+    );
 }
 
 /// A V# without records has one specialization whatever its stride,

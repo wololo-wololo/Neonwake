@@ -22,13 +22,13 @@
 
 use super::uniform::uniform_values;
 use crate::cfg::dom;
-use crate::fxhash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 use crate::ssa::build::block_successors;
 use crate::ssa::*;
 
 fn def_dominates(
     func: &Function,
-    idom: &[usize],
+    dominance: &dom::Dominance,
     position: &[(usize, usize)],
     def: Value,
     use_block: usize,
@@ -45,7 +45,7 @@ fn def_dominates(
     if b == use_block {
         return i < use_index;
     }
-    dom::dominates(idom, b, use_block)
+    dominance.dominates(b, use_block)
 }
 
 fn positions(func: &Function) -> Vec<(usize, usize)> {
@@ -117,7 +117,8 @@ fn lane_values(
 pub fn eliminate_read_lanes(func: &mut Function) -> usize {
     let uniform = uniform_values(func);
     let succs = block_successors(func);
-    let idom = dom::dominators(&succs, func.entry.index());
+    let entry = func.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
     let pos = positions(func);
     let mut replace = HashMap::default();
     for &b in &func.order {
@@ -141,7 +142,8 @@ pub fn eliminate_read_lanes(func: &mut Function) -> usize {
             out.remove(&v);
             if out.len() == 1 {
                 let x = *out.iter().next().unwrap();
-                if def_dominates(func, &idom, &pos, x, b.index(), i) && !depends_on(func, x, v) {
+                if def_dominates(func, &dominance, &pos, x, b.index(), i) && !depends_on(func, x, v)
+                {
                     replace.insert(v, x);
                 }
             }
@@ -404,9 +406,16 @@ struct Marks {
     generation: u32,
     mark: Vec<u32>,
     stack: Vec<Value>,
-    /// Values one walk may visit: twice the program's instructions, at
-    /// least 4096 (a walk visits each value derived from its select once).
-    limit: usize,
+    /// Uses that all the walks of a round may check together. This keeps a
+    /// round linear: each walk could otherwise cover the whole program. Once
+    /// it runs out, the other selects are kept, which is always correct.
+    remaining: usize,
+}
+
+/// Uses a round of walks may check: a fixed number per instruction, with
+/// enough for small programs to be optimized fully.
+fn walk_budget(func: &Function) -> usize {
+    func.instruction_count().saturating_mul(16).max(1 << 18)
 }
 
 /// An image operation whose result in an invocation depends only on that
@@ -523,12 +532,15 @@ fn unobserved(
     marks.stack.clear();
     marks.stack.push(select);
     marks.mark[select.index()] = generation;
-    let mut seen = 1usize;
     while let Some(v) = marks.stack.pop() {
         if branch_conds[v.index()] {
             return false;
         }
         for &(user, k) in users.of(v) {
+            let Some(remaining) = marks.remaining.checked_sub(1) else {
+                return false;
+            };
+            marks.remaining = remaining;
             let k = k as usize;
             if eliminated[user.index()] && k != 1 {
                 continue;
@@ -558,10 +570,6 @@ fn unobserved(
             }
             if marks.mark[user.index()] != generation {
                 marks.mark[user.index()] = generation;
-                seen += 1;
-                if seen > marks.limit {
-                    return false;
-                }
                 marks.stack.push(user);
             }
         }
@@ -974,7 +982,7 @@ fn memoised_round(w: &Walk<'_>) -> Option<HashMap<Value, Value>> {
         generation: 0,
         mark: vec![0; n],
         stack: Vec::new(),
-        limit: (2 * func.instruction_count()).max(4096),
+        remaining: walk_budget(func),
     };
     let mut replace = HashMap::default();
     let mut eliminated = vec![false; n];
@@ -1023,7 +1031,7 @@ fn plain_round(w: &Walk<'_>) -> HashMap<Value, Value> {
         generation: 0,
         mark: vec![0; func.values.len()],
         stack: Vec::new(),
-        limit: (2 * func.instruction_count()).max(4096),
+        remaining: walk_budget(func),
     };
     let mut replace = HashMap::default();
     let mut eliminated = vec![false; func.values.len()];

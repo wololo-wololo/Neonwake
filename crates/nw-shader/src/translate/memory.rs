@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Memory instructions (LDS, buffer, global/flat/scratch, image), exports
 //! and attribute interpolation.

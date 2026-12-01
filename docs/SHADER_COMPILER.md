@@ -4,7 +4,7 @@
 `22e26be3326a3d06fe1f5dd937a0fa8fcf996196`. The
 [reuse review](RPS5E_REUSE.md) records the source inventory, alternatives and
 remaining subsystem candidates. [Provenance](../RPS5E_PROVENANCE.json) records
-original-file hashes and notices. This implements part of NW-20 (#21).
+original-file hashes, notices and [earlier sources](RPS5E_REUSE.md#earlier-sources). This implements part of NW-20 (#21).
 
 ## Pipeline and review entry points
 
@@ -18,17 +18,18 @@ original-file hashes and notices. This implements part of NW-20 (#21).
    symbolic. Reads from the explicitly captured code object can be folded.
 5. `src/resources/`: construct descriptor value graphs, plans and binding layouts;
    materialize per-launch descriptor values using captured data.
-6. `src/interp/` and `src/testing.rs`: a CPU reference interpreter and handwritten
+6. `src/interp/` and `src/testing.rs`: a CPU reference interpreter and
    instruction builders for synthetic regression tests.
 
-Paths above are relative to `crates/nw-shader`. The complete pure library is
-retained because analyses, lowering and resource planning share internal models.
+Paths above are relative to `crates/nw-shader`. Most of the
+pure library is kept because analyses, lowering and resource planning share
+internal models. Unused modules and passes were removed.
 SPIR-V emission is a different upstream subsystem and is not included here.
 
 ## Canonical memory boundary
 
 Use `memory::Snapshot::capture(&memory, mapping, range)` to obtain code or descriptor
-bytes. Capture holds a CPU lease while copying bytes and recording backing version,
+bytes. Capture holds a shared read lease while copying bytes and recording backing version,
 then releases it. Compilation holds no lease and cannot mutate live guest memory.
 Snapshot identity includes the original mapping generation, byte range, canonical
 backing ID and content version. A write through any alias invalidates that version.
@@ -37,8 +38,8 @@ Unmap/remap at the same address invalidates the mapping even if bytes are unchan
 Snapshots are at most 1 MiB, dword aligned, and wholly inside one mapping.
 Cross-mapping captures fail rather than combining different instants or acquiring
 leases in an unsafe order. Independent code and descriptor captures are not an
-atomic multi-object snapshot. The adapter uses the committed `Memory::lease` API,
-so it works without depending on the parallel issue #18 implementation.
+atomic multi-object snapshot. Captures can share a backing with other reads.
+A thread that holds an exclusive lease on a backing must not capture from it.
 
 `Snapshot::is_current` rechecks mapping identity, read permission and backing
 version. This is an advisory cache check, not authorization to submit: later writes
@@ -62,9 +63,20 @@ reachable-memory validation remain the future executor's responsibility.
 
 The exported low-level models and helper APIs operate on trusted inputs for
 research and synthetic tests. They are not a fully sandboxed hostile-input
-compiler. Bounds limit input and branch counts, not worst-case compile time.
-Upstream tuning variables now use `NEONWAKE_*`; a future persistent cache must
-include all semantic options, tuning settings and backend capabilities in its key.
+compiler. `memory::compile` also has these limits:
+
+| Limit | Value | When it is checked |
+| --- | --- | --- |
+| Nested selections and loops | 96. A loop can use two levels | Loops are checked before lowering, and all nesting before translation. The structurizer runs on its own 256 MiB stack, and the rest works on a 1 MiB stack in tests |
+| IR values before optimization | 1,048,576 | After each translated instruction |
+| Plain masked-select walks | 16 steps per instruction, and at least 262,144 in each round | When this runs out, the remaining selects that need a plain walk are kept. This is always correct, but less optimized |
+
+Tests check that time grows roughly in line with program size for long
+arithmetic and call sequences, and for rejecting deep loops and branches. This
+doesn't prove that every accepted program compiles in linear time.
+
+No environment variable changes the result. A future persistent cache must still
+include a compiler version, all semantic options and backend capabilities in its key.
 
 ## Tests and limits
 
@@ -77,13 +89,13 @@ load/store execution. The interpreter's sparse, zero-filling fixture memory is
 deliberately confined to the reference harness and is never the guest memory owner.
 
 Imported unit and integration tests cover graph/SSA invariants, branch selections,
-loops, EXEC masks, cross-lane operations, MODE writes/rounding, computed jumps and
-optimization. Optimized and unoptimized results are compared, and selected tests
+loops, EXEC masks, cross-lane operations, rounding, computed jumps and
+optimization. The imported MODE-register tests were removed, and need to be rewritten.
+`tests/limits.rs` tests the limits above. Optimized and unoptimized results are compared, and selected tests
 also compare independent expected values or a direct control-flow oracle.
 
 No device objects, SPIR-V, Vulkan dispatch, texture upload, runtime RT structures,
-console equivalence or target-title performance are established. RT-loop and
-wave64 optimizations are reusable compiler code, not completed hardware features.
+console equivalence or target-title performance are established.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 

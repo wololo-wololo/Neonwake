@@ -49,6 +49,8 @@ pub struct Snapshot {
     bytes: Vec<u8>,
 }
 
+/// Capturing and checking take a shared read lease. Never do either while this
+/// thread holds an exclusive lease on the same backing: it would wait for itself.
 impl Snapshot {
     /// One mapping per snapshot. This rejects cross-mapping requests instead of
     /// combining bytes from different points in time or acquiring leases in a cycle.
@@ -60,7 +62,7 @@ impl Snapshot {
         {
             return Err(Error::InvalidRange);
         }
-        let lease = memory.lease(mapping)?;
+        let lease = memory.lease_read(mapping)?;
         let mut bytes = vec![0; range.len() as usize];
         lease.read(range.start(), &mut bytes)?;
         let (backing, version) = lease.backing_version()?;
@@ -85,7 +87,7 @@ impl Snapshot {
     /// Revalidate the original mapping (including read permission) and backing.
     /// Conservatively invalidates on any write to the same canonical backing.
     pub fn is_current(&self, memory: &Memory) -> Result<bool, Error> {
-        let lease = memory.lease(self.identity.mapping)?;
+        let lease = memory.lease_read(self.identity.mapping)?;
         lease.read(self.identity.range.start(), &mut [0u8; 1])?;
         let current = lease.backing_version()?;
         Ok(current == (self.identity.backing, self.identity.version))

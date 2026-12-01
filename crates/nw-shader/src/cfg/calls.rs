@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions may correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Scalar subroutine calls: S_CALL_B64 and S_SWAPPC_B64 with a link
 //! register, each paired with the S_SETPC_B64 that returns through the
@@ -302,7 +304,7 @@ fn transfer_targets(
             out.push(next);
         }
     } else if i.opcode.is_computed_jump() {
-        let off = direct_setpc_target(p, index)?;
+        let off = direct_setpc_target(&p.instructions, index)?;
         out.push(offset_index.get(&off).copied().unwrap_or(n));
     } else {
         out.push(next);
@@ -348,7 +350,7 @@ pub fn analyze(p: &Program, wave64: bool) -> Result<Vec<ScalarCall>, CallError> 
                 )
             })?
         } else {
-            let off = direct_setpc_target(p, k).ok_or_else(|| {
+            let off = direct_setpc_target(&p.instructions, k).ok_or_else(|| {
                 err(
                     p,
                     k,

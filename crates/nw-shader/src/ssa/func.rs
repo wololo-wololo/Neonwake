@@ -7,7 +7,7 @@
 
 use super::op::*;
 use super::types::*;
-use crate::fxhash::HashMap;
+use crate::hash::HashMap;
 
 /// SSA value handle (index into [`Function::values`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -122,7 +122,7 @@ pub struct Function {
     /// Selects whose true arm need only be computed when the condition
     /// holds: a back-end may compute the operations used by nothing but
     /// that arm under a branch (the result is the same either way).
-    pub lazy_selects: crate::fxhash::HashSet<Value>,
+    pub lazy_selects: crate::hash::HashSet<Value>,
     consts: HashMap<(Type, u64), Value>,
     undefs: HashMap<Type, Value>,
 }

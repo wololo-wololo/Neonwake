@@ -155,7 +155,7 @@ pub struct ReplayScratch {
 /// read on the CPU.
 pub type RecordsRoom<'a> = &'a dyn Fn(u64, u32, u64) -> Option<u64>;
 
-/// `NEONWAKE_DEFER_RECORDS=check` (set by the host): a NUM_RECORDS word left
+/// Check mode, set by the host: a NUM_RECORDS word left
 /// to the GPU is read on the CPU as well, compared with the room the host
 /// would bind ([`RECORDS_STATS`]) and bound as read.
 pub static RECORDS_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -200,7 +200,7 @@ pub struct ReplayResult {
 }
 
 /// Diagnostics: synchronising runs note in [`ReplayResult::blocked`] the
-/// GPU-written reads they wait for (`NEONWAKE_DESC_WAIT_WHY`, set by the host).
+/// GPU-written reads they wait for (set by the host).
 pub static WHY_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Diagnostics: per (program address, op) the blocked reads seen, with

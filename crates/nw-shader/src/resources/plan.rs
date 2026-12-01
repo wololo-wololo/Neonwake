@@ -76,32 +76,6 @@ impl PlanOptions {
     }
 }
 
-/// Which bound V#s have their stride fields read by the module at run
-/// time instead of compiled in ([`BufferResource::runtime_stride`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RuntimeStrides {
-    Never,
-    /// Those whose word 1 the program computes.
-    Computed,
-    All,
-}
-
-/// `NEONWAKE_RUNTIME_STRIDES`: `0` compiles every bound V# for its stride
-/// fields (one module per value of a stride the program computes), `all`
-/// reads them at run time for every bound V# (to check the run-time path
-/// against the reference cases); by default only the V#s whose stride the
-/// program computes read them at run time.
-fn runtime_strides() -> RuntimeStrides {
-    static MODE: std::sync::OnceLock<RuntimeStrides> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("NEONWAKE_RUNTIME_STRIDES").as_deref() {
-            Ok("0") | Ok("off") => RuntimeStrides::Never,
-            Ok("all") => RuntimeStrides::All,
-            _ => RuntimeStrides::Computed,
-        },
-    )
-}
-
 /// The bits of V# word 1 that hold STRIDE and SWIZZLE_ENABLE.
 const STRIDE_FIELD_BITS: u32 = 0xBFFF_0000;
 
@@ -346,11 +320,9 @@ impl ShaderResourcePlan {
                 .descriptor_sources
                 .get(source)
                 .and_then(|s| s.dwords.get(1).copied());
-            plan.info.buffers[index].runtime_stride = match runtime_strides() {
-                RuntimeStrides::Never => false,
-                RuntimeStrides::Computed => word.is_some_and(|w| plan.computes_stride_field(w)),
-                RuntimeStrides::All => true,
-            };
+            // Only strides that the program computes are read at run time.
+            plan.info.buffers[index].runtime_stride =
+                word.is_some_and(|w| plan.computes_stride_field(w));
         }
 
         let mut materialization = Vec::new();

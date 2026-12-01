@@ -8,7 +8,7 @@
 pub mod cfg;
 mod decode;
 pub mod disasm;
-pub mod fxhash;
+pub mod hash;
 pub mod inline_constants;
 pub mod interp;
 pub mod ir;

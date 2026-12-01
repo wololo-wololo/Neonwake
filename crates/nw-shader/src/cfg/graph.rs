@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Basic-block control-flow graph of a decoded program.
 //!
@@ -114,6 +116,9 @@ pub struct Cfg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CfgError {
     EmptyProgram,
+    /// Selections and loops are nested deeper than
+    /// [`super::structurize::MAX_NESTING`].
+    TooDeep,
     InvalidBranchTarget {
         pc: u32,
         target: i64,
@@ -144,6 +149,7 @@ impl fmt::Display for CfgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CfgError::EmptyProgram => write!(f, "empty program"),
+            CfgError::TooDeep => write!(f, "control flow is nested too deeply"),
             CfgError::InvalidBranchTarget { pc, target } => {
                 write!(f, "branch at {pc:#x} targets invalid pc {target:#x}")
             }
@@ -270,7 +276,16 @@ fn next_offset(i: &Instruction) -> u64 {
 }
 
 fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Option<SetpcTarget> {
-    let ins = &p.instructions;
+    if let Some(offset) = direct_setpc_target(&p.instructions, index) {
+        return Some(SetpcTarget::Direct(offset));
+    }
+    let code = code?;
+    resolve_qword_table(p, index, code).or_else(|| resolve_dword_table(p, index, code))
+}
+
+/// Program offset an S_SETPC_B64 / S_SWAPPC_B64 at `index` transfers to
+/// when its address is S_GETPC_B64 plus constants. Takes O(1).
+pub(crate) fn direct_setpc_target(ins: &[Instruction], index: usize) -> Option<u64> {
     let setpc = &ins[index];
     let reg = scalar_reg(setpc.sources.first()?)?;
     let at = |k: usize| index.checked_sub(k).map(|j| &ins[j]);
@@ -286,7 +301,7 @@ fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Op
             && let (Some(lo), Some(hi)) = (adds_immediate(low, reg), adds_immediate(high, reg + 1))
         {
             let offset = ((hi as u64) << 32) | lo as u64;
-            return Some(SetpcTarget::Direct(base.wrapping_add(offset)));
+            return Some(base.wrapping_add(offset));
         }
         if low.opcode == Opcode::SSubU32
             && high.opcode == Opcode::SSubbU32
@@ -296,7 +311,7 @@ fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Op
             )
         {
             let offset = ((hi as u64) << 32) | lo as u64;
-            return Some(SetpcTarget::Direct(base.wrapping_sub(offset)));
+            return Some(base.wrapping_sub(offset));
         }
     }
     // getpc; add lo, imm; setpc
@@ -308,16 +323,12 @@ fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Op
         match arith.opcode {
             Opcode::SAddU32 | Opcode::SAddI32 => {
                 if let Some(imm) = adds_immediate(arith, reg) {
-                    return Some(SetpcTarget::Direct(
-                        (base as u32).wrapping_add(imm) as u64 & !3,
-                    ));
+                    return Some((base as u32).wrapping_add(imm) as u64 & !3);
                 }
             }
             Opcode::SSubU32 | Opcode::SSubI32 => {
                 if let Some(imm) = subtracts_immediate(arith, reg) {
-                    return Some(SetpcTarget::Direct(
-                        (base as u32).wrapping_sub(imm) as u64 & !3,
-                    ));
+                    return Some((base as u32).wrapping_sub(imm) as u64 & !3);
                 }
             }
             _ => {}
@@ -328,24 +339,9 @@ fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Op
         && pc.opcode == Opcode::SGetpcB64
         && dst_is(pc, reg)
     {
-        return Some(SetpcTarget::Direct(next_offset(pc)));
+        return Some(next_offset(pc));
     }
-    let code = code?;
-    resolve_qword_table(p, index, code).or_else(|| resolve_dword_table(p, index, code))
-}
-
-/// Program offset an S_SETPC_B64 / S_SWAPPC_B64 at `index` transfers to
-/// when its address is S_GETPC_B64 plus constants.
-pub(crate) fn direct_setpc_target(p: &Program, index: usize) -> Option<u64> {
-    match resolve_setpc(p, index, None)? {
-        SetpcTarget::Direct(off) => Some(off),
-        SetpcTarget::Table { .. } => None,
-    }
-}
-
-/// The S_SETPC_B64 at `index` jumps through a bounded table in the code.
-pub(crate) fn resolves_jump_table(p: &Program, index: usize, code: &dyn CodeSource) -> bool {
-    resolve_qword_table(p, index, code).is_some() || resolve_dword_table(p, index, code).is_some()
+    None
 }
 
 fn read_code(p: &Program, code: &dyn CodeSource, offset: u64) -> Option<u32> {

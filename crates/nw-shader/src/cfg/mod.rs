@@ -9,7 +9,6 @@
 pub mod calls;
 pub mod dom;
 pub mod graph;
-pub mod link;
 pub mod structurize;
 
 pub use graph::{BasicBlock, BranchCond, Cfg, CfgError, Exit};

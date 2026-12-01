@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 and KytyPS5 (both GPL-2.0-only),
+// Copyright the AnyPS5 and KytyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Interns descriptor sources, builds the dense buffer, image, sampler and
 //! sampled-pair tables and patches each memory access with its index.
@@ -26,16 +28,6 @@ const SAMPLER_BORDER_CLAMP_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
 const SAMPLER_DWORD3_RESERVED_MASK: u32 = 0x3FFF_F000;
 const DENSE_INDIRECT_IMAGE_SHIFT: u32 = 5;
 const MAX_DENSE_INDIRECT_IMAGE_ENTRIES: u32 = 4096;
-
-/// `NEONWAKE_RUNTIME_BUFFER_RECORDS=0`: a buffer descriptor whose record count
-/// the program computes at run time fails the plan (the pass is skipped).
-fn runtime_records_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("NEONWAKE_RUNTIME_BUFFER_RECORDS")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-    })
-}
 
 pub(super) struct TrackResult {
     pub sources: Vec<DescriptorSource>,
@@ -463,10 +455,7 @@ impl Tracker<'_> {
         // A buffer whose record count the program computes itself (a counter it
         // just incremented): the access checks bounds against its own value, so
         // the host binding only needs the base, bound as unbounded.
-        if expected == ValueKind::BufferHandle
-            && matches!(check, Err((2, _)))
-            && runtime_records_enabled()
-        {
+        if expected == ValueKind::BufferHandle && matches!(check, Err((2, _))) {
             let mut unbounded = source.clone();
             unbounded.dwords[2] = self.plan.graph.constant(u32::MAX);
             if self.validate_source(&unbounded).is_ok() {

@@ -364,20 +364,6 @@ impl TranslateOptions {
 /// v_madak_f32, v_madmk_f32) do not support denormals: they flush inputs,
 /// product and result in every mode (LLVM forms them only with f32
 /// denormals flushed and ACO switches to v_fma_f32 when they are kept).
-/// `NEONWAKE_RELATIVE_PICK=0`: an M0-relative VGPR read selects among the
-/// window's registers with one compare and select per register, and a
-/// relative write masks every register with EXEC (the older form). On
-/// (default) a read is one [`crate::ssa::Op::Pick`] over the window and a
-/// write applies EXEC once; programs that keep a stack in VGPRs indexed by
-/// M0 translate to several times smaller modules.
-pub fn relative_pick_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("NEONWAKE_RELATIVE_PICK")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-    })
-}
-
 pub fn f32_denormal_flush(op: Opcode, mode: FloatMode) -> u32 {
     f32_denormal_flush_with(op, mode, float_rules::ALL)
 }
@@ -504,6 +490,18 @@ pub struct CompileStats {
     pub opt: crate::opt::OptStats,
     /// Wall time per phase (ns): [`PHASES`].
     pub phase_ns: [u64; PHASES.len()],
+}
+
+/// IR values translation may create. It's checked after each instruction, as
+/// one instruction can add hundreds and a block can hold the whole program.
+pub const MAX_IR_VALUES: usize = 1 << 20;
+
+/// The innermost loop's branch targets.
+struct LoopTargets {
+    merge: Block,
+    cont: Block,
+    /// A break branches to `merge`.
+    exits: bool,
 }
 
 /// The phases timed in [`CompileStats::phase_ns`].
@@ -737,7 +735,7 @@ pub(crate) struct Translator<'a> {
     pub structured: &'a Structured,
     pub options: &'a TranslateOptions,
     /// (merge, continue) of enclosing loops.
-    loops: Vec<(Block, Block)>,
+    loops: Vec<LoopTargets>,
     pub vector_limit: u32,
     pub current_pc: u32,
     /// f32 denormal flushing of the current instruction: bit 0 inputs,
@@ -746,7 +744,7 @@ pub(crate) struct Translator<'a> {
     /// f32 values known never to be denormals (a tiny-checked product and
     /// the NaN selections of it): their result flush is skipped with
     /// [`rewrites::FLUSH_ELISION`].
-    pub not_denormal: crate::fxhash::HashSet<Value>,
+    pub not_denormal: crate::hash::HashSet<Value>,
     /// The float controls of the current instruction: the declared
     /// FLOAT_MODE with the round bits set at this point ([`rounding`]).
     pub float_mode: FloatMode,
@@ -909,35 +907,37 @@ impl<'a> Translator<'a> {
                     continue_block: cont,
                 };
                 self.func.block_mut(header).term = Terminator::Branch(body_block);
-                self.loops.push((merge, cont));
+                self.loops.push(LoopTargets {
+                    merge,
+                    cont,
+                    exits: false,
+                });
                 self.block = body_block;
-                if self.emit_node(body)? {
+                let falls_out = self.emit_node(body)?;
+                if falls_out {
                     self.terminate(Terminator::Branch(merge));
                 }
-                self.loops.pop();
+                // Only a break or falling out of the body reaches the merge.
+                let breaks = self.loops.pop().is_some_and(|targets| targets.exits);
                 self.func.order.push(cont);
                 self.func.block_mut(cont).term = Terminator::Branch(header);
                 self.func.order.push(merge);
                 self.block = merge;
-                // The merge is reachable iff some block branches to it.
-                let reachable = self
-                    .func
-                    .order
-                    .iter()
-                    .any(|&b| self.func.block(b).term.successors().contains(&merge));
-                if !reachable {
+                if !falls_out && !breaks {
                     self.terminate(Terminator::Unreachable);
                     return Ok(false);
                 }
                 Ok(true)
             }
             Node::Break => {
-                let (merge, _) = *self.loops.last().expect("break outside loop");
+                let targets = self.loops.last_mut().expect("break outside loop");
+                targets.exits = true;
+                let merge = targets.merge;
                 self.terminate(Terminator::Branch(merge));
                 Ok(false)
             }
             Node::Continue => {
-                let (_, cont) = *self.loops.last().expect("continue outside loop");
+                let cont = self.loops.last().expect("continue outside loop").cont;
                 self.terminate(Terminator::Branch(cont));
                 Ok(false)
             }
@@ -1043,6 +1043,12 @@ impl<'a> Translator<'a> {
                 f32_denormal_flush_with(ins.opcode, self.float_mode, self.options.float_rules)
             };
             self.translate(ins)?;
+            if self.func.values.len() > MAX_IR_VALUES {
+                return Err(TranslateError::Invalid {
+                    pc: ins.pc,
+                    reason: "compiler IR budget exceeded".into(),
+                });
+            }
         }
         Ok(())
     }

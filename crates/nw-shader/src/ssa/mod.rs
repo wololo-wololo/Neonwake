@@ -16,9 +16,7 @@
 //! wave-uniform (they test SCC, VCCZ or EXECZ), so every invocation follows
 //! the same path and the guest EXEC mask is data: each invocation keeps its
 //! EXEC bit, vector register writes select between the new and old value on
-//! it, and lane-mask SGPRs are built with ballots. The one exception is the
-//! back-end's last pass, [`crate::opt::exec_runs`], whose branches on the
-//! EXEC bit diverge (their arms hold per-invocation arithmetic only).
+//! it, and lane-mask SGPRs are built with ballots.
 
 pub mod build;
 pub mod func;

@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Structurizer: turns a reducible [`Cfg`] into a region tree whose
 //! constructs map one-to-one onto SPIR-V structured control flow.
@@ -107,6 +109,27 @@ pub enum Node {
 }
 
 impl Node {
+    /// Deepest nesting of selections and loops. Takes linear time, and doesn't
+    /// recurse.
+    fn nesting(&self) -> usize {
+        let mut deepest = 0;
+        let mut work = vec![(self, 0)];
+        while let Some((node, depth)) = work.pop() {
+            deepest = deepest.max(depth);
+            match node {
+                Node::Seq(items) => work.extend(items.iter().map(|item| (item, depth))),
+                Node::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => work.extend([(&**then_branch, depth + 1), (&**else_branch, depth + 1)]),
+                Node::Loop(body) => work.push((body, depth + 1)),
+                _ => {}
+            }
+        }
+        deepest
+    }
+
     fn empty() -> Node {
         Node::Seq(Vec::new())
     }
@@ -161,6 +184,12 @@ pub struct StructureStats {
 pub const CLONE_WORD_LIMIT: u32 = 1024;
 pub const CLONE_WORD_FLOOR: u32 = 256;
 
+/// Deepest nesting of selections and loops. Translating and dropping the tree
+/// are recursive on the caller's stack, so deeper trees are rejected. A loop in
+/// the program can take two levels. In debug builds with a 1 MiB stack, 198
+/// levels worked and 298 overflowed, so this is about half of what worked.
+pub const MAX_NESTING: usize = 96;
+
 /// Structurize `cfg`: a reducible graph becomes nested structured
 /// constructs, an irreducible one a dispatcher loop.
 pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
@@ -171,7 +200,14 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || structurize_impl(cfg))
+            .spawn_scoped(s, || {
+                let structured = structurize_impl(cfg)?;
+                // A rejected tree is dropped here, on this large stack.
+                if structured.tree.nesting() > MAX_NESTING {
+                    return Err(CfgError::TooDeep);
+                }
+                Ok(structured)
+            })
             .expect("spawn structurizer thread")
             .join()
             .expect("structurizer panicked")
@@ -179,7 +215,7 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
 }
 
 fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {
-    let plain = run(cfg.clone());
+    let plain = run(cfg.clone())?;
     if plain.stats.goto_variables == 0 {
         return Ok(plain);
     }
@@ -187,7 +223,7 @@ fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {
     if blocks == 0 {
         return Ok(plain);
     }
-    let mut with_clones = run(cloned);
+    let mut with_clones = run(cloned)?;
     with_clones.stats.cloned_blocks = blocks;
     with_clones.stats.cloned_words = words;
     if with_clones.stats.goto_variables < plain.stats.goto_variables {
@@ -197,9 +233,15 @@ fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {
     }
 }
 
-fn run(cfg: Cfg) -> Structured {
+fn run(cfg: Cfg) -> Result<Structured, CfgError> {
     let analysis = Analysis::new(&cfg);
     let w = analysis.do_tree(cfg.entry);
+    // Lowering and clean-up keep every loop, and can take quadratic time on
+    // deep nests, so reject those first.
+    let loops = w.loop_nesting();
+    if loops > MAX_NESTING {
+        return Err(CfgError::TooDeep);
+    }
     let mut lowerer = Lowerer {
         frames: Vec::new(),
         flags: HashMap::new(),
@@ -208,6 +250,7 @@ fn run(cfg: Cfg) -> Structured {
     let (tree, _) = lowerer.lower(&w);
     let flag_count = lowerer.next_flag;
     let tree = cleanup(tree);
+    debug_assert!(loops <= tree.nesting());
     let mut stats = StructureStats::default();
     let mut used = BTreeSet::new();
     tree.walk(&mut |n| match n {
@@ -219,12 +262,12 @@ fn run(cfg: Cfg) -> Structured {
         _ => {}
     });
     stats.goto_variables = used.len() as u32;
-    Structured {
+    Ok(Structured {
         cfg,
         tree,
         flag_count,
         stats,
-    }
+    })
 }
 
 /// Dispatcher form of an irreducible graph:
@@ -363,6 +406,25 @@ enum W {
     Loop(usize, Box<W>),
     Br(Target),
     Return,
+}
+
+impl W {
+    /// Deepest nesting of loops. Takes linear time, and doesn't recurse.
+    fn loop_nesting(&self) -> usize {
+        let mut deepest = 0;
+        let mut work = vec![(self, 0)];
+        while let Some((w, depth)) = work.pop() {
+            deepest = deepest.max(depth);
+            match w {
+                W::Seq(items) => work.extend(items.iter().map(|item| (item, depth))),
+                W::If(_, a, b) => work.extend([(&**a, depth), (&**b, depth)]),
+                W::Block(_, body) => work.push((body, depth)),
+                W::Loop(_, body) => work.push((body, depth + 1)),
+                W::Code(_) | W::Br(_) | W::Return => {}
+            }
+        }
+        deepest
+    }
 }
 
 struct Analysis<'a> {

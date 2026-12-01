@@ -265,7 +265,7 @@ pub enum ImageOp {
     Atomic(AtomicOp),
     /// BVH ray intersection (`bvh64` when the node pointer is 64-bit).
     /// `boxes` false: a box node returns no children (only triangle nodes
-    /// are intersected; [`crate::opt::rt_loops`]).
+    /// are intersected).
     BvhIntersect {
         bvh64: bool,
         boxes: bool,
@@ -690,12 +690,12 @@ pub enum Op {
     Clock {
         realtime: bool,
     },
-    /// A step of a hardware traversal that replaces a guest BVH loop
-    /// ([`crate::opt::rt_loops`]); never merged or removed.
+    /// A step of a hardware traversal that replaces a guest BVH loop. No
+    /// pass creates it yet; never merged or removed.
     RtQuery(RtOp),
 }
 
-/// The steps of a hardware traversal ([`crate::opt::rt_loops`]): each
+/// The steps of a hardware traversal: each
 /// invocation runs a host ray query over the host's mirror of the guest
 /// BVH, which hands the guest's (unchanged, wave-wide) loop the nodes to
 /// visit in place of its node stack: one candidate at a time per
@@ -735,8 +735,7 @@ pub enum RtOp {
     /// leaves of the others are dropped), unless `guest` (nonzero: the
     /// popped instance's BLAS has no host mirror) says the bottom level
     /// walks the guest's own stack for this instance. A merged bottom pop
-    /// (`(take: bool, own: bool, entry: u32)`, see
-    /// [`crate::opt::rt_loops::Options::merge_bottom`]): the invocation
+    /// (`(take: bool, own: bool, entry: u32)`): the invocation
     /// walks the wave's leaf list `entry` when `take`; its own pending
     /// candidate is the popped one only when `own`, and stays pending
     /// otherwise.

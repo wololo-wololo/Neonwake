@@ -12,21 +12,13 @@
 //!   SharedMemoryBarrierInserter.
 //! * [`split_phis`] — SplitDescriptorPhis.
 //! * [`uniform`] — uniformity analysis.
-//! * [`wave64_masks`] — Wave64LaneMaskProjection (not part of [`optimize`]:
-//!   the back-end runs it for wave64 programs it splits over two host
-//!   subgroups).
-//! * [`exec_runs`] — ExecRunGrouping (not part of [`optimize`]: it creates
-//!   the only divergent branches, so it runs after it, in the back-end).
 
 pub mod dce;
 pub mod denorm;
-pub mod exec_runs;
 pub mod fold;
 pub mod lanes;
-pub mod rt_loops;
 pub mod split_phis;
 pub mod uniform;
-pub mod wave64_masks;
 
 use crate::program::CodeSource;
 use crate::ssa::Function;

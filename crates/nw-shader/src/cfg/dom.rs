@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Generic graph analyses over adjacency lists: reverse post-order,
 //! dominators (Cooper, Harvey and Kennedy), post-dominators, dominance
@@ -141,20 +143,43 @@ pub fn post_dominators(succs: &[Vec<usize>], entry: usize) -> Vec<usize> {
     ipdom
 }
 
-/// Does `a` dominate `b` (walking `b`'s idom chain)?
-pub fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
-    if idom[b] == NONE {
-        return false;
+/// Answers dominance queries in O(1), after numbering the tree in O(n).
+pub struct Dominance {
+    /// When a depth-first walk of the tree enters and leaves each node.
+    /// Unreachable nodes have `NONE` for both.
+    enter: Vec<usize>,
+    leave: Vec<usize>,
+}
+
+impl Dominance {
+    pub fn new(idom: &[usize], entry: usize) -> Self {
+        let children = dominator_children(idom);
+        let mut enter = vec![NONE; idom.len()];
+        let mut leave = vec![NONE; idom.len()];
+        let mut time = 0;
+        let mut stack = vec![(entry, 0)];
+        enter[entry] = time;
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            time += 1;
+            if let Some(&child) = children[node].get(*next) {
+                *next += 1;
+                enter[child] = time;
+                stack.push((child, 0));
+            } else {
+                leave[node] = time;
+                stack.pop();
+            }
+        }
+        Self { enter, leave }
     }
-    loop {
-        if a == b {
-            return true;
-        }
-        let up = idom[b];
-        if up == b || up == NONE || up >= idom.len() {
-            return false;
-        }
-        b = up;
+
+    /// Does `a` dominate `b`? Always false if either is unreachable.
+    pub fn dominates(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (
+            (self.enter[a], self.leave[a]),
+            (self.enter[b], self.leave[b]),
+        );
+        a.0 != NONE && b.0 != NONE && a.0 <= b.0 && b.1 <= a.1
     }
 }
 
@@ -223,15 +248,46 @@ pub fn retreating_edges(succs: &[Vec<usize>], entry: usize) -> Vec<(usize, usize
 /// The first retreating edge whose target does not dominate its source (the
 /// graph is irreducible), if any.
 pub fn irreducible_edge(succs: &[Vec<usize>], entry: usize) -> Option<(usize, usize)> {
-    let idom = dominators(succs, entry);
+    let dominance = Dominance::new(&dominators(succs, entry), entry);
     retreating_edges(succs, entry)
         .into_iter()
-        .find(|&(from, to)| !dominates(&idom, to, from))
+        .find(|&(from, to)| !dominance.dominates(to, from))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dominance_matches_the_immediate_dominator_chains() {
+        // A nested loop with an early exit, plus unreachable node 7.
+        let g = vec![
+            vec![1],
+            vec![2, 6],
+            vec![3, 4],
+            vec![5],
+            vec![5],
+            vec![2, 1],
+            vec![],
+            vec![6],
+        ];
+        let idom = dominators(&g, 0);
+        let dominance = Dominance::new(&idom, 0);
+        for b in 0..g.len() {
+            let mut chain = Vec::new();
+            let mut node = b;
+            while idom[node] != NONE {
+                chain.push(node);
+                if idom[node] == node {
+                    break;
+                }
+                node = idom[node];
+            }
+            for a in 0..g.len() {
+                assert_eq!(dominance.dominates(a, b), chain.contains(&a), "{a} {b}");
+            }
+        }
+    }
 
     #[test]
     fn diamond() {

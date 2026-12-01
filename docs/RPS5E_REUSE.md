@@ -3,8 +3,7 @@
 Reviewed 1 December 2026 for NW-18 (#19, guest commands), NW-20 (#21, shader
 compiler) and the target-title playability goal. Source:
 [keklick1337/rps5e at 22e26be3326a3d06fe1f5dd937a0fa8fcf996196][source],
-the fetched master HEAD, dated 27 November 2026. This change is isolated on
-`bf9fbe82` (PR #24) so the parallel issue #18 memory/kernel work remains separate.
+the fetched master HEAD, dated 27 November 2026.
 
 ## Decision
 
@@ -34,9 +33,9 @@ shader corpus was added to the active repository.
 | --- | --- | --- |
 | `nw-shader` | Full pure shader library: decoding, program walking, CFG/call resolution, dominators/structurization, register IR, SSA construction/verification, translation, optimization, resource graph/planning/materialization, synthetic interpreter and assembler helpers. | NW-20 can now compile supported synthetic RDNA programs into verified SSA and check their CPU semantics. SPIR-V emission remains in upstream `ps5gpu` and is a later integration. |
 | Canonical memory adapter | New `memory::Snapshot`, `compile` and `materialize` APIs use `nw-memory` mapping handles, CPU leases, backing identity/version and copied bytes. | Code and descriptor reads never retain live pointers; alias writes invalidate snapshots, remaps and protection changes are checked, and missing descriptor bytes fail. |
-| `nw-gpu` | [PM4 header/opcode/private-NOP definitions][pm4], plus bounded packet iteration and checked header construction. | NW-18 command framing. Payload semantics, indirect fetch and execution remain separate work. |
-| Tests | Imported source unit tests, six handwritten semantics suites, selected encoding tests, and new canonical-memory/decoder/packet/CLI regression tests. | CFG loops and selections, wave32/64 EXEC, rounding, optimizer results, descriptor reads and memory identity are exercised without a captured corpus. |
-| CLI | `inspect-shader FILE`, `inspect-pm4 FILE`, `compile-shader FILE`. | Bounded inspection and verified SSA compilation under an explicit synthetic compute profile; no private paths or raw words in output. |
+| `nw-gpu` | [PM4 header and opcode definitions][pm4], plus bounded packet iteration and checked header construction. | NW-18 command framing. Payload semantics, indirect fetch and execution remain separate work. |
+| Tests | Imported unit tests, some of which correspond to AnyPS5 or KytyPS5 tests, several semantics suites, selected encoding tests, and new canonical-memory/decoder/packet/CLI regression tests. | CFG loops and selections, wave32/64 EXEC, rounding, optimizer results, descriptor reads and memory identity are exercised without a captured corpus. |
+| CLI | `neonwake inspect-shader FILE`, `neonwake inspect-pm4 FILE`, `neonwake compile-shader FILE`. | Bounded inspection and verified SSA compilation under an explicit synthetic compute profile; no private paths or raw words in output. |
 
 The crates forbid unsafe code. `nw-shader` pins `smallvec` 1.16.6, selecting its
 MIT license with the notice retained in `LICENSES`. Its other dependency is
@@ -64,7 +63,7 @@ count values with a non-NOP opcode and truncation at each corresponding length.
 | Windows guest entry/TLS | `ps5cpu` implements register/context switching, import stubs, TLS rewriting and exception handling. [Windows layer][windows] reserves TEB TLS slots and uses custom assembly entry/return paths. | High-value NW-16 research, not a drop-in MSVC runtime. Prove System V/Windows ABI preservation, vector state, red zone, nested callbacks, TLS, unwinding and faults with synthetic code before integration. |
 | VM/kernel | `ps5vm` and HLE memory use mapped backing, process-wide registries, page protection and fault tracking. Kernel and HLE are much broader than Neonwake's current services. | Preserve NW-17's explicit handles, generations, leases and shutdown behavior. Transfer specific service semantics/tests once needed; do not introduce a second canonical memory owner. |
 | PM4 interpretation | [Interpreter][interp] follows calls/chains, handles waits and side effects, and directly references HLE services, GPU register state, pipeline lookahead and slice execution. | Framing imported; defer execution. Build bounded indirect fetch/depth/budget, register state and ordered operations against `nw-memory`. Fetch timing and exactly-once atomics need tests. Parse completion must not imply GPU completion. |
-| Shader CFG/SSA/translation | `ps5shader/{cfg,ssa,translate,opt,interp,resources}` is now imported as a coherent library. SPIR-V emission lives in `ps5gpu`. | Next: adapt emission and binding against the independent Vulkan backend, validate SPIR-V and compare device readback with independent expectations. Imported optimizations for RT loops are compiler patterns, not an implemented RT runtime. |
+| Shader CFG/SSA/translation | `ps5shader/{cfg,ssa,translate,opt,interp,resources}` is now imported as a coherent library. SPIR-V emission lives in `ps5gpu`. | Next: adapt emission and binding against the independent Vulkan backend, validate SPIR-V and compare device readback with independent expectations. The RT-loop pass was not kept. |
 | Wave32/wave64 | [Wave splitting][waves] rebuilds cross-half ballots/shuffles with workgroup memory and checks barrier uniformity; its alternate paired mode represents two guest lanes per invocation. | Strong NW-07 reference, substantially more than merely splitting a wave. Port only with explicit stage/profile support and tests for divergent masks, cross-half lanes, helper invocations and multiwave barriers. No universal cross-vendor result is established. |
 | Vulkan device/backend | `ps5gpu` uses ash 0.38, rspirv 0.13, capability discovery and shared queues, but also windowing, GUI, VM and global runtime state. [Device][device]. | Reuse feature-query and synchronization ideas for NW-19/NW-21 after an independent headless backend. Keep the device instance-owned, capability-driven and tied to publication/completion contracts. Do not import the renderer wholesale. |
 | Tiling/formats/aliases | [Surface layouts][tiling] cover mip tails, array layers, thick volumes and compressed-block units. `tiling_equations.rs` says its tables are generated from addrlib GFX10 patterns. | High-value NW-05/NW-09 candidate after checking the exact table-generator/source license provenance. Require checked dimensions/offsets and independent address vectors plus retile/readback alias tests. Round trips alone can share the same bug. |
@@ -105,7 +104,40 @@ count values with a non-NOP opcode and truncation at each corresponding length.
    The shader corpus includes raw code and captured header metadata; the NID
    database names merged reference sources; tiling tables name an external
    generator. None were imported. Imported source headers identify the author and
-   GPL license; retained tests are source-level synthetic encoding, graph and semantics tests.
+   GPL license, but not any earlier source. See the next section. Not every
+   retained test is known to be synthetic.
+
+## Earlier sources
+
+RPS5E is the direct source, but some of its code corresponds to older public
+projects that it doesn't credit. Its public history starts on 26 October 2026
+with one large commit, so it doesn't show how the code was first written.
+An AI-assisted review compared the imported files with public snapshots of
+[AnyPS5](https://github.com/boykopovar/AnyPS5) and
+[KytyPS5](https://github.com/KytyPS5/KytyPS5), mostly by automated text
+comparison. About ten short sections were read side by side.
+
+| Finding | Evidence |
+| --- | --- |
+| Some control-flow, float and resource code and tests correspond to AnyPS5 (GPL-2.0-only) | Three imported tests cite AnyPS5 commits. Test data, limits and the sine/cosine series also match |
+| Parts of resource tracking, materialization and the provenance tests correspond to KytyPS5 (GPL-2.0-only) | Specific error text, function names, test values and sequences of checks match, and many aren't in AnyPS5 |
+| Some of AnyPS5's early shader code appears related to KytyPS5 | Many names and some error text match. How closely they are related is not established |
+| **The earlier source of most files is unknown** | No specific match was found. That doesn't show the code is original |
+
+Files with a high or medium confidence match have a notice at the top.
+[`RPS5E_PROVENANCE.json`](../RPS5E_PROVENANCE.json) lists every file, the matching
+parts and how confident we are. KytyPS5 is based on Kyty (MIT), whose notice is in
+[`LICENSES/Kyty-MIT.txt`](../LICENSES/Kyty-MIT.txt). No incompatible license was
+found among these projects, but code from an unknown source can't be cleared
+this way. These are technical findings, not legal advice.
+
+Code that isn't needed, and test data from unknown sources, was removed where
+practical. This includes the private NOP-code table, the hasher, unused modules and
+passes, two test files and three test graphs. **The removed MODE-register tests
+covered code that is still used, so they need to be rewritten from public
+documentation.** Test data with no known source remains in other tests.
+Other RPS5E files contain more AnyPS5 commit IDs, so check the sources before
+importing anything else.
 
 ## License and modification record
 
@@ -119,8 +151,11 @@ source paths and SHA-256 hashes, destination paths and selected tests.
 Changes to imported files include runtime-free PM4 definitions, checked public
 boundaries, crate-private instruction construction, checked program extents and
 PC arithmetic, compilation budgets across jump-table extension, Rust 2024/lint
-adaptation, renamed `NEONWAKE_*` tuning variables and formatting. Source notice
-and original-file hashes are recorded for 86 imported files. New adapter, CLI and
+adaptation and formatting. Review fixes also limit nesting and IR size, make
+compile time scale with program size in the tested cases, reject SDWA and DPP
+on literal opcodes, and remove environment settings that could change results.
+Source notices and original-file hashes (LF line endings) are recorded for the
+75 imported files that remain. The other 11 were removed. New adapter, CLI and
 boundary tests are Neonwake code. The interpreter retains its synthetic sparse
 memory for test fixtures; it is not a second guest memory service.
 
@@ -133,15 +168,15 @@ integration boundaries while those architectural differences remain.
 
 ## Validation and limits
 
-Host: Windows x86-64 MSVC, rustc 1.98.1. Checks run in the isolated review worktree
-against the committed CPU memory contract, without the parallel session's changes.
+Host: Windows x86-64 MSVC, rustc 1.98.1, on top of `main` with the memory and kernel
+work from #31.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | Pass. |
-| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Pass. |
-| `cargo test --workspace --locked --offline` | 187 tests pass; zero failed or ignored. |
-| `cargo test --workspace --release --locked --offline` | 187 tests pass; zero failed or ignored. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass. |
+| `cargo test --workspace --locked` | 257 tests pass, none fail, and 3 GPU tests are ignored. |
+| `cargo test --workspace --release --locked` | 257 tests pass, none fail, and 3 GPU tests are ignored. |
 | GPU, SPIR-V, console equivalence, gameplay and performance | Not established by these CPU tests. |
 
 The decoder adversarial test exercises 20,000 deterministic six-word samples at

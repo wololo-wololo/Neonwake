@@ -42,7 +42,7 @@
 //!   operand (denormal or not, measured), and an operation on constants
 //!   alone is folded by the host compiler.
 
-use crate::fxhash::HashMap;
+use crate::hash::HashMap;
 use crate::ssa::*;
 
 const MAG: u64 = 0x7FFF_FFFF;

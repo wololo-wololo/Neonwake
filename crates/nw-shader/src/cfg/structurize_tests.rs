@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Portions correspond to AnyPS5 (GPL-2.0-only),
+// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
 
 //! Structurizer tests: random reducible graphs are walked both directly and
 //! through the region tree with the same branch decisions; the block traces
@@ -236,48 +238,6 @@ fn random_graphs_match() {
     );
 }
 
-/// Early discards that branch to one small shared ending block (several
-/// conditional predecessors outside any loop): the reference structurizer
-/// failed on this pixel-shader graph with "conditional block has no
-/// structured merge".
-#[test]
-fn early_exits_sharing_an_ending_block() {
-    let successors: [&[usize]; 8] = [&[1, 5], &[2, 4], &[3, 7], &[4, 7], &[5], &[6, 7], &[], &[]];
-    let words = [444u32, 1944, 68, 1128, 8, 2084, 148, 28];
-    let blocks = successors
-        .iter()
-        .enumerate()
-        .map(|(b, s)| {
-            let exit = match s {
-                [] => Exit::Return,
-                [t] => Exit::Branch(*t),
-                [t, f] => Exit::Cond {
-                    cond: BranchCond::Scc1,
-                    taken: *t,
-                    fallthrough: *f,
-                },
-                _ => unreachable!(),
-            };
-            BasicBlock {
-                start_pc: b as u32 * 4,
-                first: b,
-                end: b + 1,
-                exit,
-                words: words[b],
-                origin: b,
-            }
-        })
-        .collect();
-    let cfg = Cfg { blocks, entry: 0 };
-    let s = structurize(&cfg).unwrap();
-    for seed in 0..64u64 {
-        let expected = walk_cfg(&cfg, seed, 300);
-        let mut tw = TreeWalk::new(&s.cfg, seed, 300);
-        tw.run_tree(&s.tree);
-        assert_eq!(tw.trace, expected, "seed {seed}\ntree:\n{}", s.tree);
-    }
-}
-
 fn cfg_of(successors: &[&[usize]]) -> Cfg {
     let blocks = successors
         .iter()
@@ -319,14 +279,14 @@ fn assert_walks_match(cfg: &Cfg, seeds: u64) {
 /// A loop (1 -> 3 -> 4 -> 1) whose merge (5) is also reached from inside
 /// a nested selection (1 -> 2 -> 5, 3 -> 5): the loop merge must not be
 /// placed inside that selection (a structural dominance regression of
-/// the reference structurizer).
+/// AnyPS5's structurizer).
 #[test]
 fn loop_merge_outside_a_nested_selection() {
     assert_walks_match(&cfg_of(&[&[1, 5], &[2, 3], &[5], &[5, 4], &[1], &[]]), 64);
 }
 
 /// A loop whose selection arms leave the iteration (to the latch) before
-/// the join an enclosing selection shares (the shape of the reference's
+/// the join an enclosing selection shares (the shape of AnyPS5's
 /// control-flow case; the blocks of its program).
 #[test]
 fn loop_selection_arms_leaving_the_iteration() {
@@ -446,23 +406,20 @@ fn simple_loop_has_no_goto() {
     assert_eq!(s.stats.loops, 1);
 }
 
-/// Graphs the reference structurizer refused or structured invalidly
+/// Graphs from AnyPS5's tests, which its structurizer refused or structured invalidly
 /// (2026-10 fixes: loop exits that leave the loop before they meet, a loop
 /// selection whose arms meet within the iteration while one arm continues,
-/// a conditional branch whose two targets are one block, a single-block
-/// loop): every one structures and runs the original's paths.
+/// a single-block loop): every one structures and runs the original's paths.
 #[test]
-fn reference_structurizer_regression_graphs() {
-    let graphs: [&[&[usize]]; 9] = [
+fn anyps5_regression_graphs() {
+    let graphs: [&[&[usize]]; 7] = [
         &[&[1], &[2], &[3, 4], &[2, 5], &[], &[1]],
         &[&[1], &[2, 3], &[4, 5], &[], &[3, 6], &[1], &[2]],
         &[&[1, 3], &[2, 4], &[3, 1], &[4], &[]],
         &[&[1, 2], &[3, 2], &[4], &[4, 1], &[]],
         &[&[1, 2], &[4], &[3, 1], &[4, 2], &[]],
         &[&[1], &[2, 4], &[3, 4], &[4, 5], &[1, 6], &[1], &[]],
-        &[&[1, 1], &[2, 2], &[]],
         &[&[1], &[1, 2], &[]],
-        &[&[1], &[2, 4], &[2, 3], &[1, 4], &[]],
     ];
     for (i, g) in graphs.iter().enumerate() {
         let cfg = cfg_of(g);

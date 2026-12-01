@@ -14,7 +14,8 @@ use crate::cfg::dom;
 /// Check the function. `ssa` requires the absence of register operations.
 pub fn verify(func: &Function, ssa: bool) -> Result<(), String> {
     let succs = block_successors(func);
-    let idom = dom::dominators(&succs, func.entry.index());
+    let entry = func.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
     let mut position = vec![(usize::MAX, 0usize); func.values.len()];
     let mut in_order = vec![false; func.blocks.len()];
     for &b in &func.order {
@@ -120,7 +121,7 @@ pub fn verify(func: &Function, ssa: bool) -> Result<(), String> {
                 }
                 if d.op == Op::Phi {
                     let pred = bd.preds[k].index();
-                    if !dom::dominates(&idom, pb, pred) {
+                    if !dominance.dominates(pb, pred) {
                         return Err(format!(
                             "phi %{} arg %{} does not dominate pred b{}",
                             v.0, a.0, pred
@@ -130,7 +131,7 @@ pub fn verify(func: &Function, ssa: bool) -> Result<(), String> {
                     if pi >= i {
                         return Err(format!("%{} uses %{} before its definition", v.0, a.0));
                     }
-                } else if !dom::dominates(&idom, pb, b.index()) {
+                } else if !dominance.dominates(pb, b.index()) {
                     return Err(format!(
                         "%{} in b{} uses %{} from non-dominating b{}",
                         v.0, b.0, a.0, pb
