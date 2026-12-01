@@ -1,7 +1,8 @@
 # Developing Neonwake in Rust
 
 The active tree is a new Cargo workspace. It does not build or link the historical
-C++ runtime. The CLI reports bootstrap status only; all runtime and graphics modules
+C++ runtime. The CLI reports status and replays CPU-only synthetic
+fixtures through `nw-replay`; all runtime and graphics modules
 in the [architecture](RUST_ARCHITECTURE.md) are planned unless explicitly implemented.
 
 ## Build the bootstrap
@@ -19,8 +20,12 @@ cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
+cargo test --workspace --locked
 cargo run --locked -p neonwake -- --status
+cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
 ```
+
+See [replay fixtures](REPLAY_FIXTURES.md) for the fixture format, report and exit codes.
 
 These commands apply once the Rust reset is in the checked-out revision. The initial
 workspace has no external dependencies. Commit `Cargo.lock`; add exact dependency
