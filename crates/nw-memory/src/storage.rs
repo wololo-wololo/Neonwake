@@ -1,0 +1,83 @@
+use super::{Backend, Error, Protection, host, lock};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+thread_local! { pub(crate) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+fn failure(point: &str) -> Result<(), Error> {
+    #[cfg(test)]
+    if FAIL.with(|f| f.get() == point) {
+        return Err(Error::Host(-123));
+    }
+    let _ = point;
+    Ok(())
+}
+pub enum Storage {
+    Host(nw_host::Backing),
+    Model(Arc<Mutex<Vec<u8>>>),
+}
+pub enum View {
+    Host(nw_host::View),
+    Model(Arc<Mutex<Vec<u8>>>, Protection),
+}
+impl Storage {
+    pub fn rounded_bytes(&self, logical: usize) -> usize {
+        match self {
+            Self::Host(b) => b.rounded_bytes(),
+            Self::Model(_) => logical,
+        }
+    }
+    pub fn new(size: usize, backend: Backend) -> Result<Self, Error> {
+        failure("allocate")?;
+        match backend {
+            Backend::Host => Ok(Self::Host(nw_host::Backing::new(size).map_err(host)?)),
+            Backend::Model => {
+                let mut data = Vec::new();
+                data.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
+                data.resize(size, 0);
+                Ok(Self::Model(Arc::new(Mutex::new(data))))
+            }
+        }
+    }
+    pub fn view(&self, p: Protection) -> Result<View, Error> {
+        failure("map")?;
+        match self {
+            Self::Host(b) => Ok(View::Host(b.view(p.host()).map_err(host)?)),
+            Self::Model(b) => Ok(View::Model(b.clone(), p)),
+        }
+    }
+}
+impl View {
+    pub fn protect(&mut self, p: Protection) -> Result<(), Error> {
+        failure("protect")?;
+        match self {
+            Self::Host(v) => v.protect(p.host()).map_err(host),
+            Self::Model(_, old) => {
+                *old = p;
+                Ok(())
+            }
+        }
+    }
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Host(v) => v.read(offset, out).map_err(host),
+            Self::Model(b, p) => {
+                if *p == Protection::None {
+                    return Err(Error::Permission);
+                }
+                out.copy_from_slice(&lock(b)?[offset..offset + out.len()]);
+                Ok(())
+            }
+        }
+    }
+    pub fn write(&self, offset: usize, input: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Host(v) => v.write(offset, input).map_err(host),
+            Self::Model(b, p) => {
+                if *p != Protection::ReadWrite {
+                    return Err(Error::Permission);
+                }
+                lock(b)?[offset..offset + input.len()].copy_from_slice(input);
+                Ok(())
+            }
+        }
+    }
+}

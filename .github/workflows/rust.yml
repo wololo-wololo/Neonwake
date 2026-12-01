@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   bootstrap:
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest]
@@ -27,6 +28,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Optimized tests
+        run: cargo test --workspace --release --locked
       - name: Synthetic replay
         run: cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
       - name: Bootstrap smoke check

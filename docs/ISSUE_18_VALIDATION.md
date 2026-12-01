@@ -1,0 +1,97 @@
+# Issue #18 implementation evidence
+
+Date: 1 December 2026. Branch: work/m0-memory-kernel. This implements the synthetic
+M0 memory/kernel foundation described in the [plan](ISSUE_18_IMPLEMENTATION_PLAN.md).
+Review the host/memory commit before the kernel/consumer commit. The PR records the
+exact tested revision and CI run URLs, avoiding a self-referential commit hash here.
+
+## Acceptance evidence
+
+| Stage | Implementation and executable evidence |
+| --- | --- |
+| A: contracts/lookup | Typed non-reused identities, checked arithmetic, O(log n) point lookup, prevalidated cross-segment copies; contracts.rs and segments.rs |
+| B: OS backing | Windows section/shared views/VirtualProtect, Linux memfd/shared mmap/mprotect; host alias and subprocess access-violation tests; allocation/map/protect failure injection and owner accounting |
+| C: memory integration | Identical six-test corpus on original reference, new Model and Host backends (18 cases); deterministic 2,000-operation alias byte oracle |
+| D: publication/faults | Single-owner staged completion, partial writes, cancellation, out-of-order/duplicate completion, lost authority, 1,024-operation bound, shutdown retention and stale fault generation tests; mailbox overflow tests |
+| E: waits | Manual/auto events, absolute/manual time, cancellation, spurious notification, close, mutex ownership/owner death and real-clock integration tests |
+| F: workers/files | TLS isolation/key destruction, self/double join, panic/poison, shutdown timeout and join interruption; positional file reads, EOF, invalid paths/handles, host errors, retained/bounded I/O |
+| G: consumers | Replay worker/publication/alias flow and loader map/relocate/protect flow run on Host and Model through public interfaces; actual #3 adoption remains an integration gate |
+| H: verification | Pinned-toolchain debug/release suites, Clippy, Windows/Linux CI configuration, reproducible release measurements and explicit limits below |
+
+Windows local validation: **52 tests passed in debug and 52 in release; 0 failed,
+0 ignored**, on x86_64-pc-windows-msvc, Rust 1.98.1 (48a229cea), LLVM 22.1.8,
+Windows 10.0.26200, AMD64 Family 26 Model 68. Formatting and all-target Clippy pass.
+The subprocess test checks Windows exception 0xC0000005; Linux checks SIGSEGV.
+Platform test assertions differ deliberately; unavailable platform coverage is not
+counted as passing. Linux evidence is recorded in the PR's CI results.
+
+Commands:
+
+```text
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo test --workspace --release --locked
+cargo run -p nw-memory --example memory_measure --release --locked
+cargo run -p nw-kernel --example kernel_measure --release --locked
+```
+
+Negative tests check unchanged bytes/versions, rolled-back reservations/budgets,
+non-reused mappings/handles, explicit host errors, retained submitted ownership and
+zero resource accounting after confirmed teardown. Host failure injection covers
+create, post-create cleanup, map, initial/replacement protection and Linux resize;
+instrumented owner counters complement actual alias/protection tests. These are not
+whole-process OS leak measurements or fault injection into every allocator instruction.
+No Loom, Miri, sanitizer, Vulkan or private title test is claimed.
+
+## Initial local performance baseline
+
+Single release run on the Windows machine above, synthetic buffers, warm caches.
+The examples print all parameters. Values are observations, not CI pass thresholds
+or hardware-independent promises. Very short operations hit the timer's roughly
+100 ns reporting resolution; a reported zero percentile is not zero elapsed work.
+
+| Workload | Observed result |
+| --- | --- |
+| Resolve among 1 / 1,000 / 100,000 mappings; 100,000 lookups | 11.8 / 14.7 / 134.4 ns mean |
+| Host read+write, 4 KiB / 64 KiB / 1 MiB / 16 MiB | 94.06 / 84.07 / 68.88 / 22.12 GiB/s |
+| Independent 64 KiB backing writes, 1 / 2 / 4 / 8 workers | 72.60 / 133.60 / 257.45 / 344.93 GiB/s |
+| Lease acquisition p50/p95/p99, 1 worker | 0 / 100 / 100 ns |
+| Lease acquisition p50/p95/p99, 2 workers | 100 / 100 / 100 ns |
+| Lease acquisition p50/p95/p99, 4 workers | 100 / 100 / 200 ns |
+| Lease acquisition p50/p95/p99, 8 workers | 100 / 200 / 600 ns |
+| Host map -> publish 4 bytes -> protect -> unmap, 1,000 iterations | 5.04 us mean |
+| Event signal -> worker -> channel ACK, 1,000 iterations | 900 / 900 / 9,400 ns p50/p95/p99 |
+| Cached file read and publication, 256 x 1 MiB, one in flight | 23.35 GiB/s |
+
+The 100,000-map lookup uses Model storage to isolate the shared address index from
+host view-count limits. Copy throughput includes read plus write bytes, while worker
+throughput counts writes only; cache bandwidth is not DRAM bandwidth. The event
+measurement includes acknowledgment overhead, and file throughput includes staging
+and publication but benefits from the OS cache. These results establish a baseline;
+they do not prove a 10% improvement over the original implementation. Compare repeat
+medians on the same controlled host before drawing regression conclusions.
+
+## Limits and remaining acceptance gates
+
+- #3's actual replay fixture agreement/adoption is outstanding. The executable
+  synthetic contract is proposed in KERNEL_CONTRACT.md; teammate review should
+  explicitly address it. Do not close #3 or mark agreement as already obtained.
+- #17 owns native image placement, executable mappings, console ABI/TLS transitions,
+  installed fault handlers and safe parking/resume. #18 supplies checked-copy access,
+  a restricted synchronous unsafe host adapter, and bounded fault transport only.
+- #22 supplies genuine Vulkan completion evidence; #4–#6 own GPU residency and
+  coherence. The staged producer test proves CPU-side ownership/publication only.
+- Views currently map whole backings; physical residency telemetry, bounded-window
+  views, sparse commitment and native executable profiles are not implemented.
+- Synchronous regular-file I/O and worker shutdown are cooperative. Uncooperative
+  host code can delay Drop indefinitely; explicit shutdown reports Timeout/Busy.
+- Target import inventory and gameplay/input/audio/persistence acceptance require
+  local title evidence. There is no writable save filesystem or claimed playability.
+- #2's second-contributor reproduction is still a separate gate.
+
+Keep #18 open for the outstanding integration/target-evidence requirements in its
+current issue description. This report establishes the implemented M0 service subset,
+not completion of every future title-dependent service.

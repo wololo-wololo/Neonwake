@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+nw-host = { path = "../nw-host" }
+
 [lints]
 workspace = true

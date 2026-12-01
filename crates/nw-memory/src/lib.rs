@@ -1,46 +1,57 @@
-//! CPU-only canonical backing model. No guest pointers or GPU mappings are exposed.
+//! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+pub mod reference;
+mod storage;
+#[cfg(test)]
+mod tests;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+};
+use storage::{Storage, View};
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-
-static NEXT_BACKING: AtomicU64 = AtomicU64::new(1);
-static NEXT_MAPPING: AtomicU64 = AtomicU64::new(1);
-
-fn fresh(counter: &AtomicU64) -> Result<u64, Error> {
-    counter
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+fn fresh() -> Result<u64, Error> {
+    NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| Error::Overflow)
+}
+fn host(e: std::io::Error) -> Error {
+    Error::Host(e.raw_os_error().unwrap_or(-1))
+}
+fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
+    m.lock().map_err(|_| Error::Poisoned)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GuestVa(pub u64);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BackingId(u64);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappingGeneration(u64);
-
+impl MappingGeneration {
+    pub fn diagnostic_value(self) -> u64 {
+        self.0
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteRange {
     start: GuestVa,
     end: GuestVa,
 }
-
 impl ByteRange {
     pub fn new(start: GuestVa, size: u64) -> Result<Self, Error> {
         if size == 0 {
             return Err(Error::EmptyRange);
         }
-        let end = start.0.checked_add(size).ok_or(Error::Overflow)?;
         Ok(Self {
             start,
-            end: GuestVa(end),
+            end: GuestVa(start.0.checked_add(size).ok_or(Error::Overflow)?),
         })
     }
-
     pub fn start(self) -> GuestVa {
         self.start
     }
@@ -50,29 +61,31 @@ impl ByteRange {
     pub fn is_empty(self) -> bool {
         false
     }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-
-    fn contains(self, other: Self) -> bool {
-        self.start <= other.start && other.end <= self.end
+    fn contains(self, r: Self) -> bool {
+        self.start <= r.start && r.end <= self.end
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Protection {
     None,
     Read,
     ReadWrite,
 }
-
+impl Protection {
+    fn host(self) -> nw_host::Protection {
+        match self {
+            Self::None => nw_host::Protection::None,
+            Self::Read => nw_host::Protection::Read,
+            Self::ReadWrite => nw_host::Protection::ReadWrite,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     range: ByteRange,
     generation: MappingGeneration,
 }
-
 impl Mapping {
     pub fn range(self) -> ByteRange {
         self.range
@@ -81,7 +94,6 @@ impl Mapping {
         self.generation
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     EmptyRange,
@@ -94,81 +106,222 @@ pub enum Error {
     OutOfBounds,
     Permission,
     Poisoned,
+    Busy,
+    Shutdown,
+    Conflict,
+    InvalidOperation,
+    Host(i32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Model,
+    Host,
 }
 
+struct Access {
+    #[cfg(test)]
+    waiters: usize,
+    readers: usize,
+    writer: bool,
+    external: Option<u64>,
+    editing: bool,
+    version: u64,
+    mappings: usize,
+    dirty: Vec<(usize, usize)>,
+}
+impl Access {
+    fn busy(&self) -> bool {
+        self.readers != 0 || self.writer || self.external.is_some() || self.editing
+    }
+    fn changed(&mut self, start: usize, end: usize, size: usize) {
+        self.dirty.push((start, end));
+        self.dirty.sort_unstable();
+        let mut count = 0;
+        for i in 0..self.dirty.len() {
+            let (s, e) = self.dirty[i];
+            if count > 0 && s <= self.dirty[count - 1].1 {
+                self.dirty[count - 1].1 = self.dirty[count - 1].1.max(e);
+            } else {
+                self.dirty[count] = (s, e);
+                count += 1;
+            }
+        }
+        self.dirty.truncate(count);
+        if count > 64 {
+            self.dirty.clear();
+            self.dirty.push((0, size));
+        }
+    }
+}
 struct Backing {
-    bytes: Vec<u8>,
-    content_generation: u64,
+    id: BackingId,
+    size: usize,
+    storage: Storage,
+    access: Mutex<Access>,
+    wake: Condvar,
+    #[cfg(test)]
+    registered: Condvar,
 }
-struct View {
+struct Entry {
     mapping: Mapping,
-    backing: BackingId,
+    backing: Arc<Backing>,
     offset: usize,
-    protection: Protection,
+    view: Mutex<View>,
+    protection: AtomicU8,
+    active: AtomicBool,
 }
-struct State {
-    backings: BTreeMap<BackingId, Backing>,
-    views: BTreeMap<GuestVa, View>,
+enum Slot {
+    Pending(Mapping),
+    Ready(Arc<Entry>),
+}
+impl Slot {
+    fn mapping(&self) -> Mapping {
+        match self {
+            Self::Pending(m) => *m,
+            Self::Ready(e) => e.mapping,
+        }
+    }
+}
+struct Pending {
+    entry: Arc<Entry>,
+    range: ByteRange,
+    version: u64,
+    submitted: bool,
+}
+struct Space {
+    backings: BTreeMap<BackingId, Arc<Backing>>,
+    views: BTreeMap<GuestVa, Slot>,
+    operations: BTreeMap<u64, Pending>,
     allocated: usize,
+    allocating: usize,
+    closing: bool,
+}
+struct Inner {
+    space: Mutex<Space>,
+    limit: usize,
+    backend: Backend,
+    closing: AtomicBool,
+}
+#[derive(Clone)]
+pub struct Memory(Arc<Inner>);
+
+/// Accounting excludes OS residency/overcommit estimates, which are not portable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub logical_bytes: usize,
+    pub rounded_backing_bytes: usize,
+    pub mapped_view_bytes: usize,
+    pub backings: usize,
+    pub mappings: usize,
+    pub pending_allocations: usize,
+    pub pending_mappings: usize,
+    pub pending_publications: usize,
 }
 
-/// Serializes all CPU access and mapping mutation. Callers must not reenter this
-/// service while holding a lease. Host/GPU access will require a separate protocol.
-pub struct Memory {
-    state: Mutex<State>,
-    limit: usize,
+struct CopyPins(Vec<Arc<Backing>>);
+impl Drop for CopyPins {
+    fn drop(&mut self) {
+        for b in &self.0 {
+            if let Ok(mut a) = b.access.lock() {
+                a.writer = false;
+            }
+            b.wake.notify_all();
+        }
+    }
 }
 
 impl Memory {
     pub fn new(limit: usize) -> Self {
-        Self {
-            state: Mutex::new(State {
+        Self::with_backend(limit, Backend::Host)
+    }
+    pub fn with_backend(limit: usize, backend: Backend) -> Self {
+        Self(Arc::new(Inner {
+            space: Mutex::new(Space {
                 backings: BTreeMap::new(),
                 views: BTreeMap::new(),
+                operations: BTreeMap::new(),
                 allocated: 0,
+                allocating: 0,
+                closing: false,
             }),
             limit,
-        }
+            backend,
+            closing: AtomicBool::new(false),
+        }))
     }
-
-    fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
-        self.state.lock().map_err(|_| Error::Poisoned)
-    }
-
     pub fn allocate(&self, size: usize) -> Result<BackingId, Error> {
         if size == 0 {
             return Err(Error::EmptyRange);
         }
-        let mut state = self.lock()?;
-        let total = state.allocated.checked_add(size).ok_or(Error::Overflow)?;
-        if total > self.limit {
-            return Err(Error::Capacity);
+        {
+            let mut s = lock(&self.0.space)?;
+            if s.closing {
+                return Err(Error::Shutdown);
+            }
+            let total = s.allocated.checked_add(size).ok_or(Error::Overflow)?;
+            if total > self.0.limit {
+                return Err(Error::Capacity);
+            }
+            s.allocated = total;
+            s.allocating += 1;
         }
-        let id = BackingId(fresh(&NEXT_BACKING)?);
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-        bytes.resize(size, 0);
-        state.backings.insert(
-            id,
-            Backing {
-                bytes,
-                content_generation: 0,
-            },
-        );
-        state.allocated = total;
-        Ok(id)
+        let created = Storage::new(size, self.0.backend).and_then(|storage| {
+            Ok(Arc::new(Backing {
+                id: BackingId(fresh()?),
+                size,
+                storage,
+                access: Mutex::new(Access {
+                    #[cfg(test)]
+                    waiters: 0,
+                    readers: 0,
+                    writer: false,
+                    external: None,
+                    editing: false,
+                    version: 0,
+                    mappings: 0,
+                    dirty: Vec::with_capacity(65),
+                }),
+                wake: Condvar::new(),
+                #[cfg(test)]
+                registered: Condvar::new(),
+            }))
+        });
+        let mut s = lock(&self.0.space)?;
+        s.allocating -= 1;
+        match created {
+            Ok(backing) if !s.closing => {
+                let id = backing.id;
+                s.backings.insert(id, backing);
+                Ok(id)
+            }
+            other => {
+                s.allocated -= size;
+                drop(s);
+                match other {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(Error::Shutdown),
+                }
+            }
+        }
     }
-
     pub fn free(&self, id: BackingId) -> Result<(), Error> {
-        let mut state = self.lock()?;
-        if state.views.values().any(|v| v.backing == id) {
-            return Err(Error::BackingInUse);
+        let mut s = lock(&self.0.space)?;
+        let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?;
+        {
+            let a = lock(&b.access)?;
+            if a.mappings != 0 {
+                return Err(Error::BackingInUse);
+            }
+            if a.busy() {
+                return Err(Error::Busy);
+            }
         }
-        let backing = state.backings.remove(&id).ok_or(Error::UnknownBacking)?;
-        state.allocated -= backing.bytes.len();
+        let b = s.backings.remove(&id).ok_or(Error::UnknownBacking)?;
+        s.allocated -= b.size;
+        drop(s);
+        drop(b);
         Ok(())
     }
-
     pub fn map(
         &self,
         range: ByteRange,
@@ -176,130 +329,549 @@ impl Memory {
         offset: u64,
         protection: Protection,
     ) -> Result<Mapping, Error> {
-        let mut state = self.lock()?;
-        let backing = state.backings.get(&id).ok_or(Error::UnknownBacking)?;
-        let end = offset.checked_add(range.len()).ok_or(Error::Overflow)?;
-        if end > backing.bytes.len() as u64 {
+        let (b, mapping) = {
+            let mut s = lock(&self.0.space)?;
+            if s.closing {
+                return Err(Error::Shutdown);
+            }
+            let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?.clone();
+            if offset.checked_add(range.len()).ok_or(Error::Overflow)? > b.size as u64 {
+                return Err(Error::OutOfBounds);
+            }
+            if s.views
+                .range(..range.end)
+                .next_back()
+                .is_some_and(|(_, v)| v.mapping().range.end > range.start)
+            {
+                return Err(Error::Overlap);
+            }
+            let mut a = lock(&b.access)?;
+            if a.busy() {
+                return Err(Error::Busy);
+            }
+            let mapping = Mapping {
+                range,
+                generation: MappingGeneration(fresh()?),
+            };
+            a.mappings += 1;
+            s.views.insert(range.start, Slot::Pending(mapping));
+            drop(a);
+            (b, mapping)
+        };
+        let created = b.storage.view(protection);
+        let mut s = lock(&self.0.space)?;
+        match created {
+            Ok(view) if !s.closing => {
+                s.views.insert(
+                    range.start,
+                    Slot::Ready(Arc::new(Entry {
+                        mapping,
+                        backing: b,
+                        offset: offset as usize,
+                        view: Mutex::new(view),
+                        protection: AtomicU8::new(protection as u8),
+                        active: AtomicBool::new(true),
+                    })),
+                );
+                Ok(mapping)
+            }
+            other => {
+                s.views.remove(&range.start);
+                lock(&b.access)?.mappings -= 1;
+                drop(s);
+                match other {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(Error::Shutdown),
+                }
+            }
+        }
+    }
+    fn entry(s: &Space, m: Mapping) -> Result<Arc<Entry>, Error> {
+        match s.views.get(&m.range.start) {
+            Some(Slot::Ready(e)) if e.mapping == m => Ok(e.clone()),
+            Some(Slot::Pending(p)) if *p == m => Err(Error::Busy),
+            _ => Err(Error::StaleMapping),
+        }
+    }
+    /// O(log n) lookup. Cross-mapping copies use read_exact/write_exact.
+    pub fn resolve(&self, range: ByteRange) -> Result<Mapping, Error> {
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        let (_, v) = s
+            .views
+            .range(..=range.start)
+            .next_back()
+            .ok_or(Error::OutOfBounds)?;
+        if !v.mapping().range.contains(range) {
             return Err(Error::OutOfBounds);
         }
-        if state
-            .views
-            .values()
-            .any(|v| v.mapping.range.overlaps(range))
-        {
-            return Err(Error::Overlap);
+        match v {
+            Slot::Ready(e) => Ok(e.mapping),
+            Slot::Pending(_) => Err(Error::Busy),
         }
-        let generation = MappingGeneration(fresh(&NEXT_MAPPING)?);
-        let mapping = Mapping { range, generation };
-        state.views.insert(
-            range.start,
-            View {
-                mapping,
-                backing: id,
-                offset: usize::try_from(offset).map_err(|_| Error::Overflow)?,
-                protection,
-            },
-        );
+    }
+    /// Validates a fault on the ordinary runtime thread, never inside a handler.
+    pub fn validate_fault(&self, address: GuestVa, generation: u64) -> Result<Mapping, Error> {
+        let mapping = self.resolve(ByteRange::new(address, 1)?)?;
+        if mapping.generation.0 != generation {
+            return Err(Error::StaleMapping);
+        }
         Ok(mapping)
     }
-
-    pub fn unmap(&self, mapping: Mapping) -> Result<(), Error> {
-        let mut state = self.lock()?;
-        Self::view(&state, mapping)?;
-        state.views.remove(&mapping.range.start);
-        Ok(())
+    /// Exact copies reject holes, permissions and contention before touching bytes.
+    /// They do not wait while retaining another backing, avoiding lock-order cycles.
+    pub fn read_exact(&self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        self.copy_exact(address, out, None)
     }
-
-    pub fn protect(&self, mapping: Mapping, protection: Protection) -> Result<(), Error> {
-        let mut state = self.lock()?;
-        Self::view(&state, mapping)?;
-        state
-            .views
-            .get_mut(&mapping.range.start)
-            .ok_or(Error::StaleMapping)?
-            .protection = protection;
-        Ok(())
+    pub fn write_exact(&self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        self.copy_exact(address, &mut [], Some(bytes))
     }
-
-    fn view(state: &State, mapping: Mapping) -> Result<&View, Error> {
-        state
-            .views
-            .get(&mapping.range.start)
-            .filter(|v| v.mapping == mapping)
-            .ok_or(Error::StaleMapping)
-    }
-
-    pub fn lease(&self, mapping: Mapping) -> Result<CpuLease<'_>, Error> {
-        let state = self.lock()?;
-        Self::view(&state, mapping)?;
-        Ok(CpuLease { state, mapping })
-    }
-}
-
-/// Exclusive CPU transaction. Copies only: no references escape into guest storage.
-/// The lock prevents protect/unmap/free or alias access until this value is dropped.
-pub struct CpuLease<'a> {
-    state: MutexGuard<'a, State>,
-    mapping: Mapping,
-}
-
-impl CpuLease<'_> {
-    fn resolve(
+    fn copy_exact(
         &self,
         address: GuestVa,
-        size: usize,
-        write: bool,
-    ) -> Result<(BackingId, usize), Error> {
-        let range = ByteRange::new(address, u64::try_from(size).map_err(|_| Error::Overflow)?)?;
-        let view = Memory::view(&self.state, self.mapping)?;
-        if !view.mapping.range.contains(range) {
+        out: &mut [u8],
+        input: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let len = input.map_or(out.len(), <[u8]>::len);
+        let range = ByteRange::new(address, len as u64)?;
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        let mut cursor = range.start;
+        let mut segments = Vec::new();
+        let mut backings = BTreeMap::new();
+        while cursor < range.end {
+            let (_, slot) = s
+                .views
+                .range(..=cursor)
+                .next_back()
+                .ok_or(Error::OutOfBounds)?;
+            let e = match slot {
+                Slot::Ready(e) => e,
+                Slot::Pending(_) => return Err(Error::Busy),
+            };
+            if cursor >= e.mapping.range.end {
+                return Err(Error::OutOfBounds);
+            }
+            let end = range.end.min(e.mapping.range.end);
+            let protection = e.protection.load(Ordering::Acquire);
+            if protection == 0 || (input.is_some() && protection != Protection::ReadWrite as u8) {
+                return Err(Error::Permission);
+            }
+            backings.insert(e.backing.id, e.backing.clone());
+            segments.push((
+                e.clone(),
+                e.offset + (cursor.0 - e.mapping.range.start.0) as usize,
+                (end.0 - cursor.0) as usize,
+            ));
+            cursor = end;
+        }
+        // Stable identity order, with address-space lock still pinning every entry.
+        let mut access = Vec::with_capacity(backings.len());
+        for b in backings.values() {
+            let a = lock(&b.access)?;
+            if a.busy() {
+                return Err(Error::Busy);
+            }
+            if input.is_some() {
+                a.version.checked_add(1).ok_or(Error::Overflow)?;
+            }
+            access.push(a);
+        }
+        for a in &mut access {
+            a.writer = true;
+        }
+        let _pins = CopyPins(backings.values().cloned().collect());
+        drop(access);
+        drop(s);
+        // Reservations exclude mutations without holding metadata locks over copies.
+        // Preflight every view, including its storage lock, before the first copy.
+        let mut views = Vec::with_capacity(segments.len());
+        for (e, offset, _) in &segments {
+            let v = lock(&e.view)?;
+            if input.is_some() {
+                v.write(*offset, &[])?;
+            } else {
+                v.read(*offset, &mut [])?;
+            }
+            views.push(v);
+        }
+        let mut consumed = 0;
+        for ((_, offset, count), view) in segments.iter().zip(&views) {
+            let end = consumed + count;
+            if let Some(data) = input {
+                view.write(*offset, &data[consumed..end])?;
+            } else {
+                view.read(*offset, &mut out[consumed..end])?;
+            }
+            consumed = end;
+        }
+        drop(views);
+        if input.is_some() {
+            for (e, offset, count) in &segments {
+                lock(&e.backing.access)?.changed(*offset, offset + count, e.backing.size);
+            }
+            for b in backings.values() {
+                lock(&b.access)?.version += 1;
+            }
+        }
+        Ok(())
+    }
+    pub fn unmap(&self, mapping: Mapping) -> Result<(), Error> {
+        let mut s = lock(&self.0.space)?;
+        let e = Self::entry(&s, mapping)?;
+        let mut a = lock(&e.backing.access)?;
+        if a.busy() {
+            return Err(Error::Busy);
+        }
+        e.active.store(false, Ordering::Release);
+        a.mappings -= 1;
+        s.views.remove(&mapping.range.start);
+        drop(a);
+        drop(s);
+        e.backing.wake.notify_all();
+        Ok(())
+    }
+    pub fn protect(&self, mapping: Mapping, protection: Protection) -> Result<(), Error> {
+        let e = {
+            let s = lock(&self.0.space)?;
+            if s.closing {
+                return Err(Error::Shutdown);
+            }
+            let e = Self::entry(&s, mapping)?;
+            {
+                let mut a = lock(&e.backing.access)?;
+                if a.busy() {
+                    return Err(Error::Busy);
+                }
+                a.editing = true;
+            }
+            e
+        };
+        let result = lock(&e.view).and_then(|mut v| v.protect(protection));
+        if result.is_ok() {
+            e.protection.store(protection as u8, Ordering::Release);
+        }
+        lock(&e.backing.access)?.editing = false;
+        e.backing.wake.notify_all();
+        result
+    }
+    pub fn lease(&self, mapping: Mapping) -> Result<CpuLease, Error> {
+        self.acquire(mapping, false, true)
+    }
+    pub fn lease_read(&self, mapping: Mapping) -> Result<CpuLease, Error> {
+        self.acquire(mapping, true, true)
+    }
+    pub fn try_lease(&self, mapping: Mapping) -> Result<CpuLease, Error> {
+        self.acquire(mapping, false, false)
+    }
+    fn acquire(&self, mapping: Mapping, read: bool, wait: bool) -> Result<CpuLease, Error> {
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        let e = Self::entry(&s, mapping)?;
+        let mut a = lock(&e.backing.access)?;
+        drop(s);
+        loop {
+            if self.0.closing.load(Ordering::Acquire) {
+                return Err(Error::Shutdown);
+            }
+            if !e.active.load(Ordering::Acquire) {
+                return Err(Error::StaleMapping);
+            }
+            // External work is never implicitly waited on; its owner must retire it.
+            if a.external.is_some() || a.editing {
+                return Err(Error::Busy);
+            }
+            if !a.writer && (read || a.readers == 0) {
+                break;
+            }
+            if !wait {
+                return Err(Error::Busy);
+            }
+            #[cfg(test)]
+            {
+                a.waiters += 1;
+                e.backing.registered.notify_all();
+            }
+            a = e.backing.wake.wait(a).map_err(|_| Error::Poisoned)?;
+            #[cfg(test)]
+            {
+                a.waiters -= 1;
+            }
+        }
+        if read {
+            a.readers += 1;
+        } else {
+            a.writer = true;
+        }
+        drop(a);
+        Ok(CpuLease {
+            entry: e,
+            read_only: read,
+        })
+    }
+    pub fn begin_publication(
+        &self,
+        mapping: Mapping,
+        range: ByteRange,
+        expected_version: u64,
+    ) -> Result<Publication, Error> {
+        let mut s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        if s.operations.len() >= 1024 {
+            return Err(Error::Capacity);
+        }
+        let e = Self::entry(&s, mapping)?;
+        if !mapping.range.contains(range) {
             return Err(Error::OutOfBounds);
         }
-        if view.protection == Protection::None
-            || (write && view.protection != Protection::ReadWrite)
+        if e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8 {
+            return Err(Error::Permission);
+        }
+        let mut a = lock(&e.backing.access)?;
+        if a.busy() {
+            return Err(Error::Busy);
+        }
+        if a.version != expected_version {
+            return Err(Error::Conflict);
+        }
+        a.version.checked_add(1).ok_or(Error::Overflow)?;
+        let id = fresh()?;
+        a.external = Some(id);
+        drop(a);
+        s.operations.insert(
+            id,
+            Pending {
+                entry: e,
+                range,
+                version: expected_version,
+                submitted: false,
+            },
+        );
+        Ok(Publication {
+            memory: self.clone(),
+            id,
+        })
+    }
+    fn finish(&self, id: u64, bytes: Option<&[u8]>, require_submitted: bool) -> Result<(), Error> {
+        let mut s = lock(&self.0.space)?;
+        let p = s.operations.get(&id).ok_or(Error::InvalidOperation)?;
+        if p.submitted != require_submitted {
+            return Err(Error::InvalidOperation);
+        }
+        let mut a = lock(&p.entry.backing.access)?;
+        if a.external != Some(id) || a.version != p.version {
+            return Err(Error::Conflict);
+        }
+        if let Some(data) = bytes {
+            if data.len() as u64 != p.range.len() {
+                return Err(Error::OutOfBounds);
+            }
+            let offset =
+                p.entry.offset + (p.range.start.0 - p.entry.mapping.range.start.0) as usize;
+            // No other access to this backing can occur until publication completes.
+            // Release the global lock for the copy using a cloned operation entry.
+            let e = p.entry.clone();
+            let size = e.backing.size;
+            drop(a);
+            drop(s);
+            lock(&e.view)?.write(offset, data)?;
+            s = lock(&self.0.space)?;
+            let p = s.operations.get(&id).ok_or(Error::InvalidOperation)?;
+            a = lock(&p.entry.backing.access)?;
+            a.version += 1;
+            a.changed(offset, offset + data.len(), size);
+        }
+        a.external = None;
+        drop(a);
+        let p = s.operations.remove(&id).ok_or(Error::InvalidOperation)?;
+        drop(s);
+        p.entry.backing.wake.notify_all();
+        Ok(())
+    }
+    /// Prevent new operations. Returns Busy while retained operations/leases remain.
+    /// Call again after producers have completed/cancelled; no implicit destruction.
+    pub fn shutdown(&self) -> Result<(), Error> {
+        let mut s = lock(&self.0.space)?;
+        s.closing = true;
+        self.0.closing.store(true, Ordering::Release);
+        for b in s.backings.values() {
+            // Synchronize notification with the predicate check in acquire().
+            let _guard = lock(&b.access)?;
+            b.wake.notify_all();
+        }
+        if s.allocating != 0
+            || !s.operations.is_empty()
+            || s.views.values().any(|v| matches!(v, Slot::Pending(_)))
+        {
+            return Err(Error::Busy);
+        }
+        for b in s.backings.values() {
+            if lock(&b.access)?.busy() {
+                return Err(Error::Busy);
+            }
+        }
+        for v in s.views.values() {
+            if let Slot::Ready(e) = v {
+                e.active.store(false, Ordering::Release);
+                e.backing.wake.notify_all();
+            }
+        }
+        let views = std::mem::take(&mut s.views);
+        let backings = std::mem::take(&mut s.backings);
+        s.allocated = 0;
+        drop(s);
+        drop(views);
+        drop(backings);
+        Ok(())
+    }
+    pub fn allocated_bytes(&self) -> Result<usize, Error> {
+        Ok(lock(&self.0.space)?.allocated)
+    }
+    pub fn stats(&self) -> Result<MemoryStats, Error> {
+        let s = lock(&self.0.space)?;
+        let mut stats = MemoryStats {
+            logical_bytes: s.allocated,
+            backings: s.backings.len(),
+            mappings: s.views.len(),
+            pending_allocations: s.allocating,
+            pending_publications: s.operations.len(),
+            ..MemoryStats::default()
+        };
+        for b in s.backings.values() {
+            stats.rounded_backing_bytes = stats
+                .rounded_backing_bytes
+                .checked_add(b.storage.rounded_bytes(b.size))
+                .ok_or(Error::Overflow)?;
+        }
+        for slot in s.views.values() {
+            match slot {
+                Slot::Pending(_) => stats.pending_mappings += 1,
+                Slot::Ready(e) if self.0.backend == Backend::Host => {
+                    stats.mapped_view_bytes = stats
+                        .mapped_view_bytes
+                        .checked_add(e.backing.storage.rounded_bytes(e.backing.size))
+                        .ok_or(Error::Overflow)?
+                }
+                Slot::Ready(_) => {}
+            }
+        }
+        Ok(stats)
+    }
+    pub fn pending_operations(&self) -> Result<usize, Error> {
+        Ok(lock(&self.0.space)?.operations.len())
+    }
+    pub fn dirty_ranges(&self, id: BackingId) -> Result<Vec<(usize, usize)>, Error> {
+        let s = lock(&self.0.space)?;
+        let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?;
+        Ok(lock(&b.access)?.dirty.clone())
+    }
+}
+
+pub struct CpuLease {
+    entry: Arc<Entry>,
+    read_only: bool,
+}
+impl CpuLease {
+    fn resolve(&self, address: GuestVa, size: usize, write: bool) -> Result<usize, Error> {
+        if !self
+            .entry
+            .mapping
+            .range
+            .contains(ByteRange::new(address, size as u64)?)
+        {
+            return Err(Error::OutOfBounds);
+        }
+        let protection = self.entry.protection.load(Ordering::Acquire);
+        if protection == 0
+            || (write && (self.read_only || protection != Protection::ReadWrite as u8))
         {
             return Err(Error::Permission);
         }
-        let delta =
-            usize::try_from(address.0 - view.mapping.range.start.0).map_err(|_| Error::Overflow)?;
-        Ok((
-            view.backing,
-            view.offset.checked_add(delta).ok_or(Error::Overflow)?,
-        ))
+        Ok(self.entry.offset + (address.0 - self.entry.mapping.range.start.0) as usize)
     }
-
-    pub fn read(&self, address: GuestVa, output: &mut [u8]) -> Result<(), Error> {
-        let (id, offset) = self.resolve(address, output.len(), false)?;
-        let backing = self.state.backings.get(&id).ok_or(Error::UnknownBacking)?;
-        output.copy_from_slice(&backing.bytes[offset..offset + output.len()]);
-        Ok(())
+    pub fn read(&self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        let offset = self.resolve(address, out.len(), false)?;
+        lock(&self.entry.view)?.read(offset, out)
     }
-
     pub fn write(&mut self, address: GuestVa, input: &[u8]) -> Result<(), Error> {
-        let (id, offset) = self.resolve(address, input.len(), true)?;
-        let backing = self
-            .state
-            .backings
-            .get_mut(&id)
-            .ok_or(Error::UnknownBacking)?;
-        let next = backing
-            .content_generation
+        let offset = self.resolve(address, input.len(), true)?;
+        let next = lock(&self.entry.backing.access)?
+            .version
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        backing.bytes[offset..offset + input.len()].copy_from_slice(input);
-        backing.content_generation = next;
+        lock(&self.entry.view)?.write(offset, input)?;
+        let mut a = lock(&self.entry.backing.access)?;
+        a.version = next;
+        a.changed(offset, offset + input.len(), self.entry.backing.size);
         Ok(())
     }
-
     pub fn backing_version(&self) -> Result<(BackingId, u64), Error> {
-        let id = Memory::view(&self.state, self.mapping)?.backing;
         Ok((
-            id,
-            self.state
-                .backings
-                .get(&id)
-                .ok_or(Error::UnknownBacking)?
-                .content_generation,
+            self.entry.backing.id,
+            lock(&self.entry.backing.access)?.version,
         ))
+    }
+}
+impl Drop for CpuLease {
+    fn drop(&mut self) {
+        if let Ok(mut a) = self.entry.backing.access.lock() {
+            if self.read_only {
+                a.readers -= 1;
+            } else {
+                a.writer = false;
+            }
+        }
+        self.entry.backing.wake.notify_all();
+    }
+}
+
+#[must_use = "unsubmitted publication cancels when dropped"]
+pub struct Publication {
+    memory: Memory,
+    id: u64,
+}
+impl Publication {
+    pub fn submit(self) -> Result<Completion, Error> {
+        let mut s = lock(&self.memory.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        s.operations
+            .get_mut(&self.id)
+            .ok_or(Error::InvalidOperation)?
+            .submitted = true;
+        Ok(Completion {
+            memory: self.memory.clone(),
+            id: self.id,
+        })
+    }
+}
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let _ = self.memory.finish(self.id, None, false);
+    }
+}
+
+/// Single-owner completion authority for a staged producer. No device pointer is
+/// exposed. Dropping this token leaves the operation pending, observable at shutdown.
+#[must_use = "submitted operation must publish or confirm cancellation"]
+pub struct Completion {
+    memory: Memory,
+    id: u64,
+}
+impl Completion {
+    pub fn publish(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.memory.finish(self.id, Some(bytes), true)
+    }
+    pub fn confirm_cancelled(&mut self) -> Result<(), Error> {
+        self.memory.finish(self.id, None, true)
     }
 }

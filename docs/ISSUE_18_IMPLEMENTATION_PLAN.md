@@ -1,8 +1,10 @@
 # Issue #18: memory and kernel services implementation plan
 
-Status: **proposed implementation plan**, 1 December 2026. This document does not
-claim that the remaining services are implemented. It supersedes the earlier idea
-of finishing them as one large addition to the CPU model.
+Status: **implementation sequence executed for the synthetic M0 foundation**,
+1 December 2026. See [implementation evidence and remaining gates](ISSUE_18_VALIDATION.md),
+[memory contract](MEMORY_CONTRACT.md) and [kernel contract](KERNEL_CONTRACT.md) for
+the implemented API, measured limits and test results. The design below preserves
+the original acceptance requirements; it does not claim #3 integration or title boot.
 
 ## 1. Outcome and completion boundary
 

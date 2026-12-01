@@ -1,0 +1,93 @@
+# Synthetic kernel services (#18)
+
+nw-kernel supplies explicit M0 semantics. It is not a console ABI implementation.
+Its dependency points toward nw-memory, with no reverse dependency and no graphics
+callbacks. Unknown imports return UnsupportedService; the synthetic registry lists
+only nw.memory, nw.thread, nw.tls, nw.event, nw.mutex, nw.clock and nw.file.
+
+## Objects and waits
+
+Typed process-unique handles are never reused; a foreign/closed handle cannot reach
+a replacement object. One control mutex protects small object tables/predicates.
+Condition-variable loops block rather than spin. Bulk memory copies, file syscalls,
+thread callbacks and native joins run outside this mutex.
+
+Manual events stay signaled until reset and wake all eligible waiters. Auto events
+consume one stored signal for one waiter; repeated signals coalesce, they are not a
+counting semaphore. Fairness is unspecified. A close observed by an already waiting
+caller returns Closed; lookup after close returns InvalidHandle. Under the predicate
+lock, shutdown/cancellation wins over readiness, readiness wins over an expired
+deadline, and absence after registration wins over readiness/timeout. These are
+synthetic rules, not an inferred target title contract.
+
+Deadlines are absolute Durations from a service-local monotonic origin. The real
+clock uses Instant; the manual clock advances only via advance(), which wakes all
+waiters. Overflow is rejected. Spurious wakeups retain the original deadline.
+Cancel tokens wake the same condition variable immediately. Closing a token makes
+its future use invalid. Thread join has a deadline and is interrupted by shutdown
+when its target is still running; an already exited target may still be joined.
+
+Guest mutex ownership belongs to ThreadContext. Recursive lock and wrong-owner
+unlock fail; contention supports timeout/cancellation. Closing an owned mutex is
+Busy. Owner exit marks it permanently OwnerDied and wakes contenders; recovery and
+priority inheritance are unsupported, never silently approximated.
+
+## Workers, TLS and teardown
+
+Kernel owns native join handles. Registration precedes worker execution; states are
+Created, Running and Exited, and a successful join removes the handle. Self-join and
+double join fail. Panics are caught and returned as ThreadPanicked. Before Exited is
+published, guest TLS values are cleared and owned mutexes are marked owner-dead.
+TLS keys are non-reused typed handles; values default to None and are scoped by
+guest worker identity. Freeing a key clears all worker values.
+
+Kernel and ThreadContext are !Send/!Sync owners. Services is cloneable and shareable;
+the context cannot escape into a foreign worker and impersonate a mutex owner.
+Managed tasks must cooperate with stop requests. Kernel::shutdown uses a real
+monotonic timeout even when service time is manual. It rejects new work, wakes waits,
+waits for workers and registered file I/O, then joins outside locks and releases
+service resources. A timeout retains every unresolved worker/I/O owner for retry.
+Drop requests shutdown and joins; it can block for an uncooperative worker. There
+is no safe forced termination/detachment shortcut.
+
+When composing services, stop kernel producers first, complete or confirm-cancel
+their memory publications, then call Memory::shutdown. Memory Busy and kernel Timeout
+are actionable retained-work results. Successful shutdown is idempotent. The host
+OS may block a regular-file syscall; cancellation does not pretend to cancel it.
+
+## Filesystem capability profile
+
+A mount is an explicit manifest of guest-relative UTF-8 names and already-open
+regular File capabilities. The trusted bootstrap selects/opens those host files.
+Guest lookup never traverses a host path or follows a new symlink/reparse point.
+The guest namespace is case sensitive and uses /mount/path. Empty components,
+dot/parent components, backslashes, colons, NUL and host absolute paths are rejected.
+There is no directory traversal, writable mount, device/network file or save API.
+
+Open creates an owned handle; metadata returns length. read_at uses positional
+offsets, permits zero bytes, returns short counts/EOF, retries Interrupted and
+returns other OS failures as numeric Host codes without private paths. Per-call
+buffers are limited to 1 MiB and at most 64 file operations may be in flight; excess
+work returns Busy. Closing/unmounting removes future lookups while in-flight Arc
+owners remain valid. Shutdown reports retained I/O and waits for it on retry.
+Input file immutability is not implied by read-only guest access: external host
+writers remain possible, so reproducible capture must verify its inputs separately.
+
+## Consumer fixture contract and later imports
+
+tests/consumers.rs demonstrates two independent public-API callers: replay builds
+fresh logical-ID mappings, runs a controlled worker publication and reads an alias;
+loader builds adjacent image segments, applies a cross-segment relocation and seals
+the header read-only. Neither fixture executes guest instructions or Vulkan.
+
+Proposed #3 handoff: schema version 1; logical backing/view IDs; size, guest extent,
+backing offset and protection; ordered CPU writes and staged producer completion or
+confirmed cancellation; exact expected output bytes/errors; no raw host pointers or
+process-local handles. The fixtures are executable examples, not agreement from
+#3's owner. Keep its actual harness integration acceptance gate open until adopted.
+
+For #17/#16, extract required imports locally from the permitted target image,
+record signatures and observed callers, map each to a verified semantic subset,
+and open scoped issues for unsupported I/O/audio/input/persistence services. Public
+reports use sanitized identifiers and synthetic reproductions. No private import
+inventory, gameplay or save/relaunch/load evidence is available from this suite.

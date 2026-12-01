@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/neonwake", "crates/nw-memory", "crates/nw-replay", "crates/nw-vulkan"]
+members = [
+    "crates/neonwake",
+    "crates/nw-host",
+    "crates/nw-kernel",
+    "crates/nw-memory",
+    "crates/nw-replay",
+    "crates/nw-vulkan",
+]
 resolver = "3"
 
 [workspace.package]
