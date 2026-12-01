@@ -22,7 +22,6 @@ const COLOR_WRITE: Access = (
     Stage::COLOR_ATTACHMENT_OUTPUT,
     AccessFlags::COLOR_ATTACHMENT_WRITE,
 );
-const SHADER_READ: Access = (Stage::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_READ);
 const SHADER_WRITE: Access = (Stage::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_WRITE);
 
 use vk::AccessFlags2 as AccessFlags;
@@ -65,6 +64,46 @@ impl Check {
                     false => [0x00, 0x00, 0x00, 0xff],
                 })
                 .collect(),
+        }
+    }
+}
+
+/// A recording with one known hazard, used to prove that validation works. It
+/// is never submitted. Every other dependency is kept, so that only the named
+/// hazard can be reported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Probe {
+    CopyToCopy,
+    CopyToShader,
+    ShaderToCopy,
+}
+
+impl Probe {
+    const ALL: [Self; 3] = [Self::CopyToCopy, Self::CopyToShader, Self::ShaderToCopy];
+
+    fn check(self) -> Check {
+        match self {
+            Self::CopyToCopy => Check::Copy,
+            Self::CopyToShader | Self::ShaderToCopy => Check::Compute,
+        }
+    }
+
+    fn hazard(self) -> &'static str {
+        match self {
+            Self::CopyToShader => "SYNC-HAZARD-WRITE-AFTER-WRITE",
+            Self::CopyToCopy | Self::ShaderToCopy => "SYNC-HAZARD-READ-AFTER-WRITE",
+        }
+    }
+
+    /// Fails unless validation reported this hazard. Other messages can come
+    /// from a real bug in the shared recording code. They don't mean that
+    /// validation is broken, so the real check must run and report that bug.
+    fn verify(self, result: &CheckResult) -> Result<(), Error> {
+        let detected = result.messages.iter().any(|id| id == self.hazard());
+        match result.result {
+            Err(Error::Validation) if detected => Ok(()),
+            Err(Error::Validation) | Ok(_) => Err(Error::ValidationUnavailable),
+            Err(error) => Err(error),
         }
     }
 }
@@ -145,7 +184,8 @@ unsafe fn pipeline_layout(
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
 /// is recording outside rendering. `words` must be a buffer of `gpu` with
 /// storage usage and exactly `WORDS * 4` bytes. Earlier commands must have
-/// initialized it and made it available and visible to compute shader reads.
+/// initialized it, and must be synchronized with both compute shader storage
+/// reads and writes, unless the commands are never submitted.
 unsafe fn record_compute(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -495,8 +535,7 @@ unsafe fn record_triangle(
 }
 
 /// Records upload -> local -> readback, with a dispatch on the local buffer if
-/// `compute` is set. `omit_barrier` removes the barrier after the upload, to
-/// prove that validation detects the hazard.
+/// `compute` is set. `probe` leaves its one hazard unprotected.
 ///
 /// # Safety
 ///
@@ -504,13 +543,13 @@ unsafe fn record_triangle(
 /// is recording outside rendering. `readback` must be an unused buffer of `gpu`
 /// with `TRANSFER_DST` usage and exactly `WORDS * 4` bytes. Nothing may have
 /// been submitted on `gpu`, and the commands must never be submitted if
-/// `omit_barrier` is set.
+/// `probe` is set.
 unsafe fn record_words(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
     readback: Buffer,
     compute: bool,
-    omit_barrier: bool,
+    probe: Option<Probe>,
 ) -> Result<(), Error> {
     let input: Vec<u8> = input_words().flat_map(u32::to_le_bytes).collect();
     // SAFETY: `input` has `WORDS * 4` bytes, which is not zero, and both usages
@@ -539,8 +578,19 @@ unsafe fn record_words(
         gpu.device()
             .cmd_copy_buffer(commands, upload.handle, local.handle, &region)
     };
-    let next = if compute { SHADER_READ } else { COPY_READ };
-    if !omit_barrier {
+    // The shader updates each word in place, so it reads and writes storage.
+    let shader = (
+        Stage::COMPUTE_SHADER,
+        AccessFlags::SHADER_STORAGE_READ | AccessFlags::SHADER_STORAGE_WRITE,
+    );
+    let next = match probe {
+        None if compute => Some(shader),
+        None | Some(Probe::CopyToShader) => Some(COPY_READ),
+        Some(Probe::CopyToCopy) => None,
+        // Also cover the final copy, so only its hazard with the shader is left.
+        Some(Probe::ShaderToCopy) => Some((shader.0 | COPY_READ.0, shader.1 | COPY_READ.1)),
+    };
+    if let Some(next) = next {
         // SAFETY: `Gpu::barrier` needs a recording command buffer and valid
         // stage and access pairs. The preconditions give the first, and copy
         // and compute stages with these accesses are always available.
@@ -548,12 +598,14 @@ unsafe fn record_words(
     }
     if compute {
         // SAFETY: `local` is a storage buffer of `gpu` with `WORDS * 4` bytes.
-        // The copy initialized it, and the barrier made it visible to compute
-        // shader reads. If `omit_barrier` is set, the commands are never
-        // submitted, by the precondition, so the hazard never occurs.
+        // The copy initialized it. Without a probe, the barrier synchronizes
+        // that copy with the shader's storage reads and writes. With one, the
+        // commands are never submitted, by the precondition.
         unsafe { record_compute(gpu, commands, local) }?;
-        // SAFETY: as for the first barrier.
-        unsafe { gpu.barrier(commands, SHADER_WRITE, COPY_READ) };
+        if probe != Some(Probe::ShaderToCopy) {
+            // SAFETY: as for the first barrier.
+            unsafe { gpu.barrier(commands, SHADER_WRITE, COPY_READ) };
+        }
     }
     // SAFETY: as for the first copy. `readback` is a separate buffer with the
     // right usage and size, by the preconditions. The last barrier made `local`
@@ -577,7 +629,7 @@ unsafe fn run(
     family: u32,
     check: Check,
     size: usize,
-    omit_barrier: bool,
+    probe: Option<Probe>,
 ) -> Result<Vec<u8>, Error> {
     let messages = context.messages();
     // SAFETY: this function's preconditions include those of `Gpu::new`.
@@ -590,11 +642,11 @@ unsafe fn run(
     // SAFETY: `commands` is recording outside rendering, by `begin`. `readback`
     // is new, with the required usage. By the precondition, its size is
     // `EXTENT * EXTENT * 4` for the triangle and `WORDS * 4` otherwise. Nothing
-    // has been submitted, and nothing will be if `omit_barrier` is set.
+    // has been submitted, and nothing will be if `probe` is set.
     unsafe {
         match check {
             Check::Triangle => record_triangle(&mut gpu, commands, readback)?,
-            _ => record_words(&mut gpu, commands, readback, compute, omit_barrier)?,
+            _ => record_words(&mut gpu, commands, readback, compute, probe)?,
         }
     }
     // SAFETY: `commands` is still recording, outside rendering. Copy and host
@@ -605,12 +657,12 @@ unsafe fn run(
     // above, no queries are used, and `gpu` is a local that is not shared.
     unsafe { gpu.device().end_command_buffer(commands) }?;
     // Never submit a recording with a known hazard or a validation message.
-    if omit_barrier || !messages.is_empty() {
+    if probe.is_some() || !messages.is_empty() {
         return Err(Error::Validation);
     }
     // SAFETY: recording ended without errors, so `commands` is executable. It
     // came from `gpu` and has not been submitted. The recording functions add
-    // every barrier when `omit_barrier` is false, and submission makes the
+    // every barrier when `probe` is `None`, as it is here, and submission makes the
     // earlier host write visible. `gpu` owns every object used, and this is its
     // first submission.
     unsafe { gpu.submit(commands) }?;
@@ -623,7 +675,7 @@ unsafe fn run(
 fn check_device(
     index: usize,
     check: Check,
-    omit_barrier: bool,
+    probe: Option<Probe>,
 ) -> Result<Option<CheckResult>, Error> {
     let context = Context::new(true)?;
     let Some(&physical) = context.devices()?.get(index) else {
@@ -642,17 +694,8 @@ fn check_device(
             // profile means Vulkan 1.3 with `synchronization2` and
             // `dynamicRendering`, and `family` came from this device's graphics
             // and compute families. The size is `expected.len()`.
-            unsafe {
-                run(
-                    context,
-                    physical,
-                    family,
-                    check,
-                    expected.len(),
-                    omit_barrier,
-                )
-            }
-            .map(|output| output == expected)
+            unsafe { run(context, physical, family, check, expected.len(), probe) }
+                .map(|output| output == expected)
         }
         _ => Err(Error::UnsupportedDevice),
     };
@@ -665,21 +708,77 @@ fn check_device(
     }))
 }
 
-/// Runs `check` on every device, each with its own instance.
-fn check_all(check: Check, omit_barrier: bool) -> Result<Vec<CheckResult>, Error> {
-    (0..)
-        .map_while(|index| check_device(index, check, omit_barrier).transpose())
-        .collect()
+/// Runs `check` on every device, each with its own instance. Results completed
+/// before an error stay in `results`.
+fn check_all(
+    check: Check,
+    probe: Option<Probe>,
+    results: &mut Vec<CheckResult>,
+) -> Result<(), Error> {
+    for index in 0.. {
+        match check_device(index, check, probe)? {
+            Some(result) => results.push(result),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
-/// Runs every check on every device. Each run gets its own instance, so its
-/// validation messages are separate and include teardown.
-pub fn check_devices() -> Result<Vec<CheckResult>, Error> {
-    let mut results = Vec::new();
-    for check in Check::ALL {
-        results.extend(check_all(check, false)?);
+/// Proves on every supported device that validation reports each known hazard.
+/// External settings can turn validation off, which would look like a clean run.
+fn prove_validation() -> Result<(), Error> {
+    for probe in Probe::ALL {
+        let mut results = Vec::new();
+        check_all(probe.check(), Some(probe), &mut results)?;
+        results
+            .iter()
+            .filter(|result| result.profile.is_supported())
+            .try_for_each(|result| probe.verify(result))?;
     }
-    Ok(results)
+    Ok(())
+}
+
+fn run_checks(results: &mut Vec<CheckResult>) -> Result<(), Error> {
+    prove_validation()?;
+    Check::ALL
+        .into_iter()
+        .try_for_each(|check| check_all(check, None, results))
+}
+
+/// Every completed result, plus the error that stopped the run early, if any.
+#[derive(Debug)]
+pub struct CheckRun {
+    pub results: Vec<CheckResult>,
+    pub error: Option<Error>,
+}
+
+impl CheckRun {
+    /// `Some(false)` if any supported device failed, even if the run stopped
+    /// early. `None` if it is untested: it stopped early without a failure, or
+    /// no device is supported. `Some(true)` only if every check passed.
+    pub fn passed(&self) -> Option<bool> {
+        let mut supported = self
+            .results
+            .iter()
+            .filter(|result| result.profile.is_supported())
+            .peekable();
+        let untested = self.error.is_some() || supported.peek().is_none();
+        if supported.any(|result| !result.passed()) {
+            Some(false)
+        } else if untested {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+
+/// Proves that validation works, then runs every check on every device. Each
+/// run gets its own instance, so its messages are separate and include teardown.
+pub fn check_devices() -> CheckRun {
+    let mut results = Vec::new();
+    let error = run_checks(&mut results).err();
+    CheckRun { results, error }
 }
 
 #[cfg(test)]
@@ -702,27 +801,76 @@ mod tests {
         assert_eq!(covered.count(), 1024);
     }
 
+    fn result(result: Result<bool, Error>, messages: &[&str]) -> CheckResult {
+        CheckResult {
+            name: "test",
+            profile: crate::tests::profile(Some(Vec::new())),
+            result,
+            messages: messages.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
     #[test]
-    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
-    fn checks_are_exact_and_validation_is_clean() {
-        let results = check_devices().unwrap();
-        let mut supported = results.iter().filter(|r| r.profile.is_supported());
-        assert!(supported.clone().next().is_some());
-        assert!(supported.all(CheckResult::passed), "{results:#?}");
+    fn probes_need_their_own_hazard_but_tolerate_others() {
+        let wrong = "SYNC-HAZARD-WRITE-AFTER-READ";
+        for probe in Probe::ALL {
+            let verify = |outcome, messages: &[&str]| probe.verify(&result(outcome, messages));
+            let rejected = Err(Error::Validation);
+            let unavailable = Err(Error::ValidationUnavailable);
+            assert_eq!(verify(rejected, &[probe.hazard()]), Ok(()));
+            assert_eq!(verify(rejected, &[]), unavailable);
+            assert_eq!(verify(rejected, &[wrong]), unavailable);
+            assert_eq!(verify(rejected, &[wrong, probe.hazard()]), Ok(()));
+            assert_eq!(verify(Ok(true), &[probe.hazard()]), unavailable);
+            let other = Error::NoMemoryType;
+            assert_eq!(verify(Err(other), &[]), Err(other));
+        }
+    }
+
+    #[test]
+    fn early_errors_never_hide_failures_or_pass() {
+        let lost = Error::Vulkan(vk::Result::ERROR_DEVICE_LOST);
+        let setup = Some(Error::ValidationUnavailable);
+        let passed = |results, error| CheckRun { results, error }.passed();
+        let pass = || result(Ok(true), &[]);
+
+        assert_eq!(passed(vec![pass()], None), Some(true));
+        assert_eq!(passed(vec![pass()], setup), None);
+        assert_eq!(passed(vec![], None), None);
+        assert_eq!(passed(vec![], setup), None);
+        for failure in [
+            result(Err(lost), &[]),
+            result(Ok(false), &[]),
+            result(Ok(true), &["message"]),
+        ] {
+            assert_eq!(passed(vec![pass(), failure], setup), Some(false));
+        }
+        let mut unsupported = result(Err(Error::UnsupportedDevice), &[]);
+        unsupported.profile = crate::tests::profile(None);
+        assert_eq!(passed(vec![unsupported], None), None);
     }
 
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
-    fn missing_barriers_are_detected_before_submission() {
-        for check in [Check::Copy, Check::Compute] {
-            let results = check_all(check, true).unwrap();
-            let mut supported = results.iter().filter(|r| r.profile.is_supported());
-            assert!(supported.clone().next().is_some());
-            let is_hazard = |id: &String| id.contains("SYNC-HAZARD-READ-AFTER-WRITE");
-            let detected = |r: &CheckResult| {
-                r.result == Err(Error::Validation) && r.messages.iter().any(is_hazard)
-            };
-            assert!(supported.all(detected), "{results:#?}");
+    fn checks_are_exact_and_validation_is_proven_and_clean() {
+        let run = check_devices();
+        assert_eq!(run.passed(), Some(true), "{run:#?}");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn every_probe_reports_only_its_hazard_before_submission() {
+        for probe in Probe::ALL {
+            let mut results = Vec::new();
+            check_all(probe.check(), Some(probe), &mut results).unwrap();
+            results.retain(|result| result.profile.is_supported());
+            assert!(!results.is_empty());
+            for result in &results {
+                assert_eq!(probe.verify(result), Ok(()), "{probe:?}: {result:#?}");
+                // Correct recordings have no other hazard that could hide a
+                // missed one.
+                assert_eq!(result.messages, [probe.hazard()], "{probe:?}");
+            }
         }
     }
 }

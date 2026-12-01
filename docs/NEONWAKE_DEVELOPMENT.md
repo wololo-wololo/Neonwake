@@ -40,17 +40,33 @@ compares every output byte with values worked out on the CPU:
 - `offscreen-triangle` draws to a 64x64 image. No pixel center is on an edge, so every
   pixel has one correct value.
 
-These checks test the backend, not guest shader translation. The command needs the Khronos validation layer, for example from the
-Vulkan SDK, with core and synchronization validation. It exits with 0 if every check on
-every supported device returns the exact bytes with no validation warnings or errors, including during
-teardown. It exits with 1 if any of those checks fails, and with 3 if they could
-not be set up or no device is supported. If validation reports anything before the
-commands are submitted, they never are. If completion can't be confirmed, the GPU
-objects are deliberately leaked rather than destroyed while possibly in use.
+These checks test the backend, not guest shader translation. The command needs the
+Khronos validation layer, for example from the Vulkan SDK. It requests core and
+synchronization validation, including tracking of shader accesses.
+
+Layer settings files and environment variables can override that request. Before any
+check, the command therefore records three probes on each supported device, which are
+never submitted. Each has one known hazard: copy to copy, copy to shader, or shader to
+copy. Validation must report that hazard, or no checks run and the result is untested.
+Any other message is left for the real checks, so a bug is reported as a failure. The
+GPU tests also require that each probe reports nothing else. The probes prove that synchronization validation detects these hazards.
+They do not prove that every core check is on, or that no other message is filtered.
+Shader tracking is a heuristic that can miss accesses or report false positives. Remove
+any layer overrides before acceptance runs.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The probes passed, and every check on every supported device returned the exact bytes with no validation warnings or errors, including during teardown |
+| 1 | A check on a supported device failed, even if the run stopped early |
+| 3 | Untested: no completed check failed, but validation was not proven, setup failed or no device is supported |
+
+The JSON always includes completed results, and `setup_error` if the run stopped early.
+If validation reports anything before the commands are submitted, they never are. If
+completion can't be confirmed, the GPU objects are deliberately leaked rather than
+destroyed while possibly in use.
 
 The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
-does not cover them. One omits a required barrier from the copy and compute checks, and
-confirms that validation reports the hazard before submission. To run them:
+does not cover them. They run the full command logic and each probe. To run them:
 
 ```powershell
 cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1

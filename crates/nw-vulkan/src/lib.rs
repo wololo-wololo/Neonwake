@@ -8,13 +8,19 @@ mod messages;
 
 use std::ffi::CStr;
 
-use ash::ext::{debug_utils, validation_features};
+use ash::ext::{debug_utils, layer_settings};
 use ash::{Entry, Instance, vk};
 
-pub use check::{CheckResult, check_devices};
+pub use check::{CheckResult, CheckRun, check_devices};
 use messages::Messages;
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
+/// The last one makes synchronization validation track shader accesses.
+const VALIDATION_SETTINGS: [&CStr; 3] = [
+    c"validate_core",
+    c"validate_sync",
+    c"syncval_shader_accesses_heuristic",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -22,7 +28,7 @@ pub enum Error {
     LoaderUnavailable,
     /// The loader does not support Vulkan 1.3 instances.
     InstanceVersion,
-    /// The Khronos validation layer is not available.
+    /// The Khronos validation layer is missing, or missed a known hazard.
     ValidationUnavailable,
     /// Validation rejected the work, so it was not submitted.
     Validation,
@@ -115,8 +121,9 @@ impl Drop for Context {
 }
 
 impl Context {
-    /// With `validate`, fails unless core and synchronization validation can be
-    /// requested. Whether they work is checked by the missing-barrier test.
+    /// With `validate`, requests core and synchronization validation, and fails
+    /// if the layer is missing. External layer settings can override this
+    /// request, so `check_devices` also proves that hazards are detected.
     fn new(validate: bool) -> Result<Self, Error> {
         // SAFETY: `Entry::load` needs the system Vulkan library to be a
         // conforming loader whose initialization is sound. That is a trust
@@ -140,13 +147,19 @@ impl Context {
         let messages = Messages::default();
         let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let layers = [VALIDATION_LAYER.as_ptr()];
-        let extensions = [
-            debug_utils::NAME.as_ptr(),
-            validation_features::NAME.as_ptr(),
-        ];
-        let enabled = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
-        let mut features =
-            vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled);
+        let extensions = [debug_utils::NAME.as_ptr(), layer_settings::NAME.as_ptr()];
+        let enabled = vk::TRUE;
+        // ash's `values` helper counts bytes, but Vulkan counts `VkBool32`s. Using
+        // it would let the layer read past `enabled`, so set the fields directly.
+        let settings = VALIDATION_SETTINGS.map(|name| vk::LayerSettingEXT {
+            p_layer_name: VALIDATION_LAYER.as_ptr(),
+            p_setting_name: name.as_ptr(),
+            ty: vk::LayerSettingTypeEXT::BOOL32,
+            value_count: 1,
+            p_values: (&raw const enabled).cast(),
+            ..Default::default()
+        });
+        let mut settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
         // SAFETY: `messenger_info` needs a clone of `messages` to outlive the
         // instance. If creation fails, there is no instance, and this local
         // outlives the call. If it succeeds, `Context` owns both and drops the
@@ -157,11 +170,12 @@ impl Context {
             info = info
                 .enabled_layer_names(&layers)
                 .enabled_extension_names(&extensions)
-                .push_next(&mut features)
+                .push_next(&mut settings)
                 .push_next(&mut instance_messenger);
         }
         // SAFETY: `vkCreateInstance` needs valid info whose pointers outlive the
-        // call. Everything `info` refers to is a local or a static C string. If
+        // call. Everything `info` refers to is a local or a static C string. Each
+        // setting has one `VkBool32`, and `p_values` points to exactly one. If
         // chained, the two structures are distinct and correctly typed, and the
         // extensions they need are requested. Missing layers or extensions cause
         // an error. `Context` takes ownership, so the instance is destroyed once.
@@ -365,7 +379,7 @@ pub fn discover() -> Result<Vec<Profile>, Error> {
 mod tests {
     use super::*;
 
-    fn profile(missing: Option<Vec<&'static str>>) -> Profile {
+    pub fn profile(missing: Option<Vec<&'static str>>) -> Profile {
         Profile {
             vendor: 0,
             device: 0,

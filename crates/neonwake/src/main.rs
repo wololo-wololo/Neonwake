@@ -4,7 +4,7 @@ use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
 use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
-use nw_vulkan::{CheckResult, Details, Profile};
+use nw_vulkan::{Details, Profile};
 
 fn read_input(path: &OsStr) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -70,15 +70,13 @@ fn profile_json(profile: &Profile) -> String {
     )
 }
 
-fn vulkan_unavailable(error: nw_vulkan::Error) -> ExitCode {
-    eprintln!("Vulkan check is untested: {error:?}");
-    ExitCode::from(3)
-}
-
 fn run_vulkan_info() -> ExitCode {
     let profiles = match nw_vulkan::discover() {
         Ok(profiles) => profiles,
-        Err(error) => return vulkan_unavailable(error),
+        Err(error) => {
+            eprintln!("Vulkan discovery is unavailable: {error:?}");
+            return ExitCode::from(3);
+        }
     };
     println!(r#"{{"devices":{}}}"#, list(&profiles, profile_json));
     if profiles.iter().any(Profile::is_supported) {
@@ -88,13 +86,9 @@ fn run_vulkan_info() -> ExitCode {
     }
 }
 
-/// Fails if any supported device fails. Unsupported devices are not tested.
 fn run_vulkan_check() -> ExitCode {
-    let checks = match nw_vulkan::check_devices() {
-        Ok(checks) => checks,
-        Err(error) => return vulkan_unavailable(error),
-    };
-    let report = list(&checks, |check| {
+    let run = nw_vulkan::check_devices();
+    let checks = list(&run.results, |check| {
         let verdict = match check.profile.is_supported() {
             true if check.passed() => Verdict::Pass,
             true => Verdict::Fail,
@@ -109,14 +103,12 @@ fn run_vulkan_check() -> ExitCode {
             profile_json(&check.profile)
         )
     });
-    println!(r#"{{"checks":{report}}}"#);
-    let mut supported = checks.iter().filter(|check| check.profile.is_supported());
-    if supported.clone().next().is_none() {
-        ExitCode::from(3)
-    } else if supported.all(CheckResult::passed) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    let error = optional(run.error, |error| quote(&format!("{error:?}")));
+    println!(r#"{{"setup_error":{error},"checks":{checks}}}"#);
+    match run.passed() {
+        Some(true) => ExitCode::SUCCESS,
+        Some(false) => ExitCode::from(1),
+        None => ExitCode::from(3),
     }
 }
 
