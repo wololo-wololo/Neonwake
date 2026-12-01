@@ -32,21 +32,39 @@ and selected formats as JSON. It creates no logical device and runs no GPU work.
 code 0 means at least one device meets the proposed base profile. Exit code 3 means
 none does, or Vulkan is unavailable. Neither result is evidence of title compatibility.
 
-`neonwake vulkan-check` copies 64 KiB from host memory to device-local memory and back
-on every supported device. It needs the Khronos validation layer, for example from the
-Vulkan SDK, with core and synchronization validation. It exits with 0 if every supported
-device returns the exact bytes with no validation warnings or errors, including during
-teardown. It exits with 1 if any supported device fails, and with 3 if the check could
+`neonwake vulkan-check` runs three host-authored checks on every supported device and
+compares every output byte with values worked out on the CPU:
+
+- `buffer-round-trip` copies 64 KiB from host memory to device-local memory and back.
+- `compute-sentinel` also transforms each word with a compute shader.
+- `offscreen-triangle` draws to a 64x64 image. No pixel center is on an edge, so every
+  pixel has one correct value.
+
+These checks test the backend, not guest shader translation. The command needs the Khronos validation layer, for example from the
+Vulkan SDK, with core and synchronization validation. It exits with 0 if every check on
+every supported device returns the exact bytes with no validation warnings or errors, including during
+teardown. It exits with 1 if any of those checks fails, and with 3 if they could
 not be set up or no device is supported. If validation reports anything before the
 commands are submitted, they never are. If completion can't be confirmed, the GPU
 objects are deliberately leaked rather than destroyed while possibly in use.
 
 The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
-does not cover them. One omits a required barrier and checks that validation reports
-the hazard before submission. To run them:
+does not cover them. One omits a required barrier from the copy and compute checks, and
+confirms that validation reports the hazard before submission. To run them:
 
 ```powershell
 cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
+```
+
+Compiled shaders are committed next to their GLSL source, so building does not need
+shader tools. After editing a shader, rebuild and validate it, then commit both files.
+The current ones were built with `glslc` from Vulkan SDK 1.4.363.0 (shaderc v2026.4).
+CI does not check that the two match. In `crates/nw-vulkan/shaders`, run this for each
+shader:
+
+```powershell
+glslc --target-env=vulkan1.3 -O -o sentinel.comp.spv sentinel.comp
+spirv-val --target-env vulkan1.3 sentinel.comp.spv
 ```
 
 These commands apply once the Rust reset is in the checked-out revision. External

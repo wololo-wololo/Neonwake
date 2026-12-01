@@ -3,6 +3,7 @@
 //! [`discover`] creates no logical device and runs no GPU work.
 
 mod check;
+mod gpu;
 mod messages;
 
 use std::ffi::CStr;
@@ -10,7 +11,7 @@ use std::ffi::CStr;
 use ash::ext::{debug_utils, validation_features};
 use ash::{Entry, Instance, vk};
 
-pub use check::{CopyCheck, check_copies};
+pub use check::{CheckResult, check_devices};
 use messages::Messages;
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -27,9 +28,10 @@ pub enum Error {
     Validation,
     /// The device does not meet the proposed base profile.
     UnsupportedDevice,
+    /// The embedded SPIR-V could not be read.
+    InvalidShader,
     /// No usable memory type has the required properties.
     NoMemoryType,
-    EmptyInput,
     Vulkan(vk::Result),
 }
 

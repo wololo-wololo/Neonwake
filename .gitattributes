@@ -6,3 +6,4 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.nwfix text eol=lf
+*.spv binary

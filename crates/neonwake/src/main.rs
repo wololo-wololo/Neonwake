@@ -4,7 +4,7 @@ use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
 use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
-use nw_vulkan::{CopyCheck, Details, Profile};
+use nw_vulkan::{CheckResult, Details, Profile};
 
 fn read_input(path: &OsStr) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -90,7 +90,7 @@ fn run_vulkan_info() -> ExitCode {
 
 /// Fails if any supported device fails. Unsupported devices are not tested.
 fn run_vulkan_check() -> ExitCode {
-    let checks = match nw_vulkan::check_copies() {
+    let checks = match nw_vulkan::check_devices() {
         Ok(checks) => checks,
         Err(error) => return vulkan_unavailable(error),
     };
@@ -101,18 +101,19 @@ fn run_vulkan_check() -> ExitCode {
             false => Verdict::Untested,
         };
         format!(
-            r#"{{"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
+            r#"{{"check":{},"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
+            quote(check.name),
             quote(verdict.name()),
             quote(&format!("{:?}", check.result)),
             list(&check.messages, |message| quote(message)),
             profile_json(&check.profile)
         )
     });
-    println!(r#"{{"check":"buffer-round-trip","devices":{report}}}"#);
+    println!(r#"{{"checks":{report}}}"#);
     let mut supported = checks.iter().filter(|check| check.profile.is_supported());
     if supported.clone().next().is_none() {
         ExitCode::from(3)
-    } else if supported.all(CopyCheck::passed) {
+    } else if supported.all(CheckResult::passed) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -138,7 +139,7 @@ fn main() -> ExitCode {
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
-            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and buffer copy check only\nTarget-title compatibility: unverified"
+            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and host-authored offscreen checks only\nTarget-title compatibility: unverified"
         ),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(),
