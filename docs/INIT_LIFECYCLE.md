@@ -10,87 +10,98 @@ gates that must hold before the first call are later slices; see
 
 ## Input: `nw_exec::init::Lifecycle::new`
 
-`Lifecycle::new(&[InitModule], &Memory, InitCaps, &impl InitCaller)` reuses the
-loader's types rather than defining new ones:
+`Lifecycle::new(&[InitModule], &Memory, InitCaps, admit)` reuses the loader's
+types rather than defining new ones:
 
-- `InitModule::placement` is the sparse plan's `ModulePlacement` (ordinal, role,
-  bias). Exactly one module has `Role::Main`; ordinals must be unique.
+- `InitModule::placement` is the sparse plan's `ModulePlacement`. The planner uses
+  its role and bias. Exactly one module has `Role::Main`. A module's identity is
+  its position in the input slice, the same as a `LinkageReport` module index, so
+  ordinals are not checked again here.
 - `InitModule::records` is the module's `dynamic::Metadata::initialization()`. The
   loader already checks each array's size (multiple of 8, at most
   `MAX_ARRAY_ENTRIES`) and that DT_INIT/DT_FINI are executable. The planner uses a
   record's address and `values.len()` (the DT_*ARRAYSZ element count). It never
   follows `values`, which were recorded before relocation.
 - `InitModule::needed` lists dependency positions in the input slice, in
-  declaration order. Positions are the `LinkageReport` module indexes. The
-  integration slice derives them from `LinkageReport::dependencies()` and must
-  block on any outcome other than `ExactCandidate`. That adapter is not in this slice.
+  declaration order. These must be **module-dependency edges only**: DT_NEEDED
+  (and console module-import) declarations resolved to a module. Symbol
+  import-provider edges must not be included. The integration slice derives them
+  from `LinkageReport::dependencies()` and must block on any outcome other than
+  `ExactCandidate`. That adapter is not in this slice.
+- `admit: impl Fn(GuestVa) -> bool` decides whether a target is an admitted call
+  target (#63). It is separate from `InitCaller`, which only makes calls.
 
 The module set is the whole static set, loaded and relocated. The planner runs
 after relocation (#65), so the array words in guest memory are final targets.
 
 ## Order
 
-FreeBSD rtld ([`rtld.c`](https://github.com/freebsd/freebsd-src/blob/6d3244ec2b637828c2832a8fd6b810c069ec59c7/libexec/rtld-elf/rtld.c),
-`initlist_add_objects`, `initlist_add_neededs`, `preinit_main`,
-`objlist_call_init`, `objlist_call_fini`) was the reference. No code was copied.
+The reference is FreeBSD rtld's startup path
+([`rtld.c`](https://github.com/freebsd/freebsd-src/blob/6d3244ec2b637828c2832a8fd6b810c069ec59c7/libexec/rtld-elf/rtld.c)).
+No code was copied. `_rtld` sets `preload_tail` before `load_needed_objects` and
+then calls `initlist_for_loaded_obj(main, preload_tail)`. With no preloaded
+objects, `main == preload_tail`, so `initlist_add_objects` does not walk main's
+successors in the global list. Every library is reached through
+`initlist_add_neededs`. That function processes the rest of the needed list before
+the current entry, and it appends an object after its needed objects.
 
-1. The main module's DT_PREINIT_ARRAY, in order.
-2. Modules in **dependency post-order**, each running DT_INIT then
-   DT_INIT_ARRAY in order.
+1. The main module's DT_PREINIT_ARRAY, in order (`preinit_main`).
+2. Modules in dependency post-order from main: each module's dependencies come
+   first, and the **last declared dependency is visited first**. Each module runs
+   DT_INIT, then DT_INIT_ARRAY in order (`objlist_call_init`). Main is last.
 3. Finalization is the exact reverse of the modules that completed: per module,
-   DT_FINI_ARRAY from last to first, then DT_FINI.
+   DT_FINI_ARRAY from last to first, then DT_FINI (`objlist_call_fini`).
 
-**Tie-break (deterministic).** The walk visits root modules in reverse input order,
-with main last, because rtld walks the later entries of its load-ordered list first.
-From each module it visits dependencies in reverse declaration order, because
-`initlist_add_neededs` recurses into the next entry before the current one. A
-module is appended after all its dependencies. So input order is load order, and
-it decides ties between unrelated modules. Duplicate edges, such as a module import
-and a DT_NEEDED for the same provider, are harmless.
+Examples: if main needs [2, 1] and both need 3, the order is 3, 1, 2, main. With
+load order [main, A, B, C], main needing [A, B] and A needing [C], the order is B,
+C, A, main. Input position has no effect, and duplicate edges are harmless.
 
-**Main last.** A dependency on the main module is rejected (`Dependency`), because
-an executable has no SONAME to be needed by. Main is then always appended last.
+The walk is iterative. rtld marks an object scanned before descending; for an
+acyclic graph, the planner's three-colour walk gives the same order.
 
-**Deviation from rtld.** rtld marks every listed object as scanned before following
-dependencies, so a dependency already in its list can initialize after a dependent,
-and cycles are tolerated. This planner always puts dependencies first.
+**Unreachable modules: rejected ([WOLOLO]).** A module that main cannot reach
+through dependencies would be a preloaded object in rtld, and this profile has no
+preload support. It returns `Error::Unreachable { module }`.
 
-**Cycles: rejected (decision 5, [WOLOLO]).** A dependency already on the walk's
-stack is a back edge. `Error::Cycle(modules)` names the cycle: each module needs
-the next, and the last needs the first. A self-dependency is a cycle of one. If a
-required module set does need a cycle, a later profile must define the order
-rtld would use and test it. This profile does not guess.
+**Cycles: rejected (decision 5, [WOLOLO]).** rtld tolerates a cycle by skipping
+scanned objects, which runs some module before a dependency. Here a dependency
+already on the walk's stack returns `Error::Cycle(modules)`. The modules are
+listed so that each needs the next and the last needs the first. A
+self-dependency is a cycle of one. A dependency on main is a cycle through main.
 
 **Entry skipping, from rtld.** Init and fini array entries 0, 1 and -1 are skipped.
 Preinit entries 0 and 1 are skipped, but -1 is not, as in `preinit_main`. A preinit
 -1 therefore reaches admission and is rejected unless it is an admitted target. A
-DT_INIT or DT_FINI of 0 means none. Skipped entries keep their original
-positions, so `InitCall::index` is the array index the guest sees.
+DT_INIT or DT_FINI of 0 means none, whatever the bias. Skipped entries keep their
+original positions, so `InitCall::index` is the array index the guest sees.
 
 ## Reading and admission
 
 Each array is read from guest memory once, with one `Memory::read_exact` of
-`count * 8` bytes at `bias + address`. The start must be 8-byte aligned and
-the end must not overflow (`Address`). Unmapped, partly mapped or unreadable
-ranges return `Memory { module, phase, error }`. DT_INIT/DT_FINI targets are
-`bias + address`, checked for overflow. Array entries are absolute relocated
+`count * 8` bytes at `bias + address`. That is at most 2M + 1 reads: one init and
+one fini array per module, plus main's preinit array. The start must be 8-byte
+aligned and the end must not overflow (`Address`). Unmapped, partly mapped or
+unreadable ranges return `Memory { module, phase, error }`. DT_INIT/DT_FINI targets
+are `bias + address`, checked for overflow. Array entries are absolute relocated
 addresses.
 
-Every target of every phase, fini included, is passed to `InitCaller::admit`
-before the first call. An unadmitted target returns `Unadmitted(call)`, and nothing
-has run. rtld reads array entries lazily as it calls them. This planner takes one
-snapshot after relocation instead. A constructor that rewrites a later entry of its
-own array is not observed, and that is a documented limit.
+`admit` is asked about every target of every phase, fini included, before the first
+call. An unadmitted target returns `Unadmitted(call)`, and nothing has run.
+
+**Snapshot limit.** rtld reads each array entry when it calls it. This planner
+reads every preinit, init **and fini** array once, after relocation and before any
+constructor runs. A constructor write to any init or fini array, in its own module
+or another, is therefore not observed.
 
 Other rejections, all before ordering or reading: caps (`Limit`); not exactly one
-main (`MainModule`); duplicate ordinal (`DuplicateModule`); dependency out of range
-or on main (`Dependency`); unknown or repeated record tag, more than five records,
-or a preinit array outside main (`Record`). The gABI allows DT_PREINIT_ARRAY only
-in executables. rtld ignores it in other objects, but this profile rejects it.
+main (`MainModule`); dependency out of range (`Dependency`); unknown or repeated
+record tag, more than five records, or a preinit array outside main (`Record`). The
+gABI allows DT_PREINIT_ARRAY only in executables. rtld ignores it in other objects,
+but this profile rejects it.
 
 ## State machine
 
-`State`: `Initializing -> InitCall(call) -> ... -> Initialized | InitFailed(failure)`,
+`State`: `Initializing -> InitCall(call) -> ... -> Initialized | InitFailed(failure) | InitAborted`,
 then `Finalizing -> FiniCall(call) -> ... -> Finalized | FiniFailed(failure)`.
 
 - `begin_init()`/`begin_fini()` return the next call and mark it in flight, or
@@ -98,75 +109,102 @@ then `Finalizing -> FiniCall(call) -> ... -> Finalized | FiniFailed(failure)`.
   `run_init`/`run_fini` drive the same steps over an `InitCaller`. A coordinator
   continuation can use the step API directly, because each guest call is made by
   the owning participant's thread, never from inside a service.
-- **Reentry.** Calling `begin_*` or `run_*` while a call is in flight returns
-  `Reentry`, for example a constructor that re-enters the loader.
-- **Duplicates.** Asking for initialization again once it has finished or failed,
-  or for finalization again once it has finished or failed, returns `Duplicate`.
-  Nothing is called twice. `finish` without a call in flight, or finalization
-  before initialization ends, returns `Order`.
+- **Completed modules.** `completed()` is observable at any time. A module counts
+  as completed once every one of its calls has returned, so the list grows while
+  initialization runs. A module with no calls completes when its predecessors have.
+- **Reentry.** Calling `begin_*`, `run_*` or `abort` while a call is in flight
+  returns `Reentry`, for example when a constructor re-enters the loader.
+- **Abort.** `abort()` between calls, in `Initializing`, moves to `InitAborted`
+  (for example when the contained process is cancelled). The remaining
+  initializers never run. Completed modules can then be finalized.
+- **Duplicates.** Asking for initialization again once it has finished, failed or
+  been aborted, or for finalization again once it has finished or failed, returns
+  `Duplicate`. Nothing is called twice. `finish` without a call in flight,
+  finalization before initialization ends, or `abort` outside `Initializing`
+  returns `Order`.
 - **Failure.** A failed call moves to `InitFailed` or `FiniFailed` with
   `Failure { call: { module, phase, index, target }, error }` and stops. Nothing is
-  rolled back. A module counts as completed only when every one of its calls
-  returned. Preinit belongs to main, which runs last, so a preinit failure completes
-  nothing. After an init failure, `begin_fini` finalizes the completed prefix in
-  exact reverse. A module that failed part-way is not finalized. rtld has no failure
-  concept, because its constructors cannot fail. Here a failure is an emulator-side
-  call failure that terminates the contained process.
+  rolled back. Preinit belongs to main, which runs last, so a preinit failure
+  completes nothing. After an init failure, `begin_fini` finalizes the completed
+  prefix in exact reverse. A module that failed part-way is not finalized. rtld has
+  no failure concept, because its constructors cannot fail. Here a failure is an
+  emulator-side call failure that terminates the contained process.
 
 ## Costs and caps
 
 For M modules, E dependency edges and A array entries, `Lifecycle::new` takes
-O(M log M + E + A) time and O(M + A) memory. The log term is the duplicate-ordinal
-sort, and M is at most 64. The walk is iterative with an explicit stack: each edge is
-examined once and each module is pushed once. Cycle naming copies at most M
-positions. There are at most `3M` checked reads, one per array, totalling 8A bytes.
-Each `begin_*`/`finish` step is O(1). Recording a failure is O(log M) (a binary
-search over module call ends).
+O(M + E + A) time and O(M + A) memory. The walk uses an explicit stack, examines each
+edge once and pushes each module once. Cycle naming copies at most M positions.
+There are at most 2M + 1 checked reads, totalling 8A bytes. `begin_*` and `finish`
+are O(1). `completed()` is O(log M), a binary search over module call ends.
 
-Caps are checked in one O(M) pass before ordering or any memory read. Caller
-`InitCaps` may lower the hard bounds, never raise them:
+Caps are checked in one O(M) pass before ordering or any memory read. They are the
+loader's own constants, so they cannot drift. Caller `InitCaps` may lower them,
+never raise them:
 
 | Cap | Bound |
 |---|---|
 | modules | `MAX_INIT_MODULES` = loader `MAX_MODULES` = 64 |
-| edges | `MAX_INIT_EDGES` = 16,384, the linkage declaration cap |
-| entries (all arrays) | `MAX_INIT_ENTRIES` = 262,144 |
-| entries per array | loader `MAX_ARRAY_ENTRIES` = 65,536 |
+| edges | `MAX_INIT_EDGES` = `linkage::MAX_DECLARATIONS` = 16,384 |
+| entries (all arrays) | `MAX_INIT_ENTRIES` = `dynamic::MAX_PROCESS_ARRAY_ENTRIES` = 262,144 |
+| entries per array | `dynamic::MAX_ARRAY_ENTRIES` = 65,536 |
 | records per module | 5, one per tag |
+
+`MAX_DECLARATIONS` and `MAX_PROCESS_ARRAY_ENTRIES` are the existing
+`linkage::Limits` and `InspectionLimits::arrays` defaults, now named.
 
 ## Evidence
 
-`crates/nw-exec/src/init/tests.rs` (12 tests, Model backend memory):
+`crates/nw-exec/src/init/tests.rs` (16 tests, Model backend memory):
 
-- Hand-checked chain, diamond, forest, declaration-order and duplicate-edge orders.
-- 2,000 random acyclic sets of up to 10 modules match an independent recursive
-  oracle of the documented rule. They also pass an order-free property: a
-  permutation with every dependency first and main last.
-- Cycles of one, of three, and beside an acyclic prefix, each naming exactly the cycle.
-- Duplicate ordinal, no main or two mains, dependency out of range or on main,
-  unknown, repeated or excess records, and preinit outside main.
+- Hand-checked orders for a chain, both diamond declaration orders, the
+  load-order example, a reordered input, main not at position 0, and duplicate
+  edges.
+- 2,000 random acyclic sets of up to 10 modules. Input positions are shuffled, so
+  edges point both ways, and needed lists are shuffled too. Each order must match
+  an oracle written directly from `initlist_add_objects` and
+  `initlist_add_neededs` (recursive, marks before descending, processes the rest of
+  the list first). Each must also pass an order-free check: a permutation with
+  every dependency first and main last.
+- Unreachable modules, cycles of one and three, a cycle below an acyclic prefix,
+  and a dependency on main, each named exactly.
+- No main or two mains, a dependency out of range, unknown, repeated or excess
+  records, and preinit outside main.
 - A two-module process with relocated arrays in memory gives the exact call
   sequence, including 0, 1 and -1 skipping, preinit, reversed fini arrays, DT_FINI
   last and bias-relative DT_INIT/DT_FINI. Its pre-relocation `values` are
-  deliberately wrong, which proves they are never followed.
+  deliberately wrong, which proves they are never followed. DT_INIT/DT_FINI 0
+  with a nonzero bias make no call, even when every target is admitted.
 - Misaligned, overflowing, oversize (`MAX_ARRAY_ENTRIES + 1`), unmapped and
   partly mapped arrays are rejected. An unskipped preinit -1 and an unadmitted
   DT_FINI are rejected before any call.
 - Failures at the first preinit call, at lib's last call, at main's first call and
   inside main's array record the phase. Fini runs only for completed modules, in
   reverse. A fini failure stops and is recorded.
+- `completed()` grows call by call during initialization.
+- `abort()` is refused while a call is in flight and outside `Initializing`. After
+  an abort, the completed prefix is finalized in reverse.
 - Reentry while a call is in flight (init and fini), duplicate `run_*`, and
   out-of-order `finish`/`begin_fini` are refused.
 - Caps at the limit and one past it: 64 modules in one chain (full walk depth),
   65 modules, each hard cap + 1, and the edge and entry caps.
 
-Mutation check: 18 targeted mutations to `init.rs` were each killed by a failing
-test, and the file was restored byte-exactly (SHA-256 compared). They covered
-the root order, the dependency order, cycle detection, the -1 rule for preinit,
-the 1-skip, the alignment check, the fini reversal, the completed-prefix
-boundary, dependency on main, the preinit-outside-main check, the duplicate
-ordinal check, the edge, entry and per-array caps, admission, the fini start
-for completed modules, reentry refusal and fini-before-init refusal.
+Mutation check: 23 targeted mutations to `init.rs` each compiled and were each
+killed by a failing test. The file was restored byte-exactly (SHA-256 compared).
+They covered:
+
+- order: walk root, dependency order, cycle detection, unreachable detection,
+  WHITE-arm no-op;
+- array reading: preinit -1 rule, the 1-skip, alignment check, fini reversal;
+- record checks: preinit outside main, zero DT_INIT/DT_FINI;
+- caps: edge, entry and per-array;
+- admission;
+- state machine: completed-prefix boundary, completed observable during init,
+  fini start for completed modules, separate fini cursor, reentry refusal,
+  fini-before-init refusal, abort state, finalization after abort.
+
+The order test alone kills the WHITE-arm no-op, the reversed dependency order and
+a walk rooted at position 0 instead of main.
 
 ## Limits
 
@@ -174,16 +212,21 @@ for completed modules, reentry refusal and fini-before-init refusal.
   to #63's call path, `MAX_CALLBACK_DEPTH`, and the gates (relocation done, TLS
   ready, required providers ready) are the integration slice.
 - No `LinkageReport` adapter yet (see Input).
-- Array entries are snapshotted once after relocation (see Reading and admission).
-- Dynamic load/unload (dlopen-style) initialization and at-exit registration are
-  not covered.
+- Arrays are snapshotted before any constructor runs (see Reading and admission).
+- Preloaded modules, dynamic load/unload (dlopen-style) initialization and
+  at-exit registration are not covered.
 - Process entry and argument blocks are slice 3.
 
 ## Decisions
 
-Taken here without waiting: dependencies are always first (a deviation from rtld's
-scan marking); dependencies on main reject; DT_PREINIT_ARRAY outside main rejects;
-a module whose initializers fail part-way is not finalized; arrays are snapshotted
-before the first call; the step API is the primitive.
-
-**[WOLOLO]** Decision 5: dependency cycles reject in this profile.
+- **[WOLOLO]** Decision 5: dependency cycles reject in this profile.
+- **[WOLOLO]** Modules unreachable from main reject; preloading is not supported.
+- Repeating a finished, failed or aborted phase returns `Err(Duplicate)` without
+  calling anything. This supersedes the design note's "duplicates are no-ops
+  returning the recorded state". A typed refusal cannot be mistaken for a second
+  successful run, and `state()` still reports the recorded outcome.
+- DT_PREINIT_ARRAY outside main rejects.
+- A module whose initializers fail part-way is not finalized.
+- Every array is snapshotted before the first call.
+- The step API is the primitive, and admission is a predicate separate from the
+  caller.
