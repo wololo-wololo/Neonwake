@@ -11,10 +11,10 @@
 //! validated on a device.
 //!
 //! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
-//! a divergent selection's merge as in the interpreter. Where the interpreter
-//! would stop with an error, and after [`MAX_LOOP_ITERATIONS`] loop back edges,
-//! the shader sets a [`status`] bit instead, so guest code cannot hang the
-//! device or yield undefined results that look like a pass.
+//! a divergent selection's merge as in the interpreter. Undefined arithmetic
+//! (see [`status::UNDEFINED`]), unreachable blocks and more than
+//! [`MAX_LOOP_ITERATIONS`] loop iterations set a [`status`] bit, so they cannot
+//! yield results that look like a pass, and guest loops are bounded.
 //!
 //! # Resources
 //!
@@ -64,13 +64,14 @@ pub mod status {
     /// An operation whose result the interpreter leaves undefined (a division
     /// by zero, a shift or bit field past the width) or an unreachable block.
     pub const UNDEFINED: u32 = 16;
-    /// The invocation took [`MAX_LOOP_ITERATIONS`](super::MAX_LOOP_ITERATIONS)
-    /// loop back edges and left the loop early.
+    /// The invocation started more than
+    /// [`MAX_LOOP_ITERATIONS`](super::MAX_LOOP_ITERATIONS) loop iterations and
+    /// returned.
     pub const LOOP_LIMIT: u32 = 32;
 }
 
-/// Loop back edges one invocation may take, over all loops, before it leaves
-/// the loop with [`status::LOOP_LIMIT`]. Bounds the run time of guest code.
+/// Loop iterations one invocation may start, over all loops, before it returns
+/// with [`status::LOOP_LIMIT`]. Bounds the run time of guest code.
 pub const MAX_LOOP_ITERATIONS: u32 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,10 +91,8 @@ pub enum Error {
     Unplanned {
         pc: u32,
     },
-    /// A block without a terminator, a loop header that would need a guarded
-    /// access before a conditional branch, a loop whose continue block does
-    /// not branch straight back to its header, or a phi whose arguments do not
-    /// match its block's predecessors.
+    /// A block without a terminator, a loop header ending in a conditional
+    /// branch, or a phi whose arguments do not match its block's predecessors.
     Unstructured {
         block: u32,
     },
@@ -248,21 +247,14 @@ struct Emitter<'f> {
     body: Vec<u32>,
     types: HashMap<TypeKey, u32>,
     constants: HashMap<(Type, u64), u32>,
-    nulls: HashMap<Type, u32>,
     emitted: HashSet<Value>,
     variables: Vec<u32>,
     glsl: u32,
     control: u32,
     buffers: Vec<u32>,
     status: u32,
-    /// This invocation's loop back edges so far.
+    /// This invocation's loop iterations so far.
     iterations: u32,
-    /// Each loop's back-edge block (its continue block), with its header and
-    /// merge.
-    back_edges: HashMap<crate::ssa::Block, (crate::ssa::Block, crate::ssa::Block)>,
-    /// Merge blocks that the loop bound adds an edge to, from these back-edge
-    /// blocks.
-    early_exits: HashMap<crate::ssa::Block, Vec<crate::ssa::Block>>,
     builtins: Option<Builtins>,
     current: u32,
     end_labels: Vec<u32>,
@@ -286,7 +278,6 @@ impl<'f> Emitter<'f> {
             body: Vec::new(),
             types: HashMap::default(),
             constants: HashMap::default(),
-            nulls: HashMap::default(),
             emitted: HashSet::default(),
             variables: Vec::new(),
             glsl: 0,
@@ -294,8 +285,6 @@ impl<'f> Emitter<'f> {
             buffers: Vec::new(),
             status: 0,
             iterations: 0,
-            back_edges: HashMap::default(),
-            early_exits: HashMap::default(),
             builtins: None,
             current: 0,
             end_labels: vec![0; f.blocks.len()],
@@ -420,18 +409,6 @@ impl<'f> Emitter<'f> {
 
     fn u32(&mut self, x: u32) -> Result<u32, Error> {
         self.constant(Type::U32, u64::from(x))
-    }
-
-    /// The zero of type `t`.
-    fn null(&mut self, t: Type) -> Result<u32, Error> {
-        if let Some(&id) = self.nulls.get(&t) {
-            return Ok(id);
-        }
-        let type_id = self.ty(t)?;
-        let id = self.fresh();
-        inst(&mut self.globals, op::CONSTANT_NULL, &[type_id, id]);
-        self.nulls.insert(t, id);
-        Ok(id)
     }
 
     fn define_constant(&mut self, id: u32, t: Type, bits: u64) -> Result<(), Error> {
@@ -748,25 +725,6 @@ impl<'f> Emitter<'f> {
             op::FUNCTION,
             &[void, main, words::CONTROL_NONE, function_type],
         );
-        for &block in &self.f.order {
-            if let Merge::Loop {
-                merge,
-                continue_block,
-            } = self.f.block(block).merge
-            {
-                // The loop bound needs one block that ends every iteration.
-                if self.f.block(continue_block).term != Terminator::Branch(block) {
-                    return Err(Error::Unstructured {
-                        block: continue_block.0,
-                    });
-                }
-                self.back_edges.insert(continue_block, (block, merge));
-                self.early_exits
-                    .entry(merge)
-                    .or_default()
-                    .push(continue_block);
-            }
-        }
         self.prologue()?;
         for &block in &self.f.order {
             self.block(block)?;
@@ -844,24 +802,21 @@ impl<'f> Emitter<'f> {
             continue_block,
         } = data.merge
         {
-            // A guarded access starts its own selection construct, which a
-            // loop header cannot hold: move the header's values to a block of
-            // their own. A conditional header branch would then need a merge
-            // of its own, so that case is rejected.
-            let guarded = rest.iter().any(|&v| self.needs_guard(v));
-            if guarded && matches!(data.term, Terminator::CondBranch { .. }) {
+            // Every iteration starts here, so the loop bound counts here. Its
+            // check, like a guarded access, starts a selection construct,
+            // which a loop header cannot hold: the header's values move to a
+            // block of their own. A conditional header branch would then need
+            // a merge of its own, so that case (which the translator never
+            // builds) is rejected.
+            if matches!(data.term, Terminator::CondBranch { .. }) {
                 return Err(Error::Unstructured { block: block.0 });
             }
-            if guarded {
-                let body = self.fresh();
-                self.loop_merge(merge, continue_block);
-                inst(&mut self.body, op::BRANCH, &[body]);
-                self.start_block(body);
-                self.values(rest)?;
-            } else {
-                self.values(rest)?;
-                self.loop_merge(merge, continue_block);
-            }
+            let body = self.fresh();
+            self.loop_merge(merge, continue_block);
+            inst(&mut self.body, op::BRANCH, &[body]);
+            self.start_block(body);
+            self.count_iteration()?;
+            self.values(rest)?;
         } else {
             self.values(rest)?;
             if let Merge::Selection { merge } = data.merge {
@@ -872,9 +827,6 @@ impl<'f> Emitter<'f> {
                     &[merge, words::CONTROL_NONE],
                 );
             }
-        }
-        if let Some(&(header, merge)) = self.back_edges.get(&block) {
-            return self.back_edge(block, header, merge);
         }
         match data.term {
             Terminator::Branch(target) => {
@@ -892,8 +844,7 @@ impl<'f> Emitter<'f> {
             }
             Terminator::Return => self.exit()?,
             // The interpreter stops here, and so does the invocation, rather
-            // than reach undefined behaviour. Only the loop bound's early exit
-            // can reach a loop merge that the program never leaves to.
+            // than reach undefined behaviour.
             Terminator::Unreachable => {
                 let always = self.constant(Type::BOOL, 1)?;
                 self.flag(always, status::UNDEFINED)?;
@@ -928,16 +879,11 @@ impl<'f> Emitter<'f> {
         Ok(())
     }
 
-    /// Ends `block`, the continue block of the loop at `header`, which
-    /// branches only back to it: counts the iteration and leaves to `merge`
-    /// once [`MAX_LOOP_ITERATIONS`] back edges were taken. Every iteration
-    /// passes the back edge, so the count bounds the run time.
-    fn back_edge(
-        &mut self,
-        block: crate::ssa::Block,
-        header: crate::ssa::Block,
-        merge: crate::ssa::Block,
-    ) -> Result<(), Error> {
+    /// Counts a loop iteration, and returns once this invocation has started
+    /// more than [`MAX_LOOP_ITERATIONS`] of them, over all loops, so guest
+    /// loops are bounded. Returning adds no edge into an existing block, so
+    /// the program's dominance is unchanged.
+    fn count_iteration(&mut self) -> Result<(), Error> {
         let u32_type = self.ty(Type::U32)?;
         let count = self.fresh();
         self.emit_to(op::LOAD, u32_type, count, &[self.iterations]);
@@ -945,10 +891,18 @@ impl<'f> Emitter<'f> {
         inst(&mut self.body, op::STORE, &[self.iterations, count]);
         let limit = self.u32(MAX_LOOP_ITERATIONS)?;
         let over = self.icmp(op::U_GREATER_THAN, count, limit)?;
-        self.flag(over, status::LOOP_LIMIT)?;
-        let (h, m) = (self.label(header), self.label(merge));
-        inst(&mut self.body, op::BRANCH_CONDITIONAL, &[over, m, h]);
-        self.end_labels[block.index()] = self.current;
+        let (leave, stay) = (self.fresh(), self.fresh());
+        inst(
+            &mut self.body,
+            op::SELECTION_MERGE,
+            &[stay, words::CONTROL_NONE],
+        );
+        inst(&mut self.body, op::BRANCH_CONDITIONAL, &[over, leave, stay]);
+        self.start_block(leave);
+        let always = self.constant(Type::BOOL, 1)?;
+        self.flag(always, status::LOOP_LIMIT)?;
+        self.exit()?;
+        self.start_block(stay);
         Ok(())
     }
 
@@ -957,36 +911,22 @@ impl<'f> Emitter<'f> {
         inst(&mut self.body, op::LOOP_MERGE, &[m, c, words::CONTROL_NONE]);
     }
 
-    fn needs_guard(&self, v: Value) -> bool {
-        matches!(self.f.op(v), Op::BufferStore { .. })
-    }
-
-    /// A phi of `block`, adding a zero for each early loop exit into it: the
-    /// loop bound has already flagged those runs.
+    /// A phi of `block`. Its parent labels are patched once every block is
+    /// emitted.
     fn phi(&mut self, v: Value, block: crate::ssa::Block) -> Result<(), Error> {
         let f = self.f;
         let args = f.args(v);
         let preds = &f.block(block).preds;
-        let exits = self.early_exits.get(&block).cloned().unwrap_or_default();
         if args.len() != preds.len() {
             return Err(Error::Unstructured { block: block.0 });
         }
-        if 2 * (args.len() + exits.len()) + 2 > words::MAX_OPERANDS {
+        if 2 * args.len() + 2 > words::MAX_OPERANDS {
             return Err(Error::TooLarge);
         }
-        let t = f.ty(v);
-        let type_id = self.ty(t)?;
-        let mut incoming = Vec::with_capacity(args.len() + exits.len());
-        for (&arg, &pred) in args.iter().zip(preds) {
-            incoming.push((self.arg(arg)?, pred));
-        }
-        if !exits.is_empty() {
-            let zero = self.null(t)?;
-            incoming.extend(exits.iter().map(|&exit| (zero, exit)));
-        }
+        let type_id = self.ty(f.ty(v))?;
         let mut operands = vec![type_id, 1 + v.0];
-        for (value, pred) in incoming {
-            operands.push(value);
+        for (&arg, &pred) in args.iter().zip(preds) {
+            operands.push(self.arg(arg)?);
             operands.push(0);
             // The label word's position once the opcode word is written.
             self.phi_parents
@@ -1010,12 +950,14 @@ impl<'f> Emitter<'f> {
     /// Sets [`status::UNDEFINED`] where `op` gets operands the interpreter
     /// stops at: a zero divisor, a shift amount of at least the width, or a bit
     /// field past 32 bits. Constant operands that are in range need no check.
+    /// A zero divisor is also replaced by one: SPIR-V leaves dividing by zero
+    /// undefined behaviour, not just an undefined result.
     fn flag_undefined(
         &mut self,
         op_: Op,
         t: Type,
         values: &[Value],
-        args: &[u32],
+        args: &mut [u32],
     ) -> Result<(), Error> {
         let constant = |i: usize| match self.f.op(values[i]) {
             Op::Const(c) => Some(c),
@@ -1027,7 +969,10 @@ impl<'f> Emitter<'f> {
                     return Ok(());
                 }
                 let zero = self.constant(t, 0)?;
-                self.icmp(op::I_EQUAL, args[1], zero)?
+                let one = self.constant(t, 1)?;
+                let is_zero = self.icmp(op::I_EQUAL, args[1], zero)?;
+                args[1] = self.select(t, is_zero, one, args[1])?;
+                is_zero
             }
             Op::Shl | Op::LShr | Op::AShr => {
                 let width = u64::from(t.bits());
@@ -1074,7 +1019,7 @@ impl<'f> Emitter<'f> {
         for &a in &data.args {
             args.push(self.arg(a)?);
         }
-        self.flag_undefined(data.op, t, &data.args, &args)?;
+        self.flag_undefined(data.op, t, &data.args, &mut args)?;
         let simple = match data.op {
             Op::IAdd => Some(op::I_ADD),
             Op::ISub => Some(op::I_SUB),
@@ -1541,7 +1486,7 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::BitFieldUExtract | Op::BitFieldSExtract => t == Type::U32 && a == [Type::U32; 3],
         Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
-        Op::Ballot => a == [Type::BOOL],
+        Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         // The remaining operations check their own types when lowered.
         _ => true,

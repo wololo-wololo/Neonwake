@@ -751,6 +751,43 @@ pub mod int_programs {
         }
     }
 
+    /// An inner loop that breaks from inside an arm, nested in an outer loop
+    /// that runs three times, so the value set in the arm reaches the outer
+    /// loop's phis (found by review: an early loop exit into the inner merge
+    /// would bypass the arm). Inner loop, s20 = 1, 2, 3: at 2 it continues at
+    /// once; otherwise s22 = s20 + 5, and it breaks once s20 reaches 3. Each
+    /// outer iteration adds s22 = 8 to v3, starting from v2.
+    pub fn nested_break() -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        code.push(s_mov_b32(23, inline_u32(0)));
+        let outer = code.len();
+        code.push(s_mov_b32(20, inline_u32(0)));
+        code.push(s_mov_b32(21, inline_u32(2)));
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        code.push(sopc(0x06, 20, 21)); // s_cmp_eq_u32 s20, s21
+        code.push(branch(SOPP_CBRANCH_SCC1, 3)); // to the inner back edge
+        code.push(sop2(0x00, 22, 20, inline_u32(5))); // s_add_u32 s22, s20, 5
+        code.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+        code.push(branch(SOPP_CBRANCH_SCC0, 1)); // break, from the arm
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_BRANCH, delta)); // inner back edge
+        code.push(vop2(0x25, 3, 22, 3)); // v_add_nc_u32 v3, s22, v3
+        code.push(sop2(0x00, 23, 23, inline_u32(1))); // s_add_u32 s23, s23, 1
+        code.push(sopc(0x0A, 23, inline_u32(3))); // s_cmp_lt_u32 s23, 3
+        let delta = outer as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_SCC1, delta)); // outer back edge
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| x + 3 * 8).collect();
+        IntProgram {
+            name: "nested-break",
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
     /// v3 = popcount(lanes with odd input) + readlane(v2, 5).
     pub fn lane_mask() -> IntProgram {
         let mut code = prologue();
@@ -883,6 +920,7 @@ pub mod int_programs {
             uniform_branch(),
             divergent_loop(),
             two_exit_loop(),
+            nested_break(),
             lane_mask(),
             int_ops(),
         ]

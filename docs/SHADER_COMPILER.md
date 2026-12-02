@@ -135,15 +135,19 @@ launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
 run its merge together, as in the interpreter, and a later lane operation sees the
 whole wave.
 
-**Undefined results and loops.** Where the interpreter stops with an error, the
-shader sets a status bit: a division by zero, a shift by at least the width, a bit
-field past 32 bits (`UNDEFINED`), and reaching an unreachable block (also
-`UNDEFINED`; the invocation returns there). Undefined SSA values read as zero, as in
-the interpreter. Each invocation may take `spirv::MAX_LOOP_ITERATIONS` (2^20) loop
-back edges in total; the next one leaves the loop and sets `LOOP_LIMIT`, so guest
-code cannot hang the device. The bound needs each loop's continue block to branch
-straight back to its header, which is what the structurizer produces; other loops
-are rejected with `Error::Unstructured`.
+**Undefined results and loops.** A lane that computes a division by zero (the
+divisor is replaced by one), a shift by at least the width or a bit field past 32
+bits sets `UNDEFINED`, and so does reaching an unreachable block, where the
+invocation returns. The interpreter stops at each of these. It also stops at some
+cases the shader does not flag: such an operation in an arm that only other lanes
+took (it computes pure arms for every lane, and the lane discards the value),
+non-uniform lane-read indices, and its own step limit. Undefined SSA values read as
+zero, as in the interpreter. Each invocation may start `spirv::MAX_LOOP_ITERATIONS`
+(2^20) loop iterations in total; at the next one it sets `LOOP_LIMIT` and returns.
+This bounds the run time of guest loops but does not make it short: a large loop
+body in many workgroups can still exceed the driver's timeout. Loop headers that end
+in a conditional branch, which the translator never builds, are rejected with
+`Error::Unstructured`.
 
 **Resources.** Set 0 holds storage buffers of 32-bit words:
 
@@ -188,11 +192,11 @@ types without the interpreter's meaning) and growth. Its
 ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Seven integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
+- Eight integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
   with expected values computed without the compiler. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
-  merge with a phi.
+  merge with a phi, and `nested-break` breaks from an arm of an inner loop.
 - A buffer-mode matrix: eight V# variants, each on the load and the store side,
   compared word for word with the interpreter.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`,

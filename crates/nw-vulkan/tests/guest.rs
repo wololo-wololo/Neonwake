@@ -206,9 +206,9 @@ fn unsupported_runs_report_status_instead_of_results() {
             assert_eq!(run.status, status::UNDEFINED);
         }
 
-        // A loop the program never leaves ends at the loop bound, then at
-        // the unreachable block after it, instead of hanging the device. Its
-        // store is dead code, so only the input is bound.
+        // A loop the program never leaves returns at the loop bound instead
+        // of running until the device is lost. Its store is dead code, so only
+        // the input is bound.
         let mut code = int_programs::prologue();
         code.push(branch(SOPP_BRANCH, -1));
         code.extend(int_programs::store(2));
@@ -216,7 +216,7 @@ fn unsupported_runs_report_status_instead_of_results() {
         let lowered = lower(&code, 32, local);
         let bound = buffers(&lowered, &program.input, LANES);
         if let Some(run) = run(device, &lowered, &bound) {
-            assert_eq!(run.status, status::LOOP_LIMIT | status::UNDEFINED);
+            assert_eq!(run.status, status::LOOP_LIMIT);
         }
     }
 }

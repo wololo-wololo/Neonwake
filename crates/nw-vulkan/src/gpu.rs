@@ -264,8 +264,10 @@ impl Gpu {
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
     /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
     /// graphics and compute queue families, and that the instance enabled every
-    /// extension that the device `extensions` depend on, and that it supports
-    /// every feature `optional` requests. Unsupported extensions are an error.
+    /// extension that the device `extensions` depend on, that it supports every
+    /// feature `optional` requests, and that `extensions` holds
+    /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
+    /// reconvergence. Unsupported presentation extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
