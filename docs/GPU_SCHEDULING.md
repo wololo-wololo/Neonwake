@@ -142,8 +142,10 @@ Limits are synthetic safety bounds, not asserted target-title requirements:
 - 1-64 bindings and 1-256 operations per admission; at most 8 MiB of summed binding
   bytes and of canonical buffer windows. Word-aligned ranges are required.
 - Configurable 1-64 in-flight batches and logical budget up to 512 MiB. The budget
-  charges input/device/readback representations plus CPU snapshots/readback and
-  additional image/indirect-guard storage. Driver padding, metadata, resident and
+  charges upload and device representations plus a CPU snapshot of each backing
+  group (3x its bytes), a device and CPU readback only for groups with output
+  (2x more), and additional image/indirect-guard storage. Read-only groups are
+  neither read back nor charged for it. Driver padding, metadata, resident and
   committed memory are not inferred from these logical counters.
 - At most 64 publication intervals per backing; overlapping output declarations
   are rejected. The existing memory service's 1,024-publication cap also applies.

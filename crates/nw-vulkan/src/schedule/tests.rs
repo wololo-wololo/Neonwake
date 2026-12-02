@@ -532,3 +532,34 @@ fn dropped_scheduler_does_not_release_pending_mapping_leases() {
     assert_eq!(m.pending_operations(), Ok(1));
     assert_eq!(m.shutdown(), Err(nw_memory::Error::Busy));
 }
+
+#[test]
+fn only_output_groups_are_charged_for_readback() {
+    let m = Memory::with_backend(256, Backend::Model);
+    let mut bindings = Vec::new();
+    for (i, write) in [(0u64, false), (1, true)] {
+        let id = m.allocate(64).unwrap();
+        let r = ByteRange::new(GuestVa(i * 128), 64).unwrap();
+        let mapping = m.map(r, id, 0, Protection::ReadWrite).unwrap();
+        bindings.push(Binding {
+            mapping,
+            range: r,
+            write,
+        });
+    }
+    // 3 * 64 for the read-only group and 5 * 64 for the output group. The
+    // budget is too small to charge a readback for both.
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8 * 64).unwrap();
+    let plan = prepare(&m, &bindings, &[Operation::Transform { words: 1 }], 4096)
+        .unwrap()
+        .0;
+    assert_eq!(plan.outputs, [false, true]);
+    drop(plan);
+    c.submit(&bindings, &[Operation::Transform { words: 1 }])
+        .unwrap();
+    assert_eq!(c.stats.live_bytes, 8 * 64);
+    c.driver.done = 1;
+    c.poll().unwrap();
+    assert_eq!(c.stats.live_bytes, 0);
+    assert_eq!(m.pending_operations(), Ok(0));
+}

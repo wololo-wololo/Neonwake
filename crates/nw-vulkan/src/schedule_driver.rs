@@ -52,7 +52,8 @@ pub(crate) struct Vulkan {
 pub(crate) struct Batch {
     id: u64,
     commands: Vec<vk::CommandBuffer>,
-    readbacks: Vec<Buffer>,
+    // One per group; `None` for a group without output.
+    readbacks: Vec<Option<Buffer>>,
     guards: Vec<Buffer>,
 }
 
@@ -133,21 +134,28 @@ impl Vulkan {
         let mut readbacks = Vec::new();
         let mut commands = Vec::new();
         let upload = self.gpu.begin()?;
-        for bytes in &plan.inputs {
+        for (bytes, &output) in plan.inputs.iter().zip(&plan.outputs) {
             let usage = Usage::TRANSFER_DST
                 | Usage::TRANSFER_SRC
                 | Usage::STORAGE_BUFFER
                 | Usage::VERTEX_BUFFER
                 | Usage::INDIRECT_BUFFER;
             // SAFETY: bounded nonempty word-aligned sizes, mandatory usages.
-            let (source, local, readback) = unsafe {
+            let (source, local) = unsafe {
                 (
                     self.gpu
                         .buffer(bytes.len(), Usage::TRANSFER_SRC, Memory::HOST_VISIBLE)?,
                     self.gpu.buffer(bytes.len(), usage, Memory::DEVICE_LOCAL)?,
-                    self.gpu
-                        .buffer(bytes.len(), Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
                 )
+            };
+            let readback = if output {
+                // SAFETY: as above.
+                Some(unsafe {
+                    self.gpu
+                        .buffer(bytes.len(), Usage::TRANSFER_DST, Memory::HOST_VISIBLE)
+                }?)
+            } else {
+                None
             };
             // SAFETY: new unmapped host-visible source; exact input length and no
             // pending use. Flush occurs before queue submission.
@@ -293,6 +301,7 @@ impl Vulkan {
             )
         };
         for (&source, &target) in buffers.iter().zip(&readbacks) {
+            let Some(target) = target else { continue };
             // SAFETY: `cmd` came from `begin` and records outside rendering. The
             // local buffer (TRANSFER_SRC) and its new readback (TRANSFER_DST)
             // are distinct buffers of `source.size` nonzero bytes. The barrier
@@ -489,10 +498,12 @@ impl Driver for Vulkan {
         batch
             .readbacks
             .iter()
-            .map(|&buffer| {
+            .map(|&buffer| match buffer {
                 // SAFETY: same completion proof; full initialized buffer copy and
                 // host barrier precede that signal. No later batch uses this buffer.
-                unsafe { self.gpu.download(buffer) }.map_err(Error::from)
+                Some(buffer) => unsafe { self.gpu.download(buffer) }.map_err(Error::from),
+                // Nothing is published from a group without output.
+                None => Ok(Vec::new()),
             })
             .collect()
     }
@@ -627,8 +638,13 @@ mod tests {
     /// A plan with zeroed output groups of these sizes, using real hazards.
     fn plan(groups: &[usize], slices: Vec<Slice>, operations: Vec<Operation>) -> Plan {
         let barriers = crate::schedule::dependencies(&slices, &operations, groups.len()).unwrap();
+        let mut outputs = vec![false; groups.len()];
+        for s in &slices {
+            outputs[s.group] |= s.write;
+        }
         Plan {
             inputs: groups.iter().map(|&n| vec![0; n]).collect(),
+            outputs,
             slices,
             operations,
             barriers,
@@ -680,6 +696,44 @@ mod tests {
         // command buffer and an image with its memory and view. No layouts,
         // shaders or pipelines.
         assert_eq!(two - one, 2 + 4);
+        driver.finish().unwrap();
+        assert!(driver.messages().is_empty(), "{:?}", driver.messages());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn only_output_groups_get_a_readback() {
+        let mut driver = Vulkan::new(0).unwrap();
+        let prepare = |driver: &mut Vulkan, input_writes| {
+            let input = Slice {
+                write: input_writes,
+                ..slice(1, 64)
+            };
+            let operations = vec![Operation::Copy {
+                source: 1,
+                target: 0,
+            }];
+            let batch = driver
+                .prepare(&plan(&[64, 64], vec![slice(0, 64), input], operations))
+                .unwrap();
+            let objects = driver.retained_objects();
+            (batch, objects)
+        };
+        let (batch, both) = prepare(&mut driver, true);
+        driver.retire(batch).unwrap();
+        let (mut batch, one) = prepare(&mut driver, false);
+        // The read-only input has no readback buffer or memory.
+        assert_eq!(both - one, 2);
+        assert_eq!(batch.readbacks.iter().flatten().count(), 1);
+        // Value 1 is the first on this timeline.
+        assert!(driver.submit(&mut batch, 1).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while driver.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let bytes = driver.readback(&mut batch).unwrap();
+        assert_eq!(bytes, [vec![0; 64], Vec::new()]);
+        driver.retire(batch).unwrap();
         driver.finish().unwrap();
         assert!(driver.messages().is_empty(), "{:?}", driver.messages());
     }
