@@ -18,6 +18,7 @@ use crate::inline_constants;
 use crate::ir::ControlFlowGraph;
 use crate::ir_types::*;
 use crate::opcode::Opcode;
+use crate::translate::InitialExec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -124,6 +125,24 @@ impl ScalarValueGraph {
         fixed_function_vertex_loads: Option<&HashSet<u32>>,
         wave_size: u32,
     ) -> Result<Self, ResourcePlanError> {
+        Self::build_with_initial_exec(
+            program,
+            user_data_base,
+            user_data_count,
+            fixed_function_vertex_loads,
+            wave_size,
+            None,
+        )
+    }
+
+    pub(crate) fn build_with_initial_exec(
+        program: Program,
+        user_data_base: u32,
+        user_data_count: u32,
+        fixed_function_vertex_loads: Option<&HashSet<u32>>,
+        wave_size: u32,
+        initial_exec: Option<InitialExec>,
+    ) -> Result<Self, ResourcePlanError> {
         let cfg = ControlFlowGraph::build(
             &program.instructions,
             &crate::cfg::calls::CallResolver::new(&program, true),
@@ -146,7 +165,7 @@ impl ScalarValueGraph {
             invariant_phis: Mutex::new(HashMap::new()),
             first_lane_masks: HashSet::new(),
         };
-        super::builder::run(&mut graph)?;
+        super::builder::run(&mut graph, initial_exec)?;
         Ok(graph)
     }
 
@@ -329,6 +348,19 @@ impl ScalarValueGraph {
         );
         self.undefined_origins.entry(id).or_insert(instruction);
         id
+    }
+
+    /// An entry EXEC word or predicate which depends on the invocations
+    /// present at launch. Separate the words and other unknown values.
+    pub(super) fn unknown_entry_exec(&mut self, register: u32, ty: ValueType) -> ValueId {
+        self.intern(
+            ValueKind::Undefined,
+            ty,
+            0,
+            ScalarOp::None,
+            &[],
+            u64::from(register),
+        )
     }
 
     pub(super) fn user_data(&mut self, register: u32) -> ValueId {

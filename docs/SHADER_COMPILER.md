@@ -107,6 +107,34 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+**Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
+resource plans) by code address. A module is a pure function of the code bytes,
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+address holds one code `Snapshot` and the variants compiled from it, reused while
+the snapshot is current and the caller's mapping is its own. After a code write,
+an alias write to the backing or a remap, the code is captured again: unchanged
+bytes revalidate every variant without compiling, and changed bytes, or another
+range at the address, evict them all. A failed compilation caches nothing, and
+options without a dense, unique user-data prefix starting at s0 and ending before
+VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
+entry EXEC words as unknown: a partial wave must not prune a live resource branch
+or supply a guessed descriptor base. Unevaluable branch conditions retain both
+bindings; unresolved resource addresses fail explicitly. The legacy research
+planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
+user data and table words come from the run's control binding, and each V# base
+is checked against the bound one, so new descriptors keep the module and are
+resolved by `memory::materialize` or the resource materialization cache, which
+misses on any changed word. A lookup takes O(k * o) time for k variants and o
+option entries (bounded by the strict compiler profile), or O(n + k * o) after
+invalidation for n code bytes, plus compilation on a miss. Retention defaults to
+128 variants; `with_capacity` sets the limit and zero disables retention. At
+capacity, a new variant still compiles and returns its correct result without
+being retained. `clear` releases retained entries; caller-held modules remain
+valid. Failed first compilations retain no source. Retained space is bounded by
+capacity times the compiler-bounded source, module and plan sizes; this is not a
+physical-residency measurement. The cache is in memory only, and a persistent one
+would also need the compiler version and device capabilities in its key.
+
 ## SPIR-V lowering
 
 `spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
@@ -391,9 +419,9 @@ checks the word counts.
 
 Software float arithmetic has a substantial constant cost: for 1, 10
 and 100 raw SSA operations, add emits 1,126 / 7,255 / 68,545 SPIR-V words,
-subtract 1,131 / 7,305 / 69,045, and multiply 1,081 / 6,544 / 61,174. Each additional
-operation costs 681, 686 and 607 words respectively, including explicit exceptional
-handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
+subtract 1,131 / 7,305 / 69,045, multiply 1,091 / 6,644 / 62,174, and fused
+multiply-add 1,620 / 11,862 / 114,282. Each additional operation costs 681, 686,
+617 and 1,138 words respectively, including explicit exceptional handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
 checks this linear growth and absence of native float arithmetic/denormal capability.
 These are emitted-code costs, not GPU timing or throughput measurements.
 
