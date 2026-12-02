@@ -91,7 +91,6 @@ pub enum Object {
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
     Shader(vk::ShaderModule),
-    #[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
     Semaphore(vk::Semaphore),
     View(vk::ImageView),
     CommandBuffer(vk::CommandPool, vk::CommandBuffer),
