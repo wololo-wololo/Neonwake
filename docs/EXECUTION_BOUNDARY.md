@@ -21,13 +21,15 @@ console formats and target boot are explicitly separate. No game input is needed
   bounded-stack worker threads instead of switching RSP behind the Windows TEB.
 - [VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect):
   code starts RW, transitions to RX and flushes the instruction cache. Never RWX.
+  `nw-host::exec::Code` owns this memory; `nw-exec` only decides what runs in it.
 - [Rust FFI](https://doc.rust-lang.org/nomicon/ffi.html): catch Rust panics inside
   each import boundary; never unwind through generated guest frames. Native faults
   terminate a disposable worker process and become stable parent-side diagnostics.
 - [Vectored handlers](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler):
   install/uninstall explicitly; the handler must not allocate, lock, log or invoke
   Vulkan. Fatal exception categories travel via the process exit status, without
-  resuming a potentially corrupted native stack.
+  resuming a potentially corrupted native stack. The handler is
+  `nw-host::fault::FaultHandler`; only the `nw-exec-probe` worker installs it.
 
 ## Bounded execution profile
 
@@ -46,7 +48,11 @@ FS/GS registers. Other segment forms and native console TLS models reject.
 All entry and callback calls use the same validated code. Imports have explicit
 guest address tokens resolved by the loader, with no host pointers in guest data.
 TLS has independent canonical backing per worker, initialized from a template and
-zero-filled; workers share the program memory. Cancellation is cooperative at
+zero-filled; workers share the program memory. Each worker slot gets one page in a
+64-page window of guest range [0x60000000, 0x70000000). A run maps it in the first
+window that no other mapping overlaps, starting from the runtime's last window, so
+runtimes sharing one Memory do not collide. That costs O(log H) when the last window
+is free and at most 1,024 map attempts otherwise. Cancellation is cooperative at
 imports and enforced by a parent process deadline as a final bound. Kill is followed
 by wait; no forced thread termination inside a live runtime.
 
@@ -76,6 +82,35 @@ failure releases earlier pins. A code cache cannot silently outlive its canonica
 source ownership. The process budget, rather than only the original image size,
 limits subsequent TLS allocations.
 
+## Why the runtime does not use nw-kernel workers
+
+`nw-kernel` already has worker spawn, a panic catch, a TLS-key registry and
+shutdown interruption. Each was checked for reuse here, and none fits yet:
+
+- **Spawn.** `Kernel::spawn` takes a `'static` task, and only a `!Send`, `!Sync`
+  `Kernel` or a worker's own context can call it. `Runtime::run` lends its code
+  cache to a scoped worker and is called from many threads at once (64 held
+  workers in the probe). Owning a `Kernel` would make `Runtime` `!Sync`, and
+  `'static` tasks would need the code cache behind an `Arc`. The kernel also
+  cannot set the 1 MiB worker stack that this boundary documents.
+- **Panic catch.** The kernel catches panics at the top of a worker. A panic must
+  not unwind through generated guest frames, so `nw-exec` must catch it at each
+  import boundary (`nw_exec_service`), below those frames.
+- **Cancellation.** A kernel `CancelHandle` lives in the kernel's state, behind
+  one mutex, and is checked in kernel waits. The runtime's caller-owned atomic
+  flag is read without a lock at every import call. Moving it into the kernel
+  would add that mutex to every import of every worker.
+- **Admission and shutdown.** The kernel does not limit how many workers run. The
+  runtime's 64-slot bitmap is that limit and also picks each worker's TLS page.
+  `run` joins its worker before it returns, so the runtime never has outstanding
+  workers for a shutdown to interrupt.
+- **TLS.** A kernel `TlsKey` names one `u64` per guest thread, set and read by
+  kernel services. The static TLS block here is the 64 bytes of guest memory
+  that translated `fs:` loads read, filled from a per-run template. They are different
+  things.
+
+If guest code later runs on kernel-managed guest threads, revisit these points.
+
 ## Supported profile and costs
 
 The public `nw-exec-probe` worker accepts named authored diagnostics, not executable
@@ -100,7 +135,8 @@ For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H) time and
 O(H + F + B + I) metadata. Translation has a fixed expansion bound and no graph
 walk or input-controlled recursion. RX construction copies/protects the bounded
-output once. Per-worker context construction costs O(F log F), TLS allocates 64
+output once, and Runtime construction builds the callback table once in O(F log F).
+Per-worker context construction shares that table in O(1), TLS allocates 64
 logical bytes, and each checked eight-byte service access costs O(log H). Callback
 depth and worker count are enforced before expansion/spawn. The diagnostic wait's
 duration is governed by cancellation and the parent deadline, not an instruction

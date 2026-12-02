@@ -1,11 +1,14 @@
 //! Owned shared mappings. Reads of a backing can overlap, through any alias.
-//! Writes, protection changes and native access are exclusive.
+//! Writes, protection changes and native access are exclusive. On Windows it
+//! also owns executable memory (`exec`) and the fatal fault policy (`fault`).
 use std::{
     io,
     ptr::NonNull,
     sync::{Arc, RwLock},
 };
 
+#[cfg(windows)]
+pub mod exec;
 pub mod fault;
 mod platform;
 #[cfg(test)]

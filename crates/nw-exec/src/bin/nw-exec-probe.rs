@@ -14,7 +14,8 @@ fn main() {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn worker() -> Result<(), nw_exec::Error> {
-    use nw_exec::{Error, FaultHandler, Runtime, audit, fixture as f};
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_host::fault::FaultHandler;
     use nw_memory::{ByteRange, GuestVa, MemoryStats, Protection};
     use std::{
         sync::{
@@ -23,14 +24,14 @@ fn worker() -> Result<(), nw_exec::Error> {
         },
         time::{Duration, Instant},
     };
-    let handler = FaultHandler::install()?;
+    let handler = FaultHandler::install().map_err(|_| Error::Host)?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
             let mode = args[0].clone();
             std::thread::Builder::new()
                 .stack_size(1 << 20)
-                .spawn(move || nw_exec::fault_probe(&mode))
+                .spawn(move || fault_probe(&mode))
                 .map_err(|_| Error::Thread)?
                 .join()
                 .map_err(|_| Error::Thread)?;
@@ -71,6 +72,13 @@ fn worker() -> Result<(), nw_exec::Error> {
             0x48, 0x83, 0xec, 8, 0x64, 0x48, 0x8b, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0x48, 0x83,
             0xc4, 8, 0xc3,
         ],
+        // mov edi, 99 (no such service); call service; mov eax, 42; ret
+        [
+            &[0xbf, 99, 0, 0, 0][..],
+            &f::service_function(f::TEXT + 12 * 4096 + 5)[..14],
+            &[0xb8, 42, 0, 0, 0, 0xc3],
+        ]
+        .concat(),
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
@@ -98,7 +106,41 @@ fn worker() -> Result<(), nw_exec::Error> {
             Err(Error::Host)
         }
     };
+    // Two runtimes over one Memory: while the first holds TLS slot 0, the
+    // second's slot 0 must map elsewhere and still see its own template.
+    let second = Runtime::new(audit(&program, &declarations)?)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let held = {
+            let cancel = cancel.clone();
+            let runtime = &runtime;
+            let entry = declarations[0].address;
+            scope.spawn(move || runtime.run(entry, [6, 0, 0, 0, 0, 0], &[], cancel))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runtime.import_calls() == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let entered = runtime.import_calls() != 0;
+        let other = second.run(
+            declarations[6].address,
+            [0; 6],
+            &7u64.to_le_bytes(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        cancel.store(true, Ordering::Release);
+        let held = held.join().map_err(|_| Error::Thread)?;
+        if !entered || other != Ok(7) || held != Err(Error::Cancelled) {
+            return Err(Error::Host);
+        }
+        Ok(())
+    })?;
+    second.close()?;
     runtime.check_host_preservation(declarations[3].address)?;
+    // A failed service is reported even though the guest still returns 42.
+    if runtime.check_host_preservation(declarations[12].address) != Err(Error::MissingImport) {
+        return Err(Error::Host);
+    }
     runtime.check_guest_preservation(declarations[0].address, declarations[1].address)?;
     runtime.check_tls_preservation(declarations[6].address)?;
     check(run(6, [0; 6], 42)?, 42)?;
@@ -116,6 +158,14 @@ fn worker() -> Result<(), nw_exec::Error> {
     check(u64::from_le_bytes(visible), 0x12345678)?;
     check(run(0, [4, 0x400000, 0, 0, 0, 0], 0)?, 0x12345678)?;
     check(run(0, [7, 0, 0, 0, 0, 0], 99)?, 0)?;
+    // The TLS service reads only TP-64..=TP-8, the 64-byte block below TP.
+    check(run(0, [8, -64i64 as u64, 0, 0, 0, 0], 99)?, 99)?;
+    check(run(0, [8, -8i64 as u64, 0, 0, 0, 0], 99)?, 0)?;
+    for offset in [-72i64, -65, -7, 0] {
+        if run(0, [8, offset as u64, 0, 0, 0, 0], 99) != Err(Error::Range) {
+            return Err(Error::Host);
+        }
+    }
     if run(0, [5, 0, 0, 0, 0, 0], 0) != Err(Error::ImportPanic) {
         return Err(Error::Host);
     }
@@ -229,9 +279,41 @@ fn worker() -> Result<(), nw_exec::Error> {
     if memory.stats()? != MemoryStats::default() {
         return Err(Error::Host);
     }
-    handler.close()?;
+    handler.close().map_err(|_| Error::Host)?;
     println!(
         "suite passed rounds={rounds} return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0"
     );
     Ok(())
+}
+
+/// Raises the named native fault. `worker` installs the fatal handler first,
+/// so each mode ends this process with that fault's category.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn fault_probe(mode: &str) {
+    // SAFETY: `asm!` needs the code to obey its options and declared operands.
+    // Each block writes only the registers it declares, and `nostack` blocks
+    // do not touch the stack. A `noreturn` block must never fall through:
+    // `ud2` always raises an illegal-instruction exception and the stack loop
+    // has no exit. Execution never resumes after any of these faults: the
+    // handler that `worker` installed is this program's only exception
+    // handler, and it terminates the process.
+    unsafe {
+        match mode {
+            "illegal" => std::arch::asm!("ud2", options(noreturn)),
+            "access" => {
+                std::arch::asm!("xor rax,rax", "mov rax,[rax]", out("rax") _, options(nostack))
+            }
+            "divide" => {
+                std::arch::asm!("xor ecx,ecx", "xor edx,edx", "mov eax,1", "div ecx", out("rax") _,out("rcx") _,out("rdx") _, options(nostack))
+            }
+            "stack" => std::arch::asm!(
+                "2:",
+                "sub rsp,4096",
+                "mov byte ptr [rsp],0",
+                "jmp 2b",
+                options(noreturn)
+            ),
+            _ => {}
+        }
+    }
 }

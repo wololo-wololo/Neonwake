@@ -9,17 +9,33 @@ use std::{
     },
 };
 
+/// Per-worker TLS pages live in windows of 64 pages, one per worker slot, in
+/// the guest range [TLS_BASE, SERVICE). Several runtimes can share a Memory.
+const TLS_BASE: u64 = 0x60000000;
+const TLS_WINDOW_BYTES: u64 = 64 * 4096;
+const TLS_WINDOWS: u64 = (crate::SERVICE.0 - TLS_BASE) / TLS_WINDOW_BYTES;
+
 pub struct Runtime {
+    // Safety invariant: each `Code` holds a `Translation` from `audit` with
+    // every import slot patched to `nw_exec_service` and every TLS slot to
+    // `native::tls_address()`, as the `Translation` invariant requires.
     code: BTreeMap<GuestVa, native::Code>,
+    // Safety invariant: maps each `code` key to that entry's `Code::address`.
+    // Built once; each run shares it instead of rebuilding it.
+    callbacks: Arc<BTreeMap<GuestVa, usize>>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
     slots: AtomicU64,
+    /// The TLS window that last mapped; a hint, not a reservation.
+    tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
 }
 struct State {
     memory: Memory,
     tls: GuestVa,
-    callbacks: BTreeMap<GuestVa, usize>,
+    // Safety invariant: every value is `Code::address` of a `Runtime::code`
+    // entry, and that `Runtime` is borrowed for as long as this `State` is set.
+    callbacks: Arc<BTreeMap<GuestVa, usize>>,
     cancel: Arc<AtomicBool>,
     depth: usize,
     error: Option<Error>,
@@ -39,20 +55,27 @@ impl Runtime {
                 translation.bytes[offset..offset + 8]
                     .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
             }
-            code.insert(address, native::Code::new(&translation.bytes)?);
+            // Establishes the `code` invariant: the translation is now patched.
+            let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
+            code.insert(address, native);
         }
+        let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
         Ok(Self {
             code,
+            callbacks,
             plan,
             slots: AtomicU64::new(0),
+            tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
         })
     }
     pub fn import_calls(&self) -> u64 {
         self.calls.load(Ordering::Acquire)
     }
+    /// Checks Windows nonvolatiles around the host call wrapper. Runs on a worker
+    /// with the same TLS, import and cancellation context as [`Self::run`].
     pub fn check_host_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        native::sentinels(self.code.get(&entry).ok_or(Error::MissingFunction)?)
+        self.check(entry, [0; 6], &[], 0)
     }
     /// Dedicated OS thread/guarded stack, canonical per-thread TLS, finite audited
     /// guest code and cooperative cancellation. A parent process must still enforce
@@ -64,43 +87,37 @@ impl Runtime {
         template: &[u8],
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, Error> {
-        self.run_checked(entry, args, template, cancel, 0)
+        self.run_checked(entry, args, template, cancel, None)
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
-        let result = self.run_checked(
-            entry,
-            [2, 25, callback.0, 0, 0, 0],
-            &[],
-            Arc::new(AtomicBool::new(false)),
-            1,
-        )?;
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Error::Host)
-        }
+        self.check(entry, [2, 25, callback.0, 0, 0, 0], &[], 1)
     }
     pub fn check_tls_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        let result = self.run_checked(
-            entry,
-            [0; 6],
-            &42u64.to_le_bytes(),
-            Arc::new(AtomicBool::new(false)),
-            2,
-        )?;
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Error::Host)
+        self.check(entry, [0; 6], &42u64.to_le_bytes(), 2)
+    }
+    /// Runs the sentinel harness in `mode` (see `native::sentinels`). Any
+    /// service error or cancellation is reported before the sentinel result.
+    fn check(
+        &self,
+        entry: GuestVa,
+        args: [u64; 6],
+        template: &[u8],
+        mode: u64,
+    ) -> Result<(), Error> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        match self.run_checked(entry, args, template, cancel, Some(mode))? {
+            0 => Ok(()),
+            _ => Err(Error::Host),
         }
     }
+    /// `sentinels` is `None` for a plain call, or the sentinel harness mode.
     fn run_checked(
         &self,
         entry: GuestVa,
         args: [u64; 6],
         template: &[u8],
         cancel: Arc<AtomicBool>,
-        sentinels: u64,
+        sentinels: Option<u64>,
     ) -> Result<u64, Error> {
         if template.len() > 64 {
             return Err(Error::Limit);
@@ -126,24 +143,41 @@ impl Runtime {
         let _slot = Slot(&self.slots, slot);
         let memory = &self.plan.memory;
         let backing = memory.allocate(64)?;
-        let tls = GuestVa(0x60000000 + u64::from(slot) * 4096);
-        let mapping = match memory.map(ByteRange::new(tls, 64)?, backing, 0, Protection::ReadWrite)
-        {
-            Ok(mapping) => mapping,
+        // Map this slot's page in the first TLS window, starting from the last
+        // one that worked, that no other mapping of this Memory overlaps.
+        // Memory::map checks overlap atomically, so it is the allocator.
+        let first = self.tls_window.load(Ordering::Relaxed);
+        let mut mapped = Err(Error::Memory(nw_memory::Error::Overlap));
+        for step in 0..TLS_WINDOWS {
+            let window = (first + step) % TLS_WINDOWS;
+            let tls = GuestVa(TLS_BASE + window * TLS_WINDOW_BYTES + u64::from(slot) * 4096);
+            match ByteRange::new(tls, 64)
+                .and_then(|range| memory.map(range, backing, 0, Protection::ReadWrite))
+            {
+                Ok(mapping) => {
+                    self.tls_window.store(window, Ordering::Relaxed);
+                    mapped = Ok((tls, mapping));
+                    break;
+                }
+                Err(nw_memory::Error::Overlap) => {}
+                Err(error) => {
+                    mapped = Err(error.into());
+                    break;
+                }
+            }
+        }
+        let (tls, mapping) = match mapped {
+            Ok(mapped) => mapped,
             Err(error) => {
                 memory.free(backing)?;
-                return Err(error.into());
+                return Err(error);
             }
         };
         let result = (|| {
             if !template.is_empty() {
                 memory.write_exact(tls, template)?;
             }
-            let callbacks = self
-                .code
-                .iter()
-                .map(|(key, code)| (*key, code.address()))
-                .collect();
+            let callbacks = self.callbacks.clone();
             std::thread::scope(|scope| {
                 let worker = std::thread::Builder::new()
                     .name("guest-fixture".into())
@@ -165,13 +199,16 @@ impl Runtime {
                                 error: None,
                                 calls: self.calls.clone(),
                             });
-                            // SAFETY: immutable audited entry, pinned source bytes,
-                            // exact SysV signature, live code owner, initialized TLS.
+                            // SAFETY: `invoke` and `sentinels` need `code.address()`
+                            // to be a `Code` holding a patched translation that stays
+                            // live until the call returns. `code` is a `self.code`
+                            // entry, so the `code` invariant gives the first part.
+                            // `self` is borrowed until this scoped thread is joined,
+                            // and closing a `Code` needs the `Runtime` by value.
                             let value = unsafe {
-                                if sentinels != 0 {
-                                    native::guest_sentinels(code.address(), args[2], sentinels)
-                                } else {
-                                    native::invoke(code.address(), args)
+                                match sentinels {
+                                    Some(mode) => native::sentinels(code.address(), args[2], mode),
+                                    None => native::invoke(code.address(), args),
                                 }
                             };
                             let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
@@ -227,8 +264,12 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
             state.depth = 1;
             Ok(address)
         })?;
-        // SAFETY: callback token resolved only against this runtime's audited,
-        // pinned live functions; same signature, synchronous depth bounded at one.
+        // SAFETY: `invoke` needs `address` to be a `Code` holding a patched
+        // translation that stays live until the call returns. `address` came
+        // from `State::callbacks`, so by its invariant it is a `Runtime::code`
+        // entry of a `Runtime` borrowed while `State` is set. `State` is set
+        // here: it was read above and only the outer `run_checked` call, which
+        // is still waiting for this call, clears it.
         let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0]) };
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
@@ -281,6 +322,10 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
     })
 }
 
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_service` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. `nw_exec_tls_load` calls it with this SysV signature.
 #[unsafe(no_mangle)]
 extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u64, _: u64) -> u64 {
     let result = std::panic::catch_unwind(|| {

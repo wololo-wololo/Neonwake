@@ -7,8 +7,6 @@ mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use native::{FaultHandler, fault_probe};
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
 
 pub use audit::{Function, Plan, audit};

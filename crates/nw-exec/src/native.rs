@@ -1,133 +1,42 @@
 //! Windows-only unsafe execution/OS boundary. No guest-format parsing here.
-use crate::Error;
-use std::{
-    ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
-};
-use windows_sys::Win32::System::{
-    Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_POINTERS, FlushInstructionCache,
-        RemoveVectoredExceptionHandler,
-    },
-    Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree, VirtualProtect,
-    },
-    Threading::{GetCurrentProcess, TerminateProcess},
-};
-
-pub(crate) struct Code {
-    pointer: NonNull<u8>,
-    closed: bool,
-}
-fn failure(point: &str) -> Result<(), Error> {
-    #[cfg(test)]
-    if tests::FAIL.with(|f| f.get() == point) {
-        return Err(Error::Host);
-    }
-    let _ = point;
-    Ok(())
-}
-fn count(delta: isize) {
-    #[cfg(test)]
-    tests::LIVE.with(|v| v.set(v.get() + delta));
-    let _ = delta;
-}
-// SAFETY: the owned allocation is immutable RX, is never exposed to safe code,
-// and is freed only after all borrowed calls have returned.
-unsafe impl Send for Code {}
-// SAFETY: concurrent execution only reads RX bytes; no mutable references exist.
-unsafe impl Sync for Code {}
-impl Code {
-    pub fn new(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.is_empty() || bytes.len() > crate::MAX_FUNCTION_BYTES * 8 {
-            return Err(Error::Limit);
-        }
-        failure("allocate")?;
-        // SAFETY: OS selects a fresh private address; bounded nonzero byte count.
-        let pointer = NonNull::new(
-            unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    bytes.len(),
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
-            }
-            .cast::<u8>(),
-        )
-        .ok_or(Error::Host)?;
-        let code = Self {
-            pointer,
-            closed: false,
-        };
-        count(1);
-        failure("after-allocate")?;
-        // SAFETY: fresh RW allocation covers bytes.len(), cannot alias input.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
-        let mut old = 0;
-        failure("protect")?;
-        // SAFETY: live owned allocation and initialized output pointer. No calls
-        // or other accesses exist yet. Failure drops the private allocation.
-        if unsafe {
-            VirtualProtect(
-                pointer.as_ptr().cast(),
-                bytes.len(),
-                PAGE_EXECUTE_READ,
-                &mut old,
-            )
-        } == 0
-        {
-            return Err(Error::Host);
-        }
-        failure("flush")?;
-        // SAFETY: the code range is live and initialized; current-process pseudo
-        // handle is valid and does not require closing.
-        if unsafe {
-            FlushInstructionCache(GetCurrentProcess(), pointer.as_ptr().cast(), bytes.len())
-        } == 0
-        {
-            return Err(Error::Host);
-        }
-        Ok(code)
-    }
-    pub fn address(&self) -> usize {
-        self.pointer.as_ptr() as usize
-    }
-    pub fn close(mut self) -> Result<(), Error> {
-        self.closed = true;
-        count(-1);
-        // SAFETY: consumes the unique allocation owner after all calls ended.
-        if unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
-            return Err(Error::Host);
-        }
-        failure("close")
-    }
-}
-impl Drop for Code {
-    fn drop(&mut self) {
-        if !self.closed {
-            count(-1);
-            // SAFETY: last owner, no outstanding calls, one release only.
-            let _ = unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) };
-        }
-    }
-}
+//! Executable memory itself is owned by `nw_host::exec`.
+pub(crate) use nw_host::exec::Code;
 
 pub(crate) type Entry = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64) -> u64;
+/// Calls the function at `address` with the six-u64 SysV signature.
+///
 /// # Safety
-/// Address names a live audited RX function with the documented six-u64 SysV
-/// signature. Its code owner and canonical source leases outlive the call.
+///
+/// The caller must ensure that `address` is [`Code::address`] of a `Code`
+/// whose bytes are a patched translation as described on
+/// [`crate::audit::Translation`], and that this `Code` is neither closed nor
+/// dropped before the call returns.
 pub(crate) unsafe fn invoke(address: usize, args: [u64; 6]) -> u64 {
-    // SAFETY: caller provides a validated function entry with this exact ABI.
+    // SAFETY: `transmute` needs equal sizes, which the compiler checks, and a
+    // valid result: a function pointer must be non-null. By the precondition,
+    // `address` came from `Code::address`, the integer of a `NonNull` pointer.
     let entry: Entry = unsafe { std::mem::transmute(address) };
-    // SAFETY: same contract; code audit excludes arbitrary branches/memory access.
+    // SAFETY: calling a function pointer needs the callee to have this exact
+    // ABI and signature and to be live, with no UB in its body. By the
+    // precondition and `Code::new`'s invariant, `entry` is the first byte of
+    // live read-execute memory holding a patched translation, which by the
+    // `Translation` invariant has the `Entry` ABI, touches only its own stack
+    // frame and calls only `nw_exec_service` and `nw_exec_tls_load`.
     unsafe { entry(args[0], args[1], args[2], args[3], args[4], args[5]) }
 }
 
+/// The host-ABI wrapper that the mode-0 sentinel harness calls.
+///
+/// # Safety
+///
+/// The caller must meet the [`invoke`] contract for `address`.
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_invoke` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. The harness in this file calls it with this signature.
 #[unsafe(no_mangle)]
-extern "C" fn nw_exec_invoke(address: usize) -> u64 {
-    // SAFETY: only called from the sentinel harness with a live audited entry.
+unsafe extern "C" fn nw_exec_invoke(address: usize) -> u64 {
+    // SAFETY: `invoke`'s precondition is this function's precondition.
     unsafe { invoke(address, [1, 2, 3, 4, 5, 6]) }
 }
 
@@ -285,140 +194,23 @@ unsafe extern "C" {
 pub(crate) fn tls_address() -> usize {
     nw_exec_tls_load as *const () as usize
 }
-pub(crate) fn sentinels(code: &Code) -> Result<(), Error> {
-    // SAFETY: the harness saves/restores Windows nonvolatiles, reserves shadow
-    // space and calls the explicit ABI wrapper with live audited RX storage.
-    if unsafe { nw_exec_sentinels(code.address(), 0, 0) } != 0 {
-        return Err(Error::Host);
-    }
-    Ok(())
-}
-
+/// Returns 0 if `address` returned 42 and the checked registers survived, and
+/// 1 otherwise. RBX, RBP and R12-R15 are always checked. Mode 0 calls it
+/// through `nw_exec_invoke` and also checks RDI, RSI and XMM6-XMM15 (Windows).
+/// Mode 1 calls it directly with SysV arguments (2, 25, `callback`). Mode 2
+/// calls it directly and also checks RDI, RSI and all 16 XMM registers.
+///
 /// # Safety
-/// Same live-entry contract as invoke; callback is an audited guest token in
-/// the active thread context. The harness directly tests SysV nonvolatiles.
-pub(crate) unsafe fn guest_sentinels(address: usize, callback: u64, mode: u64) -> u64 {
-    // SAFETY: caller provides the entry/context; harness preserves Windows state
-    // while directly entering the SysV import/callback round trip.
+///
+/// The caller must meet the [`invoke`] contract for `address`. `callback` and
+/// `mode` may be any value: `callback` only reaches guest code as an integer.
+pub(crate) unsafe fn sentinels(address: usize, callback: u64, mode: u64) -> u64 {
+    // SAFETY: `nw_exec_sentinels` is the assembly above. It follows the Windows
+    // x64 ABI: it saves and restores every Windows nonvolatile it changes,
+    // keeps RSP 16-byte aligned with 32 bytes of shadow space at each call and
+    // touches only its own frame. It then either calls `nw_exec_invoke(address)`
+    // (mode 0), whose precondition is `invoke`'s, or calls `address` as an
+    // `Entry` with integer arguments, which is what `invoke` does. Both are
+    // covered by this function's precondition.
     unsafe { nw_exec_sentinels(address, callback, mode) }
-}
-
-static INSTALLED: AtomicBool = AtomicBool::new(false);
-pub struct FaultHandler(*mut std::ffi::c_void);
-impl FaultHandler {
-    /// Only for a disposable execution worker process. Fatal supported faults
-    /// terminate the process with a stable category; there is no fault recovery.
-    pub fn install() -> Result<Self, Error> {
-        if INSTALLED.swap(true, Ordering::AcqRel) {
-            return Err(Error::Reentry);
-        }
-        // SAFETY: handler has static lifetime and the required Windows ABI.
-        let handle = unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
-        if handle.is_null() {
-            INSTALLED.store(false, Ordering::Release);
-            return Err(Error::Host);
-        }
-        Ok(Self(handle))
-    }
-    pub fn close(mut self) -> Result<(), Error> {
-        let handle = std::mem::replace(&mut self.0, std::ptr::null_mut());
-        // SAFETY: unique live registration, removed exactly once.
-        if unsafe { RemoveVectoredExceptionHandler(handle) } == 0 {
-            return Err(Error::Host);
-        }
-        INSTALLED.store(false, Ordering::Release);
-        Ok(())
-    }
-}
-impl Drop for FaultHandler {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: unique remaining registration with static handler code.
-            if unsafe { RemoveVectoredExceptionHandler(self.0) } != 0 {
-                INSTALLED.store(false, Ordering::Release);
-            }
-        }
-    }
-}
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    if info.is_null() {
-        return 0;
-    }
-    // SAFETY: Windows supplies live exception pointers during this callback.
-    let record = unsafe { (*info).ExceptionRecord };
-    if record.is_null() {
-        return 0;
-    }
-    // SAFETY: same OS callback guarantee; only read a fixed-size scalar.
-    let category = match unsafe { (*record).ExceptionCode } as u32 {
-        0xc0000005 => 1,
-        0xc000001d => 2,
-        0xc0000094 => 3,
-        0xc00000fd => 4,
-        _ => return 0,
-    };
-    // SAFETY: fatal child-process policy. No allocation, locks, formatting,
-    // panic, unwind, Vulkan or guest resumption occurs inside this handler.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0xe0170000 | category) };
-    0
-}
-
-/// Deliberately fatal, authored diagnostics for disposable worker processes.
-/// No file input is accepted; unsupported modes return without faulting.
-pub fn fault_probe(mode: &str) {
-    // SAFETY: these intentionally fault in a disposable process; no Rust data
-    // is accessed and control does not unwind or return past a native fault.
-    unsafe {
-        match mode {
-            "illegal" => std::arch::asm!("ud2", options(noreturn)),
-            "access" => {
-                std::arch::asm!("xor rax,rax", "mov rax,[rax]", out("rax") _, options(nostack))
-            }
-            "divide" => {
-                std::arch::asm!("xor ecx,ecx", "xor edx,edx", "mov eax,1", "div ecx", out("rax") _,out("rcx") _,out("rdx") _, options(nostack))
-            }
-            "stack" => std::arch::asm!(
-                "2:",
-                "sub rsp,4096",
-                "mov byte ptr [rsp],0",
-                "jmp 2b",
-                options(noreturn)
-            ),
-            _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    thread_local! {pub static FAIL:Cell<&'static str>=const {Cell::new("")};pub static LIVE:Cell<isize>=const {Cell::new(0)};}
-    #[test]
-    fn executable_ownership_is_rx_and_construction_failures_release_owners() {
-        for point in ["allocate", "after-allocate", "protect", "flush"] {
-            FAIL.with(|f| f.set(point));
-            assert!(Code::new(&[0xc3]).is_err());
-            LIVE.with(|v| assert_eq!(v.get(), 0));
-        }
-        FAIL.with(|f| f.set(""));
-        let code = Code::new(&[0xc3]).unwrap();
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: read-only OS query for our live allocation and correctly sized
-        // initialized output buffer; no native guest code is executed here.
-        let queried = unsafe {
-            VirtualQuery(
-                code.pointer.as_ptr().cast(),
-                &mut info,
-                std::mem::size_of_val(&info),
-            )
-        };
-        assert_ne!(queried, 0);
-        assert_eq!(info.Protect, PAGE_EXECUTE_READ);
-        FAIL.with(|f| f.set("close"));
-        assert_eq!(code.close(), Err(Error::Host));
-        LIVE.with(|v| assert_eq!(v.get(), 0));
-        FAIL.with(|f| f.set(""));
-    }
 }
