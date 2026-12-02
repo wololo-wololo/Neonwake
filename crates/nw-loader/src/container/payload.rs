@@ -298,5 +298,10 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<ProgramPayloads<'a>, Error> {
         coverage,
         file_bytes,
     };
-    Ok(ProgramPayloads::new(source, &c.programs, sections_absent))
+    Ok(ProgramPayloads::new(
+        source,
+        &c.programs,
+        sections_absent,
+        u64_at(eh, 24)?,
+    ))
 }

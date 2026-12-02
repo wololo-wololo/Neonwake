@@ -80,6 +80,95 @@ fn module_fixture() -> Vec<u8> {
     b
 }
 
+/// A separate minimal authored oracle: one LOAD and a dynamic string dependency.
+fn dynamic_fixture() -> Vec<u8> {
+    let original = module_fixture();
+    let mut b = vec![0; 1040];
+    b[..216].copy_from_slice(&original[..216]);
+    for (at, value) in [(12, 384u16), (152, 2)] {
+        b[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    b[216..220].copy_from_slice(&2u32.to_le_bytes());
+    let strings = b"\0PRIVATE_DYNAMIC_SENTINEL\0";
+    for (at, value) in [
+        (16, 1040u64),
+        (40, 880),
+        (72, 912),
+        (80, 128),
+        (88, 128),
+        (192, 128),
+        (200, 128),
+        (224, 4112),
+        (232, 0x10010),
+        (248, 64),
+        (256, 64),
+        (928, 5),
+        (936, 0x10060),
+        (944, 10),
+        (952, strings.len() as u64),
+        (960, 1),
+        (968, 1),
+    ] {
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    b[1008..1008 + strings.len()].copy_from_slice(strings);
+    b
+}
+
+#[test]
+fn dynamic_inspection_reports_only_checked_subset_and_keeps_mapping_failures() {
+    let original = dynamic_fixture();
+    for unresolved in [false, true] {
+        let mut bytes = original.clone();
+        if unresolved {
+            bytes[136..144].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        let file = Fixture::new(&bytes);
+        let output = file.run("inspect-dynamic");
+        assert_eq!(output.status.code(), Some(if unresolved { 3 } else { 0 }));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(r#""dynamic_metadata":{"state":"checked-subset""#));
+        assert!(text.contains(r#""names":1"#));
+        assert!(text.contains(r#""binding":"not-attempted""#));
+        assert!(text.contains(r#""execution":"not-attempted""#));
+        assert!(text.contains(r#""program_semantics":"not-complete""#));
+        assert!(!text.contains("PRIVATE_DYNAMIC_SENTINEL"));
+        assert!(!text.contains("65536"));
+        assert_eq!(fs::read(&file.0).unwrap(), bytes);
+        if unresolved {
+            assert!(text.contains(r#""reason":"unsupported-section-table""#));
+        }
+    }
+    for (offset, value, code, reason) in [
+        (968, 999u64, 1, "invalid-dynamic-strings"),
+        (928, 0x61000035, 3, "unsupported-dynamic-tag"),
+        (936, 4096, 1, "unavailable-dynamic-address"),
+    ] {
+        let mut b = original.clone();
+        b[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let output = Fixture::new(&b).run("inspect-dynamic");
+        assert_eq!(output.status.code(), Some(code));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(reason));
+        assert!(!text.contains("PRIVATE_DYNAMIC_SENTINEL"));
+        assert!(text.contains(r#""payload_mapping":"mapped""#));
+    }
+    let result = Fixture::new(&module_fixture()).run("inspect-dynamic");
+    assert_eq!(result.status.code(), Some(3));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("dynamic-not-present")
+    );
+    let result = Fixture::new(b"SECR").run("inspect-dynamic");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains(r#""dynamic_metadata":{"state":"not-attempted"}"#)
+    );
+}
+
 #[test]
 fn module_inspection_separates_mapping_execution_and_unavailable_payloads() {
     let bytes = module_fixture();

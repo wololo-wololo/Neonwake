@@ -9,9 +9,13 @@ pub const MAX_PROGRAM_FILE_BYTES: usize = 256 << 20;
 
 /// One declared program-file range and its checked source availability.
 pub struct ProgramRange {
-    kind: u32,
-    file: Range<u64>,
+    pub(super) kind: u32,
+    pub(super) file: Range<u64>,
     covered: bool,
+    pub(super) flags: u32,
+    pub(super) address: u64,
+    pub(super) memory_bytes: u64,
+    pub(super) alignment: u64,
 }
 impl ProgramRange {
     /// ELF program kind. Recognition does not imply executable ABI support.
@@ -43,6 +47,7 @@ pub struct ProgramPayloads<'a> {
     programs: Vec<ProgramRange>,
     sections_absent: bool,
     reconstruction: Result<usize, Error>,
+    pub(super) entry: u64,
 }
 impl fmt::Debug for ProgramPayloads<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -54,12 +59,21 @@ impl fmt::Debug for ProgramPayloads<'_> {
     }
 }
 impl<'a> ProgramPayloads<'a> {
-    pub(super) fn new(source: SourceMap<'a>, programs: &[Program], sections_absent: bool) -> Self {
+    pub(super) fn new(
+        source: SourceMap<'a>,
+        programs: &[Program],
+        sections_absent: bool,
+        entry: u64,
+    ) -> Self {
         let programs: Vec<_> = programs
             .iter()
             .map(|p| ProgramRange {
                 kind: p.kind,
                 file: p.file.clone(),
+                flags: p.flags,
+                address: p.address,
+                memory_bytes: p.memory_bytes,
+                alignment: p.alignment,
                 // Nonempty ranges have been capped before narrowing. Empty offsets
                 // can be arbitrary and prove no readable byte.
                 covered: p.file.is_empty()
@@ -84,6 +98,7 @@ impl<'a> ProgramPayloads<'a> {
             programs,
             sections_absent,
             reconstruction,
+            entry,
         }
     }
     /// Coverage in original program-header order. Empty ranges prove no bytes.
@@ -115,6 +130,11 @@ impl<'a> ProgramPayloads<'a> {
     /// inspection bounds, or [`Error::MissingSource`] for any unproven byte.
     pub fn read_exact(&self, file_offset: u64, output: &mut [u8]) -> Result<(), Error> {
         self.source.read_exact(file_offset, output)
+    }
+    /// Inspect a bounded dynamic metadata profile without loading or linking.
+    /// See [`super::dynamic`] for the checked scope and unresolved semantics.
+    pub fn inspect_dynamic(&self) -> Result<super::dynamic::Metadata, super::dynamic::Error> {
+        super::dynamic::inspect(self)
     }
     pub(super) fn into_payloads(self) -> Result<Payloads<'a>, Error> {
         self.reconstruction?;

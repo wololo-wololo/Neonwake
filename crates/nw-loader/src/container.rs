@@ -4,6 +4,7 @@
 use super::{u16_at, u32_at, u64_at};
 use std::{fmt, ops::Range};
 
+pub mod dynamic;
 mod payload;
 mod programs;
 pub use payload::Payloads;
@@ -109,6 +110,10 @@ struct Entry {
 struct Program {
     kind: u32,
     file: Range<u64>,
+    flags: u32,
+    address: u64,
+    memory_bytes: u64,
+    alignment: u64,
 }
 
 /// Validated outer structure borrowing immutable input. This is not a loaded
@@ -217,7 +222,26 @@ impl<'a> Container<'a> {
                 let size = u64_at(bytes, at + 32)?;
                 start..start.checked_add(size).ok_or(Error::Overflow)?
             };
-            programs.push(Program { kind, file });
+            programs.push(Program {
+                kind,
+                file,
+                flags: if kind == 0 { 0 } else { u32_at(bytes, at + 4)? },
+                address: if kind == 0 {
+                    0
+                } else {
+                    u64_at(bytes, at + 16)?
+                },
+                memory_bytes: if kind == 0 {
+                    0
+                } else {
+                    u64_at(bytes, at + 40)?
+                },
+                alignment: if kind == 0 {
+                    0
+                } else {
+                    u64_at(bytes, at + 48)?
+                },
+            });
         }
         Ok(Self {
             bytes,

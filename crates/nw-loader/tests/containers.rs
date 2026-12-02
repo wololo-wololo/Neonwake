@@ -1,4 +1,6 @@
 mod common;
+#[path = "containers/dynamic.rs"]
+mod dynamic;
 #[path = "containers/ranges.rs"]
 mod ranges;
 use common::*;
