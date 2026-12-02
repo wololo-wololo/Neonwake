@@ -259,7 +259,7 @@ fn steps(
                 work,
             } => {
                 let id = report.submissions.len();
-                let before = c.versions().map_err(failure)?;
+                let before = c.versions()?;
                 report.submissions.push(Submission {
                     queue: *queue,
                     required: *work,
@@ -305,9 +305,12 @@ fn steps(
                 // A failed GPU publication can leave versions inaccessible;
                 // preserve that absence rather than reading a stale mirror.
                 if let Ok(versions) = c.versions() {
-                    report.submissions[id].generations = versions.iter().enumerate()
+                    report.submissions[id].generations = versions
+                        .iter()
+                        .enumerate()
                         .filter(|(i, v)| before[*i] != **v)
-                        .map(|(i, v)| (i, *v)).collect();
+                        .map(|(i, v)| (i, *v))
+                        .collect();
                     report.gpu.as_mut().unwrap().generations.push(versions);
                 }
                 report.gpu.as_mut().unwrap().stats = s.stats();

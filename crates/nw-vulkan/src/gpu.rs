@@ -1,6 +1,7 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::ptr;
 
@@ -8,7 +9,7 @@ use ash::{Device, vk};
 
 use crate::{Context, Error};
 
-const TIMEOUT_NS: u64 = 10_000_000_000;
+pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// A Vulkan call that tests can make fail. Real allocation failure, timeout
 /// and device loss can't be caused safely on demand.
@@ -84,8 +85,9 @@ pub enum Object {
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
     Shader(vk::ShaderModule),
-    View(vk::ImageView),
+    #[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
     Semaphore(vk::Semaphore),
+    View(vk::ImageView),
     CommandBuffer(vk::CommandPool, vk::CommandBuffer),
 }
 
@@ -114,8 +116,8 @@ impl Object {
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
                 Self::Shader(handle) => device.destroy_shader_module(handle, None),
-                Self::View(handle) => device.destroy_image_view(handle, None),
                 Self::Semaphore(handle) => device.destroy_semaphore(handle, None),
+                Self::View(handle) => device.destroy_image_view(handle, None),
                 Self::CommandBuffer(pool, handle) => device.free_command_buffers(pool, &[handle]),
             }
         }
@@ -204,12 +206,15 @@ impl Gpu {
     /// The caller must ensure that `physical` was enumerated from the instance
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
     /// `dynamicRendering`, `timelineSemaphore`, and that `family` is one of its graphics and compute
-    /// queue families.
+    /// queue families, and that the instance enabled every extension that the
+    /// device `extensions` depend on. Unsupported extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
         family: u32,
+        extensions: &[&CStr],
     ) -> Result<Self, Error> {
+        let extensions: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -220,6 +225,7 @@ impl Gpu {
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(&extensions)
             .push_next(&mut features);
         let info = info.push_next(&mut timeline_features);
         // SAFETY: `physical` belongs to the live instance in `context`, by the
@@ -235,8 +241,9 @@ impl Gpu {
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
-        // only one queue and the two listed features are requested. `info`
-        // borrows locals that outlive the call.
+        // only one queue and the two listed features are requested. Requested
+        // extensions are valid C strings whose instance dependencies are enabled,
+        // by the preconditions. `info` borrows locals that outlive the call.
         let device = unsafe { context.instance.create_device(physical, &info, None) }?;
         // SAFETY: `vkGetDeviceQueue` needs a queue created with the device.
         // Queue 0 of `family` was requested above, without creation flags.
@@ -530,34 +537,51 @@ impl Gpu {
         Ok(output)
     }
 
-    /// Submits once and waits. On any error, completion is treated as unknown,
+    /// Submits, waiting for and signaling the given semaphores, then waits for
+    /// the work to complete. On any error, completion is treated as unknown,
     /// and everything `self` owns is leaked when it is dropped.
     ///
     /// # Safety
     ///
     /// The caller must ensure that `commands` is executable, came from `self`,
-    /// has never been submitted and has correct synchronization, that all its
-    /// resources are owned by `self`, and that this is the first call on `self`.
+    /// has never been submitted and has correct synchronization, and that all
+    /// its resources and the semaphores are owned by `self`. Each semaphore to
+    /// wait for must have a pending signal, and each one to signal must be
+    /// unsignaled with no pending wait. Every earlier call on `self` must have
+    /// succeeded, so no work is pending.
     ///
     /// If this succeeds, the submitted work has completed.
-    pub unsafe fn submit(&mut self, commands: vk::CommandBuffer) -> Result<(), Error> {
+    pub unsafe fn submit(
+        &mut self,
+        commands: vk::CommandBuffer,
+        waits: &[vk::SemaphoreSubmitInfo],
+        signals: &[vk::SemaphoreSubmitInfo],
+    ) -> Result<(), Error> {
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-        let submit = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
+        let submit = [vk::SubmitInfo2::default()
+            .command_buffer_infos(&commands)
+            .wait_semaphore_infos(waits)
+            .signal_semaphore_infos(signals)];
+        // SAFETY: `vkResetFences` needs live fences that no pending submission
+        // uses. The field invariant gives the first. Every earlier submission
+        // succeeded, so the fence was waited on and nothing is pending.
+        unsafe { self.device.reset_fences(&[self.fence]) }?;
         self.in_flight = true;
         injected(Call::Submit)?;
         // SAFETY: `vkQueueSubmit2` needs `synchronization2`, an executable
-        // command buffer for this queue's family, an unsignaled and unused
-        // fence, and exclusive access to the queue and fence. `new` enabled the
-        // feature and set up the pool, queue and fence, and this is the first
-        // submission. `&mut self` gives exclusive access. The resources stay
-        // alive because `Drop` destroys nothing while `in_flight` is set.
+        // command buffer for this queue's family, valid semaphore operations, an
+        // unsignaled and unused fence, and exclusive access to the queue and
+        // fence. `new` enabled the feature and set up the pool, queue and fence,
+        // the fence was just reset, and the preconditions cover the rest.
+        // `&mut self` gives exclusive access. The resources stay alive because
+        // `Drop` destroys nothing while `in_flight` is set.
         unsafe { self.device.queue_submit2(self.queue, &submit, self.fence) }?;
         injected(Call::Wait)?;
         // SAFETY: `vkWaitForFences` needs a non-empty list of live fences of
         // this device, which the field invariant and `new` establish.
         unsafe { self.device.wait_for_fences(&[self.fence], true, TIMEOUT_NS) }?;
-        // The fence was signaled, so the only submission has completed and the
-        // field invariant holds. A timeout is an error and does not reach here.
+        // The fence was signaled, so the submission has completed and the field
+        // invariant holds. A timeout is an error and does not reach here.
         self.in_flight = false;
         Ok(())
     }
@@ -694,6 +718,45 @@ impl Gpu {
         self.in_flight = false;
         self.destroy_idle();
         Ok(())
+    }
+}
+
+/// Used only by the Windows presentation check.
+#[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
+impl Gpu {
+    /// Creates a binary semaphore owned by `self`.
+    pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
+        // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the
+        // default is a binary semaphore.
+        let semaphore = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }?;
+        // SAFETY: `own` needs a new, unowned child, which `semaphore` is.
+        unsafe { self.own(Object::Semaphore(semaphore)) };
+        Ok(semaphore)
+    }
+
+    /// The instance and loader this device was created from.
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// The device's only queue. Using it needs `&mut self` for exclusive access.
+    pub fn queue(&mut self) -> vk::Queue {
+        self.queue
+    }
+
+    /// Whether no submitted work may still be pending.
+    pub fn is_idle(&self) -> bool {
+        !self.in_flight
+    }
+
+    /// Treats completion as unknown, so everything is leaked when `self` is
+    /// dropped. Use it when work outside [`Self::submit`], such as presentation,
+    /// fails in a way that leaves its state unknown.
+    pub fn mark_unknown(&mut self) {
+        self.in_flight = true;
     }
 }
 

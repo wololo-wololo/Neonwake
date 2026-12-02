@@ -16,8 +16,8 @@ const EXTENT: u32 = 64;
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 const COPY_READ: Access = (Stage::COPY, AccessFlags::TRANSFER_READ);
-const COPY_WRITE: Access = (Stage::COPY, AccessFlags::TRANSFER_WRITE);
-const HOST_READ: Access = (Stage::HOST, AccessFlags::HOST_READ);
+pub(crate) const COPY_WRITE: Access = (Stage::COPY, AccessFlags::TRANSFER_WRITE);
+pub(crate) const HOST_READ: Access = (Stage::HOST, AccessFlags::HOST_READ);
 const COLOR_WRITE: Access = (
     Stage::COLOR_ATTACHMENT_OUTPUT,
     AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -28,7 +28,7 @@ use vk::AccessFlags2 as AccessFlags;
 use vk::BufferUsageFlags as Usage;
 use vk::MemoryPropertyFlags as Memory;
 use vk::PipelineStageFlags2 as Stage;
-type Access = (Stage, AccessFlags);
+pub(crate) type Access = (Stage, AccessFlags);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Check {
@@ -470,7 +470,39 @@ fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
     Ok((image, view))
 }
 
-fn color_range() -> vk::ImageSubresourceRange {
+/// A layout transition of `image`'s only color subresource, with no queue
+/// family transfer.
+pub(crate) fn image_barrier(
+    image: vk::Image,
+    (src_stage, src_access): Access,
+    (dst_stage, dst_access): Access,
+    (old, new): (vk::ImageLayout, vk::ImageLayout),
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(color_range())
+}
+
+/// A tightly packed copy of every pixel of a color image of `extent`.
+pub(crate) fn copy_region(extent: vk::Extent2D) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(extent.into())
+}
+
+pub(crate) fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
@@ -512,19 +544,7 @@ pub(crate) unsafe fn record_draw(
     // SAFETY: the pipeline is only used below, with the attachment it requires.
     let pipeline = unsafe { triangle_pipeline(gpu, vertices.is_some()) }?;
     let (image, view) = target(gpu)?;
-    let transition = |source: Access, target: Access, old, new| {
-        [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(source.0)
-            .src_access_mask(source.1)
-            .dst_stage_mask(target.0)
-            .dst_access_mask(target.1)
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(color_range())]
-    };
+    let transition = |source, target, old, new| [image_barrier(image, source, target, (old, new))];
     let to_color = transition(
         (Stage::NONE, AccessFlags::NONE),
         COLOR_WRITE,
@@ -553,18 +573,11 @@ pub(crate) unsafe fn record_draw(
         .render_area(area())
         .layer_count(1)
         .color_attachments(&attachments);
-    let regions = [vk::BufferImageCopy::default()
-        .buffer_offset(output_offset)
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .layer_count(1),
-        )
-        .image_extent(vk::Extent3D {
-            width: EXTENT,
-            height: EXTENT,
-            depth: 1,
-        })];
+    let regions = [copy_region(vk::Extent2D {
+        width: EXTENT,
+        height: EXTENT,
+    })
+    .buffer_offset(output_offset)];
 
     let device = gpu.device();
     // SAFETY: every command needs a recording command buffer whose queue family
@@ -708,7 +721,7 @@ unsafe fn run(
 ) -> Result<Vec<u8>, Error> {
     let messages = context.messages();
     // SAFETY: this function's preconditions include those of `Gpu::new`.
-    let mut gpu = unsafe { Gpu::new(context, physical, family) }?;
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
     // SAFETY: expected output is never empty, so `size` is not zero, and the
     // usage is one transfer flag.
     let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;
@@ -740,7 +753,7 @@ unsafe fn run(
     // every barrier when `probe` is `None`, as it is here, and submission makes the
     // earlier host write visible. `gpu` owns every object used, and this is its
     // first submission.
-    unsafe { gpu.submit(commands) }?;
+    unsafe { gpu.submit(commands, &[], &[]) }?;
     // SAFETY: `readback` is an unmapped, host-visible buffer of `gpu`. The
     // completed copy wrote all `size` bytes, the last barrier made them
     // available to the host, and nothing is pending.
@@ -749,7 +762,7 @@ unsafe fn run(
 
 /// Fails unless the device at `index` and the device count match `expected`.
 /// Checking each index once compares the whole list in linear time.
-fn same_device(
+pub(crate) fn same_device(
     expected: &[Profile],
     index: usize,
     count: usize,
@@ -768,7 +781,7 @@ fn check_device(
     check: Check,
     probe: Option<Probe>,
 ) -> Result<CheckResult, Error> {
-    let context = Context::new(true)?;
+    let context = Context::new(true, false)?;
     let devices = context.devices()?;
     let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
     let messages = context.messages();
@@ -815,7 +828,10 @@ fn check_all(
 
 /// Proves on every supported device that validation reports each known hazard.
 /// External settings can turn validation off, which would look like a clean run.
-fn prove_validation(expected: &[Profile], results: &mut Vec<CheckResult>) -> Result<(), Error> {
+pub(crate) fn prove_validation(
+    expected: &[Profile],
+    results: &mut Vec<CheckResult>,
+) -> Result<(), Error> {
     for probe in Probe::ALL {
         let mut probes = Vec::new();
         let setup = check_all(expected, probe.check(), Some(probe), &mut probes);

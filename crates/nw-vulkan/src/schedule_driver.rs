@@ -61,7 +61,7 @@ impl Vulkan {
         self.messages.snapshot()
     }
     pub fn new(index: usize) -> Result<Self, Error> {
-        let context = Context::new(true)?;
+        let context = Context::new(true, false)?;
         let devices = context.devices()?;
         let &physical = devices.get(index).ok_or(Error::Invalid)?;
         // SAFETY: physical was enumerated from this live instance.
@@ -83,7 +83,7 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: profile checks every enabled feature; family supports graphics
         // and compute and belongs to the physical device from this context.
-        let gpu = unsafe { Gpu::new(context, physical, family) }?;
+        let gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
         Ok(Self {
             gpu,
             next_batch: 1,
