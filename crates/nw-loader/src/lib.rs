@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod container;
+mod dynamic_checks;
 
 use std::{fmt, ops::Range};
 

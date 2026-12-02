@@ -1,5 +1,6 @@
 use super::budget::{Budget, Bytes, Reservation, charge};
 use super::*;
+use crate::dynamic_checks::walk_records;
 use std::collections::BTreeMap;
 
 pub(super) struct Reader<'v, 'a> {
@@ -172,25 +173,13 @@ fn repeated(tag: u64) -> bool {
 }
 pub(super) fn tags(bytes: &[u8], budget: &mut Budget) -> Result<(Tags, usize), Error> {
     let mut tags = Tags::new();
-    let mut terminated = false;
     let mut count = 0;
-    for r in bytes.as_chunks::<16>().0 {
-        let tag = u64_at(r, 0);
-        let value = u64_at(r, 8);
-        if terminated {
-            if tag != 0 || value != 0 {
-                return Err(Error::Dynamic);
-            }
-            continue;
-        }
+    // The terminator is a counted, charged record.
+    walk_records(bytes, Error::Dynamic, |tag, value| {
         count += 1;
         charge(&mut budget.usage.records, 1, budget.limits.records)?;
         if tag == 0 {
-            if value != 0 {
-                return Err(Error::Dynamic);
-            }
-            terminated = true;
-            continue;
+            return Ok(());
         }
         if !named(tag)
             && !attribute(tag)
@@ -204,10 +193,8 @@ pub(super) fn tags(bytes: &[u8], budget: &mut Budget) -> Result<(Tags, usize), E
             return Err(Error::Dynamic);
         }
         values.push(value);
-    }
-    if !terminated {
-        return Err(Error::Dynamic);
-    }
+        Ok(())
+    })?;
     // Two encodings of one namespace group cannot silently override each other.
     for (old, new) in [
         (0x6100_0009, 0x6100_0041),

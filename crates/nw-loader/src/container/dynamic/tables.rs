@@ -1,5 +1,6 @@
 use super::budget::charge;
 use super::{read::*, *};
+use crate::dynamic_checks::{hash_words_valid, sort_disjoint_words};
 
 fn admit_symbols(r: &mut Reader<'_, '_>, count: u64) -> Result<u64, Error> {
     if count == 0 {
@@ -63,12 +64,7 @@ pub(super) fn symbols(
             return Err(Error::Symbols);
         }
         let hash = r.va(address, size)?;
-        if hash[8..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|b| u64::from(u32_at(b, 0)) >= count)
-        {
+        if !hash_words_valid(&hash[8..], count) {
             return Err(Error::Symbols);
         }
         count
@@ -208,11 +204,7 @@ pub(super) fn relocations(
             });
         }
     }
-    targets.sort_unstable();
-    if targets
-        .windows(2)
-        .any(|p| p[0].checked_add(8).is_none_or(|end| end > p[1]))
-    {
+    if !sort_disjoint_words(&mut targets, |&t| t) {
         return Err(Error::Relocations);
     }
     Ok(result)
