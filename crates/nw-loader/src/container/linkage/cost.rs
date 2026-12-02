@@ -1,6 +1,6 @@
 //! Fallible allocation and comparison work. Reuse the inspector's lifetime ledger.
 use super::{Error, Limits, Usage};
-use crate::container::dynamic::budget::{Budget, InspectionLimits, Reservation};
+use crate::container::dynamic::budget::{self, Budget, InspectionLimits, Reservation};
 use std::{
     cmp::Ordering,
     ops::{Deref, DerefMut, Range},
@@ -38,12 +38,7 @@ impl Work {
     }
 }
 pub(super) fn charge(used: &mut usize, n: usize, limit: usize) -> Result<(), Error> {
-    let total = used.checked_add(n).ok_or(Error::Limit)?;
-    if total > limit {
-        return Err(Error::Limit);
-    }
-    *used = total;
-    Ok(())
+    budget::charge(used, n, limit).map_err(|_| Error::Limit)
 }
 pub(super) struct Owned<T> {
     data: Vec<T>,
@@ -52,8 +47,7 @@ pub(super) struct Owned<T> {
 }
 impl<T> Owned<T> {
     pub fn new(n: usize, w: &mut Work) -> Result<Self, Error> {
-        let bytes = n.checked_mul(size_of::<T>()).ok_or(Error::Limit)?;
-        let reservation = w.budget.reserve(bytes).map_err(|_| Error::Limit)?;
+        let reservation = w.budget.reserve_items::<T>(n).map_err(|_| Error::Limit)?;
         let mut data = Vec::new();
         data.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
         // Account requested capacities, not allocator overhead/RSS. No later growth.
