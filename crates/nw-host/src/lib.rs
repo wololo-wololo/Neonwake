@@ -124,8 +124,9 @@ impl Backing {
             protection: Protection::ReadWrite,
             closed: false,
         };
-        // `platform::map` already allows reads and writes. Setting that again
-        // would make the OS go through every page.
+        // `platform::map` guarantees a readable and writable mapping, which
+        // the `protection` invariant needs. Setting that again would make the
+        // OS go through every page.
         if protection != Protection::ReadWrite {
             view.protect(protection)?;
         }
@@ -163,7 +164,8 @@ pub struct View {
 }
 
 // SAFETY: moving a view does not move its allocation; all alias access uses the
-// shared backing lock, and protection changes require exclusive access to View.
+// lock that every view of the backing shares, and protection changes require
+// exclusive access to View.
 unsafe impl Send for View {}
 // SAFETY: shared methods use the backing lock for raw memory access. Across
 // every alias, only reads can overlap, and they don't conflict.

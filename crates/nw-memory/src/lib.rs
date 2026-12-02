@@ -195,7 +195,8 @@ impl Backing {
     ///
     /// Anything else that can end a wait wakes every thread.
     /// After a write, readers can only be waiting for that writer. After a
-    /// read, only writers can be waiting for this backing.
+    /// read, only writers can be waiting for this backing, apart from readers
+    /// that were already woken and haven't run yet.
     fn wake_next(&self, a: &mut Access) {
         // Whoever holds the backing wakes the next thread when it's released.
         let reader = a.waiting_readers != 0 && !a.writer;
