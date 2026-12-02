@@ -21,27 +21,6 @@ pub enum Domain {
     /// Virtual counter derived from monotonic time at `tsc_frequency()`.
     Tsc,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unit {
-    Nanoseconds,
-    Ticks,
-}
-impl Domain {
-    pub const ALL: [Self; 6] = [
-        Self::Monotonic,
-        Self::ProcessElapsed,
-        Self::Wall,
-        Self::ThreadCpu,
-        Self::ProcessCpu,
-        Self::Tsc,
-    ];
-    pub fn unit(self) -> Unit {
-        match self {
-            Self::Tsc => Unit::Ticks,
-            _ => Unit::Nanoseconds,
-        }
-    }
-}
 
 /// One coherent guest clock. Reads take `&self`; only the bootstrap marks
 /// process start and sets the wall offset, through `&mut self`.
@@ -98,11 +77,6 @@ impl GuestClock {
             Domain::Tsc => ns_to_ticks(mono, self.tsc_hz),
         }
     }
-    /// A monotonic deadline; overflow is rejected, never saturated. An infinite
-    /// guest timeout must be passed to the kernel wait as `None` instead.
-    pub fn deadline_after(&self, timeout: Duration) -> Result<Duration, Error> {
-        self.services.deadline_after(timeout)
-    }
     /// Converts an absolute wall time to a monotonic deadline once, at wait start.
     /// A wall time already passed is the current instant, an expired deadline.
     /// Later `set_wall` calls do not move the returned deadline.
@@ -128,13 +102,6 @@ pub fn ticks_to_ns(ticks: u64, hz: NonZeroU64) -> Result<u64, Error> {
     u64::try_from(u128::from(ticks) * NANOS_PER_SECOND / u128::from(hz.get()))
         .map_err(|_| Error::Overflow)
 }
-pub fn us_to_ns(us: u64) -> Result<u64, Error> {
-    us.checked_mul(1_000).ok_or(Error::Overflow)
-}
-/// Floor conversion, which cannot overflow.
-pub fn ns_to_us(ns: u64) -> u64 {
-    ns / 1_000
-}
 
 #[cfg(test)]
 mod tests {
@@ -148,36 +115,24 @@ mod tests {
     }
 
     #[test]
-    fn domain_table_units_and_unset_or_unsupported_domains() {
+    fn domain_table_and_unset_or_unsupported_domains() {
         let k = Kernel::new(true);
         let mut c = clock(&k);
         k.services().advance(Duration::from_nanos(1_500)).unwrap();
-        let expected: [(Domain, Unit, Result<u64, Error>); 6] = [
-            (Domain::Monotonic, Unit::Nanoseconds, Ok(1_500)),
-            (
-                Domain::ProcessElapsed,
-                Unit::Nanoseconds,
-                Err(Error::NotStarted),
-            ),
-            (Domain::Wall, Unit::Nanoseconds, Err(Error::NotStarted)),
-            (
-                Domain::ThreadCpu,
-                Unit::Nanoseconds,
-                Err(Error::UnsupportedService),
-            ),
-            (
-                Domain::ProcessCpu,
-                Unit::Nanoseconds,
-                Err(Error::UnsupportedService),
-            ),
-            (Domain::Tsc, Unit::Ticks, Ok(2_400)),
-        ];
-        assert_eq!(Domain::ALL.len(), expected.len());
-        for ((domain, unit, value), listed) in expected.into_iter().zip(Domain::ALL) {
-            assert_eq!(domain, listed);
-            assert_eq!(domain.unit(), unit, "{domain:?}");
+        // Nanoseconds for every domain except Tsc, which is in ticks.
+        for (domain, value) in [
+            (Domain::Monotonic, Ok(1_500)),
+            (Domain::ProcessElapsed, Err(Error::NotStarted)),
+            (Domain::Wall, Err(Error::NotStarted)),
+            (Domain::ThreadCpu, Err(Error::UnsupportedService)),
+            (Domain::ProcessCpu, Err(Error::UnsupportedService)),
+            (Domain::Tsc, Ok(2_400)),
+        ] {
             assert_eq!(c.read(domain), value, "{domain:?}");
         }
+        // No wall origin means no wall deadline, never an implied zero offset.
+        assert_eq!(c.wall_deadline(1_500), Err(Error::NotStarted));
+        assert_eq!(c.wall_deadline(u64::MAX), Err(Error::NotStarted));
         // Pre-execution work is excluded from process elapsed time.
         c.mark_process_start().unwrap();
         assert_eq!(c.mark_process_start(), Err(Error::AlreadyExists));
@@ -208,6 +163,11 @@ mod tests {
         let odd = NonZeroU64::new(3).unwrap();
         assert_eq!(ns_to_ticks(333_333_334, odd), Ok(1));
         assert_eq!(ns_to_ticks(333_333_333, odd), Ok(0));
+        // Inexact tick lengths floor in nanoseconds too.
+        assert_eq!(ticks_to_ns(1, odd), Ok(333_333_333));
+        assert_eq!(ticks_to_ns(2, odd), Ok(666_666_666));
+        assert_eq!(ticks_to_ns(4, odd), Ok(1_333_333_333));
+        assert_eq!(ticks_to_ns(1, NonZeroU64::new(7).unwrap()), Ok(142_857_142));
         for ns in [0, 1, 999, 1_000_000_007, u64::MAX / 2] {
             let ticks = ns_to_ticks(ns, odd).unwrap();
             assert!(ticks_to_ns(ticks, odd).unwrap() <= ns);
@@ -230,16 +190,12 @@ mod tests {
             Err(Error::Overflow)
         );
         assert_eq!(ticks_to_ns(u64::MAX, max), Ok(1_000_000_000));
-        assert_eq!(us_to_ns(u64::MAX / 1_000), Ok(u64::MAX / 1_000 * 1_000));
-        assert_eq!(us_to_ns(u64::MAX / 1_000 + 1), Err(Error::Overflow));
-        assert_eq!(ns_to_us(1_999), 1);
         let k = Kernel::new(true);
         let mut c = clock(&k);
         k.services()
             .advance(Duration::from_nanos(u64::MAX))
             .unwrap();
         assert_eq!(c.read(Domain::Monotonic), Ok(u64::MAX));
-        assert_eq!(c.deadline_after(Duration::MAX), Err(Error::Overflow));
         assert_eq!(c.read(Domain::Tsc), Err(Error::Overflow));
         c.set_wall(u64::MAX).unwrap();
         assert_eq!(
@@ -263,14 +219,14 @@ mod tests {
         let s = k.services();
         let mut c = clock(&k);
         c.set_wall(10 * 3_600 * 1_000_000_000).unwrap();
-        let deadline = c.deadline_after(SECOND).unwrap();
+        let deadline = s.deadline_after(SECOND).unwrap();
         let wall_deadline = c.wall_deadline(c.read(Domain::Wall).unwrap() + 2_000_000_000);
         assert_eq!(wall_deadline, Ok(2 * SECOND));
         for wall in [0, u64::MAX, 7] {
             c.set_wall(wall).unwrap();
             assert_eq!(c.read(Domain::Wall), Ok(wall));
             assert_eq!(c.read(Domain::Monotonic), Ok(0));
-            assert_eq!(c.deadline_after(SECOND), Ok(deadline));
+            assert_eq!(s.deadline_after(SECOND), Ok(deadline));
         }
         // A wall time already passed converts to an expired deadline.
         assert_eq!(c.wall_deadline(0), Ok(Duration::ZERO));
@@ -324,7 +280,10 @@ mod tests {
             c.read(Domain::Monotonic).unwrap(),
             c.read(Domain::Tsc).unwrap(),
         );
-        let deadline = c.deadline_after(Duration::from_millis(1)).unwrap();
+        let deadline = k
+            .services()
+            .deadline_after(Duration::from_millis(1))
+            .unwrap();
         k.services().sleep_until(deadline, None).unwrap();
         let b = (
             c.read(Domain::Monotonic).unwrap(),
