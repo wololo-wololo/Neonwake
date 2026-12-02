@@ -14,7 +14,8 @@ fn main() {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn worker() -> Result<(), nw_exec::Error> {
-    use nw_exec::{Error, FaultHandler, Runtime, audit, fixture as f};
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_host::fault::FaultHandler;
     use nw_memory::{ByteRange, GuestVa, MemoryStats, Protection};
     use std::{
         sync::{
@@ -23,7 +24,7 @@ fn worker() -> Result<(), nw_exec::Error> {
         },
         time::{Duration, Instant},
     };
-    let handler = FaultHandler::install()?;
+    let handler = FaultHandler::install().map_err(|_| Error::Host)?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
@@ -248,7 +249,7 @@ fn worker() -> Result<(), nw_exec::Error> {
     if memory.stats()? != MemoryStats::default() {
         return Err(Error::Host);
     }
-    handler.close()?;
+    handler.close().map_err(|_| Error::Host)?;
     println!(
         "suite passed rounds={rounds} return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0"
     );

@@ -21,13 +21,15 @@ console formats and target boot are explicitly separate. No game input is needed
   bounded-stack worker threads instead of switching RSP behind the Windows TEB.
 - [VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect):
   code starts RW, transitions to RX and flushes the instruction cache. Never RWX.
+  `nw-host::exec::Code` owns this memory; `nw-exec` only decides what runs in it.
 - [Rust FFI](https://doc.rust-lang.org/nomicon/ffi.html): catch Rust panics inside
   each import boundary; never unwind through generated guest frames. Native faults
   terminate a disposable worker process and become stable parent-side diagnostics.
 - [Vectored handlers](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler):
   install/uninstall explicitly; the handler must not allocate, lock, log or invoke
   Vulkan. Fatal exception categories travel via the process exit status, without
-  resuming a potentially corrupted native stack.
+  resuming a potentially corrupted native stack. The handler is
+  `nw-host::fault::FaultHandler`; only the `nw-exec-probe` worker installs it.
 
 ## Bounded execution profile
 

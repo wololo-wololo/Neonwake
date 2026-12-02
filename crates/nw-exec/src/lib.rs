@@ -6,10 +6,6 @@ pub mod fixture;
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
-// Only for the `nw-exec-probe` worker binary; not part of the library API.
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[doc(hidden)]
-pub use native::FaultHandler;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
 

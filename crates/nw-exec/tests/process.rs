@@ -45,7 +45,7 @@ fn actual_native_faults_have_stable_categories_and_do_not_escape_worker() {
             let output = run(mode, "1");
             assert_eq!(
                 output.status.code().unwrap() as u32,
-                0xe0170000 | category,
+                nw_host::fault::FATAL_EXIT_BASE | category,
                 "{mode}"
             );
             assert!(output.stdout.is_empty());

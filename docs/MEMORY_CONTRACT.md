@@ -117,13 +117,14 @@ locks all aliases for the callback. A returned pointer must not be used afterwar
 native workers must stop before callback return. The future loader needs its own
 validated mapping/pinning adapter before exposing native guest execution.
 
-The preallocated single-slot fault mailbox uses only target-supported atomics. It
-never allocates, formats, locks, waits or calls the kernel in record(). Nested/full
-recording sets a sticky overflow flag; overflow invalidates recovery. The ordinary
-runtime drains the record and uses validate_fault to recheck address and generation.
-Old records cannot select a replacement mapping. This is transport, not an installed
-handler or permission to resume an unchanged faulting instruction. Context parking,
-resume/retry rules and live OS handlers belong to #17.
+Native faults are fatal. `nw-host::fault` installs the only OS handler, for disposable
+Windows worker processes: it ends the process with a fixed exit code per fault kind and
+never allocates, formats, locks, waits or resumes. #17 chose this over recovery, so the
+single-slot fault mailbox that #18 prepared for a recovering handler was removed
+instead of keeping a second, unused fault path. `validate_fault` still rechecks an
+address and generation. A future recovering handler needs its own transport, context
+parking and resume/retry rules; resuming an unchanged faulting instruction stays
+forbidden.
 
 Fatal process OOM during Rust bookkeeping is not represented as a recoverable host
 allocation error. Explicit backing allocation failures are recoverable and tested.

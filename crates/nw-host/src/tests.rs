@@ -162,3 +162,38 @@ fn reads_share_a_backing_but_other_access_is_exclusive() {
         thread.join().unwrap();
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn executable_code_is_read_execute_and_construction_failures_release_it() {
+    use crate::exec::Code;
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, VirtualQuery,
+    };
+    assert!(Code::new(&[]).is_err());
+    for point in ["code_allocate", "code_after_allocate", "code_protect"] {
+        FAIL.set(point);
+        assert!(Code::new(&[0xc3]).is_err());
+        assert_eq!(LIVE.get(), (0, 0));
+    }
+    FAIL.set("");
+    let code = Code::new(&[0xc3]).unwrap();
+    assert_eq!(LIVE.get(), (1, 0));
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery only reads OS state about the address and writes
+    // `info`, which is a live, correctly sized output buffer.
+    let queried = unsafe {
+        VirtualQuery(
+            code.address() as *const _,
+            &mut info,
+            std::mem::size_of_val(&info),
+        )
+    };
+    assert_ne!(queried, 0);
+    assert_eq!(info.Protect, PAGE_EXECUTE_READ);
+    // A reported close failure still releases the owner exactly once.
+    FAIL.set("code_close");
+    assert!(code.close().is_err());
+    assert_eq!(LIVE.get(), (0, 0));
+    FAIL.set("");
+}

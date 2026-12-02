@@ -48,7 +48,8 @@ impl Runtime {
                     .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
             }
             // Establishes the `code` invariant: the translation is now patched.
-            code.insert(address, native::Code::new(&translation.bytes)?);
+            let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
+            code.insert(address, native);
         }
         let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
         Ok(Self {

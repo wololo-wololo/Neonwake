@@ -48,9 +48,9 @@ dependencies = [
 name = "nw-exec"
 version = "0.1.0"
 dependencies = [
+ "nw-host",
  "nw-loader",
  "nw-memory",
- "windows-sys",
 ]
 
 [[package]]
