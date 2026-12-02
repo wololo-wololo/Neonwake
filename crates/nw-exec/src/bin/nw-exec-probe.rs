@@ -127,6 +127,14 @@ fn worker() -> Result<(), nw_exec::Error> {
     check(u64::from_le_bytes(visible), 0x12345678)?;
     check(run(0, [4, 0x400000, 0, 0, 0, 0], 0)?, 0x12345678)?;
     check(run(0, [7, 0, 0, 0, 0, 0], 99)?, 0)?;
+    // The TLS service reads only TP-64..=TP-8, the 64-byte block below TP.
+    check(run(0, [8, -64i64 as u64, 0, 0, 0, 0], 99)?, 99)?;
+    check(run(0, [8, -8i64 as u64, 0, 0, 0, 0], 99)?, 0)?;
+    for offset in [-72i64, -65, -7, 0] {
+        if run(0, [8, offset as u64, 0, 0, 0, 0], 99) != Err(Error::Range) {
+            return Err(Error::Host);
+        }
+    }
     if run(0, [5, 0, 0, 0, 0, 0], 0) != Err(Error::ImportPanic) {
         return Err(Error::Host);
     }

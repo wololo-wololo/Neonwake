@@ -401,6 +401,30 @@ fn process_limits_overlap_and_late_failure_do_not_mutate_existing_memory() {
 }
 
 #[test]
+fn modules_may_touch_but_not_share_a_single_byte() {
+    let mut second = fixture(1);
+    put16(&mut second, 16, 3);
+    for (extra, overlaps) in [(0, false), (1, true)] {
+        // The first module's only segment ends `extra` bytes past the second's start.
+        let mut first = fixture(1);
+        put64(&mut first, ph(0) + 40, 4096 + extra);
+        let result = load_program(
+            vec![
+                Image::parse(&first).unwrap(),
+                Image::parse_relocatable(&second, 4096).unwrap(),
+            ],
+            Backend::Model,
+            BUDGET,
+        );
+        if overlaps {
+            assert!(matches!(result, Err(Error::OverlappingModules)));
+        } else {
+            assert_eq!(result.unwrap().modules()[1].entry(), GuestVa(TEXT + 4096));
+        }
+    }
+}
+
+#[test]
 fn increasing_relocation_counts_have_exact_words_versions_and_storage() {
     for count in [16, 256, 4096] {
         let relocs: Vec<_> = (0..count).map(|i| (8, 0, i as i64 - 100)).collect();
