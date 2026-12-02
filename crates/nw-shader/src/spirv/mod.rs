@@ -5,7 +5,8 @@
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
 //! be the guest wave (see [`Interface`]). The supported subset is integer and
-//! boolean arithmetic, the f32 operations Vulkan computes exactly, lane masks,
+//! boolean arithmetic, exact f32 operations (including integer software
+//! add/subtract/multiply), lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
 //! stores, LDS and its integer atomics, barriers and scalar loads. Anything
 //! else is rejected with [`Error::Unsupported`].
@@ -33,6 +34,7 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod soft_float;
 mod words;
 
 use crate::cfg::dom;
@@ -141,9 +143,8 @@ pub struct Interface {
     /// make it exact: round to nearest even, and signed zeros, infinities and
     /// NaNs preserved.
     pub float32: bool,
-    /// The module also declares f32 denormals preserved, which its
-    /// additions, subtractions and multiplications need. Its other f32
-    /// operations decide denormals on the bits, needing no device mode.
+    /// Whether the module needs the optional f32 denormal-preservation mode.
+    /// Currently false: arithmetic and denormal decisions use integer bits.
     pub denorm_preserve32: bool,
     /// Words of the flattened resource table
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
@@ -223,6 +224,32 @@ pub fn emit_compute(
     }
     // The emitter assumes well-formed SSA and operand types, so a function
     // built or edited outside the translator is checked before lowering.
+    // Check supported operand shapes first: the SSA type verifier assumes
+    // the required operands exist when it inspects them.
+    for (index, data) in function.values.iter().enumerate() {
+        if data.block.is_none() {
+            continue;
+        }
+        let args = data
+            .args
+            .iter()
+            .map(|a| {
+                function
+                    .values
+                    .get(a.index())
+                    .map(|value| value.ty)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("value {index} has an out-of-range operand"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !types_supported(data.op, data.ty, &args) {
+            return Err(Error::Unsupported {
+                value: index as u32,
+                op: data.op.name(),
+            });
+        }
+    }
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
@@ -1175,9 +1202,6 @@ impl<'f> Emitter<'f> {
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
             Op::Select => Some(op::SELECT),
-            Op::FAdd => Some(op::F_ADD),
-            Op::FSub => Some(op::F_SUB),
-            Op::FMul => Some(op::F_MUL),
             Op::FToS => Some(op::CONVERT_F_TO_S),
             Op::FToU => Some(op::CONVERT_F_TO_U),
             Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
@@ -1188,22 +1212,13 @@ impl<'f> Emitter<'f> {
         let type_id = self.ty(t)?;
         if let Some(opcode) = simple {
             self.emit_to(opcode, type_id, id, &args);
-            if matches!(data.op, Op::FAdd | Op::FSub | Op::FMul) {
-                // Vulkan's DenormPreserve covers these: without it a device
-                // may flush a denormal operand or result.
-                self.capabilities.insert(capability::DENORM_PRESERVE);
-                self.interface.denorm_preserve32 = true;
-                // Vulkan may otherwise rearrange or fuse float arithmetic.
-                inst(
-                    &mut self.decorations,
-                    op::DECORATE,
-                    &[id, decoration::NO_CONTRACTION],
-                );
-            }
             return Ok(());
         }
         let bits32 = |x: Type| x == Type::U32;
         match data.op {
+            Op::FAdd | Op::FSub | Op::FMul => {
+                self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
                 self.emit_to(op::BITCAST, type_id, id, &args)
@@ -1295,8 +1310,8 @@ impl<'f> Emitter<'f> {
                     rounded,
                     &[self.glsl, instruction, args[0]],
                 );
-                // DenormPreserve doesn't cover these instructions, so a device
-                // may flush a denormal input: its sign decides the result.
+                // Without optional denormal controls a device may flush the
+                // input. Handle denormals on the bits: their sign decides it.
                 let bits = self.emit(op::BITCAST, Type::U32, &args)?;
                 let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
                 let below = self.iop_imm(op::I_SUB, magnitude, 1)?;
@@ -1320,8 +1335,8 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::BITCAST, type_id, id, &[bits]);
             }
             Op::FMin | Op::FMax => self.float_min_max(id, data.op == Op::FMax, args[0], args[1])?,
-            // On the bits: Vulkan's DenormPreserve doesn't cover comparisons,
-            // so a device could flush a denormal operand and compare it as 0.
+            // On the bits so comparisons need no optional denormal controls:
+            // without those a device could compare a denormal operand as 0.
             Op::FCmp(p) => {
                 let r = self.float_compare(p, args[0], args[1])?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[r]);
@@ -2528,15 +2543,15 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         | Op::IMul
         | Op::UDiv
         | Op::UMod
-        | Op::INeg
         | Op::SMin
         | Op::SMax
         | Op::UMin
         | Op::UMax
         | Op::UMulHi
-        | Op::SMulHi
-        | Op::BitReverse => scalar_int(t) && all_t(a),
-        Op::And | Op::Or | Op::Xor | Op::Not => (scalar_int(t) || t.is_bool()) && all_t(a),
+        | Op::SMulHi => a.len() == 2 && scalar_int(t) && all_t(a),
+        Op::INeg | Op::BitReverse => a.len() == 1 && scalar_int(t) && all_t(a),
+        Op::And | Op::Or | Op::Xor => a.len() == 2 && (scalar_int(t) || t.is_bool()) && all_t(a),
+        Op::Not => a.len() == 1 && (scalar_int(t) || t.is_bool()) && all_t(a),
         Op::Shl | Op::LShr | Op::AShr => {
             matches!(a, [x, amount] if *x == t && scalar_int(*amount)) && scalar_int(t)
         }
@@ -2566,6 +2581,7 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::BitFieldUExtract | Op::BitFieldSExtract => t == Type::U32 && a == [Type::U32; 3],
         Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
+        Op::LaneId => t == Type::U32 && a.is_empty(),
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],

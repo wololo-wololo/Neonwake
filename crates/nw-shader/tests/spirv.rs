@@ -400,6 +400,138 @@ fn module_size_grows_linearly_with_the_program() {
     assert!(first >= 1000, "{words:?}");
 }
 
+/// Software arithmetic has a fixed instruction cost per SSA operation, with
+/// no native f32 arithmetic or optional denormal mode. Runs in ordinary CI.
+#[test]
+fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
+    let (_, plan) = compile(&[S_ENDPGM], 32);
+    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+        let sizes: Vec<_> = [1, 10, 100]
+            .into_iter()
+            .map(|n| {
+                let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+                let block = function.new_block();
+                function.order.push(block);
+                let a = function.const_f32(1.0);
+                let b = function.const_f32(f32::from_bits(1));
+                let mut value = a;
+                for _ in 0..n {
+                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                }
+                function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+                let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
+                assert!(!module.interface().denorm_preserve32);
+                assert_eq!(module.interface().int64, operation == Op::FMul);
+                let words = module.words();
+                let mut at = 5;
+                while at < words.len() {
+                    let opcode = words[at] & 0xFFFF;
+                    assert!(!matches!(opcode, 129 | 131 | 133));
+                    assert!(!(opcode == 17 && words[at + 1] == 4464));
+                    at += (words[at] >> 16) as usize;
+                }
+                words.len()
+            })
+            .collect();
+        assert_eq!(
+            sizes[2] - sizes[1],
+            10 * (sizes[1] - sizes[0]),
+            "{operation:?}: {sizes:?}"
+        );
+        eprintln!("{operation:?}: {sizes:?} SPIR-V words for 1, 10, 100 operations");
+    }
+}
+
+#[test]
+fn lane_reads_require_shuffle_without_dynamic_broadcast() {
+    for wave in [32, 64] {
+        let program = int_programs::lane_mask(wave);
+        let (function, _) = compile(&program.code, wave);
+        assert!(
+            function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::ReadLane)
+        );
+        assert!(
+            !function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::Shuffle)
+        );
+        let module = lower(&program.code, wave, 0).unwrap();
+        assert!(module.interface().shuffle);
+        let mut at = 5;
+        let mut shuffles = 0;
+        while at < module.words().len() {
+            let header = module.words()[at];
+            let opcode = header & 0xFFFF;
+            assert_ne!(
+                opcode, 337,
+                "broadcast requires an unenabled device feature"
+            );
+            shuffles += usize::from(opcode == 345);
+            at += (header >> 16) as usize;
+        }
+        assert!(shuffles > 0);
+    }
+}
+
+#[test]
+fn lane_id_requires_the_builtin_u32_type() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for ty in [Type::U64, Type::F32, Type::U32X2, Type::BOOL, Type::U32] {
+        let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+        let block = function.new_block();
+        function.entry = block;
+        function.order.push(block);
+        function.append(block, Op::LaneId, ty, vec![]);
+        function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+        let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
+        if ty == Type::U32 {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                "{ty:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arithmetic_operand_counts_are_checked_before_ssa_verification() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for (op, required) in [
+        (Op::INeg, 1),
+        (Op::Not, 1),
+        (Op::BitReverse, 1),
+        (Op::IAdd, 2),
+        (Op::UDiv, 2),
+        (Op::And, 2),
+        (Op::Shl, 2),
+    ] {
+        for count in 0..=3 {
+            let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+            let block = function.new_block();
+            function.entry = block;
+            function.order.push(block);
+            let operand = function.const_u32(1);
+            function.append(block, op, Type::U32, vec![operand; count]);
+            function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+            let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
+            if count == required {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                    "{op:?} with {count} operands: {result:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Values the interpreter reads differently from SPIR-V, or that need device
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
@@ -506,8 +638,7 @@ fn scalar_loads_from_device_addresses_are_rejected() {
 }
 
 /// Float programs declare the float controls that make f32 exact, and
-/// validate: denormal preservation only with additions, subtractions or
-/// multiplications, the operations it covers. The interpreter runs each on
+/// validate: integer arithmetic needs no denormal preservation. The interpreter runs each on
 /// the edge-case inputs.
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
@@ -536,27 +667,29 @@ fn float_programs_declare_their_controls_and_validate() {
             for mode in [4461, 4462] {
                 assert!(declares(mode), "{name}: mode {mode}");
             }
-            // Every OpFAdd, OpFSub and OpFMul is decorated NoContraction.
+            // Arithmetic is entirely integer: native floating operations would
+            // silently reintroduce a dependency on optional denormal controls.
             let mut at = 5;
-            let (mut arithmetic, mut exact) = (Vec::new(), Vec::new());
+            let mut arithmetic = Vec::new();
             while at < words.len() {
                 let w = &words[at..at + (words[at] >> 16) as usize];
                 match w[0] & 0xFFFF {
                     129 | 131 | 133 => arithmetic.push(w[2]),
-                    71 if w[2] == 42 => exact.push(w[1]),
                     _ => {}
                 }
                 at += w.len();
             }
             assert!(
-                arithmetic.iter().all(|id| exact.contains(id)),
-                "{name}: {arithmetic:?} not all in {exact:?}"
+                arithmetic.is_empty(),
+                "{name}: native arithmetic {arithmetic:?}"
             );
-            let preserves = !arithmetic.is_empty();
-            assert_eq!(declares(4459), preserves, "{name}: DenormPreserve");
-            assert_eq!(module.interface().denorm_preserve32, preserves, "{name}");
+            assert!(!declares(4459), "{name}: DenormPreserve");
+            assert!(!module.interface().denorm_preserve32, "{name}");
             // OpCapability DenormPreserve
-            assert_eq!(words.contains(&4464), preserves, "{name}: capability");
+            assert!(
+                !words.windows(2).any(|w| w == [(2 << 16) | 17, 4464]),
+                "{name}: capability"
+            );
             validate(&format!("{name}-wave{wave}"), &module);
         }
     }

@@ -54,11 +54,8 @@ pub mod op {
     pub const BITCAST: u16 = 124;
     pub const S_NEGATE: u16 = 126;
     pub const I_ADD: u16 = 128;
-    pub const F_ADD: u16 = 129;
     pub const I_SUB: u16 = 130;
-    pub const F_SUB: u16 = 131;
     pub const I_MUL: u16 = 132;
-    pub const F_MUL: u16 = 133;
     pub const U_DIV: u16 = 134;
     pub const U_MOD: u16 = 137;
     pub const I_ADD_CARRY: u16 = 149;
@@ -135,7 +132,6 @@ pub mod capability {
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
-    pub const DENORM_PRESERVE: u32 = 4464;
     pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     pub const ROUNDING_MODE_RTE: u32 = 4467;
 }
@@ -148,7 +144,6 @@ pub mod decoration {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
-    pub const NO_CONTRACTION: u32 = 42;
 }
 
 pub mod builtin {

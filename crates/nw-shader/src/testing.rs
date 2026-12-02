@@ -1837,9 +1837,60 @@ pub mod float_programs {
             .collect()
     }
 
+    /// Boundary and deterministic random pairs for the portable arithmetic
+    /// oracle. Every edge meets every other edge; every finite exponent meets
+    /// nearby binades and rounding distances, with cancellation and low-bit
+    /// variations. Random words cover the full binary32 encoding space.
+    pub fn arithmetic_inputs() -> Vec<u32> {
+        let mut pairs = Vec::new();
+        // Multiply halfway cases (both parities), just above/below underflow
+        // ties, a rounded-up smallest normal and overflow at the top binade.
+        for pair in [
+            [0x3F80_0001, 0x3FC0_0000],
+            [0x3F80_0003, 0x3FC0_0000],
+            [1, 0x3F00_0000],
+            [3, 0x3F00_0000],
+            [1, 0x3F00_0001],
+            [1, 0x3EFF_FFFF],
+            [0x0080_0000, 0x3F7F_FFFF],
+            [0x0080_0001, 0x3F7F_FFFE],
+            [0x7F7F_FFFF, 0x3F80_0001],
+        ] {
+            for sign in [0, 0x8000_0000] {
+                pairs.extend([pair[0] ^ sign, pair[1]]);
+                pairs.extend([pair[1], pair[0] ^ sign]);
+            }
+        }
+        for a in EDGES {
+            for b in EDGES {
+                pairs.extend([a, b]);
+            }
+        }
+        for exp in 0u32..255 {
+            for fraction in [0, 1, 0x3F_FFFF, 0x7F_FFFE, 0x7F_FFFF] {
+                let a = (exp << 23) | fraction;
+                for distance in [0, 1, 2, 23, 24, 25, 26, 31, 32, 63, 64] {
+                    let be = exp.saturating_sub(distance);
+                    let b = (be << 23) | (fraction ^ 0x7F_FFFF);
+                    pairs.extend([a, b, a, b ^ 0x8000_0000]);
+                }
+            }
+        }
+        let mut state = 0x6A09_E667u32;
+        for _ in 0..32768 {
+            // A fixed-seed xorshift, unrelated to the arithmetic under test.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            pairs.push(state);
+        }
+        pairs
+    }
+
     /// The float modes each program runs in: the default (f32 denormals
     /// flushed by the translator, DX10 clamp) and denormals kept with IEEE
-    /// mode, where the module's denormal preservation decides results.
+    /// mode. Arithmetic preserves denormals on integer bits in either case;
+    /// explicit guest-mode operations decide whether to flush them.
     pub fn modes() -> [(&'static str, FloatMode); 2] {
         [
             ("default", FloatMode::default()),
