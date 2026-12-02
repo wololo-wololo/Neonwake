@@ -277,11 +277,13 @@ fn first_access_growth_reports_actual_allocations_and_uploads() {
             )
             .unwrap();
         let usage = s.allocation_usage();
-        assert_eq!(usage.uploaded_bytes, size as u64 + 80);
+        // Data, output and two six-word table rows.
+        assert_eq!(usage.uploaded_bytes, size as u64 + 16 + 2 * 24);
         // The read-only data group has an upload and a device buffer, the
-        // output group also a readback, and the walk adds four buffers.
+        // output group also a readback, and the walk adds the arena, the
+        // table, and the result buffer and its readback.
         assert_eq!(usage.allocations, 9);
-        assert!(usage.allocated_bytes >= 3 * size as u64 + 4 * 16 + 104);
+        assert!(usage.allocated_bytes >= 3 * size as u64 + 4 * 16 + 2 * 24 + 2 * 20);
         assert_eq!(usage.resident_bytes, None);
         println!(
             "mapped_bytes={} uploaded_bytes={} allocated_bytes={} device_local_bytes={} allocations={} resident_bytes=unavailable",

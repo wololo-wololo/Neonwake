@@ -625,7 +625,9 @@ impl<D: Driver> Core<D> {
         let (mut plan, mut ownership, bytes) =
             prepare(&self.memory, bindings, operations, available / 3)?;
         if let Some(snapshot) = snapshot {
-            plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan)?);
+            plan.table = Some(crate::residency::AddressTable::build(
+                &snapshot, &plan, bindings,
+            )?);
             ownership.table_lease = Some(snapshot);
         }
         // Upload and device representations plus the CPU snapshot of every

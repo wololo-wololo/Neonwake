@@ -94,9 +94,19 @@ The output is an exact writable eight-byte range: result then atomic counter.
 Existing scheduler bounds and version checks apply before creating Vulkan work.
 
 Readable aliases share canonical buffer windows and one immutable GPU byte arena.
-Each table row is eight little-endian u32 words: guest start low/high, exclusive
-end low/high, arena word offset, read permission, mapping generation low/high.
-Rows are sorted by guest start. No host or Vulkan address enters this table.
+Each table row is six little-endian u32 words: guest start low/high, exclusive
+end low/high, arena word offset, read permission. Rows are sorted by guest start.
+
+The table is generation-aware through the snapshot and the leases, not through
+words the GPU reads. A read lease proves its mapping, generation included, live;
+the snapshot keeps every entry, holes and protected rows included, live until
+completion; and building the table checks that each readable row has the binding
+of exactly its range, so its bytes come from that row's mapping and generation.
+Nothing in the table can go stale during the epoch, so the shader has no
+generation to compare: the rows no longer carry the two generation words, which
+nothing read. Read leases alone would not be enough: they cover only readable
+rows, so without the snapshot pin a hole or protected row could be remapped while
+the GPU still reports it as invalid. No host or Vulkan address enters this table.
 Protected mappings retain a non-readable row without uploading inaccessible bytes.
 Padding between canonical intervals has no guest translation; it cannot turn a
 hole into valid zero-filled guest memory. Mapping lengths, guest starts and backing
@@ -182,13 +192,13 @@ fixes (every group then had a readback):
 | 1,048,576 | 1,048,656 | 4,194,496 | 2,097,216 | 10 |
 
 Measured on RTX 4070 Ti SUPER / driver 621.24 after merging them; the read-only
-data group no longer has a readback:
+data group no longer has a readback, and table rows have six words, not eight:
 
 | Data input | Upload bytes, including output/table | Live allocated bytes | Device-local bytes | Allocations |
 | ---: | ---: | ---: | ---: | ---: |
-| 65,536 | 65,616 | 196,800 | 131,136 | 9 |
-| 262,144 | 262,224 | 786,624 | 524,352 | 9 |
-| 1,048,576 | 1,048,656 | 3,145,920 | 2,097,216 | 9 |
+| 65,536 | 65,600 | 196,784 | 131,136 | 9 |
+| 262,144 | 262,208 | 786,608 | 524,352 | 9 |
+| 1,048,576 | 1,048,640 | 3,145,904 | 2,097,216 | 9 |
 
 Every case reads the sentinel at the end of the allocation, matches its exact
 payload and counter=1, and retires to zero live allocations/bytes. These are size

@@ -16,11 +16,11 @@ bool load_word(uvec2 address, out uint value) {
     uint lo=0u, hi=p.rows;
     while(lo<hi) {
         uint mid=lo+(hi-lo)/2u;
-        uvec2 start=uvec2(table.data[mid*8u],table.data[mid*8u+1u]);
+        uvec2 start=uvec2(table.data[mid*6u],table.data[mid*6u+1u]);
         if (!less64(address,start)) lo=mid+1u; else hi=mid;
     }
     if(lo==0u) { result.data[4]=1u; return false; }
-    uint row=(lo-1u)*8u;
+    uint row=(lo-1u)*6u;
     uvec2 stop=uvec2(table.data[row+2u],table.data[row+3u]);
     if(less64(stop,end)) { result.data[4]=1u; return false; }
     if(table.data[row+5u]==0u) { result.data[4]=2u; return false; }

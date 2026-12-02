@@ -287,7 +287,7 @@ impl Vulkan {
                                 selector,
                                 max_steps,
                                 (out.offset / 4) as u32,
-                                (table.words.len() / 8) as u32,
+                                (table.words.len() / crate::residency::ROW_WORDS) as u32,
                             ],
                             None,
                             1,
@@ -947,7 +947,7 @@ mod tests {
         use crate::schedule::Slice;
         let plan = Plan {
             table: Some(crate::residency::AddressTable {
-                words: vec![0, 0, 64, 0, 0, 1, 1, 0],
+                words: vec![0, 0, 64, 0, 0, 1],
                 arena_bytes: 64,
             }),
             inputs: vec![vec![0; 64]],

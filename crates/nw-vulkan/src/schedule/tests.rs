@@ -117,11 +117,11 @@ fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
     assert_eq!(bindings.len(), 3);
     assert_eq!(bindings[1].range, second);
     let (mut plan, _, _) = prepare(&m, &bindings, &[op], 8192).unwrap();
-    plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan).unwrap());
+    plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan, &bindings).unwrap());
     let table = plan.table.unwrap();
     assert_eq!(table.arena_bytes, 128); // adjacent aliases deduplicate the backing
     assert_eq!(table.words[4], 0);
-    assert_eq!(table.words[12], 16);
+    assert_eq!(table.words[10], 16);
     drop(snapshot);
     assert!(matches!(
         admit(
@@ -137,6 +137,58 @@ fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
         admit(&m, &[second], walk, output),
         Err(Error::GuestPermission)
     ));
+}
+
+#[test]
+fn table_rows_must_name_the_leased_mapping_and_its_whole_range() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(128, Backend::Model);
+    let id = m.allocate(128).unwrap();
+    let a = m
+        .map(
+            ByteRange::new(GuestVa(0x1000), 64).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    m.map(
+        ByteRange::new(GuestVa(0x2000), 64).unwrap(),
+        id,
+        64,
+        Protection::Read,
+    )
+    .unwrap();
+    let output = Binding {
+        mapping: a,
+        range: ByteRange::new(GuestVa(0x1000), 8).unwrap(),
+        write: true,
+    };
+    let walk = Walk {
+        root: GuestVa(0x1000),
+        selector: 0,
+        max_steps: 1,
+    };
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    // Rows in another order, or a row backed by only part of its mapping, would
+    // translate guest addresses to the wrong arena bytes.
+    let swapped = |b: &mut Vec<Binding>| b.swap(0, 1);
+    let partial = |b: &mut Vec<Binding>| {
+        b[1].range = ByteRange::new(GuestVa(0x2000), 32).unwrap();
+    };
+    for change in [&swapped as &dyn Fn(&mut Vec<Binding>), &partial] {
+        let (snapshot, mut bindings, op) = admit(&m, &[], walk, output).unwrap();
+        change(&mut bindings);
+        assert_eq!(
+            c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+            Err(Error::Invalid)
+        );
+        assert_eq!(c.driver.calls, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+    }
+    let (snapshot, bindings, op) = admit(&m, &[], walk, output).unwrap();
+    c.submit_with_snapshot(&bindings, &[op], Some(snapshot))
+        .unwrap();
 }
 
 #[test]

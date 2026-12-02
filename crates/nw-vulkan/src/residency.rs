@@ -112,8 +112,16 @@ fn check_coverage(entries: &[MappingInfo], required: &[ByteRange]) -> Result<(),
     Ok(())
 }
 
-/// Sorted, immutable table. Every row encodes start/end u64, arena word offset,
-/// readable flag and mapping generation u64 as eight little-endian u32 words.
+/// Words per table row.
+pub(crate) const ROW_WORDS: usize = 6;
+
+/// Sorted, immutable table. Every row encodes start/end u64, arena word offset
+/// and readable flag as six little-endian u32 words.
+///
+/// The table needs no generations: the snapshot it is built from pins every
+/// row, holes and protected rows included, until the batch completes, and
+/// [`Self::build`] checks that each readable row is the mapping, generation
+/// included, whose read lease supplies its bytes.
 pub(crate) struct AddressTable {
     pub words: Vec<u32>,
     pub arena_bytes: usize,
@@ -122,27 +130,43 @@ impl AddressTable {
     pub fn encoded(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
-    pub fn build(snapshot: &MappingSnapshot, plan: &Plan) -> Result<Self, Error> {
+    /// Builds the table for `plan`, whose leading `bindings` must be the
+    /// readable snapshot entries in order, each covering its whole mapping.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid` if a readable entry has no binding of exactly its range.
+    pub fn build(
+        snapshot: &MappingSnapshot,
+        plan: &Plan,
+        bindings: &[Binding],
+    ) -> Result<Self, Error> {
         let mut bases = Vec::new();
         let mut size = 0;
         for bytes in &plan.inputs {
             bases.push(size);
             size += bytes.len();
         }
-        let mut words = Vec::with_capacity(snapshot.entries().len() * 8);
+        let mut words = Vec::with_capacity(snapshot.entries().len() * ROW_WORDS);
         let mut readable = 0;
         for e in snapshot.entries() {
             let range = e.mapping.range();
             let start = range.start().0;
             let end = start + range.len();
             let offset = if e.protection != Protection::None {
+                // This is the generation check. The read lease on the binding
+                // proved its mapping, generation included, live, and the
+                // snapshot keeps every entry live, so a binding of the same
+                // range is this entry's mapping and generation.
+                if bindings.get(readable).map(|b| b.range) != Some(range) {
+                    return Err(Error::Invalid);
+                }
                 let s = plan.slices.get(readable).ok_or(Error::Invalid)?;
                 readable += 1;
                 bases[s.group] + s.offset
             } else {
                 0
             };
-            let generation = e.mapping.generation().diagnostic_value();
             words.extend([
                 start as u32,
                 (start >> 32) as u32,
@@ -150,8 +174,6 @@ impl AddressTable {
                 (end >> 32) as u32,
                 (offset / 4) as u32,
                 u32::from(e.protection != Protection::None),
-                generation as u32,
-                (generation >> 32) as u32,
             ]);
         }
         Ok(Self {
