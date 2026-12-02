@@ -82,6 +82,35 @@ failure releases earlier pins. A code cache cannot silently outlive its canonica
 source ownership. The process budget, rather than only the original image size,
 limits subsequent TLS allocations.
 
+## Why the runtime does not use nw-kernel workers
+
+`nw-kernel` already has worker spawn, a panic catch, a TLS-key registry and
+shutdown interruption. Each was checked for reuse here, and none fits yet:
+
+- **Spawn.** `Kernel::spawn` takes a `'static` task, and only a `!Send`, `!Sync`
+  `Kernel` or a worker's own context can call it. `Runtime::run` lends its code
+  cache to a scoped worker and is called from many threads at once (64 held
+  workers in the probe). Owning a `Kernel` would make `Runtime` `!Sync`, and
+  `'static` tasks would need the code cache behind an `Arc`. The kernel also
+  cannot set the 1 MiB worker stack that this boundary documents.
+- **Panic catch.** The kernel catches panics at the top of a worker. A panic must
+  not unwind through generated guest frames, so `nw-exec` must catch it at each
+  import boundary (`nw_exec_service`), below those frames.
+- **Cancellation.** A kernel `CancelHandle` lives in the kernel's state, behind
+  one mutex, and is checked in kernel waits. The runtime's caller-owned atomic
+  flag is read without a lock at every import call. Moving it into the kernel
+  would add that mutex to every import of every worker.
+- **Admission and shutdown.** The kernel does not limit how many workers run. The
+  runtime's 64-slot bitmap is that limit and also picks each worker's TLS page.
+  `run` joins its worker before it returns, so the runtime never has outstanding
+  workers for a shutdown to interrupt.
+- **TLS.** A kernel `TlsKey` names one `u64` per guest thread, set and read by
+  kernel services. The static TLS block here is the 64 bytes of guest memory
+  that translated `fs:` loads read, filled from a per-run template. They are different
+  things.
+
+If guest code later runs on kernel-managed guest threads, revisit these points.
+
 ## Supported profile and costs
 
 The public `nw-exec-probe` worker accepts named authored diagnostics, not executable
