@@ -1,7 +1,7 @@
 # Contributing to Neonwake
 
 Thank you for helping. Neonwake has one goal: to make **the target title** playable
-on Windows x86-64 PCs. Every change should move it closer to a
+on Windows x86-64 PCs. Every change must move it closer to a
 [playability gate](docs/PLAYABILITY.md), or fix something that blocks one.
 
 The rules below apply to code, docs, tests, commits, issues, pull requests, logs and
@@ -21,31 +21,42 @@ These rules always apply, and a pull request that breaks one won't be merged.
   synthetic data that you wrote yourself.
 - **Never copy proprietary code,** whether from Sony, a game, an SDK or anywhere else,
   even if you change or translate it.
-- **Keep private things private.** Use the ignored `local/`, `captures/` and
-  `reports/private/` folders for private files. Don't share local paths, user names,
-  email addresses, device IDs (such as GPU UUIDs), crash dumps or unredacted logs.
+- **Keep private things private.** Put private files in `local/`, `captures/` or
+  `reports/private/` at the repository root. Create them if needed, and Git will
+  ignore them. Don't share local paths, user names, email addresses, device IDs (such
+  as GPU UUIDs), crash dumps or unredacted logs.
 - **Only share what you're allowed to.** If you're not sure whether you can use
   something, ask in an issue first, without attaching it.
+- **If private data is pushed by mistake,** don't open a public issue that repeats it.
+  Contact a maintainer privately. Reverting it isn't enough, because it stays in the
+  Git history.
 
 ## 2. Licences and credit
 
 Neonwake is [GPL-2.0-only](LICENSE). Code that is added must be compatible with it.
 
-- **You must be allowed to contribute your code.** By contributing, you agree to
-  license it under GPL-2.0-only.
-- **Check the licence before reusing code.** GPL-2.0-only, GPL-2.0-or-later and
-  permissive licences such as MIT are generally fine. Apache-2.0 alone is not
-  compatible. Code with no licence can't be used.
+- **You must be allowed to contribute your code.** You contribute your own code
+  under GPL-2.0-only. Code you reuse keeps its own licence, which must be compatible.
+- **Check the licence before reusing code.** These are generally considered
+  compatible: GPL-2.0-only, GPL-2.0-or-later, LGPL-2.1, MIT, ISC, BSD-2-Clause and
+  BSD-3-Clause. These generally aren't: Apache-2.0 alone, GPL-3.0 and BSD-4-Clause.
+  Code offered as "MIT OR Apache-2.0" can be used under MIT, as
+  [the dependency list](docs/DEPENDENCIES.md) does. Code with no licence can't be
+  used. If you're not sure, ask in an issue.
 - **Keep existing notices.** Copied or adapted files keep their copyright and licence
   lines. Add a dated line saying they were modified for Neonwake.
-- **Credit the projects you use.** Add a line to the
-  [README's credits](README.md#license-and-credits), and put any required licence text
-  in [`LICENSES`](LICENSES).
-- **Rewording isn't rewriting.** Code based on someone else's is still theirs, even if
-  you rename, reorder, translate or reformat it. You can only drop the credit if you
-  write new code from public documentation, without the old code.
-- **Dependencies:** pin exact versions in `Cargo.lock`, and update
-  [the dependency list](docs/DEPENDENCIES.md) in the same pull request.
+- **Credit the code you reuse.** Add a project you copy or adapt code from to the
+  [README's credits](README.md#license-and-credits). Add a crate to
+  [the dependency list](docs/DEPENDENCIES.md). Put any required licence text in
+  [`LICENSES`](LICENSES).
+- **Rewording isn't rewriting.** Code based on someone else's code is still derived
+  from it, even if you rename, reorder, translate or reformat it. Keep its notices and
+  licence. If you wrote the code only from public documentation and didn't copy or
+  follow the other code, you may not need to keep its notices. You can still credit
+  the project as a reference. If you're not sure, keep the credit and ask.
+- **Dependencies:** pin each direct dependency with `=` in `Cargo.toml`, commit
+  `Cargo.lock`, and update [the dependency list](docs/DEPENDENCIES.md) in the same
+  pull request.
 
 ## 3. Code rules
 
@@ -87,16 +98,19 @@ memory or files.
   writes don't count as working.
 - **Guest input is untrusted.** It must not cause a panic, a stack overflow, a hang or
   unlimited memory use.
-- **Results must be deterministic.** Don't use environment variables or anything else
-  that can quietly change them.
+- **Results must be deterministic.** Hidden settings, such as environment variables,
+  must not silently change a result. If a setting can change a result, make it
+  explicit and record it in the output.
 - **Unsafe code** needs a `// SAFETY:` comment proving it's sound at that point. Unsafe
   functions need a `# Safety` section. Keep unsafe code in as few places as possible.
-  Crates that don't need it should forbid it.
+  Crates that don't need it should forbid it. Clippy enforces the `// SAFETY:`
+  comments.
 - **Write workarounds down,** with the condition for removing each one.
 
 ## 4. Tests and checks
 
-Run the same checks as CI before you open a pull request:
+Use the toolchain pinned in `rust-toolchain.toml`. Run the same checks as CI, which
+runs them on Windows and Linux, before you open a pull request:
 
 ```powershell
 cargo fmt --all -- --check
@@ -108,8 +122,8 @@ cargo run --locked -p neonwake -- --status
 ```
 
 - **Add tests with each change.** Each fix needs a test that fails without it.
-- **Don't add flaky tests.** Repeat tests that use threads or timing many times before
-  you submit them.
+- **Don't add flaky tests.** Run tests that use threads or timing at least 100 times
+  before you submit them.
 - **CI doesn't run GPU tests.** Run the ignored GPU tests yourself when you change GPU
   code, and say which GPU and driver you used. See the
   [development guide](docs/NEONWAKE_DEVELOPMENT.md).
@@ -123,8 +137,8 @@ cargo run --locked -p neonwake -- --status
   the Big O analysis, what you didn't test and the known limits.
 - **Base it on `main`.** If `main` changes, merge it into your branch instead of
   rebasing shared history.
-- **Never force-push** a branch that someone else may use, and never rewrite pushed
-  history.
+- **Never force-push** a branch that someone else may use. Don't rewrite pushed
+  history, except when a maintainer removes leaked private data.
 - **Every pull request needs a review** by someone other than its author before it's
   merged. Fix review findings in new commits, so that reviewers can see what changed.
 - **Merge with "Create a merge commit"**, so that every commit keeps its author.
@@ -137,7 +151,8 @@ AI tools are welcome, and every rule here still applies.
 
 - **You're responsible for the result.** Understand, test and review it before you
   submit it.
-- **Keep private data out of AI tools,** as well as out of the repository.
+- **Only give private data to AI tools that don't keep or share it,** and keep it out
+  of anything they publish.
 - **Have it reviewed independently,** by a person or an AI session that didn't write
   it. Give the reviewer the code and requirements, not your conclusions.
 - **Say that AI was used,** for example with a `Co-Authored-By` line in the commit.
@@ -146,7 +161,8 @@ AI tools are welcome, and every rule here still applies.
 
 Use the [target-title result template](.github/ISSUE_TEMPLATE/target-title-result.yaml).
 Include the exact commit, your hardware and driver, the steps, and pass, fail or
-untested for each gate. Remove anything that identifies the game or your machine.
+untested for each gate. Hardware models and driver versions are fine. Remove serial
+numbers, device UUIDs, user names, paths and anything that identifies the game.
 
 These rules don't replace the [licence](LICENSE) or legal advice. If something isn't
 covered, ask in an issue.
