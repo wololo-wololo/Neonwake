@@ -1,4 +1,6 @@
 mod common;
+#[path = "containers/ranges.rs"]
+mod ranges;
 use common::*;
 use nw_loader::{
     Image,

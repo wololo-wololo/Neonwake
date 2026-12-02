@@ -1,6 +1,6 @@
 use super::*;
 
-struct Span {
+pub(super) struct Span {
     logical: Range<usize>,
     source: Range<usize>,
 }
@@ -8,34 +8,80 @@ struct Span {
 /// Proven initialized ELF-file bytes. No guest mappings or executable storage.
 /// Logical padding is not a source for any declared program-file range.
 pub struct Payloads<'a> {
+    pub(super) source: SourceMap<'a>,
+}
+
+pub(super) struct SourceMap<'a> {
     bytes: &'a [u8],
     spans: Vec<Span>,
-    file_bytes: usize,
+    coverage: Vec<Range<usize>>,
+    pub(super) file_bytes: usize,
 }
 impl fmt::Debug for Payloads<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Payloads")
-            .field("source_spans", &self.spans.len())
-            .field("file_bytes", &self.file_bytes)
+            .field("source_spans", &self.source.spans.len())
+            .field("file_bytes", &self.source.file_bytes)
             .finish_non_exhaustive()
     }
 }
 impl Payloads<'_> {
     pub fn file_bytes(&self) -> usize {
-        self.file_bytes
+        self.source.file_bytes
     }
     pub fn source_spans(&self) -> usize {
-        self.spans.len()
+        self.source.spans.len()
     }
     /// O(F + E) time/O(F) output storage, F <= the existing loader's file cap.
     /// Only file padding becomes zero. All initialized program ranges have
     /// proven sources. The resulting ELF still needs the loader's ABI checks.
     pub fn reconstruct(&self) -> Vec<u8> {
-        let mut output = vec![0; self.file_bytes];
-        for span in &self.spans {
-            output[span.logical.clone()].copy_from_slice(&self.bytes[span.source.clone()]);
+        let mut output = vec![0; self.source.file_bytes];
+        for span in &self.source.spans {
+            output[span.logical.clone()].copy_from_slice(&self.source.bytes[span.source.clone()]);
         }
         output
+    }
+}
+
+impl SourceMap<'_> {
+    pub(super) fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+    pub(super) fn covers(&self, range: Range<usize>) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        let i = self.coverage.partition_point(|r| r.end <= range.start);
+        self.coverage
+            .get(i)
+            .is_some_and(|r| r.start <= range.start && r.end >= range.end)
+    }
+    pub(super) fn read_exact(&self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
+        let end = offset
+            .checked_add(output.len() as u64)
+            .ok_or(Error::Overflow)?;
+        if end > MAX_PROGRAM_FILE_BYTES as u64 {
+            return Err(Error::Limit);
+        }
+        let range = offset as usize..end as usize;
+        // Check the entire read before any destination write. Zero-filled file
+        // padding and BSS are never readable through this provenance interface.
+        if !self.covers(range.clone()) {
+            return Err(Error::MissingSource);
+        }
+        let first = self.spans.partition_point(|s| s.logical.end <= range.start);
+        for span in &self.spans[first..] {
+            if span.logical.start >= range.end {
+                break;
+            }
+            let start = span.logical.start.max(range.start);
+            let stop = span.logical.end.min(range.end);
+            let source = span.source.start + start - span.logical.start;
+            output[start - range.start..stop - range.start]
+                .copy_from_slice(&self.bytes[source..source + stop - start]);
+        }
+        Ok(())
     }
 }
 
@@ -45,11 +91,11 @@ fn owns(kind: u32) -> bool {
 fn nonowner(kind: u32) -> bool {
     matches!(
         kind,
-        0 | 2 | 4 | 6 | 7 | 0x6474_e550 | 0x6474_e551 | 0x6100_0001 | 0x6100_0002
+        0 | 2 | 4 | 6 | 7 | 0x6474_e550 | 0x6474_e551 | 0x6474_e552 | 0x6100_0001 | 0x6100_0002
     )
 }
 
-pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
+pub(super) fn map<'a>(c: &Container<'a>) -> Result<ProgramPayloads<'a>, Error> {
     let b = c.bytes;
     // The supported envelope reserves 64 + 48 bytes after the aligned ELF
     // headers, then 80 bytes per entry, an 80-byte footer and 256-byte signature.
@@ -71,10 +117,10 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
         return Err(Error::Compressed);
     }
     let eh = &b[c.elf..c.elf + 64];
-    if u64_at(eh, 40)? != 0 || u16_at(eh, 58)? != 0 || u16_at(eh, 60)? != 0 || u16_at(eh, 62)? != 0
-    {
+    if u16_at(eh, 60)? != 0 {
         return Err(Error::Sections);
     }
+    let sections_absent = u64_at(eh, 40)? == 0 && u16_at(eh, 58)? == 0 && u16_at(eh, 62)? == 0;
     // Validate every physical row, including digests. Empty rows own no bytes.
     let mut physical: Vec<_> = c
         .entries
@@ -111,7 +157,7 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
         {
             return Err(Error::Trailer);
         }
-        if !version.file.is_empty() && version.file.end > super::super::MAX_FILE_BYTES as u64 {
+        if !version.file.is_empty() && version.file.end > MAX_PROGRAM_FILE_BYTES as u64 {
             return Err(Error::Limit);
         }
         if !version.file.is_empty() {
@@ -135,7 +181,7 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
                 if e.source.len() as u64 != e.decoded || e.decoded != p.file.end - p.file.start {
                     return Err(Error::Length);
                 }
-                if !p.file.is_empty() && p.file.end > super::super::MAX_FILE_BYTES as u64 {
+                if !p.file.is_empty() && p.file.end > MAX_PROGRAM_FILE_BYTES as u64 {
                     return Err(Error::Limit);
                 }
                 if !e.source.is_empty() {
@@ -178,7 +224,7 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
         if !owns(p.kind) && !nonowner(p.kind) && p.kind != 0x6fff_ff01 {
             return Err(Error::ProgramKind);
         }
-        if !p.file.is_empty() && p.file.end > super::super::MAX_FILE_BYTES as u64 {
+        if !p.file.is_empty() && p.file.end > MAX_PROGRAM_FILE_BYTES as u64 {
             return Err(Error::Limit);
         }
     }
@@ -215,6 +261,22 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
     }
     spans.extend(headers);
     spans.sort_unstable_by_key(|s| s.logical.start);
+    // Payload spans are disjoint; all header overlaps were compared above.
+    // Trim identical overlap so reads see one source per logical byte.
+    let mut normalized: Vec<Span> = Vec::with_capacity(spans.len());
+    for mut span in spans {
+        if let Some(last) = normalized.last() {
+            if span.logical.end <= last.logical.end {
+                continue;
+            }
+            if span.logical.start < last.logical.end {
+                span.source.start += last.logical.end - span.logical.start;
+                span.logical.start = last.logical.end;
+            }
+        }
+        normalized.push(span);
+    }
+    let spans = normalized;
     let mut coverage: Vec<Range<usize>> = Vec::with_capacity(spans.len());
     for span in &spans {
         if let Some(last) = coverage.last_mut()
@@ -225,26 +287,16 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<Payloads<'a>, Error> {
             coverage.push(span.logical.clone());
         }
     }
-    for p in &c.programs {
-        if p.file.is_empty() {
-            continue;
-        }
-        let i = coverage.partition_point(|r| r.end <= p.file.start as usize);
-        if !coverage
-            .get(i)
-            .is_some_and(|r| r.start <= p.file.start as usize && r.end >= p.file.end as usize)
-        {
-            return Err(Error::MissingSource);
-        }
-    }
     let file_bytes = spans.iter().map(|s| s.logical.end).max().unwrap_or(0);
     // Metadata also obeys the output cap, independently of payload owners.
-    if file_bytes > super::super::MAX_FILE_BYTES {
+    if file_bytes > MAX_PROGRAM_FILE_BYTES {
         return Err(Error::Limit);
     }
-    Ok(Payloads {
+    let source = SourceMap {
         bytes: b,
         spans,
+        coverage,
         file_bytes,
-    })
+    };
+    Ok(ProgramPayloads::new(source, &c.programs, sections_absent))
 }

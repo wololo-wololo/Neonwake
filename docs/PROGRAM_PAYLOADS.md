@@ -43,3 +43,38 @@ no implementation or fixtures are copied from that GPL-3.0 source.
 
 No new dependency, unsafe code, guest mapping, console linking, decryption or
 execution is planned. All private observations remain ignored and are not fixtures.
+
+## Interface and limits
+
+`Container::program_payloads()` returns a separate borrowed `ProgramPayloads`
+view. `programs()` preserves program ordinal, kind, logical file extent and checked
+coverage. Empty ranges are covered vacuously and prove no readable bytes.
+`read_exact(file_offset, output)` checks the complete requested range before any
+write; an error leaves output unchanged. Adjacent proven sources can be read in
+one operation. Physical metadata, file padding, BSS and missing descriptors never
+become initialized bytes. Debug formatting excludes payloads and coordinates.
+
+`reconstruction_status()` reports eligibility for the existing strict supported
+profile. Only `Container::payloads()` can obtain the dense reconstruction type.
+Its 64 MiB limit and complete program coverage requirement remain. The borrowed
+view has a separate 256 MiB logical program-file endpoint cap, independent of the
+256 MiB physical input cap. No dense image or guest memory is allocated by inspection.
+
+The CLI adds `program_payloads` only after successful structural parsing. Its
+aggregate counts exclude empty ranges. `checked` means common provenance checks
+passed, not that every declared non-owner range is present. `not-attempted` means
+no view passed those checks. Unresolved sections and missing ranges retain the
+strict top-level error, null logical file size and nonzero exit. Existing
+authentication, ABI and execution fields retain their meanings.
+
+Validation order now checks common provenance before strict reconstruction gates.
+An input with several defects can therefore report a different first error; it
+cannot become mapped through that change. GNU_RELRO is newly recognized, so a
+fully covered authored descriptor can now pass mapping without a separate owner.
+
+For E entries, P programs, S source spans and B compared bytes, construction is
+O(E log E + P log E + B) time and O(E + P) metadata. Header overlaps are compared
+then normalized; a coverage union supports O(log S) preflight. Reading R bytes
+over K source spans costs O(log S + K + R), with no allocation beyond caller
+storage. CLI reads at most 256 MiB plus a sentinel; dense reconstruction remains
+O(F + E) time and O(F) output storage, F <= 64 MiB. No operation scans virtual gaps.
