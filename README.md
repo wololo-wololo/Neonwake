@@ -30,8 +30,9 @@ but not SPIR-V, and a PM4 reader splits streams into packets without running the
 can also list Vulkan device capabilities and run validated copy, compute and offscreen
 triangle checks. A [checked fixture loader](docs/GUEST_LOADING.md) materializes a narrow,
 self-authored ELF64 profile into canonical memory, including bounded relocations and
-imports between explicitly supplied modules, without executing it. It cannot load
-the target title, execute a guest program or render a guest frame. Rust graphics,
+imports between explicitly supplied modules. An [audited Windows x64 executor](docs/EXECUTION_BOUNDARY.md)
+runs self-authored fixtures with ABI, callback, TLS and fault checks. It cannot load
+the target title or render a guest frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.
 
 The previous C++ import is preserved in Git history at

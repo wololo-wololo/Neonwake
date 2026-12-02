@@ -284,8 +284,15 @@ symbols; module cases resolve each import against the last module's export.
 These establish bounded storage and deterministic results, not measured title
 performance. Independent review remains required before any merge.
 
-Next #17 work is the separately researched Windows execution boundary: a coherent
-guest/host address strategy, executable ownership, instruction audit, guarded guest
-stack and ABI/register tests before an authored fixture may run. TLS, callback
-round trips, fault transport, controlled shutdown and console-format linking remain
-open. The new linker does not establish Vulkan coherence or native-pointer safety.
+The later [Windows execution boundary](EXECUTION_BOUNDARY.md) supplies audited
+authored-fixture execution, ABI/register checks, callbacks, explicit fixture TLS,
+fatal worker reporting and shutdown evidence. Console-format linking and general
+native-pointer translation remain outside that profile. Neither subsystem establishes
+Vulkan coherence or target-title execution.
+
+`load_program_with_imports` now accepts explicit function-import tokens, validating
+bounded names, unique names/addresses and nonoverlap with loaded memory. Tokens are
+guest addresses, not native pointers; the executor must bind them to real audited
+services. External and guest symbols share the aggregate symbol cap. The process
+Memory retains the supplied capped budget so runtime/TLS allocations can use the
+same canonical address space after loading; initialized storage counts are unchanged.

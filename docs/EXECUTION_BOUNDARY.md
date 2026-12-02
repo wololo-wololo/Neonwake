@@ -75,3 +75,106 @@ Audit uses nonblocking read leases. A competing writer returns Busy, and a later
 failure releases earlier pins. A code cache cannot silently outlive its canonical
 source ownership. The process budget, rather than only the original image size,
 limits subsequent TLS allocations.
+
+## Supported profile and costs
+
+The public `nw-exec-probe` worker accepts named authored diagnostics, not executable
+paths. `audit` consumes explicit nonoverlapping function extents in initialized RX
+loads. The executor supports selected volatile-register integer moves/additions,
+ADC, NOP/RET, the alignment query, balanced eight-byte stack adjustments, bounded
+red-zone RAX loads/stores, self-XOR XMM instructions, calls through the registered
+GOT service token, and the static TLS load described above. All other encodings
+fail before RX allocation. The fixed entry/import/callback signature is six u64
+arguments returning u64; this is not a general varargs/aggregate/vector ABI.
+
+Caps are 64 functions, 4 KiB input/function, 64 KiB aggregate input, 32 KiB
+translated bytes/function and 512 KiB aggregate translation. Runtime limits are
+64 live workers, a requested 1 MiB OS stack per worker, 64 canonical TLS bytes per
+worker, and callback depth one. The native TLS helper saves the complete FXSAVE
+state in an aligned 512-byte frame; the caller saves/restores flags. AVX/AVX-512,
+arbitrary indirect control flow, general native data pointers and guest unwinding
+are not supported. An explicit diagnostic wait import requires cancellation; the
+test supervisor enforces a 30-second worker deadline and always reaps killed workers.
+
+For H loaded segments, F declared functions, B audited input bytes and I import
+calls, planning costs O(H log H + F log F + B + (F + I) log H) time and
+O(H + F + B + I) metadata. Translation has a fixed expansion bound and no graph
+walk or input-controlled recursion. RX construction copies/protects the bounded
+output once. Per-worker context construction costs O(F log F), TLS allocates 64
+logical bytes, and each checked eight-byte service access costs O(log H). Callback
+depth and worker count are enforced before expansion/spawn. The diagnostic wait's
+duration is governed by cancellation and the parent deadline, not an instruction
+throughput guarantee. Independent cost/code review remains required before merge.
+
+## #17 completion evidence
+
+Code/test revision: `75f8cbf6` (later documentation edits do not change executable
+code). Rust 1.98.1, x86_64-pc-windows-msvc; Windows build 26200; AMD Ryzen 7 9800X3D.
+Baseline target is x86-64/SSE2/FXSAVE; no AVX assumption. GPU/driver: not applicable
+to these CPU execution checks. No target-title files were opened or executed.
+
+| #17 requirement | Evidence / result |
+| --- | --- |
+| Checked authored image, entry, relocations and imports through nw-memory | 40 loader tests; real GLOB_DAT function-token binding used by the executed fixture |
+| Malformed inputs reject before execution | Header/range/table/relocation tests; function/stack/opcode/TLS checks; truncations and 10,000 deterministic instruction mutations |
+| Exact native result and import/callback round trip | Return 42; six arguments sum to 21; guest import calls host service, which invokes audited guest callback, returning 42 |
+| Host/guest register and vector preservation | Assembly sentinels verify Windows nonvolatiles/XMM6-XMM15 and direct SysV nonvolatiles across the import/callback path |
+| Alignment and red zone | Entry RSP mod 16 is 8; translated bottom-of-red-zone store/load returns 42; both supported stack states execute TLS correctly |
+| TLS and concurrent entry | Template/zero tail in canonical memory; translated FS load observes import writes; flags, argument registers and all XMM0-XMM15 survive TLS translation |
+| Fault reporting and unwind policy | Actual access, illegal-instruction, divide and stack-overflow faults each repeated 100 times on dedicated worker stacks; stable fatal exit categories 0xE0170001 through 0xE0170004; Rust import panic returns ImportPanic without crossing guest frames |
+| Controlled shutdown | 1/8/64 simultaneously active workers cancelled and joined, 65th rejected, exact TLS counts checked, full cleanup to baseline; each repeated 100 times. A stuck process is killed/reaped after readiness/deadline 100 times |
+| Executable ownership | OS VirtualQuery confirms RX; construction-stage failure injection releases owners; explicit close failure invalidates success |
+| Unified CPU memory | Data import writes visible through aliases; source/GOT aliases cannot mutate pinned code; TLS uses the same process Memory |
+
+Validation commands and results:
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo check --workspace --locked --offline` | Pass |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Pass |
+| `cargo build --workspace --locked --offline` | Pass |
+| `cargo test --workspace --locked --offline` | 384 passed, 0 failed, 3 ignored GPU tests |
+| `cargo test --workspace --release --locked --offline` | 384 passed, 0 failed, 3 ignored GPU tests |
+| `cargo run --locked --offline -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix` | Pass, exact expected outputs |
+| `cargo run --locked --offline -p neonwake -- --status` | Authored Windows fixture capability reported; target compatibility remains unverified |
+| `cargo clippy -p nw-exec -p nw-loader --all-targets --target x86_64-unknown-linux-gnu --locked --offline -- -D warnings` | Pass; compilation/Clippy only, no Linux runtime claim |
+
+The 12 execution tests are included in each workspace count. Native Windows tests
+are mandatory on Windows x64, with no ignored execution tests. Linux builds retain
+the safe loader/audit paths and report native execution unsupported. SPIR-V, GPU
+completion/publication, game boot, rendering and performance were not tested here.
+
+Ten compiled execution mutants were caught on the final implementation: wrong
+red-zone addressing, dropped source pins, ignored import token, missing TLS
+initialization, wrong callback result, wrong native fault category, non-executable
+code, wrong TLS offset, broken flag restoration and clobbered XMM0 after TLS restore.
+Mutation edits were restored; no deliberately broken source is committed.
+
+Growth evidence is deterministic rather than timing-based:
+
+| Input | Observed bounded result |
+| --- | --- |
+| 16 / 256 / 4,096 simple source bytes | 32 / 272 / 4,112 translated bytes |
+| 1 / 8 / 64 six-byte functions | 22 / 176 / 1,408 translated bytes |
+| 1 / 16 / 128 static TLS loads | 51 / 561 / 4,369 translated bytes |
+| 1 / 8 / 64 held native workers | +64 / +512 / +4,096 logical TLS bytes; +1 / +8 / +64 backings and mappings, then exact baseline after joining |
+
+These are execution-boundary acceptance results, not measured title performance.
+Construction injection does not exhaust every possible kernel failure, and Linux
+runtime execution/CI are not claimed. A failed OS release is reported and may leak
+that allocation until worker exit; it cannot produce successful cleanup evidence.
+
+## Remaining work before title boot
+
+Console-specific containers/modules, complete required import services, broader
+instruction and data-pointer translation, ELF/console TLS metadata/relocations and
+module lifecycle still need their own validated profiles. Native unwinding, dynamic
+code mutation and unconstrained guest callbacks are rejected. Integration with CPU
+services and guest GPU submission must preserve canonical ownership and ordered
+writeback; these tests do not establish GPU unified-memory coherence. Real title
+boot and every playability gate remain unverified. #17's authored-fixture proof does
+not close those separate requirements.
+
+The implementation is ready for independent review. This report does not claim an
+independent review, successful CI run, merge or issue closure.

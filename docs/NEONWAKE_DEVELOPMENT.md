@@ -12,8 +12,9 @@ and PM4 snapshots. `nw-memory` implements the [memory contract](MEMORY_CONTRACT.
 on OS mappings from `nw-host`, and `nw-kernel` provides
 [synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
 through `nw-memory`; replay doesn't use it yet. `nw-loader` validates and materializes
-sectionless synthetic ELF64 images through the same memory service. Live guest
-execution and guest graphics remain planned.
+sectionless synthetic ELF64 images through the same memory service. `nw-exec`
+executes audited, authored fixtures on Windows x64. Target-title execution and guest
+graphics remain planned.
 
 ## Checked loader fixture tests
 
@@ -28,9 +29,18 @@ cargo test -p nw-loader --release --locked
 Both memory backends are exercised. Tests cover exact initialization and zero fill,
 alias identity, ordered staged publication, malformed input, bounded relocations,
 cross-module imports, atomic process-image publication and bounded storage.
-No input bytes are executed and no dump is needed. There is no game-launch command.
-Native guest mappings, console-format linking, TLS and fault handling remain separate
-work. Use command tools only for any future game launch, input and shutdown.
+Loader tests execute no input bytes and need no dump. The separate
+[execution boundary suite](EXECUTION_BOUNDARY.md) runs only authored fixtures in
+disposable Windows workers, including intentionally fatal probes:
+
+```powershell
+cargo test -p nw-exec --locked
+cargo test -p nw-exec --release --locked
+```
+
+The test supervisor enforces deadlines and reaps workers. Do not run its fatal or
+hang worker modes manually. There is no game-launch command. Use command tools only
+for any future game launch, input and shutdown.
 
 ## Build the bootstrap
 
