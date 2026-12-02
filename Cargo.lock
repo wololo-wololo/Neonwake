@@ -56,6 +56,9 @@ dependencies = [
 [[package]]
 name = "nw-gpu"
 version = "0.1.0"
+dependencies = [
+ "nw-memory",
+]
 
 [[package]]
 name = "nw-host"

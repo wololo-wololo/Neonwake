@@ -11,7 +11,7 @@ memory model and Vulkan backend in Rust. Use direct Vulkan through ash. Preserve
 KytyPS5 only as historical research/comparison material; no C++ production bridge.
 
 The active tree contains a status/inspection CLI, CPU memory contracts, bounded
-RDNA instruction decoding and PM4 packet framing, not an executable translation layer. The
+RDNA instruction decoding and a bounded PM4 command decoder, not an executable translation layer. The
 historical import is preserved at `c4b95202ba1e07071efaee85168bcecb76af253f`.
 No title boot, GPU fidelity, FPS or hardware requirement is established.
 
@@ -93,6 +93,7 @@ service coverage and integrated title startup remain separate; no title boot is 
 - [ ] [NW-09 #10](https://github.com/wololo-wololo/Neonwake/issues/10) — Validate Rust compressed textures, mip tails and raw aliases
 - [ ] [NW-16 #17](https://github.com/wololo-wololo/Neonwake/issues/17) — Prove Rust guest loading and the x86-64 execution boundary
 - [ ] [NW-18 #19](https://github.com/wololo-wololo/Neonwake/issues/19) — Decode guest GPU commands and queues in Rust
+  - Bounded packet subset decoded into ordered commands with guest ranges, strict reason codes and fetch limits ([details](GPU_COMMANDS.md)). Replay and runtime connection, GPU-produced command buffers and predication remain.
 - [ ] [NW-20 #21](https://github.com/wololo-wololo/Neonwake/issues/21) — Build the Rust guest ISA to SPIR-V compiler vertical slice
 - [ ] [NW-21 #22](https://github.com/wololo-wololo/Neonwake/issues/22) — Implement Rust GPU scheduling, visibility and deferred lifetime
 
