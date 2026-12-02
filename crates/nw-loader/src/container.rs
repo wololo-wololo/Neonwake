@@ -5,7 +5,9 @@ use super::{u16_at, u32_at, u64_at};
 use std::{fmt, ops::Range};
 
 mod payload;
+mod programs;
 pub use payload::Payloads;
+pub use programs::{MAX_PROGRAM_FILE_BYTES, ProgramPayloads, ProgramRange};
 
 pub const MAX_CONTAINER_BYTES: usize = 256 << 20;
 pub const MAX_ENTRIES: usize = 512;
@@ -241,6 +243,15 @@ impl<'a> Container<'a> {
     /// Prove source coverage for the supported plain legacy profile. Unknown
     /// profiles and transformed payloads are errors, never guessed plaintext.
     pub fn payloads(&self) -> Result<Payloads<'a>, Error> {
+        self.program_payloads()?.into_payloads()
+    }
+    /// Validate initialized program sources without reconstructing a complete ELF.
+    ///
+    /// # Errors
+    /// Rejects unsupported profiles, nonzero section counts, transformed bytes,
+    /// invalid ownership/references, overlaps, conflicts and inspection limits.
+    /// Known non-owning ranges without sources remain explicitly unavailable.
+    pub fn program_payloads(&self) -> Result<ProgramPayloads<'a>, Error> {
         payload::map(self)
     }
 }

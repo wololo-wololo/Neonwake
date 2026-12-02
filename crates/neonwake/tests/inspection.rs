@@ -134,6 +134,53 @@ fn module_inspection_separates_mapping_execution_and_unavailable_payloads() {
 }
 
 #[test]
+fn partial_program_inspection_keeps_full_mapping_failure_and_redaction() {
+    let mut retained_sections = module_fixture();
+    retained_sections[136..144].copy_from_slice(&u64::MAX.to_le_bytes());
+    let output = Fixture::new(&retained_sections).run("inspect-module");
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(r#""payload_mapping":"unavailable""#));
+    assert!(text.contains(r#""reason":"unsupported-section-table""#));
+    assert!(text.contains(r#""logical_file_bytes":null"#));
+    assert!(text.contains(r#""program_payloads":{"state":"checked""#));
+    assert!(text.contains(r#""initialized_load_bytes":"available""#));
+    assert!(text.contains(r#""sections":"unresolved""#));
+    assert!(!text.contains("SECR"));
+    // Add a non-owning NOTE in an unproven logical hole, with an independently
+    // authored larger header envelope; neither zero memory size nor readable
+    // neighboring loads may turn its absent file bytes into success.
+    let original = module_fixture();
+    let mut b = vec![0; 928];
+    b[..216].copy_from_slice(&original[..216]);
+    b[912..916].copy_from_slice(b"SECR");
+    for (at, value) in [(12, 384u16), (152, 2)] {
+        b[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    b[216..220].copy_from_slice(&4u32.to_le_bytes());
+    for (at, value) in [(16, 928u64), (40, 880), (72, 912), (224, 8000), (248, 8)] {
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let output = Fixture::new(&b).run("inspect-module");
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(r#""reason":"missing-file-source""#));
+    assert!(text.contains(r#""unavailable_ranges":1"#));
+    assert!(text.contains(r#""covered_ranges":1"#));
+    assert!(text.contains(r#""logical_file_bytes":null"#));
+    assert!(text.contains(r#""execution":"not-attempted""#));
+    assert!(!text.contains("SECR"));
+    b[64] |= 2;
+    let output = Fixture::new(&b).run("inspect-module");
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains(r#""program_payloads":{"state":"not-attempted"}"#)
+    );
+}
+
+#[test]
 fn shader_inspection_is_explicitly_decode_only() {
     let fixture = Fixture::new(&[0x01, 0x03, 0x80, 0xbe, 0, 0, 0x81, 0xbf]);
     let output = fixture.run("inspect-shader");
