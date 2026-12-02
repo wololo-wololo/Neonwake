@@ -36,47 +36,117 @@ arbitrary native CPU pointers, implement range-parallel same-backing scheduling,
 or establish interactive-title coherence. Guest command/shader integration and
 required dependency reviews remain open; #5 is not auto-closed.
 
+## Review-driven corrections
+
+Every original alias is revalidated under the canonical backing reservation,
+including fully covered write aliases omitted from the normalized output union.
+Packet lowering rejects source/target overlap across the entire canonical transfer
+before submitting any chunk; authored cross-chunk copy/dispatch fixtures expose the
+previous corruption. Combined source/target parts are capped at 64 before pairwise
+comparison: O((S+T) log M + ST) time, O(S+T) metadata, at most 1,024 comparisons.
+The 1/8/32-part growth cases perform 1/64/1,024 comparisons; 33+33 parts reject
+before comparison. High guest addresses use checked canonical-offset arithmetic.
+
+Vulkan batches retain owner identity and lifecycle state. Only explicitly observed
+completion permits readback/retirement; impossible timeline observations quarantine
+the device before it becomes idle. Mapping guards unmap on every transfer error.
+Presentation waits even the last out-of-date retry, rejects use after unknown work,
+and supports repeated clean finalization. Full-frame verification disables clipping.
+Once render/present fences establish retirement, finalization releases the swapchain,
+surface and window before finishing the device. A later device-finalization error
+still fails the check; it does not retroactively make those retired owners pending.
+This differs from main's conservative retention on every finalization error.
+The merged named/counted fault injector cannot supply synthetic completion proofs.
+
+Three compute pipelines and one draw pipeline persist per device. A transform/draw
+pair adds six transient objects: the 1/8/64-pair test observes differences of 0/42/378
+objects relative to one pair. Read-only groups omit readback allocation and copies;
+ordinary logical admission charges 3B+2W bytes plus operation extras, where B is all
+group bytes and W is output-group bytes. First-access additionally charges its atlas,
+table and guard. Its declared-range sweep is O(R log R + M), with R<=64 and M<=63.
+Six-word address rows are checked against the pinned mappings that supplied bytes.
+Walk outcomes retain at most 1,024 entries; older token status is conservatively
+stale. Misses never increment publication counts. Exhausting the final visit with
+an empty stack is NoHit; pending work is TraversalLimit. See FIRST_ACCESS.md.
+
+The native audit module alone owns translation bytes and patch offsets, and patches
+only fixed bridge targets. Worker TLS uses generation-checked mapping leases; its
+read-modify-write operation holds one exclusive lease. Busy cleanup retains up to 64
+mapping/backing owners and their worker slots, recording whether unmap already
+succeeded. Retryable close releases code only after TLS cleanup; a native close
+failure remains terminal. Pending TLS ownership costs O(P) storage and
+O(P(log M + log B)) cleanup for P<=64 pending workers, mappings M and backings B.
+Tests at 1/8/64 pinned exits retain exactly 64/512/4,096 TLS bytes before returning
+to baseline. An externally retired identity is completed cleanup, never permission
+to touch a replacement at the same address. Dropping a blocked runtime can leave
+TLS retained until shared Memory shutdown; callers should release pins and retry.
+
 ## Validation
 
-Runtime source revision `de0220c2`, followed by Linux-only lint correction
-`02075dac`, combines these unchanged PR heads: #38 `c0cd9a20`, #39
-`ddba80a2`, #40 `4e8ddc98`, #41 `0d1bdd52`, #42 `16647e56`, #43 `899002de` and #44
-`4356e890`. Main base is `7023775a`. Toolchain: pinned Rust 1.98.1.
+Pre-main validation source `175c72c04ab4ab4fa1d9eaece909eeb65e26c5f8` combines #38 `c0cd9a20`,
+#39 `ddba80a2`, #40 `4e8ddc98`, #41 `0d1bdd52`, #42 `67dad47b`, #43 `374117b0`
+and #44 `31ea293d`, preserving their commits and authors through merge ancestry.
+Merge `8b01947a01679ce5153e9e90a1c691ce3c938418` incorporates reviewed main
+`f00508b3`, including the separately merged #38-#41. It preserves the stricter
+matrix evidence checks, early surface-support check and thread quit requests.
+#42-#44 remain pending their own acceptance. Toolchain: pinned Rust 1.98.1.
+This integration does not automatically close issues.
 
-Windows debug and release workspace suites each pass 420 tests, with 19 hardware
+At `175c72c`, Windows debug and release workspace suites each pass 435 tests, with 36 hardware
 tests excluded by default. Separate Vulkan/replay debug and release suites each
-pass 81 tests, zero failures or ignores, including all 19 hardware tests. GPU:
-NVIDIA RTX 5090, driver 617.42, Vulkan 1.4.351. The host-visible noncoherent path and
-a second vendor remain untested. All seven unchanged SPIR-V files validate for
-Vulkan 1.3. CPU replay, GPU replay and the presentation CLI return success; GPU
-replay publishes four completed packets with exact oracle bytes.
+pass 108 tests with zero failures or ignores, including all 36 hardware tests.
+Formatting, check/build, all-target Clippy and Linux-target Clippy pass. GPU:
+NVIDIA RTX 5090, driver 617.42, Vulkan 1.4.351. Noncoherent host-visible memory and
+a second vendor remain untested. All seven SPIR-V files validate for Vulkan 1.3;
+the four updated binaries reproduce with the documented optimized glslc command.
+CPU replay, GPU replay, presentation and status CLI checks pass. GPU replay publishes
+four completed packets with exact oracle bytes and no validation errors.
+
+After merging main, source `8b01947` passes 437 workspace tests in both debug and
+release (36 hardware tests excluded by default) and 110 Vulkan/replay tests in
+each mode with all hardware tests included, zero failures/ignores. Formatting,
+Windows/Linux all-target Clippy, build, CPU/GPU replay, presentation and status
+checks pass. Both independent reviewers also approved the merge resolution.
+[Windows and Ubuntu CI](https://github.com/wololo-wololo/Neonwake/actions/runs/46886561315)
+passes at that source revision, including debug/release tests.
+At `8b01947`, another 100 repetitions of the changed presentation and matrix
+suites pass 1,800 tests across 200 processes, zero failures/ignores.
 
 Hardware acceptance explicitly uses `VK_LOADER_LAYERS_DISABLE=~implicit~` and the
-Khronos validation layer. The initial presentation run with installed implicit
-overlays produced validation errors and is not counted as a pass. The clean
-configuration retains core/synchronization validation and its negative controls.
+Khronos validation layer. An earlier run with installed implicit overlays produced
+validation errors and is not counted as a pass. Core/synchronization validation and
+negative controls remain enabled in the clean configuration.
 
-Five deliberate mutations are rejected by regression tests: unnormalized overlaps,
-a missing publication tail, shifted hole readback, skipped finalization and a
-discarded presentation-wait error. Sources are restored after each mutation.
+Sixteen compiled mutations are caught: missing all-view permission validation,
+packet-wide overlap rejection, last out-of-date retirement, cached completion bound,
+regressing/future timeline bounds, alias union normalization, publication tail,
+hole readback, finalization, presentation-wait error propagation, retained TLS owner,
+old TLS identity cleanup, generation-checked TLS read, publication count, and exact
+budget miss classification. Each mutated source and shader is restored afterward.
 
-Growth counts for 1, 8 and 64 overlapping bindings: 1 canonical buffer; 1, 8 and 64
-publication parts covering exactly 16, 44 and 268 unique bytes, respectively. The
-union scan is linear after the existing sort. No shader binaries or dependencies
-were added for these fixes.
+At `175c72c`, the completed fresh 100-repetition sweep of 18 executables
+passed 21,500 tests across 1,800 processes (four concurrent), zero failures/ignores.
+An earlier parallel sweep ended one replay process abruptly during the cross-chunk
+overlap test without a Rust panic or Vulkan diagnostic; that script did not record
+the exit code. This failed run is excluded from passing evidence. The exact test
+then passed 100 separate process repetitions, and the full fresh sweep passed.
+The original exit remains unexplained; neither successful retry proves its cause.
+Keep this anomaly open for follow-up before accepting the integration for main.
 
-The 100-repetition sweep covers 15 memory, loader, execution, Vulkan and replay
-test executables. Its completed counts and final cross-platform CI links are
-recorded in the integration PR completion report; a running sweep is not evidence
-of a pass. Raw logs remain ignored locally. The repeated Windows binaries use
-runtime source `de0220c2`; `02075dac` only removes a Linux lint annotation.
+Independent code/cost and unsafe-boundary reviews approved source `175c72c`
+in separate sessions using the installed review/Rust skills. The reviews found and
+rechecked the fixes above; they do not substitute for full acceptance reviews of
+every dependency PR. Main merge remains gated by CONTRIBUTING.md. A Linux lint
+expectation failed on earlier integration revisions and was corrected; a validation
+run interrupted by an external checkout switch is excluded from evidence.
 
-Commands (logs stay local):
+Commands (raw logs stay ignored locally):
 
 ```powershell
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
 cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test --workspace --release --locked
@@ -91,4 +161,5 @@ cargo run --locked -p neonwake -- --status
 No target-title code was executed. The startup gate still requires verified module
 container parsing, dynamic imports/relocations/TLS coverage, services and a
 command-driven containment harness before a diagnostic title launch. Private
-inventory findings are not published in this document.
+inventory findings are not published in this document. Authored fixture success
+does not establish menu, gameplay, fidelity or performance readiness.
