@@ -2,8 +2,10 @@
 
 nw-kernel supplies explicit M0 semantics. It is not a console ABI implementation.
 It does not depend on nw-memory, which is used only by its consumer tests, or on
-graphics. nw-memory does not depend on it either. Unknown imports return UnsupportedService; the synthetic registry lists
-only nw.thread, nw.tls, nw.event, nw.mutex, nw.clock and nw.file.
+graphics. nw-memory does not depend on it either. It has no import-name registry:
+names that resolve to nothing are worse than no names. Imports are bound by the
+loader (`load_program_with_imports`), and an undefined symbol fails with
+MissingSymbol rather than appearing to succeed (#37).
 
 ## Objects and waits
 

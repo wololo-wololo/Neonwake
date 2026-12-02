@@ -118,7 +118,7 @@ fn run_vulkan_info() -> ExitCode {
 
 fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
     let checks = list(&run.results, |check| {
-        let verdict = match check.profile.is_supported() {
+        let verdict = match check.tested() {
             true if check.passed() => Verdict::Pass,
             true => Verdict::Fail,
             false => Verdict::Untested,
