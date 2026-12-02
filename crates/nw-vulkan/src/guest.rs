@@ -252,13 +252,9 @@ fn check_support(
         && interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
         && (!interface.float32
-            || [
-                "shaderDenormPreserveFloat32",
-                "shaderRoundingModeRTEFloat32",
-                "shaderSignedZeroInfNanPreserveFloat32",
-            ]
-            .into_iter()
-            .all(feature))
+            || feature("shaderRoundingModeRTEFloat32")
+                && feature("shaderSignedZeroInfNanPreserveFloat32"))
+        && (!interface.denorm_preserve32 || feature("shaderDenormPreserveFloat32"))
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)

@@ -132,9 +132,13 @@ pub struct Interface {
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
     /// The module computes with f32 and declares the float controls that
-    /// make it exact: denormals preserved, round to nearest even, and signed
-    /// zeros, infinities and NaNs preserved.
+    /// make it exact: round to nearest even, and signed zeros, infinities and
+    /// NaNs preserved.
     pub float32: bool,
+    /// The module also declares f32 denormals preserved, which its
+    /// additions, subtractions and multiplications need. Its other f32
+    /// operations decide denormals on the bits, needing no device mode.
+    pub denorm_preserve32: bool,
     /// Words of the flattened resource table
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
     /// scalar loads the host performs. They follow the buffer bases.
@@ -256,6 +260,7 @@ pub fn emit_compute(
         int64: false,
         shuffle: false,
         float32: false,
+        denorm_preserve32: false,
         table_words: 0,
         lds_bytes: 0,
     };
@@ -451,7 +456,6 @@ impl<'f> Emitter<'f> {
             }
             Type::Scalar(Scalar::F32) => {
                 self.capabilities.extend([
-                    capability::DENORM_PRESERVE,
                     capability::ROUNDING_MODE_RTE,
                     capability::SIGNED_ZERO_INF_NAN_PRESERVE,
                 ]);
@@ -854,12 +858,15 @@ impl<'f> Emitter<'f> {
         );
         if self.interface.float32 {
             for mode in [
-                words::EXECUTION_MODE_DENORM_PRESERVE,
                 words::EXECUTION_MODE_ROUNDING_MODE_RTE,
                 words::EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE,
             ] {
                 inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
             }
+        }
+        if self.interface.denorm_preserve32 {
+            let mode = words::EXECUTION_MODE_DENORM_PRESERVE;
+            inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
         }
 
         let mut out = vec![words::MAGIC, words::VERSION_1_6, 0, self.next, 0];
@@ -1168,8 +1175,12 @@ impl<'f> Emitter<'f> {
         let type_id = self.ty(t)?;
         if let Some(opcode) = simple {
             self.emit_to(opcode, type_id, id, &args);
-            // Vulkan may otherwise rearrange or fuse float arithmetic.
             if matches!(data.op, Op::FAdd | Op::FSub | Op::FMul) {
+                // Vulkan's DenormPreserve covers these: without it a device
+                // may flush a denormal operand or result.
+                self.capabilities.insert(capability::DENORM_PRESERVE);
+                self.interface.denorm_preserve32 = true;
+                // Vulkan may otherwise rearrange or fuse float arithmetic.
                 inst(
                     &mut self.decorations,
                     op::DECORATE,
@@ -1296,34 +1307,11 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::BITCAST, type_id, id, &[bits]);
             }
             Op::FMin | Op::FMax => self.float_min_max(id, data.op == Op::FMax, args[0], args[1])?,
-            // Vulkan allows OpOrdered and OpUnordered only in kernels.
-            Op::FCmp(p @ (FCmp::Ord | FCmp::Uno)) => {
-                let a_nan = self.emit(op::IS_NAN, Type::BOOL, &[args[0]])?;
-                let b_nan = self.emit(op::IS_NAN, Type::BOOL, &[args[1]])?;
-                if p == FCmp::Uno {
-                    self.emit_to(op::LOGICAL_OR, type_id, id, &[a_nan, b_nan]);
-                } else {
-                    let uno = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
-                    self.emit_to(op::LOGICAL_NOT, type_id, id, &[uno]);
-                }
-            }
+            // On the bits: Vulkan's DenormPreserve doesn't cover comparisons,
+            // so a device could flush a denormal operand and compare it as 0.
             Op::FCmp(p) => {
-                let opcode = match p {
-                    FCmp::OEq => op::F_ORD_EQUAL,
-                    FCmp::ONe => op::F_ORD_NOT_EQUAL,
-                    FCmp::OLt => op::F_ORD_LESS_THAN,
-                    FCmp::OLe => op::F_ORD_LESS_THAN_EQUAL,
-                    FCmp::OGt => op::F_ORD_GREATER_THAN,
-                    FCmp::OGe => op::F_ORD_GREATER_THAN_EQUAL,
-                    FCmp::Ord | FCmp::Uno => unreachable!("lowered above"),
-                    FCmp::UEq => op::F_UNORD_EQUAL,
-                    FCmp::UNe => op::F_UNORD_NOT_EQUAL,
-                    FCmp::ULt => op::F_UNORD_LESS_THAN,
-                    FCmp::ULe => op::F_UNORD_LESS_THAN_EQUAL,
-                    FCmp::UGt => op::F_UNORD_GREATER_THAN,
-                    FCmp::UGe => op::F_UNORD_GREATER_THAN_EQUAL,
-                };
-                self.emit_to(opcode, type_id, id, &args);
+                let r = self.float_compare(p, args[0], args[1])?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[r]);
             }
             // Vulkan allows these on 32-bit integers only.
             Op::BitReverse if bits32(t) => self.emit_to(op::BIT_REVERSE, type_id, id, &args),
@@ -1701,31 +1689,100 @@ impl<'f> Emitter<'f> {
     /// `interp::eval::float_min_max` into `id`: a NaN operand yields the
     /// other (the first when both are), two zeros combine their signs so
     /// that -0 < +0, else the smaller (or, for `max`, the larger) operand.
+    /// Decided on the bits, as [`Self::float_compare`], so a device can't
+    /// flush a denormal operand to a zero.
     fn float_min_max(&mut self, id: u32, max: bool, a: u32, b: u32) -> Result<(), Error> {
         let f = Type::F32;
-        let ordered = if max {
-            op::F_ORD_GREATER_THAN_EQUAL
-        } else {
-            op::F_ORD_LESS_THAN
-        };
-        let first = self.emit(ordered, Type::BOOL, &[a, b])?;
+        let first = if max { FCmp::OGe } else { FCmp::OLt };
+        let first = self.float_compare(first, a, b)?;
         let pick = self.select(f, first, a, b)?;
-        let zero = self.constant(f, 0)?;
-        let a_zero = self.emit(op::F_ORD_EQUAL, Type::BOOL, &[a, zero])?;
-        let b_zero = self.emit(op::F_ORD_EQUAL, Type::BOOL, &[b, zero])?;
-        let zeros = self.and(a_zero, b_zero)?;
         let a_bits = self.emit(op::BITCAST, Type::U32, &[a])?;
         let b_bits = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let either = self.iop(op::BITWISE_OR, a_bits, b_bits)?;
+        let zeros = self.is_zero(either)?;
         let signed = if max { op::BITWISE_AND } else { op::BITWISE_OR };
         let zero_bits = self.iop(signed, a_bits, b_bits)?;
         let signed_zero = self.emit(op::BITCAST, f, &[zero_bits])?;
         let r = self.select(f, zeros, signed_zero, pick)?;
-        let a_nan = self.emit(op::IS_NAN, Type::BOOL, &[a])?;
+        let a_nan = self.is_nan(a_bits)?;
         let r = self.select(f, a_nan, b, r)?;
-        let b_nan = self.emit(op::IS_NAN, Type::BOOL, &[b])?;
+        let b_nan = self.is_nan(b_bits)?;
         let type_id = self.ty(f)?;
         self.emit_to(op::SELECT, type_id, id, &[b_nan, a, r]);
         Ok(())
+    }
+
+    /// Whether the f32 with `bits` is a NaN: an all-ones exponent and a
+    /// nonzero fraction.
+    fn is_nan(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let inf = self.u32(0x7F80_0000)?;
+        self.emit(op::U_GREATER_THAN, Type::BOOL, &[magnitude, inf])
+    }
+
+    /// Whether the f32 with `bits` is +0 or -0. Given two operands' bits
+    /// ORed, whether both are.
+    fn is_zero(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let zero = self.u32(0)?;
+        self.emit(op::I_EQUAL, Type::BOOL, &[magnitude, zero])
+    }
+
+    /// The IEEE comparison `p` of f32 `a` and `b` as a bool, on their bits
+    /// alone, so that denormals compare as themselves whatever the device's
+    /// denormal mode: NaNs are unordered, the zeros equal, and other values
+    /// ordered as their sign-magnitude bits mapped to unsigned keys.
+    fn float_compare(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
+        let a = self.emit(op::BITCAST, Type::U32, &[a])?;
+        let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let a_nan = self.is_nan(a)?;
+        let b_nan = self.is_nan(b)?;
+        let unordered = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
+        let same = self.emit(op::I_EQUAL, Type::BOOL, &[a, b])?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
+        let zeros = self.is_zero(either)?;
+        let equal = self.emit(op::LOGICAL_OR, Type::BOOL, &[same, zeros])?;
+        // A negative value's key is its bits inverted, a positive one's its
+        // bits with the sign set: keys then order as the values do.
+        let mut key = |bits| -> Result<u32, Error> {
+            let sign = self.iop_imm(op::SHIFT_RIGHT_ARITHMETIC, bits, 31)?;
+            let mask = self.iop_imm(op::BITWISE_OR, sign, 0x8000_0000)?;
+            self.iop(op::BITWISE_XOR, bits, mask)
+        };
+        let (a_key, b_key) = (key(a)?, key(b)?);
+        let not_equal = self.emit(op::LOGICAL_NOT, Type::BOOL, &[equal])?;
+        let mut strictly = |opcode, x, y| -> Result<u32, Error> {
+            let order = self.emit(opcode, Type::BOOL, &[x, y])?;
+            self.and(order, not_equal)
+        };
+        let relation = match p {
+            FCmp::Ord | FCmp::Uno => None,
+            FCmp::OEq | FCmp::UEq => Some(equal),
+            FCmp::ONe | FCmp::UNe => Some(not_equal),
+            FCmp::OLt | FCmp::ULt => Some(strictly(op::U_LESS_THAN, a_key, b_key)?),
+            FCmp::OGt | FCmp::UGt => Some(strictly(op::U_GREATER_THAN, a_key, b_key)?),
+            FCmp::OLe | FCmp::ULe => {
+                let less = strictly(op::U_LESS_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[less, equal])?)
+            }
+            FCmp::OGe | FCmp::UGe => {
+                let greater = strictly(op::U_GREATER_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[greater, equal])?)
+            }
+        };
+        let ordered = matches!(
+            p,
+            FCmp::Ord | FCmp::OEq | FCmp::ONe | FCmp::OLt | FCmp::OLe | FCmp::OGt | FCmp::OGe
+        );
+        match (relation, ordered) {
+            (None, true) => self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered]),
+            (None, false) => Ok(unordered),
+            (Some(r), true) => {
+                let not_unordered = self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered])?;
+                self.and(not_unordered, r)
+            }
+            (Some(r), false) => self.emit(op::LOGICAL_OR, Type::BOOL, &[unordered, r]),
+        }
     }
 
     /// Whether the host bound buffer `binding` at the base `(lo, hi)`.

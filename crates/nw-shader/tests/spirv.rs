@@ -380,7 +380,9 @@ fn scalar_loads_from_device_addresses_are_rejected() {
 }
 
 /// Float programs declare the float controls that make f32 exact, and
-/// validate. The interpreter runs each on the edge-case inputs.
+/// validate: denormal preservation only with additions, subtractions or
+/// multiplications, the operations it covers. The interpreter runs each on
+/// the edge-case inputs.
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn float_programs_declare_their_controls_and_validate() {
@@ -399,14 +401,14 @@ fn float_programs_declare_their_controls_and_validate() {
             let module = spirv::emit_compute(&function, &plan, [lanes, 1, 1], 0).unwrap();
             assert!(module.interface().float32, "{name}");
             let words = module.words();
-            for mode in [4459, 4461, 4462] {
-                // OpExecutionMode %main <mode> 32
-                assert!(
-                    words
-                        .windows(4)
-                        .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32),
-                    "{name}: mode {mode}"
-                );
+            // OpExecutionMode %main <mode> 32
+            let declares = |mode| {
+                words
+                    .windows(4)
+                    .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32)
+            };
+            for mode in [4461, 4462] {
+                assert!(declares(mode), "{name}: mode {mode}");
             }
             // Every OpFAdd, OpFSub and OpFMul is decorated NoContraction.
             let mut at = 5;
@@ -424,6 +426,11 @@ fn float_programs_declare_their_controls_and_validate() {
                 arithmetic.iter().all(|id| exact.contains(id)),
                 "{name}: {arithmetic:?} not all in {exact:?}"
             );
+            let preserves = !arithmetic.is_empty();
+            assert_eq!(declares(4459), preserves, "{name}: DenormPreserve");
+            assert_eq!(module.interface().denorm_preserve32, preserves, "{name}");
+            // OpCapability DenormPreserve
+            assert_eq!(words.contains(&4464), preserves, "{name}: capability");
             validate(&format!("{name}-wave{wave}"), &module);
         }
     }
