@@ -24,7 +24,7 @@ remaining subsystem candidates. It also covers
 Paths above are relative to `crates/nw-shader`. Most of the
 pure library is kept because analyses, lowering and resource planning share
 internal models. Unused modules and passes were removed.
-SPIR-V emission is a different upstream subsystem and is not included here.
+SPIR-V lowering is Neonwake's own; see [below](#spir-v-lowering).
 
 ## Canonical memory boundary
 
@@ -107,6 +107,351 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+## SPIR-V lowering
+
+`spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
+verified compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
+the SPIR-V specification. Neither the upstream `ps5gpu` emitter nor `rspirv` is used,
+so it adds no dependency and no imported code.
+
+**Supported:** scalar 32- and 64-bit integer and boolean arithmetic, comparisons,
+selects, phis, register windows (`Pick`), and building, splitting and bitcasting
+vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
+compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
+writes of bytes, half-words and 1 to 4 dwords; 32-bit LDS atomics, `ds_append`
+and `ds_consume`; `s_barrier`; scalar loads that
+the host performs or that read a planned buffer; and exact f32 operations, including
+integer software arithmetic (see Floats). Everything
+else returns `Error::Unsupported` and is never lowered approximately. This includes
+the other float operations, f16 and f64, vector arithmetic (the
+interpreter computes only its first component), 16-bit integers, sub-dword and
+formatted buffer accesses, scalar loads from device addresses, 64-bit LDS atomics,
+GDS, images and buffer atomics.
+Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
+only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
+
+**Waves.** Each invocation runs one guest lane, so the host subgroup must be the
+guest wave. The pipeline requires a subgroup size equal to the wave size
+(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
+and subgroup numbers with the local invocation index. Host waves that don't match
+the guest layout set a status bit, as does a lane read from a lane the host didn't
+launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
+(`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
+run its merge together, as in the interpreter, and a later lane operation sees the
+whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
+to a subgroup shuffle like a shuffle, since `OpGroupNonUniformBroadcast` takes a
+non-constant lane only with `subgroupBroadcastDynamicId`; so do the LDS atomics'
+broadcasts. Modules that use them need the device's subgroup shuffle support
+(`Interface::shuffle`). The lane-id builtin must be scalar u32; other result types
+are rejected before module creation.
+
+**Undefined results and loops.** A lane that computes a division by zero (the
+divisor is replaced by one), a shift by at least the width or a bit field past 32
+bits sets `UNDEFINED`, and so does reaching an unreachable block, where the
+invocation returns. The interpreter stops at each of these. It also stops at some
+cases the shader does not flag: such an operation in an arm that only other lanes
+took (it computes pure arms for every lane, and the lane discards the value),
+non-uniform lane-read indices, and its own step limit. Undefined SSA values read as
+zero, as in the interpreter. Each invocation may start `spirv::MAX_LOOP_ITERATIONS`
+(2^20) loop iterations in total; at the next one it sets `LOOP_LIMIT` and returns.
+This bounds the run time of guest loops but does not make it short: a large loop
+body in many workgroups can still exceed the driver's timeout. Loop headers that end
+in a conditional branch, which the translator never builds, are rejected with
+`Error::Unstructured`.
+
+**Resources.** Set 0 holds storage buffers of 32-bit words:
+
+| Binding | Contents |
+| --- | --- |
+| 0 | Status word, the user-data words, the base (low, high) the host bound for each buffer, then the flattened resource table words the module reads |
+| 1 + i | Plan buffer `i`, word `k` being bytes `4k..4k+4` after its V# base |
+
+Each buffer access uses the dense binding that the resource plan gives its pc;
+anything else returns `Error::Unplanned`. Range checks use the descriptor the
+program computes at run time, with the same rules as `interp::buffer`: the four
+OOB_SELECT modes, swizzling, ADD_TID and the dropped low bits of dword accesses.
+The shader also checks that the bound base equals the V# base, and that each
+in-range access is inside the bound buffer. Instead of skipping such an access, it
+sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
+program, and its results must not be used.
+
+**Scalar loads.** A scalar load that the resource plan gives a flattened-table slot
+(`ResourceBinding::FlattenedSlot`) was performed by the host when it materialized
+the dispatch's resources, so the shader reads the word from
+`ResourceSnapshot::flattened_resource_table`, which the control binding holds
+(`Interface::table_words`, `run_compute`'s `table`). An `s_buffer_load` the host
+doesn't perform reads its planned buffer binding with `interp`'s rule: the dword at
+`(base & !3) + offset` if the offset is aligned and `offset + 4` is within
+`records` bytes, or `records * stride` with a stride (checked in 32 bits as
+`offset / stride + ceil((offset % stride + 4) / stride) <= records`), else 0. The
+bound base must equal the V# base and be dword aligned, or the shader sets
+`BINDING_BASE`. Loads are wave-uniform, so they ignore EXEC. A scalar load from
+an address only the device knows (`ResourceBinding::DeviceAddress`) returns
+`Error::Unplanned`, until modules bind the device-address table. Because the
+address computation is still lowered, a program with `s_load` needs `shaderInt64`.
+
+`emit_compute` first runs `ssa::verify` and checks each operation's operand types,
+including buffer accesses, so a function built or edited outside the translator is
+rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
+SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+
+`guest::run_compute` binds guest memory: bindings with the same base, length and
+words share one host buffer, so a store through one is seen through the other, and
+any other overlap between bindings is rejected with `Error::GuestInterface`.
+
+**Floats.** The IR's float operations are exact IEEE: round to nearest even,
+denormals kept, and `interp` computes them with Rust's f32 operations. The
+translator already turns the guest's MODE (denormal flushing, DX10 clamp, NaN
+quieting) into explicit operations. A module that uses f32 declares the
+`RoundingModeRTE` and `SignedZeroInfNanPreserve` execution modes for 32 bits,
+reported as `Interface::float32`. The runner checks these device features.
+Addition, subtraction and multiplication use integer bits throughout, so they
+need no optional `shaderDenormPreserveFloat32` feature and cannot be contracted
+or flushed by the host. `Interface::denorm_preserve32` is false. Multiplication
+explicitly requires `shaderInt64` for the exact 24-by-24-bit significand product;
+the interface records that requirement and the runner checks it. Add/subtract
+need only 32-bit integer arithmetic. This is the same lowering on every vendor;
+there is no approximate native-arithmetic fallback.
+
+The integer path aligns significands with guard, round and sticky bits,
+normalizes by the most significant set bit and rounds once to nearest even.
+Subnormal output is shifted with a sticky bit before that rounding, including
+results that round up to the smallest normal. Overflow produces signed infinity;
+exact opposite-sign cancellation produces +0, -0 + -0 produces -0, and a
+multiply's zero has the XOR of its operand signs. NaNs and invalid arithmetic
+are selected explicitly; the translator still owns guest source-order payload
+selection and IEEE_MODE quieting. Every emitted shift is bounded below its
+integer width, including discarded select arms. The host float-control
+requirements follow the [Khronos float controls specification](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html);
+integer operations and bitcasts follow [SPIR-V](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html).
+
+Other lowered operations include negation and absolute value on the sign bit, so a
+NaN keeps its payload; floor, ceiling, truncation and round-to-even, where a
+denormal input gets the result its sign gives, such as -1 for floor of a negative
+one, without the device rounding it; every comparison, on the bits (NaNs
+unordered, the zeros equal, other values ordered by their sign and magnitude), so
+a denormal compares as itself; minimum and maximum with `interp`'s rule (a NaN
+operand yields the other, and -0 < +0), also on the bits; conversions from 32-bit
+integers with round to nearest even;
+and conversions to 32-bit integers, where NaN or a truncated value outside the
+integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
+reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
+within some ULPs; `fma`, which Vulkan may not fuse; `ldexp`, whose overflow Vulkan
+leaves undefined; round-toward-zero conversions, since Vulkan allows the
+`FPRoundingMode` decoration only on 16-bit results; and width conversions.
+
+**LDS.** The dispatch's LDS allocation (`lds_bytes`, at most `spirv::MAX_LDS_BYTES`)
+is a zero-initialized workgroup array of `lds_bytes / 4` words
+(`shaderZeroInitializeWorkgroupMemory`), declared only if the program uses LDS and
+reported as `Interface::lds_bytes`. Accesses follow `interp`: a dword past the
+allocation reads 0 and a store to it is dropped, reads ignore EXEC, and a byte or
+half-word store replaces only its bits with an atomic compare-exchange loop, so other
+lanes' bytes of the same dword survive and a byte several lanes store is one lane's.
+`s_barrier` lowers to a workgroup control barrier with acquire-release
+workgroup-memory semantics. Each LDS store has a subgroup control barrier before and
+after it: the guest wave runs in lockstep, so the wave's earlier reads must not see
+it and its later reads must. The runner rejects allocations above the device's
+`maxComputeSharedMemorySize`, or devices without
+`shaderZeroInitializeWorkgroupMemory`, with `UnsupportedDevice`.
+
+**LDS atomics.** An `LdsAtomic` with a 32-bit operation (swap, compare-swap,
+add, subtract, reverse subtract, signed and unsigned min and max, and, or, xor,
+inc, dec, mask-or, clamped subtract, wrap, and the float `ds_cmpst_f32`,
+`ds_add_f32` and `ds_min_f32`/`ds_max_f32`) follows `interp`:
+active lanes whose dword lies inside the allocation apply it in lane order, each
+getting the value it replaced, and other lanes get 0. A wave's entire instruction
+has one order across addresses, matching the wavefront-wide global LDS order
+described by the [AMDGPU GFX10-GFX11 memory model](https://llvm.org/docs/AMDGPUUsage.html#memory-model-gfx10-gfx11).
+For a multiwave workgroup, a finite loop gives each subgroup one turn in subgroup-id
+order; every invocation meets a workgroup barrier before the phase and after each
+turn, outside the selected subgroup's branch. No subgroup spins waiting for another.
+Other LDS observers therefore cannot see a partly completed instruction. The lanes
+of the dword (grouped by the lowest pending lane, one group per dword) fold their
+operations, broadcast lane by lane, from the dword's value, and the lowest lane
+stores the result with a compare-exchange. Its retained retry is conservative:
+the ordered phase prevents other waves from contending with it. `LdsAppend` (`ds_append`,
+`ds_consume`) is one atomic add or subtract by the wave's lowest launched lane
+(EXEC doesn't matter, as in `interp`), whose
+old value every lane gets; a counter past the allocation is untouched and reads 0.
+Subgroup barriers before and after each order it with the wave's other LDS
+accesses. In a multiwave workgroup, atomic and append sites need the same
+all-invocation reachability proof as a workgroup barrier, including loop-limit
+exits; optional sites, sites following or inside loops, and sites bypassed by
+an exit fail with `Error::SkippableAtomic`. Singlewave sites keep the existing
+lowering without these workgroup barriers or restrictions. The float operations
+keep `interp`'s rules on the bits alone, so they need no float controls:
+`ds_cmpst_f32` compares as floats (+0 equals -0, a NaN equals nothing, denormals
+as themselves); `ds_add_f32` flushes denormal operands and sums to zeros of their
+sign as the float mode says, adds with the software f32 add (an invalid sum is
+0xFFC00000) and returns a NaN operand quieted, the data's first; `ds_min_f32` and
+`ds_max_f32` order denormals as zeros of their sign, with positive ones just above
++0, keep the data on a tie for min, yield the other operand for a NaN one and
+return a signaling NaN quieted. 64-bit atomics, which would need LDS aliased as
+64-bit words (`VK_KHR_workgroup_memory_explicit_layout`) and
+`shaderSharedInt64Atomics`, are rejected.
+
+**Limits.**
+
+- Within one instruction, SPIR-V doesn't define the order of different lanes'
+  stores to the same dword, while the interpreter stores in lane order.
+- Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
+  interpreter instead releases a barrier when the other waves have ended. So
+  `emit_compute` lowers a barrier only if every invocation reaches it: its block
+  must dominate every reachable exit (a guest return, an unreachable block, or
+  a loop header's injected iteration-limit return), and
+  no loop may run before it or around it, since the `LOOP_LIMIT` bound returns.
+  Anything else fails with `Error::SkippableBarrier` rather than risking a hang or
+  device loss. This also rejects a barrier in one branch when another branch
+  loops forever and eventually returns at the loop limit. This rejects valid
+  guest programs with loops before a barrier.
+- No test catches a missing subgroup barrier around LDS stores: devices tested so
+  far keep a subgroup in lockstep without them.
+- An arithmetic NaN's payload is not defined by the IR. The translator quiets NaN
+  results explicitly, so translated programs match `interp` bit for bit, but SSA
+  that skips that, such as the add of `v_mad_f32`, may differ in a payload.
+- Software add/subtract/multiply uses substantially more instructions than native
+  float arithmetic. Instruction growth and exact output are tested; sustained
+  title-shader performance is unmeasured. An optimized native path would need
+  explicit device capability selection and independent exactness validation.
+- Buffers are declared `Aliased` but not `Coherent`. Communication between
+  invocations through buffers during one dispatch is not claimed.
+- A loop header that holds a store and ends in a conditional branch is rejected
+  with `Error::Unstructured`.
+- No test triggers `WAVE_LAYOUT`: a device that honours the required subgroup size
+  never sets it.
+- Only the check harness in `nw-vulkan` (`guest::run_compute`) runs modules. It
+  copies buffers from host vectors. Binding canonical guest memory through the
+  scheduler is later work.
+
+**Cost.** Emission takes O(v + b) time and memory for v values and b blocks, plus a
+constant number of instructions per buffer, scalar or LDS dword, lane read, loop
+header, float arithmetic, rounding, minimum or maximum, float-to-integer conversion, LDS atomic
+and return. Verification also constructs dominators, and barrier validation costs
+O(e log b + k*x) time for e edges, k synchronization sites and x exit sites, including loop
+headers, with O(v + b + e) memory. A register window costs O(w) selects for w registers. At run time, an
+LDS atomic costs O(a) broadcasts and folds for a active lanes per attempt, and one
+compare-exchange per dword updated and attempt. Multiwave ordering adds O(s) turn
+and barrier steps per invocation for s subgroups; s is at most 32, checked by the
+1024-invocation workgroup limit before emission. Its emitted loop has constant size
+across increasing workgroup sizes (`multiwave_atomic_synchronization_is_bounded`).
+In a release build, chains of 1,000,
+2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
+in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
+(`Error::TooLarge`). `module_size_grows_linearly_with_the_program`
+checks the word counts.
+
+Software float arithmetic has a substantial constant cost: for 1, 10
+and 100 raw SSA operations, add emits 1,126 / 7,255 / 68,545 SPIR-V words,
+subtract 1,131 / 7,305 / 69,045, and multiply 1,081 / 6,544 / 61,174. Each additional
+operation costs 681, 686 and 607 words respectively, including explicit exceptional
+handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
+checks this linear growth and absence of native float arithmetic/denormal capability.
+These are emitted-code costs, not GPU timing or throughput measurements.
+
+**Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
+types without the interpreter's meaning) and growth. Its
+ignored tests run `spirv-val --target-env vulkan1.3` on every fixture, and on
+every float program, after checking that it declares the float controls (the
+float LDS atomics, on the bits alone, declare none) and has no native float
+arithmetic or denormal capability.
+`nw-vulkan/tests/guest.rs` has these ignored GPU tests:
+
+- Twelve integer fixtures (`testing::int_programs`), compared with expected values
+  computed per wave without the compiler. The nine without LDS run 64 invocations:
+  one full wave64, or two wave32 waves; the three LDS fixtures run one wave32's lanes.
+  The interpreter checks the same expectations, running two wave32 waves as a
+  workgroup that shares memory. `int-ops` covers most
+  integer operations, including high multiplies, find-bit, bit fields, carries, a
+  shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
+  merge with a phi, and `nested-break` breaks from an arm of an inner loop.
+  `lds-exchange` stores and reads dwords, bytes, sign-extended half-words and
+  dwords past a 256-byte allocation, against a byte model of the rules above.
+  `lds-forms` covers zero-initialized LDS, a 64-bit store, a half-word store with
+  lanes masked off by EXEC, unsigned half-word and signed byte reads, and a
+  two-dword read whose address wraps.
+  `lds-atomics` applies every integer atomic to dwords all lanes share, so each
+  lane's result depends on the lanes before it, adds and swaps at addresses from
+  the input that spread lanes over sixteen dwords, half of them past the
+  allocation, and also covers an address past the allocation, lanes masked off by EXEC, two appends and a consume, an append
+  past the allocation and a readback, against a sequential model.
+  `scalar-loads` reads an `s_load` the host performed, and `s_buffer_load`s from
+  their buffer: at a constant offset, and with offsets from a VGPR past the end,
+  past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
+  stride's records only because they span more than 2^32 bytes, and unaligned
+  where those records would cover it.
+- `testing::float_programs`: 33 programs (add, subtract, multiply, minimum,
+  maximum, the four roundings, four conversions, 14 comparisons, an add with
+  negated absolute operands, a clamped multiply, and `ds_add_rtn_f32`,
+  `ds_min_rtn_f32`, `ds_max_rtn_f32` and `ds_cmpst_rtn_f32` applied to a dword
+  per lane) over 64 lanes: 32 edge cases (signed zeros, a denormal and its
+  negation, ties, integers that round to even, the integer limits, infinities,
+  quiet, signaling and payload NaNs), each met by its neighbour both ways round,
+  and 32 designed pairs (denormal and zero ties, a quiet or signaling NaN with a
+  number both ways round, two signaling NaNs, infinities with numbers, an
+  invalid product, sums that are denormal, zero or overflow, addition ties), at
+  wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp), with
+  input denormals kept but results flushed, and in IEEE mode with denormals,
+  compared bit for bit with the interpreter, NaN payloads included. The LDS
+  programs check the returned old value too.
+- `portable_float_arithmetic_matches_native_oracle`: 45,494 pairs per add/subtract/
+  multiply (136,482 exact results for one supported wave), using every edge pair,
+  every finite exponent near cancellation/rounding distances, explicit multiplication
+  halfway/underflow/overflow cases and 16,384 fixed-seed full-bit random pairs.
+  The independent oracle uses native CPU f32 arithmetic, plus guest NaN
+  source-order/quiet rules. `UnsupportedDevice` fails this test; only an unsupported
+  wave size is skipped. Buffers/status and synchronization-validation messages
+  are checked on every dispatch.
+- Negation and absolute value, which the translator folds into integer operations,
+  through an SSA edit, against the sign bit flipped or cleared.
+- Each edge case converted alone to a signed and an unsigned integer through an SSA
+  edit that skips the translator's clamp: `UNDEFINED` exactly for NaN and for
+  values out of range.
+- Every lane stores a different byte to one LDS byte; the result must be one lane's.
+- `lds_atomics_are_one_step_per_wave`: 256 invocations add 1 to one of two LDS
+  dwords (by lane bit 5, so a wave64 updates both, one group led by lane 32), 20
+  times per device; each 32 lanes must get a contiguous run of old values and each
+  sum must be 128.
+- `lds_atomic_address_groups_preserve_one_wave_order`: 256 invocations, with
+  alternating waves visiting two counters in opposite lane-address order. Each
+  wave contributes equally to both, so its returned predecessor count must agree
+  across addresses. The unchanged emitter failed this oracle on actual GPU before
+  adding ordered phases; the interpreter passes it.
+- `ordered_lds_appends_keep_each_waves_result`: multiwave append and consume
+  phases retain each wave's own returned counter value.
+- `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
+  exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
+  `ComputeRun::run_group` runs the same program as an interpreter wave group.
+- A buffer-mode matrix: eight V# variants, each on the load and the store side,
+  over one full wave of each size, compared word for word with the interpreter.
+- Aliased bindings: the load and store V#s name one guest buffer; both bindings
+  read back the interpreter's result. Partially overlapping bindings are rejected.
+- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
+  loads, with a moved and an unaligned base), `ABSENT_LANE`
+  (a lane outside the launched lanes, and a lane past a full wave),
+  `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
+  `LOOP_LIMIT` (an endless guest loop).
+
+```powershell
+cargo test -p nw-shader --locked --test spirv -- --include-ignored
+cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-threads=1
+```
+
+A device that can't require the wave size for compute, or lacks maximal
+reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
+on a device needs one whose subgroup size range includes 64. `neonwake
+vulkan-info` reports each device's `required_size_stage_bits`.
+The float tests also skip a program on a device without the float controls it
+needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
+a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
+in default and IEEE mode, including add/subtract/multiply despite the device
+reporting no f32 denormal preservation. The separate native-CPU arithmetic oracle
+passes all 136,482 exact results. Wave64 and a second vendor remain untested;
+the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
+Hardware checks retain Khronos synchronization validation and disable implicit
+layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
+not establish target-title playability.
+
 ## Tests and limits
 
 `tests/canonical_memory.rs` tests alias invalidation, immutable captured bytes,
@@ -123,12 +468,12 @@ optimization. The imported MODE-register tests were removed, and need to be rewr
 `tests/limits.rs` tests the limits above. Optimized and unoptimized results are compared, and selected tests
 also compare independent expected values or a direct control-flow oracle.
 
-No device objects, SPIR-V, Vulkan dispatch, texture upload, runtime RT structures,
-console equivalence or target-title performance are established.
+Texture upload, runtime RT structures, console equivalence and target-title
+performance are not established. Guest compute runs on a device only through the
+check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next integration: adapt `ps5gpu`'s SPIR-V emission against Neonwake's binding,
-publication and capability contracts, run `spirv-val`, then compare device readback
-with independent synthetic expectations. Validate float controls and wave behavior
-on each supported device profile before claiming fidelity.
+Next: scalar loads through the device-address table, 64-bit LDS atomics, GDS, the
+float operations Vulkan doesn't compute exactly, a guest vertex and fragment pair,
+and binding guest memory through the scheduler.

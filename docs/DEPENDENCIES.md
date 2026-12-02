@@ -47,6 +47,10 @@ NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
 consumer uses canonical host memory. No third-party Rust dependency was added.
 
+NW-20 adds a workspace-only dependency from `nw-vulkan` to `nw-shader`, so the GPU
+checks can run lowered guest modules. No third-party Rust dependency was added; the
+SPIR-V encoder uses no library.
+
 `ash` uses only its `loaded` and `std` features, not the default `debug` feature.
 `loaded` finds Vulkan at run time, so building does not need the Vulkan SDK. The
 bindings target Vulkan 1.3.281, so newer extensions need another review. No GPU memory

@@ -106,6 +106,19 @@ pub struct Buffer {
     allocation_size: u64,
 }
 
+/// Device features that only some checks enable, and only where supported.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Features {
+    /// Lets a pipeline require a subgroup size (guest waves).
+    pub subgroup_size_control: bool,
+    pub shader_int64: bool,
+    /// Lets a module zero-initialize workgroup memory (guest LDS).
+    pub zero_initialize_workgroup_memory: bool,
+    /// Lets a module declare `MaximallyReconvergesKHR`. The caller must also
+    /// pass `VK_KHR_shader_maximal_reconvergence` in the extensions.
+    pub maximal_reconvergence: bool,
+}
+
 /// A child of a device, to be destroyed by its [`Gpu`].
 pub enum Object {
     Buffer(vk::Buffer),
@@ -253,13 +266,16 @@ impl Gpu {
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
     /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
     /// graphics and compute queue families, and that the instance enabled every
-    /// extension that the device `extensions` depend on. Unsupported extensions
-    /// are an error.
+    /// extension that the device `extensions` depend on, that it supports every
+    /// feature `optional` requests, and that `extensions` holds
+    /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
+    /// reconvergence. Unsupported presentation extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
         family: u32,
         extensions: &[&CStr],
+        optional: Features,
     ) -> Result<Self, Error> {
         let presentation = extensions.contains(&ash::ext::swapchain_maintenance1::NAME);
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
@@ -294,16 +310,25 @@ impl Gpu {
             .queue_priorities(&[1.0])];
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
-            .dynamic_rendering(true);
+            .dynamic_rendering(true)
+            .subgroup_size_control(optional.subgroup_size_control)
+            .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory);
+        let core = vk::PhysicalDeviceFeatures::default().shader_int64(optional.shader_int64);
         let mut timeline_features =
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
+            .shader_maximal_reconvergence(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
+            .enabled_features(&core)
             .push_next(&mut features);
         let mut info = info.push_next(&mut timeline_features);
         if presentation {
             info = info.push_next(&mut maintenance);
+        }
+        if optional.maximal_reconvergence {
+            info = info.push_next(&mut reconvergence);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.
@@ -318,7 +343,8 @@ impl Gpu {
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
-        // only one queue and the two listed features are requested. Requested
+        // only one queue and the listed features are requested: the optional ones
+        // only when the caller found them supported. Requested
         // extensions are valid C strings whose instance dependencies are enabled,
         // by the preconditions. `info` borrows locals that outlive the call.
         let device = unsafe { context.instance.create_device(physical, &info, None) }?;

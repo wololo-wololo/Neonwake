@@ -7,7 +7,7 @@
 //! compiles raw machine code and executes it in the IR interpreter, so
 //! instruction semantics can be checked against reference vectors.
 
-use crate::interp::Machine;
+use crate::interp::{GroupMemory, Machine, WaveGroup};
 use crate::program::decode_blob;
 use crate::ssa::{Function, Stage, SystemValue};
 use crate::translate::{FloatMode, InputValue, TranslateOptions, compile};
@@ -457,19 +457,22 @@ impl ComputeRun {
     }
 
     fn machine(&self) -> Machine<'static> {
-        let mut m = Machine::new(self.wave_size, self.threads);
-        m.user_data = self.user_data.clone();
+        let mut m = self.lanes(0..self.threads);
         m.memory.write_words(self.code_address, &self.code);
-        let ids: Vec<u32> = (0..self.threads).collect();
-        m.system.insert(SystemValue::LocalInvocationId(0), ids);
-        m.system.insert(
-            SystemValue::LocalInvocationId(1),
-            vec![0; self.threads as usize],
-        );
-        m.system.insert(
-            SystemValue::LocalInvocationId(2),
-            vec![0; self.threads as usize],
-        );
+        m
+    }
+
+    /// A machine for the invocations `ids` (along x), without memory.
+    fn lanes(&self, ids: std::ops::Range<u32>) -> Machine<'static> {
+        let count = ids.len();
+        let mut m = Machine::new(self.wave_size, count as u32);
+        m.user_data = self.user_data.clone();
+        m.system
+            .insert(SystemValue::LocalInvocationId(0), ids.collect());
+        for c in 1..3 {
+            m.system
+                .insert(SystemValue::LocalInvocationId(c), vec![0; count]);
+        }
         m
     }
 
@@ -494,6 +497,47 @@ impl ComputeRun {
         setup(&mut m);
         m.run(f).map_err(|e| format!("run: {e}\n{f}"))?;
         Ok(m)
+    }
+
+    /// Runs `f` as the workgroup's `threads / wave_size` waves, one thread
+    /// each, sharing memory and LDS through a [`WaveGroup`]: one wave runs
+    /// at a time and hands over at `s_barrier`. `setup` prepares the shared
+    /// memory; the memory after every wave ended is returned.
+    pub fn run_group(
+        &self,
+        f: &Function,
+        setup: &dyn Fn(&mut Machine),
+    ) -> Result<GroupMemory, String> {
+        let wave = self.wave_size;
+        let mut first = self.machine();
+        setup(&mut first);
+        let shared = GroupMemory {
+            memory: std::mem::take(&mut first.memory),
+            lds: std::mem::take(&mut first.lds),
+            gds: std::mem::take(&mut first.gds),
+        };
+        let waves = self.threads.div_ceil(wave);
+        let group = std::sync::Arc::new(WaveGroup::new(waves, shared));
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..waves)
+                .map(|w| {
+                    let group = group.clone();
+                    scope.spawn(move || {
+                        let first = w * wave;
+                        let mut m = self.lanes(first..self.threads.min(first + wave));
+                        m.group = Some(group);
+                        m.run(f).map_err(|e| format!("wave {w}: {e}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("a wave panicked".into())))
+                .collect()
+        });
+        results.into_iter().collect::<Result<(), String>>()?;
+        let group = std::sync::Arc::into_inner(group).ok_or("a wave kept its group")?;
+        Ok(group.into_memory())
     }
 
     /// Run both unoptimized and optimized; the memory must agree. Returns
@@ -528,10 +572,16 @@ pub struct IoTest {
     pub input_base: u64,
     pub output_base: u64,
     pub dwords: usize,
+    /// The LDS allocation the interpreter runs with.
+    pub lds_bytes: usize,
+    /// Words at [`CONST_BASE`], for scalar loads.
+    pub constants: Vec<u32>,
 }
 
 pub const INPUT_BASE: u64 = 0x1_0000_0000;
 pub const OUTPUT_BASE: u64 = 0x2_0000_0000;
+/// Where [`IoTest::with_constants`] places its constant words.
+pub const CONST_BASE: u64 = 0x1000;
 
 impl IoTest {
     pub fn new(code: &[u32], threads: u32, dwords: usize) -> Self {
@@ -549,7 +599,24 @@ impl IoTest {
             input_base: INPUT_BASE,
             output_base: OUTPUT_BASE,
             dwords,
+            lds_bytes: 65536,
+            constants: Vec::new(),
         }
+    }
+
+    /// Places `words` at [`CONST_BASE`] and appends to the user data, from
+    /// word 8: a V# of them (stride 0) at s[8:11], their address at s[12:13], a
+    /// V# with an 11-byte stride and 5 records at s[14:17], and a V# with a
+    /// 2-byte stride and 2^31 + 2 records (2^32 + 4 bytes) at s[18:21].
+    pub fn with_constants(mut self, words: &[u32]) -> Self {
+        let bytes = 4 * words.len() as u32;
+        let user = &mut self.run.user_data;
+        user.extend(buffer_descriptor(CONST_BASE, 0, bytes, 0x1101_6FAC));
+        user.extend([CONST_BASE as u32, (CONST_BASE >> 32) as u32]);
+        user.extend(buffer_descriptor(CONST_BASE, 11, 5, 0x1101_6FAC));
+        user.extend(buffer_descriptor(CONST_BASE, 2, 0x8000_0002, 0x1101_6FAC));
+        self.constants = words.to_vec();
+        self
     }
 
     /// The rows were measured with these float controls.
@@ -561,13 +628,946 @@ impl IoTest {
     /// Run with `input`; returns the output words (prefilled 0xdeadbeef),
     /// after checking the optimized and unoptimized runs agree.
     pub fn run(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        let ob = self.output_base;
+        let m = self
+            .run
+            .run_checked(&self.setup(input), &[(ob, self.dwords)])?;
+        Ok(m.memory.read_words(ob, self.dwords))
+    }
+
+    /// [`Self::run`] for a workgroup of one or more waves: more than one runs
+    /// through [`ComputeRun::run_group`], sharing memory and LDS.
+    pub fn run_workgroup(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        if self.run.threads <= self.run.wave_size {
+            return self.run(input);
+        }
+        let function = self.run.compile(true)?;
+        let shared = self.run.run_group(&function, &self.setup(input))?;
+        Ok(shared.memory.read_words(self.output_base, self.dwords))
+    }
+
+    fn setup<'a>(&'a self, input: &'a [u32]) -> impl Fn(&mut Machine) + 'a {
         let (ib, ob, n) = (self.input_base, self.output_base, self.dwords);
-        let setup = move |m: &mut Machine| {
+        move |m: &mut Machine| {
+            m.lds.resize(self.lds_bytes, 0);
+            m.memory.write_words(CONST_BASE, &self.constants);
             m.memory.write_words(ib, input);
             m.memory.write_words(ob, &vec![0xDEAD_BEEF; n]);
-        };
-        let m = self.run.run_checked(&setup, &[(ob, n)])?;
-        Ok(m.memory.read_words(ob, n))
+        }
+    }
+}
+
+/// Integer programs in the [`IoTest`] layout, each with an input and its
+/// expected output computed here without the compiler. Shared by the
+/// interpreter, SPIR-V and device tests. Added for Neonwake on 2026-12-02.
+pub mod int_programs {
+    use super::IoTest;
+    use super::asm::*;
+
+    /// Input and output words of every program, and the invocations a device
+    /// runs it with: one full wave64, or two wave32 waves, which the
+    /// interpreter runs as a workgroup (`ComputeRun::run_group`).
+    pub const LANES: usize = 64;
+
+    /// Lanes of the LDS fixtures: one wave32, or part of a wave64. LDS is
+    /// shared by the workgroup, so more waves would race on it.
+    pub const ONE_WAVE: usize = 32;
+
+    /// The first lane of `lane`'s wave: cross-lane operations stay inside it.
+    fn wave_base(lane: usize, wave: u32) -> usize {
+        lane - lane % wave as usize
+    }
+
+    pub struct IntProgram {
+        pub name: &'static str,
+        /// The dispatch's LDS allocation; 0 for programs without LDS.
+        pub lds_bytes: u32,
+        /// Words at [`CONST_BASE`](super::CONST_BASE); empty for programs
+        /// without scalar loads.
+        pub constants: Vec<u32>,
+        /// Invocations a device runs the program with, and the words of its
+        /// input and expected output.
+        pub lanes: usize,
+        pub code: Vec<u32>,
+        pub input: Vec<u32>,
+        pub expected: Vec<u32>,
+    }
+
+    impl IntProgram {
+        /// The harness for this program at `wave`: its lanes, with its LDS
+        /// allocation and constants. Run it with [`IoTest::run_workgroup`].
+        pub fn io_test(&self, wave: u32) -> IoTest {
+            let lanes = self.lanes;
+            let mut test = IoTest::with_wave(&self.code, wave, lanes as u32, lanes);
+            test.lds_bytes = self.lds_bytes as usize;
+            if !self.constants.is_empty() {
+                test = test.with_constants(&self.constants);
+            }
+            test
+        }
+    }
+
+    /// Scalar loads, with the words of [`IoTest::with_constants`]: C[i] is
+    /// constant word i (16 of them), and d = 60, the input of each wave's first
+    /// lane, is read with `v_readfirstlane_b32`, so the host cannot evaluate
+    /// offsets built from it. Each lane computes, from its input x:
+    /// - s[40:41] = (C[2], C[3]) by `s_load_dwordx2` from the constants'
+    ///   address (a load the host performs into the flattened table);
+    /// - s42 = C[1] by `s_buffer_load_dword` at offset 4, which the plan
+    ///   leaves to the buffer binding;
+    /// - s[46:47] = (C[15], 0) by `s_buffer_load_dwordx2` at offset d, whose
+    ///   second dword is past the 64 bytes;
+    /// - s49 = 0 by `s_buffer_load_dword` at d - 64 plus 8, whose sum passes
+    ///   2^32;
+    /// - s[50:51] = (C[12], 0) through the V# of 11-byte records (5 of them,
+    ///   55 bytes) at offset d - 12 = 48: the first dword ends at byte 52,
+    ///   inside record 4, and the second at byte 60, past it, though it
+    ///   starts inside it (offset 52 is record 4, byte 8);
+    /// - s53 = 0 through the V# of 2-byte records at d - 64 plus 8 again: its
+    ///   2^32 + 4 bytes cover the unaligned offset that marks the overflow,
+    ///   which reads 0 only because it is unaligned;
+    /// - s54 = C[1] through the same V# at offset 4, which only its size
+    ///   beyond 2^32 bytes covers.
+    ///
+    /// v3 = ((x + C2) ^ C3) + C1 ^ C15 + C12 ^ C1, the other loads adding 0.
+    pub fn scalar_loads(_wave: u32) -> IntProgram {
+        const LITERAL: u32 = 255;
+        let constants: Vec<u32> = (1..=16u32)
+            .map(|i| i.wrapping_mul(0x0101_0101) ^ (i << 28))
+            .collect();
+        let mut code = prologue();
+        code.extend(smem(0x01, 40, 6, 8, NULL)); // s_load_dwordx2 s[40:41], s[12:13], 0x8
+        code.extend(smem(0x08, 42, 4, 4, NULL)); // s_buffer_load_dword s42, s[8:11], 0x4
+        code.push(vop1(0x02, 44, 256 + 2)); // v_readfirstlane_b32 s44, v2
+        code.extend(smem(0x09, 46, 4, 0, 44)); // s_buffer_load_dwordx2 s[46:47], s[8:11], s44
+        code.push(sop2(0x00, 45, 44, LITERAL)); // s_add_u32 s45, s44, -64
+        code.push((-64i32) as u32);
+        code.extend(smem(0x08, 49, 4, 8, 45)); // s_buffer_load_dword s49, s[8:11], s45 offset:8
+        code.push(sop2(0x00, 52, 44, LITERAL)); // s_add_u32 s52, s44, -12
+        code.push((-12i32) as u32);
+        code.extend(smem(0x09, 50, 7, 0, 52)); // s_buffer_load_dwordx2 s[50:51], s[14:17], s52
+        code.extend(smem(0x08, 53, 9, 8, 45)); // s_buffer_load_dword s53, s[18:21], s45 offset:8
+        code.extend(smem(0x08, 54, 9, 4, NULL)); // s_buffer_load_dword s54, s[18:21], 0x4
+        code.push(vop2(0x25, 3, 40, 2)); // v_add_nc_u32 v3, s40, v2
+        for (op, s) in [
+            (0x1D, 41),
+            (0x25, 42),
+            (0x1D, 46),
+            (0x25, 47),
+            (0x1D, 49),
+            (0x25, 50),
+            (0x1D, 51),
+            (0x25, 53),
+            (0x1D, 54),
+        ] {
+            code.push(vop2(op, 3, s, 3));
+        }
+        let mut input: Vec<u32> = (0..LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+        // d is read from the wave's first lane, so every wave starts with it.
+        for x in input.iter_mut().step_by(32) {
+            *x = 60;
+        }
+        let c = &constants;
+        let expected = input
+            .iter()
+            .map(|&x| {
+                ((x.wrapping_add(c[2]) ^ c[3]).wrapping_add(c[1]) ^ c[15]).wrapping_add(c[12])
+                    ^ c[1]
+            })
+            .collect();
+        IntProgram {
+            name: "scalar-loads",
+            lds_bytes: 0,
+            constants,
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// v1 = tid * 4 (byte offset); v2 = input[tid] (s[0:3], idxen).
+    pub fn prologue() -> Vec<u32> {
+        let mut c = vec![vop2(0x1A, 1, inline_u32(2), 0)]; // v_lshlrev_b32 v1, 2, v0
+        c.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            2,
+            0,
+            0,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        c
+    }
+
+    /// Store v`reg` to output[tid] (s[4:7], idxen).
+    pub fn store(reg: u32) -> Vec<u32> {
+        mubuf(
+            OP_BUFFER_STORE_DWORD,
+            reg,
+            0,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        )
+    }
+
+    fn finish(mut code: Vec<u32>, reg: u32) -> Vec<u32> {
+        code.extend(store(reg));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// v3 = v2 > 16 ? 2 : 1, with s_and_saveexec / s_xor / execz branches.
+    pub fn if_else(_wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(2)));
+        code.push(sop2(0x13, EXEC_LO, 10, EXEC_LO)); // s_xor_b64 exec, s[10:11], exec
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(1)));
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
+        IntProgram {
+            name: "if-else",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// [`if_else`] with the store inside each arm, under a partial EXEC, so
+    /// each arm's store must keep the other arm's lanes unchanged.
+    pub fn store_in_arms(_wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        let store_len = store(3).len() as i32;
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1 + store_len));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(2)));
+        code.extend(store(3));
+        code.push(sop2(0x13, EXEC_LO, 10, EXEC_LO)); // s_xor_b64 exec, s[10:11], exec
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1 + store_len));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(1)));
+        code.extend(store(3));
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        code.push(S_ENDPGM);
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
+        IntProgram {
+            name: "store-in-arms",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code,
+            input,
+            expected,
+        }
+    }
+
+    /// A wave-uniform SCC branch whose taken arm stores and sets s18, merged
+    /// with the other arm's s18: v3 = v2 + (input[5] < 50 ? 7 : 9), stored
+    /// over the arm's store.
+    pub fn uniform_branch(wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.extend(vop3(0x360, 17, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s17, v2, 5
+        code.push(sopc(0x0A, 17, inline_u32(50))); // s_cmp_lt_u32 s17, 50
+        let arm = 1 + store(2).len() as i32 + 1;
+        code.push(branch(SOPP_CBRANCH_SCC0, arm));
+        code.push(s_mov_b32(18, inline_u32(7)));
+        code.extend(store(2));
+        code.push(branch(SOPP_BRANCH, 1));
+        code.push(s_mov_b32(18, inline_u32(9)));
+        code.push(vop2(0x25, 3, 18, 2)); // v_add_nc_u32 v3, s18, v2
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let add = if input[wave_base(lane, wave) + 5] < 50 {
+                    7
+                } else {
+                    9
+                };
+                input[lane] + add
+            })
+            .collect();
+        IntProgram {
+            name: "uniform-branch",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// Counts v3 up to v2 in a loop whose lanes leave at different times.
+    pub fn divergent_loop(_wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(sop1(0x04, 12, EXEC_LO)); // s_mov_b64 s[12:13], exec
+        let start = code.len();
+        code.push(vopc(0xD1, vgpr(3), 2)); // v_cmpx_lt_u32 v3, v2
+        code.push(branch(SOPP_CBRANCH_EXECZ, 2));
+        code.push(vop2(0x25, 3, inline_u32(1), 3)); // v_add_nc_u32 v3, 1, v3
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_BRANCH, delta));
+        code.push(sop1(0x04, EXEC_LO, 12)); // s_mov_b64 exec, s[12:13]
+        let input: Vec<u32> = (0..LANES as u32).map(|i| (i * 7) % 13).collect();
+        IntProgram {
+            name: "divergent-loop",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            expected: input.clone(),
+            input,
+        }
+    }
+
+    /// A uniform scalar loop with two exits that leave different s22 values,
+    /// so its merge block has a phi: s20 counts from 1, leaving with s22 = 1
+    /// at 3, or with s22 = 2 once it reaches n = (input[5] & 7) + 1.
+    /// v3 = v2 + s22.
+    pub fn two_exit_loop(wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(s_mov_b32(20, inline_u32(0)));
+        code.extend(vop3(0x360, 21, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s21, v2, 5
+        code.push(sop2(0x0E, 21, 21, inline_u32(7))); // s_and_b32 s21, s21, 7
+        code.push(sop2(0x00, 21, 21, inline_u32(1))); // s_add_u32 s21, s21, 1
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        code.push(s_mov_b32(22, inline_u32(1)));
+        code.push(sopc(0x06, 20, inline_u32(3))); // s_cmp_eq_u32 s20, 3
+        code.push(branch(SOPP_CBRANCH_SCC1, 3));
+        code.push(s_mov_b32(22, inline_u32(2)));
+        code.push(sopc(0x0A, 20, 21)); // s_cmp_lt_u32 s20, s21
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_SCC1, delta));
+        code.push(vop2(0x25, 3, 22, 2)); // v_add_nc_u32 v3, s22, v2
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let n = (input[wave_base(lane, wave) + 5] & 7) + 1;
+                input[lane] + if n >= 3 { 1 } else { 2 }
+            })
+            .collect();
+        IntProgram {
+            name: "two-exit-loop",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// An inner loop that breaks from inside an arm, nested in an outer loop
+    /// that runs three times, so the value set in the arm reaches the outer
+    /// loop's phis (found by review: an early loop exit into the inner merge
+    /// would bypass the arm). Inner loop, s20 = 1, 2, 3: at 2 it continues at
+    /// once; otherwise s22 = s20 + 5, and it breaks once s20 reaches 3. Each
+    /// outer iteration adds s22 = 8 to v3, starting from v2.
+    pub fn nested_break(_wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        code.push(s_mov_b32(23, inline_u32(0)));
+        let outer = code.len();
+        code.push(s_mov_b32(20, inline_u32(0)));
+        code.push(s_mov_b32(21, inline_u32(2)));
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        code.push(sopc(0x06, 20, 21)); // s_cmp_eq_u32 s20, s21
+        code.push(branch(SOPP_CBRANCH_SCC1, 3)); // to the inner back edge
+        code.push(sop2(0x00, 22, 20, inline_u32(5))); // s_add_u32 s22, s20, 5
+        code.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+        code.push(branch(SOPP_CBRANCH_SCC0, 1)); // break, from the arm
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_BRANCH, delta)); // inner back edge
+        code.push(vop2(0x25, 3, 22, 3)); // v_add_nc_u32 v3, s22, v3
+        code.push(sop2(0x00, 23, 23, inline_u32(1))); // s_add_u32 s23, s23, 1
+        code.push(sopc(0x0A, 23, inline_u32(3))); // s_cmp_lt_u32 s23, 3
+        let delta = outer as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_SCC1, delta)); // outer back edge
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| x + 3 * 8).collect();
+        IntProgram {
+            name: "nested-break",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// v3 = popcount(lanes with odd input) + readlane(v2, 5).
+    pub fn lane_mask(wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vop2(0x1B, 4, inline_u32(1), 2)); // v_and_b32 v4, 1, v2
+        code.extend(vop3(0xC5, 20, inline_u32(0), vgpr(4), 0)); // v_cmp_ne_u32 s[20:21], 0, v4
+        code.push(sop1(0x10, 16, 20)); // s_bcnt1_i32_b64 s16, s[20:21]
+        code.extend(vop3(0x360, 17, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s17, v2, 5
+        code.push(sop2(0x00, 16, 16, 17)); // s_add_u32 s16, s16, s17
+        code.push(vop1(OP_V_MOV_B32, 3, 16));
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let base = wave_base(lane, wave);
+                let lanes = &input[base..base + wave as usize];
+                let odd = lanes.iter().filter(|&&x| x & 1 == 1).count() as u32;
+                odd + input[base + 5]
+            })
+            .collect();
+        IntProgram {
+            name: "lane-mask",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            expected,
+            input,
+        }
+    }
+
+    /// One instance of most supported integer operations, folded into v3 by
+    /// alternate adds and xors: bit reversal, high multiplies, min/max,
+    /// find-bit, bit count, bit-field extract and insert, add with carry and a
+    /// select on it, shifts, a lane shuffle (ds_bpermute_b32), a register
+    /// window (v_movrels_b32 under a run-time M0) and a 64-bit multiply-add.
+    /// The expectations follow the ISA's definitions, computed here.
+    pub fn int_ops(wave: u32) -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(0x38, 5, vgpr(2))); // v_bfrev_b32 v5, v2
+        code.extend(vop3(0x16A, 6, vgpr(2), vgpr(5), 0)); // v_mul_hi_u32 v6, v2, v5
+        code.extend(vop3(0x16C, 7, vgpr(2), vgpr(5), 0)); // v_mul_hi_i32 v7, v2, v5
+        code.push(vop2(0x11, 8, vgpr(6), 7)); // v_min_i32 v8, v6, v7
+        code.push(vop2(0x14, 9, vgpr(8), 5)); // v_max_u32 v9, v8, v5
+        code.push(vop1(0x39, 10, vgpr(2))); // v_ffbh_u32 v10, v2
+        code.push(vop1(0x3A, 11, vgpr(2))); // v_ffbl_b32 v11, v2
+        code.push(vop1(0x3B, 12, vgpr(2))); // v_ffbh_i32 v12, v2
+        code.extend(vop3(0x364, 13, vgpr(2), vgpr(10), 0)); // v_bcnt_u32_b32 v13, v2, v10
+        code.extend(vop3(0x148, 14, vgpr(2), inline_u32(5), inline_u32(9))); // v_bfe_u32 v14, v2, 5, 9
+        code.extend(vop3(0x14A, 15, vgpr(5), vgpr(2), vgpr(6))); // v_bfi_b32 v15, v5, v2, v6
+        code.extend(vop3b(0x30F, 16, VCC_LO, vgpr(2), vgpr(5), 0)); // v_add_co_u32 v16, vcc, v2, v5
+        code.push(vop2(0x01, 17, vgpr(10), 11)); // v_cndmask_b32 v17, v10, v11, vcc
+        code.push(vop2(0x18, 18, inline_u32(7), 2)); // v_ashrrev_i32 v18, 7, v2
+        code.push(vop2(0x16, 19, inline_u32(3), 2)); // v_lshrrev_b32 v19, 3, v2
+        code.push(vop2(0x25, 24, inline_u32(1), 0)); // v_add_nc_u32 v24, 1, v0
+        code.push(vop2(0x1A, 24, inline_u32(2), 24)); // v_lshlrev_b32 v24, 2, v24
+        code.extend(ds(0xB3, 20, 24, 2, 0, 0, 0)); // ds_bpermute_b32 v20, v24, v2
+        code.extend(vop3(0x360, 30, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s30, v2, 5
+        code.push(sop2(0x0E, M0, 30, inline_u32(3))); // s_and_b32 m0, s30, 3
+        code.push(vop1(0x43, 21, vgpr(5))); // v_movrels_b32 v21, v5
+        code.extend(vop3b(0x176, 22, NULL, vgpr(2), vgpr(5), vgpr(6))); // v_mad_u64_u32 v[22:23], null, v2, v5, v[6:7]
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(5)));
+        for (k, r) in (6..=23).enumerate() {
+            let op = if k % 2 == 0 { 0x25 } else { 0x1D }; // v_add_nc_u32 / v_xor_b32
+            code.push(vop2(op, 3, vgpr(r), 3));
+        }
+        let input: Vec<u32> = (0..LANES as u32)
+            .map(|i| match i {
+                0 => 0,
+                1 => u32::MAX,
+                _ => i.wrapping_mul(0x9E37_79B9) ^ (i << 3),
+            })
+            .collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let base = wave_base(lane, wave);
+                let m0 = (input[base + 5] & 3) as usize;
+                let x = input[lane];
+                let v5 = x.reverse_bits();
+                let v6 = ((u64::from(x) * u64::from(v5)) >> 32) as u32;
+                let v7 = ((i64::from(x as i32) * i64::from(v5 as i32)) >> 32) as u32;
+                let v8 = (v6 as i32).min(v7 as i32) as u32;
+                let v9 = v8.max(v5);
+                let v10 = if x == 0 { u32::MAX } else { x.leading_zeros() };
+                let v11 = if x == 0 { u32::MAX } else { x.trailing_zeros() };
+                let v12 = match x as i32 {
+                    0 | -1 => u32::MAX,
+                    s if s < 0 => (!x).leading_zeros(),
+                    _ => x.leading_zeros(),
+                };
+                let v13 = x.count_ones().wrapping_add(v10);
+                let v14 = (x >> 5) & 0x1FF;
+                let v15 = (v5 & x) | (!v5 & v6);
+                let (v16, carry) = x.overflowing_add(v5);
+                let v17 = if carry { v11 } else { v10 };
+                let v18 = ((x as i32) >> 7) as u32;
+                let v19 = x >> 3;
+                // ds_bpermute reaches only its own 32-lane half, also in wave64.
+                let half = lane - lane % 32;
+                let v20 = input[half + (lane + 1) % 32];
+                let v21 = [v5, v6, v7, v8][m0];
+                let wide = (u64::from(x) * u64::from(v5))
+                    .wrapping_add(u64::from(v6) | (u64::from(v7) << 32));
+                let regs = [
+                    v6,
+                    v7,
+                    v8,
+                    v9,
+                    v10,
+                    v11,
+                    v12,
+                    v13,
+                    v14,
+                    v15,
+                    v16,
+                    v17,
+                    v18,
+                    v19,
+                    v20,
+                    v21,
+                    wide as u32,
+                    (wide >> 32) as u32,
+                ];
+                regs.iter().enumerate().fold(v5, |acc, (k, &r)| {
+                    if k % 2 == 0 {
+                        r.wrapping_add(acc)
+                    } else {
+                        r ^ acc
+                    }
+                })
+            })
+            .collect();
+        IntProgram {
+            name: "int-ops",
+            lds_bytes: 0,
+            constants: Vec::new(),
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// A byte model of LDS for expectations computed without the compiler,
+    /// from the ISA's rules: a dword is inside the allocation when all its
+    /// bytes are, dwords past it read 0, and stores to them are dropped.
+    struct LdsModel(Vec<u8>);
+
+    impl LdsModel {
+        fn new(bytes: usize) -> Self {
+            Self(vec![0; bytes])
+        }
+
+        fn inside(&self, addr: u32) -> bool {
+            (addr as usize & !3) + 4 <= self.0.len()
+        }
+
+        fn read(&self, addr: u32) -> u32 {
+            let a = addr as usize & !3;
+            if self.inside(addr) {
+                u32::from_le_bytes(self.0[a..a + 4].try_into().unwrap())
+            } else {
+                0
+            }
+        }
+
+        /// The `mask`ed bits at byte `addr` of its dword.
+        fn field(&self, addr: u32, mask: u32) -> u32 {
+            (self.read(addr) >> (8 * (addr & 3))) & mask
+        }
+
+        fn write(&mut self, addr: u32, bytes: &[u8]) {
+            if self.inside(addr) {
+                let a = addr as usize;
+                self.0[a..a + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+    }
+
+    /// LDS within one wave, with a 256-byte allocation. Each lane:
+    /// - stores its input at dword tid and at dword 32 + tid, and reads its
+    ///   neighbour's (dword tid ^ 1);
+    /// - stores its low byte at byte 128 + 2 tid, so each dword of 32..47
+    ///   keeps two bytes of the earlier store, and reads byte 191 - 2 tid
+    ///   (one that was kept) and a sign-extended half-word from 128 + 2 (tid
+    ///   & 7) (one stored byte, one kept);
+    /// - stores its input at dword 40 + tid, past the allocation for lanes 24
+    ///   and up, then reads dwords 39 + tid and 40 + tid, and dword 0.
+    pub fn lds_exchange(_wave: u32) -> IntProgram {
+        const LDS: u32 = 256;
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.extend(ds(0x0D, 0, 1, 2, 0, 128, 0)); // ds_write_b32 v1, v2 offset:128
+        code.push(vop2(0x1D, 5, inline_u32(4), 1)); // v_xor_b32 v5, 4, v1
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.push(vop2(0x1A, 6, inline_u32(1), 0)); // v_lshlrev_b32 v6, 1, v0
+        code.extend(ds(0x1E, 0, 6, 2, 0, 128, 0)); // ds_write_b8 v6, v2 offset:128
+        code.push(vop2(0x26, 7, inline_u32(31), 0)); // v_sub_nc_u32 v7, 31, v0
+        code.push(vop2(0x1A, 7, inline_u32(1), 7)); // v_lshlrev_b32 v7, 1, v7
+        code.extend(ds(0x3A, 7, 7, 0, 0, 129, 0)); // ds_read_u8 v7, v7 offset:129
+        code.push(vop2(0x1B, 8, inline_u32(7), 0)); // v_and_b32 v8, 7, v0
+        code.push(vop2(0x1A, 8, inline_u32(1), 8)); // v_lshlrev_b32 v8, 1, v8
+        code.extend(ds(0x3B, 8, 8, 0, 0, 128, 0)); // ds_read_i16 v8, v8 offset:128
+        code.extend(ds(0x0D, 0, 1, 2, 0, 160, 0)); // ds_write_b32 v1, v2 offset:160
+        code.extend(ds(0x76, 10, 1, 0, 0, 156, 0)); // ds_read_b64 v[10:11], v1 offset:156
+        code.push(vop1(OP_V_MOV_B32, 12, inline_u32(0)));
+        code.extend(ds(0x36, 12, 12, 0, 0, 0, 0)); // ds_read_b32 v12, v12
+        code.push(vop2(0x25, 3, vgpr(7), 3)); // v_add_nc_u32 v3, v7, v3
+        code.push(vop2(0x1D, 3, vgpr(8), 3)); // v_xor_b32 v3, v8, v3
+        code.push(vop2(0x25, 3, vgpr(10), 3));
+        code.push(vop2(0x1D, 3, vgpr(11), 3));
+        code.push(vop2(0x25, 3, vgpr(12), 3));
+        let input: Vec<u32> = (1..=ONE_WAVE as u32)
+            .map(|i| i.wrapping_mul(0x0101_7F35) ^ (i << 24))
+            .collect();
+
+        let mut lds = LdsModel::new(LDS as usize);
+        let lanes = 0..ONE_WAVE as u32;
+        for t in lanes.clone() {
+            let bytes = input[t as usize].to_le_bytes();
+            lds.write(4 * t, &bytes);
+            lds.write(128 + 4 * t, &bytes);
+        }
+        let v3: Vec<u32> = lanes.clone().map(|t| lds.read(4 * (t ^ 1))).collect();
+        for t in lanes.clone() {
+            lds.write(128 + 2 * t, &[input[t as usize] as u8]);
+        }
+        let v7: Vec<u32> = lanes
+            .clone()
+            .map(|t| lds.field(129 + 2 * (31 - t), 0xFF))
+            .collect();
+        let v8: Vec<u32> = lanes
+            .clone()
+            .map(|t| lds.field(128 + 2 * (t & 7), 0xFFFF) as u16 as i16 as i32 as u32)
+            .collect();
+        for t in lanes.clone() {
+            lds.write(160 + 4 * t, &input[t as usize].to_le_bytes());
+        }
+        let expected = lanes
+            .map(|t| {
+                let (v10, v11) = (lds.read(156 + 4 * t), lds.read(160 + 4 * t));
+                let x = v3[t as usize].wrapping_add(v7[t as usize]) ^ v8[t as usize];
+                (x.wrapping_add(v10) ^ v11).wrapping_add(lds.read(0))
+            })
+            .collect();
+        IntProgram {
+            name: "lds-exchange",
+            lds_bytes: LDS,
+            constants: Vec::new(),
+            lanes: ONE_WAVE,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// The other LDS forms, with a 256-byte allocation. Each lane:
+    /// - reads dword tid before any store (zero-initialized LDS);
+    /// - stores the pair (input, input ^ 4 tid) at byte 8 tid with
+    ///   `ds_write_b64`;
+    /// - with EXEC holding only lanes 17 and up, stores the half-word 4 tid
+    ///   at byte 8 tid + 2;
+    /// - reads the half-word at 8 tid + 2 (`ds_read_u16`) and the sign-
+    ///   extended byte at 8 tid + 7 (`ds_read_i8`);
+    /// - reads two dwords at byte 0xFFFF_FFFC: the first is past the
+    ///   allocation and the second wraps to dword 0.
+    pub fn lds_forms(_wave: u32) -> IntProgram {
+        const LDS: u32 = 256;
+        const MINUS_4: u32 = 196;
+        let mut code = prologue();
+        code.extend(ds(0x36, 12, 1, 0, 0, 0, 0)); // ds_read_b32 v12, v1
+        code.push(vop1(OP_V_MOV_B32, 4, vgpr(2)));
+        code.push(vop2(0x1D, 5, vgpr(1), 2)); // v_xor_b32 v5, v1, v2
+        code.push(vop2(0x1A, 6, inline_u32(3), 0)); // v_lshlrev_b32 v6, 3, v0
+        code.extend(ds(0x4D, 0, 6, 4, 0, 0, 0)); // ds_write_b64 v6, v[4:5]
+        code.push(vopc(0xC1, inline_u32(16), 0)); // v_cmp_lt_u32 vcc, 16, v0
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        code.extend(ds(0x1F, 0, 6, 1, 0, 2, 0)); // ds_write_b16 v6, v1 offset:2
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        code.extend(ds(0x3C, 8, 6, 0, 0, 2, 0)); // ds_read_u16 v8, v6 offset:2
+        code.extend(ds(0x39, 9, 6, 0, 0, 7, 0)); // ds_read_i8 v9, v6 offset:7
+        code.push(vop1(OP_V_MOV_B32, 10, MINUS_4));
+        code.extend(ds(0x76, 10, 10, 0, 0, 0, 0)); // ds_read_b64 v[10:11], v10
+        code.push(vop2(0x25, 3, vgpr(12), 8)); // v_add_nc_u32 v3, v12, v8
+        code.push(vop2(0x1D, 3, vgpr(9), 3)); // v_xor_b32 v3, v9, v3
+        code.push(vop2(0x25, 3, vgpr(10), 3));
+        code.push(vop2(0x1D, 3, vgpr(11), 3));
+        let input: Vec<u32> = (1..=ONE_WAVE as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+
+        let mut lds = LdsModel::new(LDS as usize);
+        let lanes = 0..ONE_WAVE as u32;
+        let v12: Vec<u32> = lanes.clone().map(|t| lds.read(4 * t)).collect();
+        for t in lanes.clone() {
+            let x = input[t as usize];
+            lds.write(8 * t, &x.to_le_bytes());
+            lds.write(8 * t + 4, &(x ^ (4 * t)).to_le_bytes());
+        }
+        for t in lanes.clone().filter(|&t| t > 16) {
+            lds.write(8 * t + 2, &(4 * t as u16).to_le_bytes());
+        }
+        let expected = lanes
+            .map(|t| {
+                let v8 = lds.field(8 * t + 2, 0xFFFF);
+                let v9 = lds.field(8 * t + 7, 0xFF) as u8 as i8 as i32 as u32;
+                let (v10, v11) = (lds.read(0xFFFF_FFFC), lds.read(0));
+                (v12[t as usize].wrapping_add(v8) ^ v9).wrapping_add(v10) ^ v11
+            })
+            .collect();
+        IntProgram {
+            name: "lds-forms",
+            lds_bytes: LDS,
+            constants: Vec::new(),
+            lanes: ONE_WAVE,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// Lanes of [`lds_across_waves`]: two waves at wave32.
+    pub const GROUP_LANES: usize = 64;
+
+    /// LDS between waves, for [`GROUP_LANES`] invocations and 256 bytes of
+    /// LDS: each lane stores its input at dword tid; after `s_barrier` it
+    /// reads dword 63 - tid, then, after a second barrier so that no wave
+    /// overwrites a dword another has yet to read, stores that value at
+    /// dword tid and, after a third, reads dword 63 - tid again (its own
+    /// input). v3 = input[63 - tid] ^ (input[tid] + 1).
+    pub fn lds_across_waves() -> IntProgram {
+        const S_BARRIER: u32 = 0x0A;
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.push(sopp(S_BARRIER, 0));
+        code.push(vop2(0x26, 5, inline_u32(63), 0)); // v_sub_nc_u32 v5, 63, v0
+        code.push(vop2(0x1A, 5, inline_u32(2), 5)); // v_lshlrev_b32 v5, 2, v5
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x0D, 0, 1, 3, 0, 0, 0)); // ds_write_b32 v1, v3
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x36, 4, 5, 0, 0, 0, 0)); // ds_read_b32 v4, v5
+        code.push(vop2(0x25, 4, inline_u32(1), 4)); // v_add_nc_u32 v4, 1, v4
+        code.push(vop2(0x1D, 3, vgpr(4), 3)); // v_xor_b32 v3, v4, v3
+        let input: Vec<u32> = (0..GROUP_LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+        let expected = (0..GROUP_LANES)
+            .map(|t| input[GROUP_LANES - 1 - t] ^ input[t].wrapping_add(1))
+            .collect();
+        IntProgram {
+            name: "lds-across-waves",
+            lds_bytes: 256,
+            constants: Vec::new(),
+            lanes: GROUP_LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// LDS atomics within one wave, with a 256-byte allocation. Every lane
+    /// applies each returning atomic to the same dword, so each lane's
+    /// result depends on the lanes before it:
+    /// - dwords 0..=9: add, inc (limit 5), compare-swap (comparator tid, new
+    ///   value tid + 1, so each lane succeeds only after the previous one),
+    ///   signed max, mask-or (mask 0xF0F0F0F0), wrap (7, tid), dec (5),
+    ///   reverse subtract, subtract and signed min, with the input x;
+    /// - dword 10: swap in x, then unsigned min with 4 tid; dword 11:
+    ///   unsigned max; dword 12: or x, xor 4 tid, and 0xF0F0F0F0;
+    /// - an add at byte 256, past the allocation, returning 0;
+    /// - `ds_append` twice and `ds_consume` on dword 13, and `ds_append` past
+    ///   the allocation;
+    /// - with EXEC holding the even lanes, an add on dword 14 and an append
+    ///   on dword 15 (the odd lanes keep their registers);
+    /// - reads dword tid % 16 after all of them;
+    /// - adds x and swaps in tid at dword 56 + (x & 15), spreading lanes over
+    ///   sixteen dwords, those from 64 past the allocation, and reads dword
+    ///   56 + tid % 8.
+    ///
+    /// v3 folds the results in order, rotating left by 3 before each XOR.
+    pub fn lds_atomics(_wave: u32) -> IntProgram {
+        const LITERAL: u32 = 255;
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(5)));
+        code.push(vop2(0x25, 10, inline_u32(1), 0)); // v_add_nc_u32 v10, 1, v0
+        code.extend([vop1(OP_V_MOV_B32, 13, LITERAL), 0xF0F0_F0F0]);
+        code.push(vop1(OP_V_MOV_B32, 14, inline_u32(7)));
+        code.extend([vop1(OP_V_MOV_B32, 15, LITERAL), 0x100]);
+        code.extend([vop1(OP_V_MOV_B32, 41, LITERAL), 0x77]);
+        code.extend([vop1(OP_V_MOV_B32, 42, LITERAL), 0x99]);
+        // (opcode, vdst, addr, data0, data1, byte offset)
+        let atomics = [
+            (0x20, 20, 4, 2, 0, 0),     // ds_add_rtn_u32
+            (0x23, 21, 4, 8, 0, 4),     // ds_inc_rtn_u32
+            (0x30, 22, 4, 0, 10, 8),    // ds_cmpst_rtn_b32
+            (0x26, 23, 4, 2, 0, 12),    // ds_max_rtn_i32
+            (0x2C, 24, 4, 13, 2, 16),   // ds_mskor_rtn_b32
+            (0x34, 25, 4, 14, 0, 20),   // ds_wrap_rtn_b32
+            (0x24, 26, 4, 8, 0, 24),    // ds_dec_rtn_u32
+            (0x22, 27, 4, 2, 0, 28),    // ds_rsub_rtn_u32
+            (0x21, 28, 4, 2, 0, 32),    // ds_sub_rtn_u32
+            (0x25, 29, 4, 2, 0, 36),    // ds_min_rtn_i32
+            (0x2D, 30, 4, 2, 0, 40),    // ds_wrxchg_rtn_b32
+            (0x27, 31, 4, 1, 0, 40),    // ds_min_rtn_u32
+            (0x28, 32, 4, 2, 0, 44),    // ds_max_rtn_u32
+            (0x2A, 33, 4, 2, 0, 48),    // ds_or_rtn_b32
+            (0x2B, 34, 4, 1, 0, 48),    // ds_xor_rtn_b32
+            (0x29, 35, 4, 13, 0, 48),   // ds_and_rtn_b32
+            (0x20, 36, 15, 2, 0, 0),    // ds_add_rtn_u32 past the allocation
+            (0x3E, 37, 0, 0, 0, 52),    // ds_append
+            (0x3E, 38, 0, 0, 0, 52),    // ds_append
+            (0x3D, 39, 0, 0, 0, 52),    // ds_consume
+            (0x3E, 40, 0, 0, 0, 0x100), // ds_append past the allocation
+        ];
+        for (op, vdst, addr, d0, d1, offset) in atomics {
+            code.extend(ds(op, vdst, addr, d0, d1, offset & 0xFF, offset >> 8));
+        }
+        code.push(sop1(0x03, 30, EXEC_LO)); // s_mov_b32 s30, exec_lo
+        code.extend([sop1(0x03, EXEC_LO, LITERAL), 0x5555_5555]);
+        code.extend(ds(0x20, 41, 4, 2, 0, 56, 0)); // ds_add_rtn_u32
+        code.extend(ds(0x3E, 42, 0, 0, 0, 60, 0)); // ds_append
+        code.push(sop1(0x03, EXEC_LO, 30)); // s_mov_b32 exec_lo, s30
+        code.extend([vop2(0x1B, 44, LITERAL, 1), 0x3C]); // v_and_b32 v44, 0x3c, v1
+        code.extend(ds(0x36, 43, 44, 0, 0, 0, 0)); // ds_read_b32 v43, v44
+        // v48 = 224 + 4 (x & 15): dwords 56..=71, from 64 past the allocation.
+        code.push(vop2(0x1B, 48, inline_u32(15), 2)); // v_and_b32 v48, 15, v2
+        code.push(vop2(0x1A, 48, inline_u32(2), 48)); // v_lshlrev_b32 v48, 2, v48
+        code.extend([vop2(0x25, 48, LITERAL, 48), 224]); // v_add_nc_u32 v48, 224, v48
+        code.extend(ds(0x20, 45, 48, 2, 0, 0, 0)); // ds_add_rtn_u32 v45, v48, v2
+        code.extend(ds(0x2D, 46, 48, 0, 0, 0, 0)); // ds_wrxchg_rtn_b32 v46, v48, v0
+        code.push(vop2(0x1B, 49, inline_u32(28), 1)); // v_and_b32 v49, 28, v1
+        code.extend([vop2(0x25, 49, LITERAL, 49), 224]); // v_add_nc_u32 v49, 224, v49
+        code.extend(ds(0x36, 47, 49, 0, 0, 0, 0)); // ds_read_b32 v47, v49
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        for r in (20..=43).chain(45..=47) {
+            // v_alignbit_b32 v3, v3, v3, 29; v_xor_b32 v3, v<r>, v3
+            code.extend(vop3(0x14E, 3, vgpr(3), vgpr(3), inline_u32(29)));
+            code.push(vop2(0x1D, 3, vgpr(r), 3));
+        }
+        let input: Vec<u32> = (0..ONE_WAVE as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9) ^ (i << 3))
+            .collect();
+
+        // Each atomic applied lane by lane, returning the old values.
+        fn apply(
+            words: &mut [u32],
+            word: usize,
+            lanes: impl Iterator<Item = usize>,
+            f: impl Fn(u32, usize) -> u32,
+        ) -> [Option<u32>; ONE_WAVE] {
+            let mut olds = [None; ONE_WAVE];
+            for t in lanes {
+                olds[t] = Some(words[word]);
+                words[word] = f(words[word], t);
+            }
+            olds
+        }
+        let mut words = [0u32; 64];
+        let w = &mut words;
+        let x = |t: usize| input[t];
+        let t32 = |t: usize| t as u32;
+        let all = || 0..ONE_WAVE;
+        let mut results: Vec<[Option<u32>; ONE_WAVE]> = vec![
+            apply(w, 0, all(), |o, t| o.wrapping_add(x(t))),
+            apply(w, 1, all(), |o, _| if o >= 5 { 0 } else { o + 1 }),
+            apply(w, 2, all(), |o, t| if o == t32(t) { t32(t) + 1 } else { o }),
+            apply(w, 3, all(), |o, t| (o as i32).max(x(t) as i32) as u32),
+            apply(w, 4, all(), |o, t| (o & !0xF0F0_F0F0) | x(t)),
+            apply(w, 5, all(), |o, t| {
+                if o >= 7 {
+                    o - 7
+                } else {
+                    o.wrapping_add(t32(t))
+                }
+            }),
+            apply(w, 6, all(), |o, _| if o == 0 || o > 5 { 5 } else { o - 1 }),
+            apply(w, 7, all(), |o, t| x(t).wrapping_sub(o)),
+            apply(w, 8, all(), |o, t| o.wrapping_sub(x(t))),
+            apply(w, 9, all(), |o, t| (o as i32).min(x(t) as i32) as u32),
+            apply(w, 10, all(), |_, t| x(t)),
+            apply(w, 10, all(), |o, t| o.min(4 * t32(t))),
+            apply(w, 11, all(), |o, t| o.max(x(t))),
+            apply(w, 12, all(), |o, t| o | x(t)),
+            apply(w, 12, all(), |o, t| o ^ (4 * t32(t))),
+            apply(w, 12, all(), |o, _| o & 0xF0F0_F0F0),
+        ];
+        // Past the allocation, and the wave-wide counters of dword 13.
+        results.push([Some(0); ONE_WAVE]);
+        for (count, consume) in [(32, false), (32, false), (32, true)] {
+            let old = w[13];
+            w[13] = if consume { old - count } else { old + count };
+            results.push([Some(old); ONE_WAVE]);
+        }
+        results.push([Some(0); ONE_WAVE]);
+        let masked = apply(w, 14, all().step_by(2), |o, t| o.wrapping_add(x(t)));
+        results.push(masked.map(|r| Some(r.unwrap_or(0x77))));
+        let old = w[15];
+        w[15] += 16;
+        results.push(std::array::from_fn(|t| {
+            Some(if t % 2 == 0 { old } else { 0x99 })
+        }));
+        results.push(std::array::from_fn(|t| Some(words[t % 16])));
+        // Lanes spread over dwords 56..=71 by their input; past 63 they read 0.
+        let spread = |t: usize| 56 + (input[t] & 15) as usize;
+        for f in [|o: u32, x: u32, _| o.wrapping_add(x), |_, _, t: u32| t] {
+            results.push(std::array::from_fn(|t| {
+                let word = spread(t);
+                Some(words.get_mut(word).map_or(0, |w| {
+                    let old = *w;
+                    *w = f(old, input[t], t as u32);
+                    old
+                }))
+            }));
+        }
+        results.push(std::array::from_fn(|t| Some(words[56 + t % 8])));
+
+        let expected = (0..ONE_WAVE)
+            .map(|t| {
+                results
+                    .iter()
+                    .fold(0u32, |acc, r| acc.rotate_left(3) ^ r[t].unwrap())
+            })
+            .collect();
+        IntProgram {
+            name: "lds-atomics",
+            lds_bytes: 256,
+            constants: Vec::new(),
+            lanes: ONE_WAVE,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// Every program, with its expectations for waves of `wave` lanes.
+    pub fn all(wave: u32) -> Vec<IntProgram> {
+        vec![
+            if_else(wave),
+            store_in_arms(wave),
+            uniform_branch(wave),
+            divergent_loop(wave),
+            two_exit_loop(wave),
+            nested_break(wave),
+            lane_mask(wave),
+            int_ops(wave),
+            lds_exchange(wave),
+            lds_forms(wave),
+            lds_atomics(wave),
+            scalar_loads(wave),
+        ]
     }
 }
 
@@ -762,6 +1762,317 @@ pub mod float_rows {
             let b2 = (next() >> 24) as u32 & 0xFFFF;
             let _ = a;
             out.extend([h | sign | a2 << 16, 0x3C00 | b2 << 16, c, c2]);
+        }
+        out
+    }
+}
+
+/// Single float instructions over pairs of edge-case f32 inputs, in the
+/// [`IoTest`] layout with [`LANES`](float_programs::LANES) invocations: lane t
+/// reads a = input[2t] into v2 and b = input[2t + 1] into v4, and stores v3.
+/// Shared by the SPIR-V and device tests, which compare with the
+/// interpreter. Added for Neonwake on 2026-12-02.
+pub mod float_programs {
+    use super::FloatMode;
+    use super::asm::*;
+    use super::int_programs::store;
+
+    /// Input words: two per lane.
+    pub const WORDS: usize = 2 * LANES;
+
+    /// The LDS the programs use: a dword per lane.
+    pub const LDS_BYTES: u32 = 4 * LANES as u32;
+
+    /// Invocations: one per edge case, then one per pair of [`PAIRS`].
+    pub const LANES: usize = EDGES.len() + PAIRS.len();
+
+    /// Pairs (a, b) the edge pairing misses: ties between denormals and
+    /// zeros of their sign or equal values, a quiet or signaling NaN with a
+    /// number both ways round, two signaling NaNs, infinities with numbers
+    /// and an invalid product,
+    /// sums of normals that are denormal or zero, overflows and rounding
+    /// ties of an addition.
+    pub const PAIRS: [(u32, u32); 32] = [
+        (0x0000_0001, 0x0000_0000),
+        (0x0000_0000, 0x0000_0001),
+        (0x8000_0001, 0x8000_0000),
+        (0x8000_0000, 0x8000_0001),
+        (0x0000_0001, 0x0000_0002),
+        (0x0000_0002, 0x0000_0001),
+        (0x8000_0002, 0x8000_0001),
+        (0x8000_0001, 0x8000_0002),
+        (0x0000_0001, 0x0000_0001),
+        (0x3F80_0000, 0x3F80_0000),
+        (0x7FA0_0000, 0x7FA0_0001),
+        (0x7FA0_0001, 0x7FA0_0000),
+        (0x3F80_0000, 0x7FA0_0000), // a number with a signaling NaN
+        (0x7FA0_0000, 0xC020_0000), // a signaling NaN with a number
+        (0xFF80_0000, 0x0000_0000), // an invalid product
+        (0x7F80_0000, 0x3F80_0000), // infinities with numbers
+        (0x0080_0001, 0x8080_0000), // sums to 2^-149
+        (0x8080_0001, 0x0080_0000), // sums to -2^-149
+        (0x8080_0000, 0x0080_0000), // sums to +0
+        (0xFF7F_FFFF, 0xFF7F_FFFF), // overflows to -inf
+        (0x7FC0_0000, 0x3F80_0000), // a NaN with a number
+        (0x3F80_0001, 0xB380_0000), // a tie that rounds down to even
+        (0x3F80_0003, 0x3380_0000), // a tie that rounds up to even
+        (0x3F80_0000, 0x7FC0_0000), // a number with a NaN
+        (0x3F80_0000, 0xFFC0_0000),
+        (0xC2F6_E979, 0xFF80_0000),
+        (0x8000_0000, 0x8000_0000),
+        (0x8040_0000, 0x8000_0000),
+        (0x007F_FFFF, 0x0000_0001),
+        (0x0080_0000, 0x007F_FFFF),
+        (0x8080_0000, 0x807F_FFFF),
+        (0xBF80_0000, 0x8000_0001),
+    ];
+
+    /// Edge cases, in neighbouring pairs that meet each other in
+    /// [`inputs`]: signed zeros, denormals (with a negation, and one that
+    /// floors to -1), the smallest normals, halves and other rounding ties,
+    /// integers that round to even as floats, values at and past the 32-bit
+    /// integer limits, infinities and NaNs (quiet, signaling, with a payload,
+    /// negative).
+    pub const EDGES: [u32; 32] = [
+        0x0000_0000, // +0
+        0x8000_0000, // -0
+        0x0000_0001, // smallest denormal
+        0x8000_0001, // its negation
+        0x007F_FFFF, // largest denormal
+        0x8040_0000, // -denormal
+        0x0080_0000, // smallest normal
+        0x0100_0000, // 2^-125
+        0x3F80_0000, // 1
+        0xBF80_0000, // -1
+        0x3F00_0000, // 0.5
+        0xBF00_0000, // -0.5
+        0x3FC0_0000, // 1.5
+        0x4020_0000, // 2.5
+        0xC020_0000, // -2.5
+        0x3EAA_AAAB, // 1/3
+        0x0100_0001, // as an integer, 2^24 + 1: a tie that rounds down
+        0x0100_0003, // as an integer, 2^24 + 3: a tie that rounds up
+        0x4EFF_FFFF, // largest below 2^31
+        0x4F00_0000, // 2^31
+        0xCF00_0000, // -2^31
+        0xCF00_0001, // below -2^31
+        0x4F7F_FFFF, // largest below 2^32
+        0x4F80_0000, // 2^32
+        0x7F7F_FFFF, // largest finite
+        0xFF7F_FFFF, // most negative finite
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // quiet NaN
+        0x7FA0_0000, // signaling NaN
+        0x7FC0_1234, // NaN with a payload
+        0xFFC0_0000, // negative NaN
+    ];
+
+    /// The inputs: lane t < 32 takes edge t as `a`, paired with its
+    /// neighbour (so each pair meets both ways round); the other lanes take
+    /// [`PAIRS`].
+    pub fn inputs() -> Vec<u32> {
+        (0..EDGES.len())
+            .flat_map(|t| [EDGES[t], EDGES[t ^ 1]])
+            .chain(PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+            .collect()
+    }
+
+    /// Boundary and deterministic random pairs for the portable arithmetic
+    /// oracle. Every edge meets every other edge; every finite exponent meets
+    /// nearby binades and rounding distances, with cancellation and low-bit
+    /// variations. Random words cover the full binary32 encoding space.
+    pub fn arithmetic_inputs() -> Vec<u32> {
+        let mut pairs = Vec::new();
+        // Multiply halfway cases (both parities), just above/below underflow
+        // ties, a rounded-up smallest normal and overflow at the top binade.
+        for pair in [
+            [0x3F80_0001, 0x3FC0_0000],
+            [0x3F80_0003, 0x3FC0_0000],
+            [1, 0x3F00_0000],
+            [3, 0x3F00_0000],
+            [1, 0x3F00_0001],
+            [1, 0x3EFF_FFFF],
+            [0x0080_0000, 0x3F7F_FFFF],
+            [0x0080_0001, 0x3F7F_FFFE],
+            [0x7F7F_FFFF, 0x3F80_0001],
+        ] {
+            for sign in [0, 0x8000_0000] {
+                pairs.extend([pair[0] ^ sign, pair[1]]);
+                pairs.extend([pair[1], pair[0] ^ sign]);
+            }
+        }
+        for a in EDGES {
+            for b in EDGES {
+                pairs.extend([a, b]);
+            }
+        }
+        for exp in 0u32..255 {
+            for fraction in [0, 1, 0x3F_FFFF, 0x7F_FFFE, 0x7F_FFFF] {
+                let a = (exp << 23) | fraction;
+                for distance in [0, 1, 2, 23, 24, 25, 26, 31, 32, 63, 64] {
+                    let be = exp.saturating_sub(distance);
+                    let b = (be << 23) | (fraction ^ 0x7F_FFFF);
+                    pairs.extend([a, b, a, b ^ 0x8000_0000]);
+                }
+            }
+        }
+        let mut state = 0x6A09_E667u32;
+        for _ in 0..32768 {
+            // A fixed-seed xorshift, unrelated to the arithmetic under test.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            pairs.push(state);
+        }
+        pairs
+    }
+
+    /// The float modes each program runs in: the default (f32 denormals
+    /// flushed by the translator, DX10 clamp), input denormals kept but
+    /// results flushed, and denormals kept with IEEE mode. Arithmetic
+    /// preserves denormals on integer bits in each case; explicit guest-mode
+    /// operations decide whether to flush them.
+    pub fn modes() -> [(&'static str, FloatMode); 3] {
+        [
+            ("default", FloatMode::default()),
+            // f32 input denormals kept and result denormals flushed.
+            (
+                "mixed",
+                FloatMode {
+                    mode: 0xD0,
+                    ..FloatMode::default()
+                },
+            ),
+            (
+                "ieee",
+                FloatMode {
+                    mode: 0xF0,
+                    dx10_clamp: false,
+                    ieee: true,
+                    fp16_overflow: false,
+                },
+            ),
+        ]
+    }
+
+    /// The mode of [`modes`] called `name`.
+    pub fn mode(name: &str) -> FloatMode {
+        modes()
+            .into_iter()
+            .find(|&(n, _)| n == name)
+            .expect("a float mode name")
+            .1
+    }
+
+    /// Loads a and b, runs `body`, stores v3 and ends.
+    fn program(body: &[u32]) -> Vec<u32> {
+        let mut code = vec![vop2(0x1A, 5, inline_u32(1), 0)]; // v_lshlrev_b32 v5, 1, v0
+        for (reg, offset) in [(2, 0), (4, 4)] {
+            code.extend(mubuf(
+                OP_BUFFER_LOAD_DWORD,
+                reg,
+                5,
+                0,
+                inline_u32(0),
+                offset,
+                true,
+                false,
+                false,
+            ));
+        }
+        code.extend(body);
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// One program per instruction, named after it.
+    pub fn all() -> Vec<(&'static str, Vec<u32>)> {
+        let mut out = Vec::new();
+        for (name, op) in [
+            ("v_add_f32", 0x03),
+            ("v_sub_f32", 0x04),
+            ("v_mul_f32", 0x08),
+            ("v_min_f32", 0x0F),
+            ("v_max_f32", 0x10),
+        ] {
+            out.push((name, program(&[vop2(op, 3, vgpr(2), 4)])));
+        }
+        // VOP3 modifiers: -|a| + -b, and a * b clamped to [0, 1].
+        out.push((
+            "v_add_f32 neg abs",
+            program(&[
+                vop3_w0(0x103, 3, 1, 0, false),
+                vop3_w1(vgpr(2), vgpr(4), 0, 0, 3),
+            ]),
+        ));
+        out.push((
+            "v_mul_f32 clamp",
+            program(&[
+                vop3_w0(0x108, 3, 0, 0, true),
+                vop3_w1(vgpr(2), vgpr(4), 0, 0, 0),
+            ]),
+        ));
+        for (name, op) in [
+            ("v_cvt_f32_i32", 0x05),
+            ("v_cvt_f32_u32", 0x06),
+            ("v_cvt_u32_f32", 0x07),
+            ("v_cvt_i32_f32", 0x08),
+            ("v_trunc_f32", 0x21),
+            ("v_ceil_f32", 0x22),
+            ("v_rndne_f32", 0x23),
+            ("v_floor_f32", 0x24),
+        ] {
+            out.push((name, program(&[vop1(op, 3, vgpr(2))])));
+        }
+        for (name, op) in [
+            ("v_cmp_lt_f32", 0x01),
+            ("v_cmp_eq_f32", 0x02),
+            ("v_cmp_le_f32", 0x03),
+            ("v_cmp_gt_f32", 0x04),
+            ("v_cmp_lg_f32", 0x05),
+            ("v_cmp_ge_f32", 0x06),
+            ("v_cmp_o_f32", 0x07),
+            ("v_cmp_u_f32", 0x08),
+            ("v_cmp_nge_f32", 0x09),
+            ("v_cmp_nlg_f32", 0x0A),
+            ("v_cmp_ngt_f32", 0x0B),
+            ("v_cmp_nle_f32", 0x0C),
+            ("v_cmp_neq_f32", 0x0D),
+            ("v_cmp_nlt_f32", 0x0E),
+        ] {
+            out.push((
+                name,
+                program(&[
+                    vopc(op, vgpr(2), 4),
+                    vop1(OP_V_MOV_B32, 6, inline_u32(1)),
+                    vop2(0x01, 3, inline_u32(0), 6), // v_cndmask_b32 v3, 0, v6, vcc
+                ]),
+            ));
+        }
+        // LDS atomics: lane t's dword 4t holds b, the atomic applies a, and
+        // v3 is the dword read back, XOR the returned old value rotated.
+        for (name, atomic) in [
+            ("ds_add_rtn_f32", ds(0x55, 8, 7, 2, 0, 0, 0)),
+            ("ds_min_rtn_f32", ds(0x32, 8, 7, 2, 0, 0, 0)),
+            ("ds_max_rtn_f32", ds(0x33, 8, 7, 2, 0, 0, 0)),
+            // Comparator a, new value 0x12345678.
+            ("ds_cmpst_rtn_f32", ds(0x31, 8, 7, 2, 9, 0, 0)),
+        ] {
+            let mut body = vec![
+                vop2(0x1A, 7, inline_u32(2), 0), // v_lshlrev_b32 v7, 2, v0
+                vop1(OP_V_MOV_B32, 9, 255),
+                0x1234_5678,
+            ];
+            body.extend(ds(0x0D, 0, 7, 4, 0, 0, 0)); // ds_write_b32 v7, v4
+            body.extend(atomic);
+            body.extend(ds(0x36, 3, 7, 0, 0, 0, 0)); // ds_read_b32 v3, v7
+            // v3 ^= the returned old value rotated by 16:
+            // v_alignbit_b32 v8, v8, v8, 16; v_xor_b32 v3, v8, v3
+            body.extend(vop3(0x14E, 8, vgpr(8), vgpr(8), inline_u32(16)));
+            body.push(vop2(0x1D, 3, vgpr(8), 3));
+            out.push((name, program(&body)));
         }
         out
     }
