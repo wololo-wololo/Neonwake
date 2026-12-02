@@ -110,22 +110,24 @@ Import calls and their answers, all #63:
 
 | Rust | Contract |
 | --- | --- |
-| `Request { import: ImportId, args: [u64; 6], rsp: GuestVa }` | `ImportId(u32)` is an opaque callee index assigned by the linker; `rsp` is the guest stack pointer at the call, so stack arguments (`rsp + 8 + 8 * i`) are read through checked service access |
-| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Value(u64))` or `Ok(Reply::Error(Error))` is the guest-visible answer and the participant goes on; `Err` is terminal (cancelled, closed or failed session) |
+| `Request { import: ImportId, args: [u64; 6], rsp: GuestVa }` | `ImportId(u32)` is an opaque callee index assigned by the linker; `rsp` is the guest RSP at import entry: `[rsp]` is the return address and the seventh argument is at `[rsp + 8]` (then `[rsp + 16]`, ...), read through checked service access |
+| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Return { rax, rdx })` is the guest-visible answer. Guest error codes are ordinary return values chosen by the service; no host `Error` reaches the guest. `Err` is terminal (cancelled, closed or failed session) |
 | `Coordinator::respond(&mut Sealed, ParticipantId, Reply)` | Answers a request in this sealed epoch |
 | `Coordinator::block(&mut Sealed, ParticipantId) -> WaitToken` | Answers a request with a wait; at `resume` the participant becomes blocked |
 | `Coordinator::complete(&mut Sealed, WaitToken, Reply) -> Result<(), (WaitToken, Error)>` | Delivers the reply of a blocked wait in a later sealed epoch; the participant rejoins at the next `resume` |
+| `Coordinator::abort(Sealed, Error) -> Result<(), (Sealed, Error)>` | The terminal path for a host failure found while serving: consumes the seal, fails the session with that error and wakes parked and blocked participants with `Closed`; the port keeps its ownership (quarantine) |
 
 Each request is answered exactly once, by `respond` or `block`. `Reply` has
-no spawn or callback variant yet; those, a second return register and
-floating-point arguments are future fields. `block` returns the token
+no spawn or callback variant yet; those and floating-point arguments and
+returns are future fields. `block` returns the token
 instead of taking it inside `Reply`, because the driver needs the move-only
 token afterward to call `complete`.
 
 Coordinator capabilities `Quiesced` and `Sealed` are move-only, so a duplicate
 use does not compile. Each carries its coordinator and epoch identity, and a
 capability from another coordinator or epoch is `StaleCapability`, and
-`seal`, `resume` and `close` hand a rejected capability back unchanged.
+`seal`, `resume`, `close` and `abort` hand a rejected capability back
+unchanged.
 `ServiceAccess` is borrowed for one service call only; a doctest proves that
 keeping it fails to compile, so no access can escape across a wait.
 `WaitToken` is move-only and unique; a doctest proves that completing it
@@ -134,7 +136,16 @@ twice fails to compile (E0382). `complete` hands a rejected token back:
 `StaleCapability` for another coordinator's token, `Cancelled` after
 cancellation and `Closed` after close or failure. Only a successful
 completion consumes a token, and every other end of a wait ends the
-session, so a token cannot go stale within its own coordinator.
+session, so a token cannot go stale within its own coordinator. Dropping a
+token that was not completed leaves its participant unable to ever resume,
+an unproved stop: it ends a live session with `ParticipantLost`, and the
+blocked participant wakes with `Closed`. After cancellation, close or
+failure a dropped token does nothing.
+
+The rejoin path built here (the driver calls `complete` in a sealed epoch,
+and the participant rejoins at the next `resume`) supersedes the
+`admit_wait` admission path sketched in the #66/#67 design note: a
+participant never readmits itself, so rejoining cannot bypass quiescence.
 
 ## Phases
 
@@ -181,15 +192,17 @@ before the safepoint to the driver.
 | --- | --- | --- |
 | Unsupported layout, address mode or access form | `UnsupportedProfile`; `UnsupportedInstruction` at admission | Operation rejected |
 | Address conflict, permission or range | `Memory(Overlap/Conflict/Permission/OutOfBounds)`, `Range` | Operation rejected |
-| Stale capability | `StaleCapability` | Operation rejected; `Quiesced`, `Sealed` and `WaitToken` are handed back |
-| Guest-visible import failure | `Reply::Error(..)` delivered by `call` | The participant goes on; not a session failure |
-| Early or duplicate answer | `OutOfOrder` (second `respond`/`block`, `complete` before the wait starts) | Rejected; the token is handed back |
+| Stale capability | `StaleCapability` | Operation rejected; `seal`, `resume`, `close` and `abort` hand back `Quiesced`/`Sealed`, and `complete` hands back the `WaitToken` |
+| Guest error code | An ordinary `Reply::Return` value chosen by the service | The participant goes on; not a session failure |
+| Early or duplicate answer | `OutOfOrder` (second `respond`/`block`; `complete` before the wait starts) | Rejected; `complete` hands the token back |
+| Dropped uncompleted wait token | `ParticipantLost` | Terminal; the blocked participant wakes with `Closed` |
+| Copy failure after a write of the same service call landed | The copy's error to the service; session `Host` | Terminal: a partial result is never handed back. Failures before any write stay ordinary errors |
 | Busy | `Busy` (admission) or `Memory(Busy)` (ownership) | A later deliberate attempt may succeed; `resume` returns the seal |
 | Capacity or version overflow | `Limit`, `Memory(Capacity/Overflow)` | Rejected; overflow during sealing fails |
 | Quiescence timeout | `QuiescenceTimeout` | Terminal; ownership retained, not released |
 | Lost participant (dropped or panicked without `exit`) | `ParticipantLost` | Terminal at the next quiescence |
 | Guest fault | Checked: `Memory(..)`; native: fatal worker exit categories of #17 | Native faults end the worker |
-| Host failure, service panic | `Host`, `ImportPanic`; parked and blocked participants get `Closed` from `call` | Terminal |
+| Host failure, service panic | `abort(sealed, error)`, `ImportPanic`; parked and blocked participants get `Closed` from `call` | Terminal |
 | Unknown device completion | Not produced yet: GPU handoff waits for #64 | Will be terminal; never replayed |
 
 ## Model port
@@ -214,8 +227,14 @@ real `nw-memory` ownership:
   lent it checks the frozen snapshot as ordinary checked copies do: every
   byte mapped, contiguous across adjacent mappings, and permitted. It does
   not see contention: a lent copy can still fail `Memory(Busy)` if another
-  owner holds the backing, so a write that fails after its checks passed is
-  a host failure for the caller, not a partial success.
+  owner holds the backing. `ServiceAccess` therefore enforces all or
+  nothing itself: once a write of a service call has landed, any later
+  failed copy (read or write) ends the session with `Host`, so a partial
+  result is never handed back. A copy that fails before any write is an
+  ordinary error the service can turn into a guest error code.
+- The CPU-epoch half of `check` has no participant consumer yet: guest
+  accesses go through `read`/`write`. It is kept for native participants,
+  which will validate before acting.
 - It records each phase operation (up to 1,024, then `log_overflow`).
 - `Sealed::versions()` is the version vector at sealing. Service writes go
   through ordinary checked copies and advance versions again; #64's sealing
@@ -234,7 +253,7 @@ and never a GPU completion.
 
 ## Evidence
 
-`cargo test -p nw-exec`: 6 coordinator unit tests, 24 coordinator
+`cargo test -p nw-exec`: 6 coordinator unit tests, 27 coordinator
 integration tests and two `compile_fail` doctests.
 
 | Proof (handoff step) | Test |
@@ -260,28 +279,34 @@ integration tests and two `compile_fail` doctests.
 | Capabilities from another coordinator | `capabilities_from_another_coordinator_are_stale` |
 | Service access cannot escape | `ServiceAccess` doctest |
 | Import identity and guest rsp reach the service; a stack argument is read through checked access, and an out-of-range one is a checked error | `import_id_and_rsp_reach_the_service_and_stack_arguments_are_checked` |
-| A guest-visible error reply lets the participant go on; a service panic is terminal and wakes it with `Closed` | `a_guest_visible_error_reply_is_not_a_host_failure` |
+| A guest error code is a return value and the participant goes on; a host failure goes through `abort`, which wakes it with `Closed`; `abort` hands back another coordinator's seal | `a_guest_error_is_a_return_value_and_a_host_failure_aborts` |
+| A service panic is terminal and wakes the participant with `Closed` | `a_panicking_service_ends_the_session` |
+| Two outputs in different backings pass `check`; another owner reads the second; the first write lands and the second gets `Memory(Busy)`, so the session fails with `Host` (no partial reply); a copy failure before any write stays recoverable | `a_copy_that_fails_after_a_write_ends_the_session` |
+| Dropping an uncompleted wait token ends the session; the waiter wakes with `Closed` | `dropping_an_uncompleted_wait_token_ends_the_session` |
 | A blocked waiter lets another participant run and write across three epochs; quiescence waits for the writer only; results are revalidated and copied in a later epoch; one answer per request; early completion is `OutOfOrder` | `a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch` |
-| Another coordinator's token or sealed epoch is stale; rejected tokens are handed back and still complete | `stale_and_early_completions_reject_and_hand_the_token_back` |
+| Another coordinator's token or sealed epoch is stale, including this coordinator's token with another's seal; rejected tokens are handed back and still complete | `stale_and_early_completions_reject_and_hand_the_token_back` |
 | Duplicate completion does not compile | `WaitToken` doctest (E0382) |
 | Cancellation wakes a blocked waiter and rejects its token | `cancel_wakes_a_blocked_waiter_and_rejects_its_token` |
 | A completed wait rejoins only at `resume`; `close` wakes it with `Closed` | `a_completed_wait_rejoins_only_at_resume_and_close_wakes_it` |
 | 1, 8 and 64 blocked waiters; quiescence with only blocked participants returns at once | `one_eight_and_sixty_four_blocked_waiters` |
 | A blocked participant has no memory access and is outside the roster | `a_blocked_participant_has_no_memory_access_and_is_not_running` (unit) |
 | `check` agrees with the copy rules of each phase and copies nothing | `check_matches_the_copy_rules_of_each_phase_without_copying` (unit) |
-| Multi-output service: second destination invalid, nothing written | `check_makes_multi_output_services_all_or_nothing` |
+| Multi-output service: second destination invalid, nothing written, and the service returns a guest error code | `check_makes_multi_output_services_all_or_nothing` |
 
 The coordinator unit and integration test binaries were each run 100 times in
 debug and in release, every run under a 120 s timeout: 100/100 passed in all
 four, with no timeouts.
 
-Nine targeted mutations of `coordinator.rs` were each caught: blocked counted
-as running, blocked memory access allowed, `complete` without the
-coordinator check, lent `check` ignoring permissions (a service then writes
-its first output before failing), `resume` readmitting uncompleted waits,
-`check` accepting everything, blocked participants in the quiesced roster,
-cancellation not waking blocked waiters (caught by the per-run timeout) and
-`complete` accepting a wait that has not started.
+Fifteen targeted mutations of `coordinator.rs` were each caught: blocked
+counted as running, blocked memory access allowed, `complete` without the
+token's coordinator check, `complete` checking the seal against itself
+instead of the seal's own identity, lent `check` ignoring permissions,
+`resume` readmitting uncompleted waits, `check` accepting everything,
+blocked participants in the quiesced roster, cancellation not waking
+blocked waiters (caught by the per-run timeout), `complete` accepting a
+wait that has not started, `abort` not failing the session, a failed copy
+after a write staying recoverable, a landed write not being recorded, a
+dropped token doing nothing, and `complete` not disarming its token.
 
 ## Costs
 
@@ -294,6 +319,7 @@ the snapshot) and B accessible backings:
 | `enter`, `quiesce` after waiting, `resume` | O(P) | O(P) |
 | `respond`, `block` | O(R) for R <= P requests | none |
 | `complete` | O(1); O(R) when rejected | none |
+| `abort`, dropping a wait token | O(1) | none |
 | Model `check` in a CPU epoch | O(log M + log B), no copy | none |
 | Model `check` and lent copies while lent | O(log M + k) for k mappings crossed, plus bytes copied | none |
 | Model `prepare` | O(M) | O(M) snapshot |
@@ -337,12 +363,13 @@ Known limits of this slice, to resolve in those slices:
 - A wait cannot be completed in the epoch that blocked it (answer with
   `respond` instead), and `complete` cannot re-block. Results are copied
   before `complete`, so a destination that became invalid is the service's
-  guest-visible error, not a coordinator one.
-- `Reply` has no spawn or callback variant, no second return register and
-  no floating-point arguments. Thread creation still needs admission of a
+  guest error code, not a coordinator one.
+- `Reply` has no spawn or callback variant and no floating-point arguments
+  or returns. Thread creation still needs admission of a
   new participant from a service (#66), and per-participant CPU time is not
   recorded.
-- `check` does not see contention; see the model port.
+- `check` does not see contention; a copy failure after a landed write is
+  terminal instead (see the model port).
 - Every import stops all participants, O(P + B) per call. Services that touch
   no guest memory (clock reads) are a candidate fast path, only with a joint
   ownership decision and after correctness is shown.
