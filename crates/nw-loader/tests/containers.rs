@@ -359,7 +359,7 @@ fn metadata_and_payload_growth_have_explicit_linear_counts() {
 }
 
 #[test]
-fn exact_metadata_and_output_limits_are_enforced_before_work() {
+fn exact_metadata_and_output_limits_are_enforced() {
     let original = wrap(&fixture(1));
     let mut b = original.clone();
     let base = elf(&b);

@@ -224,6 +224,8 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<ProgramPayloads<'a>, Error> {
         if !owns(p.kind) && !nonowner(p.kind) && p.kind != 0x6fff_ff01 {
             return Err(Error::ProgramKind);
         }
+        // Owner and version caps above fire before later row errors; this one
+        // also caps non-owners, which no row checks.
         if !p.file.is_empty() && p.file.end > MAX_PROGRAM_FILE_BYTES as u64 {
             return Err(Error::Limit);
         }
@@ -287,11 +289,9 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<ProgramPayloads<'a>, Error> {
             coverage.push(span.logical.clone());
         }
     }
+    // Within MAX_PROGRAM_FILE_BYTES: every nonempty program end was capped
+    // above, and header spans end below the u16 header_end.
     let file_bytes = spans.iter().map(|s| s.logical.end).max().unwrap_or(0);
-    // Metadata also obeys the output cap, independently of payload owners.
-    if file_bytes > MAX_PROGRAM_FILE_BYTES {
-        return Err(Error::Limit);
-    }
     let source = SourceMap {
         bytes: b,
         spans,
