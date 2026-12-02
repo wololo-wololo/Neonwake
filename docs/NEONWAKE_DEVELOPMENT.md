@@ -73,6 +73,14 @@ any layer overrides before acceptance runs.
 | 1 | A check failed, or a probe failed as described above, on a supported device, even if the run stopped early |
 | 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device is supported |
 
+**Failure paths.** If submission or the fence wait fails, including on device loss or
+a timeout, completion is unknown, so the check's objects, device and instance are
+leaked rather than destroyed. The GPU tests make memory allocation, submission or the
+wait fail with an injected result on each supported device. They check that the error
+is reported and that validation reports nothing, including at teardown. Real
+allocation failure, timeouts and device loss are not caused, so the driver's own
+behavior in those cases is untested.
+
 The device list is saved at the start. Every probe and check confirms the number of
 devices and the identity of the one it uses, including its UUID. The UUID is never
 reported or shown in debug output, because it can identify a machine. A device can still change after it was
