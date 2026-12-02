@@ -123,7 +123,9 @@ Both commands accept raw little-endian dwords, with a 1 MiB input limit. They pr
 counts and bounded failure offsets, never paths or file contents. Shader inspection
 is a linear walk of named instructions, not control-flow validation, translation or
 execution. PM4 inspection checks framing only; unknown opcodes and custom NOPs remain
-visible to library consumers and are not approved for execution. Neither command
+visible to library consumers and are not approved for execution. The library's
+[command decoder](GPU_COMMANDS.md) is the strict path: it rejects every packet outside
+its subset. Neither command
 accepts an ELF/SELF container. Keep private captures under ignored `local/`.
 
 The [RPS5E reuse review](RPS5E_REUSE.md) records the source revision, modifications,
