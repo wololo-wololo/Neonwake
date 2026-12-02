@@ -310,22 +310,24 @@ per-function translation cap (the cap check keeps a 128-byte margin).
 
 Benchmark (`cargo test -p nw-exec --release --test process -- --ignored
 --nocapture poll_benchmark`; AMD Ryzen 7 9800X3D, Windows 11, release, best of
-several runs). The loop is `add rax, 3; dec rdi; jnz`; translated runs
-subtract a one-iteration run to remove worker setup, so the 1,000-iteration
-figure keeps some setup noise:
+five runs, two runs of the benchmark agreed within 0.01 ns). Each figure runs a
+loop of n iterations (`dec rdi; jnz`) k times inside one call, n * k = 10^8,
+so worker setup is negligible; the translated loop's back-edges (inner and
+outer) are polled with the flag clear, the baseline is the same nested loop in
+inline asm with no poll:
 
-| Iterations | No poll (inline asm) | Translated, polled (flag clear) |
+| Loop length n (k runs) | No poll (inline asm) | Translated, polled |
 | --- | --- | --- |
-| 1,000 | 0.200 ns/iter | 0.901 ns/iter (setup noise) |
-| 1,000,000 | 0.200 ns/iter | 0.407 ns/iter |
-| 100,000,000 | 0.209 ns/iter | 0.414 ns/iter |
+| 1,000 (100,000) | 0.20 ns/iter | 0.41 ns/iter |
+| 1,000,000 (100) | 0.20 ns/iter | 0.40 ns/iter |
+| 100,000,000 (1) | 0.20 ns/iter | 0.40 ns/iter |
 
 The first version saved the flags with `PUSHFQ`/`POPFQ` on every back-edge
 and cost about 3.6 ns/iter on the same loop (review measurement). Reading the
 flag through the poll cell, rather than directly, measured no difference
 (0.392 against 0.392 ns/iter at 10^6 in a standalone harness). A loop that
-also makes a translated TLS load costs about 258 ns/iter (1,000 to 10^6
-iterations), dominated by the checked service call; that sequence still saves
+also makes a translated TLS load costs about 251 to 257 ns/iter (n = 1,000 to
+10^6), dominated by the checked service call; that sequence still saves
 the flags with `PUSHFQ`/`POPFQ` (a few ns, about 1%), and moving them into the
 helper would run the same instructions, so it is unchanged.
 

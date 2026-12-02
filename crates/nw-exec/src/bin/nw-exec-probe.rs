@@ -529,11 +529,11 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     Ok(())
 }
 
-/// Per-iteration cost of the translated polled loop (`add rax, 3; dec rdi;
-/// jnz` with its inserted poll, flag clear) against the same three
-/// instructions without a poll, and of a loop that also makes a translated
-/// TLS load. Translated runs include worker setup, so their cost per
-/// iteration is `(t(n) - t(1)) / (n - 1)`, each time the best of several runs.
+/// Per-iteration cost of polled loops. Each measurement runs a loop of `n`
+/// iterations (`dec rdi; jnz`) `k` times inside one call, with `n * k` fixed,
+/// so worker setup is negligible: the translated loops (polled back-edges,
+/// flag clear) against the same nested loop in inline asm with no poll, and
+/// a translated loop whose body is also a TLS load. Best of several runs.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn bench() -> Result<(), nw_exec::Error> {
     use nw_exec::{Error, Runtime, audit, fixture as f};
@@ -541,69 +541,76 @@ fn bench() -> Result<(), nw_exec::Error> {
         sync::{Arc, atomic::AtomicBool},
         time::Instant,
     };
-    let tls_loop = [&f::tls_load()[..9], &[0x48, 0xff, 0xcf, 0x75, 0xf2, 0xc3]].concat();
-    let (program, declarations) = f::load(&[f::counted_loop(false, false), tls_loop])?;
+    // O: mov rax, rsi; mov rdi, rax; I: [TLS load]; dec rdi; jnz I;
+    // dec edx; jnz O; ret. RSI = n, RDX = k.
+    let nested = |tls: bool| {
+        let mut code = vec![0x48, 0x89, 0xf0, 0x48, 0x89, 0xc7];
+        if tls {
+            code.extend_from_slice(&f::tls_load()[..9]);
+        }
+        let inner = if tls { 0xf2 } else { 0xfb };
+        let outer = if tls { 0xe8 } else { 0xf1 };
+        code.extend_from_slice(&[0x48, 0xff, 0xcf, 0x75, inner, 0xff, 0xca, 0x75, outer, 0xc3]);
+        code
+    };
+    let (program, declarations) = f::load(&[nested(false), nested(true)])?;
     let runtime = Runtime::new(audit(&program, &declarations)?)?;
-    let best = |reps: usize, run: &dyn Fn() -> Result<(), Error>| -> Result<f64, Error> {
+    let best = |reps: usize, total: u64, run: &dyn Fn() -> Result<(), Error>| {
         let mut best = f64::MAX;
         for _ in 0..reps {
             let start = Instant::now();
             run()?;
             best = best.min(start.elapsed().as_secs_f64());
         }
-        Ok(best)
+        Ok::<_, Error>(best * 1e9 / total as f64)
     };
-    let translated = |index: usize, n: u64, reps: usize| -> Result<f64, Error> {
+    let translated = |index: usize, n: u64, k: u64| {
         let entry = declarations[index].address;
-        let time = |n: u64| {
-            best(reps, &|| {
-                let cancel = Arc::new(AtomicBool::new(false));
-                let value = runtime.run(entry, [n, 0, 0, 0, 0, 0], &[], cancel)?;
-                if index == 0 && value != 3 * n {
-                    return Err(Error::Host);
-                }
-                Ok(())
-            })
-        };
-        Ok((time(n)? - time(1)?) * 1e9 / (n - 1) as f64)
+        best(5, n * k, &|| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            runtime
+                .run(entry, [0, n, k, 0, 0, 0], &[], cancel)
+                .map(|_| ())
+        })
     };
-    for (n, reps) in [(1_000u64, 300), (1_000_000, 20), (100_000_000, 3)] {
-        let none = best(reps, &|| {
-            if baseline(n) == 3 * n {
-                Ok(())
-            } else {
-                Err(Error::Host)
-            }
-        })? * 1e9
-            / n as f64;
-        let polled = translated(0, n, reps)?;
-        println!("n={n} no-poll={none:.3} ns/iter polled={polled:.3} ns/iter");
+    for n in [1_000u64, 1_000_000, 100_000_000] {
+        let k = 100_000_000 / n;
+        let none = best(5, n * k, &|| {
+            baseline(n, k);
+            Ok(())
+        })?;
+        let polled = translated(0, n, k)?;
+        println!("n={n} k={k} no-poll={none:.3} ns/iter polled={polled:.3} ns/iter");
     }
-    for (n, reps) in [(1_000u64, 100), (100_000, 10), (1_000_000, 3)] {
-        let tls = translated(1, n, reps)?;
-        println!("n={n} polled+tls-load={tls:.3} ns/iter");
+    for (n, k) in [(1_000u64, 100), (100_000, 1), (1_000_000, 1)] {
+        let tls = translated(1, n, k)?;
+        println!("n={n} k={k} polled+tls-load={tls:.3} ns/iter");
     }
     runtime.close()
 }
 
-/// `add rax, 3; dec rdi; jnz` for `n` >= 1 iterations, with no poll.
+/// `k` times a loop of `n` iterations (`dec; jnz`), with no poll; `n` and
+/// `k` are at least 1.
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn baseline(n: u64) -> u64 {
-    let mut value = 0u64;
+fn baseline(n: u64, k: u64) {
     // SAFETY: `asm!` needs the code to obey its options and operands. It
-    // writes only the two registers it declares as inout, reads and writes no
-    // memory (`nomem`) and does not touch the stack (`nostack`). It always
-    // terminates: callers pass `n` >= 1, which `dec` counts down to zero.
+    // writes only the registers it declares (`i` and the inout `k`), reads
+    // and writes no memory (`nomem`) and does not touch the stack
+    // (`nostack`). It terminates: callers pass `n` and `k` >= 1, which the
+    // two `dec`s count down to zero.
     unsafe {
         std::arch::asm!(
             "2:",
-            "add {value}, 3",
-            "dec {n}",
+            "mov {i}, {n}",
+            "3:",
+            "dec {i}",
+            "jnz 3b",
+            "dec {k}",
             "jnz 2b",
-            value = inout(reg) value,
-            n = inout(reg) std::hint::black_box(n) => _,
+            n = in(reg) std::hint::black_box(n),
+            k = inout(reg) std::hint::black_box(k) => _,
+            i = out(reg) _,
             options(nomem, nostack),
         );
     }
-    value
 }
