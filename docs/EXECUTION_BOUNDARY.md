@@ -33,13 +33,15 @@ console formats and target boot are explicitly separate. No game input is needed
 
 Audit all declared function extents before allocating executable storage. Whitelist
 individual instruction encodings, operand forms, direct import targets and balanced
-stack adjustments. Reject unknown instructions, raw guest pointers, FS/GS access,
+stack adjustments. Reject unknown instructions, raw guest pointers, unsupported FS/GS access,
 syscalls, arbitrary indirect branches, loops, unwind and recursive callbacks.
 Native translation is a derived immutable code cache, not another guest-memory
 source of truth. Hold canonical read leases for code and import slots while it is
 used. Guest data and per-thread TLS use checked nw-memory operations through real
-imports. TLS is an explicit fixture ABI; native console TLS instructions remain
-unsupported rather than accessing Windows thread state.
+imports. A supported `mov rax, fs:[disp32]` with an absolute negative offset in
+[-64,-8] is translated to the current thread's canonical 64-byte TLS block. The
+virtual thread pointer follows that block. No instruction reads or changes the host
+FS/GS registers. Other segment forms and native console TLS models reject.
 
 All entry and callback calls use the same validated code. Imports have explicit
 guest address tokens resolved by the loader, with no host pointers in guest data.
@@ -52,3 +54,24 @@ This is not a security sandbox for arbitrary native code. Public execution probe
 accept only self-authored fixtures, never paths to arbitrary executable files.
 Before a future broader execution profile, expand the decoder, pointer translation,
 ABI signatures, TLS relocations, unwind/fault policy and service implementations.
+
+## TLS instruction refinement
+
+The AMD64 ABI identifies FS as the thread pointer. The fixture supplies an explicit
+static TLS template to each worker; it does not pretend that a Rust thread-local
+variable is the guest's data allocation. Template bytes and the zero tail live in
+the program's canonical Memory. The host thread-local context only selects that
+backing. Supported negative-offset loads call a private translation helper that
+preserves flags, volatile integer registers and FXSAVE/FXRSTOR state, including all
+16 XMM registers, while returning the loaded value in RAX. A checked import changes
+the same bytes, and subsequent translated TLS instructions observe the change.
+
+The helper uses a real aligned stack frame. Native tests exercise both supported
+guest stack alignments, argument registers, carry flags, all XMM sentinels, the zero
+tail and concurrent template isolation. No PT_TLS/TCB/DTV or console TLS relocation
+layout is claimed; those need a separate format/service profile before title boot.
+
+Audit uses nonblocking read leases. A competing writer returns Busy, and a later
+failure releases earlier pins. A code cache cannot silently outlive its canonical
+source ownership. The process budget, rather than only the original image size,
+limits subsequent TLS allocations.

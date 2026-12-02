@@ -163,17 +163,20 @@ nw_exec_sentinels:
     mov r13, 102
     mov r14, 119
     mov r15, 136
-    .irp reg,6,7,8,9,10,11,12,13,14,15
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
     pcmpeqd xmm\reg, xmm\reg
     .endr
     test r8, r8
     jz 4f
     mov r11, rcx
+    cmp r8, 2
+    je 7f
     mov edi, 2
     mov esi, 25
     xor ecx, ecx
     xor r8d, r8d
     xor r9d, r9d
+7:
     call r11
     jmp 5f
 4:  call nw_exec_invoke
@@ -192,17 +195,27 @@ nw_exec_sentinels:
     jne 2f
     cmp r15, 136
     jne 2f
-    cmp qword ptr [rsp+192], 0
-    jne 6f
+    cmp qword ptr [rsp+192], 1
+    je 6f
     cmp rdi, 51
     jne 2f
     cmp rsi, 68
     jne 2f
+    cmp qword ptr [rsp+192], 2
+    je 8f
     pcmpeqd xmm1, xmm1
     .irp reg,6,7,8,9,10,11,12,13,14,15
     movdqa xmm0, xmm\reg
     pcmpeqb xmm0, xmm1
     pmovmskb eax, xmm0
+    cmp eax, 65535
+    jne 2f
+    .endr
+    jmp 6f
+8:
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    pcmpeqb xmm\reg, [rip+nw_exec_ones]
+    pmovmskb eax, xmm\reg
     cmp eax, 65535
     jne 2f
     .endr
@@ -229,10 +242,48 @@ nw_exec_sentinels:
     pop rbp
     pop rbx
     ret
+
+.global nw_exec_tls_load
+nw_exec_tls_load:
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 520
+    fxsave64 [rsp]
+    mov edi, 8
+    movsxd rsi, r11d
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+    call nw_exec_service
+    fxrstor64 [rsp]
+    add rsp, 520
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    ret
+    .p2align 4
+nw_exec_ones:
+    .quad -1,-1
 "#
 );
 unsafe extern "C" {
     fn nw_exec_sentinels(address: usize, callback: u64, guest_mode: u64) -> u64;
+    fn nw_exec_tls_load();
+}
+pub(crate) fn tls_address() -> usize {
+    nw_exec_tls_load as *const () as usize
 }
 pub(crate) fn sentinels(code: &Code) -> Result<(), Error> {
     // SAFETY: the harness saves/restores Windows nonvolatiles, reserves shadow
@@ -246,10 +297,10 @@ pub(crate) fn sentinels(code: &Code) -> Result<(), Error> {
 /// # Safety
 /// Same live-entry contract as invoke; callback is an audited guest token in
 /// the active thread context. The harness directly tests SysV nonvolatiles.
-pub(crate) unsafe fn guest_sentinels(address: usize, callback: u64) -> u64 {
+pub(crate) unsafe fn guest_sentinels(address: usize, callback: u64, mode: u64) -> u64 {
     // SAFETY: caller provides the entry/context; harness preserves Windows state
     // while directly entering the SysV import/callback round trip.
-    unsafe { nw_exec_sentinels(address, callback, 1) }
+    unsafe { nw_exec_sentinels(address, callback, mode) }
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);

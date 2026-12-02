@@ -68,6 +68,7 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
         leases: Vec::new(),
         memory: memory.clone(),
     };
+    let mut translated = 0usize;
     for function in functions {
         let index = executable.partition_point(|s| s.segment().range().start() <= function.address);
         let segment = index
@@ -78,13 +79,13 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
         if offset + function.bytes as u64 > segment.segment().initialized_bytes() as u64 {
             return Err(Error::Range);
         }
-        let lease = memory.lease_read(segment.mapping())?;
+        let lease = memory.try_lease_read(segment.mapping())?;
         let mut bytes = vec![0; function.bytes];
         lease.read(function.address, &mut bytes)?;
         plan.leases.push(lease);
         let code = translate(&bytes, function.address, |slot| {
             let mapping = memory.resolve(ByteRange::new(slot, 8)?)?;
-            let lease = memory.lease_read(mapping)?;
+            let lease = memory.try_lease_read(mapping)?;
             let mut value = [0; 8];
             lease.read(slot, &mut value)?;
             if u64::from_le_bytes(value) != SERVICE.0 {
@@ -93,6 +94,12 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
             plan.leases.push(lease);
             Ok(())
         })?;
+        translated = translated
+            .checked_add(code.bytes.len())
+            .ok_or(Error::Limit)?;
+        if translated > MAX_CODE_BYTES * 8 {
+            return Err(Error::Limit);
+        }
         plan.code.insert(function.address, code);
     }
     Ok(plan)
@@ -104,6 +111,8 @@ pub(crate) struct Translation {
     pub bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
     pub imports: Vec<usize>,
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub tls: Vec<usize>,
 }
 
 fn translate(
@@ -116,7 +125,11 @@ fn translate(
     let mut at = 0;
     let mut stack = 0;
     let mut imports = Vec::new();
+    let mut tls = Vec::new();
     while at < bytes.len() {
+        if out.len() > MAX_FUNCTION_BYTES * 8 - 64 {
+            return Err(Error::Limit);
+        }
         let tail = &bytes[at..];
         let length;
         match tail {
@@ -125,6 +138,7 @@ fn translate(
                 return Ok(Translation {
                     bytes: out,
                     imports,
+                    tls,
                 });
             }
             [0xc3, ..] => return Err(Error::Stack),
@@ -136,9 +150,9 @@ fn translate(
             }
             [0x41, 0xb8..=0xb9, _, _, _, _, ..] => length = 6,
             [0x48, 0x89, 0xf8 | 0xf0 | 0xd0 | 0xc7 | 0xc6, ..] => length = 3,
-            [0x48, 0x01, 0xf0 | 0xd0 | 0xc8, ..] => length = 3,
+            [0x48, 0x01, 0xf8 | 0xf0 | 0xd0 | 0xc8, ..] => length = 3,
             [0x4c, 0x01, 0xc0 | 0xc8, ..] => length = 3,
-            [0x48, 0x83, 0xc0, _, ..] => length = 4,
+            [0x48, 0x83, 0xc0 | 0xd0, _, ..] => length = 4,
             [0x05, _, _, _, _, ..] => length = 5,
             // Only expose alignment, not a raw host stack pointer.
             [0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, ..] => length = 6,
@@ -149,6 +163,30 @@ fn translate(
             [0x48, 0x83, 0xc4, 8, ..] if stack == 8 => {
                 stack = 0;
                 length = 4;
+            }
+            // Static TLS load at a bounded negative offset from the guest thread
+            // pointer. Never emit native FS access or change the Windows FS/GS.
+            [0x64, 0x48, 0x8b, 0x04, 0x25, a, b, c, d, ..] => {
+                let offset = i32::from_le_bytes([*a, *b, *c, *d]);
+                if !(-64..=-8).contains(&offset) {
+                    return Err(Error::Range);
+                }
+                out.extend_from_slice(&[0x9c, 0x41, 0x53]); // save flags and r11
+                if stack == 0 {
+                    out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 0xf8]);
+                }
+                out.extend_from_slice(&[0x41, 0xbb]);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&[0x48, 0xb8]);
+                tls.push(out.len());
+                out.extend_from_slice(&[0; 8]);
+                out.extend_from_slice(&[0xff, 0xd0]);
+                if stack == 0 {
+                    out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 8]);
+                }
+                out.extend_from_slice(&[0x41, 0x5b, 0x9d]); // restore r11 and flags
+                at += 9;
+                continue;
             }
             // MOV rax <-> [guest RSP+disp8], within the 128-byte red zone.
             [0x48, op @ (0x89 | 0x8b), 0x44, 0x24, displacement, ..] => {

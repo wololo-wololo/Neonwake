@@ -142,3 +142,29 @@ pub fn redzone() -> Vec<u8> {
         0x80, 0xc3,
     ]
 }
+
+/// Static TLS load at TP-64; the virtual thread pointer follows a 64-byte block.
+pub fn tls_load() -> Vec<u8> {
+    vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0xc3]
+}
+pub fn tls_after_service(address: u64) -> Vec<u8> {
+    let mut code = service_function(address);
+    code.pop();
+    code.extend(tls_load());
+    code
+}
+pub fn tls_preserves_arguments() -> Vec<u8> {
+    let mut code = tls_load();
+    code.pop();
+    code.extend_from_slice(&[0x48, 0x01, 0xf8]);
+    code.extend_from_slice(&sum_arguments()[3..]);
+    code
+}
+pub fn tls_preserves_flags() -> Vec<u8> {
+    let mut code = vec![0xb8, 0xff, 0xff, 0xff, 0xff, 0x05, 1, 0, 0, 0];
+    let mut tls = tls_load();
+    tls.pop();
+    code.extend(tls);
+    code.extend_from_slice(&[0x48, 0x83, 0xd0, 0, 0xc3]);
+    code
+}

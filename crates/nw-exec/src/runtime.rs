@@ -31,9 +31,13 @@ impl Runtime {
     pub fn new(mut plan: Plan) -> Result<Self, Error> {
         let mut code = BTreeMap::new();
         for (&address, translation) in &mut plan.code {
+            for &offset in &translation.tls {
+                translation.bytes[offset..offset + 8]
+                    .copy_from_slice(&(native::tls_address() as u64).to_le_bytes());
+            }
             for &offset in &translation.imports {
                 translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(service as *const () as usize as u64).to_le_bytes());
+                    .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
             }
             code.insert(address, native::Code::new(&translation.bytes)?);
         }
@@ -60,7 +64,7 @@ impl Runtime {
         template: &[u8],
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, Error> {
-        self.run_checked(entry, args, template, cancel, false)
+        self.run_checked(entry, args, template, cancel, 0)
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
         let result = self.run_checked(
@@ -68,7 +72,21 @@ impl Runtime {
             [2, 25, callback.0, 0, 0, 0],
             &[],
             Arc::new(AtomicBool::new(false)),
-            true,
+            1,
+        )?;
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Error::Host)
+        }
+    }
+    pub fn check_tls_preservation(&self, entry: GuestVa) -> Result<(), Error> {
+        let result = self.run_checked(
+            entry,
+            [0; 6],
+            &42u64.to_le_bytes(),
+            Arc::new(AtomicBool::new(false)),
+            2,
         )?;
         if result == 0 {
             Ok(())
@@ -82,7 +100,7 @@ impl Runtime {
         args: [u64; 6],
         template: &[u8],
         cancel: Arc<AtomicBool>,
-        sentinels: bool,
+        sentinels: u64,
     ) -> Result<u64, Error> {
         if template.len() > 64 {
             return Err(Error::Limit);
@@ -150,8 +168,8 @@ impl Runtime {
                             // SAFETY: immutable audited entry, pinned source bytes,
                             // exact SysV signature, live code owner, initialized TLS.
                             let value = unsafe {
-                                if sentinels {
-                                    native::guest_sentinels(code.address(), args[2])
+                                if sentinels != 0 {
+                                    native::guest_sentinels(code.address(), args[2], sentinels)
                                 } else {
                                     native::invoke(code.address(), args)
                                 }
@@ -251,12 +269,20 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 Err(Error::Cancelled)
             }
             7 => read(GuestVa(state.tls.0 + 8)), // zero-fill evidence
+            8 => {
+                let offset = x as i64;
+                if !(-64..=-8).contains(&offset) {
+                    return Err(Error::Range);
+                }
+                read(GuestVa(state.tls.0 + (offset + 64) as u64))
+            }
             _ => Err(Error::MissingImport),
         }
     })
 }
 
-extern "sysv64" fn service(operation: u64, x: u64, y: u64, _: u64, _: u64, _: u64) -> u64 {
+#[unsafe(no_mangle)]
+extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u64, _: u64) -> u64 {
     let result = std::panic::catch_unwind(|| {
         STATE.with(|cell| {
             if let Some(state) = cell.borrow().as_ref() {

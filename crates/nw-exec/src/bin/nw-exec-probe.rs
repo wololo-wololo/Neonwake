@@ -62,6 +62,15 @@ fn worker() -> Result<(), nw_exec::Error> {
         f::clobber(),
         f::redzone(),
         vec![0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, 0xc3],
+        f::tls_load(),
+        f::tls_after_service(f::TEXT + 7 * 4096),
+        f::tls_preserves_arguments(),
+        f::tls_preserves_flags(),
+        vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0xc8, 0xff, 0xff, 0xff, 0xc3],
+        vec![
+            0x48, 0x83, 0xec, 8, 0x64, 0x48, 0x8b, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0x48, 0x83,
+            0xc4, 8, 0xc3,
+        ],
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
@@ -91,6 +100,12 @@ fn worker() -> Result<(), nw_exec::Error> {
     };
     runtime.check_host_preservation(declarations[3].address)?;
     runtime.check_guest_preservation(declarations[0].address, declarations[1].address)?;
+    runtime.check_tls_preservation(declarations[6].address)?;
+    check(run(6, [0; 6], 42)?, 42)?;
+    check(run(8, [1, 2, 3, 4, 5, 6], 21)?, 42)?;
+    check(run(9, [0; 6], 41)?, 42)?;
+    check(run(10, [0; 6], 42)?, 0)?;
+    check(run(11, [0; 6], 42)?, 42)?;
     check(run(2, [1, 2, 3, 4, 5, 6], 0)?, 21)?;
     check(run(4, [0; 6], 0)?, 42)?;
     check(run(5, [0; 6], 0)?, 8)?;
@@ -123,7 +138,7 @@ fn worker() -> Result<(), nw_exec::Error> {
                 let run = &run;
                 workers.push(scope.spawn(move || {
                     barrier.wait();
-                    run(0, [1, 1, 0, 0, 0, 0], i * 100)
+                    run(7, [1, 1, 0, 0, 0, 0], i * 100)
                 }));
             }
             for (i, worker) in workers.into_iter().enumerate() {
