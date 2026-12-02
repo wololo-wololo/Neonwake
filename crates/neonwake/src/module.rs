@@ -1,4 +1,4 @@
-use nw_loader::container::{Container, Family, MAX_CONTAINER_BYTES};
+use nw_loader::container::{Container, Error, Family, MAX_CONTAINER_BYTES};
 use std::{ffi::OsStr, process::ExitCode};
 
 pub(super) fn inspect(path: &OsStr, dynamic: bool) -> ExitCode {
@@ -95,9 +95,11 @@ pub(super) fn inspect(path: &OsStr, dynamic: bool) -> ExitCode {
         }
         Err(error) => (Err(error), r#"{"state":"not-attempted"}"#.to_owned()),
     };
+    // A valid view whose non-owning ranges lack proven bytes is unavailable work,
+    // not malformed input: missing LOAD owners already fail as MissingOwner.
     let (state, reason, output, exit) = match mapping {
         Ok(file_bytes) => ("mapped", "none", file_bytes.to_string(), ExitCode::SUCCESS),
-        Err(error) if error.unsupported() => (
+        Err(error) if error.unsupported() || error == Error::MissingSource => (
             "unavailable",
             error.code(),
             "null".into(),

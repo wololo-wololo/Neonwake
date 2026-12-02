@@ -251,8 +251,10 @@ fn partial_program_inspection_keeps_full_mapping_failure_and_redaction() {
         b[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
     let output = Fixture::new(&b).run("inspect-module");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(3));
     let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(r#""structure":"valid""#));
+    assert!(text.contains(r#""payload_mapping":"unavailable""#));
     assert!(text.contains(r#""reason":"missing-file-source""#));
     assert!(text.contains(r#""unavailable_ranges":1"#));
     assert!(text.contains(r#""covered_ranges":1"#));
