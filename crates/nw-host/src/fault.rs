@@ -1,10 +1,11 @@
-//! Fatal native fault policy for disposable worker processes. A fault is never
-//! recovered or resumed: the process ends, and its exit code is the report.
-use std::{
-    ffi::c_void,
-    io,
-    sync::atomic::{AtomicBool, Ordering},
-};
+//! Native faults. On Windows, [`FaultHandler`] is the fatal policy for
+//! disposable worker processes: a fault is never resumed, the process ends and
+//! its exit code is the report. [`Mailbox`] is the bounded nonblocking transport
+//! kept for a future recovering handler; nothing installs one yet.
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::{ffi::c_void, io};
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
@@ -12,10 +13,73 @@ use windows_sys::Win32::System::{
     Threading::{GetCurrentProcess, TerminateProcess},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub address: u64,
+    pub thread: u64,
+    pub generation: u64,
+    pub access: u8,
+}
+
+#[derive(Default)]
+pub struct Mailbox {
+    state: AtomicU8,
+    address: AtomicU64,
+    thread: AtomicU64,
+    generation: AtomicU64,
+    access: AtomicU8,
+    overflow: AtomicBool,
+}
+
+impl Mailbox {
+    /// One slot by design: overflow is sticky and must invalidate recovery.
+    pub fn record(&self, fault: Fault) -> bool {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.overflow.store(true, Ordering::Release);
+            return false;
+        }
+        self.address.store(fault.address, Ordering::Relaxed);
+        self.thread.store(fault.thread, Ordering::Relaxed);
+        self.generation.store(fault.generation, Ordering::Relaxed);
+        self.access.store(fault.access, Ordering::Relaxed);
+        self.state.store(2, Ordering::Release);
+        true
+    }
+    pub fn take(&self) -> Option<Fault> {
+        if self
+            .state
+            .compare_exchange(2, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        let result = Fault {
+            address: self.address.load(Ordering::Relaxed),
+            thread: self.thread.load(Ordering::Relaxed),
+            generation: self.generation.load(Ordering::Relaxed),
+            access: self.access.load(Ordering::Relaxed),
+        };
+        self.state.store(0, Ordering::Release);
+        Some(result)
+    }
+    pub fn overflowed(&self) -> bool {
+        self.overflow.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("fault mailbox requires lock-free 64-bit atomics");
+
 /// Exit code base: an access violation, illegal instruction, integer divide by
 /// zero or stack overflow ends the process with this value plus 1, 2, 3 or 4.
+#[cfg(windows)]
 pub const FATAL_EXIT_BASE: u32 = 0xe0170000;
 
+#[cfg(windows)]
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// A process-wide, first-chance vectored exception handler for disposable
@@ -24,8 +88,10 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// process, including faults in unrelated host code, terminates the whole
 /// process at once with exit code [`FATAL_EXIT_BASE`] plus 1 to 4. No
 /// destructors run and nothing is flushed. Only one can be installed at a time.
+#[cfg(windows)]
 pub struct FaultHandler(*mut c_void);
 
+#[cfg(windows)]
 impl FaultHandler {
     pub fn install() -> io::Result<Self> {
         if INSTALLED.swap(true, Ordering::AcqRel) {
@@ -57,6 +123,7 @@ impl FaultHandler {
     }
 }
 
+#[cfg(windows)]
 impl Drop for FaultHandler {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -69,6 +136,7 @@ impl Drop for FaultHandler {
     }
 }
 
+#[cfg(windows)]
 /// Never allocates, locks, formats, panics or unwinds.
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {

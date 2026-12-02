@@ -9,7 +9,6 @@ use std::{
 
 #[cfg(windows)]
 pub mod exec;
-#[cfg(windows)]
 pub mod fault;
 mod platform;
 #[cfg(test)]

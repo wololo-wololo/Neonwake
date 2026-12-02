@@ -1,4 +1,7 @@
-use nw_host::{Backing, Protection};
+use nw_host::{
+    Backing, Protection,
+    fault::{Fault, Mailbox},
+};
 
 #[test]
 fn aliases_survive_backing_owner_and_independent_protection() {
@@ -57,4 +60,26 @@ fn native_protection_is_enforced_in_subprocess() {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(output.status.signal(), Some(libc::SIGSEGV));
     }
+}
+
+#[test]
+fn bounded_fault_handoff_preserves_record_and_reports_overflow() {
+    let mailbox = Mailbox::default();
+    let fault = Fault {
+        address: 1,
+        thread: 2,
+        generation: 3,
+        access: 4,
+    };
+    assert!(mailbox.take().is_none());
+    assert!(mailbox.record(fault));
+    assert!(!mailbox.record(Fault {
+        address: 99,
+        ..fault
+    }));
+    assert!(mailbox.overflowed());
+    assert_eq!(mailbox.take(), Some(fault));
+    assert!(mailbox.take().is_none());
+    assert!(mailbox.record(fault));
+    assert_eq!(mailbox.take(), Some(fault));
 }
