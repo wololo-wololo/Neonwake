@@ -175,6 +175,32 @@ pub fn emit_compute(
     }
     // The emitter assumes well-formed SSA and operand types, so a function
     // built or edited outside the translator is checked before lowering.
+    // Check supported operand shapes first: the SSA type verifier assumes
+    // the required operands exist when it inspects them.
+    for (index, data) in function.values.iter().enumerate() {
+        if data.block.is_none() {
+            continue;
+        }
+        let args = data
+            .args
+            .iter()
+            .map(|a| {
+                function
+                    .values
+                    .get(a.index())
+                    .map(|value| value.ty)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("value {index} has an out-of-range operand"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !types_supported(data.op, data.ty, &args) {
+            return Err(Error::Unsupported {
+                value: index as u32,
+                op: data.op.name().into(),
+            });
+        }
+    }
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
@@ -1472,15 +1498,15 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         | Op::IMul
         | Op::UDiv
         | Op::UMod
-        | Op::INeg
         | Op::SMin
         | Op::SMax
         | Op::UMin
         | Op::UMax
         | Op::UMulHi
-        | Op::SMulHi
-        | Op::BitReverse => scalar_int(t) && all_t(a),
-        Op::And | Op::Or | Op::Xor | Op::Not => (scalar_int(t) || t.is_bool()) && all_t(a),
+        | Op::SMulHi => a.len() == 2 && scalar_int(t) && all_t(a),
+        Op::INeg | Op::BitReverse => a.len() == 1 && scalar_int(t) && all_t(a),
+        Op::And | Op::Or | Op::Xor => a.len() == 2 && (scalar_int(t) || t.is_bool()) && all_t(a),
+        Op::Not => a.len() == 1 && (scalar_int(t) || t.is_bool()) && all_t(a),
         Op::Shl | Op::LShr | Op::AShr => {
             matches!(a, [x, amount] if *x == t && scalar_int(*amount)) && scalar_int(t)
         }

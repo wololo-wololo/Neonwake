@@ -242,6 +242,39 @@ fn lane_id_requires_the_builtin_u32_type() {
     }
 }
 
+#[test]
+fn arithmetic_operand_counts_are_checked_before_ssa_verification() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for (op, required) in [
+        (Op::INeg, 1),
+        (Op::Not, 1),
+        (Op::BitReverse, 1),
+        (Op::IAdd, 2),
+        (Op::UDiv, 2),
+        (Op::And, 2),
+        (Op::Shl, 2),
+    ] {
+        for count in 0..=3 {
+            let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+            let block = function.new_block();
+            function.entry = block;
+            function.order.push(block);
+            let operand = function.const_u32(1);
+            function.append(block, op, Type::U32, vec![operand; count]);
+            function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+            let result = spirv::emit_compute(&function, &plan, LOCAL);
+            if count == required {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                    "{op:?} with {count} operands: {result:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Values the interpreter reads differently from SPIR-V, or that need device
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
