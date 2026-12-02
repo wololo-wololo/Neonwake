@@ -8,7 +8,7 @@
 //! boolean arithmetic, exact f32 operations (including integer software
 //! add/subtract/multiply), lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
-//! stores, LDS and its integer atomics, barriers and scalar loads. Anything
+//! stores, LDS and its 32-bit atomics, barriers and scalar loads. Anything
 //! else is rejected with [`Error::Unsupported`].
 //!
 //! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
@@ -1201,7 +1201,7 @@ impl<'f> Emitter<'f> {
             Op::Or => Some(op::BITWISE_OR),
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
-            Op::Select => Some(op::SELECT),
+            Op::Select if t != Type::F32 => Some(op::SELECT),
             Op::FToS => Some(op::CONVERT_F_TO_S),
             Op::FToU => Some(op::CONVERT_F_TO_U),
             Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
@@ -1218,6 +1218,15 @@ impl<'f> Emitter<'f> {
         match data.op {
             Op::FAdd | Op::FSub | Op::FMul => {
                 self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
+            // Selected as u32 bits: without float controls, a driver may
+            // assume that an f32 a select yields is not a denormal, and drop
+            // a later flush of it on the bits.
+            Op::Select => {
+                let a = self.emit(op::BITCAST, Type::U32, &[args[1]])?;
+                let b = self.emit(op::BITCAST, Type::U32, &[args[2]])?;
+                let r = self.select(Type::U32, args[0], a, b)?;
+                self.emit_to(op::BITCAST, type_id, id, &[r]);
             }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
@@ -1718,23 +1727,24 @@ impl<'f> Emitter<'f> {
     /// Decided on the bits, as [`Self::float_compare`], so a device can't
     /// flush a denormal operand to a zero.
     fn float_min_max(&mut self, id: u32, max: bool, a: u32, b: u32) -> Result<(), Error> {
-        let f = Type::F32;
+        // Selected as u32 bits, as an f32 `Op::Select` is.
+        let u = Type::U32;
+        let a = self.emit(op::BITCAST, u, &[a])?;
+        let b = self.emit(op::BITCAST, u, &[b])?;
         let first = if max { FCmp::OGe } else { FCmp::OLt };
-        let first = self.float_compare(first, a, b)?;
-        let pick = self.select(f, first, a, b)?;
-        let a_bits = self.emit(op::BITCAST, Type::U32, &[a])?;
-        let b_bits = self.emit(op::BITCAST, Type::U32, &[b])?;
-        let either = self.iop(op::BITWISE_OR, a_bits, b_bits)?;
+        let first = self.float_compare_bits(first, a, b)?;
+        let pick = self.select(u, first, a, b)?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
         let zeros = self.is_zero(either)?;
         let signed = if max { op::BITWISE_AND } else { op::BITWISE_OR };
-        let zero_bits = self.iop(signed, a_bits, b_bits)?;
-        let signed_zero = self.emit(op::BITCAST, f, &[zero_bits])?;
-        let r = self.select(f, zeros, signed_zero, pick)?;
-        let a_nan = self.is_nan(a_bits)?;
-        let r = self.select(f, a_nan, b, r)?;
-        let b_nan = self.is_nan(b_bits)?;
-        let type_id = self.ty(f)?;
-        self.emit_to(op::SELECT, type_id, id, &[b_nan, a, r]);
+        let signed_zero = self.iop(signed, a, b)?;
+        let r = self.select(u, zeros, signed_zero, pick)?;
+        let a_nan = self.is_nan(a)?;
+        let r = self.select(u, a_nan, b, r)?;
+        let b_nan = self.is_nan(b)?;
+        let r = self.select(u, b_nan, a, r)?;
+        let type_id = self.ty(Type::F32)?;
+        self.emit_to(op::BITCAST, type_id, id, &[r]);
         Ok(())
     }
 
@@ -1761,6 +1771,11 @@ impl<'f> Emitter<'f> {
     fn float_compare(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
         let a = self.emit(op::BITCAST, Type::U32, &[a])?;
         let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        self.float_compare_bits(p, a, b)
+    }
+
+    /// [`Self::float_compare`] of the f32 bits `a` and `b` (u32 ids).
+    fn float_compare_bits(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
         let a_nan = self.is_nan(a)?;
         let b_nan = self.is_nan(b)?;
         let unordered = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
@@ -2227,7 +2242,7 @@ impl<'f> Emitter<'f> {
         )
     }
 
-    /// `interp::atomic`'s new value for one of [`INTEGER_ATOMICS`].
+    /// `interp::atomic`'s new value for `DsFAdd` or one of [`LDS_ATOMICS`].
     fn atomic_value(
         &mut self,
         op_: AtomicOp,
@@ -2287,8 +2302,105 @@ impl<'f> Emitter<'f> {
                 };
                 self.select(u, fits, less, otherwise)?
             }
-            _ => unreachable!("types_supported admits integer operations only"),
+            AtomicOp::FCmpSwap => {
+                let equal = self.float_compare_bits(FCmp::OEq, old, extra())?;
+                self.select(u, equal, data, old)?
+            }
+            AtomicOp::DsFAdd {
+                flush_inputs,
+                flush_result,
+            } => self.ds_add_f32(old, data, flush_inputs, flush_result)?,
+            AtomicOp::DsFMin | AtomicOp::DsFMax => {
+                self.ds_float_min_max(old, data, op_ == AtomicOp::DsFMax)?
+            }
+            _ => unreachable!("types_supported admits DsFAdd and LDS_ATOMICS only"),
         })
+    }
+
+    /// `x | 0x0040_0000`: the NaN `x` quieted.
+    fn quiet(&mut self, x: u32) -> Result<u32, Error> {
+        self.iop_imm(op::BITWISE_OR, x, 0x0040_0000)
+    }
+
+    /// `interp::ds_add_f32`: denormals flushed to a signed zero as `flush_*`
+    /// says, a NaN operand returned quieted (`data` first), and an invalid
+    /// sum stored as 0xFFC00000. The sum is the software f32 add's, on the
+    /// bits.
+    fn ds_add_f32(
+        &mut self,
+        old: u32,
+        data: u32,
+        flush_inputs: bool,
+        flush_result: bool,
+    ) -> Result<u32, Error> {
+        let u = Type::U32;
+        let flush = |e: &mut Self, x: u32, on: bool| -> Result<u32, Error> {
+            if !on {
+                return Ok(x);
+            }
+            let exponent = e.iop_imm(op::BITWISE_AND, x, 0x7F80_0000)?;
+            let zero = e.u32(0)?;
+            let tiny = e.icmp(op::I_EQUAL, exponent, zero)?;
+            let sign = e.iop_imm(op::BITWISE_AND, x, 0x8000_0000)?;
+            e.select(u, tiny, sign, x)
+        };
+        let a = flush(self, old, flush_inputs)?;
+        let b = flush(self, data, flush_inputs)?;
+        let sum = self.float_arithmetic_bits(Op::FAdd, a, b)?;
+        // An invalid sum is already 0xFFC00000.
+        let r = flush(self, sum, flush_result)?;
+        let old_nan = self.is_nan(old)?;
+        let old_quiet = self.quiet(old)?;
+        let r = self.select(u, old_nan, old_quiet, r)?;
+        let data_nan = self.is_nan(data)?;
+        let data_quiet = self.quiet(data)?;
+        self.select(u, data_nan, data_quiet, r)
+    }
+
+    /// `interp::ds_float_min_max`, on the bits: denormals order as zeros of
+    /// their sign (positive ones just above +0), `min` keeps `src` on a tie,
+    /// a NaN operand yields the other and a signaling NaN is returned
+    /// quieted, the old value's first.
+    fn ds_float_min_max(&mut self, old: u32, src: u32, max: bool) -> Result<u32, Error> {
+        let u = Type::U32;
+        let zero = self.u32(0)?;
+        let one = self.u32(1)?;
+        // (NaN, signaling NaN, an unsigned key that orders the values).
+        let classify = |e: &mut Self, bits: u32| -> Result<(u32, u32, u32), Error> {
+            let nan = e.is_nan(bits)?;
+            let quiet_bit = e.iop_imm(op::BITWISE_AND, bits, 0x0040_0000)?;
+            let unquiet = e.icmp(op::I_EQUAL, quiet_bit, zero)?;
+            let signaling = e.and(nan, unquiet)?;
+            let abs = e.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+            let smallest_normal = e.u32(0x0080_0000)?;
+            let tiny = e.icmp(op::U_LESS_THAN, abs, smallest_normal)?;
+            let sign = e.iop_imm(op::BITWISE_AND, bits, 0x8000_0000)?;
+            let positive = e.icmp(op::I_EQUAL, sign, zero)?;
+            let nonzero = e.icmp(op::I_NOT_EQUAL, abs, zero)?;
+            let above_zero = e.and(positive, nonzero)?;
+            let tiny_key = e.select(u, above_zero, one, sign)?;
+            let key = e.select(u, tiny, tiny_key, bits)?;
+            let top = e.iop_imm(op::BITWISE_AND, key, 0x8000_0000)?;
+            let negative = e.icmp(op::I_NOT_EQUAL, top, zero)?;
+            let flipped = e.emit(op::NOT, u, &[key])?;
+            let raised = e.iop_imm(op::BITWISE_OR, key, 0x8000_0000)?;
+            let key = e.select(u, negative, flipped, raised)?;
+            Ok((nan, signaling, key))
+        };
+        let (l_nan, l_signaling, l_key) = classify(self, old)?;
+        let (r_nan, r_signaling, r_key) = classify(self, src)?;
+        let choose = if max {
+            self.icmp(op::U_GREATER_THAN, r_key, l_key)?
+        } else {
+            self.icmp(op::U_LESS_THAN_EQUAL, r_key, l_key)?
+        };
+        let result = self.select(u, choose, src, old)?;
+        let result = self.select(u, l_nan, src, result)?;
+        let result = self.select(u, r_nan, old, result)?;
+        let src_quiet = self.quiet(src)?;
+        let result = self.select(u, r_signaling, src_quiet, result)?;
+        let old_quiet = self.quiet(old)?;
+        self.select(u, l_signaling, old_quiet, result)
     }
 
     /// `LdsAppend`, as the interpreter's: one atomic add (or subtract) of
@@ -2408,9 +2520,10 @@ impl<'f> Emitter<'f> {
     }
 }
 
-/// The 32-bit LDS atomic operations lowered; the float ones have their own
-/// rounding and NaN rules.
-const INTEGER_ATOMICS: [AtomicOp; 17] = [
+/// The 32-bit LDS atomic operations lowered besides `DsFAdd` (which carries
+/// its flush flags): the integer ones and those of `ds_cmpst_f32` and
+/// `ds_min_f32`/`ds_max_f32`, which keep `interp`'s flushing and NaN rules.
+const LDS_ATOMICS: [AtomicOp; 20] = [
     AtomicOp::Swap,
     AtomicOp::CmpSwap,
     AtomicOp::Add,
@@ -2428,6 +2541,9 @@ const INTEGER_ATOMICS: [AtomicOp; 17] = [
     AtomicOp::MaskOr,
     AtomicOp::CSub,
     AtomicOp::Wrap,
+    AtomicOp::FCmpSwap,
+    AtomicOp::DsFMin,
+    AtomicOp::DsFMax,
 ];
 
 /// Fails with [`Error::SkippableBarrier`] or [`Error::SkippableAtomic`] unless
@@ -2585,13 +2701,17 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
-        // 32-bit integer operations; the float ones have their own rounding
-        // and NaN rules, and 64-bit ones need shaderSharedInt64Atomics.
+        // 32-bit operations; 64-bit ones would need LDS aliased as 64-bit
+        // words (VK_KHR_workgroup_memory_explicit_layout) and
+        // shaderSharedInt64Atomics.
         Op::LdsAtomic { op } => {
-            let integer = INTEGER_ATOMICS.contains(&op);
-            let second = matches!(op, AtomicOp::CmpSwap | AtomicOp::MaskOr | AtomicOp::Wrap);
+            let supported = matches!(op, AtomicOp::DsFAdd { .. }) || LDS_ATOMICS.contains(&op);
+            let second = matches!(
+                op,
+                AtomicOp::CmpSwap | AtomicOp::FCmpSwap | AtomicOp::MaskOr | AtomicOp::Wrap
+            );
             let data = if second { 2 } else { 1 };
-            integer
+            supported
                 && t == Type::U32
                 && a.len() == 2 + data
                 && a[..1 + data].iter().all(|&x| x == Type::U32)

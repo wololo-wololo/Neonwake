@@ -703,7 +703,7 @@ fn float_programs_match_the_interpreter() {
                     &test.run,
                     &[],
                     [float_programs::LANES as u32, 1, 1],
-                    0,
+                    float_programs::LDS_BYTES,
                     |_| {},
                 );
                 let bound = buffers(&lowered, &input, float_programs::WORDS);
@@ -738,7 +738,7 @@ fn float_programs_match_the_interpreter() {
 #[ignore = "requires Vulkan and synchronization validation"]
 fn portable_float_arithmetic_matches_native_oracle() {
     let pairs = float_programs::arithmetic_inputs();
-    let mode = float_programs::modes()[1].1;
+    let mode = float_programs::mode("ieee");
     let mut ran = 0;
     for device in 0..devices() {
         for wave in [32, 64] {
@@ -822,7 +822,7 @@ fn sign_operations_change_only_the_sign_bit() {
         .into_iter()
         .find(|(name, _)| *name == "v_trunc_f32")
         .unwrap();
-    let mode = float_programs::modes()[1].1;
+    let mode = float_programs::mode("ieee");
     let test = IoTest::with_wave(
         &code,
         32,

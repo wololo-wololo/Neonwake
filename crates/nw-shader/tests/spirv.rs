@@ -655,8 +655,12 @@ fn float_programs_declare_their_controls_and_validate() {
                 IoTest::with_wave(&code, wave, lanes, float_programs::WORDS).with_float_mode(mode);
             test.run(&input).unwrap();
             let (function, plan) = compile_test(&test);
-            let module = spirv::emit_compute(&function, &plan, [lanes, 1, 1], 0).unwrap();
-            assert!(module.interface().float32, "{name}");
+            let module =
+                spirv::emit_compute(&function, &plan, [lanes, 1, 1], float_programs::LDS_BYTES)
+                    .unwrap();
+            // The float LDS atomics compute on the bits alone.
+            let float = !name.starts_with("ds_");
+            assert_eq!(module.interface().float32, float, "{name}");
             let words = module.words();
             // OpExecutionMode %main <mode> 32
             let declares = |mode| {
@@ -665,7 +669,7 @@ fn float_programs_declare_their_controls_and_validate() {
                     .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32)
             };
             for mode in [4461, 4462] {
-                assert!(declares(mode), "{name}: mode {mode}");
+                assert_eq!(declares(mode), float, "{name}: mode {mode}");
             }
             // Arithmetic is entirely integer: native floating operations would
             // silently reintroduce a dependency on optional denormal controls.
@@ -695,13 +699,12 @@ fn float_programs_declare_their_controls_and_validate() {
     }
 }
 
-/// Float LDS atomics, with their own rounding and NaN rules, and 64-bit ones
-/// are rejected rather than lowered as integer ones.
+/// 64-bit LDS atomics, which would need LDS aliased as 64-bit words, are
+/// rejected rather than lowered as 32-bit ones.
 #[test]
-fn float_and_wide_lds_atomics_are_rejected() {
-    // ds_add_f32, ds_cmpst_rtn_f32, ds_min_rtn_f32, ds_add_rtn_f32,
-    // ds_add_rtn_u64
-    for op in [0x15, 0x31, 0x32, 0x55, 0x60] {
+fn wide_lds_atomics_are_rejected() {
+    // ds_add_u64, ds_add_rtn_u64, ds_wrxchg_rtn_b64, ds_cmpst_rtn_b64
+    for op in [0x40, 0x60, 0x6D, 0x70] {
         let mut code = int_programs::prologue();
         code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
         code.extend(ds(op, 4, 1, 2, 3, 0, 0));
