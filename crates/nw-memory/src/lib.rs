@@ -664,6 +664,10 @@ impl Memory {
     pub fn try_lease(&self, mapping: Mapping) -> Result<CpuLease, Error> {
         self.acquire(mapping, false, false)
     }
+    /// Pin immutable source bytes without waiting for a competing CPU writer.
+    pub fn try_lease_read(&self, mapping: Mapping) -> Result<CpuLease, Error> {
+        self.acquire(mapping, true, false)
+    }
     fn acquire(&self, mapping: Mapping, read: bool, wait: bool) -> Result<CpuLease, Error> {
         let s = lock(&self.0.space)?;
         if s.closing {

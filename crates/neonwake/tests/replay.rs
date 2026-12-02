@@ -65,7 +65,7 @@ fn status_does_not_claim_guest_execution_or_compatibility() {
     let output = neonwake(&["--status"]);
     assert!(output.status.success());
     let status = stdout(&output);
-    assert!(status.contains("Guest execution: not implemented"));
+    assert!(status.contains("Guest execution: Windows x64 authored fixtures only"));
     assert!(status.contains("Target-title compatibility: unverified"));
 }
 

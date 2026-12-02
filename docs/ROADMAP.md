@@ -55,6 +55,14 @@ Neither issue is complete: queue semantics, SPIR-V and GPU execution remain.
 Its adoption table also maps later loader, wave, texture and RT candidates to the
 existing issues; these candidates do not change their acceptance gates.
 
+NW-16 (#17) now has a [checked synthetic ELF64 loader](GUEST_LOADING.md) using the
+canonical memory service, with alias/publication tests, bounded ELF64 relocations
+and named imports between explicit modules in one process image. It establishes
+initialized CPU storage. The [Windows fixture executor](EXECUTION_BOUNDARY.md) adds
+audited native execution, ABI/register checks, callbacks, isolated TLS, native fault
+categories and controlled worker shutdown. Console formats, general instruction and
+service coverage and integrated title startup remain separate; no title boot is claimed.
+
 ### M0 - Rust foundation and replay
 
 - [ ] [NW-01 #2](https://github.com/wololo-wololo/Neonwake/issues/2) — Establish the fresh Rust workspace and reproducible baseline
