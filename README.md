@@ -26,11 +26,13 @@ status CLI, a CPU-only [synthetic replay harness](docs/REPLAY_FIXTURES.md), a
 host-backed [memory service](docs/MEMORY_CONTRACT.md) and
 [synthetic kernel services](docs/KERNEL_CONTRACT.md). A
 [shader compiler](docs/SHADER_COMPILER.md) turns supported RDNA code into verified SSA
-and lowers an integer compute subset to SPIR-V that runs on Vulkan in checks. A PM4
-reader splits streams into packets without running them. It can also list Vulkan
-device capabilities and run validated copy, compute and offscreen triangle checks.
-A [checked fixture loader](docs/GUEST_LOADING.md) materializes a narrow, self-authored
-ELF64 profile into canonical memory, including bounded relocations and
+and lowers an integer compute subset to SPIR-V that runs on Vulkan in checks. A
+[PM4 decoder](docs/GPU_COMMANDS.md) follows a submission's indirect buffers through
+guest memory and turns a bounded packet subset into ordered commands, without running
+them. It can also list Vulkan device capabilities and run validated copy, compute and
+offscreen triangle checks. A [checked fixture loader](docs/GUEST_LOADING.md)
+materializes a narrow, self-authored ELF64 profile into canonical memory, including
+bounded relocations and
 imports between explicitly supplied modules. An [audited Windows x64 executor](docs/EXECUTION_BOUNDARY.md)
 runs self-authored fixtures with ABI, callback, TLS and fault checks. It cannot load
 the target title or render a guest frame. Rust graphics,

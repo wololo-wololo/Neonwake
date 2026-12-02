@@ -11,8 +11,9 @@ or the [canonical-memory Vulkan scheduler](GPU_SCHEDULING.md), runs host-authore
 Vulkan checks, and inspects or compiles raw shader and PM4 snapshots. `nw-memory`
 implements the [memory contract](MEMORY_CONTRACT.md)
 on OS mappings from `nw-host`, and `nw-kernel` provides
-[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
-through `nw-memory`; Vulkan replay uses the same service. `nw-loader` validates and materializes
+[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation and the
+[PM4 command decoder](GPU_COMMANDS.md) read guest memory through `nw-memory`;
+Vulkan replay uses the same service. `nw-loader` validates and materializes
 sectionless synthetic ELF64 images through the same memory service. `nw-exec`
 executes audited, authored fixtures on Windows x64. Target-title execution and guest
 graphics remain planned.
@@ -207,7 +208,9 @@ Both commands accept raw little-endian dwords, with a 1 MiB input limit. They pr
 counts and bounded failure offsets, never paths or file contents. Shader inspection
 is a linear walk of named instructions, not control-flow validation, translation or
 execution. PM4 inspection checks framing only; unknown opcodes and custom NOPs remain
-visible to library consumers and are not approved for execution. Neither command
+visible to library consumers and are not approved for execution. The library's
+[command decoder](GPU_COMMANDS.md) is the strict path: it rejects every packet outside
+its subset. Neither command
 accepts an ELF/SELF container. Keep private captures under ignored `local/`.
 
 The [RPS5E reuse review](RPS5E_REUSE.md) records the source revision, modifications,
