@@ -29,7 +29,8 @@ host-backed [memory service](docs/MEMORY_CONTRACT.md) and
 but not SPIR-V, and a PM4 reader splits streams into packets without running them. It
 can also list Vulkan device capabilities and run validated copy, compute and offscreen
 triangle checks. A [checked fixture loader](docs/GUEST_LOADING.md) materializes a narrow,
-self-authored ELF64 profile into canonical memory without executing it. It cannot load
+self-authored ELF64 profile into canonical memory, including bounded relocations and
+imports between explicitly supplied modules, without executing it. It cannot load
 the target title, execute a guest program or render a guest frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.
 

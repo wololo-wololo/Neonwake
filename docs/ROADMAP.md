@@ -56,9 +56,10 @@ Its adoption table also maps later loader, wave, texture and RT candidates to th
 existing issues; these candidates do not change their acceptance gates.
 
 NW-16 (#17) now has a [checked synthetic ELF64 loader](GUEST_LOADING.md) using the
-canonical memory service, with alias/publication tests. It establishes initialized
-CPU storage only. Relocations/imports, shared multi-module placement, executable
-mappings and the Windows ABI/TLS/fault boundary remain open; no title boot is claimed.
+canonical memory service, with alias/publication tests, bounded ELF64 relocations
+and named imports between explicit modules in one process image. It establishes
+initialized CPU storage only. Console-format linking, executable mappings and the
+Windows ABI/TLS/fault boundary remain open; no title boot is claimed.
 
 ### M0 - Rust foundation and replay
 

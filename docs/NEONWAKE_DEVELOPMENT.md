@@ -26,9 +26,10 @@ cargo test -p nw-loader --release --locked
 ```
 
 Both memory backends are exercised. Tests cover exact initialization and zero fill,
-alias identity, ordered staged publication, malformed input and bounded storage.
+alias identity, ordered staged publication, malformed input, bounded relocations,
+cross-module imports, atomic process-image publication and bounded storage.
 No input bytes are executed and no dump is needed. There is no game-launch command.
-Native guest mappings, relocations/imports, TLS and fault handling remain separate
+Native guest mappings, console-format linking, TLS and fault handling remain separate
 work. Use command tools only for any future game launch, input and shutdown.
 
 ## Build the bootstrap

@@ -159,12 +159,12 @@ Failure coverage includes parser errors, budget rejection and the existing memor
 service tests. It does not inject every OS allocation/protection failure through the
 new loader; partial construction relies on private RAII owners and the tested memory
 backend cleanup. No independent review, Linux execution, CI run or merge is claimed.
-Keep #17 open. The next implementation gate is bounded relocations/import resolution
+Keep #17 open. The following slice adds bounded relocations/import resolution
 and transactional multi-module placement in one canonical address space.
 
 ## Linking slice: researched contract
 
-The next implementation adds an explicitly selected `ET_DYN` synthetic profile,
+The linking implementation adds an explicitly selected `ET_DYN` synthetic profile,
 not a general console/Linux dynamic linker. Main remains `7023775a`; publication
 and merge are deferred while incomplete work is being implemented.
 
@@ -212,3 +212,80 @@ For H loads, S symbols and R relocations, use sorted ranges and BTreeMap lookups
 O(H log H + S log S + R log H + R log R + R log S) planning time, with name
 comparisons bounded at 128 bytes, O(H + S + R) metadata, and no recursion.
 Materialization adds O(M + (H + R) log H) time for M bytes and O(M) backing storage.
+
+## Linking API and explicit exclusions
+
+`Image::parse` preserves the original static profile. `Image::parse_relocatable`
+selects ET_DYN with an explicit guest load bias. `load_program` takes those parsed
+images in caller order and returns one `LoadedProgram`; its module descriptors
+reference the same `Memory`. The single-image `load` API delegates to this path.
+There is no host pointer conversion, native execution or implicit file lookup.
+
+Supported relocation numbers are 0 (canonical all-zero NONE), 1 (64), 6 (GLOB_DAT)
+and 8 (RELATIVE). Unaligned eight-byte writes are valid, including in BSS, but each
+must fit a single writable load and cannot overlap another relocation. A zero-size
+RELA group has no pointer to dereference. GLOB_DAT ignores its addend by ABI rule.
+All arithmetic producing addresses/values is checked; no wrapping fixups.
+
+The synthetic symbol profile requires an all-zero null symbol, nonempty byte names
+of at most 128 bytes, GLOBAL binding, default visibility and OBJECT or FUNC type.
+Undefined symbols have zero value and size and must resolve even when unused.
+Definitions must fit a load (functions additionally fit initialized executable
+bytes). Zero-size definitions still require an address inside the load. Duplicate
+definitions fail instead of applying an interposition policy. Section indices are
+only definition markers in this sectionless profile; reserved indices reject.
+SysV hash counts and indices are bounded; chains are never followed or used for
+lookup, so their topology does not affect correctness or complexity.
+
+Dynamic records must terminate; trailing records must be zero. Required tag groups
+are complete and unique. PT_DYNAMIC must describe the same initialized file region
+through both its offset and VA, not just another region containing equal bytes.
+DT_NEEDED, PLT/JUMP_SLOT, symbol versions, weak/local/absolute/common symbols, IFUNC,
+TLS, constructors, REL/RELR, console containers, shared-library entry conventions
+and runtime module loading are outside this fixture profile and remain future work.
+
+## Linking validation results
+
+Implementation `c2c5bd45`, additional growth coverage `957e6689`, Windows x86-64
+MSVC, Rust 1.98.1. No external dependencies or unsafe code were added. Publication
+and merge remain deferred; #17 is incomplete.
+
+| Check | Result |
+| --- | --- |
+| Workspace fmt, check, build, all-target Clippy with `-D warnings` | Pass |
+| Workspace debug / release tests, locked and offline | 371 passed, 0 failed, 3 ignored GPU tests in each profile |
+| Loader tests, included above | 39 passed: 19 original plus 20 linking tests |
+| Synthetic replay and status smoke checks | Pass; guest execution still explicitly unimplemented |
+| Dynamic fixture truncations | All 8,984 shorter prefixes rejected |
+| Dynamic/table/symbol/relocation mutations | 10,000 deterministic mutations parsed twice; accepted plans also attempted in Model storage |
+| Compiled deliberate faults caught | Eight: copy, protection, budget, symbol type, GLOB_DAT value, target permission, file/VA agreement, overlapping fixups |
+| Native guest execution, actual GPU publication, title boot/performance, Linux runtime | Untested |
+
+Both Model and Host storage verify the exact RELATIVE/64/GLOB_DAT words, negative
+addends, ignored GLOB_DAT addends, unaligned BSS writes, imported guest addresses,
+read-only code and alias-visible content versions. The existing static tests still
+check independently specified bytes, zero tails, protections and storage counts
+through the refactored single-image API. No successful return contains a partially
+linked image. Existing-memory preservation is tested on plan failures; injected OS
+allocation/protection failures remain covered only by memory-backend tests and the
+private-owner cleanup design, not an exhaustive loader fault-injection campaign.
+
+Growth evidence uses exact counts instead of timing thresholds:
+
+| Input growth | Backings / mappings | Logical memory bytes |
+| --- | --- | --- |
+| 16 / 256 / 4,096 relocation records | 2 / 2 each | 131,280 / 133,200 / 163,920 |
+| 16 / 256 / 4,096 symbol records | 2 / 2 each | 4,775 / 12,935 / 143,495 |
+| 2 / 8 / 64 modules | 4 / 4, 16 / 16, 128 / 128 | 262,312 / 1,049,272 / 8,394,232 |
+
+Relocation cases verify every word and exactly one version increment per write.
+Symbol cases use distinct names and enforce the aggregate cap including null
+symbols; module cases resolve each import against the last module's export.
+These establish bounded storage and deterministic results, not measured title
+performance. Independent review remains required before any merge.
+
+Next #17 work is the separately researched Windows execution boundary: a coherent
+guest/host address strategy, executable ownership, instruction audit, guarded guest
+stack and ABI/register tests before an authored fixture may run. TLS, callback
+round trips, fault transport, controlled shutdown and console-format linking remain
+open. The new linker does not establish Vulkan coherence or native-pointer safety.
