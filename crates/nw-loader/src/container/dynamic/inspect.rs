@@ -143,7 +143,7 @@ pub(in crate::container) fn inspect_budgeted(
     if let Some(address) = got {
         r.va(address, 8)?;
     }
-    let entry = (view.entry != 0).then_some(view.entry);
+    let entry = (view.facts.entry != 0).then_some(view.facts.entry);
     if let Some(address) = entry {
         r.executable(address)?;
     }
