@@ -34,7 +34,7 @@ The current per-resource Vulkan allocator remains bounded and accounts actual al
 This completes the demonstrated bounded alias publication gap. It does not expose
 arbitrary native CPU pointers, implement range-parallel same-backing scheduling,
 or establish interactive-title coherence. Guest command/shader integration and
-required dependency reviews remain open; #5 is not auto-closed.
+the reported stress anomaly remain open; #5 is not auto-closed.
 
 ## Review-driven corrections
 
@@ -89,7 +89,10 @@ and #44 `31ea293d`, preserving their commits and authors through merge ancestry.
 Merge `8b01947a01679ce5153e9e90a1c691ce3c938418` incorporates reviewed main
 `f00508b3`, including the separately merged #38-#41. It preserves the stricter
 matrix evidence checks, early surface-support check and thread quit requests.
-#42-#44 remain pending their own acceptance. Toolchain: pinned Rust 1.98.1.
+#42-#44 were subsequently merged into main `38b9c62`; merge `40ba502`
+incorporates that accepted dependency history and the additional CPU/GPU
+publication-backing comparison. Both reviewers approved the resolution.
+Toolchain: pinned Rust 1.98.1.
 This integration does not automatically close issues.
 
 At `175c72c`, Windows debug and release workspace suites each pass 435 tests, with 36 hardware
@@ -111,6 +114,12 @@ checks pass. Both independent reviewers also approved the merge resolution.
 passes at that source revision, including debug/release tests.
 At `8b01947`, another 100 repetitions of the changed presentation and matrix
 suites pass 1,800 tests across 200 processes, zero failures/ignores.
+
+At `40ba502`, the only code delta from `8b01947` is an equivalent CLI exit-helper
+call and the strengthened existing replay assertion. Replay debug/release each
+pass 39 tests with hardware included; seven CLI tests and Windows/Linux all-target
+Clippy pass. The strengthened actual-GPU replay oracle passes 100 separate process
+repetitions with four concurrent processes, zero failures.
 
 Hardware acceptance explicitly uses `VK_LOADER_LAYERS_DISABLE=~implicit~` and the
 Khronos validation layer. An earlier run with installed implicit overlays produced
