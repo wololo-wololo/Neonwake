@@ -410,6 +410,10 @@ impl Context {
             ),
             ("shaderMaximalReconvergence", reconverges),
             (
+                "shaderZeroInitializeWorkgroupMemory",
+                features13.shader_zero_initialize_workgroup_memory == vk::TRUE,
+            ),
+            (
                 "runtimeDescriptorArray",
                 features12.runtime_descriptor_array == vk::TRUE,
             ),
