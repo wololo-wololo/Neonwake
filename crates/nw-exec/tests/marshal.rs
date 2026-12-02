@@ -365,12 +365,25 @@ fn strings_are_terminated_bounded_and_checked() {
     );
 }
 
-/// A model port that counts the guest bytes copied by service reads.
-struct Counting {
+/// A model port that counts service reads (bytes) and checks, and can make
+/// every check fail with a host error.
+struct Probe {
     port: ModelPort,
     read: Arc<AtomicUsize>,
+    checks: Arc<AtomicUsize>,
+    check_error: Option<Error>,
 }
-impl MemoryPort for Counting {
+impl Probe {
+    fn new(space: &Space, check_error: Option<Error>) -> Self {
+        Self {
+            port: model(space),
+            read: Arc::default(),
+            checks: Arc::default(),
+            check_error,
+        }
+    }
+}
+impl MemoryPort for Probe {
     fn kind(&self) -> PortKind {
         self.port.kind()
     }
@@ -388,7 +401,11 @@ impl MemoryPort for Counting {
         self.port.write(epoch, address, bytes)
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
-        self.port.check(epoch, address, len, write)
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        match self.check_error {
+            Some(error) => Err(error),
+            None => self.port.check(epoch, address, len, write),
+        }
     }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         self.port.seal_cpu_epoch(quiesced)
@@ -415,11 +432,8 @@ fn string_copies_grow_with_the_length_not_the_maximum() {
         let at = A + 1;
         poke(&space.memory, at, &vec![b's'; len]);
         poke(&space.memory, at + len as u64, b"\0");
-        let read = Arc::new(AtomicUsize::new(0));
-        let port = Counting {
-            port: model(&space),
-            read: read.clone(),
-        };
+        let port = Probe::new(&space, None);
+        let (read, checks) = (port.read.clone(), port.checks.clone());
         let mut seen = 0;
         let outcome = serve(port, request([at, 0, 0, 0, 0, 0]), |access, call| {
             let args = decode(access, &signature, call)?.unwrap();
@@ -427,11 +441,52 @@ fn string_copies_grow_with_the_length_not_the_maximum() {
             Ok(ret(0))
         });
         assert_eq!((outcome, seen), (ok(ret(0)), len));
-        let read = read.load(Ordering::Relaxed);
+        let (read, checks) = (read.load(Ordering::Relaxed), checks.load(Ordering::Relaxed));
         assert!(
             read <= (2 * (len + 1) + 64).min(4096),
             "{read} bytes for {len}"
         );
+        // One check per doubling chunk: logarithmic in the length.
+        assert!(checks <= 8, "{checks} checks for {len}");
+    }
+}
+
+#[test]
+fn host_check_failures_are_never_guest_faults() {
+    let space = space();
+    for error in [
+        Error::Memory(MemoryError::Busy),
+        Error::Memory(MemoryError::Poisoned),
+        Error::StaleCapability,
+        Error::Host,
+    ] {
+        for (signature, args) in [
+            (sig(&[STRING]), [A, 0, 0, 0, 0, 0]),
+            (sig(SIZED), [A, 8, B, 8, 0, 0]),
+            (sig(&[OPTIONAL; 7]), [0; 6]),
+        ] {
+            let mut decoded = None;
+            let outcome = serve(
+                Probe::new(&space, Some(error)),
+                request(args),
+                |access, call| {
+                    let result = decode(access, &signature, call);
+                    decoded = Some(result.as_ref().map(|_| ()).map_err(|e| *e));
+                    result?.unwrap();
+                    Ok(ret(0))
+                },
+            );
+            // Stack slots included: a host check failure is passed through.
+            assert_eq!(decoded, Some(Err(error)));
+            assert_eq!(
+                outcome,
+                Outcome {
+                    guest: Err(Error::Closed),
+                    failure: Some(error)
+                },
+                "{error:?}"
+            );
+        }
     }
 }
 
