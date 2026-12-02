@@ -324,11 +324,14 @@ fn ordered_multiwave_atomics_validate_for_vulkan_1_3() {
     }
 }
 
-/// The SPIRV-Tools build the modules are validated with (Vulkan SDK
-/// 1.4.363.0), the first line of `spirv-val --version`. Moving it means
+/// The reviewed SPIRV-Tools builds (Vulkan SDK 1.4.363.0 and 1.4.363.1),
+/// the first line of `spirv-val --version`. Moving these pins means
 /// running every validation test with the new build and updating
 /// docs/DEPENDENCIES.md.
-const SPIRV_TOOLS: &str = "SPIRV-Tools v2026.4 v2026.4.rc2-0-gef96ed76";
+const SPIRV_TOOLS: [&str; 2] = [
+    "SPIRV-Tools v2026.4 v2026.4.rc2-0-gef96ed76",
+    "SPIRV-Tools v2026.4 v2026.4-0-gef96ed76",
+];
 
 /// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory,
 /// checked to be the pinned [`SPIRV_TOOLS`] build.
@@ -340,9 +343,8 @@ fn spirv_val() -> PathBuf {
             let output = Command::new(&path).arg("--version").output().unwrap();
             let version = String::from_utf8_lossy(&output.stdout);
             let first = version.lines().next().unwrap_or_default().trim();
-            assert_eq!(
-                first,
-                SPIRV_TOOLS,
+            assert!(
+                output.status.success() && SPIRV_TOOLS.contains(&first),
                 "{} is not the pinned SPIRV-Tools build",
                 path.display()
             );

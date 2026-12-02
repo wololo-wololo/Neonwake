@@ -419,9 +419,9 @@ checks the word counts.
 
 Software float arithmetic has a substantial constant cost: for 1, 10
 and 100 raw SSA operations, add emits 1,126 / 7,255 / 68,545 SPIR-V words,
-subtract 1,131 / 7,305 / 69,045, and multiply 1,081 / 6,544 / 61,174. Each additional
-operation costs 681, 686 and 607 words respectively, including explicit exceptional
-handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
+subtract 1,131 / 7,305 / 69,045, multiply 1,091 / 6,644 / 62,174, and fused
+multiply-add 1,620 / 11,862 / 114,282. Each additional operation costs 681, 686,
+617 and 1,138 words respectively, including explicit exceptional handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
 checks this linear growth and absence of native float arithmetic/denormal capability.
 These are emitted-code costs, not GPU timing or throughput measurements.
 
