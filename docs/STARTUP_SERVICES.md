@@ -12,8 +12,13 @@ A `Provider` is immutable metadata: a `ProviderKey`, a declared `Signature` and 
 into that table. A provider is never a host function pointer. A later
 marshalling slice will add a dense handler table indexed by `ProviderId`.
 
-**Key.** The key is the #62 `Identity` without its private ranks: module name,
-library name, NID, raw module version and raw library version. Versions must
+**Key.** `ProviderKey<'a>` is the #62 `Identity` without its private ranks:
+module name, library name, NID, raw module version and raw library version.
+Providers hold `ProviderKey<'static>`; preflight builds the same type borrowed
+from the report, so there is one key type. Module and library names are 1 to 255
+bytes. NIDs must pass nw-loader's `linkage::is_nid`: exactly 11 bytes of the
+identity alphabet, the same check symbol decoding uses, so a provider cannot
+declare a NID that no import could carry (`RegistryError::Nid`). Versions must
 match exactly. No version-range or compatibility policy is implied. Keys with
 the same names and NID at different versions are distinct providers. An
 identical key registered twice is rejected as `Duplicate(first, second)` with
@@ -34,10 +39,12 @@ stub providers without a success stub.
 | `Str { max, null }` | A NUL-terminated guest string of at most `max` bytes, terminator included. |
 | `Ret` | `Void` or `Int { width, signed }`. |
 
-Pointers are full 64-bit guest addresses (`GuestVa`) and are never truncated.
-Null handling is explicit per argument: `Null::Allowed` decodes to `None`, and
-`Null::Rejected` decodes to `ArgError::Null`, which is a guest error and never an
-empty success. `Len::Fixed(n)` needs `1 <= n <= 64 KiB`. `Len::Arg(i)` names an
+`Width::truncate` and `Width::sign_extend` implement the integer rule. Pointer
+arguments declare nullability explicitly. The marshalling slice will decode them
+as full 64-bit guest addresses, never truncated: null for `Null::Allowed` means
+no buffer, and null for `Null::Rejected` is a guest error, never an empty
+success. Argument decoding is not in this slice, because it has no caller yet.
+`Len::Fixed(n)` needs `1 <= n <= 64 KiB`. `Len::Arg(i)` names an
 unsigned integer argument that holds the byte length. The marshalling slice must
 check that value against the same 64 KiB cap at call time. A signature has at
 most 16 arguments. Arguments after the sixth are stack slots, and declaring them
@@ -59,7 +66,11 @@ anything again. For each entry of `report.symbols()`:
 When a lookup misses, the reason is `Missing` if no provider has the names and
 NID, and `VersionMismatch` if one does at another version. A trap provider for a
 required import gives `Trap`. An `Unsupported` provider gives `Unsupported`. A
-symbol that is not a function (`STT_FUNC`) gives `Kind`. If anything is blocked,
+symbol whose identity kind is neither `STT_FUNC` nor `STT_NOTYPE` gives `Kind`.
+Some toolchains leave undefined function symbols untyped, so `STT_NOTYPE` imports
+are accepted for function providers. Object, TLS and other kinds are rejected
+until data-object imports have their own contract. The kind is read from the
+decoded #62 identity. If anything is blocked,
 the result is `Err(PreflightError::Blocked(list))`. The list holds every blocked
 import, ascending by requirement index, and no partial bindings are returned. On
 success the result holds the bindings, ascending by requirement index. A
@@ -73,19 +84,23 @@ contain only indexes and reason enums, never guest names.
 | `Registry::new` | O(P log P) key comparisons of names up to 255 bytes, O(P) memory, two fallible allocations | P <= 4,096. Names are 1 to 255 bytes. Signatures are checked in O(A), A <= 16. |
 | Provider lookup | O(log P) key comparisons: two range searches and one version search | none |
 | `preflight` | O(I log P) for I report symbols, O(I) output memory with fallible growth | I <= 262,144, the #62 default symbol cap |
-| `Arg::decode` | O(1) | none |
+| NID check | O(1), 11 bytes | none |
 
 The import cap is compared with the report's exact symbol count before any
-classification. Measured in a release build on one development machine, with
-one throwaway timing run that is not committed. Every import binds:
+classification. These timings are from two runs of a throwaway, uncommitted
+release-build harness on one development machine, where every import binds.
+They are not a benchmark:
 
-| Providers | Imports | Registry build | Preflight | Per import |
+| Providers | Imports | Registry build (noise) | Preflight | Per import |
 | --- | --- | --- | --- | --- |
-| 64 | 4,096 | 20.5 us | 1.03 ms | 252 ns |
-| 512 | 32,768 | 22.1 us | 12.1 ms | 368 ns |
-| 4,096 | 262,144 | 235.8 us | 134.9 ms | 514 ns |
+| 64 | 4,096 | 10-16 us | 0.47 ms | 114 ns |
+| 512 | 32,768 | 13-24 us | 7.4 ms | 224-226 ns |
+| 4,096 | 262,144 | 144 us | 80-81 ms | 303-309 ns |
 
-Per-import time grows with log P and cache size, not linearly with P.
+The registry build column is dominated by fixed overhead and timer noise. It is
+not even monotonic between the two smaller sizes, so read it only as "well under
+a millisecond". Per-import preflight time grows with log P and cache size, not
+linearly with P.
 
 ## Guest clock
 
@@ -102,12 +117,14 @@ the kernel deadline functions. It has no clock of its own.
 | `Tsc` | `floor(monotonic_ns * tsc_hz / 1e9)` in u128 | `Overflow` when it is not representable. |
 
 `tsc_frequency()` returns the same `tsc_hz` (a `NonZeroU64`), so one second of
-monotonic time is exactly `tsc_hz` ticks. The flooring conversion is monotonic,
-and `ticks_to_ns(ns_to_ticks(x)) <= x`. `ns_to_ticks`, `ticks_to_ns` and
-`us_to_ns` reject overflow, and `ns_to_us` floors. `deadline_after` rejects
-overflow and never saturates. An infinite guest timeout must reach the kernel
-wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time to a
-monotonic deadline once. A wall time that has already passed becomes the
+monotonic time is exactly `tsc_hz` ticks. `ns_to_ticks` and `ticks_to_ns` both
+floor and reject overflow. For example, one tick at 3 Hz is 333,333,333 ns. The
+flooring is monotonic, and `ticks_to_ns(ns_to_ticks(x)) <= x`. Relative
+deadlines use the kernel's `Services::deadline_after` directly. It rejects
+overflow and never saturates, and an infinite guest timeout must reach the
+kernel wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time
+to a monotonic deadline once. Before a wall origin is set it is `NotStarted`,
+never an implied zero offset. A wall time that has already passed becomes the
 current instant. Readings take `&self`. Only the bootstrap mutates the start
 mark and the wall offset. All clock operations are O(1).
 
@@ -115,26 +132,32 @@ mark and the wall offset. All clock operations are O(1).
 
 All of the following were run on Windows: formatting check, all-target Clippy
 with warnings denied (host and the `x86_64-unknown-linux-gnu` target), and
-workspace debug and release tests. The tests were 10 registry/preflight tests
+workspace debug and release tests. Linux tests were not run locally. The tests
+are 12 registry/preflight tests, 2 of them end to end over real `LinkageReport`s,
 and 7 clock tests. They cover:
 
 - a missing required provider, trap and unsupported status
 - duplicate keys
 - module and library version mismatch
 - weak trap binding and unresolved weak imports
-- non-function and linkage-outcome passthrough
+- `STT_NOTYPE` acceptance and object/TLS rejection
+- linkage-outcome passthrough
+- NID validation
 - output order and ids that are identical across 64 registration permutations
 - name, signature, provider-count and import-count caps at equality and one above
-- 32-bit truncation with garbage upper bits, and pointer nullability
+- 32-bit truncation with garbage upper bits
 - redacted diagnostics
-- the clock domain table and process-start exclusion
-- TSC and frequency agreement over 5 seconds
+- an authored importer and guest exporter (`ExactCandidate` skipped), with a weak,
+  a defined, a required, an untyped, a missing and an object import, through
+  the real container, sparse plan, #62 report and preflight path
+- the clock domain table, process-start exclusion and `NotStarted` wall deadlines
+- TSC and frequency agreement over 5 seconds, and flooring of inexact tick lengths
 - conversion overflow at the boundaries
 - wall changes that leave monotonic time and deadlines unchanged
 - monotonic readings that never go backward and repeat exactly over 200 manual steps
 - the real clock
 
-Fifteen isolated mutations were each caught by at least one test, and the
+Twenty isolated mutations were each caught by at least one test, and the
 restored source passed afterwards. The mutations were:
 
 - trap bound for a required import
@@ -144,35 +167,44 @@ restored source passed afterwards. The mutations were:
 - ambiguous treated as guest-supplied
 - import cap off by one
 - kind check removed
+- `STT_NOTYPE` rejected
 - truncation removed
 - unresolved weak skipped
+- adapter ignores definitions
+- adapter ignores the identity kind
+- NID not validated
 - tick conversion wraps
+- `ticks_to_ns` rounds up (`div_ceil`)
 - process start not excluded
-- wall offset added to monotonic deadlines
+- `set_wall` advances the monotonic clock
 - expired wall deadline not clamped to now
+- unset wall offset treated as zero
 - CPU time faked from monotonic time
-- microsecond conversion wraps
 
-CI and an independent review are still required.
+The independent review found four of these surviving the first revision: the
+adapter's definition and kind projections, the unset wall offset and `div_ceil`.
+They are caught now. CI and contributor review are still required.
 
 ## Limits
 
-- `preflight` has no end-to-end test with a real `LinkageReport`. The report can
-  only be built from an authored container, and that builder exists only in
-  nw-loader's private tests. The adapter is a field-by-field projection. The
-  classification it feeds is tested directly.
 - Every undefined symbol counts as an import, even one with `relocation_uses == 0`.
   The report does not show that relocation counts cover runtime lookup.
 - Dependency (`DT_NEEDED`/module import) requirements are not checked against
   the registry. A missing symbol already blocks.
-- Data-object imports, FP and aggregate arguments, handlers, marshalling, waits
-  and CPU-time accounting are later slices.
+- Data-object imports, FP and aggregate arguments, argument decoding, handlers,
+  marshalling, waits and CPU-time accounting are later slices.
+- `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
+  other crates' tests. It is a dev-dependency feature only.
 
 ## Decisions needing wololo's agreement
 
 - **[WOLOLO/#65]** Weak imports with no provider are blocked and never bound to
   null. ELF would resolve them to zero, but #62 leaves weak policy unverified. A
-  provider author can register a `DiagnosticTrap` to allow one explicitly.
+  provider author can register a `DiagnosticTrap` to allow one explicitly. This
+  is not equivalent to ELF null resolution. A trap binding gives the weak symbol
+  a non-null address, so guest code that guards a call with `if (&sym)` takes
+  the call path and stops at the trap, where an ELF null would skip it. Choosing
+  between a trap and a null binding is part of #65's weak policy.
 - **[WOLOLO/#65]** Versions match exactly. A compatibility range needs #65's
   version policy first.
 - **[WOLOLO/#65]** Unreferenced undefined symbols are still required (see Limits).
@@ -183,5 +215,5 @@ CI and an independent review are still required.
 - **[WOLOLO/#63]** The virtual TSC assumes #63 translates `RDTSC`/`RDTSCP` into a
   `Tsc` read. Native pass-through needs an invariant host TSC reported as
   `tsc_hz`. The `TSC_AUX` value is still open.
-- **[WOLOLO]** Should nw-loader expose its authored container builder behind a
-  test feature so that other crates can test against real reports?
+- **[WOLOLO/#65]** Undefined `STT_NOTYPE` imports are treated as functions for
+  provider binding. Object, TLS and other kinds still block.
