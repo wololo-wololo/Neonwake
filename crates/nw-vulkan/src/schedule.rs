@@ -527,9 +527,7 @@ impl<D: Driver> Core<D> {
         error
     }
     pub fn new(driver: D, memory: Memory, capacity: usize, budget: usize) -> Result<Self, Error> {
-        if capacity == 0 || capacity > 64 || budget == 0 || budget > 64 * MAX_BYTES {
-            return Err(Error::Capacity);
-        }
+        validate_limits(capacity, budget)?;
         let epoch = EPOCH
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Capacity)?;
@@ -746,6 +744,7 @@ impl Scheduler {
         capacity: usize,
         budget: usize,
     ) -> Result<Self, Error> {
+        validate_limits(capacity, budget)?;
         Ok(Self {
             core: Core::new(
                 crate::schedule_driver::Vulkan::new(device_index)?,
@@ -775,5 +774,13 @@ impl Scheduler {
     /// after progress. Dropping does not publish or manufacture completion.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.core.finish()
+    }
+}
+
+fn validate_limits(capacity: usize, budget: usize) -> Result<(), Error> {
+    if capacity == 0 || capacity > 64 || budget == 0 || budget > 64 * MAX_BYTES {
+        Err(Error::Capacity)
+    } else {
+        Ok(())
     }
 }

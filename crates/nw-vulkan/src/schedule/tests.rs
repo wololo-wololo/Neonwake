@@ -1,6 +1,21 @@
 use super::*;
 use nw_memory::{Backend, GuestVa, Protection};
 
+#[test]
+fn invalid_limits_are_rejected_before_device_discovery() {
+    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
+        assert!(matches!(
+            Scheduler::new(
+                Memory::with_backend(64, Backend::Model),
+                usize::MAX,
+                capacity,
+                budget
+            ),
+            Err(Error::Capacity)
+        ));
+    }
+}
+
 #[derive(Default)]
 struct Fake {
     done: u64,

@@ -431,9 +431,9 @@ impl Gpu {
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
         crate::schedule_driver::checkpoint()?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
-        // range inside the mapping. The whole allocation is mapped, and offset 0
-        // with `WHOLE_SIZE` always meets the alignment rules. Flushing coherent
-        // memory is allowed.
+        // range inside the mapping. The whole allocation is mapped; mapped_range
+        // checks atom alignment and the allocation-tail exception against its size.
+        // Flushing coherent memory is allowed.
         unsafe {
             self.device
                 .flush_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
