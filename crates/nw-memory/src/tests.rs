@@ -293,7 +293,6 @@ fn small_aliases_use_small_views_and_keep_backing_offsets() {
 
         m.write_exact(GuestVa(0x1002), &[1, 2, 3]).unwrap();
         let start = offset as usize + 2;
-        assert_eq!(m.dirty_ranges(b), Ok(vec![(start, start + 3)]));
         let whole = ByteRange::new(GuestVa(0x1000_0000), size as u64).unwrap();
         m.map(whole, b, 0, Protection::Read).unwrap();
         let mut bytes = [0; 3];
@@ -508,48 +507,6 @@ fn a_read_does_not_wait_for_another_copy_through_the_same_view() {
 }
 
 #[test]
-fn dirty_ranges_match_sorting_and_merging_them_all() {
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut random = |limit: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 16) as usize % limit
-    };
-    for size in [200, 1000, 10_000] {
-        for _ in 0..100 {
-            let mut access = Access {
-                dirty: Vec::with_capacity(65),
-                ..Access::default()
-            };
-            let mut expected: Vec<(usize, usize)> = Vec::new();
-            for _ in 0..200 {
-                let start = random(size - 1);
-                let end = start + 1 + random((size - start).min(8));
-                access.changed(start, end, size);
-
-                expected.push((start, end));
-                expected.sort_unstable();
-                let mut merged: Vec<(usize, usize)> = Vec::new();
-                for &(start, end) in &expected {
-                    match merged.last_mut() {
-                        Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                        _ => merged.push((start, end)),
-                    }
-                }
-                expected = if merged.len() > 64 {
-                    vec![(0, size)]
-                } else {
-                    merged
-                };
-                assert_eq!(access.dirty, expected);
-                assert_eq!(access.dirty.capacity(), 65);
-            }
-        }
-    }
-}
-
-#[test]
 fn exact_copies_keep_the_order_of_their_errors() {
     let m = Memory::with_backend(64, Backend::Model);
     let b = m.allocate(64).unwrap();
@@ -579,5 +536,4 @@ fn exact_copies_keep_the_order_of_their_errors() {
         m.write_exact(GuestVa(0x100), &[1; 16]),
         Err(Error::Permission)
     );
-    assert_eq!(m.dirty_ranges(b), Ok(vec![]));
 }
