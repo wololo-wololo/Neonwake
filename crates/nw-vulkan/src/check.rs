@@ -196,22 +196,225 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 /// # Safety
 ///
 /// The caller must ensure that each set layout is a live child of this device
-/// that `gpu` owns.
+/// that `gpu` owns, and that each push range is non-empty, a multiple of 4
+/// bytes and at most 128 bytes long.
 ///
 /// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 unsafe fn pipeline_layout(
     gpu: &mut Gpu,
     sets: &[vk::DescriptorSetLayout],
+    push: &[vk::PushConstantRange],
 ) -> Result<vk::PipelineLayout, Error> {
-    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(sets);
-    // SAFETY: `vkCreatePipelineLayout` needs a live device and live set
-    // layouts, given by `Gpu::device` and the precondition. Each caller passes
-    // at most one set, which is always within limits.
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(sets)
+        .push_constant_ranges(push);
+    // SAFETY: `vkCreatePipelineLayout` needs a live device, live set layouts
+    // and push ranges within `maxPushConstantsSize`, which is at least 128.
+    // `Gpu::device` and the preconditions give these. Each caller passes at
+    // most one set and one range, which is always within limits.
     let layout = unsafe { gpu.device().create_pipeline_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `layout` is new, and the precondition covers the set layouts.
     unsafe { gpu.own(Object::PipelineLayout(layout)) };
     Ok(layout)
+}
+
+/// A compute pipeline whose set 0 holds `bindings` storage buffers. Its
+/// objects are owned by the `Gpu` that created it, so it can be reused.
+#[derive(Clone, Copy)]
+pub(crate) struct ComputePipeline {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    bindings: u32,
+    push: u32,
+}
+
+/// Creates a compute pipeline from `code`.
+///
+/// # Safety
+///
+/// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 that only
+/// uses capabilities that every Vulkan device supports, with a compute entry
+/// point `main` whose workgroup is within the minimum limits. Its resources
+/// must be exactly `bindings` (1 or 2) storage buffers at set 0, bindings
+/// `0..bindings`, and push constants of at most `push` bytes, a multiple of 4
+/// no larger than 128, or none if `push` is 0.
+///
+/// If this succeeds, every object is live until `gpu` is dropped.
+pub(crate) unsafe fn compute_pipeline(
+    gpu: &mut Gpu,
+    code: &[u8],
+    bindings: u32,
+    push: u32,
+) -> Result<ComputePipeline, Error> {
+    let kind = vk::DescriptorType::STORAGE_BUFFER;
+    let list: Vec<_> = (0..bindings)
+        .map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(kind)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
+    // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
+    // bindings. At most two storage buffers with distinct numbers are always
+    // within limits.
+    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
+    unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(push)];
+    let ranges = if push == 0 { &[][..] } else { &ranges[..] };
+    // SAFETY: `gpu` owns the live `set_layout`, and the precondition bounds the
+    // only push range, which is non-empty when present.
+    let layout = unsafe { pipeline_layout(gpu, &[set_layout], ranges) }?;
+    // SAFETY: this function's precondition on `code` includes that of `shader`.
+    let module = unsafe { shader(gpu, code) }?;
+    let infos = [vk::ComputePipelineCreateInfo::default()
+        .layout(layout)
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main"),
+        )];
+    // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
+    // entry point, a layout that matches the shader, and a workgroup within
+    // limits. The precondition gives the entry point, workgroup and resources,
+    // which match the set and push layouts created above.
+    let pipeline = single(unsafe {
+        gpu.device()
+            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
+    })?;
+    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
+    // `pipeline` is new, and `gpu` owns its layout and module.
+    unsafe { gpu.own(Object::Pipeline(pipeline)) };
+    Ok(ComputePipeline {
+        set_layout,
+        layout,
+        pipeline,
+        bindings,
+        push,
+    })
+}
+
+/// Records one dispatch of `pipeline`, with a new descriptor set for `buffers`.
+/// The set's descriptor pool is the only new object.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
+///   rendering;
+/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, with
+///   `pipeline.bindings == buffers.len()` and `pipeline.push == push.len() * 4`;
+/// - each buffer came from [`Gpu::buffer`] on `gpu` with storage usage and at
+///   most `2^27` bytes, the minimum `maxStorageBufferRange`;
+/// - `indirect`, if present, came from [`Gpu::buffer`] on `gpu` with indirect
+///   usage and holds one dispatch command within the minimum group limits when
+///   it executes; otherwise `groups` is between 1 and 65535;
+/// - with these buffers, push constants and groups, the shader only accesses
+///   bytes inside the buffers;
+/// - earlier commands that access the buffers are synchronized with compute
+///   shader storage reads and writes, and writes to `indirect` with indirect
+///   command reads, unless the commands are never submitted.
+///
+/// If this succeeds, the pool is live until `gpu` is dropped.
+pub(crate) unsafe fn record_dispatch(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    pipeline: ComputePipeline,
+    buffers: &[Buffer],
+    push: &[u32],
+    indirect: Option<Buffer>,
+    groups: u32,
+) -> Result<(), Error> {
+    debug_assert_eq!(pipeline.bindings as usize, buffers.len());
+    debug_assert_eq!(pipeline.push as usize, push.len() * 4);
+    let kind = vk::DescriptorType::STORAGE_BUFFER;
+    let sizes = [vk::DescriptorPoolSize {
+        ty: kind,
+        descriptor_count: pipeline.bindings,
+    }];
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&sizes);
+    // SAFETY: `vkCreateDescriptorPool` needs a live device and non-zero counts.
+    // `compute_pipeline` requires at least one binding.
+    let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
+    unsafe { gpu.own(Object::DescriptorPool(pool)) };
+    crate::schedule_driver::checkpoint()?;
+    let set_layouts = [pipeline.set_layout];
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&set_layouts);
+    // SAFETY: `vkAllocateDescriptorSets` needs a live pool with enough space,
+    // exclusive access to it, and live layouts. The pool is new, local and big
+    // enough for this one set, and `compute_pipeline` keeps the layout live.
+    // The pool frees the set.
+    let sets = unsafe { gpu.device().allocate_descriptor_sets(&info) }?;
+    let infos: Vec<_> = buffers
+        .iter()
+        .map(|b| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.size as u64)
+        })
+        .collect();
+    let writes: Vec<_> = (0u32..)
+        .zip(&infos)
+        .map(|(binding, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[0])
+                .dst_binding(binding)
+                .descriptor_type(kind)
+                .buffer_info(std::slice::from_ref(info))
+        })
+        .collect();
+    // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use,
+    // matching bindings, and live, bound buffers with storage usage and valid
+    // ranges. The set is new, the precondition gives one binding per buffer,
+    // and each whole buffer from offset 0 is within the minimum range limit.
+    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+    crate::schedule_driver::checkpoint()?;
+    let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let bind_point = vk::PipelineBindPoint::COMPUTE;
+    let device = gpu.device();
+    // SAFETY: every command needs a recording command buffer with compute
+    // support and exclusive access to its pool, given by the preconditions,
+    // `begin` and `&mut Gpu`. Borrowed data outlives each call.
+    // 1. `vkCmdBindPipeline` and 2. `vkCmdBindDescriptorSets` need live,
+    //    compatible objects. The set and pipeline share `pipeline.layout`.
+    // 3. `vkCmdPushConstants` needs a range inside the layout's push range,
+    //    which `pipeline.push == bytes.len()` gives. It is skipped when empty.
+    // 4. `vkCmdDispatch` and `vkCmdDispatchIndirect` need everything bound,
+    //    group counts within limits and in-bounds shader accesses, all given by
+    //    the preconditions. The precondition on earlier commands prevents a
+    //    data hazard, and `gpu` owns every object while it may be used.
+    unsafe {
+        device.cmd_bind_pipeline(commands, bind_point, pipeline.pipeline);
+        device.cmd_bind_descriptor_sets(commands, bind_point, pipeline.layout, 0, &sets, &[]);
+        if !bytes.is_empty() {
+            device.cmd_push_constants(
+                commands,
+                pipeline.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytes,
+            );
+        }
+        if let Some(arguments) = indirect {
+            device.cmd_dispatch_indirect(commands, arguments.handle, 0);
+        } else {
+            device.cmd_dispatch(commands, groups, 1, 1);
+        }
+    }
+    Ok(())
 }
 
 /// Records a dispatch that transforms each word of `words` in place.
@@ -228,98 +431,30 @@ unsafe fn record_compute(
     commands: vk::CommandBuffer,
     words: Buffer,
 ) -> Result<(), Error> {
-    let kind = vk::DescriptorType::STORAGE_BUFFER;
-    let bindings = [vk::DescriptorSetLayoutBinding::default()
-        .descriptor_type(kind)
-        .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-    // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
-    // bindings. One storage buffer is always within limits.
-    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
-    // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
-    unsafe { gpu.own(Object::SetLayout(set_layout)) };
-    let set_layouts = [set_layout];
-    // SAFETY: `gpu` owns the live `set_layout`.
-    let layout = unsafe { pipeline_layout(gpu, &set_layouts) }?;
-
-    let sizes = [vk::DescriptorPoolSize {
-        ty: kind,
-        descriptor_count: 1,
-    }];
-    let info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
-        .pool_sizes(&sizes);
-    // SAFETY: `vkCreateDescriptorPool` needs a live device and non-zero counts,
-    // which are set above.
-    let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
-    // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
-    unsafe { gpu.own(Object::DescriptorPool(pool)) };
-    let info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&set_layouts);
-    // SAFETY: `vkAllocateDescriptorSets` needs a live pool with enough space,
-    // exclusive access to it, and live layouts. The pool is new, local and big
-    // enough for this one set, and the layout is live. The pool frees the set.
-    let sets = unsafe { gpu.device().allocate_descriptor_sets(&info) }?;
-    let buffers = [vk::DescriptorBufferInfo::default()
-        .buffer(words.handle)
-        .range(vk::WHOLE_SIZE)];
-    let writes = [vk::WriteDescriptorSet::default()
-        .dst_set(sets[0])
-        .descriptor_type(kind)
-        .buffer_info(&buffers)];
-    // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use, a
-    // matching binding, and a live, bound buffer with the right usage and a
-    // valid range. The set is new, binding 0 matches, and the preconditions
-    // cover `words`. Its 64 KiB at offset 0 are always within limits.
-    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
-
-    // SAFETY: `sentinel.comp` was compiled for Vulkan 1.3, passed `spirv-val`
-    // and only uses the basic `Shader` capability.
-    let module = unsafe { shader(gpu, include_bytes!("../shaders/sentinel.comp.spv")) }?;
-    let infos = [vk::ComputePipelineCreateInfo::default()
-        .layout(layout)
-        .stage(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main"),
-        )];
-    // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
-    // entry point, a layout that matches the shader, and a workgroup within
-    // limits. The shader defines `main` and one storage buffer at set 0, binding
-    // 0, as above. Its 64 invocations are always allowed.
-    let pipeline = single(unsafe {
-        gpu.device()
-            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
-    // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
-    // `pipeline` is new, and `gpu` owns its layout and module.
-    unsafe { gpu.own(Object::Pipeline(pipeline)) };
-
-    let bind_point = vk::PipelineBindPoint::COMPUTE;
-    let device = gpu.device();
-    // SAFETY:
-    // 1. `vkCmdBindPipeline` and 2. `vkCmdBindDescriptorSets` need a recording
-    //    command buffer with compute support, and live, compatible objects. The
-    //    preconditions and `begin` give the first, and the objects above share
-    //    one layout.
-    // 3. `vkCmdDispatch` also needs all resources bound, group counts within
-    //    limits, and no out-of-bounds access. Everything was bound above, 256
-    //    groups are always allowed, and 256 * 64 invocations each use one of
-    //    the `WORDS` words.
-    // All three need exclusive access to the command pool, which `&mut Gpu`
-    // gives. The precondition on earlier commands prevents a data hazard.
+    // SAFETY: `sentinel.comp` was compiled for Vulkan 1.3, passed `spirv-val`,
+    // only uses the basic `Shader` capability, and declares `main` with 64
+    // invocations, one storage buffer at set 0, binding 0, and no push constants.
+    let pipeline =
+        unsafe { compute_pipeline(gpu, include_bytes!("../shaders/sentinel.comp.spv"), 1, 0) }?;
+    // SAFETY: the preconditions give `commands`, `words` and the earlier
+    // commands. `pipeline` came from `gpu`, with one binding and no push
+    // constants. `WORDS * 4` bytes is within the range limit, and 256 groups of
+    // 64 invocations each use one of the `WORDS` words.
     unsafe {
-        device.cmd_bind_pipeline(commands, bind_point, pipeline);
-        device.cmd_bind_descriptor_sets(commands, bind_point, layout, 0, &sets, &[]);
-        device.cmd_dispatch(commands, WORDS / GROUP_WORDS, 1, 1);
+        record_dispatch(
+            gpu,
+            commands,
+            pipeline,
+            &[words],
+            &[],
+            None,
+            WORDS / GROUP_WORDS,
+        )
     }
-    Ok(())
 }
 
-/// Creates the pipeline that draws the triangle.
+/// Creates the pipeline that draws the triangle. If `fetched` is set, its
+/// vertices are fetched from binding 0 as pairs of `f32` with a stride of 8.
 ///
 /// # Safety
 ///
@@ -327,9 +462,12 @@ unsafe fn record_compute(
 /// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
 ///
 /// If this succeeds, the pipeline is live until its batch retires or `gpu` finishes/drops.
-unsafe fn triangle_pipeline(gpu: &mut Gpu, fetched: bool) -> Result<vk::Pipeline, Error> {
-    // SAFETY: no set layouts are passed.
-    let layout = unsafe { pipeline_layout(gpu, &[]) }?;
+pub(crate) unsafe fn triangle_pipeline(
+    gpu: &mut Gpu,
+    fetched: bool,
+) -> Result<vk::Pipeline, Error> {
+    // SAFETY: no set layouts or push ranges are passed.
+    let layout = unsafe { pipeline_layout(gpu, &[], &[]) }?;
     // SAFETY: both shaders were compiled for Vulkan 1.3, passed `spirv-val` and
     // only use the basic `Shader` capability.
     let (vertex, fragment) = unsafe {
@@ -526,12 +664,18 @@ unsafe fn record_triangle(
     commands: vk::CommandBuffer,
     readback: Buffer,
 ) -> Result<(), Error> {
-    // SAFETY: exactly the same preconditions with no fetched vertices or args.
-    unsafe { record_draw(gpu, commands, readback, 0, None, None) }
+    // SAFETY: the pipeline is only used by `record_draw`, which renders to the
+    // attachment it requires.
+    let pipeline = unsafe { triangle_pipeline(gpu, false) }?;
+    // SAFETY: exactly the same preconditions with no fetched vertices or args,
+    // and a pipeline from `triangle_pipeline` on `gpu` without fetched vertices.
+    unsafe { record_draw(gpu, commands, pipeline, readback, 0, None, None) }
 }
 
 /// # Safety
 /// As for record_triangle; output_offset addresses 64*64*4 valid output bytes.
+/// `pipeline` came from [`triangle_pipeline`] on `gpu`, with `fetched` set
+/// exactly when `vertices` is present.
 /// Optional vertices are a bound VERTEX_BUFFER with six initialized f32 values
 /// at offset; optional arguments are a validated INDIRECT_BUFFER containing one
 /// draw with at most three vertices, one instance, and in-range first vertex.
@@ -539,6 +683,7 @@ unsafe fn record_triangle(
 pub(crate) unsafe fn record_draw(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
+    pipeline: vk::Pipeline,
     readback: Buffer,
     output_offset: u64,
     vertices: Option<(Buffer, u64)>,
@@ -546,8 +691,6 @@ pub(crate) unsafe fn record_draw(
 ) -> Result<(), Error> {
     use vk::ImageLayout as Layout;
 
-    // SAFETY: the pipeline is only used below, with the attachment it requires.
-    let pipeline = unsafe { triangle_pipeline(gpu, vertices.is_some()) }?;
     let (image, view) = target(gpu)?;
     let transition = |source, target, old, new| [image_barrier(image, source, target, (old, new))];
     let to_color = transition(
@@ -594,9 +737,11 @@ pub(crate) unsafe fn record_draw(
     // 2. Rendering needs `dynamicRendering` and an attachment that matches its
     //    layout, usage and area. These come from `Gpu::device`, the first
     //    barrier and `target`.
-    // 3. The draw needs a matching pipeline with all its state set. Its formats
-    //    and sample count match, all its state is static, and it uses no vertex
-    //    buffers or descriptors. Rendering then ends in the same buffer.
+    // 3. The draw needs a matching pipeline with all its state set. By the
+    //    precondition, `pipeline` came from `triangle_pipeline`: its formats
+    //    and sample count match, all its state is static, it uses no
+    //    descriptors, and it fetches vertices exactly when a vertex buffer is
+    //    bound above. Rendering then ends in the same buffer.
     // 4. The second barrier is recorded outside rendering, starts from the
     //    layout set by the first, and makes the color writes visible to copies.
     // 5. The copy needs matching layout, usage and ranges. The second barrier

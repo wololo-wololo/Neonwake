@@ -64,20 +64,23 @@ or successful command recording cannot advance GPU completion. Caller-visible
 success requires all required outputs to have been published and retirement checks
 to have succeeded.
 
-The persistent command pool and timeline outlive every batch. Each sealed batch
-owns command buffers, buffers/memory, staging, descriptor pools/sets, shaders,
-pipelines and image/view resources. Resources are destroyed only after completion,
-or when submission definitely never happened. Descriptor storage cannot be reused
+The persistent command pool, timeline, and the two compute pipelines and fetched
+draw pipeline (with their layouts and shaders) are created once per device and
+outlive every batch. Each sealed batch owns command buffers, buffers/memory,
+staging, descriptor pools/sets and image/view resources. Resources are destroyed
+only after completion, or when submission definitely never happened. Descriptor storage cannot be reused
 while live. In-flight count and byte credits return after retirement, and a
 diagnostic accessor counts retained batch objects independently of scheduler credits.
 
 The initial implementation uses separate staging allocations and per-dispatch
-descriptor pools, not a shared staging ring or a descriptor cache. The persistent
-command pool can recycle freed command-buffer storage. This conservative variant
-of plan step 4 eliminates shared-atom staging races and gives explicit ownership
-for every descriptor allocation. Pooling, caching and resident chains are measured
-optimizations under #13/#15, not prerequisites for correctness of this lifetime
-contract. It is not a claim that repeated pipeline creation meets title frame times.
+descriptor pools, not a shared staging ring or a descriptor cache. No pipeline,
+layout or shader is created per batch: a dispatch adds one command buffer and
+one descriptor pool, and a draw adds one command buffer and its image, memory and
+view. The persistent command pool can recycle freed command-buffer storage. This
+conservative variant of plan step 4 eliminates shared-atom staging races and gives
+explicit ownership for every descriptor allocation. Pooling, caching and resident
+chains are measured optimizations under #13/#15, not prerequisites for correctness
+of this lifetime contract, nor a claim about title frame times.
 
 All staging allocations are mapped in full. Flush/invalidate ranges use checked
 allocation-relative atom alignment and the allocation-tail exception, based on the
@@ -93,7 +96,9 @@ outputs can be cancelled and retired only after closing guest access. Unknown or
 later device uses remain quarantined, with the instance/loader and mapping leases
 kept alive. Dropping the scheduler is never a completion or cancellation signal.
 Unresolved quarantine lasts until process exit; automatic device restart/resume
-is unsupported. No uncertain dispatch is retried.
+is unsupported. No uncertain dispatch is retried. After an unknown submission
+outcome the device is never treated as idle, even when its timeline reaches the
+last accepted value: device finish reports `CompletionUnknown` and drop leaks it.
 
 `finish` stops admission, polls, returns Timeout while work remains, and performs
 fallible device-idle and destruction before returning success. Validation messages
@@ -144,8 +149,10 @@ Limits are synthetic safety bounds, not asserted target-title requirements:
 - 1-64 bindings and 1-256 operations per admission; at most 8 MiB of summed binding
   bytes and of canonical buffer windows. Word-aligned ranges are required.
 - Configurable 1-64 in-flight batches and logical budget up to 512 MiB. The budget
-  charges input/device/readback representations plus CPU snapshots/readback and
-  additional image/indirect-guard storage. Driver padding, metadata, resident and
+  charges upload and device representations plus a CPU snapshot of each backing
+  group (3x its bytes), a device and CPU readback only for groups with output
+  (2x more), and additional image/indirect-guard storage. Read-only groups are
+  neither read back nor charged for it. Driver padding, metadata, resident and
   committed memory are not inferred from these logical counters.
 - At most 64 publication intervals per backing; overlapping output declarations
   are normalized to their disjoint canonical byte union. Original operation views
@@ -179,10 +186,13 @@ heuristics requested. Existing negative controls must detect their known hazards
 before the acceptance harness reports a pass. GPU validation is not enabled by
 silently overriding a failed setup.
 
-The new shaders were compiled using glslang 16.7.0 for Vulkan 1.3 and independently
-validated by SPIRV-Tools v2026.4 (`ef96ed76`). They use only the Shader capability;
-the compute workgroup uses literal LocalSize. Shader sources and binaries are
-self-authored and committed together. Existing shaders were also revalidated.
+The new shaders (`guard.comp`, `schedule.comp`, `schedule.vert`) are built like the
+existing ones, with the [development guide](NEONWAKE_DEVELOPMENT.md)'s command:
+`glslc --target-env=vulkan1.3 -O` from Vulkan SDK 1.4.363.0 (shaderc v2026.4),
+then `spirv-val --target-env vulkan1.3` (SPIRV-Tools v2026.4, `ef96ed76`). The
+same SDK reproduces the existing binaries byte-for-byte. They use only the Shader
+capability; the compute workgroups use literal LocalSize. Shader sources and
+binaries are self-authored and committed together.
 
 With a local SDK, set `VK_LAYER_PATH` to its `Bin` directory on Windows for that
 command session. A copy-only SDK installation is sufficient; no registry or global
@@ -208,9 +218,11 @@ Hardware tests cover compute-to-compute across command/submission batches,
 compute-generated vertices and indirect draw arguments, indirect dispatch, image
 publication, guard bytes, unmap while pending, independent backings in flight,
 100 reuse epochs on one device, and invalid indirect arguments without publication.
-Nine injected preparation failures exercise real Vulkan resources, including a
-mapped upload failure. An injected invalidate failure after actual completion
-closes guest memory and retires completed resources. Model tests additionally
+A hardware test checks that extra dispatches and draws add only their per-batch
+objects. Six injected preparation failures exercise real Vulkan resources,
+including a mapped upload failure. An injected invalidate failure after actual completion
+closes guest memory and retires completed resources. An injected unknown result
+for a real submission keeps the device quarantined. Model tests additionally
 cover unknown submission, device/query loss, truncated output, stale tokens,
 capacity, reversed/contended backing acquisition, teardown failure and shutdown.
 Injected device loss is not evidence of recovery from a real driver loss.
@@ -265,3 +277,25 @@ read-lease API is shared with the loader and executor. See
 [integration and coherent aliases](INTEGRATION_COHERENCE.md) for combined evidence,
 limits and remaining integration gates. Independent cost/ownership review is
 required before main merge; title playability remains unverified.
+
+This PR has one fault-injection mechanism, the test-only counter in
+`schedule_driver::checkpoint()`: every call counts, and call number `at` fails
+with `ERROR_OUT_OF_DEVICE_MEMORY`. #39 (`ddba80a2`, unmerged) adds another one,
+`gpu::injected(Call)`, which fails the next call of a named kind once. Whichever
+merges second must fold the two into #39's, keeping both kinds of test:
+
+1. Move the counter into #39's `FAULT` in `gpu.rs` as a second mode, for example
+   `Option<Fault>` with `Fault::Call(Call, vk::Result)` and `Fault::Nth(at,
+   count)`. `injected(call)` counts every call and, in `Nth` mode, fails call
+   `at` with `ERROR_OUT_OF_DEVICE_MEMORY`.
+2. Replace each `checkpoint()` call with `injected(..)`: `Gpu::allocate` uses
+   #39's existing `Call::Allocate`, which is at the same point, and must not
+   call both; the flush in `upload` and the invalidate in `download` use new
+   `Call::Flush` and `Call::Invalidate`; the descriptor pool and update in
+   `check::record_dispatch` use a new `Call::Descriptor`.
+3. `Gpu::enqueue`'s check after a real submission becomes a new
+   `Call::Submitted`, whose failure keeps today's meaning: an unknown result
+   (`ERROR_UNKNOWN`) for work that was submitted. #39's `Call::Submit` fails
+   before submitting, so it can't be reused here.
+4. Delete `checkpoint()` and its thread-local, and make the scheduler fault tests
+   set `Fault::Nth` and read the count back from it.

@@ -62,6 +62,8 @@ pub enum Error {
     UnsupportedSurface,
     /// Explicit presentation-fence capability is absent.
     UnsupportedPresentation,
+    /// A batch with this id is already retained; nothing was moved into it.
+    DuplicateBatch,
     Vulkan(vk::Result),
 }
 

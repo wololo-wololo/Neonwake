@@ -216,3 +216,43 @@ fn invalid_indirect_arguments_never_publish() {
     ));
     assert!(s.validation_messages().is_empty());
 }
+
+#[test]
+#[ignore = "requires Vulkan GPU and synchronization validation"]
+fn different_readers_in_separate_operations_precede_the_next_writer() {
+    let m = Memory::new(65536);
+    let vertices: Vec<u8> = [-1f32, -1., 1., -1., -1., 0.]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let v = binding(&m, 0, &vertices, true);
+    let image = binding(&m, 4096, &[0; 16384], true);
+    let copy = binding(&m, 32768, &[0; 24], true);
+    let mut s = Scheduler::new(m.clone(), 0, 2, 1024 * 1024).unwrap();
+    // A copy and a vertex fetch both read `v`, then a dispatch overwrites it.
+    // Image barriers in the draw already order its vertex fetch, so the copy is
+    // first: only the retained copy read orders it before the dispatch.
+    let t = s
+        .submit(
+            &[v, image, copy],
+            &[
+                Operation::Copy {
+                    source: 0,
+                    target: 2,
+                },
+                Operation::Draw {
+                    vertices: 0,
+                    target: 1,
+                    arguments: None,
+                },
+                Operation::Transform { words: 0 },
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", s.validation_messages()));
+    wait(&mut s, t).unwrap_or_else(|e| panic!("{e:?} {:?}", s.validation_messages()));
+    assert_eq!(bytes(&m, copy), vertices);
+    assert_eq!(bytes(&m, image), expected_image());
+    assert_eq!(bytes(&m, v), transformed(&vertices));
+    s.finish().unwrap();
+    assert!(s.validation_messages().is_empty());
+}

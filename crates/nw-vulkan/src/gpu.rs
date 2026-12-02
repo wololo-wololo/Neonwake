@@ -1,6 +1,6 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::CStr;
 use std::ptr;
 
@@ -168,6 +168,9 @@ pub struct Gpu {
     max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    // Safety invariant: if true, `in_flight` is true. Set when a submission's
+    // outcome is unknown, so its work may still run with no timeline value
+    // that proves it finished. Never cleared.
     closed: bool,
     unknown: bool,
     // Some while live; taken after device destruction or deliberately forgotten
@@ -692,13 +695,18 @@ impl Gpu {
     /// Move newly recorded resources into a retained batch.
     /// # Safety
     /// The caller must pass the exact checkpoint taken from this live owner
-    /// immediately before isolated recording, and a fresh batch id. No object
+    /// immediately before isolated recording, and a batch id. Duplicate ids are rejected. No object
     /// after the checkpoint may parent an object outside this batch. Dependencies
     /// must remain among earlier objects in the batch or persistent objects
     /// before the checkpoint, and no work using this batch may be pending.
-    pub unsafe fn seal(&mut self, checkpoint: usize, id: u64) {
-        assert!(!self.batches.contains_key(&id));
-        self.batches.insert(id, self.objects.split_off(checkpoint));
+    pub unsafe fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
+        match self.batches.entry(id) {
+            Entry::Occupied(_) => Err(Error::DuplicateBatch),
+            Entry::Vacant(batch) => {
+                batch.insert(self.objects.split_off(checkpoint));
+                Ok(())
+            }
+        }
     }
     /// # Safety
     /// No pending work may use this batch, or any of its children.
@@ -755,10 +763,15 @@ impl Gpu {
         // SAFETY: caller supplies valid recorded work, queue and semaphore are
         // live and exclusively accessed; only earlier accepted work is waited
         // on. ALL_COMMANDS signals cover the entire batch's resource uses.
-        match unsafe {
+        let result = unsafe {
             self.device
                 .queue_submit2(self.queue, &infos, vk::Fence::null())
-        } {
+        };
+        // Tests can report an unknown outcome for work that was submitted.
+        let result = result.and_then(|()| {
+            crate::schedule_driver::checkpoint().map_err(|_| vk::Result::ERROR_UNKNOWN)
+        });
+        match result {
             Ok(()) => {
                 self.latest = value;
                 Ok(())
@@ -795,7 +808,9 @@ impl Gpu {
         // SAFETY: a live timeline semaphore owned by this device. No other
         // thread can destroy it while this exclusive borrow exists.
         let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
-        if value >= self.latest {
+        // After an unknown outcome, reaching `latest` doesn't prove that the
+        // uncertain submission finished.
+        if value >= self.latest && !self.unknown {
             self.in_flight = false;
         }
         Ok(value)
