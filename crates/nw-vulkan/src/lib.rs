@@ -44,6 +44,8 @@ pub enum Error {
     /// No usable memory type has the required properties.
     NoMemoryType,
     InvalidMemoryRange,
+    /// A batch with this id is already retained; nothing was moved into it.
+    DuplicateBatch,
     Vulkan(vk::Result),
 }
 

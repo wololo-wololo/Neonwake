@@ -330,7 +330,9 @@ impl Driver for Vulkan {
         self.next_batch = id.checked_add(1).ok_or(Error::Capacity)?;
         let start = self.gpu.checkpoint();
         let result = self.record(plan, id);
-        self.gpu.seal(start, id);
+        // A failed seal leaves the new objects with the device, not with the
+        // batch that already uses this id, so that batch must not be retired.
+        self.gpu.seal(start, id)?;
         if result.is_err() {
             // SAFETY: recording failure happened before any submission.
             unsafe { self.gpu.retire(id) };
@@ -616,11 +618,10 @@ mod tests {
             Err(nw_memory::Error::Shutdown)
         ));
     }
-    #[test]
-    #[ignore = "requires Vulkan and synchronization validation"]
-    fn every_prepare_failure_destroys_partial_resources_before_success() {
+    /// One in-place transform of a 64-byte output group.
+    fn transform_plan() -> Plan {
         use crate::schedule::{Dependency, Slice};
-        let plan = Plan {
+        Plan {
             inputs: vec![vec![0; 64]],
             slices: vec![Slice {
                 group: 0,
@@ -634,7 +635,35 @@ mod tests {
                 before: Access::CopyWrite,
                 after: Access::ComputeReadWrite,
             }]],
-        };
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn a_reused_batch_id_is_an_error_that_keeps_both_owners() {
+        let mut driver = Vulkan::new(0).unwrap();
+        let batch = driver.prepare(&transform_plan()).unwrap();
+        let retained = driver.retained_objects();
+        let start = driver.gpu.checkpoint();
+        driver.gpu.begin().unwrap();
+        assert_eq!(
+            driver.gpu.seal(start, batch.id),
+            Err(crate::Error::DuplicateBatch)
+        );
+        // The new command buffer stays with the device; the batch is unchanged.
+        assert_eq!(driver.gpu.checkpoint(), start + 1);
+        assert_eq!(driver.retained_objects(), retained);
+        driver.next_batch = batch.id;
+        assert!(driver.prepare(&transform_plan()).is_err());
+        assert_eq!(driver.retained_objects(), retained);
+        driver.retire(batch).unwrap();
+        assert_eq!(driver.retained_objects(), 0);
+        driver.finish().unwrap();
+        assert!(driver.messages().is_empty(), "{:?}", driver.messages());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn every_prepare_failure_destroys_partial_resources_before_success() {
+        let plan = transform_plan();
         let mut driver = Vulkan::new(0).unwrap();
         FAULT.set((0, 0));
         let batch = driver.prepare(&plan).unwrap();

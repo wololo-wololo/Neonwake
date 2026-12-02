@@ -1,6 +1,6 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem::ManuallyDrop;
 use std::ptr;
 
@@ -519,11 +519,17 @@ impl Gpu {
     pub fn checkpoint(&self) -> usize {
         self.objects.len()
     }
-    /// Move the newly recorded resources into a retained batch. The caller must
-    /// use a fresh id; objects before the checkpoint are persistent parents.
-    pub fn seal(&mut self, checkpoint: usize, id: u64) {
-        assert!(!self.batches.contains_key(&id));
-        self.batches.insert(id, self.objects.split_off(checkpoint));
+    /// Move the newly recorded resources into a retained batch. Objects before
+    /// the checkpoint are persistent parents. If `id` is already retained, this
+    /// fails and the new objects stay owned by `self` until it is destroyed.
+    pub fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
+        match self.batches.entry(id) {
+            Entry::Occupied(_) => Err(Error::DuplicateBatch),
+            Entry::Vacant(batch) => {
+                batch.insert(self.objects.split_off(checkpoint));
+                Ok(())
+            }
+        }
     }
     /// # Safety
     /// No pending work may use this batch, or any of its children.
