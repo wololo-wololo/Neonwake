@@ -3,6 +3,7 @@ use nw_memory::{GuestVa, Memory, Protection};
 
 mod budgets;
 mod layout_cases;
+mod linkage;
 
 #[derive(Clone, Copy)]
 struct P {
