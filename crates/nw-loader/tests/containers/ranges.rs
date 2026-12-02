@@ -248,3 +248,38 @@ fn program_range_growth_and_real_large_payload_use_exact_reads() {
         println!("range payload={size} spans=3 copied={}", output.len());
     }
 }
+
+#[test]
+fn independent_header_union_and_reads_match_byte_oracle() {
+    let mut cases = 0;
+    for start in [0usize, 1, 12, 32, 63, 64, 80, 119, 120, 128, 200, 231, 232] {
+        for len in [0usize, 1, 2, 8, 63, 64, 65, 119, 120, 121, 232] {
+            let mut image = fixture(1);
+            put64(&mut image, ph(0) + 8, start as u64);
+            put64(&mut image, ph(0) + 32, len as u64);
+            let b = wrap(&image);
+            let view = Container::parse(&b).unwrap().program_payloads().unwrap();
+            for offset in 0..480 {
+                for n in [0, 1, 2, 8, 16, 64] {
+                    let mut out = vec![0xdb; n];
+                    let covered =
+                        (offset..offset + n).all(|p| p < 120 || (start..start + len).contains(&p));
+                    let result = view.read_exact(offset as u64, &mut out);
+                    if covered {
+                        assert_eq!(
+                            result,
+                            Ok(()),
+                            "start={start} len={len} offset={offset} n={n}"
+                        );
+                        assert_eq!(out, image[offset..offset + n]);
+                    } else {
+                        assert_eq!(result, Err(Error::MissingSource));
+                        assert_eq!(out, vec![0xdb; n]);
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    println!("independent exact-read oracle cases={cases}");
+}
