@@ -1,0 +1,282 @@
+use crate::{Error, Plan, native};
+use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+pub struct Runtime {
+    code: BTreeMap<GuestVa, native::Code>,
+    // Keep source code/import slots pinned for the entire code-cache lifetime.
+    plan: Plan,
+    slots: AtomicU64,
+    calls: Arc<AtomicU64>,
+}
+struct State {
+    memory: Memory,
+    tls: GuestVa,
+    callbacks: BTreeMap<GuestVa, usize>,
+    cancel: Arc<AtomicBool>,
+    depth: usize,
+    error: Option<Error>,
+    calls: Arc<AtomicU64>,
+}
+thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+
+impl Runtime {
+    pub fn new(mut plan: Plan) -> Result<Self, Error> {
+        let mut code = BTreeMap::new();
+        for (&address, translation) in &mut plan.code {
+            for &offset in &translation.imports {
+                translation.bytes[offset..offset + 8]
+                    .copy_from_slice(&(service as *const () as usize as u64).to_le_bytes());
+            }
+            code.insert(address, native::Code::new(&translation.bytes)?);
+        }
+        Ok(Self {
+            code,
+            plan,
+            slots: AtomicU64::new(0),
+            calls: Arc::new(AtomicU64::new(0)),
+        })
+    }
+    pub fn import_calls(&self) -> u64 {
+        self.calls.load(Ordering::Acquire)
+    }
+    pub fn check_host_preservation(&self, entry: GuestVa) -> Result<(), Error> {
+        native::sentinels(self.code.get(&entry).ok_or(Error::MissingFunction)?)
+    }
+    /// Dedicated OS thread/guarded stack, canonical per-thread TLS, finite audited
+    /// guest code and cooperative cancellation. A parent process must still enforce
+    /// its own deadline; this function is not a general native-code sandbox.
+    pub fn run(
+        &self,
+        entry: GuestVa,
+        args: [u64; 6],
+        template: &[u8],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, Error> {
+        self.run_checked(entry, args, template, cancel, false)
+    }
+    pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
+        let result = self.run_checked(
+            entry,
+            [2, 25, callback.0, 0, 0, 0],
+            &[],
+            Arc::new(AtomicBool::new(false)),
+            true,
+        )?;
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Error::Host)
+        }
+    }
+    fn run_checked(
+        &self,
+        entry: GuestVa,
+        args: [u64; 6],
+        template: &[u8],
+        cancel: Arc<AtomicBool>,
+        sentinels: bool,
+    ) -> Result<u64, Error> {
+        if template.len() > 64 {
+            return Err(Error::Limit);
+        }
+        let code = self.code.get(&entry).ok_or(Error::MissingFunction)?;
+        let old = self
+            .slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                if bits == u64::MAX {
+                    None
+                } else {
+                    Some(bits | (1 << bits.trailing_ones()))
+                }
+            })
+            .map_err(|_| Error::Limit)?;
+        let slot = old.trailing_ones();
+        struct Slot<'a>(&'a AtomicU64, u32);
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_and(!(1 << self.1), Ordering::Release);
+            }
+        }
+        let _slot = Slot(&self.slots, slot);
+        let memory = &self.plan.memory;
+        let backing = memory.allocate(64)?;
+        let tls = GuestVa(0x60000000 + u64::from(slot) * 4096);
+        let mapping = match memory.map(ByteRange::new(tls, 64)?, backing, 0, Protection::ReadWrite)
+        {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                memory.free(backing)?;
+                return Err(error.into());
+            }
+        };
+        let result = (|| {
+            if !template.is_empty() {
+                memory.write_exact(tls, template)?;
+            }
+            let callbacks = self
+                .code
+                .iter()
+                .map(|(key, code)| (*key, code.address()))
+                .collect();
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("guest-fixture".into())
+                    .stack_size(1 << 20)
+                    .spawn_scoped(scope, move || {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(Error::Cancelled);
+                        }
+                        STATE.with(|cell| {
+                            if cell.borrow().is_some() {
+                                return Err(Error::Reentry);
+                            }
+                            *cell.borrow_mut() = Some(State {
+                                memory: memory.clone(),
+                                tls,
+                                callbacks,
+                                cancel,
+                                depth: 0,
+                                error: None,
+                                calls: self.calls.clone(),
+                            });
+                            // SAFETY: immutable audited entry, pinned source bytes,
+                            // exact SysV signature, live code owner, initialized TLS.
+                            let value = unsafe {
+                                if sentinels {
+                                    native::guest_sentinels(code.address(), args[2])
+                                } else {
+                                    native::invoke(code.address(), args)
+                                }
+                            };
+                            let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
+                            if state.cancel.load(Ordering::Acquire) {
+                                return Err(Error::Cancelled);
+                            }
+                            match state.error {
+                                Some(error) => Err(error),
+                                None => Ok(value),
+                            }
+                        })
+                    })
+                    .map_err(|_| Error::Thread)?;
+                worker.join().map_err(|_| Error::Thread)?
+            })
+        })();
+        // Cleanup failures invalidate success. No source leases are dropped until
+        // the worker and every synchronous callback has finished.
+        memory.unmap(mapping)?;
+        memory.free(backing)?;
+        result
+    }
+    pub fn close(self) -> Result<(), Error> {
+        let Self { code, plan, .. } = self;
+        let mut failed = false;
+        for (_, code) in code {
+            if code.close().is_err() {
+                failed = true;
+            }
+        }
+        drop(plan);
+        if failed { Err(Error::Host) } else { Ok(()) }
+    }
+}
+
+fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
+    // Release the TLS borrow before entering a native callback. Callback depth
+    // limits recursion independently of input, including indirect service calls.
+    if operation == 2 {
+        let address = STATE.with(|cell| {
+            let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+            let state = state.as_mut().ok_or(Error::Reentry)?;
+            if state.cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if state.depth != 0 {
+                return Err(Error::Reentry);
+            }
+            let address = *state
+                .callbacks
+                .get(&GuestVa(y))
+                .ok_or(Error::MissingFunction)?;
+            state.depth = 1;
+            Ok(address)
+        })?;
+        // SAFETY: callback token resolved only against this runtime's audited,
+        // pinned live functions; same signature, synchronous depth bounded at one.
+        let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0]) };
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.depth = 0;
+            }
+        });
+        return value.checked_add(10).ok_or(Error::Range);
+    }
+    STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+        let state = state.as_mut().ok_or(Error::Reentry)?;
+        if state.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let read = |address| {
+            let mut bytes = [0; 8];
+            state.memory.read_exact(address, &mut bytes)?;
+            Ok::<_, Error>(u64::from_le_bytes(bytes))
+        };
+        match operation {
+            0 => read(state.tls),
+            1 => {
+                let value = read(state.tls)?.checked_add(x).ok_or(Error::Range)?;
+                state.memory.write_exact(state.tls, &value.to_le_bytes())?;
+                Ok(value)
+            }
+            3 => {
+                state.memory.write_exact(GuestVa(x), &y.to_le_bytes())?;
+                read(GuestVa(x))
+            }
+            4 => read(GuestVa(x)),
+            // Explicit diagnostic operations of the fixture ABI, never title imports.
+            5 => panic!("authored import panic probe"),
+            6 => {
+                while !state.cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(Error::Cancelled)
+            }
+            7 => read(GuestVa(state.tls.0 + 8)), // zero-fill evidence
+            _ => Err(Error::MissingImport),
+        }
+    })
+}
+
+extern "sysv64" fn service(operation: u64, x: u64, y: u64, _: u64, _: u64, _: u64) -> u64 {
+    let result = std::panic::catch_unwind(|| {
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                state.calls.fetch_add(1, Ordering::Release);
+            }
+        });
+        dispatch(operation, x, y)
+    })
+    .unwrap_or(Err(Error::ImportPanic));
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut()
+                    && let Some(state) = state.as_mut()
+                {
+                    state.error.get_or_insert(error);
+                }
+            });
+            0 // error is sticky and run returns Err, never a successful zero result
+        }
+    }
+}

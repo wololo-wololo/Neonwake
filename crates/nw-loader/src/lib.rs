@@ -7,7 +7,9 @@ use std::{fmt, ops::Range};
 use nw_memory::{Backend, BackingId, ByteRange, GuestVa, Mapping, Memory, Protection};
 
 mod link;
-pub use link::{LoadedModule, LoadedProgram, MAX_MODULES, load_program};
+pub use link::{
+    Import, LoadedModule, LoadedProgram, MAX_MODULES, load_program, load_program_with_imports,
+};
 
 /// Synthetic-profile limits; these are not proposed target-title limits.
 pub const MAX_FILE_BYTES: usize = 64 << 20;

@@ -288,10 +288,30 @@ pub fn load_program(
     backend: Backend,
     budget: usize,
 ) -> Result<LoadedProgram, Error> {
+    load_program_with_imports(images, &[], backend, budget)
+}
+
+/// Explicit function import token. This is a guest address, never a native
+/// pointer. An execution engine must bind it to a real, audited implementation.
+pub struct Import<'a> {
+    pub name: &'a [u8],
+    pub address: GuestVa,
+}
+
+pub fn load_program_with_imports(
+    images: Vec<Image<'_>>,
+    imports: &[Import<'_>],
+    backend: Backend,
+    budget: usize,
+) -> Result<LoadedProgram, Error> {
+    if imports.len() > MAX_SYMBOLS {
+        return Err(Error::LimitExceeded);
+    }
     if images.is_empty() || images.len() > MAX_MODULES {
         return Err(Error::LimitExceeded);
     }
     let mut totals = [0usize; 4];
+    totals[2] = imports.len();
     for image in &images {
         for (total, (amount, limit)) in totals.iter_mut().zip([
             (image.memory_bytes, budget.min(MAX_MEMORY_BYTES)),
@@ -317,6 +337,26 @@ pub fn load_program(
         return Err(Error::OverlappingModules);
     }
     let mut exports = BTreeMap::new();
+    let mut import_addresses = std::collections::BTreeSet::new();
+    for import in imports {
+        if import.name.is_empty()
+            || import.name.len() > MAX_NAME
+            || import.name.contains(&0)
+            || import.address.0 < PAGE_BYTES
+            || import.address.0 >= USER_END
+        {
+            return Err(Error::InvalidSymbol);
+        }
+        let index = ranges.partition_point(|r| r.start().0 <= import.address.0);
+        if index != 0 && import.address.0 - ranges[index - 1].start().0 < ranges[index - 1].len() {
+            return Err(Error::OverlappingModules);
+        }
+        if exports.insert(import.name, (2, import.address.0)).is_some()
+            || !import_addresses.insert(import.address.0)
+        {
+            return Err(Error::AmbiguousSymbol);
+        }
+    }
     for symbol in images.iter().flat_map(|i| &i.link.symbols) {
         if let Some(address) = symbol.address
             && exports
@@ -355,7 +395,7 @@ pub fn load_program(
     }
     // Everything above is a read-only plan. Everything below has private owners
     // until the final return, including on OS allocation/protection failure.
-    let memory = Memory::with_backend(totals[0], backend);
+    let memory = Memory::with_backend(budget.min(MAX_MEMORY_BYTES), backend);
     let mut modules = Vec::with_capacity(images.len());
     for image in images {
         let mut segments = Vec::with_capacity(image.segments.len());

@@ -2,6 +2,7 @@
 members = [
     "crates/neonwake",
     "crates/nw-gpu",
+    "crates/nw-exec",
     "crates/nw-host",
     "crates/nw-kernel",
     "crates/nw-loader",

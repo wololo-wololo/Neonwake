@@ -3,6 +3,7 @@ mod common;
 
 use common::*;
 use nw_loader::{Error, Image, MAX_MODULES, load_program};
+use nw_loader::{Import, load_program_with_imports};
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
 
 const FILE: usize = 0x2000;
@@ -619,4 +620,66 @@ fn increasing_symbol_counts_resolve_distinct_names_with_bounded_storage() {
             (expected, 2, 2)
         );
     }
+}
+
+#[test]
+fn explicit_function_imports_resolve_tokens_and_reject_bad_registrations() {
+    let mut bytes = module(None, &[(6, 1, 0)]);
+    bytes[SYMBOLS + 28] = 0x12;
+    let imports = [Import {
+        name: b"shared",
+        address: GuestVa(0x70000000),
+    }];
+    let loaded = load_program_with_imports(
+        vec![Image::parse_relocatable(&bytes, BIAS).unwrap()],
+        &imports,
+        Backend::Host,
+        BUDGET,
+    )
+    .unwrap();
+    assert_eq!(read(loaded.memory(), TARGET + BIAS), 0x70000000);
+    // The supplied process budget remains available for runtime/TLS allocations.
+    let id = loaded.memory().allocate(64).unwrap();
+    loaded.memory().free(id).unwrap();
+    for (name, address, error) in [
+        (&b""[..], 0x70000000, Error::InvalidSymbol),
+        (&b"shared\0"[..], 0x70000000, Error::InvalidSymbol),
+        (&b"shared"[..], 0, Error::InvalidSymbol),
+        (&b"shared"[..], TEXT + BIAS, Error::OverlappingModules),
+    ] {
+        assert!(
+            matches!(load_program_with_imports(vec![Image::parse_relocatable(&bytes,BIAS).unwrap()],
+            &[Import{name,address:GuestVa(address)}],Backend::Model,BUDGET),Err(e) if e==error)
+        );
+    }
+    for second in [b"shared".as_slice(), b"another".as_slice()] {
+        assert!(matches!(
+            load_program_with_imports(
+                vec![Image::parse_relocatable(&bytes, BIAS).unwrap()],
+                &[
+                    Import {
+                        name: b"shared",
+                        address: GuestVa(0x70000000)
+                    },
+                    Import {
+                        name: second,
+                        address: GuestVa(0x70000000)
+                    }
+                ],
+                Backend::Model,
+                BUDGET
+            ),
+            Err(Error::AmbiguousSymbol)
+        ));
+    }
+    bytes[SYMBOLS + 28] = 0x11;
+    assert!(matches!(
+        load_program_with_imports(
+            vec![Image::parse_relocatable(&bytes, BIAS).unwrap()],
+            &imports,
+            Backend::Model,
+            BUDGET
+        ),
+        Err(Error::SymbolTypeMismatch)
+    ));
 }

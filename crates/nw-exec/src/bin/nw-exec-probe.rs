@@ -1,0 +1,170 @@
+//! Disposable worker: authored diagnostics only, no executable-file argument.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn main() {
+    if let Err(error) = worker() {
+        eprintln!("{}", error.code());
+        std::process::exit(1);
+    }
+}
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn main() {
+    eprintln!("unsupported-host");
+    std::process::exit(2);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn worker() -> Result<(), nw_exec::Error> {
+    use nw_exec::{Error, FaultHandler, Runtime, audit, fixture as f};
+    use nw_memory::{ByteRange, GuestVa, MemoryStats, Protection};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let handler = FaultHandler::install()?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("illegal" | "access" | "divide" | "stack") => {
+            nw_exec::fault_probe(&args[0]);
+            return Err(Error::Host);
+        }
+        Some("hang") => {
+            use std::io::Write;
+            println!("ready");
+            std::io::stdout().flush().map_err(|_| Error::Host)?;
+            loop {
+                std::thread::park();
+            }
+        }
+        Some("suite") => {}
+        _ => return Err(Error::UnsupportedInstruction),
+    }
+    let rounds = args
+        .get(1)
+        .map(|s| s.parse::<usize>().map_err(|_| Error::Limit))
+        .transpose()?
+        .unwrap_or(1);
+    if !(1..=100).contains(&rounds) {
+        return Err(Error::Limit);
+    }
+    let functions = vec![
+        f::service_function(f::TEXT),
+        f::callback(),
+        f::sum_arguments(),
+        f::clobber(),
+        f::redzone(),
+        vec![0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, 0xc3],
+    ];
+    let (program, declarations) = f::load(&functions)?;
+    let memory = program.memory();
+    let data = &program.modules()[0].segments()[2];
+    let alias = memory.map(
+        ByteRange::new(GuestVa(0x400000), 64)?,
+        data.backing(),
+        0,
+        Protection::ReadWrite,
+    )?;
+    let baseline = memory.stats()?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let run = |index: usize, args, seed: u64| {
+        runtime.run(
+            declarations[index].address,
+            args,
+            &seed.to_le_bytes(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    };
+    let check = |actual, expected| {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(Error::Host)
+        }
+    };
+    runtime.check_host_preservation(declarations[3].address)?;
+    runtime.check_guest_preservation(declarations[0].address, declarations[1].address)?;
+    check(run(2, [1, 2, 3, 4, 5, 6], 0)?, 21)?;
+    check(run(4, [0; 6], 0)?, 42)?;
+    check(run(5, [0; 6], 0)?, 8)?;
+    check(run(0, [2, 25, declarations[1].address.0, 0, 0, 0], 0)?, 42)?;
+    check(run(0, [3, f::DATA, 0x12345678, 0, 0, 0], 0)?, 0x12345678)?;
+    let mut visible = [0; 8];
+    memory.read_exact(alias.range().start(), &mut visible)?;
+    check(u64::from_le_bytes(visible), 0x12345678)?;
+    check(run(0, [4, 0x400000, 0, 0, 0, 0], 0)?, 0x12345678)?;
+    check(run(0, [7, 0, 0, 0, 0, 0], 99)?, 0)?;
+    if run(0, [5, 0, 0, 0, 0, 0], 0) != Err(Error::ImportPanic) {
+        return Err(Error::Host);
+    }
+    if run(0, [2, 2, declarations[0].address.0, 0, 0, 0], 0) != Err(Error::Reentry) {
+        return Err(Error::Host);
+    }
+    if run(0, [4, 0, 0, 0, 0, 0], 0) != Err(Error::Memory(nw_memory::Error::OutOfBounds)) {
+        return Err(Error::Host);
+    }
+    // Code and import slot mutations through aliases cannot invalidate RX code.
+    if memory.write_exact(GuestVa(f::GOT), &[0]) != Err(nw_memory::Error::Busy) {
+        return Err(Error::Host);
+    }
+    for _ in 0..rounds {
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let mut workers = Vec::new();
+            for i in 0..8u64 {
+                let barrier = &barrier;
+                let run = &run;
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    run(0, [1, 1, 0, 0, 0, 0], i * 100)
+                }));
+            }
+            for (i, worker) in workers.into_iter().enumerate() {
+                check(
+                    worker.join().map_err(|_| Error::Thread)??,
+                    i as u64 * 100 + 1,
+                )?;
+            }
+            Ok(())
+        })?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let before = runtime.import_calls();
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let cancel2 = cancel.clone();
+            let runtime = &runtime;
+            let signal = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while runtime.import_calls() == before && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let entered = runtime.import_calls() > before;
+                cancel2.store(true, Ordering::Release);
+                entered
+            });
+            if runtime.run(declarations[0].address, [6, 0, 0, 0, 0, 0], &[], cancel)
+                != Err(Error::Cancelled)
+            {
+                return Err(Error::Host);
+            }
+            if !signal.join().map_err(|_| Error::Thread)? {
+                return Err(Error::Host);
+            }
+            Ok(())
+        })?;
+        if memory.stats()? != baseline {
+            return Err(Error::Host);
+        }
+    }
+    runtime.close()?;
+    memory.write_exact(GuestVa(f::GOT), &[0])?;
+    memory.shutdown()?;
+    if memory.stats()? != MemoryStats::default() {
+        return Err(Error::Host);
+    }
+    handler.close()?;
+    println!(
+        "suite passed rounds={rounds} return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0"
+    );
+    Ok(())
+}
