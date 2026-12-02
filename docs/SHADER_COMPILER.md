@@ -179,9 +179,11 @@ them through the guest's `SPI_PS_INPUT_CNTL` registers is the scheduler's work. 
 mrtN` writes a `u32x4` output at location N (`Interface::targets`), the raw bits of
 the 32-bit ABGR export format. An export writes all four components (partly enabled
 exports are rejected) for the lanes whose EXEC is set, so a target keeps the last
-such export. A pixel whose EXEC is off at its last `done` export, or that makes
-none, is demoted to a helper invocation (`shaderDemoteToHelperInvocation`) and
-writes no target. A vertex lane, or a written pixel, that leaves one of the module's
+such export. The last valid-mask (VM) export captures pixel coverage independently
+of DONE. A pixel whose EXEC was clear at that VM export is demoted to a helper
+invocation (`shaderDemoteToHelperInvocation`) and writes no target. Emission
+rejects a vertex shader without DONE POS0 or a pixel shader without DONE and VM;
+a path that skips a required export sets `UNDEFINED` before status publication. A vertex lane, or a written pixel, that leaves one of the module's
 outputs unwritten sets `UNDEFINED`: Vulkan leaves that output undefined, while the
 guest's holds whatever its export buffer did. Integer builtin fragment inputs are
 flat; the per-vertex inputs are not interpolated. The modules' buffers are at set 0
@@ -191,11 +193,15 @@ shares one pipeline layout, and their status words need stores in those stages
 barriers, compute system values, compressed or partly enabled exports, depth
 (`mrtz`) and other targets, attributes 32 and up, f16 interpolation and the other
 pixel system values. `run_graphics` also needs the device's color attachment and
-interface component limits to cover the modules.
+interface component limits to cover each stage, including its built-ins. Distinct
+fragment output locations plus the fragment status buffer must also fit
+`maxFragmentCombinedOutputResources`.
 
-The guest packs vertices and pixels into waves as it likes, so a host subgroup
-no larger than the wave is a partial guest wave; graphics stages can't require
-a subgroup size on every device, and a larger subgroup sets `WAVE_LAYOUT`. The
+Graphics supports per-lane programs whose optimized SSA does not observe wave
+packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
+rejected until guest graphics packing is modeled. For this subset, a host subgroup
+no larger than the wave may run its present lanes; a larger subgroup sets
+`WAVE_LAYOUT`. This does not establish general graphics wave64 support. The
 AMD device tested runs vertex and fragment shaders in 64-lane subgroups, so its
 wave32 pair reports `WAVE_LAYOUT` and is skipped. Per-vertex inputs are read one
 element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`

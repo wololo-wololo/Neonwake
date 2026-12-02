@@ -2207,8 +2207,8 @@ pub mod float_programs {
 /// channel y with the linear barycentrics through the fused
 /// `v_interp_p1/p2_f32`, exports its first target again
 /// with EXEC narrowed to the pixels whose perspective j is below
-/// [`NARROW_J`], and keeps only the pixels whose perspective i is below
-/// [`KILL_I`].
+/// [`NARROW_J`], and sends a valid mask for pixels whose perspective i is
+/// below [`KILL_I`] before completing the exports with EXEC clear.
 pub mod graphics_programs {
     use super::asm::*;
     use super::{compile_code, compile_planned};
@@ -2293,7 +2293,7 @@ pub mod graphics_programs {
         code.push(v_interp_mov(16, 0, 0, 2));
         code.push(v_interp_mov(17, 1, 0, 3));
         code.extend(exp(0, 0xF, [9, 11, 6, 8], false, false));
-        code.extend(exp(1, 0xF, [0, 1, 2, 3], false, false));
+        code.extend(exp(1, 0xF, [0, 1, 2, 3], false, true)); // initial VM
         // s_mov_b32/b64 s0, exec; v_cmpx_gt_f32 exec, NARROW_J, v1; exp
         // mrt0; s_mov exec, s0.
         let mov = if wave == 32 { 0x03 } else { 0x04 };
@@ -2303,7 +2303,10 @@ pub mod graphics_programs {
         code.push(sop1(mov, EXEC_LO, 0));
         // v_cmpx_gt_f32 exec, KILL_I, v0: keeps i < KILL_I.
         code.extend([vopc(0x14, LITERAL, 0), KILL_I.to_bits()]);
-        code.extend(exp(2, 0xF, [4, 5, 16, 17], true, true));
+        code.extend(exp(2, 0xF, [4, 5, 16, 17], false, true)); // final VM
+        // DONE completes the exports without changing the saved valid mask.
+        code.push(sop1(mov, EXEC_LO, inline_u32(0)));
+        code.extend(exp(9, 0, [0; 4], true, false));
         code.push(S_ENDPGM);
         code
     }
@@ -2364,12 +2367,12 @@ pub mod graphics_programs {
 
     /// What lane `lane` of a pixel run writes to each target: the last export
     /// to it with the lane's EXEC set, if any, and none at all unless its last
-    /// `done` export had EXEC set.
+    /// valid-mask export had EXEC set.
     pub fn written(exports: &[ExportRecord], lane: usize) -> [Option<[u32; 4]>; TARGETS] {
         let alive = exports
             .iter()
             .rev()
-            .find(|e| e.attr.done)
+            .find(|e| e.attr.valid_mask)
             .is_some_and(|e| e.lanes[lane].1);
         std::array::from_fn(|t| {
             exports
