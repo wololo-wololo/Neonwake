@@ -464,6 +464,13 @@ fn signatures_validate_lengths_strings_and_argument_counts() {
         (vec![string(MAX_STRING + 1)], false),
         (vec![U32; MAX_ARGS], true),
         (vec![U32; MAX_ARGS + 1], false),
+        // Fixed buffers and string maxima share the per-call copy cap.
+        (vec![fixed(MAX_COPY - MAX_STRING), string(MAX_STRING)], true),
+        (
+            vec![fixed(MAX_COPY - MAX_STRING + 1), string(MAX_STRING)],
+            false,
+        ),
+        (vec![fixed(MAX_BUFFER), by_arg(2), U32], true),
     ];
     for (i, (args, ok)) in cases.into_iter().enumerate() {
         let mut p = provider(b"nid-a------", 1, Status::Implemented);
@@ -491,6 +498,39 @@ fn narrow_integers_truncate_undefined_upper_bits() {
         let raw = (upper << 32) | 7;
         assert_eq!(Width::W32.truncate(raw), 7);
         assert_eq!(Width::W32.sign_extend(raw), 7);
+    }
+}
+
+#[test]
+fn decoding_one_slot_truncates_integers_and_states_pointer_nullability() {
+    let raw = 0xdead_beef_8000_00ff;
+    let int = |width, signed| Arg::Int { width, signed }.decode(raw);
+    assert_eq!(int(Width::W8, false), Ok(Value::Unsigned(0xff)));
+    assert_eq!(int(Width::W8, true), Ok(Value::Signed(-1)));
+    assert_eq!(int(Width::W32, true), Ok(Value::Signed(-0x7fff_ff01)));
+    assert_eq!(int(Width::W64, false), Ok(Value::Unsigned(raw)));
+    for (null, expected) in [
+        (Null::Rejected, Err(ArgError::Null)),
+        (Null::Allowed, Ok(Value::Pointer(None))),
+    ] {
+        for arg in [
+            Arg::In {
+                len: Len::Fixed(8),
+                null,
+            },
+            Arg::Out {
+                len: Len::Arg(0),
+                null,
+            },
+            Arg::Str { max: 8, null },
+        ] {
+            assert_eq!(arg.decode(0), expected, "{arg:?}");
+            // Pointers are full 64-bit guest addresses, never truncated.
+            assert_eq!(
+                arg.decode(raw),
+                Ok(Value::Pointer(Some(nw_memory::GuestVa(raw))))
+            );
+        }
     }
 }
 
