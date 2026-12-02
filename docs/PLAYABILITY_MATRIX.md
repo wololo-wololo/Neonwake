@@ -30,12 +30,20 @@ microseconds, separated by commas.
 | `scenario id=` | A neutral scenario ID, declared before it is used |
 | `check scenario= gate= status=` | A declared gate: `pass` or `fail` |
 | `frames scenario= cache= driver-cache= method= us=` | Presented frame intervals of one active-gameplay segment. `cache` is Neonwake's shader and pipeline caches, `cold` or `warm`. `driver-cache` is the driver's own cache, `cold`, `warm` or `unknown`. `unknown` is accepted and reported, but is not evidence of either state |
-| `latency scenario= action= method= us=` | Input-to-visible-response samples for one action |
+| `latency scenario= action= method= us=` | The complete input-to-visible-response sample series for one action; each action occurs once per scenario, including across methods |
 
 IDs, methods and actions use only lowercase letters, digits and hyphens, with at most
 32 bytes. Profile values use only letters, digits and `.`, `_`, `+` or `-`, with at
 most 64 bytes. Files are limited to 64 MiB, 64 scenarios, 4096 `frames` and `latency`
 records in all, and 16 Mi samples in all.
+
+`commit` must be a full SHA-1 revision or an unambiguous abbreviation, written as
+7 to 40 hexadecimal digits. This validates its syntax; the submitter must verify
+that it identifies the tested code. Unknown revisions cannot count as evidence.
+Combine all samples for an action in one latency record; repeated actions are
+rejected rather than computing separate percentiles or silently overwriting data.
+Actions are reported in identifier order. Indexing each action costs O(log a)
+time and O(a) total metadata for a actions, bounded by the 4096-series limit.
 
 ## Gates
 
