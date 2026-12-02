@@ -7,7 +7,7 @@ use nw_shader::{
     decode_blob,
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Error, Module},
-    ssa::Function,
+    ssa::{Function, Op, Type},
     testing::{IoTest, asm::*, int_programs},
 };
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ fn modules_have_a_valid_header_and_interface() {
     for program in int_programs::all() {
         for wave in [32, 64] {
             let module = lower(&program.code, wave).unwrap();
-            let w = &module.words;
+            let w = module.words();
             assert_eq!(w[0], 0x0723_0203);
             assert_eq!(w[1], 0x0001_0600);
             assert!(w[3] > 1, "id bound");
@@ -68,7 +68,7 @@ fn modules_have_a_valid_header_and_interface() {
                 at += count;
             }
             assert_eq!(at, w.len());
-            let i = &module.interface;
+            let i = module.interface();
             assert_eq!(i.wave_size, wave);
             assert_eq!(i.user_data_words, 8);
             assert_eq!(i.buffers, 2);
@@ -180,10 +180,46 @@ fn chain(n: usize) -> Vec<u32> {
 fn module_size_grows_linearly_with_the_program() {
     let words: Vec<usize> = [1000, 2000, 4000]
         .into_iter()
-        .map(|n| lower(&chain(n), 32).unwrap().words.len())
+        .map(|n| lower(&chain(n), 32).unwrap().words().len())
         .collect();
     // Each added instruction costs the same number of words.
     let (first, second) = (words[1] - words[0], words[2] - words[1]);
     assert_eq!(second, 2 * first, "{words:?}");
     assert!(first >= 1000, "{words:?}");
+}
+
+/// Values the interpreter reads differently from SPIR-V, or that need device
+/// features the runner does not enable, are rejected rather than lowered.
+#[test]
+fn operand_shapes_without_the_interpreters_meaning_are_rejected() {
+    let (function, plan) = compile(&int_programs::int_ops().code, 32);
+    let placed = |op: Op| {
+        function
+            .values
+            .iter()
+            .position(|d| d.block.is_some() && d.op == op)
+            .unwrap_or_else(|| panic!("no placed {}", op.name()))
+    };
+    let add = placed(Op::IAdd);
+    let shuffle = placed(Op::Shuffle);
+    let cases: [(&str, usize, Type); 4] = [
+        // The interpreter computes only the first component.
+        ("vector add", add, Type::U32X2),
+        // `shaderInt16` is never enabled.
+        ("16-bit add", add, Type::U16),
+        // Would need `shaderSubgroupExtendedTypes`.
+        ("64-bit shuffle", shuffle, Type::U64),
+        ("vector shuffle", shuffle, Type::U32X4),
+    ];
+    for (name, index, ty) in cases {
+        let mut changed = function.clone();
+        changed.values[index].ty = ty;
+        let result = spirv::emit_compute(&changed, &plan, LOCAL);
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{name}: {result:?}"
+        );
+    }
+    // Every case above is lowered when left unchanged.
+    spirv::emit_compute(&function, &plan, LOCAL).unwrap();
 }

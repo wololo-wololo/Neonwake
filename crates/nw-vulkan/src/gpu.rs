@@ -112,6 +112,9 @@ pub struct Features {
     /// Lets a pipeline require a subgroup size (guest waves).
     pub subgroup_size_control: bool,
     pub shader_int64: bool,
+    /// Lets a module declare `MaximallyReconvergesKHR`. The caller must also
+    /// pass `VK_KHR_shader_maximal_reconvergence` in the extensions.
+    pub maximal_reconvergence: bool,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -308,6 +311,8 @@ impl Gpu {
         let core = vk::PhysicalDeviceFeatures::default().shader_int64(optional.shader_int64);
         let mut timeline_features =
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
+            .shader_maximal_reconvergence(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
@@ -316,6 +321,9 @@ impl Gpu {
         let mut info = info.push_next(&mut timeline_features);
         if presentation {
             info = info.push_next(&mut maintenance);
+        }
+        if optional.maximal_reconvergence {
+            info = info.push_next(&mut reconvergence);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.

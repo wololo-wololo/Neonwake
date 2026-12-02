@@ -10,7 +10,7 @@ pub const VERSION_1_6: u32 = 0x0001_0600;
 
 /// Opcodes.
 pub mod op {
-    pub const UNDEF: u16 = 1;
+    pub const EXTENSION: u16 = 10;
     pub const EXT_INST_IMPORT: u16 = 11;
     pub const EXT_INST: u16 = 12;
     pub const MEMORY_MODEL: u16 = 14;
@@ -28,6 +28,7 @@ pub mod op {
     pub const CONSTANT_TRUE: u16 = 41;
     pub const CONSTANT_FALSE: u16 = 42;
     pub const CONSTANT: u16 = 43;
+    pub const CONSTANT_NULL: u16 = 46;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
@@ -91,7 +92,6 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN: u16 = 253;
-    pub const UNREACHABLE: u16 = 255;
     pub const GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
@@ -111,7 +111,6 @@ pub mod glsl {
 pub mod capability {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
-    pub const INT16: u32 = 22;
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
@@ -145,12 +144,16 @@ pub mod storage {
 
 pub const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
 pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+pub const EXECUTION_MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 pub const ADDRESSING_LOGICAL: u32 = 0;
 pub const MEMORY_MODEL_GLSL450: u32 = 1;
 pub const SCOPE_DEVICE: u32 = 1;
 pub const SCOPE_SUBGROUP: u32 = 3;
 pub const SEMANTICS_RELAXED: u32 = 0;
 pub const CONTROL_NONE: u32 = 0;
+
+/// Largest id bound every consumer must accept (the universal limit).
+pub const MAX_ID_BOUND: u32 = 0x3F_FFFF;
 
 /// Most operands an instruction can have: its word count is 16 bits.
 pub const MAX_OPERANDS: usize = 0xFFFE;

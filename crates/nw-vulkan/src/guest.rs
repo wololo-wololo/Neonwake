@@ -54,7 +54,7 @@ pub fn run_compute(
     buffers: &[GuestBuffer],
     groups: u32,
 ) -> Result<GuestRun, Error> {
-    let interface = &module.interface;
+    let interface = module.interface();
     let control = control_words(interface, user_data, buffers)?;
     if !(1..=65535).contains(&groups) {
         return Err(Error::GuestInterface);
@@ -80,20 +80,25 @@ pub fn run_compute(
     let features = Features {
         subgroup_size_control: true,
         shader_int64: interface.int64,
+        maximal_reconvergence: true,
     };
+    let extensions = [ash::khr::shader_maximal_reconvergence::NAME];
     // SAFETY: `physical` came from `context`, and a supported profile means
     // Vulkan 1.3 with the features `Gpu::new` always enables. `family` is a
     // graphics and compute family of it. `check_support` found the optional
-    // features supported. No extensions are requested.
-    let mut gpu = unsafe { Gpu::new(context, physical, family, &[], features) }?;
-    // SAFETY: `run` needs a module this device supports, which `check_support`
-    // established, and control and buffer words that match its interface,
-    // which `control_words` checked.
+    // features supported, the reconvergence one only when the device has its
+    // extension, which needs no instance extension.
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
+    // SAFETY: `run` needs a module this device supports, with every feature it
+    // uses enabled, which `check_support` established, and control and buffer
+    // words that match its interface, which `control_words` checked.
     let words = unsafe { run(&mut gpu, module, &control, buffers, groups) }?;
     let mut words = words.into_iter();
+    // `run` returns the control binding first, and it holds the status word.
     let status = words
         .next()
-        .map_or(0, |control| control[Interface::STATUS_WORD as usize]);
+        .and_then(|control| control.get(Interface::STATUS_WORD as usize).copied())
+        .ok_or(Error::GuestInterface)?;
     drop(gpu);
     Ok(GuestRun {
         profile,
@@ -126,8 +131,8 @@ fn control_words(
 }
 
 /// Fails with [`Error::UnsupportedWave`] unless the device can require the
-/// module's wave size for compute and has every subgroup operation and
-/// feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
+/// module's wave size for compute, reconverge maximally, and has every
+/// subgroup operation and feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
 /// the workgroup and bindings.
 fn check_support(
     profile: &Profile,
@@ -147,13 +152,17 @@ fn check_support(
         && details.required_subgroup_stages & compute != 0
         && details.subgroup_stages & compute != 0
         && details.subgroup_operations & operations.as_raw() == operations.as_raw()
+        && feature("shaderMaximalReconvergence")
         && (!interface.int64 || feature("shaderInt64"));
     if !wave_ok {
         return Err(Error::UnsupportedWave);
     }
     let [x, y, z] = interface.local_size;
-    let invocations = x * y * z;
-    let fits = invocations <= limits.max_compute_work_group_invocations
+    // Each factor is a u32, so the product fits in a u64.
+    let invocations = u64::from(x) * u64::from(y) * u64::from(z);
+    let subgroups = invocations.div_ceil(u64::from(wave));
+    let fits = invocations <= u64::from(limits.max_compute_work_group_invocations)
+        && subgroups <= u64::from(details.max_workgroup_subgroups)
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)
@@ -203,11 +212,15 @@ unsafe fn run(
         unsafe { gpu.upload(buffer, &bytes) }?;
         bound.push(buffer);
     }
-    let interface = &module.interface;
+    let interface = module.interface();
     // SAFETY: the precondition gives a module the device supports, with its
-    // bindings and workgroup within limits. The emitter declares exactly
-    // `1 + buffers` storage buffers at set 0 and no push constants, and
-    // `check_support` found the required size allowed for compute.
+    // bindings and workgroup within limits. A `Module` only comes from
+    // `emit_compute`, which emits valid SPIR-V for Vulkan 1.3 (checked by
+    // `spirv-val` in `nw-shader`'s tests, and by the validation layer here)
+    // declaring exactly `1 + buffers` storage buffers at set 0, no push
+    // constants, and the workgroup size its interface states. The workgroup
+    // has at most `maxComputeWorkgroupSubgroups` subgroups of the required
+    // size, which `check_support` found allowed for compute.
     let pipeline = unsafe {
         compute_pipeline(
             gpu,

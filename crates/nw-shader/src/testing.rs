@@ -719,6 +719,38 @@ pub mod int_programs {
         }
     }
 
+    /// A uniform scalar loop with two exits that leave different s22 values,
+    /// so its merge block has a phi: s20 counts from 1, leaving with s22 = 1
+    /// at 3, or with s22 = 2 once it reaches n = (input[5] & 7) + 1.
+    /// v3 = v2 + s22.
+    pub fn two_exit_loop() -> IntProgram {
+        let mut code = prologue();
+        code.push(s_mov_b32(20, inline_u32(0)));
+        code.extend(vop3(0x360, 21, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s21, v2, 5
+        code.push(sop2(0x0E, 21, 21, inline_u32(7))); // s_and_b32 s21, s21, 7
+        code.push(sop2(0x00, 21, 21, inline_u32(1))); // s_add_u32 s21, s21, 1
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        code.push(s_mov_b32(22, inline_u32(1)));
+        code.push(sopc(0x06, 20, inline_u32(3))); // s_cmp_eq_u32 s20, 3
+        code.push(branch(SOPP_CBRANCH_SCC1, 3));
+        code.push(s_mov_b32(22, inline_u32(2)));
+        code.push(sopc(0x0A, 20, 21)); // s_cmp_lt_u32 s20, s21
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_SCC1, delta));
+        code.push(vop2(0x25, 3, 22, 2)); // v_add_nc_u32 v3, s22, v2
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let n = (input[5] & 7) + 1;
+        let add = if n >= 3 { 1 } else { 2 };
+        let expected = input.iter().map(|&x| x + add).collect();
+        IntProgram {
+            name: "two-exit-loop",
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
     /// v3 = popcount(lanes with odd input) + readlane(v2, 5).
     pub fn lane_mask() -> IntProgram {
         let mut code = prologue();
@@ -738,13 +770,121 @@ pub mod int_programs {
         }
     }
 
+    /// One instance of most supported integer operations, folded into v3 by
+    /// alternate adds and xors: bit reversal, high multiplies, min/max,
+    /// find-bit, bit count, bit-field extract and insert, add with carry and a
+    /// select on it, shifts, a lane shuffle (ds_bpermute_b32), a register
+    /// window (v_movrels_b32 under a run-time M0) and a 64-bit multiply-add.
+    /// The expectations follow the ISA's definitions, computed here.
+    pub fn int_ops() -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(0x38, 5, vgpr(2))); // v_bfrev_b32 v5, v2
+        code.extend(vop3(0x16A, 6, vgpr(2), vgpr(5), 0)); // v_mul_hi_u32 v6, v2, v5
+        code.extend(vop3(0x16C, 7, vgpr(2), vgpr(5), 0)); // v_mul_hi_i32 v7, v2, v5
+        code.push(vop2(0x11, 8, vgpr(6), 7)); // v_min_i32 v8, v6, v7
+        code.push(vop2(0x14, 9, vgpr(8), 5)); // v_max_u32 v9, v8, v5
+        code.push(vop1(0x39, 10, vgpr(2))); // v_ffbh_u32 v10, v2
+        code.push(vop1(0x3A, 11, vgpr(2))); // v_ffbl_b32 v11, v2
+        code.push(vop1(0x3B, 12, vgpr(2))); // v_ffbh_i32 v12, v2
+        code.extend(vop3(0x364, 13, vgpr(2), vgpr(10), 0)); // v_bcnt_u32_b32 v13, v2, v10
+        code.extend(vop3(0x148, 14, vgpr(2), inline_u32(5), inline_u32(9))); // v_bfe_u32 v14, v2, 5, 9
+        code.extend(vop3(0x14A, 15, vgpr(5), vgpr(2), vgpr(6))); // v_bfi_b32 v15, v5, v2, v6
+        code.extend(vop3b(0x30F, 16, VCC_LO, vgpr(2), vgpr(5), 0)); // v_add_co_u32 v16, vcc, v2, v5
+        code.push(vop2(0x01, 17, vgpr(10), 11)); // v_cndmask_b32 v17, v10, v11, vcc
+        code.push(vop2(0x18, 18, inline_u32(7), 2)); // v_ashrrev_i32 v18, 7, v2
+        code.push(vop2(0x16, 19, inline_u32(3), 2)); // v_lshrrev_b32 v19, 3, v2
+        code.push(vop2(0x25, 24, inline_u32(1), 0)); // v_add_nc_u32 v24, 1, v0
+        code.push(vop2(0x1A, 24, inline_u32(2), 24)); // v_lshlrev_b32 v24, 2, v24
+        code.extend(ds(0xB3, 20, 24, 2, 0, 0, 0)); // ds_bpermute_b32 v20, v24, v2
+        code.extend(vop3(0x360, 30, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s30, v2, 5
+        code.push(sop2(0x0E, M0, 30, inline_u32(3))); // s_and_b32 m0, s30, 3
+        code.push(vop1(0x43, 21, vgpr(5))); // v_movrels_b32 v21, v5
+        code.extend(vop3b(0x176, 22, NULL, vgpr(2), vgpr(5), vgpr(6))); // v_mad_u64_u32 v[22:23], null, v2, v5, v[6:7]
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(5)));
+        for (k, r) in (6..=23).enumerate() {
+            let op = if k % 2 == 0 { 0x25 } else { 0x1D }; // v_add_nc_u32 / v_xor_b32
+            code.push(vop2(op, 3, vgpr(r), 3));
+        }
+        let input: Vec<u32> = (0..LANES as u32)
+            .map(|i| match i {
+                0 => 0,
+                1 => u32::MAX,
+                _ => i.wrapping_mul(0x9E37_79B9) ^ (i << 3),
+            })
+            .collect();
+        let m0 = (input[5] & 3) as usize;
+        let expected = (0..LANES)
+            .map(|lane| {
+                let x = input[lane];
+                let v5 = x.reverse_bits();
+                let v6 = ((u64::from(x) * u64::from(v5)) >> 32) as u32;
+                let v7 = ((i64::from(x as i32) * i64::from(v5 as i32)) >> 32) as u32;
+                let v8 = (v6 as i32).min(v7 as i32) as u32;
+                let v9 = v8.max(v5);
+                let v10 = if x == 0 { u32::MAX } else { x.leading_zeros() };
+                let v11 = if x == 0 { u32::MAX } else { x.trailing_zeros() };
+                let v12 = match x as i32 {
+                    0 | -1 => u32::MAX,
+                    s if s < 0 => (!x).leading_zeros(),
+                    _ => x.leading_zeros(),
+                };
+                let v13 = x.count_ones().wrapping_add(v10);
+                let v14 = (x >> 5) & 0x1FF;
+                let v15 = (v5 & x) | (!v5 & v6);
+                let (v16, carry) = x.overflowing_add(v5);
+                let v17 = if carry { v11 } else { v10 };
+                let v18 = ((x as i32) >> 7) as u32;
+                let v19 = x >> 3;
+                let v20 = input[(lane + 1) % LANES];
+                let v21 = [v5, v6, v7, v8][m0];
+                let wide = (u64::from(x) * u64::from(v5))
+                    .wrapping_add(u64::from(v6) | (u64::from(v7) << 32));
+                let regs = [
+                    v6,
+                    v7,
+                    v8,
+                    v9,
+                    v10,
+                    v11,
+                    v12,
+                    v13,
+                    v14,
+                    v15,
+                    v16,
+                    v17,
+                    v18,
+                    v19,
+                    v20,
+                    v21,
+                    wide as u32,
+                    (wide >> 32) as u32,
+                ];
+                regs.iter().enumerate().fold(v5, |acc, (k, &r)| {
+                    if k % 2 == 0 {
+                        r.wrapping_add(acc)
+                    } else {
+                        r ^ acc
+                    }
+                })
+            })
+            .collect();
+        IntProgram {
+            name: "int-ops",
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
     pub fn all() -> Vec<IntProgram> {
         vec![
             if_else(),
             store_in_arms(),
             uniform_branch(),
             divergent_loop(),
+            two_exit_loop(),
             lane_mask(),
+            int_ops(),
         ]
     }
 }

@@ -7,6 +7,7 @@ use nw_shader::{
     memory::{self, Snapshot},
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Module, status},
+    ssa::{Function, Op},
     testing::{
         ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor, int_programs,
     },
@@ -29,12 +30,15 @@ fn lower(code: &[u32], wave: u32, local: [u32; 3]) -> Lowered {
     lower_run(
         &IoTest::with_wave(code, wave, LANES as u32, LANES).run,
         local,
+        |_| {},
     )
 }
 
-fn lower_run(run: &ComputeRun, local: [u32; 3]) -> Lowered {
+/// Lowers `run` after `edit` changes its compiled function.
+fn lower_run(run: &ComputeRun, local: [u32; 3], edit: impl FnOnce(&mut Function)) -> Lowered {
     let wave = run.wave_size;
-    let function = run.compile(true).unwrap();
+    let mut function = run.compile(true).unwrap();
+    edit(&mut function);
     let bytes: Vec<u8> = run.code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let program = decode_blob(&bytes, run.code_address).unwrap();
     let user_data = run.user_data.clone();
@@ -184,6 +188,36 @@ fn unsupported_runs_report_status_instead_of_results() {
         if let Some(run) = run(device, &lowered, &bound) {
             assert_eq!(run.status, status::ABSENT_LANE);
         }
+
+        // A shift by a guest value, as no translated program has: lanes whose
+        // amount is 32 or more get a result the interpreter stops at.
+        let program = int_programs::int_ops();
+        let test = IoTest::with_wave(&program.code, 32, LANES as u32, LANES);
+        let lowered = lower_run(&test.run, local, |f| {
+            let shift = f
+                .values
+                .iter_mut()
+                .find(|d| d.block.is_some() && d.op == Op::LShr);
+            let shift = shift.expect("int_ops has a v_lshrrev_b32");
+            shift.args[1] = shift.args[0];
+        });
+        let bound = buffers(&lowered, &program.input, LANES);
+        if let Some(run) = run(device, &lowered, &bound) {
+            assert_eq!(run.status, status::UNDEFINED);
+        }
+
+        // A loop the program never leaves ends at the loop bound, then at
+        // the unreachable block after it, instead of hanging the device. Its
+        // store is dead code, so only the input is bound.
+        let mut code = int_programs::prologue();
+        code.push(branch(SOPP_BRANCH, -1));
+        code.extend(int_programs::store(2));
+        code.push(S_ENDPGM);
+        let lowered = lower(&code, 32, local);
+        let bound = buffers(&lowered, &program.input, LANES);
+        if let Some(run) = run(device, &lowered, &bound) {
+            assert_eq!(run.status, status::LOOP_LIMIT | status::UNDEFINED);
+        }
     }
 }
 
@@ -291,7 +325,7 @@ fn buffer_modes_match_the_interpreter() {
                         .unwrap()
                         .memory
                         .read_words(OUTPUT_BASE, MATRIX_WORDS);
-                    let lowered = lower_run(&guest, [LANES as u32, 1, 1]);
+                    let lowered = lower_run(&guest, [LANES as u32, 1, 1], |_| {});
                     let bound = buffers(&lowered, &input, MATRIX_WORDS);
                     let side = if on_store { "store" } else { "load" };
                     let name = format!("{} on {side}, wave{wave}", variant.0);

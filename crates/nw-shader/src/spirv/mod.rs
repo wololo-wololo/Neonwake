@@ -10,6 +10,12 @@
 //! [`Error::Unsupported`]; floats are rejected until float controls are
 //! validated on a device.
 //!
+//! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
+//! a divergent selection's merge as in the interpreter. Where the interpreter
+//! would stop with an error, and after [`MAX_LOOP_ITERATIONS`] loop back edges,
+//! the shader sets a [`status`] bit instead, so guest code cannot hang the
+//! device or yield undefined results that look like a pass.
+//!
 //! # Resources
 //!
 //! Descriptor set 0 holds storage buffers of 32-bit words:
@@ -55,7 +61,17 @@ pub mod status {
     pub const ABSENT_LANE: u32 = 4;
     /// A buffer access's V# base differs from the base the host bound.
     pub const BINDING_BASE: u32 = 8;
+    /// An operation whose result the interpreter leaves undefined (a division
+    /// by zero, a shift or bit field past the width) or an unreachable block.
+    pub const UNDEFINED: u32 = 16;
+    /// The invocation took [`MAX_LOOP_ITERATIONS`](super::MAX_LOOP_ITERATIONS)
+    /// loop back edges and left the loop early.
+    pub const LOOP_LIMIT: u32 = 32;
 }
+
+/// Loop back edges one invocation may take, over all loops, before it leaves
+/// the loop with [`status::LOOP_LIMIT`]. Bounds the run time of guest code.
+pub const MAX_LOOP_ITERATIONS: u32 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -74,8 +90,10 @@ pub enum Error {
     Unplanned {
         pc: u32,
     },
-    /// A block without a terminator, or a loop header that would need a guarded
-    /// access before a conditional branch.
+    /// A block without a terminator, a loop header that would need a guarded
+    /// access before a conditional branch, a loop whose continue block does
+    /// not branch straight back to its header, or a phi whose arguments do not
+    /// match its block's predecessors.
     Unstructured {
         block: u32,
     },
@@ -95,8 +113,6 @@ pub struct Interface {
     pub buffers: u32,
     /// The module uses 64-bit integers (`shaderInt64`).
     pub int64: bool,
-    /// The module uses 16-bit integers (`shaderInt16`).
-    pub int16: bool,
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
 }
@@ -119,13 +135,24 @@ impl Interface {
     }
 }
 
+/// A module [`emit_compute`] produced. Its fields are private so that a
+/// `Module` always holds the emitter's output for its interface, which the
+/// Vulkan runner relies on.
 #[derive(Clone, Debug)]
 pub struct Module {
-    pub words: Vec<u32>,
-    pub interface: Interface,
+    words: Vec<u32>,
+    interface: Interface,
 }
 
 impl Module {
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub fn interface(&self) -> &Interface {
+        &self.interface
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
@@ -181,7 +208,6 @@ pub fn emit_compute(
         user_data_words,
         buffers,
         int64: false,
-        int16: false,
         shuffle: false,
     };
     Emitter::new(function, interface, bindings).run()
@@ -222,12 +248,21 @@ struct Emitter<'f> {
     body: Vec<u32>,
     types: HashMap<TypeKey, u32>,
     constants: HashMap<(Type, u64), u32>,
+    nulls: HashMap<Type, u32>,
     emitted: HashSet<Value>,
     variables: Vec<u32>,
     glsl: u32,
     control: u32,
     buffers: Vec<u32>,
     status: u32,
+    /// This invocation's loop back edges so far.
+    iterations: u32,
+    /// Each loop's back-edge block (its continue block), with its header and
+    /// merge.
+    back_edges: HashMap<crate::ssa::Block, (crate::ssa::Block, crate::ssa::Block)>,
+    /// Merge blocks that the loop bound adds an edge to, from these back-edge
+    /// blocks.
+    early_exits: HashMap<crate::ssa::Block, Vec<crate::ssa::Block>>,
     builtins: Option<Builtins>,
     current: u32,
     end_labels: Vec<u32>,
@@ -251,12 +286,16 @@ impl<'f> Emitter<'f> {
             body: Vec::new(),
             types: HashMap::default(),
             constants: HashMap::default(),
+            nulls: HashMap::default(),
             emitted: HashSet::default(),
             variables: Vec::new(),
             glsl: 0,
             control: 0,
             buffers: Vec::new(),
             status: 0,
+            iterations: 0,
+            back_edges: HashMap::default(),
+            early_exits: HashMap::default(),
             builtins: None,
             current: 0,
             end_labels: vec![0; f.blocks.len()],
@@ -264,9 +303,10 @@ impl<'f> Emitter<'f> {
         }
     }
 
+    /// A new id. Past [`words::MAX_ID_BOUND`] `run` rejects the module.
     fn fresh(&mut self) -> u32 {
         let id = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         id
     }
 
@@ -336,21 +376,16 @@ impl<'f> Emitter<'f> {
         let operands = match t {
             Type::Void => return self.type_key(TypeKey::Void),
             Type::Scalar(Scalar::Bool) => (op::TYPE_BOOL, vec![]),
-            Type::Scalar(s @ (Scalar::U16 | Scalar::U32 | Scalar::U64)) => {
-                match s {
-                    Scalar::U16 => {
-                        self.capabilities.insert(capability::INT16);
-                        self.interface.int16 = true;
-                    }
-                    Scalar::U64 => {
-                        self.capabilities.insert(capability::INT64);
-                        self.interface.int64 = true;
-                    }
-                    _ => {}
+            // 16-bit integers would need `shaderInt16` and, in lane reads,
+            // extended subgroup types; no supported program uses them.
+            Type::Scalar(s @ (Scalar::U32 | Scalar::U64)) => {
+                if s == Scalar::U64 {
+                    self.capabilities.insert(capability::INT64);
+                    self.interface.int64 = true;
                 }
                 (op::TYPE_INT, vec![s.bits(), 0])
             }
-            Type::Vector(s, n) if !s.is_float() => {
+            Type::Vector(s @ (Scalar::Bool | Scalar::U32 | Scalar::U64), n) => {
                 let component = self.ty(Type::Scalar(s))?;
                 (op::TYPE_VECTOR, vec![component, u32::from(n)])
             }
@@ -387,6 +422,18 @@ impl<'f> Emitter<'f> {
         self.constant(Type::U32, u64::from(x))
     }
 
+    /// The zero of type `t`.
+    fn null(&mut self, t: Type) -> Result<u32, Error> {
+        if let Some(&id) = self.nulls.get(&t) {
+            return Ok(id);
+        }
+        let type_id = self.ty(t)?;
+        let id = self.fresh();
+        inst(&mut self.globals, op::CONSTANT_NULL, &[type_id, id]);
+        self.nulls.insert(t, id);
+        Ok(id)
+    }
+
     fn define_constant(&mut self, id: u32, t: Type, bits: u64) -> Result<(), Error> {
         let type_id = self.ty(t)?;
         match t {
@@ -398,7 +445,7 @@ impl<'f> Emitter<'f> {
                 };
                 inst(&mut self.globals, opcode, &[type_id, id]);
             }
-            Type::Scalar(Scalar::U16 | Scalar::U32) => {
+            Type::Scalar(Scalar::U32) => {
                 inst(&mut self.globals, op::CONSTANT, &[type_id, id, bits as u32]);
             }
             Type::Scalar(Scalar::U64) => inst(
@@ -420,9 +467,10 @@ impl<'f> Emitter<'f> {
         }
         if data.block.is_none() && self.emitted.insert(v) {
             match data.op {
+                // The interpreter reads undefined values as zero.
                 Op::Undef => {
                     let t = self.ty(data.ty)?;
-                    inst(&mut self.globals, op::UNDEF, &[t, 1 + v.0]);
+                    inst(&mut self.globals, op::CONSTANT_NULL, &[t, 1 + v.0]);
                 }
                 other => {
                     return Err(Error::Unsupported {
@@ -627,6 +675,12 @@ impl<'f> Emitter<'f> {
             op::VARIABLE,
             &[status_pointer, self.status, storage::FUNCTION, zero],
         );
+        self.iterations = self.fresh();
+        inst(
+            &mut self.body,
+            op::VARIABLE,
+            &[status_pointer, self.iterations, storage::FUNCTION, zero],
+        );
         let local_id = self.builtin(builtin::LOCAL_INVOCATION_ID, Type::U32X3)?;
         let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
         let global_id = self.builtin(builtin::GLOBAL_INVOCATION_ID, Type::U32X3)?;
@@ -694,6 +748,25 @@ impl<'f> Emitter<'f> {
             op::FUNCTION,
             &[void, main, words::CONTROL_NONE, function_type],
         );
+        for &block in &self.f.order {
+            if let Merge::Loop {
+                merge,
+                continue_block,
+            } = self.f.block(block).merge
+            {
+                // The loop bound needs one block that ends every iteration.
+                if self.f.block(continue_block).term != Terminator::Branch(block) {
+                    return Err(Error::Unstructured {
+                        block: continue_block.0,
+                    });
+                }
+                self.back_edges.insert(continue_block, (block, merge));
+                self.early_exits
+                    .entry(merge)
+                    .or_default()
+                    .push(continue_block);
+            }
+        }
         self.prologue()?;
         for &block in &self.f.order {
             self.block(block)?;
@@ -703,10 +776,20 @@ impl<'f> Emitter<'f> {
         }
         inst(&mut self.body, op::FUNCTION_END, &[]);
 
+        if self.next > words::MAX_ID_BOUND {
+            return Err(Error::TooLarge);
+        }
         let mut header = Vec::new();
         for &c in &self.capabilities {
             inst(&mut header, op::CAPABILITY, &[c]);
         }
+        // Lanes that leave a divergent selection run its merge together, as
+        // the interpreter's do, so later lane operations see the whole wave.
+        inst(
+            &mut header,
+            op::EXTENSION,
+            &words::string("SPV_KHR_maximal_reconvergence"),
+        );
         header.extend(imports);
         inst(
             &mut header,
@@ -725,6 +808,11 @@ impl<'f> Emitter<'f> {
             &mut header,
             op::EXECUTION_MODE,
             &[main, words::EXECUTION_MODE_LOCAL_SIZE, x, y, z],
+        );
+        inst(
+            &mut header,
+            op::EXECUTION_MODE,
+            &[main, words::EXECUTION_MODE_MAXIMALLY_RECONVERGES],
         );
 
         let mut out = vec![words::MAGIC, words::VERSION_1_6, 0, self.next, 0];
@@ -748,7 +836,7 @@ impl<'f> Emitter<'f> {
             .take_while(|&&v| self.f.op(v) == Op::Phi)
             .count();
         for &v in &insts[..phis] {
-            self.phi(v, &data.preds)?;
+            self.phi(v, block)?;
         }
         let rest = &insts[phis..];
         if let Merge::Loop {
@@ -785,6 +873,9 @@ impl<'f> Emitter<'f> {
                 );
             }
         }
+        if let Some(&(header, merge)) = self.back_edges.get(&block) {
+            return self.back_edge(block, header, merge);
+        }
         match data.term {
             Terminator::Branch(target) => {
                 let target = self.label(target);
@@ -799,29 +890,64 @@ impl<'f> Emitter<'f> {
                 let (a, b) = (self.label(then_block), self.label(else_block));
                 inst(&mut self.body, op::BRANCH_CONDITIONAL, &[cond, a, b]);
             }
-            Terminator::Return => {
-                let u32_type = self.ty(Type::U32)?;
-                let status = self.fresh();
-                self.emit_to(op::LOAD, u32_type, status, &[self.status]);
-                let zero = self.u32(0)?;
-                let failed = self.icmp(op::I_NOT_EQUAL, status, zero)?;
-                self.guarded(failed, |e| {
-                    let index = e.u32(Interface::STATUS_WORD)?;
-                    let pointer = e.word_pointer(e.control, index)?;
-                    let scope = e.u32(words::SCOPE_DEVICE)?;
-                    let semantics = e.u32(words::SEMANTICS_RELAXED)?;
-                    e.emit(
-                        op::ATOMIC_OR,
-                        Type::U32,
-                        &[pointer, scope, semantics, status],
-                    )?;
-                    Ok(())
-                })?;
-                inst(&mut self.body, op::RETURN, &[]);
+            Terminator::Return => self.exit()?,
+            // The interpreter stops here, and so does the invocation, rather
+            // than reach undefined behaviour. Only the loop bound's early exit
+            // can reach a loop merge that the program never leaves to.
+            Terminator::Unreachable => {
+                let always = self.constant(Type::BOOL, 1)?;
+                self.flag(always, status::UNDEFINED)?;
+                self.exit()?;
             }
-            Terminator::Unreachable => inst(&mut self.body, op::UNREACHABLE, &[]),
             Terminator::None => return Err(Error::Unstructured { block: block.0 }),
         }
+        self.end_labels[block.index()] = self.current;
+        Ok(())
+    }
+
+    /// Flushes this invocation's status to the control word and returns.
+    fn exit(&mut self) -> Result<(), Error> {
+        let u32_type = self.ty(Type::U32)?;
+        let status = self.fresh();
+        self.emit_to(op::LOAD, u32_type, status, &[self.status]);
+        let zero = self.u32(0)?;
+        let failed = self.icmp(op::I_NOT_EQUAL, status, zero)?;
+        self.guarded(failed, |e| {
+            let index = e.u32(Interface::STATUS_WORD)?;
+            let pointer = e.word_pointer(e.control, index)?;
+            let scope = e.u32(words::SCOPE_DEVICE)?;
+            let semantics = e.u32(words::SEMANTICS_RELAXED)?;
+            e.emit(
+                op::ATOMIC_OR,
+                Type::U32,
+                &[pointer, scope, semantics, status],
+            )?;
+            Ok(())
+        })?;
+        inst(&mut self.body, op::RETURN, &[]);
+        Ok(())
+    }
+
+    /// Ends `block`, the continue block of the loop at `header`, which
+    /// branches only back to it: counts the iteration and leaves to `merge`
+    /// once [`MAX_LOOP_ITERATIONS`] back edges were taken. Every iteration
+    /// passes the back edge, so the count bounds the run time.
+    fn back_edge(
+        &mut self,
+        block: crate::ssa::Block,
+        header: crate::ssa::Block,
+        merge: crate::ssa::Block,
+    ) -> Result<(), Error> {
+        let u32_type = self.ty(Type::U32)?;
+        let count = self.fresh();
+        self.emit_to(op::LOAD, u32_type, count, &[self.iterations]);
+        let count = self.iop_imm(op::I_ADD, count, 1)?;
+        inst(&mut self.body, op::STORE, &[self.iterations, count]);
+        let limit = self.u32(MAX_LOOP_ITERATIONS)?;
+        let over = self.icmp(op::U_GREATER_THAN, count, limit)?;
+        self.flag(over, status::LOOP_LIMIT)?;
+        let (h, m) = (self.label(header), self.label(merge));
+        inst(&mut self.body, op::BRANCH_CONDITIONAL, &[over, m, h]);
         self.end_labels[block.index()] = self.current;
         Ok(())
     }
@@ -835,15 +961,32 @@ impl<'f> Emitter<'f> {
         matches!(self.f.op(v), Op::BufferStore { .. })
     }
 
-    fn phi(&mut self, v: Value, preds: &[crate::ssa::Block]) -> Result<(), Error> {
-        let args = self.f.args(v);
-        if args.len() != preds.len() || 2 * args.len() + 2 > words::MAX_OPERANDS {
+    /// A phi of `block`, adding a zero for each early loop exit into it: the
+    /// loop bound has already flagged those runs.
+    fn phi(&mut self, v: Value, block: crate::ssa::Block) -> Result<(), Error> {
+        let f = self.f;
+        let args = f.args(v);
+        let preds = &f.block(block).preds;
+        let exits = self.early_exits.get(&block).cloned().unwrap_or_default();
+        if args.len() != preds.len() {
+            return Err(Error::Unstructured { block: block.0 });
+        }
+        if 2 * (args.len() + exits.len()) + 2 > words::MAX_OPERANDS {
             return Err(Error::TooLarge);
         }
-        let t = self.ty(self.f.ty(v))?;
-        let mut operands = vec![t, 1 + v.0];
+        let t = f.ty(v);
+        let type_id = self.ty(t)?;
+        let mut incoming = Vec::with_capacity(args.len() + exits.len());
         for (&arg, &pred) in args.iter().zip(preds) {
-            operands.push(self.arg(arg)?);
+            incoming.push((self.arg(arg)?, pred));
+        }
+        if !exits.is_empty() {
+            let zero = self.null(t)?;
+            incoming.extend(exits.iter().map(|&exit| (zero, exit)));
+        }
+        let mut operands = vec![type_id, 1 + v.0];
+        for (value, pred) in incoming {
+            operands.push(value);
             operands.push(0);
             // The label word's position once the opcode word is written.
             self.phi_parents
@@ -864,6 +1007,55 @@ impl<'f> Emitter<'f> {
         }
     }
 
+    /// Sets [`status::UNDEFINED`] where `op` gets operands the interpreter
+    /// stops at: a zero divisor, a shift amount of at least the width, or a bit
+    /// field past 32 bits. Constant operands that are in range need no check.
+    fn flag_undefined(
+        &mut self,
+        op_: Op,
+        t: Type,
+        values: &[Value],
+        args: &[u32],
+    ) -> Result<(), Error> {
+        let constant = |i: usize| match self.f.op(values[i]) {
+            Op::Const(c) => Some(c),
+            _ => None,
+        };
+        let bad = match op_ {
+            Op::UDiv | Op::UMod => {
+                if constant(1).is_some_and(|c| c != 0) {
+                    return Ok(());
+                }
+                let zero = self.constant(t, 0)?;
+                self.icmp(op::I_EQUAL, args[1], zero)?
+            }
+            Op::Shl | Op::LShr | Op::AShr => {
+                let width = u64::from(t.bits());
+                if constant(1).is_some_and(|c| c < width) {
+                    return Ok(());
+                }
+                let width = self.constant(self.f.ty(values[1]), width)?;
+                self.icmp(op::U_GREATER_THAN_EQUAL, args[1], width)?
+            }
+            Op::BitFieldUExtract | Op::BitFieldSExtract | Op::BitFieldInsert => {
+                let at = if op_ == Op::BitFieldInsert { 2 } else { 1 };
+                if let (Some(offset), Some(count)) = (constant(at), constant(at + 1))
+                    && offset + count <= 32
+                {
+                    return Ok(());
+                }
+                let (offset, count) = (args[at], args[at + 1]);
+                let width = self.u32(32)?;
+                let past = self.icmp(op::U_GREATER_THAN, offset, width)?;
+                let room = self.iop(op::I_SUB, width, offset)?;
+                let long = self.icmp(op::U_GREATER_THAN, count, room)?;
+                self.emit(op::LOGICAL_OR, Type::BOOL, &[past, long])?
+            }
+            _ => return Ok(()),
+        };
+        self.flag(bad, status::UNDEFINED)
+    }
+
     fn value(&mut self, v: Value) -> Result<(), Error> {
         let f = self.f;
         let data = f.value(v);
@@ -872,13 +1064,17 @@ impl<'f> Emitter<'f> {
         let int = |x: Type| x.is_int();
         let arg_types: Vec<Type> = data.args.iter().map(|&a| f.ty(a)).collect();
         // Float controls are not validated on a device yet.
-        if t.is_float() || arg_types.iter().any(|a| a.is_float()) {
+        if t.is_float()
+            || arg_types.iter().any(|a| a.is_float())
+            || !types_supported(data.op, t, &arg_types)
+        {
             return Err(self.unsupported(v));
         }
         let mut args = Vec::with_capacity(data.args.len());
         for &a in &data.args {
             args.push(self.arg(a)?);
         }
+        self.flag_undefined(data.op, t, &data.args, &args)?;
         let simple = match data.op {
             Op::IAdd => Some(op::I_ADD),
             Op::ISub => Some(op::I_SUB),
@@ -903,14 +1099,6 @@ impl<'f> Emitter<'f> {
         };
         let type_id = self.ty(t)?;
         if let Some(opcode) = simple {
-            let ok = match data.op {
-                Op::Select | Op::Construct => true,
-                Op::And | Op::Or | Op::Xor | Op::Not => int(t) || t.is_bool(),
-                _ => int(t),
-            };
-            if !ok {
-                return Err(self.unsupported(v));
-            }
             self.emit_to(opcode, type_id, id, &args);
             return Ok(());
         }
@@ -1298,5 +1486,64 @@ impl<'f> Emitter<'f> {
             self.emit_to(opcode, type_id, 1 + v.0, &loaded);
         }
         Ok(())
+    }
+}
+
+/// Whether `op`'s result type `t` and operand types `a` are ones its lowering
+/// handles with the interpreter's meaning. Vector arithmetic is rejected: the
+/// interpreter computes only its first component. Lane reads take 32-bit
+/// values only, since other types need `shaderSubgroupExtendedTypes`.
+fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
+    let scalar_int = |x: Type| x.is_int() && !x.is_vector();
+    let all_t = |xs: &[Type]| xs.iter().all(|&x| x == t);
+    let component = |x: Type| x.scalar().map(Type::Scalar);
+    match op {
+        Op::IAdd
+        | Op::ISub
+        | Op::IMul
+        | Op::UDiv
+        | Op::UMod
+        | Op::INeg
+        | Op::SMin
+        | Op::SMax
+        | Op::UMin
+        | Op::UMax
+        | Op::UMulHi
+        | Op::SMulHi
+        | Op::BitReverse => scalar_int(t) && all_t(a),
+        Op::And | Op::Or | Op::Xor | Op::Not => (scalar_int(t) || t.is_bool()) && all_t(a),
+        Op::Shl | Op::LShr | Op::AShr => {
+            matches!(a, [x, amount] if *x == t && scalar_int(*amount)) && scalar_int(t)
+        }
+        Op::Select => matches!(a, [c, x, y] if c.is_bool() && *x == t && *y == t),
+        Op::Pick => matches!(a, [index, rest @ ..] if scalar_int(*index) && all_t(rest)),
+        Op::Construct => {
+            t.is_vector()
+                && a.len() == t.components() as usize
+                && a.iter().all(|&x| Some(x) == component(t))
+        }
+        Op::Extract(i) => {
+            matches!(a, [x] if x.is_vector() && u32::from(i) < x.components() && Some(t) == component(*x))
+        }
+        Op::Insert(i) => {
+            t.is_vector()
+                && u32::from(i) < t.components()
+                && matches!(a, [x, part] if *x == t && Some(*part) == component(t))
+        }
+        Op::Bitcast => matches!(a, [x] if x.bits() == t.bits() && t != Type::Void),
+        Op::UConvert | Op::SConvert => matches!(a, [x] if scalar_int(*x)) && scalar_int(t),
+        Op::ICmp(_) => {
+            t.is_bool() && matches!(a, [x, y] if x == y && (scalar_int(*x) || x.is_bool()))
+        }
+        Op::IAddCarry | Op::ISubBorrow => t == Type::U32X2 && a == [Type::U32; 2],
+        Op::BitCount => t == Type::U32 && matches!(a, [Type::U32 | Type::U64]),
+        Op::FindLsb | Op::FindUMsb | Op::FindSMsb => t == Type::U32 && a == [Type::U32],
+        Op::BitFieldUExtract | Op::BitFieldSExtract => t == Type::U32 && a == [Type::U32; 3],
+        Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
+        Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
+        Op::Ballot => a == [Type::BOOL],
+        Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
+        // The remaining operations check their own types when lowered.
+        _ => true,
     }
 }
