@@ -23,7 +23,7 @@ use crate::check::{
     COPY_WRITE, CheckResult, CheckRun, HOST_READ, color_range, copy_region, image_barrier,
     prove_validation, same_device,
 };
-use crate::gpu::{Buffer, Gpu, TIMEOUT_NS};
+use crate::gpu::{Buffer, Call, Gpu, Object, TIMEOUT_NS, injected};
 use crate::messages::Messages;
 use crate::{Context, Error, Profile, profiles};
 
@@ -226,6 +226,8 @@ struct Presenter {
     // Safety invariant: owned by `gpu`, and unsignaled between frames. If an
     // acquire signals it and no submission waits on it, `gpu` is marked unknown.
     acquired: vk::Semaphore,
+    present_fence: vk::Fence,
+    present_pending: bool,
     physical: vk::PhysicalDevice,
     format: vk::Format,
     stats: Stats,
@@ -235,26 +237,13 @@ struct Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        // SAFETY: `vkDeviceWaitIdle` needs exclusive access to the device's
-        // queues, which `&mut self` gives. Like most programs, this assumes it
-        // also waits for presentation, which the submission fence doesn't
-        // cover. Only a present fence, from an extension, would prove it.
-        if self.gpu.is_idle() && unsafe { self.gpu.device().device_wait_idle() }.is_ok() {
-            if let Some(swapchain) = self.swapchain.take() {
-                // SAFETY: `vkDestroySwapchainKHR` needs a live swapchain whose
-                // images are not in use. The device is idle.
-                unsafe { self.swapchain_fns.destroy_swapchain(swapchain.handle, None) };
-            }
-            // SAFETY: `vkDestroySurfaceKHR` needs a live surface with no
-            // swapchain, which was just destroyed.
-            unsafe { self.surface_fns.destroy_surface(self.surface, None) };
-            // SAFETY: the surface is gone, so the window can be destroyed. The
-            // field is not used again.
-            unsafe { ManuallyDrop::drop(&mut self.window) };
+        if self.surface == vk::SurfaceKHR::null() {
+            return;
+        }
+        if self.gpu.is_idle() && !self.present_pending {
+            self.destroy_surface();
         } else {
-            // Completion is unknown: leak the swapchain, surface and window, and
-            // make `gpu` leak everything it owns. The window stays on screen,
-            // not responding, until the process exits.
+            // Unknown queue or presentation completion retains all dependent objects.
             self.gpu.mark_unknown();
         }
     }
@@ -273,7 +262,14 @@ impl Presenter {
     ) -> Result<Self, Error> {
         // SAFETY: the preconditions include those of `Gpu::new`. The swapchain
         // extension depends only on the surface extension, which is enabled.
-        let gpu = unsafe { Gpu::new(context, physical, family, &[swapchain::NAME]) }?;
+        let gpu = unsafe {
+            Gpu::new(
+                context,
+                physical,
+                family,
+                &[swapchain::NAME, ash::ext::swapchain_maintenance1::NAME],
+            )
+        }?;
         let context = gpu.context();
         let (surface_fns, win32) = context.surface_fns();
         let info = vk::Win32SurfaceCreateInfoKHR::default()
@@ -295,12 +291,23 @@ impl Presenter {
             swapchain: None,
             stale: true,
             acquired: vk::Semaphore::null(),
+            present_fence: vk::Fence::null(),
+            present_pending: false,
             physical,
             format: vk::Format::UNDEFINED,
             stats: Stats::default(),
             messages,
         };
         presenter.acquired = presenter.gpu.semaphore()?;
+        // SAFETY: live device and default unsignaled fence create info.
+        presenter.present_fence = unsafe {
+            presenter
+                .gpu
+                .device()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }?;
+        // SAFETY: new, uniquely owned device child; retained through every presentation.
+        unsafe { presenter.gpu.own(Object::Fence(presenter.present_fence)) };
         // SAFETY: `physical` and `family` belong to this instance, and the
         // surface is live.
         let supported = unsafe {
@@ -324,6 +331,49 @@ impl Presenter {
             .ok_or(Error::UnsupportedSurface)?
             .format;
         Ok(presenter)
+    }
+
+    fn wait_present(&mut self) -> Result<(), Error> {
+        if !self.present_pending {
+            return Ok(());
+        }
+        // SAFETY: live fence attached to the only pending presentation. Exclusive access.
+        let result = injected(Call::PresentWait).and_then(|()| {
+            // SAFETY: live owned fence; the only outstanding presentation signals it.
+            unsafe {
+                self.gpu
+                    .device()
+                    .wait_for_fences(&[self.present_fence], true, TIMEOUT_NS)
+            }
+            .map_err(Error::from)
+        });
+        if let Err(error) = result {
+            self.gpu.mark_unknown();
+            return Err(error);
+        }
+        self.present_pending = false;
+        Ok(())
+    }
+
+    fn destroy_surface(&mut self) {
+        debug_assert!(!self.present_pending && self.gpu.is_idle());
+        if let Some(swapchain) = self.swapchain.take() {
+            // SAFETY: all presentations have signaled their retirement fences and rendering completed.
+            unsafe { self.swapchain_fns.destroy_swapchain(swapchain.handle, None) };
+        }
+        // SAFETY: live surface, no swapchain remains. Window outlives surface destruction.
+        unsafe {
+            self.surface_fns.destroy_surface(self.surface, None);
+            ManuallyDrop::drop(&mut self.window);
+        }
+        self.surface = vk::SurfaceKHR::null();
+    }
+
+    fn finalize(&mut self) -> Result<(), Error> {
+        self.wait_present()?;
+        self.destroy_surface();
+        self.gpu.finish()?;
+        self.check_messages()
     }
 
     /// The bytes every pixel of frame `index` must have in memory.
@@ -369,12 +419,7 @@ impl Presenter {
                 vk::MemoryPropertyFlags::HOST_VISIBLE,
             )
         }?;
-        // SAFETY: as in `Drop::drop`. The old swapchain's presentations must
-        // finish before it is destroyed.
-        if let Err(error) = unsafe { self.gpu.device().device_wait_idle() } {
-            self.gpu.mark_unknown();
-            return Err(error.into());
-        }
+        self.wait_present()?;
         let old = self.swapchain.take();
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
@@ -449,6 +494,9 @@ impl Presenter {
                 // SAFETY: `caps` was just queried, and its extent is not zero.
                 unsafe { self.recreate(&caps) }?;
             }
+            self.wait_present()?;
+            // SAFETY: previous use completed; fence is owned by this device.
+            unsafe { self.gpu.device().reset_fences(&[self.present_fence]) }?;
             let Some(swapchain) = &self.swapchain else {
                 unreachable!("`recreate` succeeded");
             };
@@ -489,11 +537,15 @@ impl Presenter {
                 return Err(error);
             }
             let (semaphores, swapchains, images) = ([rendered], [handle], [image as u32]);
+            let fences = [self.present_fence];
+            let mut retirement = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
             let present = vk::PresentInfoKHR::default()
+                .push_next(&mut retirement)
                 .wait_semaphores(&semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&images);
             let queue = self.gpu.queue();
+            self.present_pending = true;
             // SAFETY: `vkQueuePresentKHR` needs a queue that supports
             // presentation, an acquired image in the `PRESENT_SRC_KHR` layout and
             // a semaphore with a pending signal, with exclusive access to the
@@ -502,10 +554,8 @@ impl Presenter {
             match unsafe { self.swapchain_fns.queue_present(queue, &present) } {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    // The image was not shown, but the semaphore wait still
-                    // happens. `stale` makes the next attempt wait for the
-                    // device and replace the swapchain, so `rendered` is never
-                    // reused while that wait may be pending.
+                    // QueuePresent still enqueues the semaphore wait and fence.
+                    // Recreation waits for that fence before retiring the chain.
                     self.stale = true;
                     continue;
                 }
@@ -514,6 +564,7 @@ impl Presenter {
                     return Err(error.into());
                 }
             }
+            self.wait_present()?;
             // SAFETY: `readback` is an unmapped, host-visible buffer of `gpu`.
             // The completed copy wrote every byte, and the last barrier made
             // them available to the host.
@@ -597,7 +648,7 @@ impl Presenter {
         self.swapchain.as_ref().map(|swapchain| swapchain.extent)
     }
 
-    /// Presents, resizes, minimizes and restores, then waits for the device.
+    /// Presents, resizes, minimizes and restores, then finalizes explicitly.
     fn run(mut self) -> Result<Stats, Error> {
         self.frames(0, true)?;
         let (extent, recreated) = (self.extent(), self.stats.recreated);
@@ -610,6 +661,7 @@ impl Presenter {
         self.frames(2 * FRAMES, false)?;
         self.window.show(SW_RESTORE);
         self.frames(2 * FRAMES, true)?;
+        self.finalize()?;
         Ok(std::mem::take(&mut self.stats))
     }
 }
@@ -787,6 +839,35 @@ mod tests {
         for stats in failing {
             assert!(!stats.passed());
         }
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop; process exit releases quarantined window"]
+    fn presentation_wait_failure_retains_resources_and_fails() {
+        crate::gpu::FAULT.set(Some((Call::PresentWait, vk::Result::TIMEOUT)));
+        crate::gpu::LEAKED.set(false);
+        let expected = profiles(true).unwrap();
+        let result = present_device(&expected, 0).unwrap();
+        assert_eq!(result.result, Err(Error::Vulkan(vk::Result::TIMEOUT)));
+        assert!(!result.passed());
+        assert_eq!(crate::gpu::FAULT.get(), None);
+        assert!(crate::gpu::LEAKED.get());
+        assert!(result.messages.is_empty(), "{result:?}");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU, the Khronos validation layer and a desktop"]
+    fn finalization_failure_cannot_pass() {
+        crate::gpu::FAULT.set(Some((Call::Finish, vk::Result::ERROR_DEVICE_LOST)));
+        let expected = profiles(true).unwrap();
+        let result = present_device(&expected, 0).unwrap();
+        assert_eq!(
+            result.result,
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        );
+        assert!(!result.passed());
+        assert_eq!(crate::gpu::FAULT.get(), None, "finalization was reached");
+        assert!(result.messages.is_empty(), "{result:?}");
     }
 
     #[test]

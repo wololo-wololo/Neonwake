@@ -450,6 +450,8 @@ mod tests {
         for (a, b) in cpu.outputs.iter().zip(&gpu.outputs) {
             assert_eq!(a.actual, b.actual);
         }
+        assert_eq!(gpu.submissions[0].generations, vec![(1, 3)]);
+        assert_eq!(gpu.submissions[1].generations, vec![(1, 5)]);
         let evidence = gpu.gpu.unwrap();
         assert_eq!(
             (
@@ -467,6 +469,7 @@ mod tests {
         assert_eq!(partial.verdict, Verdict::Fail, "{}", partial.to_json());
         assert_eq!(partial.submissions.len(), 1);
         assert_eq!(partial.submissions[0].executed, 2);
+        assert_eq!(partial.submissions[0].generations, vec![(1, 3)]);
         assert!(partial.outputs.is_empty());
         assert_eq!(partial.gpu.as_ref().unwrap().stats.published, 2);
         assert_eq!(partial.gpu.as_ref().unwrap().generations, vec![vec![2, 3]]);

@@ -157,6 +157,11 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
+    /// Whether this check's required device capability was available.
+    pub fn is_supported(&self) -> bool {
+        self.profile.is_supported()
+            && (self.result != Err(Error::UnsupportedPresentation) || !self.messages.is_empty())
+    }
     pub fn passed(&self) -> bool {
         self.result == Ok(true) && self.messages.is_empty()
     }
@@ -864,7 +869,7 @@ impl CheckRun {
         let mut supported = self
             .results
             .iter()
-            .filter(|result| result.profile.is_supported())
+            .filter(|result| result.is_supported())
             .peekable();
         let untested = self.error.is_some() || supported.peek().is_none();
         if supported.any(|result| !result.passed()) {
@@ -1021,6 +1026,17 @@ mod tests {
         ] {
             assert_eq!(passed(vec![pass(), failure], setup), Some(false));
         }
+        assert_eq!(
+            passed(vec![result(Err(Error::UnsupportedPresentation), &[])], None),
+            None
+        );
+        assert_eq!(
+            passed(
+                vec![result(Err(Error::UnsupportedPresentation), &["VUID-bad"])],
+                None
+            ),
+            Some(false)
+        );
         let mut unsupported = result(Err(Error::UnsupportedDevice), &[]);
         unsupported.profile = crate::tests::profile(None);
         assert_eq!(passed(vec![unsupported], None), None);
