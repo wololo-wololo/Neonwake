@@ -47,7 +47,6 @@ pub struct ProgramPayloads<'a> {
     programs: Vec<ProgramRange>,
     sections_absent: bool,
     reconstruction: Result<usize, Error>,
-    pub(super) entry: u64,
     pub(super) facts: super::HeaderFacts,
     pub(super) input_bytes: usize,
 }
@@ -101,7 +100,6 @@ impl<'a> ProgramPayloads<'a> {
             programs,
             sections_absent,
             reconstruction,
-            entry: facts.entry,
             facts,
             input_bytes,
         }

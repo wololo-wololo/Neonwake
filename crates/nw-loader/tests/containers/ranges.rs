@@ -141,9 +141,14 @@ fn inspection_cap_is_independent_of_dense_reconstruction_and_empty_reads() {
         let mut output = [0; 6];
         view.read_exact((limit - 6) as u64, &mut output).unwrap();
         assert_eq!(output, CODE);
-        if limit > nw_loader::MAX_FILE_BYTES {
-            assert_eq!(view.reconstruction_status(), Err(Error::Limit));
-        }
+        assert_eq!(
+            view.reconstruction_status(),
+            if limit > nw_loader::MAX_FILE_BYTES {
+                Err(Error::Limit)
+            } else {
+                Ok(nw_loader::MAX_FILE_BYTES)
+            }
+        );
         assert_eq!(
             view.read_exact(limit as u64 - 1, &mut [0; 2]),
             Err(if limit == MAX_PROGRAM_FILE_BYTES {
@@ -171,6 +176,32 @@ fn inspection_cap_is_independent_of_dense_reconstruction_and_empty_reads() {
             .unwrap_err(),
         Error::Limit
     );
+}
+
+#[test]
+fn program_caps_precede_later_row_errors_and_cover_non_owners() {
+    let cap = MAX_PROGRAM_FILE_BYTES as u64;
+    let error = |b: &[u8]| Container::parse(b).unwrap().program_payloads().unwrap_err();
+    // Owner cap: the second data row's length defect comes later.
+    let mut b = wrap(&fixture(2));
+    let base = elf(&b);
+    put64(&mut b, base + ph(0) + 8, cap);
+    b[entry(3) + 24] ^= 1;
+    assert_eq!(error(&b), Error::Limit);
+    // Version cap: it is checked before any data row.
+    let mut image = fixture(2);
+    put32(&mut image, ph(1), 0x6fff_ff01);
+    let mut b = wrap(&image);
+    b.extend_from_slice(&[0; 8]);
+    let base = elf(&b);
+    put64(&mut b, base + ph(1) + 8, cap);
+    b[entry(1) + 24] ^= 1;
+    assert_eq!(error(&b), Error::Limit);
+    // A non-owner has no row, so only the program pass caps it.
+    let mut image = fixture(2);
+    put32(&mut image, ph(1), 2);
+    put64(&mut image, ph(1) + 8, cap);
+    assert_eq!(error(&wrap(&image)), Error::Limit);
 }
 
 #[test]

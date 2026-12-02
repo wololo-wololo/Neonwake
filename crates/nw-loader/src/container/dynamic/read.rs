@@ -1,5 +1,6 @@
 use super::budget::{Budget, Bytes, Reservation, charge};
 use super::*;
+use crate::dynamic_checks::walk_records;
 use std::collections::BTreeMap;
 
 pub(super) struct Reader<'v, 'a> {
@@ -172,25 +173,13 @@ fn repeated(tag: u64) -> bool {
 }
 pub(super) fn tags(bytes: &[u8], budget: &mut Budget) -> Result<(Tags, usize), Error> {
     let mut tags = Tags::new();
-    let mut terminated = false;
     let mut count = 0;
-    for r in bytes.as_chunks::<16>().0 {
-        let tag = u64_at(r, 0);
-        let value = u64_at(r, 8);
-        if terminated {
-            if tag != 0 || value != 0 {
-                return Err(Error::Dynamic);
-            }
-            continue;
-        }
+    // The terminator is a counted, charged record.
+    walk_records(bytes, Error::Dynamic, |tag, value| {
         count += 1;
         charge(&mut budget.usage.records, 1, budget.limits.records)?;
         if tag == 0 {
-            if value != 0 {
-                return Err(Error::Dynamic);
-            }
-            terminated = true;
-            continue;
+            return Ok(());
         }
         if !named(tag)
             && !attribute(tag)
@@ -204,10 +193,8 @@ pub(super) fn tags(bytes: &[u8], budget: &mut Budget) -> Result<(Tags, usize), E
             return Err(Error::Dynamic);
         }
         values.push(value);
-    }
-    if !terminated {
-        return Err(Error::Dynamic);
-    }
+        Ok(())
+    })?;
     // Two encodings of one namespace group cannot silently override each other.
     for (old, new) in [
         (0x6100_0009, 0x6100_0041),
@@ -233,11 +220,12 @@ impl Strings {
         if !bytes.is_empty() && (bytes.first() != Some(&0) || bytes.last() != Some(&0)) {
             return Err(Error::Strings);
         }
-        // One scan and binary searches prevent repeated unbounded suffix scans.
-        let reservation = budget.reserve(bytes.len().checked_mul(4).ok_or(Error::Limit)?)?;
+        // A terminator index and binary searches prevent repeated unbounded suffix
+        // scans. Counting first reserves and charges only terminator positions.
+        let count = bytes.iter().filter(|&&b| b == 0).count();
+        let reservation = budget.reserve(count.checked_mul(4).ok_or(Error::Limit)?)?;
         let mut ends = Vec::new();
-        ends.try_reserve_exact(bytes.len())
-            .map_err(|_| Error::Limit)?;
+        ends.try_reserve_exact(count).map_err(|_| Error::Limit)?;
         ends.extend(
             bytes
                 .iter()
@@ -261,5 +249,34 @@ impl Strings {
             return Err(Error::Limit);
         }
         Ok(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::InspectionLimits;
+    use super::*;
+
+    #[test]
+    fn string_index_reserves_one_word_per_terminator() {
+        let data = b"\0name\0longer name\0".to_vec();
+        let exact = data.len() + 3 * 4;
+        for (workspace, ok) in [(exact, true), (exact - 1, false)] {
+            let mut budget = Budget::new(InspectionLimits {
+                workspace,
+                ..Default::default()
+            });
+            let reservation = budget.reserve(data.len()).unwrap();
+            let bytes = Bytes {
+                data: data.clone(),
+                reservation,
+            };
+            let strings = Strings::new(bytes, &mut budget);
+            assert_eq!(strings.is_ok(), ok, "workspace {workspace}");
+            if let Ok(strings) = strings {
+                assert_eq!(strings.name(1).unwrap(), 1..5);
+                assert_eq!(strings.name(6).unwrap(), 6..17);
+            }
+        }
     }
 }

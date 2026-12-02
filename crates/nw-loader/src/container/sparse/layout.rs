@@ -1,4 +1,5 @@
 use super::*;
+use crate::container::payload::covers;
 use nw_memory::GuestVa;
 
 fn placed(address: u64, size: u64, bias: u64) -> Result<Range<u64>, Error> {
@@ -6,19 +7,10 @@ fn placed(address: u64, size: u64, bias: u64) -> Result<Range<u64>, Error> {
     address.checked_add(size).ok_or(Error::Overflow)?;
     let start = address.checked_add(bias).ok_or(Error::Overflow)?;
     let end = start.checked_add(size).ok_or(Error::Overflow)?;
-    if size != 0 && (start < LAYOUT_PAGE || end > 1 << 47) {
+    if size != 0 && !crate::in_user_space(start, end, LAYOUT_PAGE) {
         return Err(Error::Layout);
     }
     Ok(start..end)
-}
-fn covered(union: &[Range<u64>], range: &Range<u64>) -> bool {
-    if range.is_empty() {
-        return true;
-    }
-    let i = union.partition_point(|p| p.end <= range.start);
-    union
-        .get(i)
-        .is_some_and(|p| p.start <= range.start && range.end <= p.end)
 }
 fn append(union: &mut Vec<Range<u64>>, range: Range<u64>) {
     if let Some(last) = union.last_mut().filter(|p| range.start <= p.end) {
@@ -58,11 +50,13 @@ pub(super) fn plan(
         let initialized = p.file.end - p.file.start;
         if initialized > p.memory_bytes
             || !matches!(p.flags, 0 | 1 | 4 | 5 | 6)
-            || (p.alignment > 1
-                && (!p.alignment.is_power_of_two()
-                    || p.address % p.alignment != p.file.start % p.alignment
-                    || !placement.bias.is_multiple_of(p.alignment)))
-            || p.address % LAYOUT_PAGE != p.file.start % LAYOUT_PAGE
+            || !crate::load_aligned(
+                p.file.start,
+                p.address,
+                p.alignment,
+                placement.bias,
+                LAYOUT_PAGE,
+            )
         {
             return Err(Error::Layout);
         }
@@ -124,7 +118,9 @@ pub(super) fn plan(
         if matches!(p.kind, 0 | 1) {
             continue;
         }
-        if !p.is_covered() {
+        // Only PHDR, DYNAMIC and TLS bytes are consumed by this stage. Other kinds
+        // retain their availability and unresolved semantics.
+        if matches!(p.kind, 2 | 6 | 7) && !p.is_covered() {
             return Err(Error::MissingSource);
         }
         let stack = p.kind == 0x6474_e551;
@@ -160,7 +156,7 @@ pub(super) fn plan(
                 }
             }
             0x6474_e552 => {
-                if !covered(&pages, &range) {
+                if !covers(&pages, &range) {
                     return Err(Error::Descriptor);
                 }
                 obligations.push(Obligation::RelroAfterLink(program));
@@ -174,7 +170,7 @@ pub(super) fn plan(
             4 | 0x6474_e550 | 0x6100_0000 | 0x6100_0001 | 0x6100_0002 | 0x6100_0010
             | 0x6fff_ff00 | 0x6fff_ff01 => {
                 obligations.push(Obligation::ProgramSemantics(program));
-                if !covered(&bytes, &range) {
+                if !covers(&bytes, &range) {
                     obligations.push(Obligation::MemoryOutsideLoads(program));
                 }
             }

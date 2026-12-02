@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::dynamic_checks::{hash_words_valid, sort_disjoint_words, walk_records};
 
 pub const MAX_MODULES: usize = 64;
 const MAX_DYNAMIC: usize = 64;
@@ -87,33 +88,18 @@ pub(super) fn parse<'a>(image: &Image<'a>, program: &[u8], bias: u64) -> Result<
         return Err(Error::InvalidDynamic);
     }
     let mut tags = BTreeMap::new();
-    let mut terminated = false;
-    for record in records.as_chunks::<16>().0 {
-        let tag = u64_at(record, 0)?;
-        let value = u64_at(record, 8)?;
-        if terminated {
-            if tag != 0 || value != 0 {
-                return Err(Error::InvalidDynamic);
-            }
-            continue;
-        }
+    walk_records(records, Error::InvalidDynamic, |tag, value| {
         if tag == 0 {
-            if value != 0 {
-                return Err(Error::InvalidDynamic);
-            }
-            terminated = true;
-        } else {
-            if !matches!(tag, 4..=11) {
-                return Err(Error::UnsupportedDynamic);
-            }
-            if tags.insert(tag, value).is_some() {
-                return Err(Error::InvalidDynamic);
-            }
+            return Ok(());
         }
-    }
-    if !terminated {
-        return Err(Error::InvalidDynamic);
-    }
+        if !matches!(tag, 4..=11) {
+            return Err(Error::UnsupportedDynamic);
+        }
+        if tags.insert(tag, value).is_some() {
+            return Err(Error::InvalidDynamic);
+        }
+        Ok(())
+    })?;
     let mut link = Link::empty(bias);
     let symbol_tags = [4, 5, 6, 10, 11];
     if symbol_tags.iter().any(|tag| tags.contains_key(tag)) {
@@ -140,10 +126,8 @@ pub(super) fn parse<'a>(image: &Image<'a>, program: &[u8], bias: u64) -> Result<
         let hash = view(image, bias, tags[&4], ((2 + buckets + count) * 4) as u64)?;
         // The guest hash chains are never traversed. We only use nchain as the
         // symbol count and build our own ordered index of bounded names.
-        for word in hash[8..].as_chunks::<4>().0 {
-            if u32::from_le_bytes(*word) as usize >= count {
-                return Err(Error::InvalidSymbol);
-            }
+        if !hash_words_valid(&hash[8..], count as u64) {
+            return Err(Error::InvalidSymbol);
         }
         let symbols = view(image, bias, tags[&6], (count * 24) as u64)?;
         if symbols[..24].iter().any(|byte| *byte != 0) {
@@ -237,12 +221,7 @@ pub(super) fn parse<'a>(image: &Image<'a>, program: &[u8], bias: u64) -> Result<
                 });
             }
         }
-        link.relocations.sort_unstable_by_key(|r| r.target.0);
-        if link
-            .relocations
-            .windows(2)
-            .any(|pair| pair[0].target.0 + 8 > pair[1].target.0)
-        {
+        if !sort_disjoint_words(&mut link.relocations, |r| r.target.0) {
             return Err(Error::InvalidRelocation);
         }
     }

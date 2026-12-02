@@ -270,6 +270,20 @@ fn dynamic_tags_are_bounded_terminated_and_not_guessed() {
     let mut f = Fixture::new(4, 1);
     put64(&mut f.bytes, DYN + 29 * 16 + 8, 1);
     assert_eq!(f.inspect().unwrap_err(), Error::Dynamic);
+    // Records after DT_NULL are uncounted zero padding; any nonzero word rejects.
+    for (offset, word, expected) in [
+        (0, 0, Ok(30)),
+        (0, 5, Err(Error::Dynamic)),
+        (8, 1, Err(Error::Dynamic)),
+    ] {
+        let mut f = Fixture::new(4, 1);
+        let len = super::get64(&f.bytes, ph(1) + 32);
+        assert_eq!(len, 30 * 16);
+        put64(&mut f.bytes, ph(1) + 32, len + 16);
+        put64(&mut f.bytes, ph(1) + 40, len + 16);
+        put64(&mut f.bytes, DYN + len as usize + offset, word);
+        assert_eq!(f.inspect().map(|m| m.dynamic_records()), expected);
+    }
     let mut f = Fixture::new(4, 1);
     put64(
         &mut f.bytes,

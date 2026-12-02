@@ -229,32 +229,26 @@ impl<'a> Container<'a> {
             let at = elf + phoff as usize + i * 56;
             let kind = u32_at(bytes, at)?;
             // PT_NULL's remaining fields have no defined meaning.
-            let file = if kind == 0 {
-                0..0
+            programs.push(if kind == 0 {
+                Program {
+                    kind,
+                    file: 0..0,
+                    flags: 0,
+                    address: 0,
+                    memory_bytes: 0,
+                    alignment: 0,
+                }
             } else {
                 let start = u64_at(bytes, at + 8)?;
                 let size = u64_at(bytes, at + 32)?;
-                start..start.checked_add(size).ok_or(Error::Overflow)?
-            };
-            programs.push(Program {
-                kind,
-                file,
-                flags: if kind == 0 { 0 } else { u32_at(bytes, at + 4)? },
-                address: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 16)?
-                },
-                memory_bytes: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 40)?
-                },
-                alignment: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 48)?
-                },
+                Program {
+                    kind,
+                    file: start..start.checked_add(size).ok_or(Error::Overflow)?,
+                    flags: u32_at(bytes, at + 4)?,
+                    address: u64_at(bytes, at + 16)?,
+                    memory_bytes: u64_at(bytes, at + 40)?,
+                    alignment: u64_at(bytes, at + 48)?,
+                }
             });
         }
         Ok(Self {
