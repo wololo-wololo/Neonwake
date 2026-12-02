@@ -328,6 +328,29 @@ pub mod asm {
 
     pub const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// `exp target, v[src0..]` with component mask `enable`.
+    pub const fn exp(target: u32, enable: u32, src: [u32; 4], done: bool, vm: bool) -> [u32; 2] {
+        [
+            (0x3E << 26)
+                | ((vm as u32) << 12)
+                | ((done as u32) << 11)
+                | ((target & 0x3F) << 4)
+                | (enable & 0xF),
+            src[0] | (src[1] << 8) | (src[2] << 16) | (src[3] << 24),
+        ]
+    }
+
+    /// `v_interp_mov_f32 vdst, p, attr.chan`: `p` 0 is P10, 1 is P20 and
+    /// 2 is P0.
+    pub const fn v_interp_mov(vdst: u32, p: u32, attr: u32, chan: u32) -> u32 {
+        (0x32 << 26)
+            | ((vdst & 0xFF) << 18)
+            | (2 << 16)
+            | ((attr & 0x3F) << 10)
+            | ((chan & 3) << 8)
+            | p
+    }
+
     /// s_branch / s_cbranch_*: `op` SOPP opcode, `delta` dwords from the next
     /// instruction.
     pub const fn branch(op: u32, delta: i32) -> u32 {
@@ -440,20 +463,7 @@ impl ComputeRun {
 
     /// Compile (`optimize` selects the optimization pipeline).
     pub fn compile(&self, optimize: bool) -> Result<Function, String> {
-        let bytes: Vec<u8> = self.code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let program = decode_blob(&bytes, self.code_address).map_err(|e| format!("decode: {e}"))?;
-        let addr = self.code_address;
-        let code = self.code.clone();
-        let reader = move |a: u64| -> Option<u32> {
-            let off = a.checked_sub(addr)?;
-            if off % 4 != 0 {
-                return None;
-            }
-            code.get((off / 4) as usize).copied()
-        };
-        let c = compile(&program, &self.options(optimize), Some(&reader))
-            .map_err(|e| format!("compile: {e}"))?;
-        Ok(c.function)
+        compile_code(&self.code, self.code_address, &self.options(optimize))
     }
 
     fn machine(&self) -> Machine<'static> {
@@ -562,6 +572,54 @@ impl ComputeRun {
         }
         Ok(opt)
     }
+}
+
+/// Translates `code`, mapped at `address`, with `options`.
+pub fn compile_code(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<Function, String> {
+    translate_code(code, address, options).map(|(function, _)| function)
+}
+
+/// [`compile_code`], and the resource plan of the program for its stage,
+/// with no user data.
+pub fn compile_planned(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<(Function, crate::resources::ShaderResourcePlan), String> {
+    use crate::resources::{ShaderResourcePlan, ShaderStage};
+    let (function, program) = translate_code(code, address, options)?;
+    let stage = match options.stage {
+        Stage::Vertex => ShaderStage::Vertex,
+        Stage::Pixel => ShaderStage::Pixel,
+        _ => ShaderStage::Compute,
+    };
+    let plan = ShaderResourcePlan::extract(program, stage, 0, 0, 0, None, options.wave_size)
+        .map_err(|e| format!("plan: {e:?}"))?;
+    Ok((function, plan))
+}
+
+/// Decodes and translates `code`: the function and the decoded program.
+fn translate_code(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<(Function, crate::ir_types::Program), String> {
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = decode_blob(&bytes, address).map_err(|e| format!("decode: {e}"))?;
+    let code = code.to_vec();
+    let reader = move |a: u64| -> Option<u32> {
+        let off = a.checked_sub(address)?;
+        if off % 4 != 0 {
+            return None;
+        }
+        code.get((off / 4) as usize).copied()
+    };
+    let c = compile(&program, options, Some(&reader)).map_err(|e| format!("compile: {e}"))?;
+    Ok((c.function, program))
 }
 
 /// The execution test layout: s[0:3] = input V#, s[4:7] =
@@ -2075,5 +2133,229 @@ pub mod float_programs {
             out.push((name, program(&body)));
         }
         out
+    }
+}
+
+/// A guest vertex and pixel program pair drawing one triangle. The vertex
+/// program picks each vertex's clip position and attribute 0 by its index;
+/// the pixel program reads attribute 0's P0, P10 and P20 with
+/// `v_interp_mov_f32`, interpolates channel x with the perspective and
+/// channel y with the linear barycentrics (one rounding per multiply and
+/// add, the fused `v_interp_p1/p2` aside), exports its first target again
+/// with EXEC narrowed to the pixels whose perspective j is below
+/// [`NARROW_J`], and keeps only the pixels whose perspective i is below
+/// [`KILL_I`].
+pub mod graphics_programs {
+    use super::asm::*;
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, InterpParam, Stage, SystemValue};
+    use crate::translate::{InputValue, TranslateOptions};
+
+    pub const CODE_ADDRESS: u64 = 0x10_0000_0000;
+
+    /// Clip-space positions, with different w so that the perspective and
+    /// linear barycentrics differ.
+    pub const POSITIONS: [[f32; 4]; 3] = [
+        [-0.75, -0.8, 0.25, 1.0],
+        [1.7, -1.0, 0.5, 2.0],
+        [-0.45, 1.35, 0.6, 1.5],
+    ];
+
+    /// Attribute 0 of each vertex: values whose differences round, a
+    /// denormal and a large magnitude.
+    pub const PARAMS: [[f32; 4]; 3] = [
+        [1.0, 0.1, 1.0e-38, -3.5],
+        [1000.5, 0.2, 3.0e-38, 7.25],
+        [-7.25, 0.3, -2.0e-38, 1.0e20],
+    ];
+
+    /// Pixels whose perspective i is not below this are killed.
+    pub const KILL_I: f32 = 0.6;
+
+    /// Pixels whose perspective j is below this export target 0 twice.
+    pub const NARROW_J: f32 = 0.3;
+
+    /// The color targets the pixel program exports: (x interpolated with the
+    /// perspective barycentrics, y with the linear ones, P0.x, P20.x), or
+    /// after the second export (P10.x, P10.y, P0.z, j); the four
+    /// barycentrics (i, j, linear i, linear j); and (FragCoord x and y,
+    /// P10.z, P20.w).
+    pub const TARGETS: usize = 3;
+
+    /// Moves `values[vertex]` into `dst` by the vertex index in v0, through
+    /// v9.
+    fn pick(dst: u32, values: [u32; 3]) -> Vec<u32> {
+        let mut code = Vec::new();
+        for (vertex, value) in [(1, values[1]), (2, values[2])] {
+            code.push(vopc(0xC2, inline_u32(vertex), vgpr(0))); // v_cmp_eq_u32 vcc
+            code.extend([vop1(0x01, 9, LITERAL), value]); // v_mov_b32 v9
+            let other = if vertex == 1 { LITERAL } else { vgpr(dst) };
+            code.push(vop2(0x01, dst, other, 9)); // v_cndmask_b32
+            if vertex == 1 {
+                code.push(values[0]);
+            }
+        }
+        code
+    }
+
+    /// The vertex program: v0 is the vertex index.
+    pub fn vertex() -> Vec<u32> {
+        let mut code = Vec::new();
+        for c in 0..4 {
+            code.extend(pick(1 + c as u32, POSITIONS.map(|p| p[c].to_bits())));
+            code.extend(pick(5 + c as u32, PARAMS.map(|p| p[c].to_bits())));
+        }
+        code.extend(exp(12, 0xF, [1, 2, 3, 4], true, false)); // pos0
+        code.extend(exp(32, 0xF, [5, 6, 7, 8], false, false)); // param0
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// The pixel program for a `wave`-lane wave: v0..v3 are the perspective
+    /// and linear i and j, and v4, v5 the fragment coordinate's x and y.
+    pub fn pixel(wave: u32) -> Vec<u32> {
+        let mut code = Vec::new();
+        // (destination, P0, P10, P20, channel, i, j) per interpolated value.
+        for (dst, p0, p10, p20, chan, i, j) in [(9, 6, 7, 8, 0, 0, 1), (11, 12, 13, 14, 1, 2, 3)] {
+            code.push(v_interp_mov(p0, 2, 0, chan));
+            code.push(v_interp_mov(p10, 0, 0, chan));
+            code.push(v_interp_mov(p20, 1, 0, chan));
+            code.push(vop2(0x08, dst, vgpr(i), p10)); // v_mul_f32
+            code.push(vop2(0x03, dst, vgpr(dst), p0)); // v_add_f32
+            code.push(vop2(0x08, 10, vgpr(j), p20)); // v_mul_f32 v10
+            code.push(vop2(0x03, dst, vgpr(dst), 10)); // v_add_f32
+        }
+        // P0.z, P10.z and P20.w, which hold a denormal and a large value.
+        code.push(v_interp_mov(15, 2, 0, 2));
+        code.push(v_interp_mov(16, 0, 0, 2));
+        code.push(v_interp_mov(17, 1, 0, 3));
+        code.extend(exp(0, 0xF, [9, 11, 6, 8], false, false));
+        code.extend(exp(1, 0xF, [0, 1, 2, 3], false, false));
+        // s_mov_b32/b64 s0, exec; v_cmpx_gt_f32 exec, NARROW_J, v1; exp
+        // mrt0; s_mov exec, s0.
+        let mov = if wave == 32 { 0x03 } else { 0x04 };
+        code.push(sop1(mov, 0, EXEC_LO));
+        code.extend([vopc(0x14, LITERAL, 1), NARROW_J.to_bits()]);
+        code.extend(exp(0, 0xF, [7, 13, 15, 1], false, false));
+        code.push(sop1(mov, EXEC_LO, 0));
+        // v_cmpx_gt_f32 exec, KILL_I, v0: keeps i < KILL_I.
+        code.extend([vopc(0x14, LITERAL, 0), KILL_I.to_bits()]);
+        code.extend(exp(2, 0xF, [4, 5, 16, 17], true, true));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// A pixel lane's launch values: perspective i and j, linear i and j,
+    /// and the fragment coordinate's x and y, as f32 bits.
+    pub type PixelLaunch = [u32; 6];
+
+    fn options(wave: u32, stage: Stage) -> TranslateOptions {
+        let mut o = TranslateOptions::with_user_data(wave, stage, 0);
+        o.vgprs = if stage == Stage::Vertex {
+            vec![(0, InputValue::System(SystemValue::VertexIndex))]
+        } else {
+            (0..4u8)
+                .map(|n| {
+                    (
+                        u16::from(n),
+                        InputValue::System(SystemValue::Barycentric(n)),
+                    )
+                })
+                .chain((0..2u8).map(|c| {
+                    (
+                        4 + u16::from(c),
+                        InputValue::System(SystemValue::FragCoord(c)),
+                    )
+                }))
+                .collect()
+        };
+        o.strict_mode_writes = true;
+        o
+    }
+
+    /// The vertex (`stage` Vertex) or pixel program.
+    pub fn code(wave: u32, stage: Stage) -> Vec<u32> {
+        if stage == Stage::Vertex {
+            vertex()
+        } else {
+            pixel(wave)
+        }
+    }
+
+    /// Translates the vertex (`stage` Vertex) or pixel program.
+    pub fn compile(wave: u32, stage: Stage) -> Result<Function, String> {
+        compile_code(&code(wave, stage), CODE_ADDRESS, &options(wave, stage))
+    }
+
+    /// The vertex (`stage` Vertex) or pixel program's module.
+    pub fn module(wave: u32, stage: Stage) -> Result<crate::spirv::Module, String> {
+        let (function, plan) =
+            compile_planned(&code(wave, stage), CODE_ADDRESS, &options(wave, stage))?;
+        let emit = if stage == Stage::Vertex {
+            crate::spirv::emit_vertex
+        } else {
+            crate::spirv::emit_pixel
+        };
+        emit(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// What lane `lane` of a pixel run writes to each target: the last export
+    /// to it with the lane's EXEC set, if any, and none at all unless its last
+    /// `done` export had EXEC set.
+    pub fn written(exports: &[ExportRecord], lane: usize) -> [Option<[u32; 4]>; TARGETS] {
+        let alive = exports
+            .iter()
+            .rev()
+            .find(|e| e.attr.done)
+            .is_some_and(|e| e.lanes[lane].1);
+        std::array::from_fn(|t| {
+            exports
+                .iter()
+                .rev()
+                .filter(|e| alive && usize::from(e.attr.target) == t)
+                .find_map(|e| e.lanes[lane].1.then_some(e.lanes[lane].0))
+        })
+    }
+
+    /// Runs the vertex program on vertices 0, 1 and 2: its exports.
+    pub fn run_vertex(f: &Function) -> Result<Vec<ExportRecord>, String> {
+        let mut m = Machine::new(f.wave_size, 3);
+        m.system.insert(SystemValue::VertexIndex, vec![0, 1, 2]);
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
+    }
+
+    /// Runs the pixel program on `lanes` (at most a wave), interpolating from
+    /// the three vertices' attribute 0 words `params`: its exports.
+    pub fn run_pixel(
+        f: &Function,
+        params: [[u32; 4]; 3],
+        lanes: &[PixelLaunch],
+    ) -> Result<Vec<ExportRecord>, String> {
+        let mut m = Machine::new(f.wave_size, lanes.len() as u32);
+        let values: [SystemValue; 6] = [
+            SystemValue::Barycentric(0),
+            SystemValue::Barycentric(1),
+            SystemValue::Barycentric(2),
+            SystemValue::Barycentric(3),
+            SystemValue::FragCoord(0),
+            SystemValue::FragCoord(1),
+        ];
+        for (k, value) in values.into_iter().enumerate() {
+            m.system.insert(value, lanes.iter().map(|l| l[k]).collect());
+        }
+        m.interp = Some(Box::new(move |attr, chan, param, _lane| {
+            let at = |v: usize| f32::from_bits(params[v][usize::from(chan)]);
+            assert_eq!(attr, 0, "the program reads attribute 0 only");
+            match param {
+                InterpParam::P0 => at(0),
+                InterpParam::P10 => at(1) - at(0),
+                InterpParam::P20 => at(2) - at(0),
+                _ => unreachable!("the program reads f32 parameters only"),
+            }
+        }));
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
     }
 }

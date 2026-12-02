@@ -8,13 +8,14 @@ use nw_shader::{
     interp::Machine,
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Error, Module},
-    ssa::{Function, Op, Type},
+    ssa::{Function, Op, Stage, Type},
     testing::{
         INPUT_BASE, IoTest, OUTPUT_BASE,
         asm::*,
-        float_programs,
+        compile_planned, float_programs, graphics_programs,
         int_programs::{self, IntProgram},
     },
+    translate::TranslateOptions,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -714,5 +715,153 @@ fn wide_lds_atomics_are_rejected() {
             matches!(lower(&code, 32, 256), Err(Error::Unsupported { .. })),
             "opcode {op:#x}"
         );
+    }
+}
+
+/// `code` translated for `stage` (no launch values) and its resource plan.
+fn compile_stage(code: &[u32], wave: u32, stage: Stage) -> (Function, ShaderResourcePlan) {
+    let options = TranslateOptions::with_user_data(wave, stage, 0);
+    compile_planned(code, graphics_programs::CODE_ADDRESS, &options).unwrap()
+}
+
+#[test]
+fn graphics_programs_lower_with_their_interfaces() {
+    for wave in [32, 64] {
+        let vertex = graphics_programs::module(wave, Stage::Vertex).unwrap();
+        let i = vertex.interface();
+        assert_eq!((i.stage, i.params, i.targets), (Stage::Vertex, 1, 0));
+        assert!(!i.barycentric);
+        assert_eq!(i.descriptor_set(), 0);
+        let pixel = graphics_programs::module(wave, Stage::Pixel).unwrap();
+        let i = pixel.interface();
+        assert_eq!((i.stage, i.params, i.targets), (Stage::Pixel, 1, 0b111));
+        assert!(i.barycentric);
+        assert_eq!(i.descriptor_set(), 1);
+        // The interpreter runs both: the vertices get their positions.
+        let f = graphics_programs::compile(wave, Stage::Vertex).unwrap();
+        let exports = graphics_programs::run_vertex(&f).unwrap();
+        assert_eq!(exports.len(), 2);
+        for (v, &(words, exec)) in exports[0].lanes.iter().enumerate() {
+            assert!(exec);
+            assert_eq!(words, graphics_programs::POSITIONS[v].map(f32::to_bits));
+        }
+        for (v, &(words, _)) in exports[1].lanes.iter().enumerate() {
+            assert_eq!(words, graphics_programs::PARAMS[v].map(f32::to_bits));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn graphics_programs_validate() {
+    for wave in [32, 64] {
+        for stage in [Stage::Vertex, Stage::Pixel] {
+            validate(
+                &format!("{stage:?}-wave{wave}"),
+                &graphics_programs::module(wave, stage).unwrap(),
+            );
+        }
+    }
+}
+
+/// Each stage rejects what another stage owns, and exports it can't lower.
+#[test]
+fn stages_reject_operations_of_other_stages() {
+    let exp_to = |target, compressed: bool| {
+        let mut word = exp(target, 0xF, [0, 0, 0, 0], true, true);
+        word[0] |= u32::from(compressed) << 10;
+        let mut code = word.to_vec();
+        code.push(S_ENDPGM);
+        code
+    };
+    let unsupported = |code: &[u32], stage| {
+        let (function, plan) = compile_stage(code, 32, stage);
+        let result = match stage {
+            Stage::Vertex => spirv::emit_vertex(&function, &plan),
+            Stage::Pixel => spirv::emit_pixel(&function, &plan),
+            _ => spirv::emit_compute(&function, &plan, [32, 1, 1], 0),
+        };
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{stage:?}: {result:?}"
+        );
+    };
+    // A color export in a vertex module, a param export in a pixel module,
+    // an export in a compute module, and depth or compressed exports.
+    unsupported(&exp_to(0, false), Stage::Vertex);
+    unsupported(&exp_to(32, false), Stage::Pixel);
+    unsupported(&exp_to(12, false), Stage::Compute);
+    unsupported(&exp_to(8, false), Stage::Pixel);
+    unsupported(&exp_to(0, true), Stage::Pixel);
+    // A partly enabled export: exp pos0 v0, v0, v0 (w left undefined).
+    let mut partial = exp(12, 0x7, [0, 0, 0, 0], true, false).to_vec();
+    partial.push(S_ENDPGM);
+    unsupported(&partial, Stage::Vertex);
+    // Attribute 40, past the vertex module's param locations.
+    let mut far = vec![v_interp_mov(1, 2, 40, 0)];
+    far.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
+    far.push(S_ENDPGM);
+    unsupported(&far, Stage::Pixel);
+    // LDS in a pixel module: ds_read_b32 v1, v0, exported.
+    let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
+    code.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
+    code.push(S_ENDPGM);
+    unsupported(&code, Stage::Pixel);
+    // A compute module from a vertex function, and the reverse.
+    let (function, plan) = compile_stage(&graphics_programs::vertex(), 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_compute(&function, &plan, [32, 1, 1], 0),
+        Err(Error::Stage(Stage::Vertex))
+    ));
+    assert!(matches!(
+        spirv::emit_pixel(&function, &plan),
+        Err(Error::Stage(Stage::Vertex))
+    ));
+}
+
+/// The pixel program on the interpreter: what each lane writes, against values
+/// computed here from the fixture's attributes.
+#[test]
+fn graphics_pixel_program_writes_kills_and_overwrites() {
+    use graphics_programs::{KILL_I, NARROW_J, PARAMS, run_pixel, written};
+    let params = PARAMS.map(|p| p.map(f32::to_bits));
+    let p0 = |c: usize| PARAMS[0][c];
+    let p10 = |c: usize| PARAMS[1][c] - PARAMS[0][c];
+    let p20 = |c: usize| PARAMS[2][c] - PARAMS[0][c];
+    // (i, j, linear i, linear j): kept; kept with the second export; killed.
+    let lanes = [
+        [0.25f32, 0.5, 0.375, 0.25],
+        [0.25, 0.125, 0.5, 0.0625],
+        [0.75, 0.125, 0.5, 0.25],
+    ];
+    assert!(lanes[1][1] < NARROW_J && lanes[0][1] >= NARROW_J && lanes[2][0] >= KILL_I);
+    let launch: Vec<_> = lanes
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let [i, j, li, lj] = l.map(f32::to_bits);
+            [i, j, li, lj, (k as f32 + 0.5).to_bits(), 0.5f32.to_bits()]
+        })
+        .collect();
+    for wave in [32, 64] {
+        let f = graphics_programs::compile(wave, Stage::Pixel).unwrap();
+        let exports = run_pixel(&f, params, &launch).unwrap();
+        for (k, &[i, j, li, lj]) in lanes.iter().enumerate() {
+            let got = written(&exports, k);
+            if k == 2 {
+                assert_eq!(got, [None; 3], "a killed pixel writes nothing");
+                continue;
+            }
+            let x = i * p10(0) + p0(0) + j * p20(0);
+            let y = li * p10(1) + p0(1) + lj * p20(1);
+            let first = if k == 1 {
+                [p10(0), p10(1), p0(2), j]
+            } else {
+                [x, y, p0(0), p20(0)]
+            };
+            let fragment = [k as f32 + 0.5, 0.5, p10(2), p20(3)];
+            let expected = [first, [i, j, li, lj], fragment].map(|t| Some(t.map(f32::to_bits)));
+            assert_eq!(got, expected, "wave{wave} lane {k}");
+        }
     }
 }
