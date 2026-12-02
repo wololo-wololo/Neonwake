@@ -48,7 +48,11 @@ FS/GS registers. Other segment forms and native console TLS models reject.
 All entry and callback calls use the same validated code. Imports have explicit
 guest address tokens resolved by the loader, with no host pointers in guest data.
 TLS has independent canonical backing per worker, initialized from a template and
-zero-filled; workers share the program memory. Cancellation is cooperative at
+zero-filled; workers share the program memory. Each worker slot gets one page in a
+64-page window of guest range [0x60000000, 0x70000000). A run maps it in the first
+window that no other mapping overlaps, starting from the runtime's last window, so
+runtimes sharing one Memory do not collide. That costs O(log H) when the last window
+is free and at most 1,024 map attempts otherwise. Cancellation is cooperative at
 imports and enforced by a parent process deadline as a final bound. Kill is followed
 by wait; no forced thread termination inside a live runtime.
 

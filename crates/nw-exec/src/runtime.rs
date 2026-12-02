@@ -9,6 +9,12 @@ use std::{
     },
 };
 
+/// Per-worker TLS pages live in windows of 64 pages, one per worker slot, in
+/// the guest range [TLS_BASE, SERVICE). Several runtimes can share a Memory.
+const TLS_BASE: u64 = 0x60000000;
+const TLS_WINDOW_BYTES: u64 = 64 * 4096;
+const TLS_WINDOWS: u64 = (crate::SERVICE.0 - TLS_BASE) / TLS_WINDOW_BYTES;
+
 pub struct Runtime {
     // Safety invariant: each `Code` holds a `Translation` from `audit` with
     // every import slot patched to `nw_exec_service` and every TLS slot to
@@ -20,6 +26,8 @@ pub struct Runtime {
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
     slots: AtomicU64,
+    /// The TLS window that last mapped; a hint, not a reservation.
+    tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
 }
 struct State {
@@ -57,6 +65,7 @@ impl Runtime {
             callbacks,
             plan,
             slots: AtomicU64::new(0),
+            tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -134,13 +143,34 @@ impl Runtime {
         let _slot = Slot(&self.slots, slot);
         let memory = &self.plan.memory;
         let backing = memory.allocate(64)?;
-        let tls = GuestVa(0x60000000 + u64::from(slot) * 4096);
-        let mapping = match memory.map(ByteRange::new(tls, 64)?, backing, 0, Protection::ReadWrite)
-        {
-            Ok(mapping) => mapping,
+        // Map this slot's page in the first TLS window, starting from the last
+        // one that worked, that no other mapping of this Memory overlaps.
+        // Memory::map checks overlap atomically, so it is the allocator.
+        let first = self.tls_window.load(Ordering::Relaxed);
+        let mut mapped = Err(Error::Memory(nw_memory::Error::Overlap));
+        for step in 0..TLS_WINDOWS {
+            let window = (first + step) % TLS_WINDOWS;
+            let tls = GuestVa(TLS_BASE + window * TLS_WINDOW_BYTES + u64::from(slot) * 4096);
+            match ByteRange::new(tls, 64)
+                .and_then(|range| memory.map(range, backing, 0, Protection::ReadWrite))
+            {
+                Ok(mapping) => {
+                    self.tls_window.store(window, Ordering::Relaxed);
+                    mapped = Ok((tls, mapping));
+                    break;
+                }
+                Err(nw_memory::Error::Overlap) => {}
+                Err(error) => {
+                    mapped = Err(error.into());
+                    break;
+                }
+            }
+        }
+        let (tls, mapping) = match mapped {
+            Ok(mapped) => mapped,
             Err(error) => {
                 memory.free(backing)?;
-                return Err(error.into());
+                return Err(error);
             }
         };
         let result = (|| {

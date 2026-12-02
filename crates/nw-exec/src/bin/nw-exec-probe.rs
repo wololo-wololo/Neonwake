@@ -106,6 +106,36 @@ fn worker() -> Result<(), nw_exec::Error> {
             Err(Error::Host)
         }
     };
+    // Two runtimes over one Memory: while the first holds TLS slot 0, the
+    // second's slot 0 must map elsewhere and still see its own template.
+    let second = Runtime::new(audit(&program, &declarations)?)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let held = {
+            let cancel = cancel.clone();
+            let runtime = &runtime;
+            let entry = declarations[0].address;
+            scope.spawn(move || runtime.run(entry, [6, 0, 0, 0, 0, 0], &[], cancel))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runtime.import_calls() == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let entered = runtime.import_calls() != 0;
+        let other = second.run(
+            declarations[6].address,
+            [0; 6],
+            &7u64.to_le_bytes(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        cancel.store(true, Ordering::Release);
+        let held = held.join().map_err(|_| Error::Thread)?;
+        if !entered || other != Ok(7) || held != Err(Error::Cancelled) {
+            return Err(Error::Host);
+        }
+        Ok(())
+    })?;
+    second.close()?;
     runtime.check_host_preservation(declarations[3].address)?;
     // A failed service is reported even though the guest still returns 42.
     if runtime.check_host_preservation(declarations[12].address) != Err(Error::MissingImport) {
