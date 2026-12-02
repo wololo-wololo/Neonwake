@@ -55,9 +55,9 @@ indirect transfers, which stay rejected:
 
 | Stop point | Mechanism |
 | --- | --- |
-| Backward branches (implemented for one form) | An inserted safepoint poll before the branch: an inline test of the coordinator's stop flag, then `Participant::safepoint` only when a stop is requested |
+| Backward branches (implemented for one form) | An inserted safepoint poll before the branch: a flag-free inline test of the run's stop flag, then `Participant::safepoint` only when a stop is requested |
 | Indirect transfers (call/jmp through register or memory, RET to a non-local target) | Dispatch through the validated derived-code table, which polls first |
-| Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call |
+| Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call. Native fixture imports are still host calls and are followed by a poll |
 | Callback entry | Admission check (`Coordinator::enter`); rejected while a service runs |
 
 Every admitted backward branch is polled, and code between polls is
@@ -258,40 +258,76 @@ itself or before the function, unconditional `JMP` back-edges, `LOOP`/`JRCXZ`,
 indirect branches and `DEC` of RSP or a nonvolatile register. A target that is
 not an instruction start is `Range`; one at another stack depth is `Stack`.
 
-Before each admitted branch the translation inserts a poll:
+Before each admitted branch, and after each import call, the translation
+inserts a poll. Its stack argument (entry RSP + 8, the seventh `Entry`
+argument) is the address of the run's poll cell, a word holding the address
+of the flag to test: the run's cancellation flag, or the coordinator's stop
+flag for `Runtime::run_participant`.
 
-1. Fast path: save flags and R11, load the stop flag's address from the
-   entry's seventh (stack) argument, compare the flag byte with zero, restore
-   R11 and flags, then branch. No call, lock or atomic read-modify-write.
-2. Slow path, when the flag is set: call `nw_exec_poll` on an aligned stack.
-   It saves every volatile integer register and the full FXSAVE state (the
-   same macros as the TLS helper), then calls `nw_exec_safepoint`, which
-   catches panics and asks the run's stop source:
-   - a plain `Runtime::run`: its cancellation flag (stop: `Cancelled`);
-   - `Runtime::run_participant`: the coordinator's stop flag, then
-     `Participant::safepoint`, which acknowledges and parks until `resume`,
-     or returns `Cancelled` or `Closed`.
-3. On an error the runtime records it as the run's sticky error, and the
-   translation returns from the guest frame at once with RSP restored. No
-   further guest instruction of that frame runs, and nothing unwinds through
-   guest frames. Later polls (for example in a caller after a callback)
-   see the sticky error and leave too.
+1. Back-edge fast path, flag-free (6 instructions, then the branch):
+   `mov r11, rcx; mov rcx, [rsp+136+depth]; mov rcx, [rcx];
+   movzx ecx, byte [rcx]; jrcxz fast; ...; fast: mov rcx, r11; jcc target`.
+   No flag save, call, lock or atomic read-modify-write. R11 is the scratch
+   register: no admitted encoding reads or writes it, so it is never guest
+   visible (the import and TLS sequences already use it).
+2. Back-edge slow path, when the flag is set: restore RCX, `pushfq`, align
+   the stack (at depth 8) and call `nw_exec_poll`. It saves every volatile
+   integer register and the full FXSAVE state (the same macros as the TLS
+   helper), then calls `nw_exec_safepoint`, which catches panics and asks the
+   run's stop source: the cancellation flag (stop: `Cancelled`), or
+   `Participant::safepoint`, which acknowledges and parks until `resume`, or
+   returns `Cancelled` or `Closed`. Then `popfq` and the branch.
+3. Import poll: after the call returns, `mov r11, [rsp+144]; mov r11, [r11];
+   cmp byte [r11], 0` and the same slow path without the flag save (RCX,
+   R11 and the flags are dead after a SysV call; RAX, the result, is kept).
+   Imports are therefore also safepoints.
+4. Any sticky error (a stop error from a poll, a failed or panicking import,
+   a TLS helper failure) is recorded once and re-points the run's poll cell
+   at an always-set flag. The poll that sees it returns from the guest frame
+   at once with RSP restored (`xor eax, eax; ret`): after an import that is
+   the next instruction, otherwise the next back-edge. No guest instruction
+   of that frame runs after the poll, a callback's caller leaves at the poll
+   after its import, and nothing unwinds through guest frames. A TLS helper
+   failure is the one sticky error that is not followed by a poll at once:
+   that frame continues straight-line to its next poll or return.
 
 The participant is the guest thread: `run_participant` takes it by value and
-calls `exit` when the run ends (it is dropped, so lost, if the run fails before
-entering guest code). The native runtime's guest memory is not routed through
-the coordinator's port in this slice; that is next slice 3.
+it exits on every path, including a run that fails before entering guest
+code, so it is never left lost. The native runtime's guest memory is not
+routed through the coordinator's port in this slice; that is next slice 3.
 
 The only change to `coordinator.rs` is the crate-internal `Safepoint` trait
 (`stop_flag`, `safepoint`, `exit`) and its implementation for `Participant`,
 so the Windows runtime can hold any participant without being generic.
 
-Costs: the fast path is O(1), eight instructions including `PUSHFQ`/`POPFQ`.
-The slow path is O(1) plus the coordinator's `safepoint` (which parks while
-stopped). Translation stays O(B) for B input bytes: an O(B) instruction-start
-index gives each branch target in O(1), and each back-edge expands to a fixed
-65 bytes at stack depth 0 (55 at depth 8), within the existing 32 KiB
-per-function translation cap (the cap check now keeps a 128-byte margin).
+Costs: a poll's fast path is O(1); the slow path is O(1) plus the
+coordinator's `safepoint` (which parks while stopped). Translation stays O(B)
+for B input bytes: an instruction-start index of two bytes per input byte
+gives each branch target in O(1). A back-edge expands to a fixed 65 bytes at
+stack depth 0 (75 at depth 8, which aligns the stack around the call) and an
+import call to 59 bytes (13 before polls), within the existing 32 KiB
+per-function translation cap (the cap check keeps a 128-byte margin).
+
+Benchmark (`cargo test -p nw-exec --release --test process -- --ignored
+--nocapture poll_benchmark`; AMD Ryzen 7 9800X3D, Windows 11, release, best of
+several runs). The loop is `add rax, 3; dec rdi; jnz`; translated runs
+subtract a one-iteration run to remove worker setup, so the 1,000-iteration
+figure keeps some setup noise:
+
+| Iterations | No poll (inline asm) | Translated, polled (flag clear) |
+| --- | --- | --- |
+| 1,000 | 0.200 ns/iter | 0.901 ns/iter (setup noise) |
+| 1,000,000 | 0.200 ns/iter | 0.407 ns/iter |
+| 100,000,000 | 0.209 ns/iter | 0.414 ns/iter |
+
+The first version saved the flags with `PUSHFQ`/`POPFQ` on every back-edge
+and cost about 3.6 ns/iter on the same loop (review measurement). Reading the
+flag through the poll cell, rather than directly, measured no difference
+(0.392 against 0.392 ns/iter at 10^6 in a standalone harness). A loop that
+also makes a translated TLS load costs about 258 ns/iter (1,000 to 10^6
+iterations), dominated by the checked service call; that sequence still saves
+the flags with `PUSHFQ`/`POPFQ` (a few ns, about 1%), and moving them into the
+helper would run the same instructions, so it is unchanged.
 
 Evidence (Windows x64, `nw-exec-probe loops 100` under the process supervisor,
 test `polled_loops_stop_at_safepoints_without_imports_repeat_100_times`; each
@@ -304,7 +340,10 @@ round runs every case below):
 | An entered loop (seen through an import before the loop) is cancelled, at depth 0 and 8 | `Cancelled`, exactly one slow poll |
 | A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed | Exactly one slow poll per stop; `Cancelled` |
 | Cancel while running; close while parked | `Cancelled`; `Closed` |
-| Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 82/937/7,321 at depth 8) | `cargo test -p nw-exec --test audit` |
+| An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
+| A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
+| A loop in a callback is parked, then cancelled | Both frames leave: `Cancelled`, the outer frame's second import never runs, exactly two slow polls |
+| Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 102/1,257/9,881 at depth 8) | `cargo test -p nw-exec --test audit` |
 
 ## Next slices
 
@@ -330,11 +369,10 @@ Known limits of this slice, to resolve in those slices:
   other participants can run while the waiter holds no memory access.
 - `Request` carries only the six argument registers. #67 needs the import
   identity and a typed reply (value, block, spawn, callback).
-- Native polls: a failed fixture import makes its error sticky but sets no
-  stop flag, so a polled loop after it runs to its own exit (or a stop) before
-  the run reports the error. Poll throughput is not measured; only counts are.
-  One participant serves one run (its callbacks included); a guest thread
-  that makes several runs needs several participants for now.
+- Native polls: one participant serves one run (its callbacks included); a
+  guest thread that makes several runs needs several participants for now.
+  A TLS helper failure leaves its frame at the next poll or return, not at
+  once. The benchmark covers one machine and one loop shape.
 - Every import stops all participants, O(P + B) per call. Services that touch
   no guest memory (clock reads) are a candidate fast path, only with a joint
   ownership decision and after correctness is shown.
