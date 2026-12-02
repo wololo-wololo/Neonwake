@@ -16,7 +16,8 @@ section is current:
 - Host views map only their aligned window. The table below compares the results.
 - Each blocked kernel thread has its own wake-up. Worker exit no longer checks every
   mutex, and each check during shutdown no longer goes through every worker.
-- Exact reads can run at the same time. Workers can start other workers. Dropping the
+- Exact reads of a backing can overlap, and so can their byte copies. At first, only
+  their reservations could. Workers can start other workers. Dropping the
   kernel keeps finished results joinable until every worker has exited. A panic payload
   whose own drop panics can't prevent an exit from being recorded.
 - nw-host's platform calls are now `unsafe`, with documented preconditions. A failed

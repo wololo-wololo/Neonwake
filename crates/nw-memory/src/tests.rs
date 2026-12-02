@@ -35,6 +35,18 @@ fn host_failures_restore_capacity_mapping_reservations_and_permissions() {
     }
 }
 
+/// Returns the locked state once `count` threads are waiting for a lease.
+fn wait_for_waiters(backing: &Backing, count: usize) -> std::sync::MutexGuard<'_, Access> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut a = backing.access.lock().unwrap();
+    while a.waiting_readers + a.waiting_writers != count {
+        let left = deadline.checked_duration_since(Instant::now());
+        let left = left.expect("waiter missing");
+        a = backing.registered.wait_timeout(a, left).unwrap().0;
+    }
+    a
+}
+
 #[test]
 fn shutdown_cannot_lose_wakeup_between_predicate_and_wait() {
     let m = Memory::new(8);
@@ -47,22 +59,7 @@ fn shutdown_cannot_lose_wakeup_between_predicate_and_wait() {
     let worker = std::thread::spawn(move || {
         tx.send(other.lease(view).err()).unwrap();
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut a = entry.backing.access.lock().unwrap();
-    while a.waiters == 0 {
-        a = entry
-            .backing
-            .registered
-            .wait_timeout(
-                a,
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .expect("waiter missing"),
-            )
-            .unwrap()
-            .0;
-    }
-    drop(a);
+    drop(wait_for_waiters(&entry.backing, 1));
     assert_eq!(m.shutdown(), Err(Error::Busy));
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -125,7 +122,7 @@ fn publication_rechecks_protection_after_a_concurrent_change() {
         std::thread::sleep(Duration::from_millis(50));
         entry
             .view
-            .lock()
+            .write()
             .unwrap()
             .protect(Protection::Read)
             .unwrap();
@@ -226,4 +223,255 @@ fn a_failed_protection_change_is_never_treated_as_accessible() {
         m.unmap(view).unwrap();
         m.shutdown().unwrap();
     }
+}
+
+#[test]
+fn a_queue_of_writers_gets_one_wake_up_per_release() {
+    let m = Memory::with_backend(8, Backend::Model);
+    let b = m.allocate(8).unwrap();
+    let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+    let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+    let held = m.lease(view).unwrap();
+    let count = 32;
+    let (done, result) = mpsc::channel();
+    for _ in 0..count {
+        let (m, done) = (m.clone(), done.clone());
+        std::thread::spawn(move || {
+            let lease = m.lease(view).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            drop(lease);
+            done.send(()).unwrap();
+        });
+    }
+    assert_eq!(wait_for_waiters(&entry.backing, count).notified, 0);
+    drop(held);
+    for _ in 0..count {
+        result.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    // Each of the count + 1 releases can wake one thread. Usually the last one
+    // has nobody left to wake, but a thread that wakes by itself can take a
+    // lease first, so that one release more has a waiter.
+    let a = entry.backing.access.lock().unwrap();
+    assert!((1..=count + 1).contains(&a.notified), "{}", a.notified);
+    // Nothing here needs to wake every thread. Counting how often threads
+    // woke would be unreliable: on Windows, they can wake by themselves
+    // thousands of times in one run.
+    assert_eq!(entry.backing.broadcasts.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn waiting_readers_join_each_other_and_then_writers_run() {
+    let m = Memory::with_backend(8, Backend::Model);
+    let b = m.allocate(8).unwrap();
+    let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+    let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+    let held = m.lease(view).unwrap();
+    let (acquired, result) = mpsc::channel();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    for _ in 0..4 {
+        let (m, acquired, barrier) = (m.clone(), acquired.clone(), barrier.clone());
+        std::thread::spawn(move || {
+            let lease = m.lease_read(view).unwrap();
+            acquired.send("reader").unwrap();
+            barrier.wait();
+            drop(lease);
+        });
+    }
+    for _ in 0..2 {
+        let (m, acquired) = (m.clone(), acquired.clone());
+        std::thread::spawn(move || {
+            let lease = m.lease(view).unwrap();
+            acquired.send("writer").unwrap();
+            drop(lease);
+        });
+    }
+    drop(wait_for_waiters(&entry.backing, 6));
+    drop(held);
+    let mut readers = 0;
+    let mut writers = 0;
+    while readers < 4 {
+        match result.recv_timeout(Duration::from_secs(10)).unwrap() {
+            "reader" => readers += 1,
+            // A writer can also wake by itself and get in first.
+            _ => writers += 1,
+        }
+    }
+    barrier.wait();
+    for _ in writers..2 {
+        let next = result.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next, Ok("writer"));
+    }
+}
+
+#[test]
+fn a_woken_thread_that_gives_up_passes_its_wake_up_on() {
+    // With `stale`, some threads' mapping goes away. Otherwise, external work
+    // starts before any woken thread can run.
+    for stale in [true, false] {
+        for read in [true, false] {
+            let m = Memory::with_backend(8, Backend::Model);
+            let b = m.allocate(8).unwrap();
+            let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+            let other = ByteRange::new(GuestVa(0x1000), 8).unwrap();
+            let other = m.map(other, b, 0, Protection::ReadWrite).unwrap();
+            let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+            std::mem::forget(m.lease(other).unwrap());
+            let (done, result) = mpsc::channel();
+            for mapping in [view, view, view, other] {
+                let (m, done) = (m.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let error = m.acquire(mapping, read, true).err();
+                    done.send((mapping, error)).unwrap();
+                });
+            }
+            let mut a = wait_for_waiters(&entry.backing, 4);
+            a.writer = false;
+            if stale {
+                entry.active.store(false, Ordering::Release);
+            } else {
+                a.external = Some(1);
+            }
+            entry.backing.wake_next(&mut a);
+            drop(a);
+            for _ in 0..4 {
+                let (mapping, error) = result.recv_timeout(Duration::from_secs(10)).unwrap();
+                let expected = match (stale, mapping == view) {
+                    (true, true) => Some(Error::StaleMapping),
+                    (true, false) => None,
+                    (false, _) => Some(Error::Busy),
+                };
+                assert_eq!(error, expected, "read: {read}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_access_never_loses_a_wake_up() {
+    let m = Memory::with_backend(8, Backend::Model);
+    let b = m.allocate(8).unwrap();
+    let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+    let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+    let (done, result) = mpsc::channel();
+    for thread in 0..12 {
+        let (m, done) = (m.clone(), done.clone());
+        std::thread::spawn(move || {
+            for round in 0..1500 {
+                // Anything here can fail with `Busy`, but must not hang.
+                match (thread + round) % 12 {
+                    0 => drop(m.protect(view, Protection::ReadWrite)),
+                    1 => drop(m.begin_publication(view, range(), 0)),
+                    2 => drop(m.try_lease(view)),
+                    3 => drop(m.read_exact(GuestVa(0), &mut [0; 8])),
+                    4..=7 => drop(m.lease_read(view)),
+                    _ => drop(m.lease(view)),
+                }
+            }
+            done.send(()).unwrap();
+        });
+    }
+    for _ in 0..12 {
+        let finished = result.recv_timeout(Duration::from_secs(60));
+        assert!(finished.is_ok(), "a thread is stuck");
+    }
+    let a = entry.backing.access.lock().unwrap();
+    assert!(!a.busy());
+    assert_eq!((a.waiting_readers, a.waiting_writers), (0, 0));
+}
+
+#[test]
+fn a_read_does_not_wait_for_another_copy_through_the_same_view() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(8, backend);
+        let b = m.allocate(8).unwrap();
+        let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+        let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+        let copying = entry.view.read().unwrap();
+        let (done, result) = mpsc::channel();
+        let other = m.clone();
+        std::thread::spawn(move || {
+            let lease = other.lease_read(view).unwrap();
+            let lease_read = lease.read(GuestVa(0), &mut [0; 8]);
+            let exact = other.read_exact(GuestVa(0), &mut [0; 8]);
+            done.send((lease_read, exact)).unwrap();
+        });
+        let finished = result.recv_timeout(Duration::from_secs(10));
+        assert_eq!(finished, Ok((Ok(()), Ok(()))));
+        drop(copying);
+    }
+}
+
+#[test]
+fn dirty_ranges_match_sorting_and_merging_them_all() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as usize % limit
+    };
+    for size in [200, 1000, 10_000] {
+        for _ in 0..100 {
+            let mut access = Access {
+                dirty: Vec::with_capacity(65),
+                ..Access::default()
+            };
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..200 {
+                let start = random(size - 1);
+                let end = start + 1 + random((size - start).min(8));
+                access.changed(start, end, size);
+
+                expected.push((start, end));
+                expected.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for &(start, end) in &expected {
+                    match merged.last_mut() {
+                        Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                        _ => merged.push((start, end)),
+                    }
+                }
+                expected = if merged.len() > 64 {
+                    vec![(0, size)]
+                } else {
+                    merged
+                };
+                assert_eq!(access.dirty, expected);
+                assert_eq!(access.dirty.capacity(), 65);
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_copies_keep_the_order_of_their_errors() {
+    let m = Memory::with_backend(64, Backend::Model);
+    let b = m.allocate(64).unwrap();
+    let at = |start, size| ByteRange::new(GuestVa(start), size).unwrap();
+    let read = |start, size: usize| m.read_exact(GuestVa(start), &mut vec![0; size]);
+    let pending = |range| {
+        let generation = MappingGeneration(fresh().unwrap());
+        let slot = Slot::Pending(Mapping { range, generation });
+        m.0.space.lock().unwrap().views.insert(range.start, slot);
+    };
+    m.map(at(0x100, 8), b, 0, Protection::ReadWrite).unwrap();
+    m.map(at(0x108, 8), b, 8, Protection::Read).unwrap();
+    m.map(at(0x118, 8), b, 16, Protection::ReadWrite).unwrap();
+    pending(at(0x120, 8));
+    pending(at(0x130, 8));
+
+    assert_eq!(read(0x104, 12), Ok(()));
+    assert_eq!(read(0xf8, 16), Err(Error::OutOfBounds));
+    assert_eq!(read(0x110, 1), Err(Error::OutOfBounds));
+    // A gap comes before the mapping after it, whatever its state.
+    assert_eq!(read(0x108, 32), Err(Error::OutOfBounds));
+    assert_eq!(read(0x118, 16), Err(Error::Busy));
+    // The last mapping before these ranges is pending, though it ends first.
+    assert_eq!(read(0x12c, 1), Err(Error::Busy));
+    assert_eq!(read(0x140, 1), Err(Error::Busy));
+    assert_eq!(
+        m.write_exact(GuestVa(0x100), &[1; 16]),
+        Err(Error::Permission)
+    );
+    assert_eq!(m.dirty_ranges(b), Ok(vec![]));
 }

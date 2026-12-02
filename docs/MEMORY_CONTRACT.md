@@ -58,12 +58,18 @@ Lock order is address-space metadata, then backing access locks in BackingId ord
 then view/storage locks. Never acquire address-space metadata while holding a
 backing/view lock. Bulk copies release address-space and backing metadata locks;
 owned leases or temporary copy reservations exclude conflicting access instead.
+Copies that only read can overlap, even through the same view. Writes, protection
+changes and native access are exclusive.
 Disjoint backings have independent storage locks. No callback, file I/O, kernel
 wait or external producer runs while memory metadata locks are held.
 
 CpuLease owns an Arc pin and may move between host threads. Read leases coexist;
 exclusive leases serialize CPU read-modify-write transactions across all aliases.
 lease/lease_read wait for conflicting CPU leases; try_lease returns Busy.
+Each release wakes at most one waiting thread. A reader that gets its lease, or a
+woken thread that gives up, passes the wake-up on. Protection changes, unmapping,
+finished publications and shutdown wake every thread. Waiting threads have no
+guaranteed order.
 External ownership and protection changes return Busy immediately. Do not retain
 a CPU lease while waiting for another operation that needs that backing. Exact
 copies never wait while owning another backing. Exact reads share a backing with

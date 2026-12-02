@@ -96,7 +96,8 @@ struct Worker {
     native: Option<thread::ThreadId>,
     join: Option<JoinHandle<()>>,
     result: Option<Result<u64, Error>>,
-    tls: BTreeMap<TlsKey, u64>,
+    /// TLS keys it has a value for. The values are in `State::keys`.
+    tls: BTreeSet<TlsKey>,
     /// Mutexes it holds, so that its exit doesn't have to check them all.
     owned: BTreeSet<MutexHandle>,
 }
@@ -111,7 +112,8 @@ struct State {
     mutexes: BTreeMap<MutexHandle, GuestMutex>,
     cancelled: BTreeMap<CancelHandle, bool>,
     workers: BTreeMap<ThreadHandle, Worker>,
-    keys: BTreeSet<TlsKey>,
+    /// Each TLS key's values, so that freeing one only visits their threads.
+    keys: BTreeMap<TlsKey, BTreeMap<ThreadHandle, u64>>,
     mounts: BTreeMap<String, BTreeMap<String, Arc<File>>>,
     files: BTreeMap<FileHandle, Arc<File>>,
 }
@@ -170,28 +172,21 @@ impl ThreadContext {
         self.services.0.state.lock().map_or(true, |s| s.closing)
     }
     pub fn tls_set(&self, key: TlsKey, value: u64) -> Result<(), Error> {
-        let mut s = lock(&self.services.0.state)?;
-        if !s.keys.contains(&key) {
-            return Err(Error::InvalidHandle);
-        }
-        s.workers
-            .get_mut(&self.id)
-            .ok_or(Error::InvalidHandle)?
-            .tls
-            .insert(key, value);
+        let mut guard = lock(&self.services.0.state)?;
+        let s = &mut *guard;
+        let values = s.keys.get_mut(&key).ok_or(Error::InvalidHandle)?;
+        let worker = s.workers.get_mut(&self.id).ok_or(Error::InvalidHandle)?;
+        worker.tls.insert(key);
+        values.insert(self.id, value);
         Ok(())
     }
     pub fn tls_get(&self, key: TlsKey) -> Result<Option<u64>, Error> {
         let s = lock(&self.services.0.state)?;
-        if !s.keys.contains(&key) {
+        let values = s.keys.get(&key).ok_or(Error::InvalidHandle)?;
+        if !s.workers.contains_key(&self.id) {
             return Err(Error::InvalidHandle);
         }
-        Ok(s.workers
-            .get(&self.id)
-            .ok_or(Error::InvalidHandle)?
-            .tls
-            .get(&key)
-            .copied())
+        Ok(values.get(&self.id).copied())
     }
     pub fn mutex_lock(
         &self,
@@ -225,7 +220,7 @@ impl Kernel {
                     mutexes: BTreeMap::new(),
                     cancelled: BTreeMap::new(),
                     workers: BTreeMap::new(),
-                    keys: BTreeSet::new(),
+                    keys: BTreeMap::new(),
                     mounts: BTreeMap::new(),
                     files: BTreeMap::new(),
                 }),
@@ -339,7 +334,7 @@ impl Services {
                 native: None,
                 join: Some(join),
                 result: None,
-                tls: BTreeMap::new(),
+                tls: BTreeSet::new(),
                 owned: BTreeSet::new(),
             },
         );
@@ -365,7 +360,11 @@ impl Services {
         let mut guard = recover(&self.0.state);
         let s = &mut *guard;
         if let Some(worker) = s.workers.get_mut(&id) {
-            worker.tls.clear();
+            for key in std::mem::take(&mut worker.tls) {
+                if let Some(values) = s.keys.get_mut(&key) {
+                    values.remove(&id);
+                }
+            }
             worker.result = Some(result);
             worker.state = ThreadState::Exited;
             for id in std::mem::take(&mut worker.owned) {
@@ -613,16 +612,16 @@ impl Services {
         let mut s = lock(&self.0.state)?;
         Self::open(&s)?;
         let id = TlsKey(next()?);
-        s.keys.insert(id);
+        s.keys.insert(id, BTreeMap::new());
         Ok(id)
     }
     pub fn free_tls_key(&self, id: TlsKey) -> Result<(), Error> {
         let mut s = lock(&self.0.state)?;
-        if !s.keys.remove(&id) {
-            return Err(Error::InvalidHandle);
-        }
-        for w in s.workers.values_mut() {
-            w.tls.remove(&id);
+        let values = s.keys.remove(&id).ok_or(Error::InvalidHandle)?;
+        for thread in values.keys() {
+            if let Some(worker) = s.workers.get_mut(thread) {
+                worker.tls.remove(&id);
+            }
         }
         Ok(())
     }

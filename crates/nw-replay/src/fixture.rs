@@ -101,6 +101,9 @@ pub struct Fixture {
     pub(crate) expectations: Vec<Region>,
 }
 
+/// Most fields in any record, used by `map`.
+const MAX_FIELDS: usize = 5;
+
 /// The `key=value` fields of one record; each must be used exactly once.
 struct Fields<'a>(HashMap<&'a str, &'a str>);
 
@@ -109,7 +112,7 @@ impl<'a> Fields<'a> {
         let mut fields = HashMap::new();
         for token in tokens {
             let (key, value) = token.split_once('=').ok_or(Reason::MalformedFixture)?;
-            if fields.insert(key, value).is_some() {
+            if fields.insert(key, value).is_some() || fields.len() > MAX_FIELDS {
                 return Err(Reason::MalformedFixture);
             }
         }
@@ -364,6 +367,16 @@ end
 
     fn reason(text: &str) -> Reason {
         Fixture::parse(text.as_bytes()).unwrap_err().reason
+    }
+
+    #[test]
+    fn a_record_stops_at_its_first_extra_field() {
+        let fields = ["va=0", "size=1", "backing=0", "offset=0", "access=r"];
+        assert_eq!(Fields::parse(fields.into_iter()).unwrap().0.len(), 5);
+        let mut tokens = fields.into_iter().chain(["a=1", "b=2"]);
+        let result = Fields::parse(tokens.by_ref());
+        assert_eq!(result.err(), Some(Reason::MalformedFixture));
+        assert_eq!(tokens.next(), Some("b=2"));
     }
 
     #[test]

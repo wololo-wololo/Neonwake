@@ -1,8 +1,9 @@
-//! Owned shared mappings. All access to aliases is serialized by their backing.
+//! Owned shared mappings. Reads of a backing can overlap, through any alias.
+//! Writes, protection changes and native access are exclusive.
 use std::{
     io,
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 
 pub mod fault;
@@ -50,14 +51,15 @@ struct Inner {
     // `platform::create(size)` that is owned only by this value.
     handle: platform::Handle,
     closed: bool,
-    lock: Mutex<()>,
+    lock: RwLock<()>,
     size: usize,
 }
 
-// SAFETY: the handle is owned, immutable until final drop, and aliases serialize
-// memory access using lock. It is not a Rust reference to the mapped bytes.
+// SAFETY: the handle is owned and immutable until final drop. Aliases share
+// `lock` to read the memory, and hold it exclusively for anything else. It is
+// not a Rust reference to the mapped bytes.
 unsafe impl Send for Inner {}
-// SAFETY: same ownership and serialization invariant as Send.
+// SAFETY: same ownership and locking invariant as Send.
 unsafe impl Sync for Inner {}
 
 impl Drop for Inner {
@@ -93,7 +95,7 @@ impl Backing {
         Ok(Self(Arc::new(Inner {
             handle,
             closed: false,
-            lock: Mutex::new(()),
+            lock: RwLock::new(()),
             size,
         })))
     }
@@ -122,7 +124,12 @@ impl Backing {
             protection: Protection::ReadWrite,
             closed: false,
         };
-        view.protect(protection)?;
+        // `platform::map` guarantees a readable and writable mapping, which
+        // the `protection` invariant needs. Setting that again would make the
+        // OS go through every page.
+        if protection != Protection::ReadWrite {
+            view.protect(protection)?;
+        }
         Ok(view)
     }
     /// Consumes this owner. Other clones/views must be released first.
@@ -157,9 +164,11 @@ pub struct View {
 }
 
 // SAFETY: moving a view does not move its allocation; all alias access uses the
-// shared backing lock, and protection changes require exclusive access to View.
+// lock that every view of the backing shares, and protection changes require
+// exclusive access to View.
 unsafe impl Send for View {}
-// SAFETY: shared methods serialize raw memory access across every alias.
+// SAFETY: shared methods use the backing lock for raw memory access. Across
+// every alias, only reads can overlap, and they don't conflict.
 unsafe impl Sync for View {}
 
 impl View {
@@ -197,11 +206,13 @@ impl View {
 
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
         self.check(offset, out.len(), false)?;
-        let _guard = self.owner.lock.lock().map_err(|_| poisoned())?;
+        let _guard = self.owner.lock.read().map_err(|_| poisoned())?;
         // SAFETY: `check` proved that `offset` and the range are within `len`.
         let source = unsafe { self.at(offset) };
         // SAFETY: the source is live, in bounds and readable, as `check` proved.
-        // The backing lock excludes writers through every alias. `out` is
+        // Holding the backing lock, even shared, excludes writes, protection
+        // changes and native access through every alias. Other reads don't
+        // conflict. `out` is
         // exclusively borrowed and cannot overlap the mapping, as safe code never
         // gets references into it. `u8` needs no alignment.
         unsafe { std::ptr::copy_nonoverlapping(source, out.as_mut_ptr(), out.len()) };
@@ -210,11 +221,12 @@ impl View {
 
     pub fn write(&self, offset: usize, input: &[u8]) -> io::Result<()> {
         self.check(offset, input.len(), true)?;
-        let _guard = self.owner.lock.lock().map_err(|_| poisoned())?;
+        let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
         // SAFETY: `check` proved that `offset` and the range are within `len`.
         let target = unsafe { self.at(offset) };
         // SAFETY: as in `read`. `check` also proved that the target is writable,
-        // and the lock excludes readers and writers through every alias.
+        // and holding the lock exclusively excludes other access through every
+        // alias.
         unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
         Ok(())
     }
@@ -222,12 +234,12 @@ impl View {
     /// If the OS call fails, some pages may already have changed. The view then
     /// allows no access until a later change succeeds.
     pub fn protect(&mut self, protection: Protection) -> io::Result<()> {
-        let _guard = self.owner.lock.lock().map_err(|_| poisoned())?;
+        let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
         failure("protect")?;
         self.protection = Protection::None;
         failure("protect_call")?;
         // SAFETY: by the field invariants, this is the whole live mapping.
-        // `&mut self` and the backing lock exclude other access to it. Later
+        // `&mut self` and the exclusive backing lock exclude other access. Later
         // access is checked against `self.protection`, which is `None` unless
         // this succeeds.
         unsafe { platform::protect(self.base, self.window, protection) }?;
@@ -273,7 +285,7 @@ impl View {
     /// returns. It must not reenter any view of this backing. Pointer escape for
     /// later execution is forbidden, even if the pointer value is returned.
     pub unsafe fn with_pointer<R>(&self, f: impl FnOnce(*mut u8, usize) -> R) -> io::Result<R> {
-        let _guard = self.owner.lock.lock().map_err(|_| poisoned())?;
+        let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
         // SAFETY: 0 is at most `len`.
         let start = unsafe { self.at(0) };
         Ok(f(start, self.len))

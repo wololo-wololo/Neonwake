@@ -6,7 +6,7 @@ mod tests;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
@@ -28,6 +28,12 @@ fn host(e: std::io::Error) -> Error {
 }
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
     m.lock().map_err(|_| Error::Poisoned)
+}
+fn shared<T>(l: &RwLock<T>) -> Result<RwLockReadGuard<'_, T>, Error> {
+    l.read().map_err(|_| Error::Poisoned)
+}
+fn exclusive<T>(l: &RwLock<T>) -> Result<RwLockWriteGuard<'_, T>, Error> {
+    l.write().map_err(|_| Error::Poisoned)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,9 +128,15 @@ pub enum Backend {
     Host,
 }
 
+#[derive(Default)]
 struct Access {
+    /// Threads waiting for a lease. One that was already woken still counts
+    /// until it locks this again.
+    waiting_readers: usize,
+    waiting_writers: usize,
+    /// Single wake-ups sent.
     #[cfg(test)]
-    waiters: usize,
+    notified: usize,
     readers: usize,
     writer: bool,
     external: Option<u64>,
@@ -142,20 +154,19 @@ impl Access {
         self.readers != 0 || self.blocks_reads()
     }
     fn changed(&mut self, start: usize, end: usize, size: usize) {
-        self.dirty.push((start, end));
-        self.dirty.sort_unstable();
-        let mut count = 0;
-        for i in 0..self.dirty.len() {
-            let (s, e) = self.dirty[i];
-            if count > 0 && s <= self.dirty[count - 1].1 {
-                self.dirty[count - 1].1 = self.dirty[count - 1].1.max(e);
-            } else {
-                self.dirty[count] = (s, e);
-                count += 1;
-            }
-        }
-        self.dirty.truncate(count);
-        if count > 64 {
+        // These are sorted and don't touch, so any that the new range overlaps
+        // or touches are next to each other.
+        let first = self.dirty.partition_point(|r| r.1 < start);
+        let last = self.dirty.partition_point(|r| r.0 <= end);
+        let merged = match &self.dirty[first..last] {
+            [] => (start, end),
+            touched => (
+                start.min(touched[0].0),
+                end.max(touched[touched.len() - 1].1),
+            ),
+        };
+        self.dirty.splice(first..last, [merged]);
+        if self.dirty.len() > 64 {
             self.dirty.clear();
             self.dirty.push((0, size));
         }
@@ -166,9 +177,61 @@ struct Backing {
     size: usize,
     storage: Storage,
     access: Mutex<Access>,
-    wake: Condvar,
+    readable: Condvar,
+    writable: Condvar,
     #[cfg(test)]
     registered: Condvar,
+    /// Times every waiting thread was woken.
+    #[cfg(test)]
+    broadcasts: AtomicU64,
+}
+impl Backing {
+    /// Wakes at most one thread that could take a lease now. Waking them all
+    /// takes quadratic time when they queue up, so a wake-up is passed on:
+    ///
+    /// - Each release wakes the next thread.
+    /// - A reader that gets its lease wakes another reader.
+    /// - A woken thread that gives up wakes the next one.
+    ///
+    /// Anything else that can end a wait wakes every thread.
+    /// After a write, readers can only be waiting for that writer. After a
+    /// read, only writers can be waiting for this backing, apart from readers
+    /// that were already woken and haven't run yet.
+    fn wake_next(&self, a: &mut Access) {
+        // Whoever holds the backing wakes the next thread when it's released.
+        let reader = a.waiting_readers != 0 && !a.writer;
+        let writer = a.waiting_writers != 0 && !a.writer && a.readers == 0;
+        let next = if reader {
+            &self.readable
+        } else if writer {
+            &self.writable
+        } else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            a.notified += 1;
+        }
+        next.notify_one();
+    }
+    fn wake_all(&self) {
+        #[cfg(test)]
+        self.broadcasts.fetch_add(1, Ordering::Relaxed);
+        self.readable.notify_all();
+        self.writable.notify_all();
+    }
+    fn release(&self, read: bool) {
+        if let Ok(mut a) = self.access.lock() {
+            if read {
+                a.readers -= 1;
+            } else {
+                a.writer = false;
+            }
+            self.wake_next(&mut a);
+        } else {
+            self.wake_all();
+        }
+    }
 }
 struct Entry {
     mapping: Mapping,
@@ -176,7 +239,9 @@ struct Entry {
     offset: usize,
     // Copied from the view, so that `stats` never waits for a bulk copy.
     mapped_bytes: usize,
-    view: Mutex<View>,
+    /// Copies only need shared access. The backing's reservations exclude
+    /// conflicting ones.
+    view: RwLock<View>,
     protection: AtomicU8,
     active: AtomicBool,
 }
@@ -236,14 +301,7 @@ struct CopyPins {
 impl Drop for CopyPins {
     fn drop(&mut self) {
         for b in &self.backings {
-            if let Ok(mut a) = b.access.lock() {
-                if self.read {
-                    a.readers -= 1;
-                } else {
-                    a.writer = false;
-                }
-            }
-            b.wake.notify_all();
+            b.release(self.read);
         }
     }
 }
@@ -289,19 +347,15 @@ impl Memory {
                 size,
                 storage,
                 access: Mutex::new(Access {
-                    #[cfg(test)]
-                    waiters: 0,
-                    readers: 0,
-                    writer: false,
-                    external: None,
-                    editing: false,
-                    version: 0,
-                    mappings: 0,
                     dirty: Vec::with_capacity(65),
+                    ..Access::default()
                 }),
-                wake: Condvar::new(),
+                readable: Condvar::new(),
+                writable: Condvar::new(),
                 #[cfg(test)]
                 registered: Condvar::new(),
+                #[cfg(test)]
+                broadcasts: AtomicU64::new(0),
             }))
         });
         let mut s = lock(&self.0.space)?;
@@ -390,7 +444,7 @@ impl Memory {
                         backing: b,
                         offset: offset as usize,
                         mapped_bytes: view.mapped_bytes(),
-                        view: Mutex::new(view),
+                        view: RwLock::new(view),
                         protection: AtomicU8::new(protection as u8),
                         active: AtomicBool::new(true),
                     })),
@@ -465,18 +519,23 @@ impl Memory {
         let mut cursor = range.start;
         let mut segments = Vec::new();
         let mut backings = BTreeMap::new();
-        while cursor < range.end {
-            let (_, slot) = s
-                .views
-                .range(..=cursor)
-                .next_back()
-                .ok_or(Error::OutOfBounds)?;
+        // Search once, for the last mapping that starts at or before the range.
+        // The others follow it in order.
+        let (&first, _) = s
+            .views
+            .range(..=cursor)
+            .next_back()
+            .ok_or(Error::OutOfBounds)?;
+        for (&start, slot) in s.views.range(first..range.end) {
+            if start > cursor {
+                break; // A gap.
+            }
             let e = match slot {
                 Slot::Ready(e) => e,
                 Slot::Pending(_) => return Err(Error::Busy),
             };
             if cursor >= e.mapping.range.end {
-                return Err(Error::OutOfBounds);
+                break; // This can only be the first one.
             }
             let end = range.end.min(e.mapping.range.end);
             let protection = e.protection.load(Ordering::Acquire);
@@ -491,6 +550,9 @@ impl Memory {
             ));
             cursor = end;
         }
+        if cursor < range.end {
+            return Err(Error::OutOfBounds);
+        }
         // Stable identity order, with address-space lock still pinning every entry.
         let mut access = Vec::with_capacity(backings.len());
         for b in backings.values() {
@@ -503,11 +565,12 @@ impl Memory {
             }
             access.push(a);
         }
-        for a in &mut access {
+        for (a, b) in access.iter_mut().zip(backings.values()) {
             if input.is_some() {
                 a.writer = true;
             } else {
                 a.readers += 1;
+                b.wake_next(a);
             }
         }
         let _pins = CopyPins {
@@ -521,7 +584,7 @@ impl Memory {
         // Concurrent readers lock views in address order, so they can't deadlock.
         let mut views = Vec::with_capacity(segments.len());
         for (e, offset, _) in &segments {
-            let v = lock(&e.view)?;
+            let v = shared(&e.view)?;
             if input.is_some() {
                 v.write(*offset, &[])?;
             } else {
@@ -563,7 +626,7 @@ impl Memory {
         s.views.remove(&mapping.range.start);
         drop(a);
         drop(s);
-        e.backing.wake.notify_all();
+        e.backing.wake_all();
         Ok(())
     }
     pub fn protect(&self, mapping: Mapping, protection: Protection) -> Result<(), Error> {
@@ -582,14 +645,14 @@ impl Memory {
             }
             e
         };
-        let result = lock(&e.view).and_then(|mut v| {
+        let result = exclusive(&e.view).and_then(|mut v| {
             let result = v.protect(protection);
             // A failed change can still remove access, so use what's left.
             e.protection.store(v.protection() as u8, Ordering::Release);
             result
         });
         lock(&e.backing.access)?.editing = false;
-        e.backing.wake.notify_all();
+        e.backing.wake_all();
         result
     }
     pub fn lease(&self, mapping: Mapping) -> Result<CpuLease, Error> {
@@ -609,36 +672,53 @@ impl Memory {
         let e = Self::entry(&s, mapping)?;
         let mut a = lock(&e.backing.access)?;
         drop(s);
-        loop {
+        let mut waited = false;
+        let result = loop {
             if self.0.closing.load(Ordering::Acquire) {
-                return Err(Error::Shutdown);
+                break Err(Error::Shutdown);
             }
             if !e.active.load(Ordering::Acquire) {
-                return Err(Error::StaleMapping);
+                break Err(Error::StaleMapping);
             }
             // External work is never implicitly waited on; its owner must retire it.
             if a.external.is_some() || a.editing {
-                return Err(Error::Busy);
+                break Err(Error::Busy);
             }
             if !a.writer && (read || a.readers == 0) {
-                break;
+                break Ok(());
             }
             if !wait {
-                return Err(Error::Busy);
+                break Err(Error::Busy);
+            }
+            waited = true;
+            if read {
+                a.waiting_readers += 1;
+            } else {
+                a.waiting_writers += 1;
             }
             #[cfg(test)]
-            {
-                a.waiters += 1;
-                e.backing.registered.notify_all();
+            e.backing.registered.notify_all();
+            let next = if read {
+                &e.backing.readable
+            } else {
+                &e.backing.writable
+            };
+            a = next.wait(a).map_err(|_| Error::Poisoned)?;
+            if read {
+                a.waiting_readers -= 1;
+            } else {
+                a.waiting_writers -= 1;
             }
-            a = e.backing.wake.wait(a).map_err(|_| Error::Poisoned)?;
-            #[cfg(test)]
-            {
-                a.waiters -= 1;
+        };
+        if let Err(error) = result {
+            if waited {
+                e.backing.wake_next(&mut a);
             }
+            return Err(error);
         }
         if read {
             a.readers += 1;
+            e.backing.wake_next(&mut a);
         } else {
             a.writer = true;
         }
@@ -716,7 +796,7 @@ impl Memory {
             let size = e.backing.size;
             drop(a);
             drop(s);
-            lock(&e.view)?.write(offset, data)?;
+            shared(&e.view)?.write(offset, data)?;
             s = lock(&self.0.space)?;
             let p = s.operations.get(&id).ok_or(Error::InvalidOperation)?;
             a = lock(&p.entry.backing.access)?;
@@ -728,7 +808,7 @@ impl Memory {
         drop(a);
         let p = s.operations.remove(&id).ok_or(Error::InvalidOperation)?;
         drop(s);
-        p.entry.backing.wake.notify_all();
+        p.entry.backing.wake_all();
         Ok(())
     }
     /// Prevent new operations. Returns Busy while retained operations/leases remain.
@@ -740,7 +820,7 @@ impl Memory {
         for b in s.backings.values() {
             // Synchronize notification with the predicate check in acquire().
             let _guard = lock(&b.access)?;
-            b.wake.notify_all();
+            b.wake_all();
         }
         if s.allocating != 0
             || !s.operations.is_empty()
@@ -756,7 +836,7 @@ impl Memory {
         for v in s.views.values() {
             if let Slot::Ready(e) = v {
                 e.active.store(false, Ordering::Release);
-                e.backing.wake.notify_all();
+                e.backing.wake_all();
             }
         }
         let views = std::mem::take(&mut s.views);
@@ -834,7 +914,7 @@ impl CpuLease {
     }
     pub fn read(&self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         let offset = self.resolve(address, out.len(), false)?;
-        lock(&self.entry.view)?.read(offset, out)
+        shared(&self.entry.view)?.read(offset, out)
     }
     pub fn write(&mut self, address: GuestVa, input: &[u8]) -> Result<(), Error> {
         let offset = self.resolve(address, input.len(), true)?;
@@ -842,7 +922,7 @@ impl CpuLease {
             .version
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        lock(&self.entry.view)?.write(offset, input)?;
+        shared(&self.entry.view)?.write(offset, input)?;
         let mut a = lock(&self.entry.backing.access)?;
         a.version = next;
         let start = self.entry.offset + offset;
@@ -858,14 +938,7 @@ impl CpuLease {
 }
 impl Drop for CpuLease {
     fn drop(&mut self) {
-        if let Ok(mut a) = self.entry.backing.access.lock() {
-            if self.read_only {
-                a.readers -= 1;
-            } else {
-                a.writer = false;
-            }
-        }
-        self.entry.backing.wake.notify_all();
+        self.entry.backing.release(self.read_only);
     }
 }
 

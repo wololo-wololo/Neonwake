@@ -1,5 +1,5 @@
-use super::{Backend, Error, Protection, host, lock};
-use std::sync::{Arc, Mutex};
+use super::{Backend, Error, Protection, exclusive, host, shared};
+use std::sync::{Arc, RwLock};
 #[cfg(test)]
 thread_local! { pub(crate) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
 fn failure(point: &str) -> Result<(), Error> {
@@ -12,13 +12,13 @@ fn failure(point: &str) -> Result<(), Error> {
 }
 pub enum Storage {
     Host(nw_host::Backing),
-    Model(Arc<Mutex<Vec<u8>>>),
+    Model(Arc<RwLock<Vec<u8>>>),
 }
 /// A mapped range. Offsets are relative to its start.
 pub enum View {
     Host(nw_host::View),
     Model {
-        bytes: Arc<Mutex<Vec<u8>>>,
+        bytes: Arc<RwLock<Vec<u8>>>,
         start: usize,
         protection: Protection,
     },
@@ -38,7 +38,7 @@ impl Storage {
                 let mut data = Vec::new();
                 data.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
                 data.resize(size, 0);
-                Ok(Self::Model(Arc::new(Mutex::new(data))))
+                Ok(Self::Model(Arc::new(RwLock::new(data))))
             }
         }
     }
@@ -105,7 +105,7 @@ impl View {
                     return Err(Error::Permission);
                 }
                 let offset = start + offset;
-                out.copy_from_slice(&lock(bytes)?[offset..offset + out.len()]);
+                out.copy_from_slice(&shared(bytes)?[offset..offset + out.len()]);
                 Ok(())
             }
         }
@@ -122,7 +122,7 @@ impl View {
                     return Err(Error::Permission);
                 }
                 let offset = start + offset;
-                lock(bytes)?[offset..offset + input.len()].copy_from_slice(input);
+                exclusive(bytes)?[offset..offset + input.len()].copy_from_slice(input);
                 Ok(())
             }
         }

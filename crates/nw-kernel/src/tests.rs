@@ -562,3 +562,53 @@ fn joins_after_shutdown_removed_the_worker_return_shutdown() {
     k.shutdown(LIMIT).unwrap();
     assert_eq!(s.join(worker, None), Err(Error::Shutdown));
 }
+
+#[test]
+fn tls_values_are_indexed_by_key_until_exit_or_key_destruction() {
+    let k = Kernel::new(true);
+    let s = k.services();
+    let keys = [(); 3].map(|()| s.tls_key().unwrap());
+    let [both, one, unused] = keys;
+    let (ready, set) = mpsc::channel();
+    let mut workers = Vec::new();
+    for index in 0..4 {
+        let ready = ready.clone();
+        let (resume, wait) = mpsc::channel::<()>();
+        let worker = k
+            .spawn(move |c| {
+                if index < 2 {
+                    c.tls_set(both, index)?;
+                    c.tls_set(both, index + 10)?;
+                }
+                if index == 1 {
+                    c.tls_set(one, 7)?;
+                }
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+                assert_eq!(c.tls_get(both), Err(Error::InvalidHandle));
+                c.tls_get(one).map(|value| value.unwrap_or(0))
+            })
+            .unwrap();
+        workers.push((worker, resume));
+    }
+    for _ in 0..4 {
+        set.recv_timeout(LIMIT).unwrap();
+    }
+    // Freeing a key visits exactly the threads in its map.
+    let sizes = || {
+        let state = s.0.state.lock().unwrap();
+        let values = keys.map(|key| state.keys.get(&key).map(|values| values.len()));
+        let held: usize = state.workers.values().map(|w| w.tls.len()).sum();
+        (values, held)
+    };
+    assert_eq!(sizes(), ([Some(2), Some(1), Some(0)], 3));
+    s.free_tls_key(both).unwrap();
+    assert_eq!(sizes(), ([None, Some(1), Some(0)], 1));
+    s.free_tls_key(unused).unwrap();
+    for (index, (worker, resume)) in workers.into_iter().enumerate() {
+        resume.send(()).unwrap();
+        let expected = if index == 1 { 7 } else { 0 };
+        assert_eq!(s.join(worker, None), Ok(expected));
+    }
+    assert_eq!(sizes(), ([None, Some(0), None], 0));
+}

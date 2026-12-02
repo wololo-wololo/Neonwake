@@ -54,8 +54,8 @@ mod imp {
     /// that `offset` is a multiple of [`granularity`], and that `size` is not zero
     /// and `offset + size` is at most the size passed to `create`.
     ///
-    /// If this succeeds, the caller owns a new mapping of `size` bytes, rounded up
-    /// to whole pages, which stays live until [`unmap`].
+    /// If this succeeds, the caller owns a new readable and writable mapping of
+    /// `size` bytes, rounded up to whole pages, which stays live until [`unmap`].
     pub unsafe fn map(h: Handle, offset: usize, size: usize) -> io::Result<NonNull<u8>> {
         // SAFETY: MapViewOfFile needs a live section handle that allows this
         // access, an offset aligned to the granularity and a range inside the
@@ -173,8 +173,8 @@ mod imp {
     /// that `offset` is a multiple of [`granularity`], and that `size` is not zero
     /// and `offset + size` is at most the size passed to `create`.
     ///
-    /// If this succeeds, the caller owns a new mapping of `size` bytes, rounded up
-    /// to whole pages, which stays live until [`unmap`].
+    /// If this succeeds, the caller owns a new readable and writable mapping of
+    /// `size` bytes, rounded up to whole pages, which stays live until [`unmap`].
     pub unsafe fn map(fd: Handle, offset: usize, size: usize) -> io::Result<NonNull<u8>> {
         let offset = libc::off_t::try_from(offset)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
