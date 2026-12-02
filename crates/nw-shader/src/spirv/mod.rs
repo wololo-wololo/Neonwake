@@ -83,7 +83,7 @@ pub const MAX_LOOP_ITERATIONS: u32 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Only compute programs are lowered.
+    /// The function's stage differs from the requested module stage.
     Stage(Stage),
     WaveSize(u32),
     /// A workgroup dimension is zero or the workgroup is too large.
@@ -131,7 +131,8 @@ pub enum Error {
 /// request a subgroup size of `wave_size` (`VK_EXT_subgroup_size_control`,
 /// core in 1.3) and dispatch workgroups of `local_size`; a graphics stage
 /// runs in subgroups of at most `wave_size` (a larger one sets
-/// [`status::WAVE_LAYOUT`]).
+/// [`status::WAVE_LAYOUT`]). Graphics operations that still depend on wave
+/// packing after translation are rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub stage: Stage,
@@ -149,6 +150,8 @@ pub struct Interface {
     /// Pixel: the module reads barycentric coordinates or per-vertex inputs
     /// (`fragmentShaderBarycentric`).
     pub barycentric: bool,
+    /// Pixel: components occupied by declared built-in inputs.
+    pub pixel_builtin_components: u32,
     pub user_data_words: u32,
     /// Plan buffers, bound at `FIRST_BUFFER_BINDING..FIRST_BUFFER_BINDING + buffers`.
     pub buffers: u32,
@@ -201,7 +204,7 @@ impl Interface {
     }
 }
 
-/// A module [`emit_compute`] produced. Its fields are private so that a
+/// A module produced by this emitter. Its fields are private so that a
 /// `Module` always holds the emitter's output for its interface, which the
 /// Vulkan runner relies on.
 #[derive(Clone, Debug)]
@@ -255,8 +258,8 @@ pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Mod
 /// Lowers a pixel `function` as [`emit_compute`] does, to a fragment module.
 /// Attribute n interpolates from the three vertices' `u32x4` input at
 /// location n, `exp mrtN` writes the `u32x4` output at location n, and an
-/// invocation whose EXEC is off at its last `done` export, or that makes
-/// none, is demoted: it writes no target.
+/// invocation whose EXEC is off at its last valid-mask export is demoted:
+/// it writes no target. A path missing a valid-mask or `done` export fails.
 pub fn emit_pixel(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
     emit(function, plan, Stage::Pixel, [1; 3], 0)
 }
@@ -335,14 +338,24 @@ fn emit(
     let mut params = 0;
     let mut targets = 0;
     let mut barycentric = false;
+    let mut exports_done = false;
+    let mut exports_valid_mask = false;
     for &block in &function.order {
         for &v in &function.block(block).insts {
             match function.op(v) {
                 Op::UserData(i) => user_data_words = user_data_words.max(i + 1),
-                Op::Export(e) if stage == Stage::Vertex && e.target >= 32 => {
-                    params |= 1 << (e.target - 32)
-                }
-                Op::Export(e) if e.target < 8 => targets |= 1 << e.target,
+                Op::Export(e) => match stage {
+                    Stage::Vertex if e.target == 12 => exports_done |= e.done,
+                    Stage::Vertex => params |= 1 << (e.target - 32),
+                    Stage::Pixel => {
+                        if e.target < 8 {
+                            targets |= 1 << e.target;
+                        }
+                        exports_done |= e.done;
+                        exports_valid_mask |= e.valid_mask;
+                    }
+                    _ => {}
+                },
                 Op::InterpParam { attr, .. } => {
                     params |= 1 << attr;
                     barycentric = true;
@@ -352,6 +365,16 @@ fn emit(
             }
         }
     }
+    if stage == Stage::Vertex && !exports_done {
+        return Err(Error::Invalid(
+            "vertex shader has no DONE POS0 export".into(),
+        ));
+    }
+    if stage == Stage::Pixel && !(exports_done && exports_valid_mask) {
+        return Err(Error::Invalid(
+            "pixel shader requires DONE and VM exports".into(),
+        ));
+    }
     let interface = Interface {
         stage,
         wave_size: function.wave_size,
@@ -359,6 +382,7 @@ fn emit(
         params,
         targets,
         barycentric,
+        pixel_builtin_components: 0,
         user_data_words,
         buffers,
         int64: false,
@@ -446,7 +470,11 @@ struct Emitter<'f> {
     written: BTreeMap<u8, u32>,
     /// Per-vertex attribute input variables, by attribute.
     vertices: HashMap<u8, u32>,
-    /// Pixel: whether the last `done` export had EXEC set (a bool variable).
+    /// Whether the last position (vertex) or pixel export sent DONE.
+    export_done: u32,
+    /// Pixel: whether any export sent VM.
+    valid_mask_written: u32,
+    /// Pixel: whether the last VM export had EXEC set.
     alive: u32,
 }
 
@@ -488,6 +516,8 @@ impl<'f> Emitter<'f> {
             outputs: HashMap::default(),
             written: BTreeMap::new(),
             vertices: HashMap::default(),
+            export_done: 0,
+            valid_mask_written: 0,
             alive: 0,
         }
     }
@@ -846,9 +876,12 @@ impl<'f> Emitter<'f> {
             None => {
                 let variable = self.variable(storage::INPUT, type_id)?;
                 self.decorate(variable, &[decoration::BUILT_IN, which]);
-                // Vulkan requires integer fragment inputs to be flat.
-                if self.interface.stage == Stage::Pixel && t.is_int() {
-                    self.decorate(variable, &[decoration::FLAT]);
+                if self.interface.stage == Stage::Pixel {
+                    self.interface.pixel_builtin_components += t.components();
+                    // Vulkan requires integer fragment inputs to be flat.
+                    if t.is_int() {
+                        self.decorate(variable, &[decoration::FLAT]);
+                    }
                 }
                 self.inputs.insert(which, variable);
                 variable
@@ -968,7 +1001,7 @@ impl<'f> Emitter<'f> {
 
     /// `Export` `(x, y, z, w, exec)` of all four components (`stage_supports`):
     /// lanes with EXEC set write them and mark the target written; a pixel's
-    /// last `done` export decides whether it is written at all (see `exit`).
+    /// last VM export decides whether it is written at all (see `exit`).
     /// The null target writes nothing.
     fn export(&mut self, attr: ExportAttr, args: &[u32]) -> Result<(), Error> {
         let exec = args[4];
@@ -998,7 +1031,17 @@ impl<'f> Emitter<'f> {
                 Ok(())
             })?;
         }
-        if self.interface.stage == Stage::Pixel && attr.done {
+        if self.interface.stage == Stage::Pixel || attr.target == 12 {
+            let done = self.constant(Type::BOOL, u64::from(attr.done))?;
+            inst(&mut self.body, op::STORE, &[self.export_done, done]);
+        }
+        if self.interface.stage == Stage::Pixel && attr.valid_mask {
+            let true_id = self.constant(Type::BOOL, 1)?;
+            inst(
+                &mut self.body,
+                op::STORE,
+                &[self.valid_mask_written, true_id],
+            );
             inst(&mut self.body, op::STORE, &[self.alive, exec]);
         }
         Ok(())
@@ -1037,7 +1080,9 @@ impl<'f> Emitter<'f> {
                 );
                 id
             };
+            self.export_done = flag(self);
             if self.interface.stage == Stage::Pixel {
+                self.valid_mask_written = flag(self);
                 self.alive = flag(self);
             }
             let f = self.f;
@@ -1301,10 +1346,14 @@ impl<'f> Emitter<'f> {
 
     /// Flushes this invocation's status to the control word and returns.
     fn exit(&mut self) -> Result<(), Error> {
+        if self.interface.stage != Stage::Compute {
+            self.require_export(self.export_done)?;
+        }
         // An output a vertex, or a pixel that is written, leaves unwritten is
         // undefined in Vulkan, while the guest's is whatever its export
         // buffer held.
         let alive = if self.interface.stage == Stage::Pixel {
+            self.require_export(self.valid_mask_written)?;
             let bool_type = self.ty(Type::BOOL)?;
             let alive = self.fresh();
             self.emit_to(op::LOAD, bool_type, alive, &[self.alive]);
@@ -1341,8 +1390,7 @@ impl<'f> Emitter<'f> {
             )?;
             Ok(())
         })?;
-        // A pixel whose last `done` export had EXEC off, or that made none,
-        // writes no target.
+        // A pixel whose last VM export had EXEC off writes no target.
         if let Some(alive) = alive {
             let killed = self.emit(op::LOGICAL_NOT, Type::BOOL, &[alive])?;
             self.capabilities
@@ -1354,6 +1402,15 @@ impl<'f> Emitter<'f> {
         }
         inst(&mut self.body, op::RETURN, &[]);
         Ok(())
+    }
+
+    /// An invocation reaching an exit without a required export fails.
+    fn require_export(&mut self, flag: u32) -> Result<(), Error> {
+        let bool_type = self.ty(Type::BOOL)?;
+        let written = self.fresh();
+        self.emit_to(op::LOAD, bool_type, written, &[flag]);
+        let missing = self.emit(op::LOGICAL_NOT, Type::BOOL, &[written])?;
+        self.flag(missing, status::UNDEFINED)
     }
 
     /// Counts a loop iteration, and returns once this invocation has started
@@ -3015,6 +3072,10 @@ fn dwords(n: u8) -> Type {
 fn stage_supports(stage: Stage, op: Op) -> bool {
     let compute = stage == Stage::Compute;
     match op {
+        // Graphics subgroup packing is implementation-dependent. The lane
+        // optimizer can remove EXEC/VCC mask operations whose results only
+        // depend on the current invocation. Reject operations it leaves.
+        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => compute,
         Op::LdsLoad { .. }
         | Op::LdsStore { .. }
         | Op::LdsAtomic { .. }
@@ -3038,16 +3099,17 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
             !e.compressed
                 && (e.enable == 0xF || e.target == 9)
                 && match stage {
-                    Stage::Vertex => e.target == 12 || (32..64).contains(&e.target),
+                    Stage::Vertex => e.target == 12 || (!e.done && (32..64).contains(&e.target)),
                     Stage::Pixel => e.target < 8 || e.target == 9,
                     _ => false,
                 }
         }
         // Attributes 32 and up are past the 32 output locations a vertex
         // module has for params.
-        Op::InterpParam { attr, param, .. } => {
+        Op::InterpParam { attr, chan, param } => {
             stage == Stage::Pixel
                 && attr < 32
+                && chan < 4
                 && matches!(param, InterpParam::P0 | InterpParam::P10 | InterpParam::P20)
         }
         _ => true,
