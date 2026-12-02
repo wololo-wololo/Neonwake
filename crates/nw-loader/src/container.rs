@@ -5,6 +5,7 @@ use super::{u16_at, u32_at, u64_at};
 use std::{fmt, ops::Range};
 
 pub mod dynamic;
+pub mod linkage;
 mod payload;
 mod programs;
 pub mod sparse;

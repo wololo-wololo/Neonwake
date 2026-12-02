@@ -68,6 +68,11 @@ impl Budget {
             bytes,
         })
     }
+    /// Admits `count` items of `T`. Callers allocate exactly that capacity and map
+    /// allocation failure to their own error, keeping the reservation alive longer.
+    pub fn reserve_items<T>(&mut self, count: usize) -> Result<Reservation, Error> {
+        self.reserve(count.checked_mul(size_of::<T>()).ok_or(Error::Limit)?)
+    }
 }
 pub(in crate::container) fn charge(
     used: &mut usize,

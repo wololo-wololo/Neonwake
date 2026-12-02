@@ -55,9 +55,7 @@ impl<'v, 'a> Reader<'v, 'a> {
         })
     }
     pub fn output<T>(&mut self, count: usize) -> Result<Vec<T>, Error> {
-        let reservation = self
-            .budget
-            .reserve(count.checked_mul(size_of::<T>()).ok_or(Error::Limit)?)?;
+        let reservation = self.budget.reserve_items::<T>(count)?;
         let mut output = Vec::new();
         output.try_reserve_exact(count).map_err(|_| Error::Limit)?;
         self.retained.push(reservation);
@@ -223,7 +221,7 @@ impl Strings {
         // A terminator index and binary searches prevent repeated unbounded suffix
         // scans. Counting first reserves and charges only terminator positions.
         let count = bytes.iter().filter(|&&b| b == 0).count();
-        let reservation = budget.reserve(count.checked_mul(4).ok_or(Error::Limit)?)?;
+        let reservation = budget.reserve_items::<u32>(count)?;
         let mut ends = Vec::new();
         ends.try_reserve_exact(count).map_err(|_| Error::Limit)?;
         ends.extend(
