@@ -291,7 +291,7 @@ fn lane_reads_require_shuffle_without_dynamic_broadcast() {
                 .iter()
                 .any(|v| v.block.is_some() && v.op == Op::Shuffle)
         );
-        let module = lower(&program.code, wave).unwrap();
+        let module = lower(&program.code, wave, 0).unwrap();
         assert!(module.interface().shuffle);
         let mut at = 5;
         let mut shuffles = 0;
@@ -319,7 +319,7 @@ fn lane_id_requires_the_builtin_u32_type() {
         function.order.push(block);
         function.append(block, Op::LaneId, ty, vec![]);
         function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
-        let result = spirv::emit_compute(&function, &plan, LOCAL);
+        let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
         if ty == Type::U32 {
             result.unwrap();
         } else {
@@ -351,7 +351,7 @@ fn arithmetic_operand_counts_are_checked_before_ssa_verification() {
             let operand = function.const_u32(1);
             function.append(block, op, Type::U32, vec![operand; count]);
             function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
-            let result = spirv::emit_compute(&function, &plan, LOCAL);
+            let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
             if count == required {
                 result.unwrap();
             } else {
