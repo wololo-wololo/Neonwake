@@ -259,6 +259,7 @@ fn main() -> ExitCode {
              neonwake vulkan-info | vulkan-check | vulkan-present\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              neonwake inspect-module <file> (non-executing container inspection)\n\
+             neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
@@ -268,7 +269,8 @@ fn main() -> ExitCode {
         ["inspect-shader", _] => return run_tool(inspect(&args[1], true)),
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
-        ["inspect-module", _] => return module::inspect(&args[1]),
+        ["inspect-module", _] => return module::inspect(&args[1], false),
+        ["inspect-dynamic", _] => return module::inspect(&args[1], true),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
         #[cfg(windows)]

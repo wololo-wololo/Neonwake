@@ -1,12 +1,17 @@
 use nw_loader::container::{Container, Family, MAX_CONTAINER_BYTES};
 use std::{ffi::OsStr, process::ExitCode};
 
-pub(super) fn inspect(path: &OsStr) -> ExitCode {
+pub(super) fn inspect(path: &OsStr, dynamic: bool) -> ExitCode {
+    let not_attempted = if dynamic {
+        r#", "dynamic_metadata":{"state":"not-attempted"}"#
+    } else {
+        ""
+    };
     let bytes = match super::read_input(path, MAX_CONTAINER_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => {
             println!(
-                r#"{{"structure":"untested","payload_mapping":"not-attempted","reason":"input-unavailable","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}}"#
+                r#"{{"structure":"untested","payload_mapping":"not-attempted","reason":"input-unavailable","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"{not_attempted}}}"#
             );
             return ExitCode::from(3);
         }
@@ -20,7 +25,7 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
                 "rejected"
             };
             println!(
-                r#"{{"structure":"{state}","payload_mapping":"not-attempted","reason":"{}","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}}"#,
+                r#"{{"structure":"{state}","payload_mapping":"not-attempted","reason":"{}","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"{not_attempted}}}"#,
                 error.code()
             );
             return ExitCode::from(if error.unsupported() { 3 } else { 1 });
@@ -30,8 +35,41 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
         Family::Legacy => "legacy",
         Family::Newer => "newer",
     };
+    let mut dynamic_summary = not_attempted.to_owned();
+    let mut dynamic_exit = ExitCode::SUCCESS;
     let (mapping, program_summary) = match container.program_payloads() {
         Ok(view) => {
+            if dynamic {
+                match view.inspect_dynamic() {
+                    Ok(metadata) => {
+                        dynamic_summary = format!(
+                            r#", "dynamic_metadata":{{"state":"checked-subset","records":{},"symbols":{},"names":{},"relocations":{},"tls_programs":{},"initialization_records":{},"unresolved_programs":{},"raw_attribute_records":{},"got_first_word_checked":{},"read_bytes":{},"binding":"not-attempted","program_semantics":"not-complete"}}"#,
+                            metadata.dynamic_records(),
+                            metadata.symbols().len(),
+                            metadata.names().len(),
+                            metadata.relocations().len(),
+                            metadata.tls().len(),
+                            metadata.initialization().len(),
+                            metadata.unresolved_programs(),
+                            metadata.attributes().len(),
+                            metadata.got_address().is_some(),
+                            metadata.read_bytes()
+                        );
+                    }
+                    Err(error) => {
+                        let state = if error.unsupported() {
+                            "unsupported"
+                        } else {
+                            "rejected"
+                        };
+                        dynamic_summary = format!(
+                            r#", "dynamic_metadata":{{"state":"{state}","reason":"{}"}}"#,
+                            error.code()
+                        );
+                        dynamic_exit = ExitCode::from(if error.unsupported() { 3 } else { 1 });
+                    }
+                }
+            }
             let (mut nonempty, mut covered, mut loads) = (0, 0, 0);
             for program in view
                 .programs()
@@ -68,9 +106,13 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
         Err(error) => ("rejected", error.code(), "null".into(), ExitCode::from(1)),
     };
     println!(
-        r#"{{"structure":"valid","family":"{family}","entries":{},"programs":{},"payload_mapping":"{state}","reason":"{reason}","logical_file_bytes":{output},"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted","program_payloads":{program_summary}}}"#,
+        r#"{{"structure":"valid","family":"{family}","entries":{},"programs":{},"payload_mapping":"{state}","reason":"{reason}","logical_file_bytes":{output},"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted","program_payloads":{program_summary}{dynamic_summary}}}"#,
         container.entry_count(),
         container.program_count()
     );
-    exit
+    if exit == ExitCode::SUCCESS {
+        dynamic_exit
+    } else {
+        exit
+    }
 }
