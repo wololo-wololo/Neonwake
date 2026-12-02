@@ -96,6 +96,27 @@ If validation reports anything before the commands are submitted, they never are
 completion can't be confirmed, the GPU objects are deliberately leaked rather than
 destroyed while possibly in use.
 
+### Presentation
+
+`neonwake vulkan-present` checks windowed presentation on Windows. After proving that
+validation works, as `vulkan-check` does, it opens a window for each supported device and:
+
+1. presents three frames;
+2. resizes the window and presents three more, which must replace the swapchain;
+3. minimizes it and tries three frames, which must be skipped rather than presented;
+4. restores it and presents three more.
+
+Each presented frame clears the swapchain image to its own color, in a 32-bit UNORM
+format, and copies it back. Every pixel must match. Any validation message fails the
+check, and work is never submitted after one. Teardown waits for the device, then
+destroys the swapchain, surface and window. If completion is unknown, they are leaked
+with everything else. The exit codes and JSON are the same as for `vulkan-check`, and
+other platforms report untested.
+
+The window appears on the desktop while the check runs. FIFO presentation is used, so
+frames wait for the display. This tests the swapchain lifecycle with host-authored
+clears, not guest rendering or frame pacing.
+
 The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
 does not cover them. They run the full command logic and each probe. To run them:
 

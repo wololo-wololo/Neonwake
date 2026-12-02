@@ -16,8 +16,8 @@ const EXTENT: u32 = 64;
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 const COPY_READ: Access = (Stage::COPY, AccessFlags::TRANSFER_READ);
-const COPY_WRITE: Access = (Stage::COPY, AccessFlags::TRANSFER_WRITE);
-const HOST_READ: Access = (Stage::HOST, AccessFlags::HOST_READ);
+pub(crate) const COPY_WRITE: Access = (Stage::COPY, AccessFlags::TRANSFER_WRITE);
+pub(crate) const HOST_READ: Access = (Stage::HOST, AccessFlags::HOST_READ);
 const COLOR_WRITE: Access = (
     Stage::COLOR_ATTACHMENT_OUTPUT,
     AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -28,7 +28,7 @@ use vk::AccessFlags2 as AccessFlags;
 use vk::BufferUsageFlags as Usage;
 use vk::MemoryPropertyFlags as Memory;
 use vk::PipelineStageFlags2 as Stage;
-type Access = (Stage, AccessFlags);
+pub(crate) type Access = (Stage, AccessFlags);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Check {
@@ -453,7 +453,7 @@ fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
     Ok((image, view))
 }
 
-fn color_range() -> vk::ImageSubresourceRange {
+pub(crate) fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
@@ -665,7 +665,7 @@ unsafe fn run(
 ) -> Result<Vec<u8>, Error> {
     let messages = context.messages();
     // SAFETY: this function's preconditions include those of `Gpu::new`.
-    let mut gpu = unsafe { Gpu::new(context, physical, family) }?;
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
     // SAFETY: expected output is never empty, so `size` is not zero, and the
     // usage is one transfer flag.
     let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;
@@ -697,7 +697,7 @@ unsafe fn run(
     // every barrier when `probe` is `None`, as it is here, and submission makes the
     // earlier host write visible. `gpu` owns every object used, and this is its
     // first submission.
-    unsafe { gpu.submit(commands) }?;
+    unsafe { gpu.submit(commands, &[], &[]) }?;
     // SAFETY: `readback` is an unmapped, host-visible buffer of `gpu`. The
     // completed copy wrote all `size` bytes, the last barrier made them
     // available to the host, and nothing is pending.
@@ -706,7 +706,7 @@ unsafe fn run(
 
 /// Fails unless the device at `index` and the device count match `expected`.
 /// Checking each index once compares the whole list in linear time.
-fn same_device(
+pub(crate) fn same_device(
     expected: &[Profile],
     index: usize,
     count: usize,
@@ -725,7 +725,7 @@ fn check_device(
     check: Check,
     probe: Option<Probe>,
 ) -> Result<CheckResult, Error> {
-    let context = Context::new(true)?;
+    let context = Context::new(true, false)?;
     let devices = context.devices()?;
     let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
     let messages = context.messages();
@@ -772,7 +772,10 @@ fn check_all(
 
 /// Proves on every supported device that validation reports each known hazard.
 /// External settings can turn validation off, which would look like a clean run.
-fn prove_validation(expected: &[Profile], results: &mut Vec<CheckResult>) -> Result<(), Error> {
+pub(crate) fn prove_validation(
+    expected: &[Profile],
+    results: &mut Vec<CheckResult>,
+) -> Result<(), Error> {
     for probe in Probe::ALL {
         let mut probes = Vec::new();
         let setup = check_all(expected, probe.check(), Some(probe), &mut probes);
