@@ -1177,17 +1177,19 @@ enum ClassShape<'g> {
 /// A phi merging different values is classed by its operands too, unless
 /// it reaches such a phi on a cycle ("tainted"). Then it is classed only by
 /// its block and predecessors, which keeps loops classed. Equivalent values
-/// are tainted alike: one that isn't has only finite paths, which can't
-/// match a path around a cycle, and can't reach that cycle's values.
+/// are tainted alike: one that isn't has no path around a cycle through a
+/// merging phi, and can't reach the values of such a cycle. Any other cycle
+/// leaves a value unclassed, and unclassed values are always compared.
 #[derive(Default)]
 pub(super) struct EquivalenceClasses {
     /// `None`: the value rests on a cycle that does not pass through a
     /// phi merging different values; it may be equivalent to any value.
     class_of: HashMap<ValueId, Option<u32>>,
     ids: HashMap<ClassKey, u32>,
-    /// Found once for each value, by [`Self::find_tainted`]. A value's
-    /// operands never change once set, and older values never use newer
-    /// ones, so the answer doesn't depend on when it's asked.
+    /// Found once for each value, by [`Self::find_tainted`]. A phi can be
+    /// created before its operands, but they are set before any value is
+    /// classed, and never change after that. So the values a value reaches,
+    /// and this answer, don't depend on when it's asked.
     tainted: HashMap<ValueId, bool>,
 }
 
