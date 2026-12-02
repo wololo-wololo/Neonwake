@@ -6,18 +6,18 @@ use nw_replay::json::{list, optional, quote};
 use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
 use nw_vulkan::{Details, Profile};
 
-fn read_input(path: &OsStr) -> std::io::Result<Vec<u8>> {
+/// Reads at most one byte over `limit`, so the caller can reject larger input.
+fn read_input(path: &OsStr, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
-    // One byte over the limit is enough for the parser to reject the input.
     File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut input)?;
     Ok(input)
 }
 
 fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
     // I/O errors are reduced to a reason code because their text may name a path.
-    let report = match read_input(path).map(|input| Fixture::parse(&input)) {
+    let report = match read_input(path, MAX_FILE_BYTES).map(|input| Fixture::parse(&input)) {
         Ok(Ok(fixture)) => replay(fixture, injection),
         Ok(Err(diagnostic)) => Report::rejected(diagnostic),
         Err(_) => Report::unavailable(),
@@ -112,6 +112,104 @@ fn run_vulkan_check() -> ExitCode {
     }
 }
 
+fn inspect(path: &OsStr, shader: bool) -> Result<(), &'static str> {
+    // The OS error isn't shown, as it can name a path.
+    let bytes = read_input(path, nw_shader::MAX_CODE_BYTES).map_err(|_| "Cannot read input.")?;
+    let words = nw_shader::code_words(&bytes)
+        .map_err(|_| "Input must contain 1 to 1048576 bytes of complete little-endian dwords.")?;
+    if shader {
+        let instructions =
+            nw_shader::Instructions::new(&words).map_err(|_| "Invalid code size.")?;
+        let mut count = 0;
+        for result in instructions {
+            match result {
+                Ok(_) => count += 1,
+                Err(error) => {
+                    let pc = match error {
+                        nw_shader::Error::Instruction { pc, .. }
+                        | nw_shader::Error::UnsupportedOpcode { pc, .. } => pc,
+                        _ => 0,
+                    };
+                    eprintln!("Shader inspection stopped at byte offset {pc}.");
+                    return Err("Unsupported or truncated instruction.");
+                }
+            }
+        }
+        println!(
+            "RDNA snapshot: {count} named instructions, {} dwords.\nLinear decoding only; this command does not compile or execute.",
+            words.len()
+        );
+    } else {
+        let packets = nw_gpu::Packets::new(&words).map_err(|_| "Invalid stream size.")?;
+        let mut count = 0;
+        for result in packets {
+            match result {
+                Ok(_) => count += 1,
+                Err(error) => {
+                    let offset = match error {
+                        nw_gpu::Error::UnsupportedType { offset, .. }
+                        | nw_gpu::Error::Truncated { offset, .. } => offset,
+                        _ => 0,
+                    };
+                    eprintln!("PM4 inspection stopped at dword offset {offset}.");
+                    return Err("Unsupported packet type or truncated packet.");
+                }
+            }
+        }
+        println!(
+            "PM4 snapshot: {count} packets, {} dwords.\nFraming only; opcode payload semantics and execution are not validated.",
+            words.len()
+        );
+    }
+    Ok(())
+}
+
+fn compile_file(path: &OsStr) -> Result<(), &'static str> {
+    // The OS error isn't shown, as it can name a path.
+    let bytes = read_input(path, nw_shader::MAX_CODE_BYTES).map_err(|_| "Cannot read input.")?;
+    if bytes.is_empty()
+        || !bytes.len().is_multiple_of(4)
+        || bytes.len() / 4 > nw_shader::memory::MAX_COMPILE_INSTRUCTIONS
+    {
+        return Err("Compilation requires 1 to 65536 bytes of complete dwords.");
+    }
+    let memory = nw_memory::Memory::new(bytes.len());
+    let backing = memory
+        .allocate(bytes.len())
+        .map_err(|_| "Cannot allocate code backing.")?;
+    let range = nw_memory::ByteRange::new(nw_memory::GuestVa(0x1000), bytes.len() as u64)
+        .map_err(|_| "Invalid code range.")?;
+    let mapping = memory
+        .map(range, backing, 0, nw_memory::Protection::ReadWrite)
+        .map_err(|_| "Cannot map code backing.")?;
+    memory
+        .lease(mapping)
+        .map_err(|_| "Cannot lease code backing.")?
+        .write(range.start(), &bytes)
+        .map_err(|_| "Cannot populate code backing.")?;
+    let snapshot = nw_shader::memory::Snapshot::capture(&memory, mapping, range)
+        .map_err(|_| "Cannot capture code.")?;
+    let mut options = nw_shader::translate::TranslateOptions::compute(32, 0);
+    options.strict_mode_writes = true;
+    let shader = nw_shader::memory::compile(snapshot, &options)
+        .map_err(|_| "Shader compilation refused: malformed, unsupported, or over budget.")?;
+    println!(
+        "Verified SSA: {} CFG blocks, {} IR instructions.\nSynthetic profile: compute, wave32, no user SGPRs, code base 0x1000.\nNo SPIR-V emission or GPU execution.",
+        shader.compiled.stats.cfg_blocks, shader.compiled.stats.instructions
+    );
+    Ok(())
+}
+
+fn run_tool(result: Result<(), &'static str>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn unsupported_command() -> ExitCode {
     // Do not echo arguments: they may contain a private title name or local path.
     eprintln!("Unsupported command. Use --help. Guest execution is not implemented.");
@@ -126,13 +224,17 @@ fn main() -> ExitCode {
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
-             neonwake vulkan-info | vulkan-check\n\
+             neonwake vulkan-info | vulkan-check\n       \
+             neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
             "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and host-authored offscreen checks only\nTarget-title compatibility: unverified"
         ),
+        ["inspect-shader", _] => return run_tool(inspect(&args[1], true)),
+        ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
+        ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(),
         ["replay", _] => return run_replay(&args[1], None),

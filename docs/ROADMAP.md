@@ -10,8 +10,8 @@ Revised 1 December 2026. Build the runtime, guest GPU front end, shader compiler
 memory model and Vulkan backend in Rust. Use direct Vulkan through ash. Preserve
 KytyPS5 only as historical research/comparison material; no C++ production bridge.
 
-The active tree contains a status CLI and standalone CPU memory contracts, not an
-executable translation layer. The
+The active tree contains a status/inspection CLI, CPU memory contracts, bounded
+RDNA instruction decoding and PM4 packet framing, not an executable translation layer. The
 historical import is preserved at `c4b95202ba1e07071efaee85168bcecb76af253f`.
 No title boot, GPU fidelity, FPS or hardware requirement is established.
 
@@ -47,6 +47,13 @@ No GPU hardware is needed to start parser/IR/state-model work. Actual GPU execut
 and private title evidence remain separate gates. Missing inputs mean untested.
 
 ## Work items
+
+The [RPS5E reuse review](RPS5E_REUSE.md) adds an implementation source for NW-18 and
+NW-20: packet framing, instruction decoding, CFG/SSA translation, optimization and
+resource planning are present with synthetic tests and canonical-memory snapshots.
+Neither issue is complete: queue semantics, SPIR-V and GPU execution remain.
+Its adoption table also maps later loader, wave, texture and RT candidates to the
+existing issues; these candidates do not change their acceptance gates.
 
 ### M0 - Rust foundation and replay
 

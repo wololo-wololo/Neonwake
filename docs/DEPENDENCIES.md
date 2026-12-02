@@ -10,6 +10,7 @@ include the required licence notices in any binary release.
 | `ash` | 0.38.0+1.3.281 | MIT (offered as MIT OR Apache-2.0) | Direct Vulkan bindings, pinned with `=` |
 | `libloading` | 0.8.9 | ISC | Used by `ash` to load Vulkan at run time |
 | `cfg-if` | 1.0.5 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` |
+| `smallvec` | 1.16.6 | MIT (offered as MIT OR Apache-2.0) | Small operand lists in `nw-shader`, pinned with `=` |
 | `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
@@ -17,7 +18,7 @@ include the required licence notices in any binary release.
 Licences come from each crate's Cargo metadata, as shown by `cargo tree`. Their source
 code has not been audited.
 
-The MIT notices for `windows-sys`, `windows-link` and `libc` are in `LICENSES`. The
+The MIT notices for `smallvec`, `windows-sys`, `windows-link` and `libc` are in `LICENSES`. The
 other crates' notices still need to be added before any binary release.
 
 `nw-host` uses these bindings instead of copied declarations:

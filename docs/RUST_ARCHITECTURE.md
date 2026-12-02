@@ -9,7 +9,14 @@ are intermediate evidence only.
 
 Decision date: **1 December 2026**. Status: selected implementation direction, not a
 validated emulator. The user selected a fresh Rust runtime, with KytyPS5 retained in
-Git history. The bootstrap CLI is implemented; the subsystems below are planned.
+Git history. The bootstrap CLI, instruction/packet inspection, and
+[CFG/SSA shader pipeline](SHADER_COMPILER.md) are implemented. GPU emission and
+execution remain separate gates.
+
+The [RPS5E reuse review](RPS5E_REUSE.md) records a pinned Rust reference and the
+shader compiler and PM4 components now adapted into this workspace. Reusing these components keeps
+the Rust direction and canonical-memory contract; it does not adopt that project's
+runtime globals, memory ownership, compatibility claims or GPU fallback policies.
 
 ## Decision and difference from KytyPS5
 
@@ -52,6 +59,7 @@ coverage and license notices at those revisions.
 
 | Candidate | Verified capability | Decision for Neonwake |
 | --- | --- | --- |
+| [RPS5E](https://github.com/keklick1337/rps5e/tree/22e26be3326a3d06fe1f5dd937a0fa8fcf996196) | Rust RDNA decoder, CFG/SSA, optimization, resource planning and synthetic interpreter; GPL-2.0-only. | Adapted as `nw-shader` behind canonical memory snapshots; PM4 definitions in `nw-gpu`. [Provenance and further candidates](RPS5E_REUSE.md). |
 | [ash](https://github.com/ash-rs/ash) | Rust Vulkan bindings, typed Vulkan handles and extension interfaces. | Selected. We need direct control of allocations, barriers, BDA, subgroups and RT. Unsafe calls stay in a small audited backend. |
 | [wgpu](https://github.com/gfx-rs/wgpu), [feature documentation](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.EXPERIMENTAL_RAY_QUERY) | Portable Rust API; current native features include experimental ray queries and other advanced features. | Not the primary emulation backend. This is not a claim that wgpu lacks RT. Proving guest aliasing, synchronization and shader behavior through its abstraction adds an unneeded constraint for the first backend. |
 | [Vulkano](https://vulkano.rs/) | Safe Vulkan wrapper with compile-time and runtime validity checks. | Viable alternative for a spike, but prefer a single application-owned resource and synchronization model to layering emulator ownership over wrapper ownership. No measured speed claim. |

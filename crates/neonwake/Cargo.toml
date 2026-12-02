@@ -8,7 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nw-gpu = { path = "../nw-gpu" }
+nw-memory = { path = "../nw-memory" }
 nw-replay = { path = "../nw-replay" }
+nw-shader = { path = "../nw-shader" }
 nw-vulkan = { path = "../nw-vulkan" }
 
 [lints]

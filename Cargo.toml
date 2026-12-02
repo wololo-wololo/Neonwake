@@ -1,10 +1,12 @@
 [workspace]
 members = [
     "crates/neonwake",
+    "crates/nw-gpu",
     "crates/nw-host",
     "crates/nw-kernel",
     "crates/nw-memory",
     "crates/nw-replay",
+    "crates/nw-shader",
     "crates/nw-vulkan",
 ]
 resolver = "3"
