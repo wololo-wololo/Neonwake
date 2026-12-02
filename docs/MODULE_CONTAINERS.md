@@ -1,0 +1,85 @@
+# Module container inspection and payload mapping
+
+Research and implementation plan, 2 December 2026. Related: #16 and the remaining
+console-format boundary after #17. This milestone establishes a non-executing
+container reader; it does not authorize executing arbitrary input or establish
+target-title startup. Private input and module-specific findings stay ignored.
+
+## Research and evidence
+
+The public [homebrew container writer](https://github.com/ps5-payload-dev/sdk/blob/6dfb63e80473652badecb1bbe56897a884fd0733/samples/install_app/make_fself.py)
+documents a 32-byte little-endian header and 32-byte entry records, followed by an
+embedded ELF header/program table. Its data entries select ELF program headers by
+ordinal. Source offsets are container-relative; destination file offsets come
+from the selected ELF program record. Stored and decoded lengths equal p_filesz
+for its plain, uncompressed data. Digest entries refer to data-entry ordinals,
+not program ordinals. That distinction must survive validation.
+
+The [independent public format declarations](https://github.com/ps5-payload-dev/ftpsrv/blob/master/self.h)
+describe two magic values with common outer fields. This establishes structural
+inspection for both families, not equivalent payload semantics for every variant.
+The [GPL-2.0-compatible layout declarations](https://github.com/shadps4-emu/shadPS4/blob/d3a794b59b3c9a59c6451e0e21bfb0f4b920f440/src/core/loader/elf.h)
+corroborate the legacy header and blocked data selector. Sources differ on some
+field widths; the bounded program-count limit makes high selector values invalid
+rather than silently masking them.
+
+The SDK and ftpsrv repositories are GPL-3.0 sources. They supply format facts
+only: no source, algorithm implementation, fixture, key or signature is imported.
+The reader and fixtures are independently authored. This document is not a claim
+that arbitrary code from those sources is compatible with this repository.
+
+The [ELF program-loading contract](https://gabi.xinuos.com/elf/07-pheader.html)
+distinguishes initialized p_filesz bytes from the p_memsz zero tail. An embedded
+header does not make payload bytes available. Dynamic and TLS records may describe
+subranges of a load without owning a separate container entry. The writer also
+has a special version trailer beyond its declared file extent; unexplained
+trailers will be explicitly unsupported in the first payload profile.
+
+## Planned contract
+
+1. Parse borrowed immutable input, with caps before allocation/traversal. Validate
+   fixed header, entry table, declared extents and ELF64 little-endian x86-64
+   header/program-table bounds. Retain private metadata without Debug-dumping
+   input bytes. Structural validity is separate from payload availability.
+2. Admit only an explicit public plaintext legacy profile for payload mapping.
+   Reject encryption, compression, unknown flags/profiles, extent transforms,
+   duplicate data owners, invalid digest references and unexplained trailers.
+   No entropy-based guesses, key handling or decryption paths are planned.
+3. Keep container, ELF-file and guest-address coordinates distinct. Bind each
+   data row to exactly one program ordinal and validate its exact initialized
+   length. Check every nonempty program-file range has proven source coverage;
+   non-owning records may reuse an existing range. Reject ambiguous overlapping
+   data sources. Compare header/table bytes if a payload also claims them.
+4. Provide bounded logical ELF reconstruction only after coverage is complete.
+   Gaps are file padding, never initialized guest bytes. Section tables remain
+   unsupported in this initial reconstruction profile. Feed compatible authored
+   images through the existing Image/load_program APIs and canonical Memory;
+   preserve their ABI/type/linking restrictions rather than relax them to pass.
+5. Add `inspect-module` with redacted reason codes and separate structure,
+   payload-mapping and execution statuses. It reads files but never runs code,
+   writes extracted files or prints names, raw bytes or guest addresses.
+
+Initial bounds: 256 MiB input, 512 outer entries, 128 ELF program headers and
+64 MiB reconstructed ELF (the existing loader's cap). These are explicit bounded
+profiles, not production-title capacity claims. Metadata parsing is O(E + P).
+Payload-map sorting and interval checks are O(E log E + P log E); copying or
+comparing initialized bytes is bounded by the input/output caps. Metadata storage
+is O(E + P); reconstruction additionally owns O(F) output bytes. No recursive
+walks or allocations proportional to guest virtual-address gaps.
+
+## Validation plan
+
+Use independently authored containers around existing ELF fixtures. Test different
+physical and logical offsets, scrambled entry order, digest-vs-data selection,
+non-owning dynamic/TLS coverage, header overlaps and conflicts, BSS separation,
+alias identity after loading, exact limits, arithmetic overflow and truncation.
+Unknown, transformed, missing or conflicting data must fail closed. Add deterministic
+malformed-input coverage, three increasing metadata/payload sizes and deliberately
+broken variants which must fail tests. CLI tests must check redaction and exit
+statuses. Validate clean committed source with the pinned Rust toolchain, workspace
+debug/release, formatting, Clippy and smoke checks; obtain independent review.
+
+Only after that validation, apply the reader to the private read-only startup
+inventory. Preserve its actual failure categories locally. If source bytes are
+unavailable or the profile is unsupported, stop dependent import/TLS decoding at
+that demonstrated boundary. Do not invent offsets, imports or startup evidence.
