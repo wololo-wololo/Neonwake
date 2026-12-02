@@ -259,38 +259,30 @@ native CPU interception and all title gameplay/performance gates remain #4-#6,
 
 ## Integration with concurrent work
 
-The inspected heads of Joao's #38-#41 are recorded in the research plan. None was
-merged or overwritten here. The GPU report adds its own canonical execution evidence
-without changing the existing CPU submission schema; reconcile with #38's final
-report format on integration. #39's failure work and this scheduler's fault tests
-must both remain. `Gpu::enqueue` is separate from the existing synchronous submit
-helper, and draw recording shares the existing image/pipeline helpers.
+#38-#41 are merged into `main`, and this branch merges them:
 
-This PR has one fault-injection mechanism, the test-only counter in
-`schedule_driver::checkpoint()`: every call counts, and call number `at` fails
-with `ERROR_OUT_OF_DEVICE_MEMORY`. #39 (`ddba80a2`, unmerged) adds another one,
-`gpu::injected(Call)`, which fails the next call of a named kind once. Whichever
-merges second must fold the two into #39's, keeping both kinds of test:
+- **Report format (#38):** GPU replay fills each submission's `generations`
+  as CPU replay does: the backings whose canonical version changed during it,
+  with the new version. `GpuEvidence::generations` still records every
+  backing's version after each submission.
+- **One fault-injection mechanism (#39):** `gpu::injected(Call)` is the only
+  one. `gpu::FAULT` holds a `Fault`: `Fault::Call(call, result)` fails the
+  next call of that kind once, as #39's tests use it, and `Fault::Nth { at,
+  count }` counts every call and fails call `at` with
+  `ERROR_OUT_OF_DEVICE_MEMORY`, as the scheduler's tests use it. The former
+  `schedule_driver::checkpoint()` sites became `Call::Allocate` (already at
+  that point), `Call::Flush`, `Call::Invalidate`, `Call::Descriptor` and, after
+  a real submission in `Gpu::enqueue`, `Call::Submitted`, whose failure still
+  means an unknown outcome. #39's `Call::Submit` fails before submitting, so it
+  isn't reused there.
+- **Unknown completion (#41):** `Gpu::mark_unknown` also sets `uncertain`, so a
+  later `completed` can't declare the device idle, and `wait_idle` keeps
+  `in_flight` set for an uncertain submission. `Gpu::enqueue` is separate from
+  the synchronous submit helper, and draw recording shares the existing
+  image/pipeline helpers.
 
-1. Move the counter into #39's `FAULT` in `gpu.rs` as a second mode, for example
-   `Option<Fault>` with `Fault::Call(Call, vk::Result)` and `Fault::Nth(at,
-   count)`. `injected(call)` counts every call and, in `Nth` mode, fails call
-   `at` with `ERROR_OUT_OF_DEVICE_MEMORY`.
-2. Replace each `checkpoint()` call with `injected(..)`: `Gpu::allocate` uses
-   #39's existing `Call::Allocate`, which is at the same point, and must not
-   call both; the flush in `upload` and the invalidate in `download` use new
-   `Call::Flush` and `Call::Invalidate`; the descriptor pool and update in
-   `check::record_dispatch` use a new `Call::Descriptor`.
-3. `Gpu::enqueue`'s check after a real submission becomes a new
-   `Call::Submitted`, whose failure keeps today's meaning: an unknown result
-   (`ERROR_UNKNOWN`) for work that was submitted. #39's `Call::Submit` fails
-   before submitting, so it can't be reused here.
-4. Delete `checkpoint()` and its thread-local, and make the scheduler fault tests
-   set `Fault::Nth` and read the count back from it.
-
-#41's presentation lifetime and fallible-finalization findings remain with that
-PR. Rendering completion is not presentation completion. #40/#41 CLI changes need
-normal merge review. #42's identical nonblocking read-lease API is already included
+Rendering completion is not presentation completion. The CLI keeps #40's
+`matrix` and #41's `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API is already included
 here as the small prerequisite; its loader/executor changes remain on that PR.
 Independent review of costs, unsafe ownership and integration is required before
 merge. Required missing evidence must remain visible rather than closing #22 by

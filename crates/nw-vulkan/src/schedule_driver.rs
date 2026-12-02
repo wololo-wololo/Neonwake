@@ -13,28 +13,6 @@ use vk::{
     PipelineStageFlags2 as Stage,
 };
 
-#[cfg(test)]
-thread_local! {
-    static FAULT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
-}
-/// Deterministic test-only resource failure; no environment-controlled behavior.
-pub(crate) fn checkpoint() -> Result<(), crate::Error> {
-    #[cfg(test)]
-    {
-        FAULT.with(|f| {
-            let (at, count) = f.get();
-            f.set((at, count + 1));
-            if at != 0 && at == count + 1 {
-                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())
-            } else {
-                Ok(())
-            }
-        })
-    }
-    #[cfg(not(test))]
-    Ok(())
-}
-
 /// Pipelines are created once per device and owned by `gpu` until it is
 /// destroyed; batches only add descriptor pools and per-draw images.
 pub(crate) struct Vulkan {
@@ -68,7 +46,7 @@ impl Vulkan {
         self.messages.snapshot()
     }
     pub fn new(index: usize) -> Result<Self, Error> {
-        let context = Context::new(true)?;
+        let context = Context::new(true, false)?;
         let devices = context.devices()?;
         let &physical = devices.get(index).ok_or(Error::Invalid)?;
         // SAFETY: physical was enumerated from this live instance.
@@ -90,7 +68,7 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: profile checks every enabled feature; family supports graphics
         // and compute and belongs to the physical device from this context.
-        let mut gpu = unsafe { Gpu::new(context, physical, family) }?;
+        let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
         // SAFETY: both authored compute shaders were built for Vulkan 1.3 and
         // validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
@@ -595,6 +573,7 @@ unsafe fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::{FAULT, Fault};
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn invalidate_failure_after_gpu_completion_closes_memory_and_retires() {
@@ -605,7 +584,7 @@ mod tests {
         let r = ByteRange::new(GuestVa(0), 64).unwrap();
         let mapping = m.map(r, b, 0, Protection::ReadWrite).unwrap();
         let mut core = Core::new(Vulkan::new(0).unwrap(), m.clone(), 2, 4096).unwrap();
-        FAULT.set((0, 0));
+        FAULT.set(None);
         core.submit(
             &[Binding {
                 mapping,
@@ -615,7 +594,7 @@ mod tests {
             &[Operation::Transform { words: 0 }],
         )
         .unwrap();
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Err(e) = core.poll() {
@@ -628,7 +607,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        FAULT.set((0, 0));
+        FAULT.set(None);
         assert_eq!(m.pending_operations(), Ok(0));
         assert!(matches!(
             m.try_lease_read(mapping),
@@ -743,9 +722,9 @@ mod tests {
         let mut driver = Vulkan::new(0).unwrap();
         let mut batch = driver.prepare(&transform_plan()).unwrap();
         // The work is submitted, but its outcome is reported as unknown.
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         let result = driver.submit(&mut batch, 1);
-        FAULT.set((0, 0));
+        FAULT.set(None);
         assert!(matches!(result, Err(SubmitError::Unknown(_))));
         // The timeline still reports the last accepted value, zero, at once,
         // and later even the uncertain value. Neither proves idleness.
@@ -788,15 +767,18 @@ mod tests {
     fn every_prepare_failure_destroys_partial_resources_before_success() {
         let plan = transform_plan();
         let mut driver = Vulkan::new(0).unwrap();
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let batch = driver.prepare(&plan).unwrap();
-        let count = FAULT.get().1;
+        let Some(Fault::Nth { count, .. }) = FAULT.get() else {
+            unreachable!()
+        };
+        FAULT.set(None);
         driver.retire(batch).unwrap();
         assert!(count >= 6);
         for at in 1..=count {
-            FAULT.set((at, 0));
+            FAULT.set(Some(Fault::Nth { at, count: 0 }));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
-            FAULT.set((0, 0));
+            FAULT.set(None);
             assert_eq!(driver.retained_objects(), 0, "checkpoint {at}");
             assert!(driver.messages().is_empty(), "{:?}", driver.messages());
         }

@@ -3,7 +3,10 @@
 use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
-use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
+use nw_replay::{
+    Fixture, Injection, MAX_FILE_BYTES, MAX_RESULTS_BYTES, Report, Results, Verdict, matrix_json,
+    replay,
+};
 use nw_vulkan::{Details, Profile};
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
@@ -23,7 +26,11 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
         Err(_) => Report::unavailable(),
     };
     println!("{}", report.to_json());
-    match report.verdict {
+    exit_code(report.verdict)
+}
+
+fn exit_code(verdict: Verdict) -> ExitCode {
+    match verdict {
         Verdict::Pass => ExitCode::SUCCESS,
         Verdict::Fail => ExitCode::from(1),
         Verdict::Untested => ExitCode::from(3),
@@ -37,11 +44,18 @@ fn run_gpu_replay(path: &OsStr, device: usize) -> ExitCode {
         Err(_) => Report::unavailable(),
     };
     println!("{}", report.to_json());
-    match report.verdict {
-        Verdict::Pass => ExitCode::SUCCESS,
-        Verdict::Fail => ExitCode::from(1),
-        Verdict::Untested => ExitCode::from(3),
-    }
+    exit_code(report.verdict)
+}
+
+fn run_matrix(path: &OsStr) -> ExitCode {
+    // As for replay, I/O errors are reduced to a reason code.
+    let unavailable = (None, nw_replay::Reason::InputUnavailable);
+    let (json, verdict) = match read_input(path, MAX_RESULTS_BYTES) {
+        Ok(input) => matrix_json(Results::parse(&input).as_ref().map_err(|&error| error)),
+        Err(_) => matrix_json(Err(unavailable)),
+    };
+    println!("{json}");
+    exit_code(verdict)
 }
 
 fn details_json(details: &Details) -> String {
@@ -100,8 +114,7 @@ fn run_vulkan_info() -> ExitCode {
     }
 }
 
-fn run_vulkan_check() -> ExitCode {
-    let run = nw_vulkan::check_devices();
+fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
     let checks = list(&run.results, |check| {
         let verdict = match check.profile.is_supported() {
             true if check.passed() => Verdict::Pass,
@@ -239,7 +252,8 @@ fn main() -> ExitCode {
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
              neonwake replay-gpu <fixture> --device <index>\n       \
-             neonwake vulkan-info | vulkan-check\n       \
+             neonwake matrix <results>\n       \
+             neonwake vulkan-info | vulkan-check | vulkan-present\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
@@ -251,7 +265,14 @@ fn main() -> ExitCode {
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["vulkan-info"] => return run_vulkan_info(),
-        ["vulkan-check"] => return run_vulkan_check(),
+        ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
+        #[cfg(windows)]
+        ["vulkan-present"] => return run_vulkan_check(nw_vulkan::check_presentation()),
+        #[cfg(not(windows))]
+        ["vulkan-present"] => {
+            eprintln!("The presentation check needs Windows.");
+            return ExitCode::from(3);
+        }
         ["replay", _] => return run_replay(&args[1], None),
         ["replay-gpu", _, "--device", index] => {
             return match index.parse::<usize>() {
@@ -259,6 +280,7 @@ fn main() -> ExitCode {
                 Err(_) => unsupported_command(),
             };
         }
+        ["matrix", _] => return run_matrix(&args[1]),
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {
                 Some(injection) => run_replay(&args[1], Some(injection)),

@@ -36,6 +36,8 @@ fn run_steps(
             } => {
                 let id = submissions.len();
                 let mut executed = 0;
+                // Drops what earlier steps published.
+                memory.clear_published();
                 let result = synthetic::execute(
                     &fixture.payloads[payload].bytes,
                     &fixture.payloads,
@@ -44,10 +46,14 @@ fn run_steps(
                     injection == Some(Injection::SkippedWork),
                     &mut executed,
                 );
+                // Recorded even if the submission failed, as its earlier
+                // packets may already have published.
+                let generations = memory.take_published();
                 submissions.push(Submission {
                     queue,
                     required: work,
                     executed,
+                    generations,
                 });
                 let complete = if executed == work {
                     Ok(())
@@ -163,6 +169,10 @@ mod tests {
         // Two external writes; one published span per packet, plus one for the
         // dispatch that crosses a mapping boundary.
         assert_eq!(report.generations, [3, 6]);
+        // Backing 0 changes only through external writes. Submission 0
+        // publishes three spans to backing 1, and submission 1 two more.
+        let after: Vec<_> = report.submissions.iter().map(|s| &s.generations).collect();
+        assert_eq!(after, [&[(1, 4)], &[(1, 6)]]);
     }
 
     #[test]
@@ -206,18 +216,24 @@ mod tests {
         assert_eq!(report.diagnostics[0].command, Some(1));
         assert_eq!(report.submissions.len(), 1);
         assert_eq!(report.submissions[0].executed, 1);
+        // The dispatch before the failure published two spans.
+        assert_eq!(report.submissions[0].generations, [(1, 3)]);
         assert!(report.outputs.is_empty());
     }
 
     #[test]
     fn injected_faults_fail_through_the_real_checks() {
-        for (injection, reason) in [
-            (Injection::MissingBacking, Reason::MissingBacking),
-            (Injection::SkippedWork, Reason::SkippedWork),
-        ] {
+        // Without mappings nothing is published. Skipping the dispatch leaves
+        // only the copy's single span.
+        let cases: [(_, _, &[_]); 2] = [
+            (Injection::MissingBacking, Reason::MissingBacking, &[]),
+            (Injection::SkippedWork, Reason::SkippedWork, &[(1, 2)]),
+        ];
+        for (injection, reason, generations) in cases {
             let report = run(FIXTURE, Some(injection));
             assert_eq!(report.verdict, Verdict::Fail);
             assert_eq!(report.diagnostics[0].reason, reason);
+            assert_eq!(report.submissions[0].generations, generations);
         }
     }
 

@@ -1,6 +1,7 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::ptr;
 
@@ -8,7 +9,73 @@ use ash::{Device, vk};
 
 use crate::{Context, Error};
 
-const TIMEOUT_NS: u64 = 10_000_000_000;
+pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
+
+/// A Vulkan call that tests can make fail. Real allocation failure, timeout
+/// and device loss can't be caused safely on demand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    Allocate,
+    /// The flush in `upload`.
+    Flush,
+    /// The invalidate in `download`.
+    Invalidate,
+    /// The descriptor pool and update in `check::record_dispatch`.
+    Descriptor,
+    /// Fails before `submit` submits.
+    Submit,
+    /// After `enqueue` submitted: the work may run, and its outcome is
+    /// reported as unknown.
+    Submitted,
+    Wait,
+    #[cfg(windows)]
+    PresentWait,
+    #[cfg(windows)]
+    Finish,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    /// The next call of this kind returns this result instead of running, as
+    /// if Vulkan had returned it.
+    Call(Call, vk::Result),
+    /// Counts every call. Call number `at`, from 1, fails with
+    /// `ERROR_OUT_OF_DEVICE_MEMORY`; `at == 0` only counts.
+    Nth { at: usize, count: usize },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fault injected on this thread, if any.
+    pub static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    /// Set when a `Gpu` on this thread is dropped with completion unknown, so
+    /// its objects are leaked rather than destroyed.
+    pub static LEAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns the injected result for `call`. Always `Ok` outside tests.
+#[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
+pub(crate) fn injected(call: Call) -> Result<(), Error> {
+    #[cfg(test)]
+    match FAULT.get() {
+        Some(Fault::Call(target, result)) if target == call => {
+            FAULT.set(None);
+            return Err(result.into());
+        }
+        Some(Fault::Nth { at, count }) => {
+            FAULT.set(Some(Fault::Nth {
+                at,
+                count: count + 1,
+            }));
+            if at == count + 1 {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 /// Finds a memory type with every `required` flag. Types with any flag outside
 /// the basic set are skipped, because some need a feature that is not enabled.
@@ -130,6 +197,8 @@ impl Drop for Gpu {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
             self.objects.clear();
+            #[cfg(test)]
+            LEAKED.set(true);
             return;
         }
         self.destroy_idle();
@@ -170,13 +239,44 @@ impl Gpu {
     ///
     /// The caller must ensure that `physical` was enumerated from the instance
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
-    /// `dynamicRendering`, `timelineSemaphore`, and that `family` is one of its graphics and compute
-    /// queue families.
+    /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
+    /// graphics and compute queue families, and that the instance enabled every
+    /// extension that the device `extensions` depend on. Unsupported extensions
+    /// are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
         family: u32,
+        extensions: &[&CStr],
     ) -> Result<Self, Error> {
+        let presentation = extensions.contains(&ash::ext::swapchain_maintenance1::NAME);
+        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+        if presentation {
+            // SAFETY: physical belongs to the live instance.
+            let available = unsafe {
+                context
+                    .instance
+                    .enumerate_device_extension_properties(physical)
+            }?;
+            if !extensions.iter().all(|wanted| {
+                available
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(*wanted))
+            }) {
+                return Err(Error::UnsupportedPresentation);
+            }
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
+            // SAFETY: physical belongs to context; the output chain is live and correctly typed.
+            unsafe {
+                context
+                    .instance
+                    .get_physical_device_features2(physical, &mut query)
+            };
+            if maintenance.swapchain_maintenance1 == vk::FALSE {
+                return Err(Error::UnsupportedPresentation);
+            }
+        }
+        let extensions: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -187,8 +287,12 @@ impl Gpu {
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(&extensions)
             .push_next(&mut features);
-        let info = info.push_next(&mut timeline_features);
+        let mut info = info.push_next(&mut timeline_features);
+        if presentation {
+            info = info.push_next(&mut maintenance);
+        }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.
         let memory = unsafe {
@@ -203,8 +307,9 @@ impl Gpu {
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
-        // only one queue and the two listed features are requested. `info`
-        // borrows locals that outlive the call.
+        // only one queue and the two listed features are requested. Requested
+        // extensions are valid C strings whose instance dependencies are enabled,
+        // by the preconditions. `info` borrows locals that outlive the call.
         let device = unsafe { context.instance.create_device(physical, &info, None) }?;
         // SAFETY: `vkGetDeviceQueue` needs a queue created with the device.
         // Queue 0 of `family` was requested above, without creation flags.
@@ -283,12 +388,12 @@ impl Gpu {
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
-        crate::schedule_driver::checkpoint()?;
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
             .ok_or(Error::NoMemoryType)?;
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind);
+        injected(Call::Allocate)?;
         // SAFETY: `vkAllocateMemory` needs a live device, a non-zero size and a
         // memory type that exists and needs no extra feature. Vulkan never
         // reports a required size of zero. `kind` indexes this device's list,
@@ -434,7 +539,7 @@ impl Gpu {
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
-        crate::schedule_driver::checkpoint()?;
+        injected(Call::Flush)?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
         // range inside the mapping. The whole allocation is mapped; mapped_range
         // checks atom alignment and the allocation-tail exception against its size.
@@ -458,7 +563,7 @@ impl Gpu {
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
-        crate::schedule_driver::checkpoint()?;
+        injected(Call::Invalidate)?;
         // SAFETY: as for the flush in `upload`, for
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
@@ -477,34 +582,114 @@ impl Gpu {
         Ok(output)
     }
 
-    /// Submits once and waits. On any error, completion is treated as unknown,
+    /// Submits, waiting for and signaling the given semaphores, then waits for
+    /// the work to complete. On any error, completion is treated as unknown,
     /// and everything `self` owns is leaked when it is dropped.
     ///
     /// # Safety
     ///
     /// The caller must ensure that `commands` is executable, came from `self`,
-    /// has never been submitted and has correct synchronization, that all its
-    /// resources are owned by `self`, and that this is the first call on `self`.
+    /// has never been submitted and has correct synchronization, and that all
+    /// its resources and the semaphores are owned by `self`. Each semaphore to
+    /// wait for must have a pending signal, and each one to signal must be
+    /// unsignaled with no pending wait. Every earlier call on `self` must have
+    /// succeeded, so no work is pending.
     ///
     /// If this succeeds, the submitted work has completed.
-    pub unsafe fn submit(&mut self, commands: vk::CommandBuffer) -> Result<(), Error> {
+    pub unsafe fn submit(
+        &mut self,
+        commands: vk::CommandBuffer,
+        waits: &[vk::SemaphoreSubmitInfo],
+        signals: &[vk::SemaphoreSubmitInfo],
+    ) -> Result<(), Error> {
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-        let submit = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
+        let submit = [vk::SubmitInfo2::default()
+            .command_buffer_infos(&commands)
+            .wait_semaphore_infos(waits)
+            .signal_semaphore_infos(signals)];
+        // SAFETY: `vkResetFences` needs live fences that no pending submission
+        // uses. The field invariant gives the first. Every earlier submission
+        // succeeded, so the fence was waited on and nothing is pending.
+        unsafe { self.device.reset_fences(&[self.fence]) }?;
         self.in_flight = true;
+        injected(Call::Submit)?;
         // SAFETY: `vkQueueSubmit2` needs `synchronization2`, an executable
-        // command buffer for this queue's family, an unsignaled and unused
-        // fence, and exclusive access to the queue and fence. `new` enabled the
-        // feature and set up the pool, queue and fence, and this is the first
-        // submission. `&mut self` gives exclusive access. The resources stay
-        // alive because `Drop` destroys nothing while `in_flight` is set.
+        // command buffer for this queue's family, valid semaphore operations, an
+        // unsignaled and unused fence, and exclusive access to the queue and
+        // fence. `new` enabled the feature and set up the pool, queue and fence,
+        // the fence was just reset, and the preconditions cover the rest.
+        // `&mut self` gives exclusive access. The resources stay alive because
+        // `Drop` destroys nothing while `in_flight` is set.
         unsafe { self.device.queue_submit2(self.queue, &submit, self.fence) }?;
+        injected(Call::Wait)?;
         // SAFETY: `vkWaitForFences` needs a non-empty list of live fences of
         // this device, which the field invariant and `new` establish.
         unsafe { self.device.wait_for_fences(&[self.fence], true, TIMEOUT_NS) }?;
-        // The fence was signaled, so the only submission has completed and the
-        // field invariant holds. A timeout is an error and does not reach here.
+        // The fence was signaled, so the submission has completed and the field
+        // invariant holds. A timeout is an error and does not reach here.
         self.in_flight = false;
         Ok(())
+    }
+}
+
+/// Used only by the Windows presentation check.
+#[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
+impl Gpu {
+    /// Waits for the owned queue and propagates finalization errors.
+    /// Presentation retirement must be established separately by its fence.
+    ///
+    /// # Safety-usable invariant
+    /// On success all queue work is complete. On error the unknown-completion
+    /// flag remains set, so Drop retains the device and all owned children.
+    #[cfg(windows)]
+    pub fn wait_idle(&mut self) -> Result<(), Error> {
+        let result = injected(Call::Finish).and_then(|()| {
+            // SAFETY: this object owns the device's sole queue and &mut self
+            // excludes concurrent calls. Callers use the queue only while
+            // borrowing this Gpu; the presentation owner is on this thread.
+            unsafe { self.device.device_wait_idle() }.map_err(Error::from)
+        });
+        // An uncertain submission keeps `in_flight` set, as its invariant
+        // requires, even though the device is now idle.
+        self.in_flight = result.is_err() || self.uncertain;
+        result
+    }
+
+    /// Creates a binary semaphore owned by `self`.
+    pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
+        // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the
+        // default is a binary semaphore.
+        let semaphore = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }?;
+        // SAFETY: `own` needs a new, unowned child, which `semaphore` is.
+        unsafe { self.own(Object::Semaphore(semaphore)) };
+        Ok(semaphore)
+    }
+
+    /// The instance and loader this device was created from.
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// The device's only queue. Using it needs `&mut self` for exclusive access.
+    pub fn queue(&mut self) -> vk::Queue {
+        self.queue
+    }
+
+    /// Whether no submitted work may still be pending.
+    pub fn is_idle(&self) -> bool {
+        !self.in_flight
+    }
+
+    /// Treats completion as unknown, so everything is leaked when `self` is
+    /// dropped. Use it when work outside [`Self::submit`], such as presentation,
+    /// fails in a way that leaves its state unknown.
+    pub fn mark_unknown(&mut self) {
+        // `uncertain` stops a later `completed` from declaring the device idle.
+        self.in_flight = true;
+        self.uncertain = true;
     }
 }
 
@@ -596,9 +781,8 @@ impl Gpu {
                 .queue_submit2(self.queue, &infos, vk::Fence::null())
         };
         // Tests can report an unknown outcome for work that was submitted.
-        let result = result.and_then(|()| {
-            crate::schedule_driver::checkpoint().map_err(|_| vk::Result::ERROR_UNKNOWN)
-        });
+        let result =
+            result.and_then(|()| injected(Call::Submitted).map_err(|_| vk::Result::ERROR_UNKNOWN));
         match result {
             Ok(()) => {
                 self.latest = value;

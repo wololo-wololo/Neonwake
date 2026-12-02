@@ -237,6 +237,15 @@ fn wait(s: &mut Scheduler, token: nw_vulkan::schedule::Token) -> Result<(), Erro
     }
 }
 
+/// The backings whose version differs, with their new version, in backing
+/// order. O(k) for k backings.
+fn changed(before: &[u64], after: &[u64]) -> Vec<(usize, u64)> {
+    (0..after.len())
+        .filter(|&i| before.get(i) != Some(&after[i]))
+        .map(|i| (i, after[i]))
+        .collect()
+}
+
 fn steps(
     fixture: &Fixture,
     c: &Canonical,
@@ -263,7 +272,9 @@ fn steps(
                     queue: *queue,
                     required: *work,
                     executed: 0,
+                    generations: Vec::new(),
                 });
+                let before = c.versions().ok();
                 let run = (|| {
                     if *queue != 0 {
                         return Err(Reason::UnsupportedCapability.into());
@@ -303,6 +314,11 @@ fn steps(
                 // A failed GPU publication can leave versions inaccessible;
                 // preserve that absence rather than reading a stale mirror.
                 if let Ok(versions) = c.versions() {
+                    // As in CPU replay: each backing this submission
+                    // published to, with its generation after it.
+                    if let Some(before) = before {
+                        report.submissions[id].generations = changed(&before, &versions);
+                    }
                     report.gpu.as_mut().unwrap().generations.push(versions);
                 }
                 report.gpu.as_mut().unwrap().stats = s.stats();
@@ -452,6 +468,9 @@ mod tests {
             (4, 4, 4)
         );
         assert_eq!(evidence.generations, vec![vec![2, 3], vec![3, 5]]);
+        // Per submission, the backings whose version changed, as in CPU replay.
+        let changed: Vec<_> = gpu.submissions.iter().map(|s| &s.generations).collect();
+        assert_eq!(changed, [&vec![(0, 2), (1, 3)], &vec![(0, 3), (1, 5)]]);
         let text = std::str::from_utf8(FIXTURE)
             .unwrap()
             .replacen("work=2", "work=3", 1);

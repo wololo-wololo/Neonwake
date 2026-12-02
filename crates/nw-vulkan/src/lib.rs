@@ -5,6 +5,8 @@
 mod check;
 mod gpu;
 mod messages;
+#[cfg(windows)]
+mod present;
 pub mod schedule;
 mod schedule_driver;
 
@@ -16,6 +18,8 @@ use ash::{Entry, Instance, vk};
 
 pub use check::{CheckResult, CheckRun, check_devices};
 use messages::Messages;
+#[cfg(windows)]
+pub use present::check_presentation;
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// The last one makes synchronization validation track shader accesses.
@@ -48,6 +52,15 @@ pub enum Error {
     DuplicateBatch,
     /// A submission's outcome is unknown, so the device is never destroyed.
     CompletionUnknown,
+    /// The presentation check's window could not be created or resized.
+    Window,
+    /// The presentation check's window had no size when it should be visible.
+    NotVisible,
+    /// The device cannot present to the window with the formats and usage the
+    /// presentation check needs.
+    UnsupportedSurface,
+    /// Explicit presentation-fence capability is absent.
+    UnsupportedPresentation,
     Vulkan(vk::Result),
 }
 
@@ -123,6 +136,22 @@ struct Context {
     _entry: Entry,
 }
 
+#[cfg(windows)]
+impl Context {
+    /// The surface functions of this instance, for presentation.
+    fn surface_fns(
+        &self,
+    ) -> (
+        ash::khr::surface::Instance,
+        ash::khr::win32_surface::Instance,
+    ) {
+        (
+            ash::khr::surface::Instance::new(&self._entry, &self.instance),
+            ash::khr::win32_surface::Instance::new(&self._entry, &self.instance),
+        )
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         if let Some((functions, messenger)) = self.messenger.take() {
@@ -145,8 +174,9 @@ impl Drop for Context {
 impl Context {
     /// With `validate`, requests core and synchronization validation, and fails
     /// if the layer is missing. External layer settings can override this
-    /// request, so `check_devices` also proves that hazards are detected.
-    fn new(validate: bool) -> Result<Self, Error> {
+    /// request, so `check_devices` also proves that hazards are detected. With
+    /// `surface`, also enables the extensions for Win32 window surfaces.
+    fn new(validate: bool, surface: bool) -> Result<Self, Error> {
         // SAFETY: `Entry::load` needs the system Vulkan library to be a
         // conforming loader whose initialization is sound. That is a trust
         // assumption about the host that cannot be checked here.
@@ -169,7 +199,19 @@ impl Context {
         let messages = Messages::default();
         let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let layers = [VALIDATION_LAYER.as_ptr()];
-        let extensions = [debug_utils::NAME.as_ptr(), layer_settings::NAME.as_ptr()];
+        let mut extensions = Vec::new();
+        if validate {
+            extensions.extend([debug_utils::NAME.as_ptr(), layer_settings::NAME.as_ptr()]);
+        }
+        if surface {
+            extensions.extend([
+                ash::khr::surface::NAME.as_ptr(),
+                ash::khr::get_surface_capabilities2::NAME.as_ptr(),
+                ash::ext::surface_maintenance1::NAME.as_ptr(),
+            ]);
+            #[cfg(windows)]
+            extensions.push(ash::khr::win32_surface::NAME.as_ptr());
+        }
         let enabled = vk::TRUE;
         // ash's `values` helper counts bytes, but Vulkan counts `VkBool32`s. Using
         // it would let the layer read past `enabled`, so set the fields directly.
@@ -187,11 +229,12 @@ impl Context {
         // outlives the call. If it succeeds, `Context` owns both and drops the
         // list after destroying the instance. Leaking one leaks the other.
         let mut instance_messenger = unsafe { messages.messenger_info() };
-        let mut info = vk::InstanceCreateInfo::default().application_info(&application);
+        let mut info = vk::InstanceCreateInfo::default()
+            .application_info(&application)
+            .enabled_extension_names(&extensions);
         if validate {
             info = info
                 .enabled_layer_names(&layers)
-                .enabled_extension_names(&extensions)
                 .push_next(&mut settings)
                 .push_next(&mut instance_messenger);
         }
@@ -390,7 +433,7 @@ pub fn discover() -> Result<Vec<Profile>, Error> {
 }
 
 fn profiles(validate: bool) -> Result<Vec<Profile>, Error> {
-    let context = Context::new(validate)?;
+    let context = Context::new(validate, false)?;
     Ok(context
         .devices()?
         .into_iter()

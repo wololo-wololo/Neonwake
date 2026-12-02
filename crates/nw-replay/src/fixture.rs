@@ -101,14 +101,14 @@ pub struct Fixture {
     pub(crate) expectations: Vec<Region>,
 }
 
-/// Most fields in any record, used by `map`.
+/// Most fields in any record: `map` in fixtures and `frames` in matrix results.
 const MAX_FIELDS: usize = 5;
 
 /// The `key=value` fields of one record; each must be used exactly once.
-struct Fields<'a>(HashMap<&'a str, &'a str>);
+pub(crate) struct Fields<'a>(HashMap<&'a str, &'a str>);
 
 impl<'a> Fields<'a> {
-    fn parse(tokens: impl Iterator<Item = &'a str>) -> Result<Self, Reason> {
+    pub(crate) fn parse(tokens: impl Iterator<Item = &'a str>) -> Result<Self, Reason> {
         let mut fields = HashMap::new();
         for token in tokens {
             let (key, value) = token.split_once('=').ok_or(Reason::MalformedFixture)?;
@@ -119,11 +119,20 @@ impl<'a> Fields<'a> {
         Ok(Self(fields))
     }
 
-    fn text(&mut self, key: &str) -> Result<&'a str, Reason> {
+    pub(crate) fn text(&mut self, key: &str) -> Result<&'a str, Reason> {
         self.0.remove(key).ok_or(Reason::MalformedFixture)
     }
 
-    fn number<T: TryFrom<u64>>(&mut self, key: &str) -> Result<T, Reason> {
+    /// Fails if any field was not used.
+    pub(crate) fn finish(self) -> Result<(), Reason> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Reason::MalformedFixture)
+        }
+    }
+
+    pub(crate) fn number<T: TryFrom<u64>>(&mut self, key: &str) -> Result<T, Reason> {
         let text = self.text(key)?;
         let (digits, radix) = match text.strip_prefix("0x") {
             Some(hex) => (hex, 16),
@@ -189,15 +198,20 @@ fn declare<T: Copy + Ord>(set: &mut BTreeSet<T>, flag: Option<T>) -> Result<(), 
     }
 }
 
+/// Numbered lines that are not blank or comments.
+pub(crate) fn records(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    (1..)
+        .zip(text.lines().map(str::trim))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+}
+
 impl Fixture {
     pub fn parse(input: &[u8]) -> Result<Self, Diagnostic> {
         if input.len() > MAX_FILE_BYTES {
             return Err(Reason::LimitExceeded.into());
         }
         let text = std::str::from_utf8(input).map_err(|_| Reason::MalformedFixture)?;
-        let mut lines = (1..)
-            .zip(text.lines().map(str::trim))
-            .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
+        let mut lines = records(text);
         let at = |line, reason: Reason| Diagnostic {
             line: Some(line),
             ..reason.into()
@@ -253,8 +267,7 @@ impl Fixture {
             "backing" => {
                 let bytes = self.backing(&mut fields, MAX_BACKING_BYTES - *backing_bytes)?;
                 *backing_bytes += bytes.len();
-                let generation = 1;
-                push(&mut self.memory.backings, Backing { bytes, generation })?;
+                push(&mut self.memory.backings, Backing::new(bytes))?;
             }
             "map" => {
                 check_count(self.memory.mapping_count())?;
@@ -299,11 +312,7 @@ impl Fixture {
             "expect" => push(&mut self.expectations, fields.region(&self.memory)?)?,
             _ => return Err(Reason::MalformedFixture),
         }
-        if fields.0.is_empty() {
-            Ok(())
-        } else {
-            Err(Reason::MalformedFixture)
-        }
+        fields.finish()
     }
 
     /// Reads explicit initial bytes; the size limit is checked before allocating.
