@@ -5,6 +5,7 @@
 //! guest memory through the scheduler.
 
 use ash::vk;
+use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
 
 use crate::check::{HOST_READ, SHADER_WRITE, compute_pipeline, record_dispatch, same_device};
@@ -36,15 +37,53 @@ impl GuestRun {
     }
 }
 
+/// The flattened resource-table words a module reads, each slot holding its
+/// guest word. A [`ResourceSnapshot`] leaves a slot zero while earlier GPU work
+/// still produces its word (`deferred_table_reads`), so a table is only built
+/// from a snapshot with none, or with the words the host read for them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedTable(Vec<u32>);
+
+impl ResolvedTable {
+    /// The snapshot's table. Fails with [`Error::GuestInterface`] while any
+    /// of its reads is deferred.
+    pub fn new(snapshot: &ResourceSnapshot) -> Result<Self, Error> {
+        Self::with_deferred(snapshot, &[])
+    }
+
+    /// The snapshot's table with `deferred[i]` in the slot of its `i`th
+    /// deferred read: the word the host read at that guest address after the
+    /// work producing it completed. Fails with [`Error::GuestInterface`]
+    /// unless there is one word per deferred read, each slot in the table.
+    pub fn with_deferred(snapshot: &ResourceSnapshot, deferred: &[u32]) -> Result<Self, Error> {
+        if deferred.len() != snapshot.deferred_table_reads.len() {
+            return Err(Error::GuestInterface);
+        }
+        let mut words = snapshot.flattened_resource_table.clone();
+        for (&(slot, _), &word) in snapshot.deferred_table_reads.iter().zip(deferred) {
+            *words.get_mut(slot as usize).ok_or(Error::GuestInterface)? = word;
+        }
+        Ok(Self(words))
+    }
+
+    /// A table without slots, for a module whose scalar loads read none.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 /// Largest storage buffer every device can bind (`maxStorageBufferRange`).
 const MAX_BUFFER_BYTES: usize = 1 << 27;
 
 /// Runs `module` as `groups` workgroups on the device at `index` in
 /// [`crate::discover`] order. `user_data` must hold the module's user-data
-/// words, `table` its flattened resource table words
-/// (`ResourceSnapshot::flattened_resource_table`), and `buffers` one entry per
-/// buffer binding. The module reads `table` as given, so a snapshot's
-/// `deferred_table_reads` must already be copied into it.
+/// words, `table` its flattened resource table, and `buffers` one entry per
+/// buffer binding. A [`ResolvedTable`] has every slot's guest word, so a slot
+/// whose word earlier GPU work still produces can't be read as zero.
 ///
 /// Bindings are guest memory, so two that name the same guest range must be
 /// one host buffer: bindings with the same base, length and words share one
@@ -59,12 +98,12 @@ pub fn run_compute(
     index: usize,
     module: &Module,
     user_data: &[u32],
-    table: &[u32],
+    table: &ResolvedTable,
     buffers: &[GuestBuffer],
     groups: u32,
 ) -> Result<GuestRun, Error> {
     let interface = module.interface();
-    let control = control_words(interface, user_data, table, buffers)?;
+    let control = control_words(interface, user_data, table.words(), buffers)?;
     let shared = shared_bindings(buffers)?;
     if !(1..=65535).contains(&groups) {
         return Err(Error::GuestInterface);

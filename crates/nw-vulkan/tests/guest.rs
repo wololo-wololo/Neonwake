@@ -5,7 +5,7 @@ use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use nw_shader::{
     decode_blob,
     memory::{self, Snapshot},
-    resources::{ShaderResourcePlan, ShaderStage},
+    resources::{ResourceSnapshot, ShaderResourcePlan, ShaderStage},
     spirv::{self, Module, status},
     ssa::{Function, Op},
     testing::{
@@ -15,7 +15,7 @@ use nw_shader::{
 };
 use nw_vulkan::{
     Error,
-    guest::{GuestBuffer, GuestRun, run_compute},
+    guest::{GuestBuffer, GuestRun, ResolvedTable, run_compute},
 };
 
 const LANES: usize = int_programs::LANES;
@@ -26,7 +26,9 @@ struct Lowered {
     /// V# base of each buffer binding, from the canonical-memory boundary.
     bases: Vec<u64>,
     /// The flattened resource table, from the same boundary.
-    table: Vec<u32>,
+    table: ResolvedTable,
+    /// The boundary's resources, for tests that change them.
+    resources: ResourceSnapshot,
     /// Words at `CONST_BASE`, for its bindings.
     constants: Vec<u32>,
 }
@@ -98,7 +100,8 @@ fn lower_run(
         module,
         user_data,
         bases,
-        table: resources.flattened_resource_table,
+        table: ResolvedTable::new(&resources).unwrap(),
+        resources,
         constants: constants.to_vec(),
     }
 }
@@ -320,7 +323,15 @@ fn inputs_that_do_not_match_the_interface_are_rejected() {
     let lowered = lower(&program.code, 32, [LANES as u32, 1, 1], 0);
     let bound = buffers(&lowered, &program.input, LANES);
     let fail = |user: &[u32], buffers: &[GuestBuffer], groups| {
-        run_compute(0, &lowered.module, user, &[], buffers, groups).unwrap_err()
+        run_compute(
+            0,
+            &lowered.module,
+            user,
+            &ResolvedTable::empty(),
+            buffers,
+            groups,
+        )
+        .unwrap_err()
     };
     assert_eq!(
         fail(&lowered.user_data[..7], &bound, 1),
@@ -342,10 +353,68 @@ fn inputs_that_do_not_match_the_interface_are_rejected() {
     let program = int_programs::scalar_loads(32);
     let lowered = lower_program(&program, 32, [LANES as u32, 1, 1]);
     let bound = buffers(&lowered, &program.input, LANES);
-    let short = &lowered.table[..lowered.table.len() - 1];
+    let mut short = lowered.resources.clone();
+    short.flattened_resource_table.pop();
+    let short = ResolvedTable::new(&short).unwrap();
     assert_eq!(
-        run_compute(0, &lowered.module, &lowered.user_data, short, &bound, 1).unwrap_err(),
+        run_compute(0, &lowered.module, &lowered.user_data, &short, &bound, 1).unwrap_err(),
         Error::GuestInterface
+    );
+}
+
+/// The host supplies a deferred slot's word, and the shader reads it.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn supplied_deferred_words_reach_the_shader() {
+    let program = int_programs::scalar_loads(32);
+    let mut lowered = lower_program(&program, 32, [LANES as u32, 1, 1]);
+    let words = lowered.resources.flattened_resource_table.clone();
+    assert!(!words.is_empty(), "scalar_loads reads the flattened table");
+    // As if earlier GPU work still produced every table word.
+    let mut deferred = lowered.resources.clone();
+    deferred.deferred_table_reads = (0..words.len() as u32)
+        .map(|slot| (slot, CONST_BASE + 4 * u64::from(slot)))
+        .collect();
+    deferred.flattened_resource_table = vec![0; words.len()];
+    assert_eq!(ResolvedTable::new(&deferred), Err(Error::GuestInterface));
+    lowered.table = ResolvedTable::with_deferred(&deferred, &words).unwrap();
+    let mut ran = 0;
+    for device in 0..devices() {
+        let bound = buffers(&lowered, &program.input, LANES);
+        let Some(run) = run(device, &lowered, &bound) else {
+            continue;
+        };
+        assert_eq!(run.status, 0);
+        assert_eq!(output(&lowered, &run), program.expected);
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran the program");
+}
+
+/// A slot whose word earlier GPU work still produces is zero in the snapshot,
+/// so it can't become a table until the host supplies the word.
+#[test]
+fn deferred_table_reads_need_their_words() {
+    let mut deferred = ResourceSnapshot {
+        flattened_resource_table: vec![7, 0, 9],
+        deferred_table_reads: vec![(1, 0x2000)],
+        ..ResourceSnapshot::default()
+    };
+    assert_eq!(ResolvedTable::new(&deferred), Err(Error::GuestInterface));
+    assert_eq!(
+        ResolvedTable::with_deferred(&deferred, &[]),
+        Err(Error::GuestInterface)
+    );
+    assert_eq!(
+        ResolvedTable::with_deferred(&deferred, &[8, 8]),
+        Err(Error::GuestInterface)
+    );
+    let table = ResolvedTable::with_deferred(&deferred, &[8]).unwrap();
+    assert_eq!(table.words(), [7, 8, 9]);
+    deferred.deferred_table_reads = vec![(3, 0x2000)];
+    assert_eq!(
+        ResolvedTable::with_deferred(&deferred, &[8]),
+        Err(Error::GuestInterface)
     );
 }
 
