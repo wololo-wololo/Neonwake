@@ -105,6 +105,12 @@ mod tests {
             m.unmap(map).unwrap();
             let new = m.map(r, b, 0, Protection::Read).unwrap();
             assert_ne!(new.generation(), map.generation());
+            let snapshot = m.snapshot_mappings(1).unwrap();
+            assert_eq!(m.shutdown(), Err(Error::Busy));
+            assert_eq!(m.stats().unwrap().mappings, 1);
+            drop(snapshot);
+            m.shutdown().unwrap();
+            assert_eq!(m.stats().unwrap().mappings, 0);
         }
     }
     #[test]

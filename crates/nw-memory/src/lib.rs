@@ -884,6 +884,7 @@ impl Memory {
             b.wake_all();
         }
         if s.allocating != 0
+            || s.table_pins != 0
             || !s.operations.is_empty()
             || s.views.values().any(|v| matches!(v, Slot::Pending(_)))
         {
