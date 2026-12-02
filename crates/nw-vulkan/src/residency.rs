@@ -2,7 +2,7 @@
 //! The table ABI is shared by the authored hardware consumer and future lowering.
 #![forbid(unsafe_code)]
 use crate::schedule::{Binding, Error, MAX_BINDINGS, Operation, Plan};
-use nw_memory::{ByteRange, GuestVa, MappingSnapshot, Memory, Protection};
+use nw_memory::{ByteRange, GuestVa, MappingInfo, MappingSnapshot, Memory, Protection};
 
 /// Vulkan allocations owned by this scheduler, including requirements padding.
 /// Resident bytes are unavailable through the portable Vulkan API; never infer
@@ -45,28 +45,7 @@ pub(crate) fn admit(
     // Reserve one binding for the result/atomic pair. All mapped ranges, not
     // caller-selected hints, define the conservative reachable set.
     let snapshot = memory.snapshot_mappings(MAX_BINDINGS - 1)?;
-    for &range in required {
-        let mut address = range.start().0;
-        let end = address + range.len();
-        while address < end {
-            let i = snapshot
-                .entries()
-                .partition_point(|e| e.mapping.range().start().0 <= address);
-            let e = i
-                .checked_sub(1)
-                .and_then(|i| snapshot.entries().get(i))
-                .ok_or(Error::InvalidGuestAddress)?;
-            let r = e.mapping.range();
-            let stop = r.start().0 + r.len();
-            if address >= stop {
-                return Err(Error::InvalidGuestAddress);
-            }
-            if e.protection == Protection::None {
-                return Err(Error::GuestPermission);
-            }
-            address = end.min(stop);
-        }
-    }
+    check_coverage(snapshot.entries(), required)?;
     let mut bindings: Vec<_> = snapshot
         .entries()
         .iter()
@@ -89,6 +68,48 @@ pub(crate) fn admit(
             output: index,
         },
     ))
+}
+
+/// Checks that every byte of `required` lies in a readable mapping of
+/// `entries`, which are sorted by guest address and disjoint, and reports the
+/// lowest address that does not: `InvalidGuestAddress` for a hole,
+/// `GuestPermission` for a protected mapping.
+///
+/// O(R log R + M) time and O(R) memory for R ranges and M mappings: the ranges
+/// are sorted once, then one sweep visits each range and mapping in order.
+/// Skipping bytes an earlier range already checked merges overlapping ranges.
+fn check_coverage(entries: &[MappingInfo], required: &[ByteRange]) -> Result<(), Error> {
+    let mut ranges: Vec<_> = required
+        .iter()
+        .map(|r| (r.start().0, r.start().0 + r.len()))
+        .collect();
+    ranges.sort_unstable();
+    let mut entries = entries
+        .iter()
+        .map(|e| {
+            let r = e.mapping.range();
+            (r.start().0 + r.len(), r.start().0, e.protection)
+        })
+        .peekable();
+    // Every byte below `checked` is known to be covered.
+    let mut checked = 0;
+    for (start, end) in ranges {
+        let mut address = start.max(checked);
+        while address < end {
+            // Mappings ending at or before `address` cannot cover later bytes.
+            while entries.next_if(|&(stop, _, _)| stop <= address).is_some() {}
+            let &(stop, first, protection) = entries.peek().ok_or(Error::InvalidGuestAddress)?;
+            if first > address {
+                return Err(Error::InvalidGuestAddress);
+            }
+            if protection == Protection::None {
+                return Err(Error::GuestPermission);
+            }
+            address = end.min(stop);
+        }
+        checked = checked.max(end);
+    }
+    Ok(())
 }
 
 /// Sorted, immutable table. Every row encodes start/end u64, arena word offset,
@@ -137,5 +158,98 @@ impl AddressTable {
             words,
             arena_bytes: size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_memory::Backend;
+
+    /// The error for the lowest uncovered byte of `required`, found byte by byte.
+    fn oracle(entries: &[MappingInfo], required: &[ByteRange]) -> Result<(), Error> {
+        let lowest = required
+            .iter()
+            .flat_map(|r| r.start().0..r.start().0 + r.len())
+            .filter_map(|a| {
+                let e = entries.iter().find(|e| {
+                    let r = e.mapping.range();
+                    r.start().0 <= a && a < r.start().0 + r.len()
+                });
+                match e {
+                    None => Some((a, Error::InvalidGuestAddress)),
+                    Some(e) if e.protection == Protection::None => {
+                        Some((a, Error::GuestPermission))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .min_by_key(|&(a, _)| a);
+        lowest.map_or(Ok(()), |(_, e)| Err(e))
+    }
+
+    #[test]
+    fn coverage_matches_a_byte_by_byte_check() {
+        // Random layouts with adjacent mappings, holes and protected views,
+        // against ranges that overlap, repeat, span many mappings or are absent.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..5000 {
+            let m = Memory::with_backend(512, Backend::Model);
+            let b = m.allocate(512).unwrap();
+            let mut address = next(3) * 8;
+            for _ in 0..next(64) {
+                let len = 1 + next(64);
+                let protection =
+                    [Protection::None, Protection::Read, Protection::ReadWrite][next(3) as usize];
+                let r = ByteRange::new(GuestVa(address), len).unwrap();
+                m.map(r, b, 0, protection).unwrap();
+                // Zero gaps make adjacent mappings.
+                address += len + [0, 0, 1, 8, 40][next(5) as usize];
+            }
+            let required: Vec<_> = (0..next(7))
+                .map(|_| ByteRange::new(GuestVa(next(address + 16)), 1 + next(300)).unwrap())
+                .collect();
+            let snapshot = m.snapshot_mappings(MAX_BINDINGS - 1).unwrap();
+            let entries = snapshot.entries();
+            assert_eq!(
+                check_coverage(entries, &required),
+                oracle(entries, &required),
+                "{required:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_edge_cases() {
+        let m = Memory::with_backend(64, Backend::Model);
+        let b = m.allocate(64).unwrap();
+        let r = |a, n| ByteRange::new(GuestVa(a), n).unwrap();
+        // [0, 16) and [16, 32) are adjacent, [40, 48) follows a hole and
+        // [48, 56) is protected.
+        m.map(r(0, 16), b, 0, Protection::Read).unwrap();
+        m.map(r(16, 16), b, 16, Protection::ReadWrite).unwrap();
+        m.map(r(40, 8), b, 0, Protection::Read).unwrap();
+        m.map(r(48, 8), b, 0, Protection::None).unwrap();
+        let snapshot = m.snapshot_mappings(MAX_BINDINGS - 1).unwrap();
+        let entries = snapshot.entries();
+        let check = |required: &[ByteRange]| check_coverage(entries, required);
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&[r(0, 32)]), Ok(()));
+        // Overlapping ranges, in reverse order, reuse already passed mappings.
+        assert_eq!(check(&[r(20, 4), r(8, 20), r(0, 32), r(4, 1)]), Ok(()));
+        assert_eq!(check(&[r(0, 33)]), Err(Error::InvalidGuestAddress));
+        assert_eq!(check(&[r(40, 9)]), Err(Error::GuestPermission));
+        // The lowest failing byte decides, whatever the order of the ranges.
+        assert_eq!(
+            check(&[r(48, 1), r(32, 1)]),
+            Err(Error::InvalidGuestAddress)
+        );
+        assert_eq!(check(&[r(56, 1), r(40, 16)]), Err(Error::GuestPermission));
     }
 }

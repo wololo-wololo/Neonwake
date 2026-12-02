@@ -139,8 +139,10 @@ GPU work. Publication does not depend on guest workers releasing a mapping lock.
 ## Costs, limits and measurements
 
 For M mappings, R declared ranges, B canonical-window bytes and V visited nodes:
-snapshot is O(M) time/storage. Declared coverage is O(R M log M) worst case with
-bounded interval traversal, followed by O(M log M + B) grouping/snapshot work.
+snapshot is O(M) time/storage. Declared coverage is O(R log R + M) time and O(R)
+memory: the ranges are sorted once and swept with the sorted mappings in one pass,
+reporting the lowest uncovered address. It is followed by O(M log M + B)
+grouping/snapshot work.
 Each GPU word lookup is O(log M); traversal is O(V log M), with 12 word loads per
 node. The stack is fixed at 32 entries and V <= 1,024; overflow and cyclic walks
 fail. No recursion, host retry loop or per-page graph speculation exists.
