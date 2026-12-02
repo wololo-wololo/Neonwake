@@ -402,6 +402,11 @@ mod tests {
             (&[0xc6, 0xf8, 0], Traits::SYSTEM),    // xabort 0
             (&[0xc7, 0xf8, 0, 0, 0, 0], Traits::SYSTEM), // xbegin
             (&[0x0f, 0x01, 0xd9], Traits::SYSTEM), // vmmcall
+            (&[0x0f, 0x01, 0xd6], Traits::SYSTEM), // xtest
+            (&[0x0f, 0x33], Traits::SYSTEM),       // rdpmc
+            (&[0xf3, 0x0f, 0xc7, 0xf8], Traits::SYSTEM), // rdpid rax
+            (&[0xf3, 0x48, 0x0f, 0xae, 0xc8], Traits::SYSTEM), // rdgsbase rax
+            (&[0xf3, 0x48, 0x0f, 0xae, 0xd0], Traits::SYSTEM), // wrfsbase rax
             (&[0x0f, 0xc3, 0x07], Traits::NON_TEMPORAL), // movnti [rdi],eax
             (&[0x66, 0x0f, 0xe7, 0x07], Traits::NON_TEMPORAL), // movntdq
             (&[0x0f, 0x2b, 0x07], Traits::NON_TEMPORAL), // movntps
