@@ -94,6 +94,8 @@ writeback, tiling and first-access residency remain #22 and #4-#6 acceptance gat
    overflow, overlap, permissions, zero fill, budgets, aliases and version tests.
 2. Relocations/imports: a bounded explicit profile, checked target ranges, exact
    arithmetic, real import resolution and failure with no partially published image.
+   Compose multiple modules into one process address space with a transactional
+   mapping API; do not keep a separate runtime memory universe for each module.
 3. Windows execution: owned executable mappings, instruction audit, guarded guest
    stack, ABI/register/vector/stack checks and an exact synthetic return value.
 4. Import/callback round trip, TLS/multithread entry, minimal fault transport,
@@ -120,3 +122,42 @@ malformed-input coverage without native execution. Run debug/release suites, fmt
 Clippy and workspace smoke checks. Keep GPU and guest execution untested until their
 own gates pass. Independent algorithm/code review is required before merge under
 CONTRIBUTING.md; author checks do not replace it.
+
+## Initial implementation results
+
+Implementation revision: `2fe0362b`, Rust 1.98.1, Windows x86-64 MSVC.
+The crate adds no external dependency and forbids unsafe code. Source, fixtures
+and tests are self-authored. The private dump was not opened or executed.
+
+| Check | Result |
+| --- | --- |
+| Workspace fmt, check, build, all-target Clippy with `-D warnings` | Pass |
+| `cargo test --workspace --locked --offline` | 351 passed, 0 failed, 3 ignored GPU tests |
+| `cargo test --workspace --release --locked --offline` | 351 passed, 0 failed, 3 ignored GPU tests |
+| New loader suite (included above) | 19 tests pass, none ignored; Model and Host storage |
+| Synthetic replay and status smoke checks | Pass; guest execution remains reported as not implemented |
+| Required-byte truncations | All 8,200 shorter prefixes rejected |
+| Deterministic structured mutations | 10,000 header/program mutations, each parsed twice; no panic or inconsistent result |
+| Deliberately broken implementations | Seven compiled mutants caught: count bound, file/memory size, overlap, executable entry, read-only protection, load budget, initialized-byte copy |
+| Linux runtime, native guest execution, actual GPU publication, title boot/performance | Not tested by this milestone |
+
+Growth checks assert resource counts, not machine-dependent timing thresholds:
+
+| Program records | Backings / mappings | Logical memory bytes |
+| --- | --- | --- |
+| 8 | 8 / 8 | 512 |
+| 32 | 32 / 32 | 2,048 |
+| 128 | 128 / 128 | 8,192 |
+
+Separate payload tests load 4,096 / 65,536 / 1,048,576 initialized data bytes on both
+backends, verify every copied byte plus the zero tail, and assert exactly two backings
+with 4,176 / 65,616 / 1,048,656 logical bytes. Sparse guest addresses allocate no gap
+storage. These tests complement the O(h) parser / O(m + h log h) loader analysis;
+they do not measure throughput or prove production title performance.
+
+Failure coverage includes parser errors, budget rejection and the existing memory
+service tests. It does not inject every OS allocation/protection failure through the
+new loader; partial construction relies on private RAII owners and the tested memory
+backend cleanup. No independent review, Linux execution, CI run or merge is claimed.
+Keep #17 open. The next implementation gate is bounded relocations/import resolution
+and transactional multi-module placement in one canonical address space.

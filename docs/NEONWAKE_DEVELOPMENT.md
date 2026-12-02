@@ -11,8 +11,25 @@ C++ runtime. The CLI reports status, replays CPU-only synthetic fixtures through
 and PM4 snapshots. `nw-memory` implements the [memory contract](MEMORY_CONTRACT.md)
 on OS mappings from `nw-host`, and `nw-kernel` provides
 [synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
-through `nw-memory`; replay doesn't use it yet. Live guest execution and guest
-graphics remain planned.
+through `nw-memory`; replay doesn't use it yet. `nw-loader` validates and materializes
+sectionless synthetic ELF64 images through the same memory service. Live guest
+execution and guest graphics remain planned.
+
+## Checked loader fixture tests
+
+The [loader research and contract](GUEST_LOADING.md) defines the intentionally narrow
+profile, bounds, permissions and remaining #17 gates. Run its authored fixtures with:
+
+```powershell
+cargo test -p nw-loader --locked
+cargo test -p nw-loader --release --locked
+```
+
+Both memory backends are exercised. Tests cover exact initialization and zero fill,
+alias identity, ordered staged publication, malformed input and bounded storage.
+No input bytes are executed and no dump is needed. There is no game-launch command.
+Native guest mappings, relocations/imports, TLS and fault handling remain separate
+work. Use command tools only for any future game launch, input and shutdown.
 
 ## Build the bootstrap
 
