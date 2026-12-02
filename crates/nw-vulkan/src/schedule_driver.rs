@@ -14,28 +14,6 @@ use vk::{
     PipelineStageFlags2 as Stage,
 };
 
-#[cfg(test)]
-thread_local! {
-    static FAULT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
-}
-/// Deterministic test-only resource failure; no environment-controlled behavior.
-pub(crate) fn checkpoint() -> Result<(), crate::Error> {
-    #[cfg(test)]
-    {
-        FAULT.with(|f| {
-            let (at, count) = f.get();
-            f.set((at, count + 1));
-            if at != 0 && at == count + 1 {
-                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())
-            } else {
-                Ok(())
-            }
-        })
-    }
-    #[cfg(not(test))]
-    Ok(())
-}
-
 /// Pipelines are created once per device and owned by `gpu` until it is
 /// destroyed; batches only add descriptor pools and per-draw images.
 pub(crate) struct Vulkan {
@@ -651,7 +629,7 @@ impl Driver for Vulkan {
     fn completed(&mut self) -> Result<u64, Error> {
         self.check()?;
         let completed = self.gpu.completed()?;
-        self.observed_complete = self.observed_complete.max(completed);
+        self.observed_complete = completed;
         Ok(self.observed_complete)
     }
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
@@ -778,6 +756,29 @@ unsafe fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::{FAULT, Fault, fault_count};
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation; quarantine until exit"]
+    fn invalid_timeline_samples_never_authorize_retirement() {
+        for future in [false, true] {
+            let mut d = Vulkan::new(0).unwrap();
+            let mut batch = d.prepare(&Plan::test_transform()).unwrap();
+            assert!(d.submit(&mut batch, 1).is_ok());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while d.completed().unwrap() < 1 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            FAULT.set(Some(Fault::Counter(if future { 2 } else { 0 })));
+            assert_eq!(d.completed(), Err(Error::CompletionUnknown));
+            assert_eq!(d.finish(), Err(Error::CompletionUnknown));
+            assert!(!d.gpu.is_idle());
+            assert!(d.messages().is_empty());
+            crate::gpu::LEAKED.set(false);
+            drop(d);
+            assert!(crate::gpu::LEAKED.get());
+        }
+    }
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn mapping_failure_unmaps_before_upload_and_readback_retry() {
@@ -785,11 +786,11 @@ mod tests {
         // SAFETY: bounded nonzero buffer size and supported transfer usage.
         let buffer =
             unsafe { d.gpu.buffer(64, Usage::TRANSFER_SRC, Memory::HOST_VISIBLE) }.unwrap();
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         // SAFETY: same still-live buffer, unchanged metadata, unmapped, no work;
         // this exact 64-byte Rust input does not alias its host mapping.
         assert!(unsafe { d.gpu.upload(buffer, &[3; 64]) }.is_err());
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         // SAFETY: failed upload's mapping guard unmapped before returning.
         unsafe { d.gpu.upload(buffer, &[3; 64]) }.unwrap();
         let mut batch = d.prepare(&Plan::test_transform()).unwrap();
@@ -799,9 +800,9 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         assert!(d.readback(&mut batch).is_err());
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let data = d.readback(&mut batch).unwrap();
         let expected: Vec<_> = (0..16u32)
             .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
@@ -945,7 +946,7 @@ mod tests {
         let r = ByteRange::new(GuestVa(0), 64).unwrap();
         let mapping = m.map(r, b, 0, Protection::ReadWrite).unwrap();
         let mut core = Core::new(Vulkan::new(0).unwrap(), m.clone(), 2, 4096).unwrap();
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         core.submit(
             &[Binding {
                 mapping,
@@ -955,7 +956,7 @@ mod tests {
             &[Operation::Transform { words: 0 }],
         )
         .unwrap();
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Err(e) = core.poll() {
@@ -968,7 +969,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         assert_eq!(m.pending_operations(), Ok(0));
         assert!(matches!(
             m.try_lease_read(mapping),
@@ -1016,11 +1017,11 @@ mod tests {
             objects
         };
         let one = retained(&mut driver, 1);
-        let two = retained(&mut driver, 2);
-        // A transform adds a command buffer and a descriptor pool; a draw adds a
-        // command buffer and an image with its memory and view. No layouts,
-        // shaders or pipelines.
-        assert_eq!(two - one, 2 + 4);
+        // Each transform adds a command buffer and descriptor pool; each draw
+        // adds a command buffer, image, memory and view. Pipelines stay fixed.
+        for count in [8, 64] {
+            assert_eq!(retained(&mut driver, count) - one, (count - 1) * 6);
+        }
         driver.finish().unwrap();
         assert!(driver.messages().is_empty(), "{:?}", driver.messages());
     }
@@ -1072,9 +1073,9 @@ mod tests {
         let mut driver = Vulkan::new(0).unwrap();
         let mut batch = driver.prepare(&transform_plan()).unwrap();
         // The work is submitted, but its outcome is reported as unknown.
-        FAULT.set((1, 0));
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         let result = driver.submit(&mut batch, 1);
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         assert!(matches!(result, Err(SubmitError::Unknown(_))));
         // A real submission occurred, but no counter sample may clear quarantine.
         assert_eq!(driver.completed(), Err(Error::CompletionUnknown));
@@ -1114,15 +1115,15 @@ mod tests {
     fn every_prepare_failure_destroys_partial_resources_before_success() {
         let plan = Plan::test_transform();
         let mut driver = Vulkan::new(0).unwrap();
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let batch = driver.prepare(&plan).unwrap();
-        let count = FAULT.get().1;
+        let count = fault_count();
         driver.retire(batch).unwrap();
         assert!(count >= 6);
         for at in 1..=count {
-            FAULT.set((at, 0));
+            FAULT.set(Some(Fault::Nth { at, count: 0 }));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
-            FAULT.set((0, 0));
+            FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
             assert_eq!(driver.retained_objects(), 0, "checkpoint {at}");
             assert!(driver.messages().is_empty(), "{:?}", driver.messages());
         }
@@ -1135,15 +1136,15 @@ mod tests {
     fn first_access_prepare_failures_retire_atlas_table_and_allocations() {
         let plan = Plan::test_walk();
         let mut driver = Vulkan::new(0).unwrap();
-        FAULT.set((0, 0));
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let batch = driver.prepare(&plan).unwrap();
-        let count = FAULT.get().1;
+        let count = fault_count();
         driver.retire(batch).unwrap();
-        assert!(count >= 14);
+        assert_eq!(count, 11);
         for at in 1..=count {
-            FAULT.set((at, 0));
+            FAULT.set(Some(Fault::Nth { at, count: 0 }));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
-            FAULT.set((0, 0));
+            FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
             assert_eq!(driver.retained_objects(), 0);
             assert_eq!(driver.allocation_usage().allocated_bytes, 0);
             assert_eq!(driver.allocation_usage().allocations, 0);

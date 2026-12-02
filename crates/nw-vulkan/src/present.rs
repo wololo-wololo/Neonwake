@@ -848,7 +848,10 @@ mod tests {
     fn unknown_acquire_or_render_state_blocks_retry_and_finalization() {
         let mut p = test_presenter();
         crate::gpu::LEAKED.set(false);
-        crate::gpu::FAULT.set(Some((Call::Submit, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+        crate::gpu::FAULT.set(Some(crate::gpu::Fault::Call(
+            Call::Submit,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        )));
         assert_eq!(
             p.frame(0),
             Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
@@ -933,7 +936,10 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop; process exit releases quarantined window"]
     fn presentation_wait_failure_retains_resources_and_fails() {
-        crate::gpu::FAULT.set(Some((Call::PresentWait, vk::Result::TIMEOUT)));
+        crate::gpu::FAULT.set(Some(crate::gpu::Fault::Call(
+            Call::PresentWait,
+            vk::Result::TIMEOUT,
+        )));
         crate::gpu::LEAKED.set(false);
         let expected = profiles(true).unwrap();
         let result = present_device(&expected, 0).unwrap();
@@ -947,7 +953,10 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU, the Khronos validation layer and a desktop"]
     fn finalization_failure_cannot_pass() {
-        crate::gpu::FAULT.set(Some((Call::Finish, vk::Result::ERROR_DEVICE_LOST)));
+        crate::gpu::FAULT.set(Some(crate::gpu::Fault::Call(
+            Call::Finish,
+            vk::Result::ERROR_DEVICE_LOST,
+        )));
         let expected = profiles(true).unwrap();
         let result = present_device(&expected, 0).unwrap();
         assert_eq!(

@@ -23,13 +23,32 @@ pub enum Call {
     )]
     PresentWait,
     Finish,
+    Flush,
+    Invalidate,
+    Descriptor,
+    Submitted,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Fault {
+    Call(Call, vk::Result),
+    Nth { at: usize, count: usize },
+    Counter(u64),
+}
+#[cfg(test)]
+pub(crate) fn fault_count() -> usize {
+    match FAULT.get() {
+        Some(Fault::Nth { count, .. }) => count,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     /// The next matching call on this thread returns this result instead of
     /// running, as if Vulkan had returned it.
-    pub static FAULT: std::cell::Cell<Option<(Call, vk::Result)>> =
+    pub static FAULT: std::cell::Cell<Option<Fault>> =
         const { std::cell::Cell::new(None) };
     /// Set when a `Gpu` on this thread is dropped with completion unknown, so
     /// its objects are leaked rather than destroyed.
@@ -40,11 +59,21 @@ thread_local! {
 #[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
 pub(crate) fn injected(call: Call) -> Result<(), Error> {
     #[cfg(test)]
-    if let Some((target, result)) = FAULT.get()
-        && target == call
-    {
-        FAULT.set(None);
-        return Err(result.into());
+    match FAULT.get() {
+        Some(Fault::Call(target, result)) if target == call => {
+            FAULT.set(None);
+            return Err(result.into());
+        }
+        Some(Fault::Nth { at, count }) => {
+            FAULT.set(Some(Fault::Nth {
+                at,
+                count: count + 1,
+            }));
+            if at != 0 && at == count + 1 {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -152,6 +181,7 @@ pub struct Gpu {
     batches: BTreeMap<u64, Vec<Object>>,
     timeline: vk::Semaphore,
     latest: u64,
+    observed: u64,
     // Safety invariant: live, and owned by `objects`.
     pool: vk::CommandPool,
     // Safety invariant: live, and owned by `objects`.
@@ -168,10 +198,10 @@ pub struct Gpu {
     max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    closed: bool,
     // Safety invariant: if true, `in_flight` is true. Set when a submission's
     // outcome is unknown, so its work may still run with no timeline value
-    // that proves it finished. Never cleared.
-    closed: bool,
+    // that proves it finished. Cleared only by successful synchronous fence wait.
     unknown: bool,
     // Some while live; taken after device destruction or deliberately forgotten
     // when native work remains unproven. No dropped Rust value stays accessible.
@@ -312,6 +342,7 @@ impl Gpu {
             batches: BTreeMap::new(),
             timeline: vk::Semaphore::null(),
             latest: 0,
+            observed: 0,
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             device,
@@ -392,7 +423,6 @@ impl Gpu {
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
         self.ensure_open()?;
-        crate::schedule_driver::checkpoint()?;
         if self.usage.allocations >= self.max_allocations
             || self.usage.allocated_bytes.checked_add(needs.size).is_none()
         {
@@ -563,7 +593,7 @@ impl Gpu {
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target.pointer, input.len()) };
-        crate::schedule_driver::checkpoint()?;
+        injected(Call::Flush)?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
         // range inside the mapping. The whole allocation is mapped; mapped_range
         // checks atom alignment and the allocation-tail exception against its size.
@@ -588,7 +618,7 @@ impl Gpu {
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
-        crate::schedule_driver::checkpoint()?;
+        injected(Call::Invalidate)?;
         // SAFETY: as for the flush in `upload`, for
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
@@ -768,9 +798,8 @@ impl Gpu {
                 .queue_submit2(self.queue, &infos, vk::Fence::null())
         };
         // Tests can report an unknown outcome for work that was submitted.
-        let result = result.and_then(|()| {
-            crate::schedule_driver::checkpoint().map_err(|_| vk::Result::ERROR_UNKNOWN)
-        });
+        let result =
+            result.and_then(|()| injected(Call::Submitted).map_err(|_| vk::Result::ERROR_UNKNOWN));
         match result {
             Ok(()) => {
                 self.latest = value;
@@ -808,9 +837,19 @@ impl Gpu {
         // SAFETY: a live timeline semaphore owned by this device. No other
         // thread can destroy it while this exclusive borrow exists.
         let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
-        // After an unknown outcome, reaching `latest` doesn't prove that the
-        // uncertain submission finished.
-        if value >= self.latest && !self.unknown {
+        #[cfg(test)]
+        let value = if let Some(Fault::Counter(value)) = FAULT.get() {
+            FAULT.set(None);
+            value
+        } else {
+            value
+        };
+        if value < self.observed || value > self.latest {
+            self.mark_unknown();
+            return Err(Error::CompletionUnknown);
+        }
+        self.observed = value;
+        if value == self.latest {
             self.in_flight = false;
         }
         Ok(value)

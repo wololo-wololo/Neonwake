@@ -278,24 +278,11 @@ read-lease API is shared with the loader and executor. See
 limits and remaining integration gates. Independent cost/ownership review is
 required before main merge; title playability remains unverified.
 
-This PR has one fault-injection mechanism, the test-only counter in
-`schedule_driver::checkpoint()`: every call counts, and call number `at` fails
-with `ERROR_OUT_OF_DEVICE_MEMORY`. #39 (`ddba80a2`, unmerged) adds another one,
-`gpu::injected(Call)`, which fails the next call of a named kind once. Whichever
-merges second must fold the two into #39's, keeping both kinds of test:
-
-1. Move the counter into #39's `FAULT` in `gpu.rs` as a second mode, for example
-   `Option<Fault>` with `Fault::Call(Call, vk::Result)` and `Fault::Nth(at,
-   count)`. `injected(call)` counts every call and, in `Nth` mode, fails call
-   `at` with `ERROR_OUT_OF_DEVICE_MEMORY`.
-2. Replace each `checkpoint()` call with `injected(..)`: `Gpu::allocate` uses
-   #39's existing `Call::Allocate`, which is at the same point, and must not
-   call both; the flush in `upload` and the invalidate in `download` use new
-   `Call::Flush` and `Call::Invalidate`; the descriptor pool and update in
-   `check::record_dispatch` use a new `Call::Descriptor`.
-3. `Gpu::enqueue`'s check after a real submission becomes a new
-   `Call::Submitted`, whose failure keeps today's meaning: an unknown result
-   (`ERROR_UNKNOWN`) for work that was submitted. #39's `Call::Submit` fails
-   before submitting, so it can't be reused here.
-4. Delete `checkpoint()` and its thread-local, and make the scheduler fault tests
-   set `Fault::Nth` and read the count back from it.
+The integrated failure mechanism lives in `gpu::FAULT`: named `Fault::Call`
+failures, counted `Fault::Nth` failures, and invalid timeline `Fault::Counter`
+samples share one test-only state. `injected` covers allocation, flush, invalidate,
+descriptor setup, submission/wait and presentation/finalization. `Submitted`
+occurs after a real enqueue and preserves unknown-completion quarantine; it is
+separate from the pre-submit failure. No environment variable enables injection.
+A raw completion sample below the last observation or above the last accepted
+submission quarantines the device before it can clear its in-flight state.

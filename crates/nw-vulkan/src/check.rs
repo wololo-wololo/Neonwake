@@ -237,11 +237,11 @@ pub(crate) struct ComputePipeline {
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 that only
 /// uses capabilities that every Vulkan device supports, with a compute entry
 /// point `main` whose workgroup is within the minimum limits. Its resources
-/// must be exactly `bindings` (1 or 2) storage buffers at set 0, bindings
+/// must be exactly `bindings` (1 through 4) storage buffers at set 0, bindings
 /// `0..bindings`, and push constants of at most `push` bytes, a multiple of 4
 /// no larger than 128, or none if `push` is 0.
 ///
-/// If this succeeds, every object is live until `gpu` is dropped.
+/// If this succeeds, every object is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn compute_pipeline(
     gpu: &mut Gpu,
     code: &[u8],
@@ -260,7 +260,7 @@ pub(crate) unsafe fn compute_pipeline(
         .collect();
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
-    // bindings. At most two storage buffers with distinct numbers are always
+    // bindings. At most four storage buffers with distinct numbers are always
     // within limits.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
@@ -323,7 +323,7 @@ pub(crate) unsafe fn compute_pipeline(
 ///   shader storage reads and writes, and writes to `indirect` with indirect
 ///   command reads, unless the commands are never submitted.
 ///
-/// If this succeeds, the pool is live until `gpu` is dropped.
+/// If this succeeds, the pool is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn record_dispatch(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -348,7 +348,7 @@ pub(crate) unsafe fn record_dispatch(
     let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
     unsafe { gpu.own(Object::DescriptorPool(pool)) };
-    crate::schedule_driver::checkpoint()?;
+    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
     let set_layouts = [pipeline.set_layout];
     let info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
@@ -381,7 +381,7 @@ pub(crate) unsafe fn record_dispatch(
     // ranges. The set is new, the precondition gives one binding per buffer,
     // and each whole buffer from offset 0 is within the minimum range limit.
     unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
-    crate::schedule_driver::checkpoint()?;
+    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
     let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
     let bind_point = vk::PipelineBindPoint::COMPUTE;
     let device = gpu.device();
@@ -1038,7 +1038,7 @@ pub fn check_devices() -> CheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{Call, FAULT, LEAKED};
+    use crate::gpu::{Call, FAULT, Fault, LEAKED};
 
     #[test]
     fn expected_outputs_match_hand_calculated_values() {
@@ -1206,7 +1206,7 @@ mod tests {
             if !profile.is_supported() {
                 continue;
             }
-            FAULT.set(Some((call, result)));
+            FAULT.set(Some(Fault::Call(call, result)));
             LEAKED.set(false);
             let run = check_device(&expected, index, Check::Copy, None).unwrap();
             assert_eq!(FAULT.get(), None, "{call:?} was never reached");
