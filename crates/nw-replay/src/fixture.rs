@@ -101,7 +101,7 @@ pub struct Fixture {
     pub(crate) expectations: Vec<Region>,
 }
 
-/// Most fields in any record, used by `map`.
+/// Most fields in any record: `map` in fixtures and `frames` in matrix results.
 const MAX_FIELDS: usize = 5;
 
 /// The `key=value` fields of one record; each must be used exactly once.

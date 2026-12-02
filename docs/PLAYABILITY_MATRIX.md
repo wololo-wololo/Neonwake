@@ -29,7 +29,7 @@ microseconds, separated by commas.
 | `profile <key>=<value>` | One per key: `commit`, `os`, `cpu`, `gpu`, `driver`, `ram`, `vram`, `resolution`, `settings` and `feature-profile`. All are required for a pass |
 | `scenario id=` | A neutral scenario ID, declared before it is used |
 | `check scenario= gate= status=` | A declared gate: `pass` or `fail` |
-| `frames scenario= cache= driver-cache= method= us=` | Presented frame intervals of one active-gameplay segment. `cache` is Neonwake's shader and pipeline caches, `cold` or `warm`. `driver-cache` is the driver's own cache, `cold`, `warm` or `unknown` |
+| `frames scenario= cache= driver-cache= method= us=` | Presented frame intervals of one active-gameplay segment. `cache` is Neonwake's shader and pipeline caches, `cold` or `warm`. `driver-cache` is the driver's own cache, `cold`, `warm` or `unknown`. `unknown` is accepted and reported, but is not evidence of either state |
 | `latency scenario= action= method= us=` | Input-to-visible-response samples for one action |
 
 IDs, methods and actions use only lowercase letters, digits and hyphens, with at most

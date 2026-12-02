@@ -262,7 +262,7 @@ fn value(text: &str) -> Result<String, Reason> {
 }
 
 /// Comma-separated positive whole microseconds. The budget is checked before
-/// each sample is stored, so memory never exceeds it.
+/// each sample is stored, so memory stays within a small multiple of it.
 fn samples(text: &str, budget: &mut usize) -> Result<Vec<u32>, Reason> {
     let mut samples = Vec::new();
     for part in text.split(',') {
