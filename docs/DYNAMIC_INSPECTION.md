@@ -89,17 +89,29 @@ Per inspection: 4,096 dynamic records, 65,536 symbols and hash buckets,
 name, 65,536 entries per initialization array, and 64 MiB cumulative copied reads.
 The read budget includes repeated reads, templates and tiny entry/GOT probes, and
 is charged before allocation/read. Output vectors are bounded by the count limits;
-the 64 MiB read budget is not a bound on total host allocation. These are inspection
-budgets, not process-wide linking or gameplay memory budgets. #55's separate
-container and logical source limits remain unchanged.
+the 64 MiB read budget alone is not a bound on total host allocation. These are
+inspection budgets, not process-wide linking or gameplay memory budgets. #55's
+separate container and logical source limits remain unchanged.
+
+Every inspection also charges an `InspectionLimits` budget (`dynamic/budget.rs`).
+Its counts are cumulative across all modules inspected with one budget, as in
+sparse process planning ([plan](SPARSE_LOADING_PLAN.md)): 16,384 dynamic records
+(each terminator included), 262,144 symbols, 1,000,000 relocations, 16 MiB string
+bytes, 262,144 array entries and 256 MiB copied reads. A 256 MiB workspace limit
+bounds peak accounted allocation: copies, output vectors, the string terminator
+index, relocation targets, the tag map and retained results are reserved before
+allocation and refunded on drop. It is accounted capacity, not allocator overhead
+or RSS. A standalone inspection uses these defaults, so for it only the workspace
+limit is not already implied by the per-inspection limits above.
 
 For P program headers, D dynamic records, S string bytes, N symbols, H hash words,
 R relocations, A array words and B copied bytes: time is
 O(P log P + D log D + S + (D + N) log S + H + R log R +
 (N + R + A + D) log P + B), conservatively including source-map searches under
 #55's fixed span limit. Additional memory is O(P + D + S + N + R + A + B).
-No input-controlled recursion or hash-chain traversal occurs. One string scan
-indexes terminators; referenced suffixes use binary search rather than repeated
+No input-controlled recursion or hash-chain traversal occurs. Two linear string
+scans count, then index, terminators, so the index reserves exactly one word per
+terminator; referenced suffixes use binary search rather than repeated
 unbounded scans. Relocation destinations are sorted once to detect overlap.
 
 The authored growth test checks 8, 128 and 4,096 symbols/relative relocations,
