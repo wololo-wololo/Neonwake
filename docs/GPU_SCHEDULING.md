@@ -266,6 +266,28 @@ report format on integration. #39's failure work and this scheduler's fault test
 must both remain. `Gpu::enqueue` is separate from the existing synchronous submit
 helper, and draw recording shares the existing image/pipeline helpers.
 
+This PR has one fault-injection mechanism, the test-only counter in
+`schedule_driver::checkpoint()`: every call counts, and call number `at` fails
+with `ERROR_OUT_OF_DEVICE_MEMORY`. #39 (`ddba80a2`, unmerged) adds another one,
+`gpu::injected(Call)`, which fails the next call of a named kind once. Whichever
+merges second must fold the two into #39's, keeping both kinds of test:
+
+1. Move the counter into #39's `FAULT` in `gpu.rs` as a second mode, for example
+   `Option<Fault>` with `Fault::Call(Call, vk::Result)` and `Fault::Nth(at,
+   count)`. `injected(call)` counts every call and, in `Nth` mode, fails call
+   `at` with `ERROR_OUT_OF_DEVICE_MEMORY`.
+2. Replace each `checkpoint()` call with `injected(..)`: `Gpu::allocate` uses
+   #39's existing `Call::Allocate`, which is at the same point, and must not
+   call both; the flush in `upload` and the invalidate in `download` use new
+   `Call::Flush` and `Call::Invalidate`; the descriptor pool and update in
+   `check::record_dispatch` use a new `Call::Descriptor`.
+3. `Gpu::enqueue`'s check after a real submission becomes a new
+   `Call::Submitted`, whose failure keeps today's meaning: an unknown result
+   (`ERROR_UNKNOWN`) for work that was submitted. #39's `Call::Submit` fails
+   before submitting, so it can't be reused here.
+4. Delete `checkpoint()` and its thread-local, and make the scheduler fault tests
+   set `Fault::Nth` and read the count back from it.
+
 #41's presentation lifetime and fallible-finalization findings remain with that
 PR. Rendering completion is not presentation completion. #40/#41 CLI changes need
 normal merge review. #42's identical nonblocking read-lease API is already included
