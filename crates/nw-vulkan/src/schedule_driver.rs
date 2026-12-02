@@ -624,6 +624,7 @@ impl Driver for Vulkan {
                     3 => return Err(Error::GuestAlignment),
                     4 => return Err(Error::TraversalLimit),
                     6 => return Err(Error::NoHit),
+                    7 => return Err(Error::TraversalDepth),
                     _ => return Err(Error::Invalid),
                 }
             }

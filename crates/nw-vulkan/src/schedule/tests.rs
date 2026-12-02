@@ -240,6 +240,7 @@ fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
     for outcome in [
         Error::NoHit,
         Error::TraversalLimit,
+        Error::TraversalDepth,
         Error::InvalidGuestAddress,
         Error::GuestPermission,
         Error::GuestAlignment,
@@ -258,7 +259,10 @@ fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
             .unwrap();
         c.driver.done = 1;
         c.driver.read_error = Some(outcome);
-        let fatal = !matches!(outcome, Error::NoHit | Error::TraversalLimit);
+        let fatal = !matches!(
+            outcome,
+            Error::NoHit | Error::TraversalLimit | Error::TraversalDepth
+        );
         assert_eq!(
             c.poll().map(|_| ()),
             if fatal { Err(outcome) } else { Ok(()) }

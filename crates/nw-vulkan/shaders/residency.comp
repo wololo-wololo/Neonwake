@@ -34,7 +34,9 @@ bool load_word(uvec2 address, out uint value) {
 }
 void main() {
     for(uint i=0u;i<5u;i++) result.data[i]=0u;
-    uvec2 stack[32];
+    // Each branch pops one entry and pushes two, so the stack fails at depth 31.
+    const uint STACK=32u;
+    uvec2 stack[STACK];
     stack[0]=uvec2(p.root_lo,p.root_hi);
     uint sp=1u;
     for(uint step=0u;step<p.steps;step++) {
@@ -58,7 +60,7 @@ void main() {
             return;
         }
         if(node[11]!=0u) { result.data[4]=5u; return; }
-        if(sp>30u) { result.data[4]=4u; return; }
+        if(sp>STACK-2u) { result.data[4]=7u; return; }
         stack[sp++]=uvec2(node[2],node[3]);
         stack[sp++]=uvec2(node[0],node[1]);
     }

@@ -221,6 +221,44 @@ fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
 
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
+fn the_traversal_stack_holds_exactly_thirty_one_levels() {
+    // A left spine of branch nodes: each visit pops one entry and pushes both
+    // children, so after `depth` branches `depth + 1` entries are live. The
+    // node visited at step 31 finds 31 entries; a branch there must stop,
+    // because its two children would need entries 31 and 32 of 32.
+    for (branches, expected) in [(31, Ok(())), (32, Err(Error::TraversalDepth))] {
+        let m = Memory::new(4096);
+        let out = output(&m);
+        let base = 0x2000u64;
+        let b = m.allocate(33 * 48).unwrap();
+        m.map(range(base, 33 * 48), b, 0, Protection::ReadWrite)
+            .unwrap();
+        for i in 0..33 {
+            let at = base + i * 48;
+            // Right children are never visited, so address 0 stays unmapped.
+            node(&m, at, at + 48, 0, 0x5eed, i >= branches);
+        }
+        let mut s = Scheduler::new(m.clone(), 0, 1, 64 * 1024).unwrap();
+        // Exactly enough steps to reach the node at step 31, so a missing
+        // depth check ends with the step cap instead.
+        let walk = Walk {
+            root: GuestVa(base),
+            selector: 0,
+            max_steps: 32,
+        };
+        let t = s.submit_first_access(&[], walk, out).unwrap();
+        assert_eq!(wait(&mut s, t), expected, "{branches} branches");
+        let mut bytes = [0; 8];
+        m.read_exact(out.range.start(), &mut bytes).unwrap();
+        let published = if expected.is_ok() { 1u32 } else { 0 };
+        assert_eq!(&bytes[4..], &published.to_le_bytes());
+        s.finish().unwrap();
+        assert!(s.validation_messages().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
 fn adjacent_mappings_and_full_width_guest_addresses() {
     for base in [0, 0xffff_fff0, u64::MAX - 63] {
         let m = Memory::new(128);

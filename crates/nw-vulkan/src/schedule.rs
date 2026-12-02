@@ -20,6 +20,8 @@ pub enum Error {
     GuestPermission,
     GuestAlignment,
     TraversalLimit,
+    /// A walk needed more than its 32-entry stack.
+    TraversalDepth,
     NoHit,
     Memory(nw_memory::Error),
     Vulkan(crate::Error),
@@ -39,7 +41,10 @@ impl Error {
     /// addresses, permissions and alignment stay fatal, because they are
     /// unbacked guest accesses.
     fn is_walk_outcome(self) -> bool {
-        matches!(self, Self::NoHit | Self::TraversalLimit)
+        matches!(
+            self,
+            Self::NoHit | Self::TraversalLimit | Self::TraversalDepth
+        )
     }
 }
 impl From<nw_memory::Error> for Error {

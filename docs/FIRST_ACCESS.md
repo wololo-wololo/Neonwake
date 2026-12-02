@@ -96,6 +96,7 @@ Existing scheduler bounds and version checks apply before creating Vulkan work.
 Readable aliases share canonical buffer windows and one immutable GPU byte arena.
 Each table row is six little-endian u32 words: guest start low/high, exclusive
 end low/high, arena word offset, read permission. Rows are sorted by guest start.
+No host or Vulkan address enters this table.
 
 The table is generation-aware through the snapshot and the leases, not through
 words the GPU reads. A read lease proves its mapping, generation included, live;
@@ -106,7 +107,7 @@ Nothing in the table can go stale during the epoch, so the shader has no
 generation to compare: the rows no longer carry the two generation words, which
 nothing read. Read leases alone would not be enough: they cover only readable
 rows, so without the snapshot pin a hole or protected row could be remapped while
-the GPU still reports it as invalid. No host or Vulkan address enters this table.
+the GPU still reports it as invalid.
 Protected mappings retain a non-readable row without uploading inaccessible bytes.
 Padding between canonical intervals has no guest translation; it cannot turn a
 hole into valid zero-filled guest memory. Mapping lengths, guest starts and backing
@@ -124,7 +125,8 @@ every load. There is no shaderInt64, BDA or descriptor-indexing requirement.
 
 The first matching leaf writes its exact payload and performs one `atomicAdd` on
 the counter. No-hit and traversal-limit results are that query's answer: the
-token's status reports `NoHit` or `TraversalLimit`, its output is cancelled
+token's status reports `NoHit`, `TraversalLimit` (step cap) or `TraversalDepth`
+(stack cap), its output is cancelled
 unpublished, and the scheduler and guest memory stay usable. Invalid address,
 permission and alignment results are unbacked guest accesses, which invalidate
 the run, so they still shut the scheduler and memory down, as does a malformed
@@ -154,8 +156,9 @@ memory: the ranges are sorted once and swept with the sorted mappings in one pas
 reporting the lowest uncovered address. It is followed by O(M log M + B)
 grouping/snapshot work.
 Each GPU word lookup is O(log M); traversal is O(V log M), with 12 word loads per
-node. The stack is fixed at 32 entries and V <= 1,024; overflow and cyclic walks
-fail. No recursion, host retry loop or per-page graph speculation exists.
+node. The stack is fixed at 32 entries, enough for 31 branch levels, and V <= 1,024.
+A deeper walk reports `TraversalDepth` and a cyclic one `TraversalLimit`; each has
+its own result code. No recursion, host retry loop or per-page graph speculation exists.
 
 Limits: M <= 63 (one of 64 scheduler bindings is reserved for output), R <= 64,
 sum of readable mapping lengths plus the output binding <= 8 MiB, and sum of
@@ -255,8 +258,9 @@ Hardware cases prove remote GPU-loaded child pointers, 3D box selection, a leaf
 more than 2 MiB from the root, virtual aliases, eight full eviction/rebuild epochs,
 unmap/remap/backing replacement and exactly one atomic increment per successful
 dispatch. Separate cases cover adjacent mappings, address zero, 32-bit carry,
-near-u64-limit addresses, invalid addresses, protected views, misalignment and
-cycles. Eleven real Vulkan preparation fault points release all allocations
+near-u64-limit addresses, invalid addresses, protected views, misalignment,
+cycles, a walk with no hit, and the exact stack bound: 31 branch levels reach
+their leaf and 32 report `TraversalDepth`. Eleven real Vulkan preparation fault points release all allocations
 (pipelines are created once per device, so they are not preparation points).
 Pure state tests prove delayed completion, full descriptor coverage, snapshot
 immutability, unrelated new-map exclusion, rollback and unknown-submit quarantine.
