@@ -764,7 +764,8 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and synchronization validation; quarantine until exit"]
     fn invalid_timeline_samples_never_authorize_retirement() {
-        for future in [false, true] {
+        // Also reject a plausible injected value: it cannot prove native completion.
+        for sample in [0, 2, 1] {
             let mut d = Vulkan::new(0).unwrap();
             let mut batch = d.prepare(&Plan::test_transform()).unwrap();
             assert!(d.submit(&mut batch, 1).is_ok());
@@ -773,7 +774,7 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            FAULT.set(Some(Fault::Counter(if future { 2 } else { 0 })));
+            FAULT.set(Some(Fault::Counter(sample)));
             assert_eq!(d.completed(), Err(Error::CompletionUnknown));
             assert_eq!(d.finish(), Err(Error::CompletionUnknown));
             assert!(!d.gpu.is_idle());
