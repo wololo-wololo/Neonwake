@@ -197,19 +197,24 @@ any other overlap between bindings is rejected with `Error::GuestInterface`.
 denormals kept, and `interp` computes them with Rust's f32 operations. The
 translator already turns the guest's MODE (denormal flushing, DX10 clamp, NaN
 quieting) into explicit operations. A module that uses f32 declares the
-`DenormPreserve`, `RoundingModeRTE` and `SignedZeroInfNanPreserve` execution modes
-for 32 bits, reported as `Interface::float32`. The runner returns
-`UnsupportedDevice` for a device without `shaderDenormPreserveFloat32`,
-`shaderRoundingModeRTEFloat32` or `shaderSignedZeroInfNanPreserveFloat32`; the
-NVIDIA device tested so far lacks denormal preservation. Lowered are addition,
+`RoundingModeRTE` and `SignedZeroInfNanPreserve` execution modes for 32 bits,
+reported as `Interface::float32`, and `DenormPreserve` only if it adds, subtracts
+or multiplies (`Interface::denorm_preserve32`): Vulkan's `DenormPreserve` covers
+those instructions but not comparisons or rounding, so the other operations decide
+denormals on the bits instead. The runner returns `UnsupportedDevice` for a device
+without the features the module needs (`shaderRoundingModeRTEFloat32`,
+`shaderSignedZeroInfNanPreserveFloat32`, `shaderDenormPreserveFloat32`); the NVIDIA
+device tested so far lacks denormal preservation, so it runs every float program
+except the additions, subtractions and multiplications. Lowered are addition,
 subtraction and multiplication, decorated `NoContraction` so that a device neither
 fuses nor rearranges them; negation and absolute value on the sign bit, so a
-NaN keeps its payload; minimum and maximum with `interp`'s rule (a NaN operand
-yields the other, and -0 < +0); floor, ceiling, truncation and round-to-even (Vulkan's `DenormPreserve` doesn't
-cover these, so a denormal input gets the result its sign gives, such as -1 for
-floor of a negative one, without the device rounding it);
-every comparison (`Ord` and `Uno` through `IsNan`, since Vulkan allows `OpOrdered`
-only in kernels); conversions from 32-bit integers with round to nearest even;
+NaN keeps its payload; floor, ceiling, truncation and round-to-even, where a
+denormal input gets the result its sign gives, such as -1 for floor of a negative
+one, without the device rounding it; every comparison, on the bits (NaNs
+unordered, the zeros equal, other values ordered by their sign and magnitude), so
+a denormal compares as itself; minimum and maximum with `interp`'s rule (a NaN
+operand yields the other, and -0 < +0), also on the bits; conversions from 32-bit
+integers with round to nearest even;
 and conversions to 32-bit integers, where NaN or a truncated value outside the
 integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
 reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
@@ -332,9 +337,12 @@ reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit
 NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
 on a device needs one whose subgroup size range includes 64. `neonwake
 vulkan-info` reports each device's `required_size_stage_bits`.
-The float tests also skip a device without the float controls
-(`Error::UnsupportedDevice`), silently for the negation and conversion tests;
-`vulkan-info` also reports each device's float controls.
+The float tests also skip a program on a device without the float controls it
+needs (`Error::UnsupportedDevice`): on the NVIDIA device, the additions,
+subtractions and multiplications. `vulkan-info` also reports each device's float
+controls. That device keeps denormals in comparisons anyway, so it shows the
+bit-pattern comparisons match `interp`, not that they hold on a device that would
+flush; no such device has been tested.
 
 ## Tests and limits
 
