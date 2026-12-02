@@ -1,10 +1,11 @@
-# Static TLS plan and thread pool (#66, slices 1-2)
+# Static TLS plan, thread pool and entry context (#66, slices 1-3)
 
-Implementation contract, 2 December 2026. This covers the first two slices of
+Implementation contract, 2 December 2026. This covers the first three slices of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure static TLS
-layout planner and a bounded pool of per-thread TLS blocks and guest stacks on
-`nw-memory`. Entry ABI, initializer order, TLS relocations, template snapshots
-after relocation, dynamic TLS and coordinator integration are later slices. Nothing
+layout planner, a bounded pool of per-thread TLS blocks and guest stacks on
+`nw-memory`, and the initial guest entry context checked against an authored ABI
+oracle. Initializer order, TLS relocations, template snapshots after relocation,
+dynamic TLS and coordinator integration are later slices. Nothing
 here runs guest code, and none of it changes the
 [fixture TLS block](EXECUTION_BOUNDARY.md#tls-instruction-refinement).
 
@@ -210,9 +211,163 @@ Failure injection wraps the memory service in the test only, through a private
   address space is frozen.
 - Dropping a `ThreadPool` with a running thread, or after a failed release, leaves
   its regions to `Memory::shutdown`.
-- Entry context, RSP alignment and argument blocks are slice 3; initializer order is
-  slice 4; coordinator integration and concurrent lifecycle repetition are slice 6.
+- Initializer order is slice 4; coordinator integration and concurrent lifecycle
+  repetition are slice 6. Entry-context limits are in the entry section below.
 - Linux was checked with Clippy only; the pool tests have not been run on Linux.
+
+## Entry context: `ThreadPool::prepare_entry` (slice 3)
+
+`pool.prepare_entry(&thread, &EntryRequest { target, kind, args, block })`
+turns a running thread from this pool into the argument and stack part of the
+initial guest state for the SysV x86-64 guest ABI
+([execution boundary](EXECUTION_BOUNDARY.md)): entry PC, RDI, RSI, RDX, RCX, R8,
+R9, RSP, the thread pointer (FS base) and the stack frame. It runs nothing. The
+module (`tls/entry.rs`) is `#![forbid(unsafe_code)]`. A thread from another pool
+returns `StaleThread`.
+
+The rest of the psABI entry state is the `GuestCaller`'s (#63's) job, not part of
+the context: RFLAGS.DF clear, MXCSR `0x1F80`, x87 control word `0x37F`, RBP 0 for
+a process entry (outermost frame) and AL (vector-register count) for a varargs
+call. No consumer needs them as values yet, so they are documented, not exposed.
+
+`prepare_entry` takes `&mut ThreadBlock` and the `EntryContext` keeps that
+borrow: a thread has at most one live context, and cannot `exit` while it
+exists. A second simultaneous context on the same thread does not compile (a
+`compile_fail` doctest on `prepare_entry` proves it), because both frames would
+be written at the same stack end. It builds only an **outermost** entry on an
+idle stack. Nested entries (callbacks into guest code while guest frames are live,
+which must start below the caller's RSP - 128 red zone) are a later slice.
+
+The frame ends exactly at the stack's end and is written in one `write_exact`.
+Stacks are whole layout pages, so the end is always 16-byte aligned; this is a
+`debug_assert` in `prepare_entry` and a pool test
+(`every_stack_ends_on_a_layout_page`), not a rounding step. Two entry kinds, both
+from the public AMD64 psABI:
+
+- **`EntryKind::Call`** pushes `RETURN_SENTINEL`, so `(rsp + 8) % 16 == 0`
+  (RSP is 8 mod 16 at a function's first instruction). The sentinel is
+  `0x8000_0000_0000_0000`: non-canonical under both 48- and 57-bit addressing, so
+  it is never a mapped guest address and a native `ret` to it faults.
+- **`EntryKind::Process`** (psABI 3.4.1, process initialization) pushes no return
+  address: `rsp % 16 == 0` and `[rsp]` is argc. It requires an argument block.
+  psABI passes an exit function in RDX; the caller supplies it as
+  `Arg::Value`.
+
+**Argument block (`ArgBlock { argv, envp, auxv }`), from low to high
+addresses:** argc; one pointer per argv string; 0; one pointer per envp string; 0;
+the auxv `(type, value)` pairs; `(0, 0)`; the argv then envp strings, each
+NUL-terminated; zero padding to a multiple of 16. The block always starts
+16-byte aligned (right after the sentinel for a call). Strings must not contain
+NUL and auxv types must be nonzero (`Entry`), because the terminators are added
+here. Each register is `Arg::Value(u64)` or the guest address of the block,
+argv, envp or auxv (`Arg::Block`, `Argv`, `Envp`, `Auxv`). So both
+"argc/argv on the stack" (psABI process entry) and "pointer to the block in a
+register" conventions can be expressed without choosing one here. A block
+register without a block, or a process entry without a block, returns `Entry`.
+
+Checks, in order and before any write: the thread is running in this pool; the
+string and auxv counts (O(1)); the summed string lengths against the byte cap
+(O(count), before reading any string byte); then the NUL scan, so it never reads
+more than the cap; the whole frame against the frame cap; the frame against the stack window
+(`Stack` if `rsp` would fall below the stack's start, so it never reaches the
+guard gap). Arithmetic is checked. A failed write returns the memory error and
+no context; `write_exact` changes no byte on failure.
+
+`GuestCaller::run(&EntryContext) -> Result<u64, nw_exec::Error>` is the interface
+#63's CPU bridge implements: run from the context until the guest returns to the
+sentinel or exits, returning RAX. This slice has no production implementation;
+the tests use a model caller that reads guest memory only.
+
+| Cap | Value | Checked |
+| --- | --- | --- |
+| argv + envp strings | 1,024 (`MAX_ENTRY_STRINGS`) | before any per-string work |
+| auxv pairs | 64 (`MAX_ENTRY_AUXV`), terminator excluded | before any per-string work |
+| Frame bytes (sentinel, block, strings, padding) | 64 KiB (`MAX_ENTRY_FRAME_BYTES`) | strings during the pass, frame before encoding |
+| Frame within the stack | stack length, 16 KiB minimum | before encoding |
+
+**Cost:** O(n + b) time and O(n + b) transient host memory for n argv, envp and
+auxv entries and b string bytes, that is, linear in the frame bytes, plus one
+O(log M + frame) checked write for M mappings. Nothing is allocated in guest
+memory: the stack already exists in the pool. Exactly one write per prepare, of
+
+`frame = (8 if call) + round_up(8 * (argc + envc + 2 * auxc + 5) + Σ(len + 1), 16)`
+
+bytes. Three sizes from the tests: a call with no block writes 8 bytes; the
+hand-checked block below writes 96 bytes (process) or 104 (call); 1,024
+one-byte (empty) strings and 64 auxv pairs write 10,296 bytes (call).
+
+**Evidence** (`crates/nw-exec/src/tls/entry/tests.rs`; every test uses only
+guest memory and a model `GuestCaller`, no native execution):
+
+- exact bytes and registers against a hand-written oracle (`argv = ["a", "bc"]`,
+  `envp = ["X=1"]`, one auxv pair: 80 bytes of words, 9 string bytes, 7 padding
+  bytes) for both kinds and both memory backends;
+- an independent oracle that lays the block out top-down (strings first) compared
+  byte for byte, with the stack below RSP left untouched, for string lengths
+  covering every residue mod 16 three times, 0 to 2 auxv pairs and 0 or 1 envp
+  string, in both kinds: RSP is 0 mod 16 (process) or 8 mod 16 (call) every time;
+- every cap at its limit accepted and one over rejected (`Limit`), the frame cap
+  reached by words when the strings alone fit, a string over the byte cap that
+  also contains a NUL (`Limit`: the cap is checked before the scan), NUL inside a
+  string, auxv type 0,
+  a block register or process entry without a block (`Entry`), each leaving the
+  stack unchanged;
+- a frame exactly the stack's size accepted with RSP at the stack's start; 8
+  more bytes (the sentinel) or one more string byte return `Stack`;
+- the self-pointer read back through guest memory at `tp` equals `tp` (a
+  scribbled one is reported by the model), and a foreign thread is `StaleThread`;
+- an injected write failure returns the error, writes nothing and publishes no
+  context; the retry writes once;
+- 64 threads preparing contexts concurrently (both kinds, four times each),
+  then every frame and self-pointer re-read as its owner's, on both backends;
+- the FreeBSD amd64 start mapping (decision 1 below): RDI = block address =
+  RSP + 8, 16-byte aligned, `RSP = ((RDI - 8) & !0xF) + 8`, RSI = the exit value,
+  argc read at RDI;
+- a `compile_fail` doctest: two live contexts on one thread do not compile; the
+  same calls one after the other do.
+
+All eight entry tests (including the 64-thread test) passed 100 consecutive runs
+in debug and 100 in release on Windows, every exit code 0. Sixteen deliberate
+breaks were each caught and then restored exactly: no sentinel pushed, block padded
+to 8 instead of 16, envp register off by one word, auxv register off by one word,
+no auxv terminator, no string NUL, string cap off by one, no stack-window check, no
+stale-thread check, a failed write ignored, interior NUL accepted, auxv type 0
+accepted, block register past argc, a process entry without a block accepted, the
+NUL scan moved before the byte cap, and the context holding the thread by `&`
+instead of `&mut` (caught by the `compile_fail` doctest).
+
+**Limits:**
+
+- Only integer argument registers. No XMM arguments, stack-passed arguments,
+  varargs or aggregate returns; a call needing them is not expressible here.
+- auxv values are caller-supplied integers. auxv entries that point at data in
+  the information block (for example a random-bytes or file-name entry) are not
+  supported.
+- The entry PC is not checked; admitting it as a callable target is #63's job.
+- Process parameters and SDK metadata are not parsed; the caller provides the
+  block contents.
+- The red zone (128 bytes below RSP) is inside the stack only if the frame leaves
+  room; the guard gap below the stack catches deeper writes.
+- Outermost entries only, on an idle stack; nested callback entries are a later
+  slice.
+- The context is not yet bound to a coordinator participant (slice 6).
+
+**[WOLOLO] decisions for this slice:**
+
+1. Which entry kind, block contents and registers the target's process entry
+   uses (the console convention). This code supports both psABI process entry
+   and "block pointer in a register"; the choice needs the #63 entry research
+   and must not come from a donor constant. For comparison, the FreeBSD amd64
+   process start was checked against its source: `exec_setregs` sets
+   `rsp = ((stack - 8) & ~0xF) + 8` and `rdi = stack` (the argc word), and
+   `rtld_start` passes the exit procedure in RSI. That is expressible here as
+   `EntryKind::Call` + an `ArgBlock` + `[Arg::Block, Arg::Value(exit), ...]`:
+   the block is at RSP + 8, 16-byte aligned, and the sentinel occupies `[rsp]`.
+   A variant with argc at `[rsp]` and RSP ≡ 8 mod 16 is deliberately not
+   expressible: neither psABI form puts it there.
+2. The sentinel value and how the #63 bridge recognises a return (trap on the
+   non-canonical address, or a checked compare in translated code).
+3. Whether process parameters / SDK metadata parsing belongs to #66 or #65.
 
 ## Decisions needing wololo's agreement
 
@@ -221,6 +376,8 @@ Failure injection wraps the memory service in the test only, through a private
 2. **[WOLOLO]** The up-front bounded pool as the first gate versus #64's refreeze
    transition, and who owns refreeze.
 3. **[WOLOLO/#65]** TLS relocation interface and template snapshot timing (above).
+4. **[WOLOLO/#63]** The target's process-entry convention, the return sentinel and
+   who parses process parameters (entry section above).
 
 Decisions taken here without waiting: reject `p_vaddr % p_align != 0`; treat
 `p_align` 0 as 1; `tcb_align` at least 16; the FreeBSD DTV format as the working
