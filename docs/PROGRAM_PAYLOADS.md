@@ -78,3 +78,41 @@ then normalized; a coverage union supports O(log S) preflight. Reading R bytes
 over K source spans costs O(log S + K + R), with no allocation beyond caller
 storage. CLI reads at most 256 MiB plus a sentinel; dense reconstruction remains
 O(F + E) time and O(F) output storage, F <= 64 MiB. No operation scans virtual gaps.
+
+## Acceptance evidence
+
+Runtime implementation `bdd899dd`; final source/test revision `ee964dd0` adds the
+independent byte oracle. Windows Rust 1.98.1 workspace debug and release each pass
+483 tests with zero failures and 25 existing hardware tests ignored. Formatting,
+workspace check/build, all-target Clippy with warnings denied, and replay/status
+smoke checks pass. This CPU inspection change adds no GPU acceptance evidence.
+
+The container suite passes 20 tests. An independent exact-byte oracle exercises
+411,840 reads, including header/data overlaps, boundaries, empty reads, holes and
+unchanged output on failure. Eleven isolated compiled defects are caught: missing
+coverage preflight, missing owner checks, GNU_RELRO treated as owner, ignored
+header conflicts, false section absence, removed inspection cap, one-past-source
+acceptance, fabricated missing bytes, writes before rejection, memory/file length
+confusion and partial CLI success. Mutation sources use a separate ignored copy;
+clean-source acceptance never runs against them.
+
+Independent review approved correctness, security, API boundaries and algorithm
+costs at `bdd899dd`, then confirmed the oracle-only change at `ee964dd0`.
+The reviewer also caught an inverted preflight condition in a separate scratch
+copy. Source provenance does not establish authentication or executable ABI.
+
+| Authored program count | Retained normalized spans |
+| --- | --- |
+| 8 | 10 |
+| 32 | 34 |
+| 128 | 130 |
+
+Exact-read growth cases copy 4,096 / 65,536 / 1,048,576 / 67,112,960 bytes with
+three retained spans each. The largest uses real authored source bytes, passes
+bounded inspection, and still exceeds strict reconstruction's limit. No large
+logical hole is allocated as part of these reads.
+
+Complete module reconstruction, console ABI/linking, imports/TLS, required services,
+native startup and target-title playability remain separate gates. This change
+references #17 and closes neither #17 nor the integrated #16 contract. It depends
+on #49 acceptance; no prerequisite PR is merged by this work.
