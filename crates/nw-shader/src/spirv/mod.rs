@@ -5,10 +5,11 @@
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
 //! be the guest wave (see [`Interface`]). The supported subset is integer and
-//! boolean arithmetic, lane masks, lane reads, user data, compute system values
-//! and raw dword buffer loads and stores. Anything else is rejected with
-//! [`Error::Unsupported`]; floats are rejected until float controls are
-//! validated on a device.
+//! boolean arithmetic, exact f32 operations (including integer software
+//! add/subtract/multiply), lane masks,
+//! lane reads, user data, compute system values, raw dword buffer loads and
+//! stores, LDS, barriers and scalar loads. Anything else is rejected with
+//! [`Error::Unsupported`].
 //!
 //! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
 //! a divergent selection's merge as in the interpreter. Undefined arithmetic
@@ -33,14 +34,15 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod soft_float;
 mod words;
 
 use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
-    Access, BufferAttr, BufferData, Function, ICmp, Merge, Op, Scalar, Stage, SystemValue,
-    Terminator, Type, Value,
+    Access, BufferAttr, BufferData, FCmp, Function, ICmp, Merge, Op, Rounding, Scalar, Stage,
+    SystemValue, Terminator, Type, Value,
 };
 use std::collections::BTreeSet;
 use words::{builtin, capability, decoration, glsl, inst, op, storage};
@@ -131,6 +133,13 @@ pub struct Interface {
     pub int64: bool,
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
+    /// The module computes with f32 and declares the float controls that
+    /// make it exact: round to nearest even, and signed zeros, infinities and
+    /// NaNs preserved.
+    pub float32: bool,
+    /// Whether the module needs the optional f32 denormal-preservation mode.
+    /// Currently false: arithmetic and denormal decisions use integer bits.
+    pub denorm_preserve32: bool,
     /// Words of the flattened resource table
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
     /// scalar loads the host performs. They follow the buffer bases.
@@ -278,6 +287,8 @@ pub fn emit_compute(
         buffers,
         int64: false,
         shuffle: false,
+        float32: false,
+        denorm_preserve32: false,
         table_words: 0,
         lds_bytes: 0,
     };
@@ -467,9 +478,17 @@ impl<'f> Emitter<'f> {
                 }
                 (op::TYPE_INT, vec![s.bits(), 0])
             }
-            Type::Vector(s @ (Scalar::Bool | Scalar::U32 | Scalar::U64), n) => {
+            Type::Vector(s @ (Scalar::Bool | Scalar::U32 | Scalar::U64 | Scalar::F32), n) => {
                 let component = self.ty(Type::Scalar(s))?;
                 (op::TYPE_VECTOR, vec![component, u32::from(n)])
+            }
+            Type::Scalar(Scalar::F32) => {
+                self.capabilities.extend([
+                    capability::ROUNDING_MODE_RTE,
+                    capability::SIGNED_ZERO_INF_NAN_PRESERVE,
+                ]);
+                self.interface.float32 = true;
+                (op::TYPE_FLOAT, vec![32])
             }
             _ => return Err(Error::UnsupportedType(t)),
         };
@@ -515,7 +534,7 @@ impl<'f> Emitter<'f> {
                 };
                 inst(&mut self.globals, opcode, &[type_id, id]);
             }
-            Type::Scalar(Scalar::U32) => {
+            Type::Scalar(Scalar::U32 | Scalar::F32) => {
                 inst(&mut self.globals, op::CONSTANT, &[type_id, id, bits as u32]);
             }
             Type::Scalar(Scalar::U64) => inst(
@@ -865,6 +884,18 @@ impl<'f> Emitter<'f> {
             op::EXECUTION_MODE,
             &[main, words::EXECUTION_MODE_MAXIMALLY_RECONVERGES],
         );
+        if self.interface.float32 {
+            for mode in [
+                words::EXECUTION_MODE_ROUNDING_MODE_RTE,
+                words::EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE,
+            ] {
+                inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
+            }
+        }
+        if self.interface.denorm_preserve32 {
+            let mode = words::EXECUTION_MODE_DENORM_PRESERVE;
+            inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
+        }
 
         let mut out = vec![words::MAGIC, words::VERSION_1_6, 0, self.next, 0];
         out.extend(header);
@@ -1057,6 +1088,32 @@ impl<'f> Emitter<'f> {
             _ => None,
         };
         let bad = match op_ {
+            // NaN, or a truncated value outside the 32-bit range; converted
+            // as 0 instead.
+            Op::FToS | Op::FToU => {
+                let f = Type::F32;
+                let (lo, hi) = if op_ == Op::FToS {
+                    (-2f32.powi(31), 2f32.powi(31))
+                } else {
+                    (0.0, 2f32.powi(32))
+                };
+                let lo = self.constant(f, u64::from(lo.to_bits()))?;
+                let hi = self.constant(f, u64::from(hi.to_bits()))?;
+                let type_id = self.ty(f)?;
+                let whole = self.fresh();
+                self.emit_to(
+                    op::EXT_INST,
+                    type_id,
+                    whole,
+                    &[self.glsl, glsl::TRUNC, args[0]],
+                );
+                let above = self.emit(op::F_ORD_GREATER_THAN_EQUAL, Type::BOOL, &[whole, lo])?;
+                let below = self.emit(op::F_ORD_LESS_THAN, Type::BOOL, &[whole, hi])?;
+                let fits = self.and(above, below)?;
+                let zero = self.constant(f, 0)?;
+                args[0] = self.select(f, fits, args[0], zero)?;
+                self.emit(op::LOGICAL_NOT, Type::BOOL, &[fits])?
+            }
             Op::UDiv | Op::UMod => {
                 if constant(1).is_some_and(|c| c != 0) {
                     return Ok(());
@@ -1101,9 +1158,10 @@ impl<'f> Emitter<'f> {
         let id = 1 + v.0;
         let int = |x: Type| x.is_int();
         let arg_types: Vec<Type> = data.args.iter().map(|&a| f.ty(a)).collect();
-        // Float controls are not validated on a device yet.
-        if t.is_float()
-            || arg_types.iter().any(|a| a.is_float())
+        // Only f32 has its float controls checked on the device.
+        let f32_only = |x: &Type| !x.is_float() || x.scalar() == Some(Scalar::F32);
+        if !f32_only(&t)
+            || !arg_types.iter().all(f32_only)
             || !types_supported(data.op, t, &arg_types)
         {
             return Err(self.unsupported(v));
@@ -1132,6 +1190,10 @@ impl<'f> Emitter<'f> {
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
             Op::Select => Some(op::SELECT),
+            Op::FToS => Some(op::CONVERT_F_TO_S),
+            Op::FToU => Some(op::CONVERT_F_TO_U),
+            Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
+            Op::UToF(Rounding::Rte) => Some(op::CONVERT_U_TO_F),
             Op::Construct => Some(op::COMPOSITE_CONSTRUCT),
             _ => None,
         };
@@ -1142,6 +1204,9 @@ impl<'f> Emitter<'f> {
         }
         let bits32 = |x: Type| x == Type::U32;
         match data.op {
+            Op::FAdd | Op::FSub | Op::FMul => {
+                self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
                 self.emit_to(op::BITCAST, type_id, id, &args)
@@ -1218,6 +1283,51 @@ impl<'f> Emitter<'f> {
                 let mut operands = vec![self.glsl, instruction];
                 operands.extend(&args);
                 self.emit_to(op::EXT_INST, type_id, id, &operands);
+            }
+            Op::FFloor | Op::FCeil | Op::FTrunc | Op::FRoundEven => {
+                let (instruction, negative, positive) = match data.op {
+                    Op::FFloor => (glsl::FLOOR, -1f32, 0f32),
+                    Op::FCeil => (glsl::CEIL, -0.0, 1.0),
+                    Op::FTrunc => (glsl::TRUNC, -0.0, 0.0),
+                    _ => (glsl::ROUND_EVEN, -0.0, 0.0),
+                };
+                let rounded = self.fresh();
+                self.emit_to(
+                    op::EXT_INST,
+                    type_id,
+                    rounded,
+                    &[self.glsl, instruction, args[0]],
+                );
+                // Without optional denormal controls a device may flush the
+                // input. Handle denormals on the bits: their sign decides it.
+                let bits = self.emit(op::BITCAST, Type::U32, &args)?;
+                let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+                let below = self.iop_imm(op::I_SUB, magnitude, 1)?;
+                let limit = self.u32(0x007F_FFFF)?;
+                let denormal = self.emit(op::U_LESS_THAN, Type::BOOL, &[below, limit])?;
+                let signed = self.u32(0x7FFF_FFFF)?;
+                let sign = self.emit(op::U_LESS_THAN, Type::BOOL, &[signed, bits])?;
+                let negative = self.constant(t, u64::from(negative.to_bits()))?;
+                let positive = self.constant(t, u64::from(positive.to_bits()))?;
+                let tiny = self.select(t, sign, negative, positive)?;
+                self.emit_to(op::SELECT, type_id, id, &[denormal, tiny, rounded]);
+            }
+            // As in `interp`, on the bits, so that a NaN keeps its payload.
+            Op::FNeg | Op::FAbs => {
+                let bits = self.emit(op::BITCAST, Type::U32, &args)?;
+                let bits = if data.op == Op::FNeg {
+                    self.iop_imm(op::BITWISE_XOR, bits, 0x8000_0000)?
+                } else {
+                    self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?
+                };
+                self.emit_to(op::BITCAST, type_id, id, &[bits]);
+            }
+            Op::FMin | Op::FMax => self.float_min_max(id, data.op == Op::FMax, args[0], args[1])?,
+            // On the bits so comparisons need no optional denormal controls:
+            // without those a device could compare a denormal operand as 0.
+            Op::FCmp(p) => {
+                let r = self.float_compare(p, args[0], args[1])?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[r]);
             }
             // Vulkan allows these on 32-bit integers only.
             Op::BitReverse if bits32(t) => self.emit_to(op::BIT_REVERSE, type_id, id, &args),
@@ -1587,6 +1697,105 @@ impl<'f> Emitter<'f> {
         let value = self.load_usable(variable, element, in_host, usable)?;
         self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[value]);
         Ok(())
+    }
+
+    /// `interp::eval::float_min_max` into `id`: a NaN operand yields the
+    /// other (the first when both are), two zeros combine their signs so
+    /// that -0 < +0, else the smaller (or, for `max`, the larger) operand.
+    /// Decided on the bits, as [`Self::float_compare`], so a device can't
+    /// flush a denormal operand to a zero.
+    fn float_min_max(&mut self, id: u32, max: bool, a: u32, b: u32) -> Result<(), Error> {
+        let f = Type::F32;
+        let first = if max { FCmp::OGe } else { FCmp::OLt };
+        let first = self.float_compare(first, a, b)?;
+        let pick = self.select(f, first, a, b)?;
+        let a_bits = self.emit(op::BITCAST, Type::U32, &[a])?;
+        let b_bits = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let either = self.iop(op::BITWISE_OR, a_bits, b_bits)?;
+        let zeros = self.is_zero(either)?;
+        let signed = if max { op::BITWISE_AND } else { op::BITWISE_OR };
+        let zero_bits = self.iop(signed, a_bits, b_bits)?;
+        let signed_zero = self.emit(op::BITCAST, f, &[zero_bits])?;
+        let r = self.select(f, zeros, signed_zero, pick)?;
+        let a_nan = self.is_nan(a_bits)?;
+        let r = self.select(f, a_nan, b, r)?;
+        let b_nan = self.is_nan(b_bits)?;
+        let type_id = self.ty(f)?;
+        self.emit_to(op::SELECT, type_id, id, &[b_nan, a, r]);
+        Ok(())
+    }
+
+    /// Whether the f32 with `bits` is a NaN: an all-ones exponent and a
+    /// nonzero fraction.
+    fn is_nan(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let inf = self.u32(0x7F80_0000)?;
+        self.emit(op::U_GREATER_THAN, Type::BOOL, &[magnitude, inf])
+    }
+
+    /// Whether the f32 with `bits` is +0 or -0. Given two operands' bits
+    /// ORed, whether both are.
+    fn is_zero(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let zero = self.u32(0)?;
+        self.emit(op::I_EQUAL, Type::BOOL, &[magnitude, zero])
+    }
+
+    /// The IEEE comparison `p` of f32 `a` and `b` as a bool, on their bits
+    /// alone, so that denormals compare as themselves whatever the device's
+    /// denormal mode: NaNs are unordered, the zeros equal, and other values
+    /// ordered as their sign-magnitude bits mapped to unsigned keys.
+    fn float_compare(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
+        let a = self.emit(op::BITCAST, Type::U32, &[a])?;
+        let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let a_nan = self.is_nan(a)?;
+        let b_nan = self.is_nan(b)?;
+        let unordered = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
+        let same = self.emit(op::I_EQUAL, Type::BOOL, &[a, b])?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
+        let zeros = self.is_zero(either)?;
+        let equal = self.emit(op::LOGICAL_OR, Type::BOOL, &[same, zeros])?;
+        // A negative value's key is its bits inverted, a positive one's its
+        // bits with the sign set: keys then order as the values do.
+        let mut key = |bits| -> Result<u32, Error> {
+            let sign = self.iop_imm(op::SHIFT_RIGHT_ARITHMETIC, bits, 31)?;
+            let mask = self.iop_imm(op::BITWISE_OR, sign, 0x8000_0000)?;
+            self.iop(op::BITWISE_XOR, bits, mask)
+        };
+        let (a_key, b_key) = (key(a)?, key(b)?);
+        let not_equal = self.emit(op::LOGICAL_NOT, Type::BOOL, &[equal])?;
+        let mut strictly = |opcode, x, y| -> Result<u32, Error> {
+            let order = self.emit(opcode, Type::BOOL, &[x, y])?;
+            self.and(order, not_equal)
+        };
+        let relation = match p {
+            FCmp::Ord | FCmp::Uno => None,
+            FCmp::OEq | FCmp::UEq => Some(equal),
+            FCmp::ONe | FCmp::UNe => Some(not_equal),
+            FCmp::OLt | FCmp::ULt => Some(strictly(op::U_LESS_THAN, a_key, b_key)?),
+            FCmp::OGt | FCmp::UGt => Some(strictly(op::U_GREATER_THAN, a_key, b_key)?),
+            FCmp::OLe | FCmp::ULe => {
+                let less = strictly(op::U_LESS_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[less, equal])?)
+            }
+            FCmp::OGe | FCmp::UGe => {
+                let greater = strictly(op::U_GREATER_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[greater, equal])?)
+            }
+        };
+        let ordered = matches!(
+            p,
+            FCmp::Ord | FCmp::OEq | FCmp::ONe | FCmp::OLt | FCmp::OLe | FCmp::OGt | FCmp::OGe
+        );
+        match (relation, ordered) {
+            (None, true) => self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered]),
+            (None, false) => Ok(unordered),
+            (Some(r), true) => {
+                let not_unordered = self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered])?;
+                self.and(not_unordered, r)
+            }
+            (Some(r), false) => self.emit(op::LOGICAL_OR, Type::BOOL, &[unordered, r]),
+        }
     }
 
     /// Whether the host bound buffer `binding` at the base `(lo, hi)`.
@@ -1988,6 +2197,31 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
+        Op::FAdd | Op::FSub | Op::FMul | Op::FMin | Op::FMax => {
+            t == Type::F32 && a == [Type::F32; 2]
+        }
+        Op::FNeg | Op::FAbs | Op::FFloor | Op::FCeil | Op::FTrunc | Op::FRoundEven => {
+            t == Type::F32 && a == [Type::F32]
+        }
+        Op::FCmp(_) => t.is_bool() && a == [Type::F32; 2],
+        Op::FToS | Op::FToU => t == Type::U32 && a == [Type::F32],
+        Op::SToF(Rounding::Rte) | Op::UToF(Rounding::Rte) => t == Type::F32 && a == [Type::U32],
+        // Vulkan doesn't round these exactly (or, for fma, fuse them), and
+        // the RTZ conversions need a rounding mode Vulkan allows only for
+        // 16-bit results.
+        Op::FDiv
+        | Op::FFma
+        | Op::FSqrt
+        | Op::FInvSqrt
+        | Op::FRcp
+        | Op::FExp2
+        | Op::FLog2
+        | Op::FSin
+        | Op::FCos
+        | Op::FLdexp
+        | Op::FConvert(_)
+        | Op::SToF(_)
+        | Op::UToF(_) => false,
         Op::LdsStore { .. } => matches!(a, [Type::U32, _, Type::BOOL]),
         // `(desc, vindex, voffset, soffset, [data,] exec)`, as `buffer` reads them.
         Op::BufferLoad {

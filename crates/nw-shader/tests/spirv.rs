@@ -12,6 +12,7 @@ use nw_shader::{
     testing::{
         INPUT_BASE, IoTest, OUTPUT_BASE,
         asm::*,
+        float_programs,
         int_programs::{self, IntProgram},
     },
 };
@@ -97,15 +98,19 @@ fn modules_have_a_valid_header_and_interface() {
 }
 
 #[test]
-fn floats_and_other_stages_are_rejected() {
-    let mut code = int_programs::prologue();
-    code.push(vop2(0x03, 3, F_ONE, 2)); // v_add_f32 v3, 1.0, v2
-    code.extend(int_programs::store(3));
-    code.push(S_ENDPGM);
-    assert!(matches!(
-        lower(&code, 32, 0),
-        Err(Error::Unsupported { .. })
-    ));
+fn inexact_floats_and_other_stages_are_rejected() {
+    // Vulkan rounds these within some ULPs, not exactly as `interp` does.
+    for op in [0x25, 0x2A, 0x33] {
+        // v_exp_f32, v_rcp_f32, v_sqrt_f32 v3, v2
+        let mut code = int_programs::prologue();
+        code.push(vop1(op, 3, vgpr(2)));
+        code.extend(int_programs::store(3));
+        code.push(S_ENDPGM);
+        assert!(matches!(
+            lower(&code, 32, 0),
+            Err(Error::Unsupported { .. })
+        ));
+    }
 
     let program = int_programs::if_else(32);
     let (mut function, plan) = compile(&program.code, 32);
@@ -284,6 +289,48 @@ fn module_size_grows_linearly_with_the_program() {
     let (first, second) = (words[1] - words[0], words[2] - words[1]);
     assert_eq!(second, 2 * first, "{words:?}");
     assert!(first >= 1000, "{words:?}");
+}
+
+/// Software arithmetic has a fixed instruction cost per SSA operation, with
+/// no native f32 arithmetic or optional denormal mode. Runs in ordinary CI.
+#[test]
+fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
+    let (_, plan) = compile(&[S_ENDPGM], 32);
+    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+        let sizes: Vec<_> = [1, 10, 100]
+            .into_iter()
+            .map(|n| {
+                let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+                let block = function.new_block();
+                function.order.push(block);
+                let a = function.const_f32(1.0);
+                let b = function.const_f32(f32::from_bits(1));
+                let mut value = a;
+                for _ in 0..n {
+                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                }
+                function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+                let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
+                assert!(!module.interface().denorm_preserve32);
+                assert_eq!(module.interface().int64, operation == Op::FMul);
+                let words = module.words();
+                let mut at = 5;
+                while at < words.len() {
+                    let opcode = words[at] & 0xFFFF;
+                    assert!(!matches!(opcode, 129 | 131 | 133));
+                    assert!(!(opcode == 17 && words[at + 1] == 4464));
+                    at += (words[at] >> 16) as usize;
+                }
+                words.len()
+            })
+            .collect();
+        assert_eq!(
+            sizes[2] - sizes[1],
+            10 * (sizes[1] - sizes[0]),
+            "{operation:?}: {sizes:?}"
+        );
+        eprintln!("{operation:?}: {sizes:?} SPIR-V words for 1, 10, 100 operations");
+    }
 }
 
 #[test]
@@ -479,4 +526,62 @@ fn scalar_loads_from_device_addresses_are_rejected() {
     code.extend(int_programs::store(3));
     code.push(S_ENDPGM);
     assert!(matches!(lower(&code, 32, 0), Err(Error::Unplanned { .. })));
+}
+
+/// Float programs declare the float controls that make f32 exact, and
+/// validate: integer arithmetic needs no denormal preservation. The interpreter runs each on
+/// the edge-case inputs.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn float_programs_declare_their_controls_and_validate() {
+    let input = float_programs::inputs();
+    let lanes = float_programs::LANES as u32;
+    for (name, code) in float_programs::all() {
+        let cases = [32, 64]
+            .into_iter()
+            .flat_map(|wave| float_programs::modes().map(|mode| (wave, mode)));
+        for (wave, (mode_name, mode)) in cases {
+            let name = format!("{name}-{mode_name}");
+            let test =
+                IoTest::with_wave(&code, wave, lanes, float_programs::WORDS).with_float_mode(mode);
+            test.run(&input).unwrap();
+            let (function, plan) = compile_test(&test);
+            let module = spirv::emit_compute(&function, &plan, [lanes, 1, 1], 0).unwrap();
+            assert!(module.interface().float32, "{name}");
+            let words = module.words();
+            // OpExecutionMode %main <mode> 32
+            let declares = |mode| {
+                words
+                    .windows(4)
+                    .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32)
+            };
+            for mode in [4461, 4462] {
+                assert!(declares(mode), "{name}: mode {mode}");
+            }
+            // Arithmetic is entirely integer: native floating operations would
+            // silently reintroduce a dependency on optional denormal controls.
+            let mut at = 5;
+            let mut arithmetic = Vec::new();
+            while at < words.len() {
+                let w = &words[at..at + (words[at] >> 16) as usize];
+                match w[0] & 0xFFFF {
+                    129 | 131 | 133 => arithmetic.push(w[2]),
+                    _ => {}
+                }
+                at += w.len();
+            }
+            assert!(
+                arithmetic.is_empty(),
+                "{name}: native arithmetic {arithmetic:?}"
+            );
+            assert!(!declares(4459), "{name}: DenormPreserve");
+            assert!(!module.interface().denorm_preserve32, "{name}");
+            // OpCapability DenormPreserve
+            assert!(
+                !words.windows(2).any(|w| w == [(2 << 16) | 17, 4464]),
+                "{name}: capability"
+            );
+            validate(&format!("{name}-wave{wave}"), &module);
+        }
+    }
 }

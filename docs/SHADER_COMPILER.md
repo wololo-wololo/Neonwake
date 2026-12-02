@@ -118,10 +118,10 @@ so it adds no dependency and no imported code.
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
 compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; and scalar loads that
-the host performs or that read a planned buffer. Everything
-else returns `Error::Unsupported` and is never lowered approximately. This includes
-floats (float controls are not validated on a device yet), vector arithmetic (the
+writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; scalar loads that
+the host performs or that read a planned buffer; and exact f32 operations, including
+integer software arithmetic (see Floats). Everything else returns `Error::Unsupported` and is never lowered approximately. This includes
+the other float operations, f16 and f64, vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
 formatted buffer accesses, scalar loads from device addresses, LDS atomics and
 appends, GDS, images and buffer atomics.
@@ -196,6 +196,47 @@ SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
 words share one host buffer, so a store through one is seen through the other, and
 any other overlap between bindings is rejected with `Error::GuestInterface`.
 
+**Floats.** The IR's float operations are exact IEEE: round to nearest even,
+denormals kept, and `interp` computes them with Rust's f32 operations. The
+translator already turns the guest's MODE (denormal flushing, DX10 clamp, NaN
+quieting) into explicit operations. A module that uses f32 declares the
+`RoundingModeRTE` and `SignedZeroInfNanPreserve` execution modes for 32 bits,
+reported as `Interface::float32`. The runner checks these device features.
+Addition, subtraction and multiplication use integer bits throughout, so they
+need no optional `shaderDenormPreserveFloat32` feature and cannot be contracted
+or flushed by the host. `Interface::denorm_preserve32` is false. Multiplication
+explicitly requires `shaderInt64` for the exact 24-by-24-bit significand product;
+the interface records that requirement and the runner checks it. Add/subtract
+need only 32-bit integer arithmetic. This is the same lowering on every vendor;
+there is no approximate native-arithmetic fallback.
+
+The integer path aligns significands with guard, round and sticky bits,
+normalizes by the most significant set bit and rounds once to nearest even.
+Subnormal output is shifted with a sticky bit before that rounding, including
+results that round up to the smallest normal. Overflow produces signed infinity;
+exact opposite-sign cancellation produces +0, -0 + -0 produces -0, and a
+multiply's zero has the XOR of its operand signs. NaNs and invalid arithmetic
+are selected explicitly; the translator still owns guest source-order payload
+selection and IEEE_MODE quieting. Every emitted shift is bounded below its
+integer width, including discarded select arms. The host float-control
+requirements follow the [Khronos float controls specification](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html);
+integer operations and bitcasts follow [SPIR-V](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html).
+
+Other lowered operations include negation and absolute value on the sign bit, so a
+NaN keeps its payload; floor, ceiling, truncation and round-to-even, where a
+denormal input gets the result its sign gives, such as -1 for floor of a negative
+one, without the device rounding it; every comparison, on the bits (NaNs
+unordered, the zeros equal, other values ordered by their sign and magnitude), so
+a denormal compares as itself; minimum and maximum with `interp`'s rule (a NaN
+operand yields the other, and -0 < +0), also on the bits; conversions from 32-bit
+integers with round to nearest even;
+and conversions to 32-bit integers, where NaN or a truncated value outside the
+integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
+reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
+within some ULPs; `fma`, which Vulkan may not fuse; `ldexp`, whose overflow Vulkan
+leaves undefined; round-toward-zero conversions, since Vulkan allows the
+`FPRoundingMode` decoration only on 16-bit results; and width conversions.
+
 **LDS.** The dispatch's LDS allocation (`lds_bytes`, at most `spirv::MAX_LDS_BYTES`)
 is a zero-initialized workgroup array of `lds_bytes / 4` words
 (`shaderZeroInitializeWorkgroupMemory`), declared only if the program uses LDS and
@@ -226,6 +267,13 @@ it and its later reads must. The runner rejects allocations above the device's
   guest programs with loops before a barrier.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
+- An arithmetic NaN's payload is not defined by the IR. The translator quiets NaN
+  results explicitly, so translated programs match `interp` bit for bit, but SSA
+  that skips that, such as the add of `v_mad_f32`, may differ in a payload.
+- Software add/subtract/multiply uses substantially more instructions than native
+  float arithmetic. Instruction growth and exact output are tested; sustained
+  title-shader performance is unmeasured. An optimized native path would need
+  explicit device capability selection and independent exactness validation.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between
   invocations through buffers during one dispatch is not claimed.
 - A loop header that holds a store and ends in a conditional branch is rejected
@@ -237,8 +285,15 @@ it and its later reads must. The runner rejects allocations above the device's
   scheduler is later work.
 
 **Cost.** Emission takes O(v + b) time and memory for v values and b blocks, plus a
-constant number of instructions per buffer, scalar or LDS dword, lane read, loop header and
-return. Verification also constructs dominators, and barrier validation costs
+constant number of instructions per buffer, scalar or LDS dword, lane read, loop
+header, float arithmetic, rounding, minimum or maximum, float-to-integer conversion
+and return. Software float arithmetic has a substantial constant cost: for 1, 10
+and 100 raw SSA operations, add emits 1,126 / 7,255 / 68,545 SPIR-V words,
+subtract 1,131 / 7,305 / 69,045, and multiply 1,081 / 6,544 / 61,174. Each additional
+operation costs 681, 686 and 607 words respectively, including explicit exceptional
+handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
+checks this linear growth and absence of native float arithmetic/denormal capability.
+These are emitted-code costs, not GPU timing or throughput measurements. Verification also constructs dominators, and barrier validation costs
 O(e log b + k*x) time for e edges, k barriers and x exit sites, including loop
 headers, with O(v + b + e) memory. A register
 window costs O(w) selects for w registers. In a release build, chains of 1,000,
@@ -249,7 +304,9 @@ checks the word counts.
 
 **Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
 types without the interpreter's meaning) and growth. Its
-ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
+ignored tests run `spirv-val --target-env vulkan1.3` on every fixture, and on
+every float program, after checking that it declares the float controls and
+has no native float arithmetic or denormal capability.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
 - Eleven integer fixtures (`testing::int_programs`), compared with expected values
@@ -270,6 +327,28 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
   past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
   stride's records only because they span more than 2^32 bytes, and unaligned
   where those records would cover it.
+- `testing::float_programs`: 29 single-instruction programs (add, subtract,
+  multiply, minimum, maximum, the four roundings, four conversions, 14
+  comparisons, and an add with negated absolute operands and a clamped multiply),
+  over 64 lanes: 32 edge cases (signed zeros, a denormal and its negation, ties,
+  integers that round to even, the integer limits, infinities, quiet, signaling
+  and payload NaNs), each met by its neighbour both ways round and by another
+  edge, at wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp)
+  and in IEEE mode with denormals, compared bit for bit with the interpreter,
+  NaN payloads included.
+- `portable_float_arithmetic_matches_native_oracle`: 45,494 pairs per add/subtract/
+  multiply (136,482 exact results for one supported wave), using every edge pair,
+  every finite exponent near cancellation/rounding distances, explicit multiplication
+  halfway/underflow/overflow cases and 16,384 fixed-seed full-bit random pairs.
+  The independent oracle uses native CPU f32 arithmetic, plus guest NaN
+  source-order/quiet rules. `UnsupportedDevice` fails this test; only an unsupported
+  wave size is skipped. Buffers/status and synchronization-validation messages
+  are checked on every dispatch.
+- Negation and absolute value, which the translator folds into integer operations,
+  through an SSA edit, against the sign bit flipped or cleared.
+- Each edge case converted alone to a signed and an unsigned integer through an SSA
+  edit that skips the translator's clamp: `UNDEFINED` exactly for NaN and for
+  values out of range.
 - Every lane stores a different byte to one LDS byte; the result must be one lane's.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
@@ -294,6 +373,16 @@ reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit
 NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
 on a device needs one whose subgroup size range includes 64. `neonwake
 vulkan-info` reports each device's `required_size_stage_bits`.
+The float tests also skip a program on a device without the float controls it
+needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
+a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
+in default and IEEE mode, including add/subtract/multiply despite the device
+reporting no f32 denormal preservation. The separate native-CPU arithmetic oracle
+passes all 136,482 exact results. Wave64 and a second vendor remain untested;
+the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
+Hardware checks retain Khronos synchronization validation and disable implicit
+layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
+not establish target-title playability.
 
 ## Tests and limits
 

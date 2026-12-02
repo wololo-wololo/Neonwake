@@ -20,6 +20,7 @@ pub mod op {
     pub const TYPE_VOID: u16 = 19;
     pub const TYPE_BOOL: u16 = 20;
     pub const TYPE_INT: u16 = 21;
+    pub const TYPE_FLOAT: u16 = 22;
     pub const TYPE_VECTOR: u16 = 23;
     pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
@@ -44,6 +45,10 @@ pub mod op {
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const COMPOSITE_INSERT: u16 = 82;
     pub const COPY_OBJECT: u16 = 83;
+    pub const CONVERT_F_TO_U: u16 = 109;
+    pub const CONVERT_F_TO_S: u16 = 110;
+    pub const CONVERT_S_TO_F: u16 = 111;
+    pub const CONVERT_U_TO_F: u16 = 112;
     pub const U_CONVERT: u16 = 113;
     pub const S_CONVERT: u16 = 114;
     pub const BITCAST: u16 = 124;
@@ -73,6 +78,8 @@ pub mod op {
     pub const S_LESS_THAN: u16 = 177;
     pub const U_LESS_THAN_EQUAL: u16 = 178;
     pub const S_LESS_THAN_EQUAL: u16 = 179;
+    pub const F_ORD_LESS_THAN: u16 = 184;
+    pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -102,6 +109,10 @@ pub mod op {
 
 /// GLSL.std.450 instruction numbers.
 pub mod glsl {
+    pub const ROUND_EVEN: u32 = 2;
+    pub const TRUNC: u32 = 3;
+    pub const FLOOR: u32 = 8;
+    pub const CEIL: u32 = 9;
     pub const U_MIN: u32 = 38;
     pub const S_MIN: u32 = 39;
     pub const U_MAX: u32 = 41;
@@ -117,6 +128,8 @@ pub mod capability {
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+    pub const ROUNDING_MODE_RTE: u32 = 4467;
 }
 
 pub mod decoration {
@@ -148,6 +161,9 @@ pub mod storage {
 
 pub const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
 pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+pub const EXECUTION_MODE_DENORM_PRESERVE: u32 = 4459;
+pub const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
+pub const EXECUTION_MODE_ROUNDING_MODE_RTE: u32 = 4462;
 pub const EXECUTION_MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 pub const ADDRESSING_LOGICAL: u32 = 0;
 pub const MEMORY_MODEL_GLSL450: u32 = 1;

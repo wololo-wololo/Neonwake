@@ -376,11 +376,13 @@ impl Context {
             has_reconvergence && reconvergence.shader_maximal_reconvergence == vk::TRUE;
 
         let mut properties11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut properties11)
+            .push_next(&mut properties12)
             .push_next(&mut properties13);
-        // SAFETY: as above, with two distinct property structures.
+        // SAFETY: as above, with three distinct property structures.
         unsafe {
             self.instance
                 .get_physical_device_properties2(device, &mut properties)
@@ -404,6 +406,18 @@ impl Context {
         ];
         let optional = [
             ("shaderInt64", int64 == vk::TRUE),
+            (
+                "shaderDenormPreserveFloat32",
+                properties12.shader_denorm_preserve_float32 == vk::TRUE,
+            ),
+            (
+                "shaderRoundingModeRTEFloat32",
+                properties12.shader_rounding_mode_rte_float32 == vk::TRUE,
+            ),
+            (
+                "shaderSignedZeroInfNanPreserveFloat32",
+                properties12.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
+            ),
             (
                 "subgroupSizeControl",
                 features13.subgroup_size_control == vk::TRUE,
