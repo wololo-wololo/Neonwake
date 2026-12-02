@@ -103,6 +103,7 @@ name = "nw-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "windows-sys",
 ]
 
 [[package]]

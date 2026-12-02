@@ -11,7 +11,7 @@ include the required licence notices in any binary release.
 | `libloading` | 0.8.9 | ISC | Used by `ash` to load Vulkan at run time |
 | `cfg-if` | 1.0.5 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` |
 | `smallvec` | 1.16.6 | MIT (offered as MIT OR Apache-2.0) | Small operand lists in `nw-shader`, pinned with `=` |
-| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush and worker fault calls in `nw-host`; Windows only, pinned with `=` |
+| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush and worker fault calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
 
@@ -27,6 +27,9 @@ other crates' notices still need to be added before any binary release.
   mapping API), `Win32_System_Memory`, `Win32_System_SystemInformation`, and for
   executable memory and the fatal fault handler `Win32_System_Diagnostics_Debug`,
   `Win32_System_Threading` and `Win32_System_Kernel`.
+- **`windows-sys` features in `nw-vulkan`:** `Win32_Foundation`, `Win32_Graphics_Gdi` (a
+  type needed by the window class), `Win32_System_LibraryLoader` and
+  `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.
 - **`libc`:** only `memfd`, mapping, protection, closing descriptors and the page size.
 
 `nw-exec` uses these through `nw-host` and has no direct OS bindings. No OS
