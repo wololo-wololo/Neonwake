@@ -103,9 +103,11 @@ Publication checks its mapping's protection after the backing is known to be idl
 so a concurrent protection change can't be missed. Unmap/protect/free never implicitly
 wait for CPU or producer work. Poisoned locks fail explicitly.
 
-Writes coalesce dirty backing-byte intervals. At more than 64 disjoint intervals,
-tracking conservatively becomes the whole backing. Its 65-entry storage is allocated
-once. This is invalidation metadata, not GPU residency/coherence or consumption ACKs.
+Invalidation is per backing: every write through any alias increments its one
+content version, so any snapshot of that backing becomes stale. This is always
+correct but can over-invalidate a large shared backing. There is no byte-range
+version or dirty-interval tracking until a measured consumer needs it (#37); a
+snapshot's identity still includes its own byte range.
 
 ## Publication and shutdown
 
