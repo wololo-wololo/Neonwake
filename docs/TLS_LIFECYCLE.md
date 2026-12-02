@@ -154,6 +154,13 @@ Unit tests in `crates/nw-exec/src/tls/tests.rs` and `tls/pool/tests.rs`:
   fully rewritten; a block from another pool is stale; a different `TlsLayout` moves
   the words without changing the pool.
 
+The pool tests (including the 64-thread isolation test) passed 100 consecutive runs
+in debug and 100 in release on Windows. Ten deliberate breaks were each caught and
+then restored exactly: skipped block rewrite on reuse, no module-id generation check,
+wrong offset formula order, no rollback, missing upper guard gap, publishing before
+the write, accepting misaligned descriptors, accepting a stale thread token, skipping
+the guard-gap check and skipping the final static-size rounding.
+
 Failure injection wraps the memory service in the test only, through a private
 `Port` trait implemented by `Memory`. There is no production failure knob.
 
