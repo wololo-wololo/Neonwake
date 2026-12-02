@@ -17,6 +17,10 @@ pub enum Call {
     Allocate,
     Submit,
     Wait,
+    #[cfg(windows)]
+    PresentWait,
+    #[cfg(windows)]
+    Finish,
 }
 
 #[cfg(test)]
@@ -32,7 +36,7 @@ thread_local! {
 
 /// Returns the injected result for `call`, once. Always `Ok` outside tests.
 #[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
-fn injected(call: Call) -> Result<(), Error> {
+pub(crate) fn injected(call: Call) -> Result<(), Error> {
     #[cfg(test)]
     if let Some((target, result)) = FAULT.get()
         && target == call
@@ -186,6 +190,33 @@ impl Gpu {
         family: u32,
         extensions: &[&CStr],
     ) -> Result<Self, Error> {
+        let presentation = extensions.contains(&ash::ext::swapchain_maintenance1::NAME);
+        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+        if presentation {
+            // SAFETY: physical belongs to the live instance.
+            let available = unsafe {
+                context
+                    .instance
+                    .enumerate_device_extension_properties(physical)
+            }?;
+            if !extensions.iter().all(|wanted| {
+                available
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(*wanted))
+            }) {
+                return Err(Error::UnsupportedPresentation);
+            }
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
+            // SAFETY: physical belongs to context; the output chain is live and correctly typed.
+            unsafe {
+                context
+                    .instance
+                    .get_physical_device_features2(physical, &mut query)
+            };
+            if maintenance.swapchain_maintenance1 == vk::FALSE {
+                return Err(Error::UnsupportedPresentation);
+            }
+        }
         let extensions: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -197,6 +228,10 @@ impl Gpu {
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .push_next(&mut features);
+        let mut info = info;
+        if presentation {
+            info = info.push_next(&mut maintenance);
+        }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.
         let memory = unsafe {
@@ -516,6 +551,24 @@ impl Gpu {
 /// Used only by the Windows presentation check.
 #[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
 impl Gpu {
+    /// Waits for the owned queue and propagates finalization errors.
+    /// Presentation retirement must be established separately by its fence.
+    ///
+    /// # Safety-usable invariant
+    /// On success all queue work is complete. On error the unknown-completion
+    /// flag remains set, so Drop retains the device and all owned children.
+    #[cfg(windows)]
+    pub fn wait_idle(&mut self) -> Result<(), Error> {
+        let result = injected(Call::Finish).and_then(|()| {
+            // SAFETY: this object owns the device's sole queue and &mut self
+            // excludes concurrent calls. Callers use the queue only while
+            // borrowing this Gpu; the presentation owner is on this thread.
+            unsafe { self.device.device_wait_idle() }.map_err(Error::from)
+        });
+        self.in_flight = result.is_err();
+        result
+    }
+
     /// Creates a binary semaphore owned by `self`.
     pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
         // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the

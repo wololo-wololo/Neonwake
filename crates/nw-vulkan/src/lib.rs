@@ -52,6 +52,8 @@ pub enum Error {
     /// The device cannot present to the window with the formats and usage the
     /// presentation check needs.
     UnsupportedSurface,
+    /// Explicit presentation-fence capability is absent.
+    UnsupportedPresentation,
     Vulkan(vk::Result),
 }
 
@@ -195,7 +197,11 @@ impl Context {
             extensions.extend([debug_utils::NAME.as_ptr(), layer_settings::NAME.as_ptr()]);
         }
         if surface {
-            extensions.push(ash::khr::surface::NAME.as_ptr());
+            extensions.extend([
+                ash::khr::surface::NAME.as_ptr(),
+                ash::khr::get_surface_capabilities2::NAME.as_ptr(),
+                ash::ext::surface_maintenance1::NAME.as_ptr(),
+            ]);
             #[cfg(windows)]
             extensions.push(ash::khr::win32_surface::NAME.as_ptr());
         }
