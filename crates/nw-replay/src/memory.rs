@@ -10,6 +10,18 @@ pub struct Backing {
     pub bytes: Vec<u8>,
     /// Starts at 1 and advances on every published span.
     pub generation: u64,
+    /// Whether this backing is listed in `Memory::published`.
+    published: bool,
+}
+
+impl Backing {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            generation: 1,
+            published: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -34,9 +46,34 @@ pub struct Memory {
     pub backings: Vec<Backing>,
     /// Non-overlapping mappings, keyed by guest address.
     pub(crate) mappings: BTreeMap<u64, Mapping>,
+    /// Each backing published to since the list was last taken or cleared,
+    /// once, so it never holds more entries than there are backings.
+    published: Vec<usize>,
 }
 
 impl Memory {
+    /// Returns and clears the published backings, in backing order, with their
+    /// current generations. O(k log k) for k backings.
+    pub fn take_published(&mut self) -> Vec<(usize, u64)> {
+        let mut published = std::mem::take(&mut self.published);
+        published.sort_unstable();
+        published
+            .into_iter()
+            .map(|index| {
+                let backing = &mut self.backings[index];
+                backing.published = false;
+                (index, backing.generation)
+            })
+            .collect()
+    }
+
+    /// Clears the published backings in O(k) for k backings.
+    pub fn clear_published(&mut self) {
+        for index in self.published.drain(..) {
+            self.backings[index].published = false;
+        }
+    }
+
     /// Checks a non-empty backing range in O(1).
     pub fn span(&self, backing: usize, offset: usize, len: usize) -> Result<Span, Reason> {
         let target = self.backings.get(backing).ok_or(Reason::UnknownReference)?;
@@ -132,6 +169,10 @@ impl Memory {
             let backing = &mut self.backings[span.backing];
             backing.bytes[span.offset..span.offset + span.len].copy_from_slice(part);
             backing.generation += 1;
+            if !backing.published {
+                backing.published = true;
+                self.published.push(span.backing);
+            }
             rest = tail;
         }
         Ok(())
@@ -146,10 +187,7 @@ mod tests {
     fn memory() -> Memory {
         let mut memory = Memory::default();
         for fill in [1, 2] {
-            memory.backings.push(Backing {
-                bytes: vec![fill; 4],
-                generation: 1,
-            });
+            memory.backings.push(Backing::new(vec![fill; 4]));
         }
         for (va, backing, writable) in [(0x104, 1, true), (0x100, 0, true), (0x110, 0, false)] {
             memory.map(va, mapping(4, backing, writable)).unwrap();
@@ -199,6 +237,26 @@ mod tests {
             assert_eq!(result, Err(Reason::OverlappingMapping), "{va:#x}");
         }
         assert_eq!(memory.map(0x108, mapping(4, 0, true)), Ok(()));
+    }
+
+    #[test]
+    fn published_backings_are_listed_once_until_taken() {
+        let mut memory = memory();
+        for _ in 0..100 {
+            let spans = memory.resolve(0x100, 8, true).unwrap();
+            memory.publish(&spans, &[3; 8]).unwrap();
+        }
+        assert_eq!(memory.published.len(), 2);
+        assert_eq!(memory.take_published(), [(0, 101), (1, 101)]);
+        assert_eq!(memory.take_published(), []);
+
+        // Taking or clearing resets the flags, so a backing can be listed again.
+        let spans = memory.resolve(0x104, 4, true).unwrap();
+        memory.publish(&spans, &[4; 4]).unwrap();
+        memory.clear_published();
+        let spans = memory.resolve(0x104, 4, true).unwrap();
+        memory.publish(&spans, &[5; 4]).unwrap();
+        assert_eq!(memory.take_published(), [(1, 103)]);
     }
 
     #[test]
