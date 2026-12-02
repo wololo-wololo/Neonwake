@@ -1,0 +1,21 @@
+neonwake-results 1
+# Self-authored example with invented numbers. It is not a measurement of
+# anything, and it is deliberately incomplete, so its verdict is untested.
+profile commit=0000000
+profile os=example-os
+profile cpu=example-cpu
+profile gpu=example-gpu
+profile driver=0.0.0
+profile ram=16GiB
+profile vram=8GiB
+profile resolution=1920x1080
+profile settings=example-preset
+profile feature-profile=base
+
+scenario id=s1
+check scenario=s1 gate=startup status=pass
+check scenario=s1 gate=save-resume status=not-required
+# Frame intervals and input latency in whole microseconds.
+frames scenario=s1 cache=cold method=m1 us=16667,16667,16666,33333,16667
+latency scenario=s1 action=a1 method=m2 us=90000,95000,110000
+end

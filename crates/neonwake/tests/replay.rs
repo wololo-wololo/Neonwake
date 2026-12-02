@@ -80,3 +80,40 @@ fn private_arguments_are_never_echoed() {
         assert!(!stderr.contains("private-name"));
     }
 }
+
+const MATRIX_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/synthetic/matrix-example.nwres"
+);
+
+#[test]
+fn incomplete_matrix_is_untested_and_bad_input_fails() {
+    let output = neonwake(&["matrix", MATRIX_EXAMPLE]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    let report = stdout(&output);
+    assert!(report.contains(r#""verdict": "untested""#));
+    // Five intervals totalling 100 ms are 50 FPS, and p95 and p99 are both
+    // the 33.333 ms interval. There is no warm segment, three latency samples
+    // are too few, and four declared gates are missing.
+    for (gate, status) in [
+        ("frame-delivery", "pass"),
+        ("cold-warm", "untested"),
+        ("responsiveness", "untested"),
+        ("save-resume", "not-required"),
+        ("memory", "untested"),
+    ] {
+        assert!(
+            report.contains(&format!(r#""{gate}":"{status}""#)),
+            "{gate}"
+        );
+    }
+    assert!(!report.contains("invented"));
+
+    let output = neonwake(&["matrix", FIXTURE]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("malformed-results"));
+
+    let output = neonwake(&["matrix", "private-name.nwres"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!stdout(&output).contains("private-name"));
+}

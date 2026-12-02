@@ -3,7 +3,10 @@
 use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
-use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
+use nw_replay::{
+    Fixture, Injection, MAX_FILE_BYTES, MAX_RESULTS_BYTES, Report, Results, Verdict, matrix_json,
+    replay,
+};
 use nw_vulkan::{Details, Profile};
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
@@ -24,6 +27,25 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
     };
     println!("{}", report.to_json());
     match report.verdict {
+        Verdict::Pass => ExitCode::SUCCESS,
+        Verdict::Fail => ExitCode::from(1),
+        Verdict::Untested => ExitCode::from(3),
+    }
+}
+
+fn run_matrix(path: &OsStr) -> ExitCode {
+    // As for replay, I/O errors are reduced to a reason code.
+    let (json, verdict) =
+        match read_input(path, MAX_RESULTS_BYTES).map(|input| Results::parse(&input)) {
+            Ok(Ok(results)) => (matrix_json(Ok(&results), true), results.verdict()),
+            Ok(Err(error)) => (matrix_json(Err(error), true), Verdict::Fail),
+            Err(_) => {
+                let error = (None, nw_replay::Reason::InputUnavailable);
+                (matrix_json(Err(error), false), Verdict::Untested)
+            }
+        };
+    println!("{json}");
+    match verdict {
         Verdict::Pass => ExitCode::SUCCESS,
         Verdict::Fail => ExitCode::from(1),
         Verdict::Untested => ExitCode::from(3),
@@ -238,6 +260,7 @@ fn main() -> ExitCode {
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(),
         ["replay", _] => return run_replay(&args[1], None),
+        ["matrix", _] => return run_matrix(&args[1]),
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {
                 Some(injection) => run_replay(&args[1], Some(injection)),
