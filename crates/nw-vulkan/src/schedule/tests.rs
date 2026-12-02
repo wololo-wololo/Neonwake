@@ -643,3 +643,170 @@ fn dropped_scheduler_does_not_release_pending_mapping_leases() {
     assert_eq!(m.pending_operations(), Ok(1));
     assert_eq!(m.shutdown(), Err(nw_memory::Error::Busy));
 }
+
+// One oracle drives both the model and actual GPU, with expected arithmetic
+// computed independently from the canonical backing's word indices.
+fn overlapping_alias_contract<D: Driver>(mut c: Core<D>, mut complete: impl FnMut(&mut D, u64)) {
+    let m = c.memory.clone();
+    let id = m.allocate(128).unwrap();
+    let a = m
+        .map(
+            ByteRange::new(GuestVa(0), 128).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let alias = m
+        .map(
+            ByteRange::new(GuestVa(256), 128).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let intervals = [(8u64, 32u64), (24, 32), (28, 8), (80, 16)];
+    let bindings: Vec<_> = intervals
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, len))| Binding {
+            mapping: if i % 2 == 0 { a } else { alias },
+            range: ByteRange::new(GuestVa(start + if i % 2 == 0 { 0 } else { 256 }), len).unwrap(),
+            write: true,
+        })
+        .collect();
+    let ops: Vec<_> = (0..bindings.len())
+        .map(|words| Operation::Transform { words })
+        .collect();
+    let mut expected = [0u32; 32];
+    for round in 1..=2u64 {
+        // CPU overwrite after retirement must be the next GPU input, even in holes.
+        for (i, w) in expected.iter_mut().enumerate() {
+            *w = i as u32 + round as u32 * 100;
+        }
+        let bytes: Vec<_> = expected.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.write_exact(GuestVa(256), &bytes).unwrap();
+        let version = m.try_lease_read(a).unwrap().backing_version().unwrap().1;
+        let t = c.submit(&bindings, &ops).unwrap();
+        assert_eq!(m.unmap(alias), Err(nw_memory::Error::Busy));
+        assert!(matches!(m.try_lease(a), Err(nw_memory::Error::Busy)));
+        complete(&mut c.driver, round);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while c.status(t).unwrap() != Status::CpuVisible {
+            c.poll().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for &(start, len) in &intervals {
+            for i in 0..len / 4 {
+                let word = &mut expected[(start / 4 + i) as usize];
+                *word = word.wrapping_mul(3).wrapping_add(i as u32) ^ 0xa5a5a5a5;
+            }
+        }
+        let expected_bytes: Vec<_> = expected.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut actual = [0; 128];
+        m.read_exact(GuestVa(0), &mut actual).unwrap();
+        assert_eq!(actual.as_slice(), expected_bytes);
+        m.read_exact(GuestVa(256), &mut actual).unwrap();
+        assert_eq!(actual.as_slice(), expected_bytes);
+        assert_eq!(
+            m.try_lease_read(a).unwrap().backing_version().unwrap().1,
+            version + 1
+        );
+        assert_eq!(m.pending_operations(), Ok(0));
+        assert_eq!(c.stats.live_bytes, 0);
+    }
+    m.unmap(a).unwrap();
+    m.unmap(alias).unwrap();
+    let fresh = m.allocate(128).unwrap();
+    let new = m.map(a.range(), fresh, 0, Protection::ReadWrite).unwrap();
+    assert!(matches!(
+        m.try_lease_read(a),
+        Err(nw_memory::Error::StaleMapping)
+    ));
+    let mut bytes = [1; 128];
+    m.read_exact(new.range().start(), &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 128]);
+    assert!(matches!(
+        c.submit(&bindings, &ops),
+        Err(Error::Memory(nw_memory::Error::StaleMapping))
+    ));
+    let t = c
+        .submit(
+            &[Binding {
+                mapping: new,
+                range: new.range(),
+                write: true,
+            }],
+            &[Operation::Transform { words: 0 }],
+        )
+        .unwrap();
+    complete(&mut c.driver, 3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while c.status(t).unwrap() != Status::CpuVisible {
+        c.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    m.read_exact(GuestVa(0), &mut bytes).unwrap();
+    let expected: Vec<_> = (0..32u32)
+        .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+        .collect();
+    assert_eq!(bytes.as_slice(), expected);
+    c.finish().unwrap();
+}
+
+#[test]
+fn overlapping_aliases_publish_once_preserve_holes_and_refresh_cpu_writes() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(512, backend);
+        overlapping_alias_contract(Core::new(Fake::default(), m, 2, 4096).unwrap(), |d, v| {
+            d.done = v
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn gpu_overlapping_aliases_publish_once_preserve_holes_and_refresh_cpu_writes() {
+    let m = Memory::new(512);
+    overlapping_alias_contract(
+        Core::new(crate::schedule_driver::Vulkan::new(0).unwrap(), m, 2, 4096).unwrap(),
+        |_, _| {},
+    );
+}
+
+#[test]
+fn alias_union_growth_is_bounded_and_covers_each_byte_once() {
+    for n in [1, 8, 64] {
+        let m = Memory::with_backend(1024, Backend::Model);
+        let id = m.allocate(1024).unwrap();
+        let a = m
+            .map(
+                ByteRange::new(GuestVa(0), 1024).unwrap(),
+                id,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+        let bindings: Vec<_> = (0..n)
+            .map(|i| Binding {
+                mapping: a,
+                range: ByteRange::new(GuestVa(i * 4), 16).unwrap(),
+                write: true,
+            })
+            .collect();
+        let (p, o, bytes) =
+            prepare(&m, &bindings, &[Operation::Transform { words: 0 }], 4096).unwrap();
+        assert_eq!(bytes, (n as usize - 1) * 4 + 16);
+        assert_eq!(p.inputs.len(), 1);
+        assert_eq!(o.parts.len(), 1);
+        assert_eq!(o.parts[0].len(), n as usize);
+        assert_eq!(o.parts[0].iter().map(|p| p.len).sum::<usize>(), bytes);
+        let mut end = 0;
+        for part in &o.parts[0] {
+            assert_eq!(part.offset, end);
+            end += part.len;
+        }
+    }
+}

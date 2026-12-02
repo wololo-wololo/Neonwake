@@ -383,6 +383,7 @@ fn prepare(
         let version = entries[0].3;
         let mut ranges = Vec::new();
         let mut parts = Vec::new();
+        let mut written_end = 0usize;
         for (i, lease, offset, v) in &entries {
             if *v != version {
                 return Err(Error::Memory(nw_memory::Error::Conflict));
@@ -401,8 +402,24 @@ fn prepare(
                 write: b.write,
             };
             if b.write {
-                ranges.push((b.mapping, b.range));
-                parts.push(Part { group, offset, len });
+                // Entries are sorted by canonical offset. Publish only the new
+                // tail of each write interval, preserving gaps and original
+                // GPU slices. Each canonical byte is published exactly once.
+                let begin = offset.max(written_end);
+                let end = offset + len;
+                if begin < end {
+                    let range = ByteRange::new(
+                        nw_memory::GuestVa(b.range.start().0 + (begin - offset) as u64),
+                        (end - begin) as u64,
+                    )?;
+                    ranges.push((b.mapping, range));
+                    parts.push(Part {
+                        group,
+                        offset: begin,
+                        len: end - begin,
+                    });
+                }
+                written_end = written_end.max(end);
             }
         }
         if ranges.is_empty() {
