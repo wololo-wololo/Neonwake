@@ -381,7 +381,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
             }
         }
         ensure(runtime.safepoint_polls() == polls)?;
-        // Every poll takes the slow path: three per checked call.
+        // Three slow polls per forced check, none on the fast path.
         runtime.check_poll_preservation(declarations[8].address, declarations[9].address)?;
         ensure(runtime.safepoint_polls() == polls + 9)?;
         // Cancellation stops an entered loop at its next poll (depth 0 and 8).

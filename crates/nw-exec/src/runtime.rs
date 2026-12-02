@@ -160,13 +160,17 @@ impl Runtime {
         self.check(entry, [0; 6], &42u64.to_le_bytes(), 2, Stop::Cancel)
     }
     /// Runs the sentinel harness with every inserted poll taking its slow
-    /// path: `flags` in modes 0 and 2 (host nonvolatiles, RDI, RSI, all XMM),
-    /// and `arguments` in mode 1 with SysV arguments (2, 25, 15, 0, 0, 0).
-    /// Each must return 42.
+    /// path, then its fast path: `flags` in modes 0 and 2 (host nonvolatiles,
+    /// RDI, RSI, all XMM) and `arguments` in mode 0 (arguments 1 to 6, so RCX
+    /// is 4). Each must return 42.
     pub fn check_poll_preservation(&self, flags: GuestVa, arguments: GuestVa) -> Result<(), Error> {
-        self.check(flags, [0; 6], &[], 0, Stop::Forced)?;
-        self.check(flags, [0; 6], &[], 2, Stop::Forced)?;
-        self.check(arguments, [2, 25, 15, 0, 0, 0], &[], 1, Stop::Forced)
+        for forced in [true, false] {
+            let stop = || if forced { Stop::Forced } else { Stop::Cancel };
+            self.check(flags, [0; 6], &[], 0, stop())?;
+            self.check(flags, [0; 6], &[], 2, stop())?;
+            self.check(arguments, [0; 6], &[], 0, stop())?;
+        }
+        Ok(())
     }
     /// Runs the sentinel harness in `mode` (see `native::sentinels`). Any
     /// service error or cancellation is reported before the sentinel result.

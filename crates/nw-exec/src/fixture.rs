@@ -219,10 +219,12 @@ pub fn poll_preserves_flags() -> Vec<u8> {
         0x48, 0x83, 0xd0, 41, 0xc3,
     ]
 }
-/// Loops three times on EAX, then returns the sum of the six SysV arguments.
+/// Loops three times on EAX, then returns 21 plus the sum of the six SysV
+/// arguments: 42 for arguments 1 to 6 only if every poll preserved them.
 pub fn poll_preserves_arguments() -> Vec<u8> {
     let mut code = vec![0xb8, 3, 0, 0, 0, 0xff, 0xc8, 0x75, 0xfc];
-    code.extend(sum_arguments());
+    code.extend_from_slice(&sum_arguments()[..18]);
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 21, 0xc3]);
     code
 }
 /// Appends `jnz` from the end of `code` back to offset `target`.
