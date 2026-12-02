@@ -10,6 +10,9 @@ publish = false
 nw-loader = { path = "../nw-loader" }
 nw-memory = { path = "../nw-memory" }
 
+[dev-dependencies]
+nw-loader = { path = "../nw-loader", features = ["test-fixtures"] }
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 nw-host = { path = "../nw-host" }
 

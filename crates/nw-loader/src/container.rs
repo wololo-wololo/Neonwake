@@ -9,6 +9,8 @@ pub mod linkage;
 mod payload;
 mod programs;
 pub mod sparse;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_fixtures;
 pub use payload::Payloads;
 pub use programs::{MAX_PROGRAM_FILE_BYTES, ProgramPayloads, ProgramRange};
 
