@@ -25,19 +25,19 @@ code was copied, and FreeBSD rtld was not re-checked for this slice:
   thread block. A thread block is `[static TLS | TCB | DTV]`.
 
 `TlsModuleId { index, generation }` is the identity: index i+1 for input position i
-(0 is the DTV generation word) and the plan's process-unique generation. `tp_offset`
+(the DTPMOD value) and the plan's process-unique generation. `tp_offset`
 and `template_bytes` check both in O(1); an id from another plan, index 0 or an index
 past the plan returns `StaleModule`. No lookup scans modules.
 
 Rejections, all before any allocation: caps above their hard bounds or exceeded
-(`Limit`); zero or non-power-of-two alignment (`Alignment`); `init > mem`
+(`Limit`); non-power-of-two alignment (`Alignment`); `init > mem`
 (`TemplateSize`); `p_vaddr % p_align != 0` (`Misaligned`); arithmetic overflow
 (`Overflow`); inconsistent TCB layout (`Layout`). Nothing is clamped.
 
 **First-profile decisions:** `p_vaddr % p_align != 0` rejects. FreeBSD's
 `tls_init_offset` handling of a misaligned first byte is a later slice if a module
-needs it. ELF allows `p_align` 0 for "no constraint"; this profile rejects it so a
-descriptor is never silently reinterpreted. Use 1.
+needs it. `p_align` 0 is treated as 1: ELF defines both as "no constraint", so this
+normalizes rather than reinterprets. Non-power-of-two alignment still rejects.
 
 ### `TlsLayout` is a parameter, not a decision
 
@@ -45,11 +45,16 @@ descriptor is never silently reinterpreted. Use 1.
 the `tp` alignment, the TCB offset of the word that holds `tp` (so `mov rax, fs:0`
 yields `tp`) and the TCB offset of the word that holds the DTV address. `None`
 omits that word; with `dtv_pointer: None` no DTV is built. The DTV, if any, follows
-the TCB: word 0 is the plan generation, word m is module m's block address.
-Validated: nonzero TCB, words 8-byte aligned and inside the TCB, distinct.
+the TCB, 8-byte aligned, in the FreeBSD rtld amd64 format (`rtld-elf` `allocate_tls`):
+word 0 is the plan generation, word 1 the highest module index (K), and word m + 1
+module m's block address, so K + 2 words.
+Validated: `tcb_align` a power of two and at least 16 (amd64 `TLS_TCB_ALIGN`, so
+`tp` and every TCB word are always aligned whatever the modules need), nonzero TCB,
+words 8-byte aligned, inside the TCB and distinct.
 
 **[WOLOLO] Pending joint #63/#64/#66 decision:** the real TCB size and offsets,
-whether a DTV exists and its format, the errno/handle words, and the native
+whether a DTV exists and its format (the FreeBSD format above is the working
+choice, not agreed console truth), the errno/handle words, and the native
 thread-pointer mechanism for an exact-native profile. Tests use several layouts on
 purpose; no donor offset is used as console truth.
 
@@ -61,7 +66,14 @@ block backing per slot, both mapped read-write. Slot i occupies
 `[base + i*stride, base + (i+1)*stride)` as `guard | stack | guard | block`, so each
 stack has an unmapped gap on both sides and the next slot begins with its own lower
 gap. Holes cost no backing and resolve `OutOfBounds`. Sizes are multiples of the
-loader's `LAYOUT_PAGE` (16 KiB); `base` is aligned to that or the plan alignment.
+loader's `LAYOUT_PAGE` (16 KiB); `base` is a multiple of
+`max(LAYOUT_PAGE, plan alignment)`.
+
+`nw-memory` has no address reservation, so the window must not overlap any other
+planned placement. A window overlapping the fixture runtime's TLS range
+`[0x6000_0000, nw_exec::SERVICE)` is rejected with `Config`; other placements
+(loaded modules, future heap/VM windows) are the caller's responsibility until #64
+provides placement.
 
 `templates[i]` must have exactly module i's initialized length. Missing, extra or
 wrongly sized templates return `Template`; zeroes are never substituted.
@@ -69,8 +81,11 @@ wrongly sized templates return `Template`; zeroes are never substituted.
 Creation publishes nothing until every slot is mapped and a mapping-table read
 shows the window holds only the pool's own mappings, so every guard gap is a hole.
 Any failure unmaps and frees everything already created. If cleanup also fails the
-result is `Rollback { cause, cleanup }`; the leftovers stay owned by `Memory` until
-its shutdown. They never become a usable pool.
+result is `Rollback { cause, cleanup }`; the pool does not retry, and only
+`Memory::shutdown` reclaims the leftovers. They never become a usable pool.
+Creation also fails with `Memory(Busy)` while another thread is building a mapping
+or holds a mapping snapshot. That failure is rolled back and transient: retry once
+the other operation finishes.
 
 `start()` takes the lowest free slot (64-bit busy mask), copies the shared block
 image (templates, explicit zero tail and padding, DTV generation), patches the
@@ -81,7 +96,10 @@ fill is explicit on every start, so a reused slot never relies on fresh-backing
 zeroes. `exit(block)` checks the slot's start token (process-unique) and returns
 the slot; a block from another pool or an earlier start returns `StaleThread`.
 `close()` returns `Busy` while a thread is running, then releases every region.
-A failed release is kept and retried by the next `close()`.
+A failed release is kept and retried by the next `close()`. Dropping the pool is
+best effort: with no running thread it closes and ignores errors; with a running
+thread (whose block may still be in use) it releases nothing and leaves the regions
+to `Memory::shutdown`. Call `close()` to see errors.
 
 The thread pointer is a guest address (`GuestVa`), never a host pointer. No host
 FS/GS register is read or written. Guest RSP is a guest address inside `stack`.
@@ -126,9 +144,9 @@ stacks, modules of 64 bytes (48 initialized, alignment 16), DTV layout:
 
 | K modules | block bytes | T threads | backings / mappings | logical bytes | rounded / mapped bytes | start writes / bytes |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 144 | 1 / 8 / 64 | 2 / 16 / 128 | 16,528 / 132,224 / 1,057,792 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 144 / 1,152 / 9,216 bytes |
-| 16 | 1,224 | 1 / 8 / 64 | 2 / 16 / 128 | 17,608 / 140,864 / 1,126,912 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 1,224 / 9,792 / 78,336 bytes |
-| 256 | 18,504 | 1 / 8 / 64 | 2 / 16 / 128 | 34,888 / 279,104 / 2,232,832 | 36,864 / 294,912 / 2,359,296 | 1 / 8 / 64 writes; 18,504 / 148,032 / 1,184,256 bytes |
+| 1 | 152 | 1 / 8 / 64 | 2 / 16 / 128 | 16,536 / 132,288 / 1,058,304 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 152 / 1,216 / 9,728 bytes |
+| 16 | 1,232 | 1 / 8 / 64 | 2 / 16 / 128 | 17,616 / 140,928 / 1,127,424 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 1,232 / 9,856 / 78,848 bytes |
+| 256 | 18,512 | 1 / 8 / 64 | 2 / 16 / 128 | 34,896 / 279,168 / 2,233,344 | 36,864 / 294,912 / 2,359,296 | 1 / 8 / 64 writes; 18,512 / 148,096 / 1,184,768 bytes |
 
 Every count is linear in T, and each start writes exactly one block. The test
 `costs_scale_linearly_in_threads_and_template_bytes` asserts these formulas on both
@@ -138,13 +156,15 @@ backends and returns to baseline stats after `close`.
 
 Unit tests in `crates/nw-exec/src/tls/tests.rs` and `tls/pool/tests.rs`:
 
-- planner: nonzero offsets, mixed alignments (1 to 4,096), zero-memory module, empty
-  plan, no-DTV layout, every rejection, caps checked before work, stale/forged ids,
-  and 20,000 generated inputs compared with an independent u128 ceiling-division
-  oracle (reaching acceptance and all five descriptor rejections);
+- planner: nonzero offsets, mixed alignments (1 to 4,096), `p_align` 0 equal to 1,
+  zero-memory module, empty plan, no-DTV layout, every rejection (including
+  `tcb_align` below 16, which would otherwise leave `tp % 8 == 3`), caps checked
+  before work, stale/forged ids, and 20,000 generated inputs compared with an
+  independent u128 ceiling-division oracle (reaching acceptance and all five
+  descriptor rejections);
 - pool, each on the Model and Host backends: exact template bytes, zero tails,
-  padding, self-pointer and DTV checked from the descriptors rather than the pool's
-  image; 2, 3, 17 and 64 host threads writing their TLS and stacks concurrently with
+  padding, `tp % 16 == 0`, self-pointer and every DTV word, with offsets recomputed
+  from the descriptors rather than taken from the plan or the pool's image; 2, 3, 17 and 64 host threads writing their TLS and stacks concurrently with
   no cross-visibility; guard gaps unmapped on both sides (reads/writes fail, straddling
   writes change nothing); a foreign mapping in a gap or a stack rejects with baseline
   stats; slot exhaustion and a budget that runs out mid-creation; invalid configs and
@@ -152,14 +172,22 @@ Unit tests in `crates/nw-exec/src/tls/tests.rs` and `tls/pool/tests.rs`:
   back to baseline; failing cleanup reports `Rollback`; an injected write failure
   publishes nothing; a failed close step is retried; a scribbled, reused block is
   fully rewritten; a block from another pool is stale; a different `TlsLayout` moves
-  the words without changing the pool.
+  the words without changing the pool; neighbours ending exactly at the window start
+  or starting exactly at its end are accepted, and one-byte overlaps at either edge
+  rejected; windows over the fixture TLS range reject; a pinned mapping snapshot
+  fails creation with `Memory(Busy)`, rolled back, and a retry succeeds; dropping an
+  idle pool releases everything, dropping one with a running thread releases nothing.
 
 The pool tests (including the 64-thread isolation test) passed 100 consecutive runs
-in debug and 100 in release on Windows. Ten deliberate breaks were each caught and
-then restored exactly: skipped block rewrite on reuse, no module-id generation check,
-wrong offset formula order, no rollback, missing upper guard gap, publishing before
-the write, accepting misaligned descriptors, accepting a stale thread token, skipping
-the guard-gap check and skipping the final static-size rounding.
+in debug and 100 in release on Windows. Eighteen deliberate breaks were each caught
+and then restored exactly: skipped block rewrite on reuse, no module-id generation
+check, wrong offset formula order, no rollback, missing upper guard gap, publishing
+before the write, accepting misaligned descriptors, accepting a stale thread token,
+skipping the guard-gap check, skipping the final static-size rounding, the gap
+check's lower boundary (`<= start` to `< start`), its upper boundary (`< end` to
+`<= end`), DTV entries off by one, a missing DTV max-index word, dropping the
+16-byte `tcb_align` minimum, not normalizing `p_align` 0, not rejecting the fixture
+window, and a `Drop` that does not close.
 
 Failure injection wraps the memory service in the test only, through a private
 `Port` trait implemented by `Memory`. There is no production failure knob.
@@ -180,7 +208,8 @@ Failure injection wraps the memory service in the test only, through a private
 - `nw-memory` has no address reservation. The gap check proves the guard gaps are
   holes when the pool is created; the window's owner must not map into it before the
   address space is frozen.
-- Dropping a `ThreadPool` without `close` leaves its regions to `Memory::shutdown`.
+- Dropping a `ThreadPool` with a running thread, or after a failed release, leaves
+  its regions to `Memory::shutdown`.
 - Entry context, RSP alignment and argument blocks are slice 3; initializer order is
   slice 4; coordinator integration and concurrent lifecycle repetition are slice 6.
 - Linux was checked with Clippy only; the pool tests have not been run on Linux.
@@ -193,5 +222,7 @@ Failure injection wraps the memory service in the test only, through a private
    transition, and who owns refreeze.
 3. **[WOLOLO/#65]** TLS relocation interface and template snapshot timing (above).
 
-Decisions taken here without waiting: reject `p_vaddr % p_align != 0` and `p_align`
-0; one backing per thread block and one per stack; 16 KiB guard minimum; caps above.
+Decisions taken here without waiting: reject `p_vaddr % p_align != 0`; treat
+`p_align` 0 as 1; `tcb_align` at least 16; the FreeBSD DTV format as the working
+layout (still pending agreement, item 1); one backing per thread block and one per
+stack; 16 KiB guard minimum; reject the fixture TLS range; caps above.
