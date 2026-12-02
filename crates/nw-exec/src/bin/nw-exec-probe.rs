@@ -27,7 +27,13 @@ fn worker() -> Result<(), nw_exec::Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
-            nw_exec::fault_probe(&args[0]);
+            let mode = args[0].clone();
+            std::thread::Builder::new()
+                .stack_size(1 << 20)
+                .spawn(move || nw_exec::fault_probe(&mode))
+                .map_err(|_| Error::Thread)?
+                .join()
+                .map_err(|_| Error::Thread)?;
             return Err(Error::Host);
         }
         Some("hang") => {

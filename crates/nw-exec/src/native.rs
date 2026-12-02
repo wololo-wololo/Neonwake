@@ -20,6 +20,19 @@ pub(crate) struct Code {
     pointer: NonNull<u8>,
     closed: bool,
 }
+fn failure(point: &str) -> Result<(), Error> {
+    #[cfg(test)]
+    if tests::FAIL.with(|f| f.get() == point) {
+        return Err(Error::Host);
+    }
+    let _ = point;
+    Ok(())
+}
+fn count(delta: isize) {
+    #[cfg(test)]
+    tests::LIVE.with(|v| v.set(v.get() + delta));
+    let _ = delta;
+}
 // SAFETY: the owned allocation is immutable RX, is never exposed to safe code,
 // and is freed only after all borrowed calls have returned.
 unsafe impl Send for Code {}
@@ -30,6 +43,7 @@ impl Code {
         if bytes.is_empty() || bytes.len() > crate::MAX_FUNCTION_BYTES * 8 {
             return Err(Error::Limit);
         }
+        failure("allocate")?;
         // SAFETY: OS selects a fresh private address; bounded nonzero byte count.
         let pointer = NonNull::new(
             unsafe {
@@ -47,9 +61,12 @@ impl Code {
             pointer,
             closed: false,
         };
+        count(1);
+        failure("after-allocate")?;
         // SAFETY: fresh RW allocation covers bytes.len(), cannot alias input.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
         let mut old = 0;
+        failure("protect")?;
         // SAFETY: live owned allocation and initialized output pointer. No calls
         // or other accesses exist yet. Failure drops the private allocation.
         if unsafe {
@@ -63,6 +80,7 @@ impl Code {
         {
             return Err(Error::Host);
         }
+        failure("flush")?;
         // SAFETY: the code range is live and initialized; current-process pseudo
         // handle is valid and does not require closing.
         if unsafe {
@@ -78,16 +96,18 @@ impl Code {
     }
     pub fn close(mut self) -> Result<(), Error> {
         self.closed = true;
+        count(-1);
         // SAFETY: consumes the unique allocation owner after all calls ended.
         if unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
             return Err(Error::Host);
         }
-        Ok(())
+        failure("close")
     }
 }
 impl Drop for Code {
     fn drop(&mut self) {
         if !self.closed {
+            count(-1);
             // SAFETY: last owner, no outstanding calls, one release only.
             let _ = unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) };
         }
@@ -315,5 +335,39 @@ pub fn fault_probe(mode: &str) {
             ),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    thread_local! {pub static FAIL:Cell<&'static str>=const {Cell::new("")};pub static LIVE:Cell<isize>=const {Cell::new(0)};}
+    #[test]
+    fn executable_ownership_is_rx_and_construction_failures_release_owners() {
+        for point in ["allocate", "after-allocate", "protect", "flush"] {
+            FAIL.with(|f| f.set(point));
+            assert!(Code::new(&[0xc3]).is_err());
+            LIVE.with(|v| assert_eq!(v.get(), 0));
+        }
+        FAIL.with(|f| f.set(""));
+        let code = Code::new(&[0xc3]).unwrap();
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: read-only OS query for our live allocation and correctly sized
+        // initialized output buffer; no native guest code is executed here.
+        let queried = unsafe {
+            VirtualQuery(
+                code.pointer.as_ptr().cast(),
+                &mut info,
+                std::mem::size_of_val(&info),
+            )
+        };
+        assert_ne!(queried, 0);
+        assert_eq!(info.Protect, PAGE_EXECUTE_READ);
+        FAIL.with(|f| f.set("close"));
+        assert_eq!(code.close(), Err(Error::Host));
+        LIVE.with(|v| assert_eq!(v.get(), 0));
+        FAIL.with(|f| f.set(""));
     }
 }
