@@ -115,16 +115,25 @@ the snapshot is current and the caller's mapping is its own. After a code write,
 an alias write to the backing or a remap, the code is captured again: unchanged
 bytes revalidate every variant without compiling, and changed bytes, or another
 range at the address, evict them all. A failed compilation caches nothing, and
-options whose user data is not in s0 onwards (`module_cache::plan`, which resource
-planning assumes) are rejected. A module holds no descriptor words: buffer bases,
+options without a dense, unique user-data prefix starting at s0 and ending before
+VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
+entry EXEC words as unknown: a partial wave must not prune a live resource branch
+or supply a guessed descriptor base. Unevaluable branch conditions retain both
+bindings; unresolved resource addresses fail explicitly. The legacy research
+planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
 user data and table words come from the run's control binding, and each V# base
 is checked against the bound one, so new descriptors keep the module and are
 resolved by `memory::materialize` or the resource materialization cache, which
-misses on any changed word. A lookup takes O(k) time for k variants at the address
-while current, else O(n + k) for n code bytes (one capture and comparison), plus a
-compilation on a miss. Entries live until their code changes; the cache is in
-memory only, and a persistent one would also need the compiler version and device
-capabilities in its key.
+misses on any changed word. A lookup takes O(k * o) time for k variants and o
+option entries (bounded by the strict compiler profile), or O(n + k * o) after
+invalidation for n code bytes, plus compilation on a miss. Retention defaults to
+128 variants; `with_capacity` sets the limit and zero disables retention. At
+capacity, a new variant still compiles and returns its correct result without
+being retained. `clear` releases retained entries; caller-held modules remain
+valid. Failed first compilations retain no source. Retained space is bounded by
+capacity times the compiler-bounded source, module and plan sizes; this is not a
+physical-residency measurement. The cache is in memory only, and a persistent one
+would also need the compiler version and device capabilities in its key.
 
 ## SPIR-V lowering
 

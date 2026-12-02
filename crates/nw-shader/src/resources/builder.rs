@@ -15,6 +15,7 @@ use super::value::{ScalarOp, ValueId, ValueKind, ValueType};
 use crate::inline_constants;
 use crate::ir_types::*;
 use crate::opcode::Opcode;
+use crate::translate::InitialExec;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -184,6 +185,7 @@ impl RegisterState {
 
 struct Builder<'g> {
     graph: &'g mut ScalarValueGraph,
+    initial_exec: Option<InitialExec>,
     phis: HashMap<(usize, usize), ValueId>,
     block_by_pc: HashMap<u32, usize>,
     entry: Vec<Option<RegisterState>>,
@@ -195,7 +197,10 @@ struct Builder<'g> {
     uniform_join: Option<(ValueId, usize)>,
 }
 
-pub(super) fn run(graph: &mut ScalarValueGraph) -> Result<(), ResourcePlanError> {
+pub(super) fn run(
+    graph: &mut ScalarValueGraph,
+    initial_exec: Option<InitialExec>,
+) -> Result<(), ResourcePlanError> {
     let block_count = graph.cfg.blocks.len();
     let mut block_instructions = vec![Vec::new(); block_count];
     let mut block_by_pc = HashMap::new();
@@ -211,6 +216,7 @@ pub(super) fn run(graph: &mut ScalarValueGraph) -> Result<(), ResourcePlanError>
     }
     let mut builder = Builder {
         graph,
+        initial_exec,
         phis: HashMap::new(),
         block_by_pc,
         entry: vec![None; block_count],
@@ -304,9 +310,27 @@ impl Builder<'_> {
         }
         state.scalars[VCC_LOW as usize] = self.graph.constant(0);
         state.scalars[VCC_LOW as usize + 1] = self.graph.constant(0);
-        state.scalars[EXEC_LOW as usize] = self.graph.constant(FULL_WAVE_MASK);
-        state.scalars[EXEC_HIGH as usize] = self.graph.constant(0);
-        state.exec = self.graph.constant_bool(true);
+        if let Some(initial_exec) = self.initial_exec {
+            // The translator ballots participating invocations. Even
+            // InitialExec::All does not imply a full-width ballot.
+            state.scalars[EXEC_LOW as usize] =
+                self.graph.unknown_entry_exec(EXEC_LOW, ValueType::U32);
+            state.scalars[EXEC_HIGH as usize] = if self.graph.wave_size == 64 {
+                self.graph.unknown_entry_exec(EXEC_HIGH, ValueType::U32)
+            } else {
+                self.graph.constant(0)
+            };
+            state.exec = match initial_exec {
+                InitialExec::All => self.graph.constant_bool(true),
+                InitialExec::NotSystem(_) => {
+                    self.graph.unknown_entry_exec(EXEC_LOW, ValueType::Bool)
+                }
+            };
+        } else {
+            state.scalars[EXEC_LOW as usize] = self.graph.constant(FULL_WAVE_MASK);
+            state.scalars[EXEC_HIGH as usize] = self.graph.constant(0);
+            state.exec = self.graph.constant_bool(true);
+        }
         state.vcc = self.graph.constant_bool(false);
         state.scc = self.graph.constant_bool(false);
         state

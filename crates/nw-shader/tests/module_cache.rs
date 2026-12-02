@@ -11,7 +11,7 @@ use nw_shader::{
     spirv,
     ssa::Stage,
     testing::{asm::*, int_programs::store, raw_buffer_descriptor},
-    translate::{FloatMode, TranslateOptions},
+    translate::{FloatMode, InputValue, TranslateOptions},
 };
 use std::sync::Arc;
 
@@ -237,6 +237,167 @@ fn errors_cache_nothing() {
     );
     assert!(cache.is_empty());
     assert_eq!(cache.statistics(), stats(0, 0, 0, 0));
+}
+
+#[test]
+fn sparse_or_overridden_user_data_is_rejected() {
+    let (mem, mapping) = fixture(&program(7));
+    let mut cases = Vec::new();
+    let mut hole = options();
+    hole.sgprs.remove(0);
+    cases.push(hole);
+    let mut constant = options();
+    constant.sgprs[0].1 = InputValue::Const(0);
+    cases.push(constant);
+    let mut duplicate = options();
+    duplicate.sgprs.push((0, InputValue::Const(0)));
+    cases.push(duplicate);
+    for opts in cases {
+        assert_eq!(
+            ModuleCache::new()
+                .module(&mem, mapping, mapping.range(), &opts, LOCAL)
+                .err(),
+            Some(Error::UserDataLayout)
+        );
+    }
+}
+
+#[test]
+fn vcc_is_reserved_in_the_module_entry_layout() {
+    let (mem, mapping) = fixture(&program(7));
+    let range = mapping.range();
+    let mut cache = ModuleCache::new();
+    let mut options = TranslateOptions::with_user_data(32, Stage::Compute, 106);
+    options.strict_mode_writes = true;
+    cache.module(&mem, mapping, range, &options, LOCAL).unwrap();
+    for (register, value) in [
+        (106, InputValue::UserData(106)),
+        (106, InputValue::Const(1)),
+        (107, InputValue::Const(1)),
+    ] {
+        options.sgprs.push((register, value));
+        assert_eq!(
+            cache.module(&mem, mapping, range, &options, LOCAL).err(),
+            Some(Error::UserDataLayout)
+        );
+        options.sgprs.pop();
+    }
+}
+
+#[test]
+fn partial_entry_exec_cannot_prune_resource_branches() {
+    let mut code = vec![
+        vop1(OP_V_MOV_B32, 1, inline_u32(7)),
+        sopc(0x06, nw_shader::EXEC_LO, inline_neg(1)), // s_cmp_eq_u32 exec_lo, -1
+        branch(SOPP_CBRANCH_SCC1, 3),
+    ];
+    code.extend(mubuf(
+        OP_BUFFER_STORE_DWORD,
+        1,
+        0,
+        0,
+        inline_u32(0),
+        0,
+        false,
+        false,
+        false,
+    ));
+    code.push(branch(SOPP_BRANCH, 2));
+    code.extend(mubuf(
+        OP_BUFFER_STORE_DWORD,
+        1,
+        0,
+        1,
+        inline_u32(0),
+        0,
+        false,
+        false,
+        false,
+    ));
+    code.push(S_ENDPGM);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let lowering = Lowering::Compute {
+        local_size: [1, 1, 1],
+        lds_bytes: 0,
+    };
+    let lowered = ModuleCache::new()
+        .module(&mem, mapping, range, &options(), lowering)
+        .unwrap();
+    let source = Snapshot::capture(&mem, mapping, range).unwrap();
+    let left = raw_buffer_descriptor(0x2_0000_0000, 4);
+    let right = raw_buffer_descriptor(0x3_0000_0000, 4);
+    let (resolved, _) =
+        memory::materialize(&lowered.plan, &[left, right].concat(), &source).unwrap();
+
+    // The full-wave path may write right. A partial wave takes the left arm,
+    // so the host cannot bind a zero descriptor there based on entry EXEC.
+    assert_eq!(resolved.buffers[0].as_slice(), left);
+    assert_eq!(resolved.buffers[1].as_slice(), right);
+}
+
+#[test]
+fn entry_exec_cannot_supply_a_buffer_base() {
+    let mut code = vec![
+        s_mov_b32(4, nw_shader::EXEC_LO),
+        vop1(OP_V_MOV_B32, 1, inline_u32(7)),
+    ];
+    code.extend(store(1));
+    code.push(S_ENDPGM);
+    let (mem, mapping) = fixture(&code);
+    let err = ModuleCache::new().module(&mem, mapping, mapping.range(), &options(), LOCAL);
+    assert!(matches!(
+        err,
+        Err(Error::Emit(spirv::Error::Unplanned { pc: 8 }))
+    ));
+}
+
+#[test]
+fn capacity_bounds_retention_without_changing_results() {
+    let (mem, mapping) = fixture(&program(7));
+    let range = mapping.range();
+    let mut cache = ModuleCache::with_capacity(1);
+    let first = cache
+        .module(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    let mut other = options();
+    other.float_mode.ieee = true;
+    for attempts in [1, 10, 100] {
+        for _ in 0..attempts {
+            let a = cache.module(&mem, mapping, range, &other, LOCAL).unwrap();
+            let b = cache.module(&mem, mapping, range, &other, LOCAL).unwrap();
+            assert!(!Arc::ptr_eq(&a, &b));
+            assert_eq!(a.module.words(), b.module.words());
+            assert_eq!(cache.len(), 1);
+        }
+        let hit = cache
+            .module(&mem, mapping, range, &options(), LOCAL)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+    }
+    // Errors at an existing address must preserve its good variants.
+    assert!(
+        cache
+            .module(&mem, mapping, range, &options(), Lowering::Vertex)
+            .is_err()
+    );
+    let hit = cache
+        .module(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &hit));
+    cache.clear();
+    assert!(cache.is_empty());
+    let replaced = cache
+        .module(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    assert_eq!(first.module.words(), replaced.module.words());
+    let mut disabled = ModuleCache::with_capacity(0);
+    let uncached = disabled
+        .module(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert_eq!(uncached.module.words(), first.module.words());
+    assert!(disabled.is_empty());
 }
 
 /// Another range at the same address is other code: never a hit of the

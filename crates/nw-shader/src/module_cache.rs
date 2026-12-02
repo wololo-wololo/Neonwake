@@ -11,8 +11,9 @@
 //! without compiling; changed bytes, or another range at the address, evict
 //! every variant there. Nothing is guessed: a variant is only returned for
 //! bytes equal to the ones it was compiled from. A failed compilation leaves
-//! no variant. Entries live until their address's code changes; the cache has
-//! no capacity limit of its own.
+//! no retained source on a failed first compilation. Retention is bounded by
+//! a configurable variant count (128 by default). At capacity, new variants
+//! compile normally without being retained; existing hits still work.
 //!
 //! Descriptors are not part of a module. The emitter reads each buffer base,
 //! user-data word and flattened-table word from the run's control binding,
@@ -22,9 +23,9 @@
 //! descriptors for the same module.
 
 use crate::hash::HashMap;
-use crate::ir_types::Program;
+use crate::ir_types::{Program, VCC_HI, VCC_LO};
 use crate::memory::{self, Snapshot};
-use crate::resources::{ResourcePlanError, ShaderResourcePlan, ShaderStage};
+use crate::resources::{ResourcePlanError, ScalarValueGraph, ShaderResourcePlan, ShaderStage};
 use crate::spirv::{self, Module};
 use crate::ssa::Stage;
 use crate::translate::{InputValue, TranslateOptions};
@@ -65,7 +66,7 @@ pub struct ModuleCacheStatistics {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Memory(memory::Error),
-    /// User data `i` is not in SGPR `i`, which resource planning assumes.
+    /// Initial SGPRs do not match the layout that resource planning models.
     UserDataLayout,
     Plan(ResourcePlanError),
     Emit(spirv::Error),
@@ -84,16 +85,41 @@ struct Code {
 }
 
 /// Lowered modules by the address of their code.
-#[derive(Default)]
 pub struct ModuleCache {
     codes: HashMap<u64, Code>,
     variants: usize,
     statistics: ModuleCacheStatistics,
+    capacity: usize,
+}
+
+impl Default for ModuleCache {
+    fn default() -> Self {
+        Self::with_capacity(128)
+    }
 }
 
 impl ModuleCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Retain at most `capacity` variants and therefore at most that many
+    /// code snapshots. Zero disables retention. Compiler input budgets still
+    /// apply to every miss; modules held by callers are outside this bound.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            codes: HashMap::default(),
+            variants: 0,
+            statistics: ModuleCacheStatistics::default(),
+            capacity,
+        }
+    }
+
+    /// Release retained modules and sources, preserving lifetime statistics.
+    pub fn clear(&mut self) {
+        self.statistics.evicted += self.variants as u64;
+        self.codes.clear();
+        self.variants = 0;
     }
 
     pub fn statistics(&self) -> ModuleCacheStatistics {
@@ -168,24 +194,48 @@ impl ModuleCache {
             *count += 1;
             return Ok(variant.lowered.clone());
         }
-        let lowered = Arc::new(lower(code.source.clone(), options, lowering)?);
+        let lowered = match lower(code.source.clone(), options, lowering) {
+            Ok(lowered) => Arc::new(lowered),
+            Err(error) => {
+                if code.variants.is_empty() {
+                    self.codes.remove(&start);
+                }
+                return Err(error);
+            }
+        };
+        self.statistics.misses += 1;
+        if self.variants == self.capacity {
+            if code.variants.is_empty() {
+                self.codes.remove(&start);
+            }
+            return Ok(lowered);
+        }
         code.variants.push(Variant {
             options: options.clone(),
             lowering,
             lowered: lowered.clone(),
         });
         self.variants += 1;
-        self.statistics.misses += 1;
         Ok(lowered)
     }
 }
 
 /// The resource plan of `program` translated with `options`: its stage, and
-/// its user data, which must be SGPRs s0 onwards (user data `i` in `si`), as
-/// resource planning reads them.
+/// its dense user data starting at s0 and ending before VCC. Entry EXEC
+/// words unknown to the host cannot supply a descriptor or prune a branch.
 pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResourcePlan, Error> {
     let mut user_data = 0;
+    let mut seen = [None; 128];
     for &(register, value) in &options.sgprs {
+        if matches!(u32::from(register), VCC_LO | VCC_HI) {
+            return Err(Error::UserDataLayout);
+        }
+        let Some(slot) = seen.get_mut(usize::from(register)) else {
+            return Err(Error::UserDataLayout);
+        };
+        if slot.replace(value).is_some() {
+            return Err(Error::UserDataLayout);
+        }
         if let InputValue::UserData(i) = value {
             if u32::from(register) != i {
                 return Err(Error::UserDataLayout);
@@ -193,13 +243,29 @@ pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResour
             user_data = user_data.max(i + 1);
         }
     }
+    for i in 0..user_data {
+        if seen[i as usize] != Some(InputValue::UserData(i)) {
+            return Err(Error::UserDataLayout);
+        }
+    }
     let stage = match options.stage {
         Stage::Vertex => ShaderStage::Vertex,
         Stage::Pixel => ShaderStage::Pixel,
         _ => ShaderStage::Compute,
     };
-    ShaderResourcePlan::extract(program, stage, 0, 0, user_data, None, options.wave_size)
-        .map_err(Error::Plan)
+    crate::stack::with_large_stack(|| {
+        let graph = ScalarValueGraph::build_with_initial_exec(
+            program,
+            0,
+            user_data,
+            None,
+            options.wave_size,
+            Some(options.initial_exec),
+        )?;
+        ShaderResourcePlan::from_graph(graph, stage, 0)
+    })
+    .map_err(|_| Error::Memory(memory::Error::NoLargeStack))?
+    .map_err(Error::Plan)
 }
 
 /// Compiles, plans and lowers the captured code.
@@ -221,4 +287,73 @@ fn lower(
     }
     .map_err(Error::Emit)?;
     Ok(Lowered { plan, module })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_memory::{GuestVa, Protection};
+
+    #[test]
+    fn failed_compilations_do_not_retain_sources() {
+        for attempts in [1, 10, 100] {
+            let memory = Memory::new(4);
+            let backing = memory.allocate(4).unwrap();
+            let mut cache = ModuleCache::new();
+            let mut options = TranslateOptions::compute(32, 0);
+            options.strict_mode_writes = false;
+            for i in 0..attempts {
+                let range = ByteRange::new(GuestVa(0x1000 + i * 4), 4).unwrap();
+                let mapping = memory
+                    .map(range, backing, 0, Protection::ReadWrite)
+                    .unwrap();
+                assert!(
+                    cache
+                        .module(&memory, mapping, range, &options, Lowering::Vertex)
+                        .is_err()
+                );
+                memory.unmap(mapping).unwrap();
+            }
+            assert_eq!(cache.codes.len(), 0, "{attempts} failed compilations");
+            assert!(cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn distinct_addresses_cannot_grow_retention_past_capacity() {
+        for attempts in [1, 10, 100] {
+            let memory = Memory::new(4);
+            let backing = memory.allocate(4).unwrap();
+            let mut cache = ModuleCache::with_capacity(3);
+            let mut options = TranslateOptions::compute(32, 0);
+            options.strict_mode_writes = true;
+            for i in 0..attempts {
+                let range = ByteRange::new(GuestVa(0x1000 + i * 4), 4).unwrap();
+                let mapping = memory
+                    .map(range, backing, 0, Protection::ReadWrite)
+                    .unwrap();
+                memory
+                    .write_exact(range.start(), &crate::testing::asm::S_ENDPGM.to_le_bytes())
+                    .unwrap();
+                cache
+                    .module(
+                        &memory,
+                        mapping,
+                        range,
+                        &options,
+                        Lowering::Compute {
+                            local_size: [32, 1, 1],
+                            lds_bytes: 0,
+                        },
+                    )
+                    .unwrap();
+                memory.unmap(mapping).unwrap();
+                assert!(cache.codes.len() <= 3);
+                assert!(cache.len() <= 3);
+            }
+            assert_eq!(cache.len(), (attempts as usize).min(3));
+            cache.clear();
+            assert!(cache.codes.is_empty());
+        }
+    }
 }
