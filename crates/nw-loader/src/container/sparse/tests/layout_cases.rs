@@ -231,11 +231,24 @@ fn tls_relro_notes_sections_and_phdr_are_declarations_not_owners() {
         Error::Descriptor
     );
     p[4].mem = 0x4000;
+    // An unconsumed NOTE keeps its unavailable source as an explicit fact.
     p[5].file = 0xc000;
-    assert_eq!(
-        layout(&input(&p, Role::Main, 0x8000), Role::Main, 0).unwrap_err(),
-        Error::MissingSource
-    );
+    let b = input(&p, Role::Main, 0x8000);
+    let l = layout(&b, Role::Main, 0).unwrap();
+    let note = &l.descriptors()[3];
+    assert_eq!((note.program, note.kind, note.available), (5, 4, false));
+    assert!(l.descriptors()[..3].iter().all(|d| d.available));
+    assert!(l.obligations().contains(&Obligation::ProgramSemantics(5)));
+    plan(&b, Backend::Model, Limits::default()).unwrap();
+    // Required DYNAMIC and TLS bytes still reject when unavailable.
+    for i in [1, 3] {
+        let mut q = p.clone();
+        q[i].file = 0xc000;
+        assert_eq!(
+            layout(&input(&q, Role::Main, 0x8000), Role::Main, 0).unwrap_err(),
+            Error::MissingSource
+        );
+    }
     let mut p = basic();
     p[0] = load(0, 0x8000, 512, 1024, 5);
     p[1].file = 0x180;

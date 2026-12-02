@@ -51,10 +51,12 @@ be unique, precede LOADs, describe the actual table and match its initialized so
 translation. GNU_RELRO retains its range within the LOAD page union; only mapped
 intersections may be sealed after future relocation. It does not create padding.
 STACK retains policy/size without interpreting a guest address, and executable
-stack requests reject. Notes, unwind and console parameters remain unresolved;
-console source owners outside LOADs remain declared, unallocated obligations.
-Retained section fields and strict reconstruction failures stay visible. Missing
-required source bytes and unknown kinds reject. Layout success is not startup.
+stack requests reject. Notes, unwind and console parameters remain unresolved
+and record whether their source bytes are available; console source owners
+outside LOADs remain declared, unallocated obligations. Retained section fields
+and strict reconstruction failures stay visible. Unknown kinds and missing source
+bytes this stage consumes (LOAD prefixes, PHDR, DYNAMIC and TLS) reject. Layout
+success is not startup.
 
 ## Budgets and ownership
 

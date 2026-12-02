@@ -124,7 +124,9 @@ pub(super) fn plan(
         if matches!(p.kind, 0 | 1) {
             continue;
         }
-        if !p.is_covered() {
+        // Only PHDR, DYNAMIC and TLS bytes are consumed by this stage. Other kinds
+        // retain their availability and unresolved semantics.
+        if matches!(p.kind, 2 | 6 | 7) && !p.is_covered() {
             return Err(Error::MissingSource);
         }
         let stack = p.kind == 0x6474_e551;
