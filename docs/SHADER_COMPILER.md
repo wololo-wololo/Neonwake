@@ -119,18 +119,18 @@ so it adds no dependency and no imported code.
 **Supported:** scalar 32- and 64-bit integer and boolean arithmetic, comparisons,
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
-compute system values; the vertex and pixel inputs and exports of Graphics stages; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; 32-bit LDS atomics, `ds_append`
-and `ds_consume`; `s_barrier`; scalar loads that
-the host performs or that read a planned buffer; and exact f32 operations, including
-integer software arithmetic (see Floats). Everything
+compute system values; the vertex and pixel inputs and exports of Graphics stages;
+raw buffer loads and stores of 1 to 4 dwords; LDS reads and writes of bytes,
+half-words and 1 to 4 dwords; 32-bit LDS atomics, `ds_append` and `ds_consume`;
+`s_barrier`; scalar loads that the host performs or that read a planned buffer; and
+exact f32 operations, including integer software arithmetic (see Floats). Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
-the other float operations, f16 and f64, vector arithmetic (the
-interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads from device addresses, 64-bit LDS atomics,
-GDS, images and buffer atomics.
-Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
-only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
+the other float operations, f16 and f64, vector arithmetic (the interpreter computes
+only its first component), 16-bit integers, sub-dword and formatted buffer accesses,
+scalar loads from device addresses, 64-bit LDS atomics, GDS, images and buffer
+atomics. Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit
+integers only, so 64-bit forms are rejected, except a 64-bit bit count, which is
+split.
 
 **Waves.** Each invocation runs one guest lane, so the host subgroup must be the
 guest wave. The pipeline requires a subgroup size equal to the wave size
@@ -148,32 +148,31 @@ broadcasts. Modules that use them need the device's subgroup shuffle support
 are rejected before module creation.
 
 **Graphics stages.** A vertex module's guest program reads the vertex and instance
-index, exports `pos0` to `Position` and `exp paramN` to a `u32x4` output at
-location N (`Interface::params`). A pixel module reads the fragment coordinate,
-the perspective and linear barycentrics (`BaryCoordKHR` and
-`BaryCoordNoPerspKHR`, whose second and third components are the guest's i and j,
-the weights of vertices 1 and 2), and attribute parameters: attribute N's P0 is
-vertex 0's channel of the per-vertex `u32x4` input at location N, and P10 and P20
-are vertex 1's and 2's less vertex 0's with the software f32 subtract
-(`VK_KHR_fragment_shader_barycentric`, `Interface::barycentric`). Attribute N
-reads the vertex module's param N; mapping them through the guest's
-`SPI_PS_INPUT_CNTL` registers is the scheduler's work. `exp mrtN` writes a `u32x4`
-output at location N (`Interface::targets`), the raw bits of the 32-bit ABGR
-export format. An export writes all four components (partly enabled exports
-are rejected) for the lanes whose EXEC is set, so a target keeps the last such
-export. A pixel whose EXEC is off at its last `done` export, or that makes none,
-is demoted to a helper invocation (`shaderDemoteToHelperInvocation`) and writes
-no target. A vertex lane, or a written pixel, that leaves one of the module's
-outputs unwritten sets `UNDEFINED`: Vulkan leaves that output undefined, while
-the guest's holds whatever its export buffer did. Integer builtin fragment
-inputs are flat; the per-vertex inputs are not interpolated. The modules' buffers are at set 0 for a vertex and set 1 for a pixel
-module (`Interface::descriptor_set`), so the pair shares one pipeline layout,
-and their status words need stores in those stages
+index, exports `pos0` to `Position` and `exp paramN` to a `u32x4` output at location
+N (`Interface::params`). A pixel module reads the fragment coordinate, the
+perspective and linear barycentrics (`BaryCoordKHR` and `BaryCoordNoPerspKHR`, whose
+second and third components are the guest's i and j, the weights of vertices 1 and
+2), and attribute parameters: attribute N's P0 is vertex 0's channel of the
+per-vertex `u32x4` input at location N, and P10 and P20 are vertex 1's and 2's less
+vertex 0's with the software f32 subtract (`VK_KHR_fragment_shader_barycentric`,
+`Interface::barycentric`). Attribute N reads the vertex module's param N; mapping
+them through the guest's `SPI_PS_INPUT_CNTL` registers is the scheduler's work. `exp
+mrtN` writes a `u32x4` output at location N (`Interface::targets`), the raw bits of
+the 32-bit ABGR export format. An export writes all four components (partly enabled
+exports are rejected) for the lanes whose EXEC is set, so a target keeps the last
+such export. A pixel whose EXEC is off at its last `done` export, or that makes
+none, is demoted to a helper invocation (`shaderDemoteToHelperInvocation`) and
+writes no target. A vertex lane, or a written pixel, that leaves one of the module's
+outputs unwritten sets `UNDEFINED`: Vulkan leaves that output undefined, while the
+guest's holds whatever its export buffer did. Integer builtin fragment inputs are
+flat; the per-vertex inputs are not interpolated. The modules' buffers are at set 0
+for a vertex and set 1 for a pixel module (`Interface::descriptor_set`), so the pair
+shares one pipeline layout, and their status words need stores in those stages
 (`vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`). Rejected: LDS,
 barriers, compute system values, compressed or partly enabled exports, depth
-(`mrtz`) and other targets, attributes 32 and up, f16 interpolation and the
-other pixel system values. `run_graphics` also needs the device's color
-attachment and interface component limits to cover the modules.
+(`mrtz`) and other targets, attributes 32 and up, f16 interpolation and the other
+pixel system values. `run_graphics` also needs the device's color attachment and
+interface component limits to cover the modules.
 
 The guest packs vertices and pixels into waves as it likes, so a host subgroup
 no larger than the wave is a partial guest wave; graphics stages can't require
@@ -272,9 +271,15 @@ a denormal compares as itself; minimum and maximum with `interp`'s rule (a NaN
 operand yields the other, and -0 < +0), also on the bits; conversions from 32-bit
 integers with round to nearest even;
 and conversions to 32-bit integers, where NaN or a truncated value outside the
-integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
-reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
-within some ULPs; `fma`, which Vulkan may not fuse; `ldexp`, whose overflow Vulkan
+integer's range sets `UNDEFINED` and converts 0; and `fma` on the bits, rounded
+once: the exact 48-bit product and the addend share a 64-bit word, the larger's
+leading bit at bit 62, and the smaller is jammed only below bit 47, so a
+cancellation moves the leading bit at most one place and the sticky bit stays
+below the rounding bits; infinity times zero and infinities of opposite signs are
+invalid (0xFFC00000), and a NaN operand returns quieted, a's before b's before
+c's (the translator's guest NaN rules apply on top). Rejected: division, square
+root, reciprocals, exponentials, logarithms, sines and cosines, which Vulkan
+computes within some ULPs; `ldexp`, whose overflow Vulkan
 leaves undefined; round-toward-zero conversions, since Vulkan allows the
 `FPRoundingMode` decoration only on 16-bit results; and width conversions.
 
@@ -439,6 +444,13 @@ arithmetic or denormal capability.
   source-order/quiet rules. `UnsupportedDevice` fails this test; only an unsupported
   wave size is skipped. Buffers/status and synchronization-validation messages
   are checked on every dispatch.
+- `fused_multiply_add_matches_native_oracle`: `v_fma_f32` over 140,288 triples
+  in IEEE mode: every edge triple; 4,096 random products with the negated
+  rounded product as addend, so the result is the product's exact rounding
+  error; addends every third exponent below and above products near 1, of both
+  signs; and 16,384 full-bit random triples. Every lane must match the
+  interpreter bit for bit, and where no operand is a NaN the interpreter must
+  match the CPU's correctly rounded `f32::mul_add`.
 - Negation and absolute value, which the translator folds into integer operations,
   through an SSA edit, against the sign bit flipped or cleared.
 - Each edge case converted alone to a signed and an unsigned integer through an SSA
@@ -457,23 +469,21 @@ arithmetic or denormal capability.
 - `ordered_lds_appends_keep_each_waves_result`: multiwave append and consume
   phases retain each wave's own returned counter value.
 - `guest_triangles_match_the_interpreter`: `testing::graphics_programs` draws one
-  triangle, its three vertices at different w, onto three `R32G32B32A32_UINT`
-  64x64 targets. The vertex program picks each vertex's position and attribute
-  by its index; the pixel program reads attribute 0's P0, P10 and P20,
-  interpolates one channel with the perspective and one with the linear
-  barycentrics (software multiply and add: the fused `v_interp_p1/p2` need
-  `fma`), exports raw parameters of a denormal and a large channel, the
-  barycentrics and fragment coordinate, exports its first
-  target again with EXEC narrowed to j < 0.3, and keeps only pixels with
-  i < 0.6. Each written pixel is replayed on the interpreter with the
-  barycentrics and coordinate the device gave it, and every target must match
-  bit for bit, as the last export with the lane's EXEC set. Pixels clearly inside
-  the triangle and the kept region must be written, and those clearly outside or
-  killed must leave every target clear. The device's perspective and linear i
-  and j must be within 0.01 of the CPU's, at wave32 and wave64 per device.
-  `graphics_pixel_program_writes_kills_and_overwrites` checks the pixel program's
-  interpreter run, including the kill and the narrowed export, against values
-  computed in the test.
+triangle, its three vertices at different w, onto three `R32G32B32A32_UINT` 64x64
+targets. The vertex program picks each vertex's position and attribute by its index;
+the pixel program reads attribute 0's P0, P10 and P20, interpolates one channel with
+the perspective and one with the linear barycentrics through the fused
+`v_interp_p1/p2_f32`, exports raw parameters of a denormal and a large channel, the
+barycentrics and fragment coordinate, exports its first target again with EXEC
+narrowed to j < 0.3, and keeps only pixels with i < 0.6. Each written pixel is
+replayed on the interpreter with the barycentrics and coordinate the device gave it,
+and every target must match bit for bit, as the last export with the lane's EXEC
+set. Pixels clearly inside the triangle and the kept region must be written, and
+those clearly outside or killed must leave every target clear. The device's
+perspective and linear i and j must be within 0.01 of the CPU's, at wave32 and
+wave64 per device. `graphics_pixel_program_writes_kills_and_overwrites` checks the
+pixel program's interpreter run, including the kill and the narrowed export, against
+values computed in the test.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
   `ComputeRun::run_group` runs the same program as an interpreter wave group.
@@ -530,7 +540,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: `fma` and the fused interpolation it enables, scalar loads through the
-device-address table, 64-bit LDS atomics, GDS, the other float operations Vulkan
-doesn't compute exactly, vertex fetch and pixel buffers in graphics stages, and
-binding guest memory through the scheduler.
+Next: scalar loads through the device-address table, 64-bit LDS atomics, GDS, the
+other float operations Vulkan doesn't compute exactly, vertex fetch and pixel
+buffers in graphics stages, and binding guest memory through the scheduler.
