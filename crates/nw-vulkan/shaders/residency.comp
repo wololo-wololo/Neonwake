@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) readonly buffer Arena { uint data[]; } arena;
+layout(set=0,binding=1,std430) readonly buffer Table { uint data[]; } table;
+layout(set=0,binding=2,std430) buffer Output { uint data[]; } output_data;
+layout(set=0,binding=3,std430) buffer Result { uint data[5]; } result;
+layout(push_constant) uniform Push { uint root_lo; uint root_hi; uint selector; uint steps; uint output_word; uint rows; } p;
+
+bool less64(uvec2 a, uvec2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uvec2 add64(uvec2 a, uint b) { uint low = a.x + b; return uvec2(low, a.y + uint(low < a.x)); }
+// Every word resolves separately, so a node can span adjacent guest mappings.
+bool load_word(uvec2 address, out uint value) {
+    if ((address.x & 3u) != 0u) { result.data[4]=3u; return false; }
+    uvec2 end=add64(address,4u);
+    if (!less64(address,end)) { result.data[4]=1u; return false; }
+    uint lo=0u, hi=p.rows;
+    while(lo<hi) {
+        uint mid=lo+(hi-lo)/2u;
+        uvec2 start=uvec2(table.data[mid*8u],table.data[mid*8u+1u]);
+        if (!less64(address,start)) lo=mid+1u; else hi=mid;
+    }
+    if(lo==0u) { result.data[4]=1u; return false; }
+    uint row=(lo-1u)*8u;
+    uvec2 stop=uvec2(table.data[row+2u],table.data[row+3u]);
+    if(less64(stop,end)) { result.data[4]=1u; return false; }
+    if(table.data[row+5u]==0u) { result.data[4]=2u; return false; }
+    // Admitted mapping lengths and atlas are <=8MiB, so the low subtraction is
+    // sufficient even across a 32-bit carry; all addresses remain guest keys.
+    uint relative=address.x-table.data[row];
+    uint index=table.data[row+4u]+relative/4u;
+    if(index>=arena.data.length()) { result.data[4]=1u; return false; }
+    value=arena.data[index];
+    return true;
+}
+void main() {
+    for(uint i=0u;i<5u;i++) result.data[i]=0u;
+    uvec2 stack[32];
+    stack[0]=uvec2(p.root_lo,p.root_hi);
+    uint sp=1u;
+    for(uint step=0u;step<p.steps;step++) {
+        if(sp==0u) { result.data[4]=6u; return; }
+        uvec2 address=stack[--sp];
+        uint node[12];
+        for(uint i=0u;i<12u;i++) {
+            uvec2 at=add64(address,i*4u);
+            if(less64(at,address)) { result.data[4]=1u; return; }
+            if(!load_word(at,node[i])) return;
+        }
+        bool inside=true;
+        for(uint axis=0u;axis<3u;axis++) {
+            if(node[4u+axis]>node[7u+axis]) { result.data[4]=5u; return; }
+            inside=inside && p.selector>=node[4u+axis] && p.selector<=node[7u+axis];
+        }
+        if(!inside) continue;
+        if(node[11]==1u) {
+            output_data.data[p.output_word]=node[10];
+            atomicAdd(output_data.data[p.output_word+1u],1u);
+            return;
+        }
+        if(node[11]!=0u) { result.data[4]=5u; return; }
+        if(sp>30u) { result.data[4]=4u; return; }
+        stack[sp++]=uvec2(node[2],node[3]);
+        stack[sp++]=uvec2(node[0],node[1]);
+    }
+    result.data[4]=4u;
+}

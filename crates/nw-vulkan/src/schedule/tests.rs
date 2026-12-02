@@ -16,6 +16,142 @@ fn invalid_limits_are_rejected_before_device_discovery() {
     }
 }
 
+#[test]
+fn first_access_retains_table_through_completion_and_releases_on_rejection() {
+    use crate::residency::{Walk, admit};
+    for rejected in [false, true] {
+        let (m, mut b, _) = fixture(Backend::Model);
+        b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+        let walk = Walk {
+            root: b.range.start(),
+            selector: 0,
+            max_steps: 1,
+        };
+        let (snapshot, bindings, op) = admit(&m, &[b.range], walk, b).unwrap();
+        let mut c = Core::new(
+            Fake {
+                submit_error: if rejected { Some(false) } else { None },
+                ..Fake::default()
+            },
+            m.clone(),
+            1,
+            8192,
+        )
+        .unwrap();
+        let t = c.submit_with_snapshot(&bindings, &[op], Some(snapshot));
+        if rejected {
+            assert_eq!(t, Err(Error::Capacity));
+            assert_eq!(m.pending_operations().unwrap(), 0);
+        } else {
+            let t = t.unwrap();
+            c.poll().unwrap();
+            assert_eq!(c.status(t), Ok(Status::Submitted));
+            assert_eq!(
+                m.protect(b.mapping, Protection::None),
+                Err(nw_memory::Error::Busy)
+            );
+            assert_eq!(m.unmap(b.mapping), Err(nw_memory::Error::Busy));
+            c.driver.done = 1;
+            c.poll().unwrap();
+        }
+        m.unmap(b.mapping).unwrap();
+    }
+}
+
+#[test]
+fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(256, Backend::Model);
+    let id = m.allocate(256).unwrap();
+    let first = ByteRange::new(GuestVa(0x1000), 64).unwrap();
+    let a = m.map(first, id, 0, Protection::ReadWrite).unwrap();
+    let second = ByteRange::new(GuestVa(0x1040), 64).unwrap();
+    let b = m.map(second, id, 64, Protection::Read).unwrap();
+    let output = Binding {
+        mapping: a,
+        range: ByteRange::new(GuestVa(0x1000), 8).unwrap(),
+        write: true,
+    };
+    let walk = Walk {
+        root: GuestVa(0x1000),
+        selector: 0,
+        max_steps: 1,
+    };
+    let (snapshot, bindings, op) = admit(
+        &m,
+        &[ByteRange::new(GuestVa(0x1000), 128).unwrap()],
+        walk,
+        output,
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[1].range, second);
+    let (mut plan, _, _) = prepare(&m, &bindings, &[op], 8192).unwrap();
+    plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan).unwrap());
+    let table = plan.table.unwrap();
+    assert_eq!(table.arena_bytes, 128); // adjacent aliases deduplicate the backing
+    assert_eq!(table.words[4], 0);
+    assert_eq!(table.words[12], 16);
+    drop(snapshot);
+    assert!(matches!(
+        admit(
+            &m,
+            &[ByteRange::new(GuestVa(0x1000), 132).unwrap()],
+            walk,
+            output
+        ),
+        Err(Error::InvalidGuestAddress)
+    ));
+    m.protect(b, Protection::None).unwrap();
+    assert!(matches!(
+        admit(&m, &[second], walk, output),
+        Err(Error::GuestPermission)
+    ));
+}
+
+#[test]
+fn first_access_capacity_and_unknown_submit_have_no_replay() {
+    use crate::residency::{Walk, admit};
+    let (m, mut b, _) = fixture(Backend::Model);
+    b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+    let walk = Walk {
+        root: b.range.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+    let mut c = Core::new(Fake::default(), m.clone(), 1, 1).unwrap();
+    assert_eq!(
+        c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+        Err(Error::Capacity)
+    );
+    assert_eq!(c.driver.calls, 0);
+    assert_eq!(m.pending_operations().unwrap(), 0);
+    m.protect(b.mapping, Protection::ReadWrite).unwrap();
+    let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+    let mut c = Core::new(
+        Fake {
+            submit_error: Some(false),
+            ..Fake::default()
+        },
+        m.clone(),
+        1,
+        8192,
+    )
+    .unwrap();
+    // Unknown submission retains the mapping table and byte ownership indefinitely.
+    c.driver.submit_error = Some(true);
+    assert_eq!(
+        c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+        Err(Error::DeviceLost)
+    );
+    assert_eq!(c.stats.submitted, 0);
+    assert_eq!(c.stats.uncertain_submissions, 1);
+    assert_eq!(c.driver.calls, 1);
+    drop(c);
+    assert_eq!(m.unmap(b.mapping), Err(nw_memory::Error::Busy));
+}
+
 #[derive(Default)]
 struct Fake {
     done: u64,
@@ -53,6 +189,9 @@ impl Driver for Fake {
                         );
                     }
                 }
+                // Lifetime-only model: pointer semantics are checked independently
+                // by the hardware suite against authored expected values.
+                Operation::Walk { .. } => {}
                 _ => return Err(Error::Unsupported),
             }
         }

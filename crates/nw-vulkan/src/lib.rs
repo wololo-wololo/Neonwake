@@ -5,6 +5,7 @@
 mod check;
 mod gpu;
 mod messages;
+pub mod residency;
 pub mod schedule;
 mod schedule_driver;
 

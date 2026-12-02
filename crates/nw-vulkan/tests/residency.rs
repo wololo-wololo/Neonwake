@@ -1,0 +1,275 @@
+use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use nw_vulkan::{
+    residency::Walk,
+    schedule::{Binding, Error, Scheduler, Status, Token},
+};
+use std::time::{Duration, Instant};
+fn range(a: u64, n: usize) -> ByteRange {
+    ByteRange::new(GuestVa(a), n as u64).unwrap()
+}
+fn node(m: &Memory, address: u64, left: u64, right: u64, value: u32, leaf: bool) {
+    let bytes: Vec<_> = left
+        .to_le_bytes()
+        .into_iter()
+        .chain(right.to_le_bytes())
+        .chain(
+            [0u32, 0, 0, u32::MAX, u32::MAX, u32::MAX]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        )
+        .chain(value.to_le_bytes())
+        .chain(u32::from(leaf).to_le_bytes())
+        .collect();
+    m.write_exact(GuestVa(address), &bytes).unwrap();
+}
+fn wait(s: &mut Scheduler, t: Token) -> Result<(), Error> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        s.poll()?;
+        if s.status(t)? == Status::CpuVisible {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+fn output(m: &Memory) -> Binding {
+    let id = m.allocate(16).unwrap();
+    let mapping = m
+        .map(range(0x1000, 16), id, 0, Protection::ReadWrite)
+        .unwrap();
+    m.write_exact(GuestVa(0x1000), &[0x55; 16]).unwrap();
+    m.write_exact(GuestVa(0x1004), &[0; 8]).unwrap();
+    Binding {
+        mapping,
+        range: range(0x1004, 8),
+        write: true,
+    }
+}
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn cold_gpu_pointer_tree_eviction_remap_and_exactly_once_atomic() {
+    assert_eq!(nw_vulkan::check_devices().passed(), Some(true));
+    let m = Memory::new(4 * 1024 * 1024);
+    let out = output(&m);
+    let size = 3 * 1024 * 1024;
+    let base = 0xffff_0000u64; // nodes cross the 32-bit address boundary
+    let alias = 0x9_0000_0000u64;
+    let mut backing = m.allocate(size).unwrap();
+    let mut mapping = m
+        .map(range(base, size), backing, 0, Protection::ReadWrite)
+        .unwrap();
+    let mut other = m
+        .map(range(alias, size), backing, 0, Protection::Read)
+        .unwrap();
+    let mut s = Scheduler::new(m.clone(), 0, 2, 64 * 1024 * 1024).unwrap();
+    for iteration in 0..8u32 {
+        // Every retired batch evicts all device representations. The next cold
+        // submission must rematerialize complete bytes; aliases share one arena.
+        if iteration == 4 {
+            m.unmap(other).unwrap();
+            m.unmap(mapping).unwrap();
+            m.free(backing).unwrap();
+            backing = m.allocate(size).unwrap();
+            mapping = m
+                .map(range(base, size), backing, 0, Protection::ReadWrite)
+                .unwrap();
+            other = m
+                .map(range(alias, size), backing, 0, Protection::Read)
+                .unwrap();
+        }
+        let far = base + 2 * 1024 * 1024;
+        node(&m, base, alias + 0x10000, alias + 2 * 1024 * 1024, 1, false);
+        node(&m, base + 0x10000, 0, 0, 0x1234_5678, true);
+        m.write_exact(GuestVa(base + 0x10000 + 28), &[0; 12])
+            .unwrap(); // excludes query point (3,3,3)
+        node(
+            &m,
+            far,
+            alias + 0x20000,
+            alias + 2 * 1024 * 1024 + 64,
+            2,
+            false,
+        );
+        node(&m, base + 0x20000, 0, 0, 0x3141_5926, true);
+        m.write_exact(GuestVa(base + 0x20000 + 28), &[0; 12])
+            .unwrap();
+        node(&m, far + 64, 0, 0, 0xabcd_0000 + iteration, true);
+        let t = s
+            .submit_first_access(
+                &[range(base, size)],
+                Walk {
+                    root: GuestVa(base),
+                    selector: 3,
+                    max_steps: 8,
+                },
+                out,
+            )
+            .unwrap();
+        assert_eq!(m.unmap(mapping), Err(nw_memory::Error::Busy));
+        assert_eq!(
+            m.protect(other, Protection::None),
+            Err(nw_memory::Error::Busy)
+        );
+        assert!(matches!(m.try_lease(mapping), Err(nw_memory::Error::Busy)));
+        wait(&mut s, t).unwrap();
+        let mut bytes = [0; 16];
+        m.read_exact(GuestVa(0x1000), &mut bytes).unwrap();
+        assert_eq!(&bytes[..4], &[0x55; 4]);
+        assert_eq!(&bytes[12..], &[0x55; 4]);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            0xabcd_0000 + iteration
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            iteration + 1
+        );
+        assert_eq!(s.retained_device_objects(), 0);
+        assert_eq!(s.stats().live_bytes, 0);
+    }
+    assert_eq!(s.stats().submitted, 8);
+    s.finish().unwrap();
+    assert!(s.validation_messages().is_empty());
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
+    for (root, permission, cycle, expected) in [
+        (
+            0x4000,
+            Protection::ReadWrite,
+            false,
+            Error::InvalidGuestAddress,
+        ),
+        (0x2000, Protection::None, false, Error::GuestPermission),
+        (0x2001, Protection::ReadWrite, false, Error::GuestAlignment),
+        (0x2000, Protection::ReadWrite, true, Error::TraversalLimit),
+        (
+            u64::MAX - 3,
+            Protection::ReadWrite,
+            false,
+            Error::InvalidGuestAddress,
+        ),
+    ] {
+        let m = Memory::new(128);
+        let out = output(&m);
+        let b = m.allocate(64).unwrap();
+        let map = m
+            .map(range(0x2000, 64), b, 0, Protection::ReadWrite)
+            .unwrap();
+        node(&m, 0x2000, 0x2000, 0x2000, 1, !cycle);
+        m.protect(map, permission).unwrap();
+        let mut s = Scheduler::new(m.clone(), 0, 1, 8192).unwrap();
+        let t = s
+            .submit_first_access(
+                &[],
+                Walk {
+                    root: GuestVa(root),
+                    selector: 0,
+                    max_steps: 3,
+                },
+                out,
+            )
+            .unwrap();
+        assert_eq!(wait(&mut s, t), Err(expected));
+        assert_eq!(s.stats().submitted, 1);
+        assert_eq!(s.stats().published, 0);
+        assert_eq!(s.retained_device_objects(), 0);
+        assert_eq!(m.pending_operations().unwrap(), 0);
+        assert_eq!(
+            s.submit_first_access(
+                &[],
+                Walk {
+                    root: GuestVa(root),
+                    selector: 0,
+                    max_steps: 3
+                },
+                out
+            ),
+            Err(Error::Memory(nw_memory::Error::Shutdown))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn adjacent_mappings_and_full_width_guest_addresses() {
+    for base in [0, 0xffff_fff0, u64::MAX - 63] {
+        let m = Memory::new(128);
+        let out = output(&m);
+        let b = m.allocate(48).unwrap();
+        m.map(range(base, 24), b, 0, Protection::ReadWrite).unwrap();
+        m.map(range(base + 24, 24), b, 24, Protection::ReadWrite)
+            .unwrap();
+        node(&m, base, 0, 0, 0xdead_beef, true);
+        let mut s = Scheduler::new(m.clone(), 0, 1, 8192).unwrap();
+        let t = s
+            .submit_first_access(
+                &[range(base, 48)],
+                Walk {
+                    root: GuestVa(base),
+                    selector: 1,
+                    max_steps: 1,
+                },
+                out,
+            )
+            .unwrap();
+        wait(&mut s, t).unwrap();
+        let mut bytes = [0; 8];
+        m.read_exact(out.range.start(), &mut bytes).unwrap();
+        assert_eq!(&bytes[..4], &0xdead_beefu32.to_le_bytes());
+        assert_eq!(&bytes[4..], &1u32.to_le_bytes());
+        s.finish().unwrap();
+        assert!(s.validation_messages().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn first_access_growth_reports_actual_allocations_and_uploads() {
+    for size in [64 * 1024, 256 * 1024, 1024 * 1024] {
+        let m = Memory::new(size + 16);
+        let out = output(&m);
+        let b = m.allocate(size).unwrap();
+        let base = 0x1_0000_0000;
+        let map = m
+            .map(range(base, size), b, 0, Protection::ReadWrite)
+            .unwrap();
+        node(&m, base + size as u64 - 48, 0, 0, 0x5678_1234, true);
+        let mut s = Scheduler::new(m.clone(), 0, 1, 64 * 1024 * 1024).unwrap();
+        let t = s
+            .submit_first_access(
+                &[map.range()],
+                Walk {
+                    root: GuestVa(base + size as u64 - 48),
+                    selector: 0,
+                    max_steps: 1,
+                },
+                out,
+            )
+            .unwrap();
+        let usage = s.allocation_usage();
+        assert_eq!(usage.uploaded_bytes, size as u64 + 80);
+        assert_eq!(usage.allocations, 10);
+        assert!(usage.allocated_bytes >= 4 * (size as u64 + 16) + 104);
+        assert_eq!(usage.resident_bytes, None);
+        println!(
+            "mapped_bytes={} uploaded_bytes={} allocated_bytes={} device_local_bytes={} allocations={} resident_bytes=unavailable",
+            size + 16,
+            usage.uploaded_bytes,
+            usage.allocated_bytes,
+            usage.device_local_bytes,
+            usage.allocations
+        );
+        wait(&mut s, t).unwrap();
+        let mut bytes = [0; 8];
+        m.read_exact(out.range.start(), &mut bytes).unwrap();
+        assert_eq!(&bytes[..4], &0x5678_1234u32.to_le_bytes());
+        assert_eq!(&bytes[4..], &1u32.to_le_bytes());
+        assert_eq!(s.allocation_usage().allocated_bytes, 0);
+        assert_eq!(s.allocation_usage().allocations, 0);
+        s.finish().unwrap();
+    }
+}

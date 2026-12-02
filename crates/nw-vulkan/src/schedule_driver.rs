@@ -44,10 +44,13 @@ pub(crate) struct Batch {
     id: u64,
     commands: Vec<vk::CommandBuffer>,
     readbacks: Vec<Buffer>,
-    guards: Vec<Buffer>,
+    guards: Vec<(Buffer, bool)>,
 }
 
 impl Vulkan {
+    pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
+        self.gpu.allocation_usage()
+    }
     pub fn retained_objects(&self) -> usize {
         self.gpu.retained_objects()
     }
@@ -135,6 +138,91 @@ impl Vulkan {
                 unsafe { self.gpu.barrier(cmd, scope(d.before), scope(d.after)) };
             }
             match op {
+                Operation::Walk {
+                    root,
+                    selector,
+                    max_steps,
+                    output,
+                } => {
+                    let table = plan.table.as_ref().ok_or(Error::Invalid)?;
+                    let encoded = table.encoded();
+                    // SAFETY: admission bounds nonempty aligned atlas/table sizes;
+                    // all four storage bindings fit mandatory Vulkan 1.3 limits.
+                    let (arena, addresses, checked, error_readback) = unsafe {
+                        (
+                            self.gpu.buffer(
+                                table.arena_bytes,
+                                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
+                                Memory::DEVICE_LOCAL,
+                            )?,
+                            self.gpu.buffer(
+                                encoded.len(),
+                                Usage::STORAGE_BUFFER,
+                                Memory::HOST_VISIBLE,
+                            )?,
+                            self.gpu.buffer(
+                                20,
+                                Usage::STORAGE_BUFFER | Usage::TRANSFER_SRC,
+                                Memory::DEVICE_LOCAL,
+                            )?,
+                            self.gpu
+                                .buffer(20, Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
+                        )
+                    };
+                    // SAFETY: new host-visible table with exact initialized bytes.
+                    unsafe { self.gpu.upload(addresses, &encoded) }?;
+                    // SAFETY: upload writes precede atlas copy reads on this queue.
+                    unsafe {
+                        self.gpu.barrier(
+                            cmd,
+                            (Stage::COPY, Flags::TRANSFER_WRITE),
+                            (Stage::COPY, Flags::TRANSFER_READ),
+                        )
+                    };
+                    let mut offset = 0;
+                    for (&buffer, bytes) in buffers.iter().zip(&plan.inputs) {
+                        copy(&mut self.gpu, cmd, buffer, 0, arena, offset, bytes.len());
+                        offset += bytes.len();
+                    }
+                    // SAFETY: complete atlas and output uploads precede shader reads/writes.
+                    unsafe {
+                        self.gpu.barrier(
+                            cmd,
+                            (Stage::COPY, Flags::TRANSFER_WRITE),
+                            (
+                                Stage::COMPUTE_SHADER,
+                                Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
+                            ),
+                        )
+                    };
+                    let out = plan.slices[output];
+                    compute_shader(
+                        &mut self.gpu,
+                        cmd,
+                        &[arena, addresses, buffers[out.group], checked],
+                        &[
+                            root as u32,
+                            (root >> 32) as u32,
+                            selector,
+                            max_steps,
+                            (out.offset / 4) as u32,
+                            (table.words.len() / 8) as u32,
+                        ],
+                        None,
+                        1,
+                        include_bytes!("../shaders/residency.comp.spv"),
+                    )?;
+                    // SAFETY: the single invocation initializes all guard words before readback.
+                    unsafe {
+                        self.gpu.barrier(
+                            cmd,
+                            (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_WRITE),
+                            (Stage::COPY, Flags::TRANSFER_READ),
+                        )
+                    };
+                    copy(&mut self.gpu, cmd, checked, 0, error_readback, 0, 20);
+                    guards.push((error_readback, true));
+                }
                 Operation::Fill { target, value } => {
                     let t = plan.slices[target];
                     // SAFETY: checked nonempty four-byte aligned range in an
@@ -280,7 +368,7 @@ impl Vulkan {
         binding: usize,
         cmd: vk::CommandBuffer,
         mode: (bool, u32),
-        guards: &mut Vec<Buffer>,
+        guards: &mut Vec<(Buffer, bool)>,
     ) -> Result<Buffer, Error> {
         let (draw, limit) = mode;
         let s = plan.slices[binding];
@@ -318,7 +406,7 @@ impl Vulkan {
             )
         };
         copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20);
-        guards.push(readback);
+        guards.push((readback, false));
         Ok(checked)
     }
 }
@@ -360,10 +448,21 @@ impl Driver for Vulkan {
     }
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
         self.check()?;
-        for &guard in &batch.guards {
+        for &(guard, residency) in &batch.guards {
             // SAFETY: Core observed the batch's final ALL_COMMANDS signal; all
             // 20 bytes were initialized, copied and made available to HOST.
             let bytes = unsafe { self.gpu.download(guard) }?;
+            if residency {
+                match u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| Error::Invalid)?) {
+                    0 => {}
+                    1 => return Err(Error::InvalidGuestAddress),
+                    2 => return Err(Error::GuestPermission),
+                    3 => return Err(Error::GuestAlignment),
+                    4 => return Err(Error::TraversalLimit),
+                    6 => return Err(Error::NoHit),
+                    _ => return Err(Error::Invalid),
+                }
+            }
             if bytes[16..20] != [0; 4] {
                 return Err(Error::Invalid);
             }
@@ -445,6 +544,29 @@ fn compute(
     groups: u32,
     guard: bool,
 ) -> Result<(), Error> {
+    compute_shader(
+        gpu,
+        cmd,
+        buffers,
+        push,
+        indirect,
+        groups,
+        if guard {
+            include_bytes!("../shaders/guard.comp.spv")
+        } else {
+            include_bytes!("../shaders/schedule.comp.spv")
+        },
+    )
+}
+fn compute_shader(
+    gpu: &mut Gpu,
+    cmd: vk::CommandBuffer,
+    buffers: &[Buffer],
+    push: &[u32],
+    indirect: Option<Buffer>,
+    groups: u32,
+    shader_bytes: &[u8],
+) -> Result<(), Error> {
     let bindings: Vec<_> = buffers
         .iter()
         .enumerate()
@@ -457,7 +579,7 @@ fn compute(
         })
         .collect();
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-    // SAFETY: one or two mandatory storage-buffer bindings, live device.
+    // SAFETY: at most four mandatory storage-buffer bindings, live device.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }
         .map_err(crate::Error::from)?;
     // SAFETY: new uniquely owned child.
@@ -470,7 +592,7 @@ fn compute(
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&layouts)
         .push_constant_ranges(&ranges);
-    // SAFETY: owned live layout, nonempty <=12-byte aligned push range.
+    // SAFETY: owned live layout, nonempty <=24-byte aligned push range.
     let layout =
         unsafe { gpu.device().create_pipeline_layout(&info, None) }.map_err(crate::Error::from)?;
     // SAFETY: new child, all parents are owned.
@@ -518,17 +640,8 @@ fn compute(
     unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
     checkpoint()?;
     // SAFETY: authored SPIR-V built for Vulkan 1.3 with basic Shader capability;
-    // the two known layouts and push ranges above match the chosen shader.
-    let shader = unsafe {
-        crate::check::shader(
-            gpu,
-            if guard {
-                include_bytes!("../shaders/guard.comp.spv")
-            } else {
-                include_bytes!("../shaders/schedule.comp.spv")
-            },
-        )
-    }?;
+    // the known layouts and push ranges above match the chosen shader.
+    let shader = unsafe { crate::check::shader(gpu, shader_bytes) }?;
     let infos = [vk::ComputePipelineCreateInfo::default()
         .layout(layout)
         .stage(
@@ -621,6 +734,7 @@ mod tests {
     fn every_prepare_failure_destroys_partial_resources_before_success() {
         use crate::schedule::{Dependency, Slice};
         let plan = Plan {
+            table: None,
             inputs: vec![vec![0; 64]],
             slices: vec![Slice {
                 group: 0,

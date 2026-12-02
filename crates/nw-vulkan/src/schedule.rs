@@ -16,6 +16,11 @@ static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    InvalidGuestAddress,
+    GuestPermission,
+    GuestAlignment,
+    TraversalLimit,
+    NoHit,
     Memory(nw_memory::Error),
     Vulkan(crate::Error),
     Capacity,
@@ -55,6 +60,13 @@ pub struct Binding {
 /// not accepted by this API. Every index names a binding in the same submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    /// Authored first-access consumer; only admitted by submit_first_access.
+    Walk {
+        root: u64,
+        selector: u32,
+        max_steps: u32,
+        output: usize,
+    },
     Fill {
         target: usize,
         value: u32,
@@ -122,6 +134,7 @@ pub(crate) struct Slice {
     pub write: bool,
 }
 pub(crate) struct Plan {
+    pub table: Option<crate::residency::AddressTable>,
     pub inputs: Vec<Vec<u8>>,
     pub slices: Vec<Slice>,
     pub operations: Vec<Operation>,
@@ -133,11 +146,13 @@ struct Part {
     len: usize,
 }
 struct Ownership {
+    table_lease: Option<nw_memory::MappingSnapshot>,
     publications: Vec<Publication>,
     parts: Vec<Vec<Part>>,
     _leases: Vec<CpuLease>,
 }
 struct Submitted {
+    _table_lease: Option<nw_memory::MappingSnapshot>,
     completions: Vec<Completion>,
     settled: usize,
     parts: Vec<Vec<Part>>,
@@ -159,6 +174,7 @@ impl Ownership {
             }
         }
         Ok(Submitted {
+            _table_lease: self.table_lease,
             completions,
             settled: 0,
             parts: self.parts,
@@ -206,6 +222,7 @@ impl Submitted {
 
 fn accesses(op: Operation) -> Vec<(usize, Access)> {
     match op {
+        Operation::Walk { output, .. } => vec![(output, Access::ComputeReadWrite)],
         Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
         Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
         Operation::Transform { words } => vec![(words, Access::ComputeReadWrite)],
@@ -327,6 +344,7 @@ fn prepare(
             .push((i, lease, offset, version));
     }
     let mut plan = Plan {
+        table: None,
         inputs: Vec::new(),
         slices: vec![
             Slice {
@@ -341,6 +359,7 @@ fn prepare(
         barriers: Vec::new(),
     };
     let mut ownership = Ownership {
+        table_lease: None,
         publications: Vec::new(),
         parts: Vec::new(),
         _leases: Vec::new(),
@@ -406,6 +425,13 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
     for &op in &plan.operations {
         let slice = |i| plan.slices.get(i).copied().ok_or(Error::Invalid);
         match op {
+            Operation::Walk {
+                max_steps, output, ..
+            } => {
+                if max_steps == 0 || max_steps > 1024 || slice(output)?.len != 8 {
+                    return Err(Error::Invalid);
+                }
+            }
             Operation::Fill { target, .. } => {
                 slice(target)?;
             }
@@ -548,6 +574,23 @@ impl<D: Driver> Core<D> {
         bindings: &[Binding],
         operations: &[Operation],
     ) -> Result<Token, Error> {
+        self.submit_with_snapshot(bindings, operations, None)
+    }
+    pub(crate) fn submit_with_snapshot(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+        snapshot: Option<nw_memory::MappingSnapshot>,
+    ) -> Result<Token, Error> {
+        let walks = operations
+            .iter()
+            .filter(|o| matches!(o, Operation::Walk { .. }))
+            .count();
+        if (snapshot.is_some() && (walks != 1 || operations.len() != 1))
+            || (snapshot.is_none() && walks != 0)
+        {
+            return Err(Error::Invalid);
+        }
         if let Some(e) = self.failure {
             return Err(e);
         }
@@ -562,7 +605,12 @@ impl<D: Driver> Core<D> {
             return Err(Error::Capacity);
         }
         let available = self.budget.saturating_sub(self.stats.live_bytes);
-        let (plan, ownership, bytes) = prepare(&self.memory, bindings, operations, available / 5)?;
+        let (mut plan, mut ownership, bytes) =
+            prepare(&self.memory, bindings, operations, available / 5)?;
+        if let Some(snapshot) = snapshot {
+            plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan)?);
+            ownership.table_lease = Some(snapshot);
+        }
         // Three device representations plus CPU snapshot and CPU readback. This
         // is logical accounting, not an assertion of measured OS/VRAM residency.
         let extra: usize = operations
@@ -572,6 +620,9 @@ impl<D: Driver> Core<D> {
                     64 * 64 * 4 + if arguments.is_some() { 40 } else { 0 }
                 }
                 Operation::DispatchIndirect { .. } => 40,
+                Operation::Walk { .. } => {
+                    bytes + plan.table.as_ref().map_or(0, |t| t.encoded().len() * 2) + 40
+                }
                 _ => 0,
             })
             .sum();
@@ -728,6 +779,21 @@ pub struct Scheduler {
     core: Core<crate::schedule_driver::Vulkan>,
 }
 impl Scheduler {
+    pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
+        self.core.driver.allocation_usage()
+    }
+    /// Conservatively materializes all readable mapped bytes for GPU pointer loads.
+    pub fn submit_first_access(
+        &mut self,
+        required: &[ByteRange],
+        walk: crate::residency::Walk,
+        output: Binding,
+    ) -> Result<Token, Error> {
+        let (snapshot, bindings, operation) =
+            crate::residency::admit(&self.core.memory, required, walk, output)?;
+        self.core
+            .submit_with_snapshot(&bindings, &[operation], Some(snapshot))
+    }
     /// Batched Vulkan objects, excluding the persistent device/pool/timeline.
     pub fn retained_device_objects(&self) -> usize {
         self.core.driver.retained_objects()
