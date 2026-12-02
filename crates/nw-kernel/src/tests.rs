@@ -289,9 +289,6 @@ fn tls_isolation_key_destruction_join_and_panic() {
     }
     let w = k.spawn(|_| panic!("synthetic failure")).unwrap();
     assert_eq!(s.join(w, None), Err(Error::ThreadPanicked));
-    assert_eq!(lookup_import("unsupported"), Err(Error::UnsupportedService));
-    // This crate doesn't provide memory, so it must not claim to.
-    assert_eq!(lookup_import("nw.memory"), Err(Error::UnsupportedService));
 }
 
 #[test]

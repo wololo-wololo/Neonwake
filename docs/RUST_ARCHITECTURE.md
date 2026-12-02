@@ -85,7 +85,7 @@ Introduce modules when they have real work and tests; do not pre-create empty cr
 | Planned boundary | Owns | Must not own |
 | --- | --- | --- |
 | `nw-host` | OS mappings, executable memory, fault/trampoline boundary, platform handles | Guest semantics hidden in OS wrappers |
-| `nw-memory` | Guest VA mappings, canonical backing identity, byte-range generations, CPU/GPU publication | Vulkan device/queue handles |
+| `nw-memory` | Guest VA mappings, canonical backing identity, per-backing content versions, CPU/GPU publication | Vulkan device/queue handles |
 | `nw-loader` / `nw-runtime` | Checked image loading, relocations/imports, guest ABI, threads/TLS, kernel services, I/O | Graphics caches or host shader compilation |
 | `nw-gpu` | PM4/queue decoding, registers, ordered GPU operations and dependency declarations | Host-pointer serialization |
 | `nw-shader` | ISA decode, guest semantic IR, lowering, SPIR-V, capability requirements | Runtime memory mutation during compilation |
