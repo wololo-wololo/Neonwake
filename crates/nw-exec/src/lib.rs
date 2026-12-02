@@ -2,6 +2,7 @@
 //! See docs/EXECUTION_BOUNDARY.md for the supported instruction and ABI contract.
 mod audit;
 pub mod fixture;
+pub mod init;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
