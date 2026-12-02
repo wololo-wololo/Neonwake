@@ -174,6 +174,14 @@ does not cover them. They run the full command logic and each probe. To run them
 cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
 ```
 
+These include the guest compute tests, which run lowered guest programs on each
+device. Validating the lowered modules needs `spirv-val` on `PATH` or in the Vulkan
+SDK, and is also ignored by default:
+
+```powershell
+cargo test -p nw-shader --locked --test spirv -- --include-ignored
+```
+
 Compiled shaders are committed next to their GLSL source, so building does not need
 shader tools. After editing a shader, rebuild and validate it, then commit both files.
 The current ones were built with `glslc` from Vulkan SDK 1.4.363.0 (shaderc v2026.4).

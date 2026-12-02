@@ -5,7 +5,7 @@ use std::io::Cursor;
 
 use ash::vk;
 
-use crate::gpu::{Buffer, Gpu, Object};
+use crate::gpu::{Buffer, Features, Gpu, Object};
 use crate::{Context, Error, Profile, profiles};
 
 const WORDS: u32 = 16 << 10;
@@ -22,7 +22,7 @@ const COLOR_WRITE: Access = (
     Stage::COLOR_ATTACHMENT_OUTPUT,
     AccessFlags::COLOR_ATTACHMENT_WRITE,
 );
-const SHADER_WRITE: Access = (Stage::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_WRITE);
+pub(crate) const SHADER_WRITE: Access = (Stage::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_WRITE);
 
 use vk::AccessFlags2 as AccessFlags;
 use vk::BufferUsageFlags as Usage;
@@ -182,7 +182,7 @@ pub(crate) fn single(
 /// # Safety
 ///
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 and only
-/// uses capabilities that every Vulkan device supports.
+/// uses capabilities that `gpu`'s device supports with the features enabled on it.
 ///
 /// If this succeeds, the module is live until `gpu` is dropped.
 pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
@@ -239,11 +239,17 @@ pub(crate) struct ComputePipeline {
 /// # Safety
 ///
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 that only
-/// uses capabilities that every Vulkan device supports, with a compute entry
-/// point `main` whose workgroup is within the minimum limits. Its resources
-/// must be exactly `bindings` (1 to 4) storage buffers at set 0, bindings
-/// `0..bindings`, and push constants of at most `push` bytes, a multiple of 4
-/// no larger than 128, or none if `push` is 0.
+/// uses capabilities that `gpu`'s device supports with the features enabled on
+/// it, with a compute entry point `main` whose workgroup is within the device's
+/// limits. Its resources must be exactly `bindings` storage buffers at set 0,
+/// bindings `0..bindings`, at least 1 and at most the device's
+/// `maxPerStageDescriptorStorageBuffers` (always at least 4), and push
+/// constants of at most `push` bytes, a multiple of 4 no larger than 128, or
+/// none if `push` is 0. If `subgroup` is set, `gpu` enabled
+/// `subgroupSizeControl`, the device's `requiredSubgroupSizeStages` include
+/// compute, and the size is a power of two between its minimum and maximum
+/// subgroup sizes, with a workgroup of at most
+/// `maxComputeWorkgroupSubgroups` subgroups of that size.
 ///
 /// If this succeeds, every object is live until `gpu` is dropped.
 pub(crate) unsafe fn compute_pipeline(
@@ -251,6 +257,7 @@ pub(crate) unsafe fn compute_pipeline(
     code: &[u8],
     bindings: u32,
     push: u32,
+    subgroup: Option<u32>,
 ) -> Result<ComputePipeline, Error> {
     let kind = vk::DescriptorType::STORAGE_BUFFER;
     let list: Vec<_> = (0..bindings)
@@ -264,8 +271,8 @@ pub(crate) unsafe fn compute_pipeline(
         .collect();
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
-    // bindings. At most four storage buffers with distinct numbers are always
-    // within limits: `maxPerStageDescriptorStorageBuffers` is at least 4.
+    // bindings: distinct numbers, within `maxPerStageDescriptorStorageBuffers`
+    // by the precondition.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
@@ -278,18 +285,24 @@ pub(crate) unsafe fn compute_pipeline(
     let layout = unsafe { pipeline_layout(gpu, &[set_layout], ranges) }?;
     // SAFETY: this function's precondition on `code` includes that of `shader`.
     let module = unsafe { shader(gpu, code) }?;
+    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(subgroup.unwrap_or(0));
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    if subgroup.is_some() {
+        stage = stage.push_next(&mut required);
+    }
     let infos = [vk::ComputePipelineCreateInfo::default()
         .layout(layout)
-        .stage(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main"),
-        )];
+        .stage(stage)];
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
     // entry point, a layout that matches the shader, and a workgroup within
     // limits. The precondition gives the entry point, workgroup and resources,
-    // which match the set and push layouts created above.
+    // which match the set and push layouts created above. A required subgroup
+    // size needs the feature, stage support and range the precondition gives;
+    // `required` outlives the call.
     let pipeline = single(unsafe {
         gpu.device()
             .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
@@ -438,8 +451,15 @@ unsafe fn record_compute(
     // SAFETY: `sentinel.comp` was compiled for Vulkan 1.3, passed `spirv-val`,
     // only uses the basic `Shader` capability, and declares `main` with 64
     // invocations, one storage buffer at set 0, binding 0, and no push constants.
-    let pipeline =
-        unsafe { compute_pipeline(gpu, include_bytes!("../shaders/sentinel.comp.spv"), 1, 0) }?;
+    let pipeline = unsafe {
+        compute_pipeline(
+            gpu,
+            include_bytes!("../shaders/sentinel.comp.spv"),
+            1,
+            0,
+            None,
+        )
+    }?;
     // SAFETY: the preconditions give `commands`, `words` and the earlier
     // commands. `pipeline` came from `gpu`, with one binding and no push
     // constants. `WORDS * 4` bytes is within the range limit, and 256 groups of
@@ -875,7 +895,7 @@ unsafe fn run(
 ) -> Result<Vec<u8>, Error> {
     let messages = context.messages();
     // SAFETY: this function's preconditions include those of `Gpu::new`.
-    let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
     // SAFETY: expected output is never empty, so `size` is not zero, and the
     // usage is one transfer flag.
     let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;

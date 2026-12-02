@@ -23,6 +23,7 @@ pub mod opcode;
 pub mod opt;
 pub mod program;
 pub mod resources;
+pub mod spirv;
 pub mod ssa;
 mod stack;
 pub mod testing;

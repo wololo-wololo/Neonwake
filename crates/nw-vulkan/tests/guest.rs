@@ -1,0 +1,433 @@
+//! Guest compute programs lowered to SPIR-V and run on each Vulkan device,
+//! compared with expected values computed without the compiler.
+
+use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use nw_shader::{
+    decode_blob,
+    memory::{self, Snapshot},
+    resources::{ShaderResourcePlan, ShaderStage},
+    spirv::{self, Module, status},
+    ssa::{Function, Op},
+    testing::{
+        ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor, int_programs,
+    },
+};
+use nw_vulkan::{
+    Error,
+    guest::{GuestBuffer, GuestRun, run_compute},
+};
+
+const LANES: usize = int_programs::LANES;
+
+struct Lowered {
+    module: Module,
+    user_data: Vec<u32>,
+    /// V# base of each buffer binding, from the canonical-memory boundary.
+    bases: Vec<u64>,
+}
+
+fn lower(code: &[u32], wave: u32, local: [u32; 3]) -> Lowered {
+    lower_run(
+        &IoTest::with_wave(code, wave, wave, LANES).run,
+        local,
+        |_| {},
+    )
+}
+
+/// Lowers `run` after `edit` changes its compiled function.
+fn lower_run(run: &ComputeRun, local: [u32; 3], edit: impl FnOnce(&mut Function)) -> Lowered {
+    let wave = run.wave_size;
+    let mut function = run.compile(true).unwrap();
+    edit(&mut function);
+    let bytes: Vec<u8> = run.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = decode_blob(&bytes, run.code_address).unwrap();
+    let user_data = run.user_data.clone();
+    let plan = ShaderResourcePlan::extract(
+        program,
+        ShaderStage::Compute,
+        0,
+        0,
+        user_data.len() as u32,
+        None,
+        wave,
+    )
+    .unwrap();
+    let module = spirv::emit_compute(&function, &plan, local).unwrap();
+    // These descriptors come from user data, so no guest memory is read, but
+    // the boundary still needs a snapshot to read from.
+    let mem = Memory::new(4096);
+    let backing = mem.allocate(4096).unwrap();
+    let range = ByteRange::new(GuestVa(0x1000), 4096).unwrap();
+    let mapping = mem.map(range, backing, 0, Protection::Read).unwrap();
+    let snapshot = Snapshot::capture(&mem, mapping, range).unwrap();
+    let (resources, _) = memory::materialize(&plan, &user_data, &snapshot).unwrap();
+    let bases = resources
+        .buffers
+        .iter()
+        .map(|v| {
+            let v = v.as_slice();
+            u64::from(v[0]) | (u64::from(v[1] & 0xFFFF) << 32)
+        })
+        .collect();
+    Lowered {
+        module,
+        user_data,
+        bases,
+    }
+}
+
+/// The input and output bindings, filled as the interpreter tests fill them.
+fn buffers(lowered: &Lowered, input: &[u32], words: usize) -> Vec<GuestBuffer> {
+    lowered
+        .bases
+        .iter()
+        .map(|&base| GuestBuffer {
+            base,
+            words: match base {
+                INPUT_BASE => input.to_vec(),
+                OUTPUT_BASE => vec![0xDEAD_BEEF; words],
+                other => panic!("unexpected buffer base {other:#x}"),
+            },
+        })
+        .collect()
+}
+
+fn output(lowered: &Lowered, run: &GuestRun) -> Vec<u32> {
+    let i = lowered
+        .bases
+        .iter()
+        .position(|&b| b == OUTPUT_BASE)
+        .unwrap();
+    run.buffers[i].clone()
+}
+
+fn devices() -> usize {
+    assert_eq!(nw_vulkan::check_devices().passed(), Some(true));
+    nw_vulkan::discover().unwrap().len()
+}
+
+/// Runs, or reports an explicit skip when the device cannot run the wave.
+fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
+    match run_compute(device, &lowered.module, &lowered.user_data, buffers, 1) {
+        Ok(run) => {
+            assert!(run.messages.is_empty(), "{:?}", run.messages);
+            Some(run)
+        }
+        Err(Error::UnsupportedWave) => None,
+        Err(error) => panic!("device {device}: {error:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn guest_programs_match_independent_expectations() {
+    // 64 invocations: one full wave64, or two wave32 waves.
+    let local = [LANES as u32, 1, 1];
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            for program in int_programs::all(wave) {
+                let lowered = lower(&program.code, wave, local);
+                let bound = buffers(&lowered, &program.input, LANES);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    eprintln!("device {device}: {} wave{wave} skipped", program.name);
+                    continue;
+                };
+                assert_eq!(run.status, 0, "{} wave{wave}", program.name);
+                assert_eq!(
+                    output(&lowered, &run),
+                    program.expected,
+                    "device {device}: {} wave{wave}",
+                    program.name
+                );
+                eprintln!(
+                    "device {device} {:?}: {} wave{wave} passed",
+                    run.profile.api, program.name
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran any guest program");
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn unsupported_runs_report_status_instead_of_results() {
+    let local = [LANES as u32, 1, 1];
+    for device in 0..devices() {
+        let program = int_programs::if_else(32);
+        let lowered = lower(&program.code, 32, local);
+
+        // The output binding is too small for the accesses the V# allows.
+        let mut short = buffers(&lowered, &program.input, LANES);
+        let out = lowered
+            .bases
+            .iter()
+            .position(|&b| b == OUTPUT_BASE)
+            .unwrap();
+        short[out].words.truncate(LANES / 2);
+        if let Some(run) = run(device, &lowered, &short) {
+            // Lanes inside the binding still store; the status is what marks
+            // the whole run as not the guest program's result.
+            assert_eq!(run.status, status::BINDING_RANGE);
+            assert_eq!(output(&lowered, &run), program.expected[..LANES / 2]);
+        }
+
+        // The host bound a buffer at a different base than the V# names.
+        let mut moved = buffers(&lowered, &program.input, LANES);
+        moved[out].base += 0x1000;
+        if let Some(run) = run(device, &lowered, &moved) {
+            assert_eq!(run.status, status::BINDING_BASE);
+            assert_eq!(output(&lowered, &run), vec![0xDEAD_BEEF; LANES]);
+        }
+
+        // readlane(v2, 5) in a wave of four launched lanes.
+        let program = int_programs::lane_mask(32);
+        let lowered = lower(&program.code, 32, [4, 1, 1]);
+        let bound = buffers(&lowered, &program.input, LANES);
+        if let Some(run) = run(device, &lowered, &bound) {
+            assert_eq!(run.status, status::ABSENT_LANE);
+        }
+
+        // readlane past a full wave, which the translator never emits. In
+        // wave64, lane 69 reads bit 69 & 31 = 5 of the launched mask's high
+        // word, which is set; in wave32 the high word is empty.
+        for (wave, lane) in [(32, 37), (64, 69)] {
+            let program = int_programs::lane_mask(wave);
+            let test = IoTest::with_wave(&program.code, wave, wave, LANES);
+            let lowered = lower_run(&test.run, [wave, 1, 1], |f| {
+                let read = f
+                    .values
+                    .iter()
+                    .position(|d| d.block.is_some() && d.op == Op::ReadLane);
+                let index = f.values[read.expect("lane_mask reads a lane")].args[1].0 as usize;
+                assert_eq!(f.values[index].op, Op::Const(5));
+                f.values[index].op = Op::Const(lane);
+            });
+            let bound = buffers(&lowered, &program.input, LANES);
+            if let Some(run) = run(device, &lowered, &bound) {
+                assert_eq!(run.status, status::ABSENT_LANE, "wave{wave} lane {lane}");
+            }
+        }
+
+        // A shift by a guest value, as no translated program has: lanes whose
+        // amount is 32 or more get a result the interpreter stops at.
+        let program = int_programs::int_ops(32);
+        let test = IoTest::with_wave(&program.code, 32, 32, LANES);
+        let lowered = lower_run(&test.run, local, |f| {
+            let shift = f
+                .values
+                .iter_mut()
+                .find(|d| d.block.is_some() && d.op == Op::LShr);
+            let shift = shift.expect("int_ops has a v_lshrrev_b32");
+            shift.args[1] = shift.args[0];
+        });
+        let bound = buffers(&lowered, &program.input, LANES);
+        if let Some(run) = run(device, &lowered, &bound) {
+            assert_eq!(run.status, status::UNDEFINED);
+        }
+
+        // A loop the program never leaves returns at the loop bound instead
+        // of running until the device is lost. Its store is dead code, so only
+        // the input is bound.
+        let mut code = int_programs::prologue();
+        code.push(branch(SOPP_BRANCH, -1));
+        code.extend(int_programs::store(2));
+        code.push(S_ENDPGM);
+        let lowered = lower(&code, 32, local);
+        let bound = buffers(&lowered, &program.input, LANES);
+        if let Some(run) = run(device, &lowered, &bound) {
+            assert_eq!(run.status, status::LOOP_LIMIT);
+        }
+    }
+}
+
+#[test]
+fn inputs_that_do_not_match_the_interface_are_rejected() {
+    let program = int_programs::if_else(32);
+    let lowered = lower(&program.code, 32, [LANES as u32, 1, 1]);
+    let bound = buffers(&lowered, &program.input, LANES);
+    let fail = |user: &[u32], buffers: &[GuestBuffer], groups| {
+        run_compute(0, &lowered.module, user, buffers, groups).unwrap_err()
+    };
+    assert_eq!(
+        fail(&lowered.user_data[..7], &bound, 1),
+        Error::GuestInterface
+    );
+    assert_eq!(
+        fail(&lowered.user_data, &bound[..1], 1),
+        Error::GuestInterface
+    );
+    let mut empty = bound.clone();
+    empty[0].words.clear();
+    assert_eq!(fail(&lowered.user_data, &empty, 1), Error::GuestInterface);
+    assert_eq!(fail(&lowered.user_data, &bound, 0), Error::GuestInterface);
+    assert_eq!(
+        fail(&lowered.user_data, &bound, 65536),
+        Error::GuestInterface
+    );
+}
+
+#[test]
+fn partially_overlapping_bindings_are_rejected() {
+    let program = int_programs::if_else(32);
+    let lowered = lower(&program.code, 32, [LANES as u32, 1, 1]);
+    let bound = buffers(&lowered, &program.input, LANES);
+    let fail = |buffers: &[GuestBuffer]| {
+        run_compute(0, &lowered.module, &lowered.user_data, buffers, 1).unwrap_err()
+    };
+    // Two host copies of one guest range would diverge after a store.
+    let mut overlapping = bound.clone();
+    overlapping[1].base = overlapping[0].base + 4;
+    assert_eq!(fail(&overlapping), Error::GuestInterface);
+    // The same range with different contents is not one guest memory either.
+    let mut same_range = bound.clone();
+    same_range[1].base = same_range[0].base;
+    same_range[1].words = vec![7; same_range[0].words.len()];
+    assert_eq!(fail(&same_range), Error::GuestInterface);
+}
+
+/// The load and store descriptors name the same guest buffer: the store must
+/// land in the one canonical copy both bindings read back.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn aliased_bindings_share_one_buffer() {
+    let program = int_programs::if_else(32);
+    let v = buffer_descriptor(INPUT_BASE, 4, LANES as u32, 0x1101_6FAC);
+    let user = [v, v].concat();
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let guest = ComputeRun::new(program.code.clone(), wave, wave, user.clone());
+            let reference = guest
+                .run_with(true, &|m| m.memory.write_words(INPUT_BASE, &program.input))
+                .unwrap()
+                .memory
+                .read_words(INPUT_BASE, LANES);
+            let lowered = lower_run(&guest, [wave, 1, 1], |_| {});
+            assert_eq!(lowered.bases, [INPUT_BASE, INPUT_BASE]);
+            let bound = buffers(&lowered, &program.input, LANES);
+            let Some(result) = run(device, &lowered, &bound) else {
+                eprintln!("device {device}: aliased wave{wave} skipped");
+                continue;
+            };
+            assert_eq!(result.status, 0, "wave{wave}");
+            assert_eq!(result.buffers[0], reference, "wave{wave}");
+            assert_eq!(result.buffers[1], reference, "wave{wave}");
+            assert_ne!(reference, program.input, "the program stored nothing");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran the aliased bindings");
+}
+
+/// Words of each binding in the buffer-mode matrix: enough for every byte the
+/// variants below allow.
+const MATRIX_WORDS: usize = 16384;
+/// DST_SEL and format bits of the raw descriptors in `nw_shader::testing`.
+const FORMAT: u32 = 0x0001_6FAC;
+
+/// buffer_load_dwordx4 v[4:7], v[1:2], s[0:3], s8 idxen offen offset:4, with
+/// index v1 = tid and byte offset v2 = 5 * tid, then buffer_store_dwordx4
+/// v[4:7], v[9:10], s[4:7], s9 idxen offen, with v9 = tid and
+/// v10 = 64 * tid + 1. Both offsets are unaligned. Lanes' loads overlap, but their stores
+/// never reach the same dword in any variant: SPIR-V leaves the order of two
+/// invocations' writes to one address in one instruction undefined.
+fn matrix_program() -> Vec<u32> {
+    let mut code = vec![
+        vop1(OP_V_MOV_B32, 1, vgpr(0)),
+        vop2(0x1A, 3, inline_u32(2), 0),   // v_lshlrev_b32 v3, 2, v0
+        vop2(0x25, 2, vgpr(3), 0),         // v_add_nc_u32 v2, v3, v0
+        vop1(OP_V_MOV_B32, 9, vgpr(0)),    // v_mov_b32 v9, v0
+        vop2(0x1A, 10, inline_u32(6), 0),  // v_lshlrev_b32 v10, 6, v0
+        vop2(0x25, 10, inline_u32(1), 10), // v_add_nc_u32 v10, 1, v10
+    ];
+    code.extend(mubuf(0x0E, 4, 1, 0, 8, 4, true, true, false));
+    code.extend(mubuf(0x1E, 4, 9, 1, 9, 0, true, true, false));
+    code.push(S_ENDPGM);
+    code
+}
+
+/// V# variants: name, stride, records, dword1 flags, dword3 flags.
+type Variant = (&'static str, u32, u32, u32, u32);
+const VARIANTS: [Variant; 8] = [
+    ("raw", 0, 150, 0, 3 << 28),
+    ("raw, soffset past records", 0, 3, 0, 3 << 28),
+    ("structured with offset", 12, 20, 0, 0),
+    ("structured", 16, 10, 0, 1 << 28),
+    ("records only", 0, 5, 0, 2 << 28),
+    ("records zero", 0, 0, 0, 2 << 28),
+    ("swizzled", 8, 200, 1 << 31, (3 << 28) | (1 << 21)),
+    ("add tid", 16, 40, 0, (1 << 28) | (1 << 23)),
+];
+
+fn descriptor(base: u64, (_, stride, records, word1, word3): Variant) -> [u32; 4] {
+    let mut v = buffer_descriptor(base, stride, records, FORMAT | word3);
+    v[1] |= word1;
+    v
+}
+
+/// The raw full-size descriptor on the side a variant is not applied to.
+fn whole(base: u64) -> [u32; 4] {
+    buffer_descriptor(base, 0, MATRIX_WORDS as u32 * 4, FORMAT | (3 << 28))
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn buffer_modes_match_the_interpreter() {
+    let input: Vec<u32> = (0..MATRIX_WORDS as u32).map(|i| 0x1000_0000 + i).collect();
+    let mut ran = 0;
+    for device in 0..devices() {
+        for variant in VARIANTS {
+            for on_store in [false, true] {
+                for wave in [32, 64] {
+                    let (load, store) = if on_store {
+                        (whole(INPUT_BASE), descriptor(OUTPUT_BASE, variant))
+                    } else {
+                        (descriptor(INPUT_BASE, variant), whole(OUTPUT_BASE))
+                    };
+                    let mut user = load.to_vec();
+                    user.extend(store);
+                    user.extend([4, 8]); // s8: load soffset, s9: store soffset
+                    // One full wave: the interpreter models a single wave.
+                    let guest = ComputeRun::new(matrix_program(), wave, wave, user);
+                    let reference = guest
+                        .run_with(true, &|m| {
+                            m.memory.write_words(INPUT_BASE, &input);
+                            m.memory
+                                .write_words(OUTPUT_BASE, &[0xDEAD_BEEF; MATRIX_WORDS]);
+                        })
+                        .unwrap()
+                        .memory
+                        .read_words(OUTPUT_BASE, MATRIX_WORDS);
+                    let lowered = lower_run(&guest, [wave, 1, 1], |_| {});
+                    let bound = buffers(&lowered, &input, MATRIX_WORDS);
+                    let side = if on_store { "store" } else { "load" };
+                    let name = format!("{} on {side}, wave{wave}", variant.0);
+                    let Some(result) = run(device, &lowered, &bound) else {
+                        eprintln!("device {device}: {name} skipped");
+                        continue;
+                    };
+                    assert_eq!(result.status, 0, "{name}");
+                    let got = output(&lowered, &result);
+                    if let Some(i) = (0..MATRIX_WORDS).find(|&i| got[i] != reference[i]) {
+                        panic!(
+                            "device {device}: {name}: word {i} is {:#x}, the interpreter's is {:#x}",
+                            got[i], reference[i]
+                        );
+                    }
+                    // The whole-range store always writes, so a load-side run
+                    // that changed nothing would test nothing. Store-side
+                    // variants may drop every store.
+                    assert!(
+                        on_store || reference.iter().any(|&w| w != 0xDEAD_BEEF),
+                        "{name} stored nothing"
+                    );
+                    ran += 1;
+                }
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the matrix");
+}

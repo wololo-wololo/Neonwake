@@ -24,7 +24,7 @@ remaining subsystem candidates. It also covers
 Paths above are relative to `crates/nw-shader`. Most of the
 pure library is kept because analyses, lowering and resource planning share
 internal models. Unused modules and passes were removed.
-SPIR-V emission is a different upstream subsystem and is not included here.
+SPIR-V lowering is Neonwake's own; see [below](#spir-v-lowering).
 
 ## Canonical memory boundary
 
@@ -107,6 +107,131 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+## SPIR-V lowering
+
+`spirv::emit_compute(function, plan, local_size)` (`src/spirv/`) lowers verified
+compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
+the SPIR-V specification. Neither the upstream `ps5gpu` emitter nor `rspirv` is used,
+so it adds no dependency and no imported code.
+
+**Supported:** scalar 32- and 64-bit integer and boolean arithmetic, comparisons,
+selects, phis, register windows (`Pick`), and building, splitting and bitcasting
+vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
+compute system values; and raw buffer loads and stores of 1 to 4 dwords. Everything
+else returns `Error::Unsupported` and is never lowered approximately. This includes
+floats (float controls are not validated on a device yet), vector arithmetic (the
+interpreter computes only its first component), 16-bit integers, sub-dword and
+formatted buffer accesses, scalar loads, LDS, images, atomics and barriers.
+Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
+only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
+
+**Waves.** Each invocation runs one guest lane, so the host subgroup must be the
+guest wave. The pipeline requires a subgroup size equal to the wave size
+(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
+and subgroup numbers with the local invocation index. Host waves that don't match
+the guest layout set a status bit, as does a lane read from a lane the host didn't
+launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
+(`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
+run its merge together, as in the interpreter, and a later lane operation sees the
+whole wave. Lane reads use subgroup shuffles, including when a guest register
+selects the lane, and declare the shuffle capability. This avoids requiring
+`subgroupBroadcastDynamicId`, which the runner does not enable. The checked
+lane-id builtin is always a scalar u32; other result types are rejected before
+creating a module.
+
+**Undefined results and loops.** A lane that computes a division by zero (the
+divisor is replaced by one), a shift by at least the width or a bit field past 32
+bits sets `UNDEFINED`, and so does reaching an unreachable block, where the
+invocation returns. The interpreter stops at each of these. It also stops at some
+cases the shader does not flag: such an operation in an arm that only other lanes
+took (it computes pure arms for every lane, and the lane discards the value),
+non-uniform lane-read indices, and its own step limit. Undefined SSA values read as
+zero, as in the interpreter. Each invocation may start `spirv::MAX_LOOP_ITERATIONS`
+(2^20) loop iterations in total; at the next one it sets `LOOP_LIMIT` and returns.
+This bounds the run time of guest loops but does not make it short: a large loop
+body in many workgroups can still exceed the driver's timeout. Loop headers that end
+in a conditional branch, which the translator never builds, are rejected with
+`Error::Unstructured`.
+
+**Resources.** Set 0 holds storage buffers of 32-bit words:
+
+| Binding | Contents |
+| --- | --- |
+| 0 | Status word, then the user-data words, then the base (low, high) the host bound for each buffer |
+| 1 + i | Plan buffer `i`, word `k` being bytes `4k..4k+4` after its V# base |
+
+Each buffer access uses the dense binding that the resource plan gives its pc;
+anything else returns `Error::Unplanned`. Range checks use the descriptor the
+program computes at run time, with the same rules as `interp::buffer`: the four
+OOB_SELECT modes, swizzling, ADD_TID and the dropped low bits of dword accesses.
+The shader also checks that the bound base equals the V# base, and that each
+in-range access is inside the bound buffer. Instead of skipping such an access, it
+sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
+program, and its results must not be used.
+
+`emit_compute` first runs `ssa::verify` and checks each operation's operand types,
+including buffer accesses, so a function built or edited outside the translator is
+rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
+SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+
+`guest::run_compute` binds guest memory: bindings with the same base, length and
+words share one host buffer, so a store through one is seen through the other, and
+any other overlap between bindings is rejected with `Error::GuestInterface`.
+
+**Limits.**
+
+- Within one instruction, SPIR-V doesn't define the order of different lanes'
+  stores to the same dword, while the interpreter stores in lane order.
+- Buffers are declared `Aliased` but not `Coherent`. Communication between
+  invocations through buffers during one dispatch is not claimed.
+- A loop header that holds a store and ends in a conditional branch is rejected
+  with `Error::Unstructured`.
+- No test triggers `WAVE_LAYOUT`: a device that honours the required subgroup size
+  never sets it.
+- Only the check harness in `nw-vulkan` (`guest::run_compute`) runs modules. It
+  copies buffers from host vectors. Binding canonical guest memory through the
+  scheduler is later work.
+
+**Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
+constant number of instructions per buffer dword, lane read and return. A register
+window costs O(w) selects for w registers. In a release build, chains of 1,000,
+2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
+in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
+(`Error::TooLarge`). `module_size_grows_linearly_with_the_program`
+checks the word counts.
+
+**Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
+types without the interpreter's meaning) and growth. Its
+ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
+`nw-vulkan/tests/guest.rs` has these ignored GPU tests:
+
+- Eight integer fixtures (`testing::int_programs`) over 64 invocations: one full
+  wave64, or two wave32 waves, compared with expected values computed per wave
+  without the compiler. The interpreter, which models one wave, checks the same
+  expectations for one full wave of each size. `int-ops` covers most
+  integer operations, including high multiplies, find-bit, bit fields, carries, a
+  shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
+  merge with a phi, and `nested-break` breaks from an arm of an inner loop.
+- A buffer-mode matrix: eight V# variants, each on the load and the store side,
+  over one full wave of each size, compared word for word with the interpreter.
+- Aliased bindings: the load and store V#s name one guest buffer; both bindings
+  read back the interpreter's result. Partially overlapping bindings are rejected.
+- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`
+  (a lane outside the launched lanes, and a lane past a full wave),
+  `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
+  `LOOP_LIMIT` (an endless guest loop).
+
+```powershell
+cargo test -p nw-shader --locked --test spirv -- --include-ignored
+cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-threads=1
+```
+
+A device that can't require the wave size for compute, or lacks maximal
+reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
+on a device needs one whose subgroup size range includes 64. `neonwake
+vulkan-info` reports each device's `required_size_stage_bits`.
+
 ## Tests and limits
 
 `tests/canonical_memory.rs` tests alias invalidation, immutable captured bytes,
@@ -123,12 +248,12 @@ optimization. The imported MODE-register tests were removed, and need to be rewr
 `tests/limits.rs` tests the limits above. Optimized and unoptimized results are compared, and selected tests
 also compare independent expected values or a direct control-flow oracle.
 
-No device objects, SPIR-V, Vulkan dispatch, texture upload, runtime RT structures,
-console equivalence or target-title performance are established.
+Texture upload, runtime RT structures, console equivalence and target-title
+performance are not established. Guest compute runs on a device only through the
+check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next integration: adapt `ps5gpu`'s SPIR-V emission against Neonwake's binding,
-publication and capability contracts, run `spirv-val`, then compare device readback
-with independent synthetic expectations. Validate float controls and wave behavior
-on each supported device profile before claiming fidelity.
+Next: LDS, scalar buffer loads, float operations with float controls validated on
+each supported device profile, a guest vertex and fragment pair, and binding guest
+memory through the scheduler.

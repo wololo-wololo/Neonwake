@@ -4,6 +4,7 @@
 
 mod check;
 mod gpu;
+pub mod guest;
 mod messages;
 #[cfg(windows)]
 mod present;
@@ -62,6 +63,12 @@ pub enum Error {
     UnsupportedSurface,
     /// Explicit presentation-fence capability is absent.
     UnsupportedPresentation,
+    /// The device cannot run the guest wave: its compute subgroups cannot be
+    /// required to have the wave's size, or lack an operation or feature the
+    /// module uses.
+    UnsupportedWave,
+    /// Guest inputs do not match the module's interface.
+    GuestInterface,
     Vulkan(vk::Result),
 }
 
@@ -95,6 +102,11 @@ pub struct Details {
     /// Raw `VkShaderStageFlags` and `VkSubgroupFeatureFlags` bits.
     pub subgroup_stages: u32,
     pub subgroup_operations: u32,
+    /// Raw `VkShaderStageFlags` bits of the stages that can require a subgroup
+    /// size.
+    pub required_subgroup_stages: u32,
+    /// Most subgroups one compute workgroup can have.
+    pub max_workgroup_subgroups: u32,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared_memory: u32,
     pub min_storage_buffer_alignment: u64,
@@ -335,19 +347,33 @@ impl Context {
         device: vk::PhysicalDevice,
         limits: &vk::PhysicalDeviceLimits,
     ) -> Details {
+        // SAFETY: `device` belongs to this live instance.
+        let extensions = unsafe { self.instance.enumerate_device_extension_properties(device) };
+        let has_reconvergence = extensions.is_ok_and(|list| {
+            list.iter().any(|e| {
+                e.extension_name_as_c_str() == Ok(ash::khr::shader_maximal_reconvergence::NAME)
+            })
+        });
+        let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features12)
             .push_next(&mut features13);
+        if has_reconvergence {
+            features = features.push_next(&mut reconvergence);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
-        // available. The chain holds two distinct, correctly typed structures
-        // that are exclusively borrowed for the call.
+        // available. The chain holds distinct, correctly typed structures that
+        // are exclusively borrowed for the call. The reconvergence structure is
+        // chained only when the device has its extension.
         unsafe {
             self.instance
                 .get_physical_device_features2(device, &mut features)
         };
         let int64 = features.features.shader_int64;
+        let reconverges =
+            has_reconvergence && reconvergence.shader_maximal_reconvergence == vk::TRUE;
 
         let mut properties11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -382,6 +408,7 @@ impl Context {
                 "subgroupSizeControl",
                 features13.subgroup_size_control == vk::TRUE,
             ),
+            ("shaderMaximalReconvergence", reconverges),
             (
                 "runtimeDescriptorArray",
                 features12.runtime_descriptor_array == vk::TRUE,
@@ -408,6 +435,8 @@ impl Context {
             max_subgroup_size: properties13.max_subgroup_size,
             subgroup_stages: properties11.subgroup_supported_stages.as_raw(),
             subgroup_operations: properties11.subgroup_supported_operations.as_raw(),
+            required_subgroup_stages: properties13.required_subgroup_size_stages.as_raw(),
+            max_workgroup_subgroups: properties13.max_compute_workgroup_subgroups,
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_compute_shared_memory: limits.max_compute_shared_memory_size,
             min_storage_buffer_alignment: limits.min_storage_buffer_offset_alignment,
@@ -465,6 +494,8 @@ mod tests {
                 max_subgroup_size: 0,
                 subgroup_stages: 0,
                 subgroup_operations: 0,
+                required_subgroup_stages: 0,
+                max_workgroup_subgroups: 0,
                 max_storage_buffer_range: 0,
                 max_compute_shared_memory: 0,
                 min_storage_buffer_alignment: 0,
