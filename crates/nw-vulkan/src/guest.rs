@@ -261,6 +261,9 @@ fn check_support(
     // Each factor is a u32, so the product fits in a u64.
     let invocations = u64::from(x) * u64::from(y) * u64::from(z);
     let subgroups = invocations.div_ceil(u64::from(wave));
+    let descriptors = FIRST_BUFFER_BINDING
+        .checked_add(interface.buffers)
+        .ok_or(Error::UnsupportedDevice)?;
     let fits = invocations <= u64::from(limits.max_compute_work_group_invocations)
         && subgroups <= u64::from(details.max_workgroup_subgroups)
         && interface.lds_bytes <= limits.max_compute_shared_memory_size
@@ -273,8 +276,9 @@ fn check_support(
             .iter()
             .zip(limits.max_compute_work_group_size)
             .all(|(&d, max)| d <= max)
-        && FIRST_BUFFER_BINDING + interface.buffers
-            <= limits.max_per_stage_descriptor_storage_buffers;
+        && descriptors <= limits.max_per_stage_descriptor_storage_buffers
+        && descriptors <= limits.max_descriptor_set_storage_buffers
+        && descriptors <= limits.max_per_stage_resources;
     if !fits {
         return Err(Error::UnsupportedDevice);
     }
@@ -398,6 +402,66 @@ unsafe fn run(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn descriptor_admission_checks_every_limit_including_control() {
+        let mut profile = crate::tests::profile(Some(Vec::new()));
+        let details = profile.details.as_mut().unwrap();
+        let compute = vk::ShaderStageFlags::COMPUTE.as_raw();
+        details.features = vec![
+            ("subgroupSizeControl", true),
+            ("shaderMaximalReconvergence", true),
+        ];
+        details.min_subgroup_size = 32;
+        details.max_subgroup_size = 32;
+        details.required_subgroup_stages = compute;
+        details.subgroup_stages = compute;
+        details.subgroup_operations =
+            (vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT).as_raw();
+        details.max_workgroup_subgroups = 4;
+        let mut interface = Interface {
+            wave_size: 32,
+            local_size: [32, 1, 1],
+            user_data_words: 0,
+            buffers: 0,
+            int64: false,
+            shuffle: false,
+            float32: false,
+            denorm_preserve32: false,
+            table_words: 0,
+            lds_bytes: 0,
+        };
+        for count in [4, 25, 129] {
+            interface.buffers = count - FIRST_BUFFER_BINDING;
+            let limits = vk::PhysicalDeviceLimits {
+                max_compute_work_group_invocations: 128,
+                max_compute_work_group_size: [128, 128, 64],
+                max_per_stage_descriptor_storage_buffers: count,
+                max_descriptor_set_storage_buffers: count,
+                max_per_stage_resources: count,
+                ..Default::default()
+            };
+            assert_eq!(check_support(&profile, &limits, &interface), Ok(()));
+            for dimension in 0..3 {
+                let mut restricted = limits;
+                match dimension {
+                    0 => restricted.max_per_stage_descriptor_storage_buffers -= 1,
+                    1 => restricted.max_descriptor_set_storage_buffers -= 1,
+                    _ => restricted.max_per_stage_resources -= 1,
+                }
+                assert_eq!(
+                    check_support(&profile, &restricted, &interface),
+                    Err(Error::UnsupportedDevice),
+                    "descriptor count {count}, limited dimension {dimension}"
+                );
+            }
+        }
+        interface.buffers = u32::MAX;
+        assert_eq!(
+            check_support(&profile, &vk::PhysicalDeviceLimits::default(), &interface),
+            Err(Error::UnsupportedDevice)
+        );
+    }
 
     thread_local! {
         static CONTENT_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };

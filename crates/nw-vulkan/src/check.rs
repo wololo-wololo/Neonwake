@@ -204,10 +204,11 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 /// # Safety
 ///
 /// The caller must provide at most one live set layout owned by this device,
-/// containing at most four COMPUTE storage-buffer bindings and no other types.
+/// containing only COMPUTE storage-buffer bindings, whose descriptor count fits
+/// both `maxPerStageDescriptorStorageBuffers` and `maxDescriptorSetStorageBuffers`.
 /// Push ranges must be empty or one zero-offset COMPUTE range whose nonzero
-/// size is a multiple of four and at most 128 bytes. These fixed shapes fit
-/// mandatory per-stage/set descriptor and push-constant limits.
+/// size is a multiple of four and at most 128 bytes. The one-set shape and
+/// push range fit mandatory set-count and push-constant limits.
 ///
 /// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 unsafe fn pipeline_layout(
@@ -221,7 +222,8 @@ unsafe fn pipeline_layout(
     // SAFETY: `vkCreatePipelineLayout` needs a live device, live set layouts
     // and push ranges within `maxPushConstantsSize`, which is at least 128.
     // `Gpu::device` and the preconditions give these. Each caller passes at
-    // most one set and one range, which is always within limits.
+    // most one set and one range; the precondition bounds the descriptor count
+    // against both per-stage and aggregate set limits.
     let layout = unsafe { gpu.device().create_pipeline_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `layout` is new, and the precondition covers the set layouts.
@@ -249,7 +251,8 @@ pub(crate) struct ComputePipeline {
 /// it, with a compute entry point `main` whose workgroup is within the device's
 /// limits. Its resources must be exactly `bindings` storage buffers at set 0,
 /// bindings `0..bindings`, at least 1 and at most the device's
-/// `maxPerStageDescriptorStorageBuffers` (always at least 4), and push
+/// `maxPerStageDescriptorStorageBuffers`, `maxDescriptorSetStorageBuffers` and
+/// `maxPerStageResources` (each always at least 4), and push
 /// constants of at most `push` bytes, a multiple of 4 no larger than 128, or
 /// none if `push` is 0. If `subgroup` is set, `gpu` enabled
 /// `subgroupSizeControl`, the device's `requiredSubgroupSizeStages` include
@@ -286,8 +289,9 @@ pub(crate) unsafe fn compute_pipeline(
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push)];
     let ranges = if push == 0 { &[][..] } else { &ranges[..] };
-    // SAFETY: `gpu` owns the live `set_layout`, and the precondition bounds the
-    // only push range, which is non-empty when present.
+    // SAFETY: `gpu` owns the live `set_layout` containing only COMPUTE storage
+    // buffers. The precondition bounds its count against both per-stage and
+    // aggregate set limits, and bounds the only push range, non-empty if present.
     let layout = unsafe { pipeline_layout(gpu, &[set_layout], ranges) }?;
     // SAFETY: this function's precondition on `code` includes that of `shader`.
     let module = unsafe { shader(gpu, code) }?;
@@ -306,6 +310,7 @@ pub(crate) unsafe fn compute_pipeline(
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
     // entry point, a layout that matches the shader, and a workgroup within
     // limits. The precondition gives the entry point, workgroup and resources,
+    // including the total resource count within `maxPerStageResources`,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
     // `required` outlives the call.
