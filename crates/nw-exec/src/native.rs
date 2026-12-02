@@ -353,6 +353,12 @@ pub(crate) unsafe fn sentinels(address: usize, callback: u64, mode: u64) -> u64 
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// A process-wide, first-chance vectored exception handler for disposable
+/// worker processes only. While installed, an access violation, illegal
+/// instruction, integer divide by zero or stack overflow on any thread of the
+/// process, including faults in unrelated host code, terminates the whole
+/// process at once with exit code 0xE0170001 to 0xE0170004. No destructors run
+/// and nothing is flushed. Only one can be installed at a time.
 pub struct FaultHandler(*mut std::ffi::c_void);
 impl FaultHandler {
     /// Only for a disposable execution worker process. Fatal supported faults
@@ -410,32 +416,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // panic, unwind, Vulkan or guest resumption occurs inside this handler.
     unsafe { TerminateProcess(GetCurrentProcess(), 0xe0170000 | category) };
     0
-}
-
-/// Deliberately fatal, authored diagnostics for disposable worker processes.
-/// No file input is accepted; unsupported modes return without faulting.
-pub fn fault_probe(mode: &str) {
-    // SAFETY: these intentionally fault in a disposable process; no Rust data
-    // is accessed and control does not unwind or return past a native fault.
-    unsafe {
-        match mode {
-            "illegal" => std::arch::asm!("ud2", options(noreturn)),
-            "access" => {
-                std::arch::asm!("xor rax,rax", "mov rax,[rax]", out("rax") _, options(nostack))
-            }
-            "divide" => {
-                std::arch::asm!("xor ecx,ecx", "xor edx,edx", "mov eax,1", "div ecx", out("rax") _,out("rcx") _,out("rdx") _, options(nostack))
-            }
-            "stack" => std::arch::asm!(
-                "2:",
-                "sub rsp,4096",
-                "mov byte ptr [rsp],0",
-                "jmp 2b",
-                options(noreturn)
-            ),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]

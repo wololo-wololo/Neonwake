@@ -30,7 +30,7 @@ fn worker() -> Result<(), nw_exec::Error> {
             let mode = args[0].clone();
             std::thread::Builder::new()
                 .stack_size(1 << 20)
-                .spawn(move || nw_exec::fault_probe(&mode))
+                .spawn(move || fault_probe(&mode))
                 .map_err(|_| Error::Thread)?
                 .join()
                 .map_err(|_| Error::Thread)?;
@@ -245,4 +245,36 @@ fn worker() -> Result<(), nw_exec::Error> {
         "suite passed rounds={rounds} return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0"
     );
     Ok(())
+}
+
+/// Raises the named native fault. `worker` installs the fatal handler first,
+/// so each mode ends this process with that fault's category.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn fault_probe(mode: &str) {
+    // SAFETY: `asm!` needs the code to obey its options and declared operands.
+    // Each block writes only the registers it declares, and `nostack` blocks
+    // do not touch the stack. A `noreturn` block must never fall through:
+    // `ud2` always raises an illegal-instruction exception and the stack loop
+    // has no exit. Execution never resumes after any of these faults: the
+    // handler that `worker` installed is this program's only exception
+    // handler, and it terminates the process.
+    unsafe {
+        match mode {
+            "illegal" => std::arch::asm!("ud2", options(noreturn)),
+            "access" => {
+                std::arch::asm!("xor rax,rax", "mov rax,[rax]", out("rax") _, options(nostack))
+            }
+            "divide" => {
+                std::arch::asm!("xor ecx,ecx", "xor edx,edx", "mov eax,1", "div ecx", out("rax") _,out("rcx") _,out("rdx") _, options(nostack))
+            }
+            "stack" => std::arch::asm!(
+                "2:",
+                "sub rsp,4096",
+                "mov byte ptr [rsp],0",
+                "jmp 2b",
+                options(noreturn)
+            ),
+            _ => {}
+        }
+    }
 }
