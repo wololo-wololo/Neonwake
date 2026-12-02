@@ -63,8 +63,17 @@ not scalar sort/search decisions. Sorting uses an iterative fallible heapsort,
 and grouped ranges use binary searches. A single sorted export index supports
 exact and prefix diagnostics without allocating lists per import.
 
-For D declarations, N symbols, I imports, R relocations and W charged name work,
-time is O(W + (D + N) log(D + N) + I log N + R), with O(D + N) additional
+Module and library declaration names are sorted once across the supplied set and
+replaced by integer ranks held in the temporary local-ID index: equal bytes share
+a rank, so identity keys compare (family, module rank, library rank, NID bytes,
+kind, versions) and only NIDs are compared as bytes per symbol comparison. An
+import name that no export declares holds a rank no candidate has. Shared module
+and library names therefore cost no name work in the symbol sort or searches,
+which keeps the default symbol cap reachable within the default name allowance.
+
+For D declarations of maximum name length L, N symbols with NIDs of length at
+most 11, I imports, R relocations and W charged linear name work, time is
+O(W + D log D · L + N log N · NIDlen + I log N + R), with O(D + N) additional
 workspace. The maximum 64 modules contribute only a bounded linear admission
 pass. There is no import-times-export or relocation-times-export scan, recursion,
 guest-address-hole allocation, second string-table parser or new dependency.
@@ -86,13 +95,20 @@ aggregate admission, allocation denial and reservation lifetimes.
 
 | Modules | Symbols including null entries | Relocations | Import lookups | String comparisons | Charged name bytes | Peak workspace bytes |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2 | 18 | 16 | 8 | 224 | 4,322 | 4,272 |
-| 8 | 1,032 | 256 | 128 | 15,363 | 291,908 | 224,448 |
-| 64 | 262,144 | 8,190 | 4,095 | 2,752,017 | 55,825,924 | 56,635,392 |
+| 2 | 18 | 16 | 8 | 89 | 1,684 | 4,592 |
+| 8 | 1,032 | 256 | 128 | 17,456 | 97,000 | 241,088 |
+| 64 | 262,144 | 8,190 | 4,095 | 8,633,179 | 37,776,104 | 60,830,720 |
 
-These duplicate-heavy cases use six vector allocations each. A separate
-1,000,000-relocation case retains one symbol lookup. Common-prefix/non-UTF-8
-names and shuffled distinct keys are tested separately from duplicate growth.
+These cases give every export a distinct NID under shared 20-byte module and
+21-byte library names, use six vector allocations each and run at default limits.
+Before name ranking, the same cases charged 7,754, 1,517,722 and 745,562,738
+name bytes (236, 52,101 and 25,896,144 comparisons), so the largest case was
+denied at 2.8 times the 256 MiB allowance while under the symbol cap. Ranking
+reproduced outcomes, candidate ranges and their order exactly across 5,000
+randomized supplied sets with name collisions, versions, kinds, weak and
+visibility cases. A separate 1,000,000-relocation case retains one symbol
+lookup. Common-prefix/non-UTF-8 names and shuffled distinct keys are tested
+separately.
 
 Thirteen isolated compiled mutations were caught: omitted module/library/version/
 kind keys, wrong declaration direction, definition-by-value, hidden export

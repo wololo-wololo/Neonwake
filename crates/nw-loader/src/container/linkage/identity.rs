@@ -61,6 +61,9 @@ pub struct Identity<'a> {
     pub kind: u8,
     pub module_version: u16,
     pub library_version: u16,
+    // Supplied-set name ranks: equal ranks iff equal name bytes, in byte order.
+    module_rank: u32,
+    library_rank: u32,
 }
 impl Identity<'_> {
     // All shortened keys are prefixes of the full sort key.
@@ -69,15 +72,13 @@ impl Identity<'_> {
         if !family.is_eq() {
             return Ok(family);
         }
-        for (a, b) in [
-            (self.module, b.module),
-            (self.library, b.library),
-            (self.nid, b.nid),
-        ] {
-            let order = w.compare(a, b)?;
-            if !order.is_eq() {
-                return Ok(order);
-            }
+        let names = (self.module_rank, self.library_rank).cmp(&(b.module_rank, b.library_rank));
+        if !names.is_eq() {
+            return Ok(names);
+        }
+        let nid = w.compare(self.nid, b.nid)?;
+        if !nid.is_eq() {
+            return Ok(nid);
         }
         if mode == Match::WithoutKind {
             return Ok(Ordering::Equal);
@@ -101,17 +102,17 @@ pub(super) fn decode<'a>(
     kind: u8,
     defined: bool,
     declarations: &[Declaration<'a>],
-    index: &Owned<usize>,
+    index: &Owned<(usize, u32)>,
 ) -> Result<Identity<'a>, Outcome> {
     let (nid, lib, mid) = scoped(name).ok_or(Outcome::UnsupportedIdentity)?;
     let lookup = |kind, id| {
         index
-            .binary_search_by_key(&(module, kind, id), |&i| {
+            .binary_search_by_key(&(module, kind, id), |&(i, _)| {
                 let d = &declarations[i];
                 (d.module_index, d.kind, d.id)
             })
             .ok()
-            .map(|i| &declarations[index[i]])
+            .map(|i| (&declarations[index[i].0], index[i].1))
     };
     let (mk, lk) = if defined {
         (
@@ -124,8 +125,8 @@ pub(super) fn decode<'a>(
             DeclarationKind::LibraryImport,
         )
     };
-    let m = lookup(mk, mid).ok_or(Outcome::MissingDeclaration)?;
-    let l = lookup(lk, lib).ok_or(Outcome::MissingDeclaration)?;
+    let (m, module_rank) = lookup(mk, mid).ok_or(Outcome::MissingDeclaration)?;
+    let (l, library_rank) = lookup(lk, lib).ok_or(Outcome::MissingDeclaration)?;
     if m.family != NamespaceFamily::Newer || l.family != NamespaceFamily::Newer {
         return Err(Outcome::UnsupportedFamily);
     }
@@ -137,6 +138,8 @@ pub(super) fn decode<'a>(
         kind,
         module_version: m.version,
         library_version: l.version,
+        module_rank,
+        library_rank,
     })
 }
 

@@ -65,7 +65,7 @@ fn analyze_budgeted<'a>(
                     | DeclarationKind::LibraryExport
                     | DeclarationKind::LibraryImport
             ) {
-                local.push(index);
+                local.push((index, 0));
             }
             if (family == NamespaceFamily::Newer && kind == DeclarationKind::ModuleExport)
                 || kind == DeclarationKind::Soname
@@ -74,7 +74,23 @@ fn analyze_budgeted<'a>(
             }
         }
     }
-    cost::sort(&mut local, |&a, &b| {
+    // Rank module/library names once across the supplied set. Equal bytes share
+    // a rank (only equality matters; byte order just keeps the old sort order), so
+    // identity keys compare integers instead of names in every later sort and
+    // search. An import name that no export declares holds a rank no candidate
+    // has, so its searches stay empty and fall through to the same outcomes.
+    cost::sort(&mut local, |&(a, _), &(b, _)| {
+        w.compare(declarations[a].name, declarations[b].name)
+    })?;
+    for i in 1..local.len() {
+        let order = w.compare(
+            declarations[local[i - 1].0].name,
+            declarations[local[i].0].name,
+        )?;
+        // At most `declarations` (16,384) ranks, so u32 cannot overflow.
+        local[i].1 = local[i - 1].1 + u32::from(!order.is_eq());
+    }
+    cost::sort(&mut local, |&(a, _), &(b, _)| {
         let (a, b) = (&declarations[a], &declarations[b]);
         Ok((a.module_index, a.kind, a.id).cmp(&(b.module_index, b.kind, b.id)))
     })?;
@@ -140,7 +156,7 @@ fn analyze_budgeted<'a>(
             });
         }
     }
-    // Local ID index is no longer needed. Its reservation refunds immediately.
+    // Local ID and rank index is no longer needed. Its reservation refunds immediately.
     drop(local);
     cost::sort(&mut exports, |a, b| {
         candidate_compare(a, b.identity, b.eligible, Match::Exact, w)
