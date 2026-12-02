@@ -122,9 +122,28 @@ metadata unsupported/absent/limit returns 3 and invalid metadata returns 1.
 `inspect-module` keeps its existing behavior. Authentication, executable ABI and
 execution remain unverified/not checked/not attempted respectively.
 
-Validation commands: workspace formatting, Clippy, debug/release tests, authored
-replay and `--status`, plus independent review and deliberately broken guards.
-Final evidence and review results will be recorded after those checks finish.
+Windows acceptance at `bed5e49a`: formatting, workspace check/build, Clippy with
+warnings denied, debug/release tests, authored replay and `--status` all pass.
+Each test mode passes 522 tests with zero failures and 43 existing hardware tests
+ignored. This CPU inspection change adds no GPU acceptance claim. Focused suites
+pass 33 container tests and 7 CLI inspection tests. No new dependency or lockfile
+change is required.
+
+Eleven isolated compiled mutations are caught: VA translation, required terminator,
+singleton tags, explicit/hash symbol-count agreement, overlapping destinations,
+writable destinations, RELACOUNT prefix, TLS extent, GOT source, cumulative read
+budget and preservation of reconstruction exit status. The first count-agreement
+mutation survived because a second hash-size guard masked the test; a dedicated
+regression was added and the corrected full sweep catches all eleven. Scratch
+sources are restored and separate from the clean acceptance checkout.
+
+Independent Astra review approves `bed5e49a` with no required findings, including
+the algorithmic costs. It independently ran the 33 container and 7 CLI tests,
+caught a compiled overlap mutation, and verified rejection of a string table
+crossing adjacent guest LOADs even when file sources are contiguous. Approval is
+limited to this metadata contract; it does not accept dependency PRs or startup.
+Private read-only inspection evidence stays ignored/local and is not a public
+fixture or target execution result.
 
 Semantic references: [ELF program headers](https://gabi.xinuos.com/elf/07-pheader.html),
 [dynamic linking](https://gabi.xinuos.com/elf/08-dynamic.html),
