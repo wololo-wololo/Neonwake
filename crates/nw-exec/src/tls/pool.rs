@@ -16,6 +16,9 @@ pub const DEFAULT_STACK_BYTES: u64 = 1 << 20;
 pub const MAX_STACK_BYTES: u64 = 16 << 20;
 /// Bound on the mapping table read to check the guard gaps.
 const MAX_TABLE: usize = 1 << 16;
+/// The fixture runtime's TLS windows (`runtime.rs`), up to the service token.
+/// nw-memory has no reservation, so the pool refuses to share that range.
+const FIXTURE_TLS: std::ops::Range<u64> = 0x6000_0000..crate::SERVICE.0;
 
 /// The memory operations the pool performs. `Memory` is the only production
 /// implementation; tests wrap it to fail any single step.
@@ -47,7 +50,12 @@ impl Port for Memory {
 /// Placement of the pool's guest window. Slot i occupies
 /// `[base + i * stride, base + (i + 1) * stride)`, laid out as
 /// `guard | stack | guard | TLS block`, so every stack has an unmapped gap on
-/// both sides. All sizes are multiples of `LAYOUT_PAGE`.
+/// both sides. Sizes are multiples of `LAYOUT_PAGE`; `base` is a multiple of
+/// `max(LAYOUT_PAGE, plan alignment)`. The window must not overlap the fixture
+/// runtime's TLS range `[0x6000_0000, SERVICE)` (rejected) or any other planned
+/// placement (not checkable: there is no reservation). Creation fails with
+/// `Memory(Busy)`, rolled back and retryable, while another thread is mapping
+/// or holds a mapping snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PoolConfig {
     pub base: GuestVa,
@@ -173,6 +181,9 @@ impl ThreadPool {
             .checked_mul(stride)
             .and_then(|size| config.base.0.checked_add(size))
             .ok_or(Error::Overflow)?;
+        if config.base.0 < FIXTURE_TLS.end && FIXTURE_TLS.start < end {
+            return Err(Error::Config);
+        }
         let image = image(&plan, templates)?;
 
         let mut regions = Vec::with_capacity(2 * config.slots);
@@ -240,10 +251,11 @@ impl ThreadPool {
         }
         if let (Some(at), Some(dtv)) = (layout.dtv_pointer, self.plan.dtv_offset()) {
             put(&mut bytes, at_tp + at, slot.block.0 + dtv);
+            // Module index m (position + 1) is DTV word m + 1.
             for (i, module) in self.plan.slots.iter().enumerate() {
                 put(
                     &mut bytes,
-                    dtv + WORD * (i as u64 + 1),
+                    dtv + WORD * (i as u64 + 2),
                     tp - module.tp_offset,
                 );
             }
@@ -264,6 +276,7 @@ impl ThreadPool {
     /// Returns a slot. The next start rewrites the whole block. O(1).
     pub fn exit(&mut self, block: ThreadBlock) -> Result<(), Error> {
         match self.slots.get(block.slot) {
+            // The token compare decides; the busy bit is defence in depth.
             Some(slot) if self.busy & (1 << block.slot) != 0 && slot.token == block.token => {
                 self.busy &= !(1 << block.slot);
                 Ok(())
@@ -308,7 +321,8 @@ impl ThreadPool {
 }
 
 /// The shared block image: each module's template at `static_bytes - offset`,
-/// every other byte explicitly zero, and DTV word 0 = plan generation. O(S + K).
+/// every other byte explicitly zero, and DTV words 0 (plan generation) and 1
+/// (highest module index). O(S + K).
 fn image(plan: &StaticTlsPlan, templates: &[&[u8]]) -> Result<Box<[u8]>, Error> {
     if templates.len() != plan.len() {
         return Err(Error::Template);
@@ -324,6 +338,8 @@ fn image(plan: &StaticTlsPlan, templates: &[&[u8]]) -> Result<Box<[u8]>, Error> 
     if let Some(dtv) = plan.dtv_offset() {
         let at = dtv as usize;
         image[at..at + WORD as usize].copy_from_slice(&plan.generation().to_le_bytes());
+        let at = at + WORD as usize;
+        image[at..at + WORD as usize].copy_from_slice(&(plan.len() as u64).to_le_bytes());
     }
     Ok(image.into_boxed_slice())
 }
@@ -345,6 +361,17 @@ fn only_owned(memory: &Memory, start: u64, end: u64, owned: usize) -> Result<(),
         Ok(())
     } else {
         Err(MemoryError::Overlap)
+    }
+}
+
+/// Best effort: closes when no thread is running and ignores release errors.
+/// With a running thread, or after a failed release, the regions stay owned by
+/// `Memory` until its shutdown. Call `close` to see errors.
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        if self.busy == 0 {
+            let _ = self.close();
+        }
     }
 }
 

@@ -31,9 +31,9 @@ fn offsets_are_nonzero_and_follow_variant_two() {
     assert_eq!(offsets(&p), [8, 16, 128]);
     assert_eq!(p.alignment(), 64);
     assert_eq!(p.static_bytes(), 128);
-    // DTV after the 64-byte TCB: generation plus three entries.
+    // DTV after the 64-byte TCB: generation, max index and three entries.
     assert_eq!(p.dtv_offset(), Some(192));
-    assert_eq!(p.block_bytes(), 192 + 4 * 8);
+    assert_eq!(p.block_bytes(), 192 + 5 * 8);
     let id = p.module_id(1).unwrap();
     assert_eq!((id.index(), id.generation()), (2, p.generation()));
     assert_eq!(p.template_bytes(id), Ok((1, 3)));
@@ -65,7 +65,7 @@ fn zero_memory_module_and_empty_plan_are_supported() {
     let empty = plan(&[]).unwrap();
     assert!(empty.is_empty());
     assert_eq!(empty.static_bytes(), 0);
-    assert_eq!(empty.block_bytes(), 64 + 8);
+    assert_eq!(empty.block_bytes(), 64 + 16);
     let no_dtv = StaticTlsPlan::new(
         &[],
         TlsLayout {
@@ -80,7 +80,11 @@ fn zero_memory_module_and_empty_plan_are_supported() {
 
 #[test]
 fn every_descriptor_rejection_is_distinct() {
-    assert_eq!(plan(&[tls(0, 0, 1, 0)]).err(), Some(Error::Alignment));
+    // p_align 0 means no constraint, exactly like 1.
+    let zero = plan(&[tls(3, 0, 5, 0), tls(0, 0, 3, 0)]).unwrap();
+    let one = plan(&[tls(3, 0, 5, 1), tls(0, 0, 3, 1)]).unwrap();
+    assert_eq!(offsets(&zero), offsets(&one));
+    assert_eq!(offsets(&zero), [5, 8]);
     assert_eq!(plan(&[tls(0, 0, 1, 12)]).err(), Some(Error::Alignment));
     assert_eq!(plan(&[tls(0, 2, 1, 1)]).err(), Some(Error::TemplateSize));
     assert_eq!(plan(&[tls(4, 1, 1, 8)]).err(), Some(Error::Misaligned));
@@ -183,6 +187,38 @@ fn layout_parameter_is_validated() {
         }),
         Some(Error::Alignment)
     );
+    // Below amd64 TLS_TCB_ALIGN, tp and the TCB words could be misaligned:
+    // with tcb_align 1 and one 3-byte module, tp % 8 would be 3.
+    let small = TlsLayout {
+        tcb_bytes: 16,
+        tcb_align: 1,
+        self_pointer: Some(0),
+        dtv_pointer: Some(8),
+    };
+    let module = tls(0, 0, 3, 1);
+    assert_eq!(
+        StaticTlsPlan::new(&[&module], small, TlsCaps::MAX).err(),
+        Some(Error::Layout)
+    );
+    let fixed = StaticTlsPlan::new(
+        &[&module],
+        TlsLayout {
+            tcb_align: 16,
+            ..small
+        },
+        TlsCaps::MAX,
+    )
+    .unwrap();
+    assert!(fixed.static_bytes().is_multiple_of(16));
+    for small in [1, 2, 8] {
+        assert_eq!(
+            check(TlsLayout {
+                tcb_align: small,
+                ..LAYOUT
+            }),
+            Some(Error::Layout)
+        );
+    }
     assert_eq!(
         check(TlsLayout {
             tcb_align: MAX_TLS_ALIGNMENT * 2,
@@ -258,8 +294,12 @@ fn oracle(modules: &[Tls], caps: TlsCaps) -> Result<(Vec<u64>, u64), Error> {
     let mut max_align: u128 = u128::from(LAYOUT.tcb_align);
     let mut out = Vec::new();
     for m in modules {
-        let align = u128::from(m.alignment);
-        if align == 0 || align.count_ones() != 1 {
+        let align = if m.alignment == 0 {
+            1
+        } else {
+            u128::from(m.alignment)
+        };
+        if align.count_ones() != 1 {
             return Err(Error::Alignment);
         }
         if align > u128::from(caps.alignment) {
@@ -343,7 +383,8 @@ fn planner_matches_independent_oracle_on_generated_inputs() {
             Err(e) => *errors.entry(e.code()).or_insert(0) += 1,
         }
     }
-    // The generator reaches acceptance and every descriptor rejection.
+    // The generator reaches acceptance (including p_align 0) and every
+    // descriptor rejection.
     assert!(accepted > 1000, "{accepted}");
     assert_eq!(errors.len(), 5, "{errors:?}");
 }

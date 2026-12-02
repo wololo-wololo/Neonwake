@@ -65,32 +65,44 @@ fn assert_exact_block(memory: &Memory, pool: &ThreadPool, block: &ThreadBlock) {
     let base = block.block().start().0;
     let tp = block.tp().0;
     assert_eq!(tp - base, p.static_bytes());
+    assert!(tp.is_multiple_of(16), "amd64 TLS_TCB_ALIGN");
     assert!(tp.is_multiple_of(p.alignment()));
+    // Variant II offsets recomputed from the descriptors.
+    let mut offset = 0;
+    let offsets: Vec<u64> = MODULES
+        .iter()
+        .map(|&(_, size, align)| {
+            offset = (offset + size).div_ceil(align) * align;
+            offset
+        })
+        .collect();
     let mut covered = vec![false; bytes.len()];
     let t = templates();
     for (m, template) in t.iter().enumerate() {
-        let id = p.module_id(m).unwrap();
-        let (init, size) = p.template_bytes(id).unwrap();
-        let at = (tp - p.tp_offset(id).unwrap() - base) as usize;
+        let at = (tp - offsets[m] - base) as usize;
         assert!((base + at as u64).is_multiple_of(MODULES[m].2));
-        assert_eq!(&bytes[at..at + init as usize], template.as_slice());
-        covered[at..at + init as usize].fill(true);
-        let _ = size;
+        assert_eq!(&bytes[at..at + template.len()], template.as_slice());
+        covered[at..at + template.len()].fill(true);
     }
     let tcb = p.static_bytes();
     assert_eq!(word(&bytes, tcb), tp, "self-pointer");
     let dtv = word(&bytes, tcb + 8) - base;
     assert_eq!(Some(dtv), p.dtv_offset());
+    assert!(dtv.is_multiple_of(8));
+    // FreeBSD rtld amd64 DTV: generation, highest index, then module m at m + 1.
     assert_eq!(word(&bytes, dtv), p.generation());
-    for at in [tcb, tcb + 8, dtv] {
+    assert_eq!(word(&bytes, dtv + 8), MODULES.len() as u64);
+    for at in [tcb, tcb + 8, dtv, dtv + 8] {
         covered[at as usize..at as usize + 8].fill(true);
     }
-    for m in 0..p.len() {
-        let id = p.module_id(m).unwrap();
-        let at = dtv + 8 * u64::from(id.index());
-        assert_eq!(word(&bytes, at), tp - p.tp_offset(id).unwrap());
+    for (m, offset) in offsets.iter().enumerate() {
+        let index = m as u64 + 1;
+        assert_eq!(u64::from(p.module_id(m).unwrap().index()), index);
+        let at = dtv + 8 * (index + 1);
+        assert_eq!(word(&bytes, at), tp - offset);
         covered[at as usize..at as usize + 8].fill(true);
     }
+    assert_eq!(bytes.len() as u64, dtv + 8 * (MODULES.len() as u64 + 2));
     // Zero tails, padding and the rest of the TCB.
     for (i, byte) in bytes.iter().enumerate() {
         if !covered[i] {
@@ -546,7 +558,7 @@ fn costs_scale_linearly_in_threads_and_template_bytes() {
                 let memory = Memory::with_backend(64 << 20, backend);
                 let plan = StaticTlsPlan::new(&refs, LAYOUT, TlsCaps::MAX).unwrap();
                 let block = plan.block_bytes();
-                assert_eq!(block, 64 * modules as u64 + 64 + 8 * (modules as u64 + 1));
+                assert_eq!(block, 64 * modules as u64 + 64 + 8 * (modules as u64 + 2));
                 let port = Faulty::new(&memory, usize::MAX, false);
                 let mut pool =
                     ThreadPool::new_with(&port, &memory, plan, &templates, config(threads))
@@ -582,5 +594,121 @@ fn costs_scale_linearly_in_threads_and_template_bytes() {
                 assert_eq!(memory.stats().unwrap(), MemoryStats::default());
             }
         }
+    }
+}
+
+/// The end of the window `[BASE, BASE + slots * stride)` for a pool of `slots`.
+fn window_end(slots: usize) -> u64 {
+    let p = plan();
+    let unit = LAYOUT_PAGE.max(p.alignment());
+    let block_offset = (2 * LAYOUT_PAGE + STACK).div_ceil(unit) * unit;
+    let stride = (block_offset + p.block_bytes()).div_ceil(unit) * unit;
+    BASE.0 + slots as u64 * stride
+}
+
+#[test]
+fn window_edges_admit_neighbours_and_reject_one_byte_overlaps() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let foreign = memory.allocate(32).unwrap();
+        let end = window_end(2);
+        let map = |start: u64| {
+            memory
+                .map(
+                    ByteRange::new(GuestVa(start), 16).unwrap(),
+                    foreign,
+                    0,
+                    Protection::ReadWrite,
+                )
+                .unwrap()
+        };
+        // Ending exactly at base and starting exactly at the end: accepted.
+        let below = map(BASE.0 - 16);
+        let above = map(end);
+        let mut ok = pool(&memory, 2).unwrap();
+        ok.close().unwrap();
+        memory.unmap(below).unwrap();
+        memory.unmap(above).unwrap();
+        // One byte into slot 0's lower guard, or into the slack after the last
+        // block: rejected, with nothing left behind.
+        for start in [BASE.0 - 15, end - 1] {
+            let mapping = map(start);
+            let baseline = memory.stats().unwrap();
+            assert!(
+                matches!(pool(&memory, 2), Err(Error::Memory(MemoryError::Overlap))),
+                "{start:#x}"
+            );
+            assert_eq!(memory.stats().unwrap(), baseline);
+            memory.unmap(mapping).unwrap();
+        }
+        memory.free(foreign).unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn window_over_the_fixture_tls_range_is_rejected() {
+    let memory = Memory::with_backend(16 << 20, Backend::Model);
+    let t = templates();
+    let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    let span = window_end(1) - BASE.0;
+    let at = |base: u64| PoolConfig {
+        base: GuestVa(base),
+        ..config(1)
+    };
+    for base in [
+        0x6000_0000 - span + LAYOUT_PAGE,
+        0x6000_0000,
+        crate::SERVICE.0 - LAYOUT_PAGE * 4,
+    ] {
+        assert_eq!(
+            ThreadPool::new(&memory, plan(), &refs, at(base)).err(),
+            Some(Error::Config),
+            "{base:#x}"
+        );
+    }
+    for base in [0x6000_0000 - span, crate::SERVICE.0] {
+        let mut ok = ThreadPool::new(&memory, plan(), &refs, at(base)).unwrap();
+        ok.close().unwrap();
+    }
+    assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+}
+
+#[test]
+fn concurrent_snapshot_fails_creation_busy_and_retry_succeeds() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let table = memory.snapshot_mappings(16).unwrap();
+        assert!(matches!(
+            pool(&memory, 2),
+            Err(Error::Memory(MemoryError::Busy))
+        ));
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+        drop(table);
+        let mut ok = pool(&memory, 2).unwrap();
+        ok.close().unwrap();
+    }
+}
+
+#[test]
+fn drop_closes_an_idle_pool_and_leaves_a_busy_one_to_shutdown() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut idle = pool(&memory, 3).unwrap();
+        let block = idle.start().unwrap();
+        idle.exit(block).unwrap();
+        drop(idle);
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+
+        let mut busy = pool(&memory, 3).unwrap();
+        let running = busy.start().unwrap();
+        let held = memory.stats().unwrap();
+        drop(busy);
+        // A running thread may still use its block: nothing is released.
+        assert_eq!(memory.stats().unwrap(), held);
+        assert_eq!(held.mappings, 6);
+        let _ = running;
+        memory.shutdown().unwrap();
+        assert_eq!(memory.stats().unwrap().backings, 0);
     }
 }

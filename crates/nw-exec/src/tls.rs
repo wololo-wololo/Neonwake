@@ -19,6 +19,9 @@ pub const MAX_TLS_MODULES: usize = 256;
 pub const MAX_STATIC_TLS_BYTES: u64 = 1 << 20;
 pub const MAX_TLS_ALIGNMENT: u64 = 64 << 10;
 pub const MAX_TCB_BYTES: u64 = 16 << 10;
+/// Minimum tp alignment, as amd64 `TLS_TCB_ALIGN`: tp and every TCB word stay
+/// aligned whatever the modules need.
+pub const MIN_TCB_ALIGN: u64 = 16;
 
 const WORD: u64 = 8;
 
@@ -35,7 +38,7 @@ pub enum Error {
     /// A cap was exceeded, or a cap itself is above its hard bound.
     Limit,
     Overflow,
-    /// Zero or non-power-of-two alignment.
+    /// Non-power-of-two alignment. 0 means 1, as in ELF.
     Alignment,
     /// `p_vaddr % p_align != 0`; rejected in the first profile.
     Misaligned,
@@ -57,7 +60,8 @@ pub enum Error {
     StaleThread,
     Memory(nw_memory::Error),
     /// The operation failed with `cause`, and releasing its partial work also
-    /// failed with `cleanup`. Some memory stays allocated until retried/shutdown.
+    /// failed with `cleanup`. The leftover memory is not retried by the pool;
+    /// only `Memory::shutdown` reclaims it.
     Rollback {
         cause: nw_memory::Error,
         cleanup: nw_memory::Error,
@@ -89,8 +93,8 @@ impl Error {
     }
 }
 
-/// Module identity: a 1-based index (0 is the DTV generation word) plus the
-/// generation of the plan that issued it. Lookups check both in O(1).
+/// Module identity: a 1-based index (the DTPMOD value) plus the generation of
+/// the plan that issued it. Lookups check both in O(1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TlsModuleId {
     index: u16,
@@ -111,11 +115,14 @@ impl TlsModuleId {
 pub struct TlsLayout {
     /// TCB bytes at and above tp. Nonzero.
     pub tcb_bytes: u64,
-    /// Alignment of tp, combined with every module's alignment.
+    /// Alignment of tp, combined with every module's alignment. A power of two,
+    /// at least [`MIN_TCB_ALIGN`].
     pub tcb_align: u64,
     /// TCB offset of the word that holds tp itself (`mov rax, fs:0` yields tp).
     pub self_pointer: Option<u64>,
     /// TCB offset of the word that holds the DTV's guest address. `None`: no DTV.
+    /// The DTV follows the FreeBSD rtld amd64 format: word 0 = generation,
+    /// word 1 = highest module index, word m + 1 = module m's block address.
     pub dtv_pointer: Option<u64>,
 }
 
@@ -179,6 +186,9 @@ impl StaticTlsPlan {
             return Err(Error::Limit);
         }
         power_of_two(layout.tcb_align)?;
+        if layout.tcb_align < MIN_TCB_ALIGN {
+            return Err(Error::Layout);
+        }
         if layout.tcb_align > caps.alignment {
             return Err(Error::Limit);
         }
@@ -199,24 +209,26 @@ impl StaticTlsPlan {
         let mut offset = 0u64;
         let mut alignment = layout.tcb_align;
         for tls in modules {
-            power_of_two(tls.alignment)?;
-            if tls.alignment > caps.alignment {
+            // ELF: p_align 0 and 1 both mean no constraint.
+            let align = tls.alignment.max(1);
+            power_of_two(align)?;
+            if align > caps.alignment {
                 return Err(Error::Limit);
             }
             if tls.initialized_bytes > tls.memory_bytes {
                 return Err(Error::TemplateSize);
             }
-            if !tls.address.is_multiple_of(tls.alignment) {
+            if !tls.address.is_multiple_of(align) {
                 return Err(Error::Misaligned);
             }
             let end = offset
                 .checked_add(tls.memory_bytes)
                 .ok_or(Error::Overflow)?;
-            offset = round_up(end, tls.alignment)?;
+            offset = round_up(end, align)?;
             if offset > caps.static_bytes {
                 return Err(Error::Limit);
             }
-            alignment = alignment.max(tls.alignment);
+            alignment = alignment.max(align);
             slots.push(Slot {
                 tp_offset: offset,
                 init: tls.initialized_bytes,
@@ -233,7 +245,7 @@ impl StaticTlsPlan {
         let (dtv, block_bytes) = match layout.dtv_pointer {
             Some(_) => {
                 let at = round_up(tcb_end, WORD)?;
-                (Some(at), at + WORD * (slots.len() as u64 + 1))
+                (Some(at), at + WORD * (slots.len() as u64 + 2))
             }
             None => (None, tcb_end),
         };
