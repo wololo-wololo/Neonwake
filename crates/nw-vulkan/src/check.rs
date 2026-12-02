@@ -195,9 +195,11 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 
 /// # Safety
 ///
-/// The caller must ensure that each set layout is a live child of this device
-/// that `gpu` owns, and that each push range is non-empty, a multiple of 4
-/// bytes and at most 128 bytes long.
+/// The caller must provide at most one live set layout owned by this device,
+/// containing at most four COMPUTE storage-buffer bindings and no other types.
+/// Push ranges must be empty or one zero-offset COMPUTE range whose nonzero
+/// size is a multiple of four and at most 128 bytes. These fixed shapes fit
+/// mandatory per-stage/set descriptor and push-constant limits.
 ///
 /// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 unsafe fn pipeline_layout(
@@ -310,15 +312,19 @@ pub(crate) unsafe fn compute_pipeline(
 /// The caller must ensure that:
 /// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
 ///   rendering;
-/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, with
+/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, is still live
+///   and unmodified, with
 ///   `pipeline.bindings == buffers.len()` and `pipeline.push == push.len() * 4`;
-/// - each buffer came from [`Gpu::buffer`] on `gpu` with storage usage and at
+/// - each buffer came from [`Gpu::buffer`] on `gpu`, is still live and
+///   unmodified, with storage usage and at
 ///   most `2^27` bytes, the minimum `maxStorageBufferRange`;
 /// - `indirect`, if present, came from [`Gpu::buffer`] on `gpu` with indirect
 ///   usage and holds one dispatch command within the minimum group limits when
 ///   it executes; otherwise `groups` is between 1 and 65535;
 /// - with these buffers, push constants and groups, the shader only accesses
 ///   bytes inside the buffers;
+/// - every referenced pipeline, buffer and allocation is retained until all
+///   submitted commands that reference it have completed;
 /// - earlier commands that access the buffers are synchronized with compute
 ///   shader storage reads and writes, and writes to `indirect` with indirect
 ///   command reads, unless the commands are never submitted.
@@ -657,8 +663,11 @@ pub(crate) fn color_range() -> vk::ImageSubresourceRange {
 /// # Safety
 ///
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
-/// is recording outside rendering. `readback` must be an unused buffer of `gpu`
-/// with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// is recording outside rendering. `readback` must be a live, unmodified buffer
+/// of `gpu` with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// Earlier accesses to its output range must be ordered before this transfer
+/// write; concurrent access to that range is forbidden. All referenced handles
+/// and allocations remain live through completion of their submitted commands.
 unsafe fn record_triangle(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -679,7 +688,10 @@ unsafe fn record_triangle(
 /// Optional vertices are a bound VERTEX_BUFFER with six initialized f32 values
 /// at offset; optional arguments are a validated INDIRECT_BUFFER containing one
 /// draw with at most three vertices, one instance, and in-range first vertex.
-/// All producer writes must be made visible to their consuming stages.
+/// All producer writes must be made visible to their consuming stages. These
+/// handles and their metadata are unmodified and live through completion.
+/// Sharing a buffer with earlier operations is allowed only with ordered,
+/// nonconflicting accesses, including the output copy range.
 pub(crate) unsafe fn record_draw(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,

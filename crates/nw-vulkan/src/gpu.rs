@@ -840,6 +840,12 @@ impl Gpu {
         #[cfg(test)]
         let value = if let Some(Fault::Counter(value)) = FAULT.get() {
             FAULT.set(None);
+            // Injection may only supply an impossible sample. Never let a test
+            // counter authorize completion that the native counter did not prove.
+            if value >= self.observed && value <= self.latest {
+                self.mark_unknown();
+                return Err(Error::CompletionUnknown);
+            }
             value
         } else {
             value

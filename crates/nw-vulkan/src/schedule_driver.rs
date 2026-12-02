@@ -461,7 +461,11 @@ impl Vulkan {
     /// The caller must ensure that `cmd` came from `self.gpu.begin()` and is
     /// recording outside rendering, that `buffers` holds this plan's local
     /// buffers, and that earlier writes to the argument slice are synchronized
-    /// with compute storage reads.
+    /// with compute storage reads. `binding` is an admitted slice of at least
+    /// 16 bytes for draw or 12 bytes for dispatch. Draw limit is exactly three
+    /// vertices; dispatch limit matches the admitted consuming slice's bounded
+    /// workgroup count. Handles and metadata are unmodified and remain live
+    /// until all submitted commands using them complete.
     unsafe fn guard(
         &mut self,
         plan: &Plan,
