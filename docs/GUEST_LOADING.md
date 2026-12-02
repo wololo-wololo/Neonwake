@@ -161,3 +161,54 @@ new loader; partial construction relies on private RAII owners and the tested me
 backend cleanup. No independent review, Linux execution, CI run or merge is claimed.
 Keep #17 open. The next implementation gate is bounded relocations/import resolution
 and transactional multi-module placement in one canonical address space.
+
+## Linking slice: researched contract
+
+The next implementation adds an explicitly selected `ET_DYN` synthetic profile,
+not a general console/Linux dynamic linker. Main remains `7023775a`; publication
+and merge are deferred while incomplete work is being implemented.
+
+The [gABI dynamic table](https://gabi.xinuos.com/elf/08-dynamic.html) supplies virtual
+addresses of tables, not file offsets. Translate each table through an initialized
+load and require the PT_DYNAMIC file/VA views to agree. Check complete tag groups,
+sizes, record strides and termination before traversal. Unknown tags reject.
+The [AMD64 relocation table](https://gitlab.com/x86-psABIs/x86-64-ABI/-/raw/master/x86-64-ABI/object-files.tex)
+defines 64-bit RELA operations: RELATIVE computes load bias plus signed addend,
+64 computes symbol plus signed addend, and GLOB_DAT writes the symbol value.
+Use checked arithmetic and reject unrepresentable results, writable-target bounds
+violations and overlapping writes; composed relocations are outside this profile.
+
+The [gABI symbol contract](https://gabi.xinuos.com/elf/05-symtab.html) distinguishes
+undefined references, definitions, binding, type and visibility. This slice accepts
+named global/default-visibility function and object symbols only. Names are bounded
+borrowed bytes and never appear in errors/debug output. Resolve against definitions
+from explicitly supplied modules; missing, ambiguous or type-mismatched bindings
+fail. No host function addresses, fallback stubs, implicit filesystem search,
+weak-symbol rules, symbol interposition, IFUNC, TLS or initialization calls.
+
+Reevaluation of parser reuse: `object`'s general dynamic relocation iterator is
+section-table oriented, while our fixture profile intentionally has no section
+table. Keep the existing checked fixed-width reader for this narrowly bounded
+dynamic table; no library code is copied. Reconsider `object`/`goblin` when real
+module formats and broader linking semantics are needed.
+
+Accept only NULL, HASH, STRTAB/STRSZ, SYMTAB/SYMENT and RELA/RELASZ/RELAENT tags.
+Use the SysV hash table's bounded symbol count, without following guest hash chains;
+build one ordered export index instead. Reject DT_NEEDED, PLT/lazy binding and
+other tag groups. All modules still require an initialized executable entry in
+this fixture profile. Bias preserves page and p_align congruence; static ET_EXEC
+images retain the existing API and cannot be rebased.
+
+Before allocating, validate aggregate budgets, nonoverlapping module loads, symbol
+bindings, and all patch values. Then allocate a fresh private Memory, initialize all
+modules, apply patches and finalize protections. Expose one loaded program only
+after every step succeeds. This is atomic publication of a new process image, not
+runtime loading/unloading into an already running process.
+
+Caps: 64 modules, 64 dynamic records/module, 4,096 symbols and relocations/module,
+64 KiB strings/module, 128 bytes/name; also 4,096 aggregate symbols/relocations and
+64 MiB aggregate file/logical-memory bytes. Validate before allocation/traversal.
+For H loads, S symbols and R relocations, use sorted ranges and BTreeMap lookups:
+O(H log H + S log S + R log H + R log R + R log S) planning time, with name
+comparisons bounded at 128 bytes, O(H + S + R) metadata, and no recursion.
+Materialization adds O(M + (H + R) log H) time for M bytes and O(M) backing storage.
