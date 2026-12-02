@@ -114,6 +114,12 @@ pub(super) fn plan(
         Some(address)
     };
     let mut descriptors = Vec::with_capacity(count);
+    let first_load = source
+        .programs()
+        .iter()
+        .position(|p| p.kind == 1)
+        .ok_or(Error::Layout)?;
+    let mut phdr_seen = false;
     for (program, p) in source.programs().iter().enumerate() {
         if matches!(p.kind, 0 | 1) {
             continue;
@@ -130,6 +136,10 @@ pub(super) fn plan(
         match p.kind {
             2 | 7 => {} // Checked by the existing metadata inspector before materialization.
             6 => {
+                if phdr_seen || program >= first_load {
+                    return Err(Error::Descriptor);
+                }
+                phdr_seen = true;
                 if p.file.start != f.phoff
                     || p.file.end - p.file.start != f.phbytes
                     || p.memory_bytes != f.phbytes

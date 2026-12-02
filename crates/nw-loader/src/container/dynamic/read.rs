@@ -12,9 +12,15 @@ pub(super) struct Reader<'v, 'a> {
 }
 impl<'v, 'a> Reader<'v, 'a> {
     pub fn new(view: &'v ProgramPayloads<'a>, budget: &'v mut Budget) -> Result<Self, Error> {
-        let reservation =
-            budget.reserve(view.programs().len() * size_of::<&ProgramRange>() + 1024)?;
-        let mut loads: Vec<_> = view.programs().iter().filter(|p| p.kind == 1).collect();
+        let reservation = budget.reserve(view.programs().len() * size_of::<&ProgramRange>())?;
+        let bookkeeping = budget.reserve(32 * size_of::<Reservation>())?;
+        let mut retained = Vec::with_capacity(32);
+        retained.push(bookkeeping);
+        let mut loads = Vec::new();
+        loads
+            .try_reserve_exact(view.programs().len())
+            .map_err(|_| Error::Limit)?;
+        loads.extend(view.programs().iter().filter(|p| p.kind == 1));
         loads.sort_unstable_by_key(|p| p.address);
         let mut end = 0;
         for p in &loads {
@@ -43,7 +49,7 @@ impl<'v, 'a> Reader<'v, 'a> {
             loads,
             bytes: 0,
             budget,
-            retained: Vec::with_capacity(32),
+            retained,
             _loads: reservation,
         })
     }

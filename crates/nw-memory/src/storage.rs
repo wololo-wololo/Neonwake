@@ -2,6 +2,8 @@ use super::{Backend, Error, Protection, exclusive, host, shared};
 use std::sync::{Arc, RwLock};
 #[cfg(test)]
 thread_local! { pub(crate) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+#[cfg(test)]
+thread_local! { pub(crate) static ALLOCATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn failure(point: &str) -> Result<(), Error> {
     #[cfg(test)]
     if FAIL.with(|f| f.get() == point) {
@@ -39,6 +41,8 @@ impl Storage {
         }
     }
     pub fn new(size: usize, backend: Backend) -> Result<Self, Error> {
+        #[cfg(test)]
+        ALLOCATION_ATTEMPTS.with(|n| n.set(n.get() + 1));
         failure("allocate")?;
         match backend {
             Backend::Host => Ok(Self::Host(nw_host::Backing::new(size).map_err(host)?)),

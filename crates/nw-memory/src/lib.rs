@@ -18,6 +18,10 @@ use storage::{Storage, View};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn fresh() -> Result<u64, Error> {
+    #[cfg(test)]
+    if storage::FAIL.with(|f| f.get() == "identity") {
+        return Err(Error::Overflow);
+    }
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| Error::Overflow)
@@ -327,9 +331,12 @@ impl Memory {
             s.allocated = total;
             s.allocating += 1;
         }
-        let created = Storage::new(size, self.0.backend).and_then(|storage| {
+        // Claim the fallible identity before creating an OS owner. In a private
+        // space, identity exhaustion must not clean up through an unreported Drop.
+        let created = fresh().and_then(|id| {
+            let storage = Storage::new(size, self.0.backend)?;
             Ok(Arc::new(Backing {
-                id: BackingId(fresh()?),
+                id: BackingId(id),
                 size,
                 storage,
                 access: Mutex::new(Access::default()),

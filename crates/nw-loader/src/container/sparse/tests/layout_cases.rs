@@ -240,15 +240,18 @@ fn tls_relro_notes_sections_and_phdr_are_declarations_not_owners() {
     p[0] = load(0, 0x8000, 512, 1024, 5);
     p[1].file = 0x180;
     p[1].va = 0x8180;
-    p.push(P {
-        kind: 6,
-        flags: 4,
-        file: 64,
-        va: 0x8040,
-        size: 4 * 56,
-        mem: 4 * 56,
-        align: 8,
-    });
+    p.insert(
+        0,
+        P {
+            kind: 6,
+            flags: 4,
+            file: 64,
+            va: 0x8040,
+            size: 4 * 56,
+            mem: 4 * 56,
+            align: 8,
+        },
+    );
     let b = input(&p, Role::Main, 0x81f0);
     let image = plan(&b, Backend::Model, Limits::default())
         .unwrap()
@@ -261,11 +264,80 @@ fn tls_relro_notes_sections_and_phdr_are_declarations_not_owners() {
         .unwrap();
     assert_eq!(&out, &b[elf(&b)..elf(&b) + 64]);
     image.close().unwrap();
-    p[3].va += 8;
+    p[0].va += 8;
     assert_eq!(
         layout(&input(&p, Role::Main, 0x81f0), Role::Main, 0).unwrap_err(),
         Error::Descriptor
     );
+    p[0].va -= 8;
+    let mut after = p.clone();
+    after.rotate_left(1);
+    assert_eq!(
+        layout(&input(&after, Role::Main, 0x81f0), Role::Main, 0).unwrap_err(),
+        Error::Descriptor
+    );
+    p.insert(0, p[0]);
+    for d in &mut p[..2] {
+        d.size = 5 * 56;
+        d.mem = 5 * 56;
+    }
+    assert_eq!(
+        layout(&input(&p, Role::Main, 0x81f0), Role::Main, 0).unwrap_err(),
+        Error::Descriptor
+    );
+}
+
+#[test]
+fn large_pure_bss_and_stack_policy_do_not_allocate_padding_or_stack() {
+    for size in [4096, 1 << 20, 65 << 20] {
+        let mut p = basic();
+        p[2].size = 0;
+        p[2].mem = size;
+        p.push(P {
+            kind: 0x6474e551,
+            flags: 6,
+            file: 0,
+            va: 0,
+            size: 0,
+            mem: 1 << 20,
+            align: 16,
+        });
+        let b = input(&p, Role::Main, 0x8000);
+        for backend in [Backend::Model, Backend::Host] {
+            let checked = plan(&b, backend, Limits::default()).unwrap();
+            assert_eq!(checked.cost().mappings, 2);
+            assert_eq!(checked.cost().logical_bytes, 1024 + size as usize);
+            let stack = &checked.modules()[0].layout().descriptors()[1];
+            assert_eq!(stack.memory, None);
+            assert_eq!(stack.declared_memory_bytes, 1 << 20);
+            let image = checked.materialize().unwrap();
+            let s = &image.segments()[1];
+            assert_eq!(
+                image
+                    .memory()
+                    .lease_read(s.mapping)
+                    .unwrap()
+                    .backing_version()
+                    .unwrap()
+                    .1,
+                0
+            );
+            let mut chunk = [0xff; 4096];
+            for offset in [0, (size - 4096) / 2, size - 4096] {
+                image
+                    .memory()
+                    .read_exact(GuestVa(0x18000 + offset), &mut chunk)
+                    .unwrap();
+                assert_eq!(chunk, [0; 4096]);
+            }
+            image.close().unwrap();
+        }
+        p[3].flags = 7;
+        assert_eq!(
+            layout(&input(&p, Role::Main, 0x8000), Role::Main, 0).unwrap_err(),
+            Error::Descriptor
+        );
+    }
 }
 
 #[test]

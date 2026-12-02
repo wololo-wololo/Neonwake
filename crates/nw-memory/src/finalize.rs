@@ -87,6 +87,20 @@ pub fn initial_storage_cost(backend: Backend, size: usize) -> Result<(usize, usi
 mod tests {
     use super::*;
     #[test]
+    fn identity_exhaustion_precedes_storage_creation_and_refunds_admission() {
+        for backend in [Backend::Model, Backend::Host] {
+            let m = Memory::with_backend(4096, backend);
+            let before = storage::ALLOCATION_ATTEMPTS.with(|n| n.get());
+            storage::FAIL.with(|f| f.set("identity"));
+            let result = m.allocate(4096);
+            storage::FAIL.with(|f| f.set(""));
+            assert_eq!(result, Err(Error::Overflow));
+            assert_eq!(storage::ALLOCATION_ATTEMPTS.with(|n| n.get()), before);
+            assert_eq!(m.stats().unwrap(), MemoryStats::default());
+            m.close_private().unwrap();
+        }
+    }
+    #[test]
     fn explicit_cleanup_and_cost_on_both_backends() {
         for backend in [Backend::Model, Backend::Host] {
             let m = Memory::with_backend(8192, backend);
