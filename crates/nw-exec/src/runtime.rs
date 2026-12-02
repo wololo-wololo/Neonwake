@@ -39,17 +39,21 @@ struct TlsOwner {
 impl TlsOwner {
     fn release(&mut self, memory: &Memory) -> Result<(), Error> {
         if let Some(mapping) = self.mapping {
-            memory.unmap(mapping)?;
-            self.mapping = None;
+            match memory.unmap(mapping) {
+                Ok(()) | Err(nw_memory::Error::StaleMapping) => self.mapping = None,
+                Err(error) => return Err(error.into()),
+            }
         }
-        memory.free(self.backing)?;
-        Ok(())
+        match memory.free(self.backing) {
+            Ok(()) | Err(nw_memory::Error::UnknownBacking) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
 struct State {
     memory: Memory,
-    tls: GuestVa,
+    tls: Mapping,
     // Safety invariant: every value is `Code::address` of a `Runtime::code`
     // entry, and that `Runtime` is borrowed for as long as this `State` is set.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
@@ -189,7 +193,7 @@ impl Runtime {
         };
         let result = (|| {
             if !template.is_empty() {
-                memory.write_exact(tls, template)?;
+                memory.try_lease(mapping)?.write(tls, template)?;
             }
             let callbacks = self.callbacks.clone();
             std::thread::scope(|scope| {
@@ -206,7 +210,7 @@ impl Runtime {
                             }
                             *cell.borrow_mut() = Some(State {
                                 memory: memory.clone(),
-                                tls,
+                                tls: mapping,
                                 callbacks,
                                 cancel,
                                 depth: 0,
@@ -347,11 +351,24 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
             state.memory.read_exact(address, &mut bytes)?;
             Ok::<_, Error>(u64::from_le_bytes(bytes))
         };
+        let read_tls = |offset| {
+            let mut bytes = [0; 8];
+            state
+                .memory
+                .try_lease_read(state.tls)?
+                .read(GuestVa(state.tls.range().start().0 + offset), &mut bytes)?;
+            Ok::<_, Error>(u64::from_le_bytes(bytes))
+        };
         match operation {
-            0 => read(state.tls),
+            0 => read_tls(0),
             1 => {
-                let value = read(state.tls)?.checked_add(x).ok_or(Error::Range)?;
-                state.memory.write_exact(state.tls, &value.to_le_bytes())?;
+                let mut lease = state.memory.try_lease(state.tls)?;
+                let mut bytes = [0; 8];
+                lease.read(state.tls.range().start(), &mut bytes)?;
+                let value = u64::from_le_bytes(bytes)
+                    .checked_add(x)
+                    .ok_or(Error::Range)?;
+                lease.write(state.tls.range().start(), &value.to_le_bytes())?;
                 Ok(value)
             }
             3 => {
@@ -367,13 +384,13 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 }
                 Err(Error::Cancelled)
             }
-            7 => read(GuestVa(state.tls.0 + 8)), // zero-fill evidence
+            7 => read_tls(8), // zero-fill evidence
             8 => {
                 let offset = x as i64;
                 if !(-64..=-8).contains(&offset) {
                     return Err(Error::Range);
                 }
-                read(GuestVa(state.tls.0 + (offset + 64) as u64))
+                read_tls((offset + 64) as u64)
             }
             _ => Err(Error::MissingImport),
         }
@@ -407,5 +424,53 @@ extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u6
             });
             0 // error is sticky and run returns Err, never a successful zero result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tls_access_and_retirement_use_the_original_mapping_identity() {
+        let memory = Memory::with_backend(128, nw_memory::Backend::Model);
+        let backing = memory.allocate(64).unwrap();
+        let range = ByteRange::new(GuestVa(TLS_BASE), 64).unwrap();
+        let old = memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory.unmap(old).unwrap();
+        memory.free(backing).unwrap();
+        let fresh = memory.allocate(64).unwrap();
+        let replacement = memory.map(range, fresh, 0, Protection::ReadWrite).unwrap();
+        memory.write_exact(range.start(), &[9; 64]).unwrap();
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(State {
+                memory: memory.clone(),
+                tls: old,
+                callbacks: Arc::new(BTreeMap::new()),
+                cancel: Arc::new(AtomicBool::new(false)),
+                depth: 0,
+                error: None,
+                calls: Arc::new(AtomicU64::new(0)),
+            })
+        });
+        for (operation, x) in [(0, 0), (1, 1), (7, 0), (8, (-64i64) as u64)] {
+            assert_eq!(
+                dispatch(operation, x, 0),
+                Err(Error::Memory(nw_memory::Error::StaleMapping))
+            );
+        }
+        STATE.with(|cell| cell.borrow_mut().take());
+        let mut owner = TlsOwner {
+            mapping: Some(old),
+            backing,
+        };
+        owner.release(&memory).unwrap();
+        assert!(owner.mapping.is_none());
+        let mut bytes = [0; 64];
+        memory.read_exact(range.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [9; 64]);
+        memory.unmap(replacement).unwrap();
+        memory.free(fresh).unwrap();
     }
 }

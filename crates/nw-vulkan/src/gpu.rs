@@ -878,7 +878,10 @@ impl Gpu {
 }
 
 /// Used only by the Windows presentation check.
-#[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used only by presentation")
+)]
 impl Gpu {
     /// Creates a binary semaphore owned by `self`.
     pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
