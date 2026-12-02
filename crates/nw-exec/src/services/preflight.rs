@@ -1,27 +1,20 @@
 //! Non-executing preflight of #62 import requirements against a Registry.
-use super::{Missing, ProviderId, Registry, Status};
+use super::{Missing, ProviderId, ProviderKey, Registry, Status};
 use nw_loader::container::linkage::{Definition, LinkageReport, Outcome};
 use std::fmt;
 
 /// Matches the #62 default symbol cap; checked before any work.
 pub const MAX_IMPORTS: usize = 262_144;
-/// Providers declare functions; data-object imports need a separate contract.
+/// Function imports: some toolchains leave undefined function symbols untyped,
+/// so STT_NOTYPE is accepted too. Object, TLS and other kinds are rejected.
+pub const STT_NOTYPE: u8 = 0;
 pub const STT_FUNC: u8 = 2;
-
-#[derive(Clone, Copy)]
-pub(super) struct ImportKey<'a> {
-    pub module: &'a [u8],
-    pub library: &'a [u8],
-    pub nid: &'a [u8],
-    pub module_version: u16,
-    pub library_version: u16,
-}
 /// The fields of one #62 `SymbolRequirement` that preflight consumes.
 #[derive(Clone, Copy)]
 pub(super) struct Import<'a> {
     pub defined: bool,
-    pub key: Option<ImportKey<'a>>,
-    pub kind: u8,
+    /// The decoded #62 identity as a key, and the identity's symbol kind.
+    pub identity: Option<(ProviderKey<'a>, u8)>,
     pub outcome: Outcome,
 }
 /// One import bound to a provider. `requirement` indexes `LinkageReport::symbols()`.
@@ -47,7 +40,7 @@ pub enum Reason {
     /// A required import whose provider is a diagnostic trap.
     Trap,
     Unsupported,
-    /// The import is not a function symbol.
+    /// The import is neither STT_FUNC nor STT_NOTYPE.
     Kind,
     /// The #62 outcome cannot be satisfied by a service provider.
     Linkage(Outcome),
@@ -89,15 +82,17 @@ pub fn preflight(
     check(
         registry,
         report.symbols().iter().map(|s| Import {
-            key: s.identity.map(|i| ImportKey {
-                module: i.module,
-                library: i.library,
-                nid: i.nid,
-                module_version: i.module_version,
-                library_version: i.library_version,
+            identity: s.identity.map(|i| {
+                let key = ProviderKey {
+                    module: i.module,
+                    library: i.library,
+                    nid: i.nid,
+                    module_version: i.module_version,
+                    library_version: i.library_version,
+                };
+                (key, i.kind)
             }),
             defined: s.definition != Definition::Undefined,
-            kind: s.source.kind,
             outcome: s.outcome,
         }),
     )
@@ -151,10 +146,10 @@ fn classify(registry: &Registry, import: Import<'_>) -> Option<Result<ProviderId
         Outcome::UnresolvedWeakPolicy => true,
         other => return Some(Err(Reason::Linkage(other))),
     };
-    let Some(key) = import.key else {
+    let Some((key, kind)) = import.identity else {
         return Some(Err(Reason::Linkage(import.outcome)));
     };
-    if import.kind != STT_FUNC {
+    if !matches!(kind, STT_FUNC | STT_NOTYPE) {
         return Some(Err(Reason::Kind));
     }
     Some(match registry.find(key) {

@@ -6,25 +6,26 @@ mod preflight;
 mod signature;
 #[cfg(test)]
 mod tests;
-use preflight::ImportKey;
+use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
-pub use preflight::{Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, preflight};
-pub use signature::{
-    Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_STRING, Null, Ret, Signature, Value, Width,
+pub use preflight::{
+    Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
+pub use signature::{Arg, Len, MAX_ARGS, MAX_BUFFER, MAX_STRING, Null, Ret, Signature, Width};
 
 pub const MAX_PROVIDERS: usize = 4096;
-/// Longest module, library or NID name a provider may declare, in bytes.
+/// Longest module or library name a provider may declare, in bytes.
 pub const MAX_NAME: usize = 255;
 
 /// The #62 linkage identity: module and library names, NID and raw versions.
 /// Version compatibility is exact equality; no range policy is implied.
+/// Providers hold `'static` keys; preflight borrows keys from the report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ProviderKey {
-    pub module: &'static [u8],
-    pub library: &'static [u8],
-    pub nid: &'static [u8],
+pub struct ProviderKey<'a> {
+    pub module: &'a [u8],
+    pub library: &'a [u8],
+    pub nid: &'a [u8],
     pub module_version: u16,
     pub library_version: u16,
 }
@@ -38,7 +39,7 @@ pub enum Status {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Provider {
-    pub key: ProviderKey,
+    pub key: ProviderKey<'static>,
     pub signature: Signature,
     pub status: Status,
 }
@@ -48,8 +49,10 @@ pub struct ProviderId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistryError {
     TooManyProviders,
-    /// Input index of a provider with an empty or overlong name.
+    /// Input index of a provider with an empty or overlong module/library name.
     Name(usize),
+    /// Input index of a provider whose NID is not 11 identity-alphabet bytes.
+    Nid(usize),
     /// Input index of a provider whose signature exceeds a cap or is inconsistent.
     Signature(usize),
     /// Input indexes of the first two providers with an identical key.
@@ -61,6 +64,7 @@ impl RegistryError {
         match self {
             Self::TooManyProviders => "provider-limit-exceeded",
             Self::Name(_) => "provider-name-invalid",
+            Self::Nid(_) => "provider-nid-invalid",
             Self::Signature(_) => "provider-signature-invalid",
             Self::Duplicate(..) => "provider-duplicate-key",
             Self::Allocation => "provider-allocation-failed",
@@ -91,11 +95,14 @@ impl Registry {
             .map_err(|_| RegistryError::Allocation)?;
         for (i, p) in providers.iter().enumerate() {
             let k = p.key;
-            if ![k.module, k.library, k.nid]
+            if ![k.module, k.library]
                 .iter()
                 .all(|n| (1..=MAX_NAME).contains(&n.len()))
             {
                 return Err(RegistryError::Name(i));
+            }
+            if !is_nid(k.nid) {
+                return Err(RegistryError::Nid(i));
             }
             if !p.signature.valid() {
                 return Err(RegistryError::Signature(i));
@@ -130,7 +137,7 @@ impl Registry {
     }
     /// Exact key lookup, else whether the same names and NID exist at another
     /// version. O(log P) key comparisons.
-    fn find(&self, key: ImportKey<'_>) -> Result<ProviderId, Missing> {
+    fn find(&self, key: ProviderKey<'_>) -> Result<ProviderId, Missing> {
         let names = |p: &Provider| (p.key.module, p.key.library, p.key.nid);
         let wanted = (key.module, key.library, key.nid);
         let start = self.providers.partition_point(|p| names(p) < wanted);
