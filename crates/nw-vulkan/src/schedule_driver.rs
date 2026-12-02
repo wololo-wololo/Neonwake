@@ -765,4 +765,55 @@ mod tests {
         driver.finish().unwrap();
         eprintln!("actual Vulkan preparation failure checkpoints={count}");
     }
+
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn first_access_prepare_failures_retire_atlas_table_and_allocations() {
+        use crate::schedule::Slice;
+        let plan = Plan {
+            table: Some(crate::residency::AddressTable {
+                words: vec![0, 0, 64, 0, 0, 1, 1, 0],
+                arena_bytes: 64,
+            }),
+            inputs: vec![vec![0; 64]],
+            slices: vec![
+                Slice {
+                    group: 0,
+                    offset: 0,
+                    len: 64,
+                    write: false,
+                },
+                Slice {
+                    group: 0,
+                    offset: 48,
+                    len: 8,
+                    write: true,
+                },
+            ],
+            operations: vec![Operation::Walk {
+                root: 0,
+                selector: 0,
+                max_steps: 1,
+                output: 1,
+            }],
+            barriers: vec![vec![]],
+        };
+        let mut driver = Vulkan::new(0).unwrap();
+        FAULT.set((0, 0));
+        let batch = driver.prepare(&plan).unwrap();
+        let count = FAULT.get().1;
+        driver.retire(batch).unwrap();
+        assert!(count >= 14);
+        for at in 1..=count {
+            FAULT.set((at, 0));
+            assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
+            FAULT.set((0, 0));
+            assert_eq!(driver.retained_objects(), 0);
+            assert_eq!(driver.allocation_usage().allocated_bytes, 0);
+            assert_eq!(driver.allocation_usage().allocations, 0);
+            assert!(driver.messages().is_empty(), "{:?}", driver.messages());
+        }
+        driver.finish().unwrap();
+        eprintln!("first-access actual preparation failure checkpoints={count}");
+    }
 }

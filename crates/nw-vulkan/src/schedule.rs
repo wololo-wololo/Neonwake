@@ -621,7 +621,9 @@ impl<D: Driver> Core<D> {
                 }
                 Operation::DispatchIndirect { .. } => 40,
                 Operation::Walk { .. } => {
-                    bytes + plan.table.as_ref().map_or(0, |t| t.encoded().len() * 2) + 40
+                    // Atlas, table words/encoding/device copy, and guard/device/
+                    // CPU readback. Metadata and allocation padding are separate.
+                    bytes + plan.table.as_ref().map_or(0, |t| t.words.len() * 4 * 3) + 60
                 }
                 _ => 0,
             })
