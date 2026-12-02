@@ -1,0 +1,18 @@
+neonwake-fixture 1 synthetic
+requires synthetic
+
+# Canonical words 1, 2, 3. Splitting the destination forces two dispatch chunks.
+# The first destination is also the source of the second chunk.
+backing hex=010000000200000003000000
+map va=0x10000 size=8 backing=0 offset=0 access=r
+map va=0x20000 size=4 backing=0 offset=4 access=rw
+map va=0x20004 size=4 backing=0 offset=8 access=rw
+
+# Dispatch x -> x + 7 on two source words from 0x10000 to 0x20000.
+payload kind=synthetic-shader hex=0100000007000000
+payload kind=synthetic-commands hex=0307574e000000000000010000000000000002000000000002000000
+submit queue=0 payload=1 work=1
+
+# The CPU oracle applies the shader to the original input [1, 2].
+expect backing=0 offset=0 hex=010000000800000009000000
+end

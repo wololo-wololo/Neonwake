@@ -163,6 +163,9 @@ fn packet(
         _ => Err(Reason::UnsupportedPacket.into()),
     }
 }
+#[cfg(test)]
+thread_local! { static OVERLAP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn transfer(
     fixture: &Fixture,
     c: &Canonical,
@@ -173,6 +176,36 @@ fn transfer(
 ) -> Result<(Vec<Binding>, Vec<Operation>), Diagnostic> {
     let sources = c.parts(fixture, source, len, false)?;
     let targets = c.parts(fixture, target, len, true)?;
+    // Validate the whole canonical transfer before chunk lowering. A write in
+    // one chunk must not clobber a later source chunk through another alias.
+    // This bounded backend rejects overlapping copies instead of claiming the
+    // CPU oracle's snapshot semantics without a real scratch representation.
+    if sources.len() + targets.len() > nw_vulkan::schedule::MAX_BINDINGS {
+        return Err(Reason::LimitExceeded.into());
+    }
+    let intervals = |bindings: &[Binding]| -> Result<Vec<_>, Diagnostic> {
+        bindings
+            .iter()
+            .map(|b| {
+                let lease = c.memory.try_lease_read(b.mapping).map_err(failure)?;
+                let (id, _) = lease.backing_version().map_err(failure)?;
+                let start = lease.backing_offset() as u64
+                    + (b.range.start().0 - b.mapping.range().start().0);
+                Ok((id, start, start + b.range.len()))
+            })
+            .collect()
+    };
+    let input = intervals(&sources)?;
+    let output = intervals(&targets)?;
+    if input.iter().any(|&(id, start, end)| {
+        output.iter().any(|&(other, lo, hi)| {
+            #[cfg(test)]
+            OVERLAP_COMPARISONS.set(OVERLAP_COMPARISONS.get() + 1);
+            id == other && start < hi && lo < end
+        })
+    }) {
+        return Err(Reason::UnsupportedCapability.into());
+    }
     let (mut si, mut ti, mut so, mut to) = (0, 0, 0, 0);
     let mut bindings = Vec::new();
     let mut ops = Vec::new();
@@ -429,6 +462,80 @@ pub fn replay_gpu(fixture: Fixture, device: usize) -> Report {
 mod tests {
     use super::*;
     const FIXTURE: &[u8] = include_bytes!("../../../fixtures/synthetic/compute-alias.nwfix");
+    const CROSS_CHUNK: [&[u8]; 2] = [
+        include_bytes!("../../../fixtures/synthetic/cross-chunk-copy.nwfix"),
+        include_bytes!("../../../fixtures/synthetic/cross-chunk-dispatch.nwfix"),
+    ];
+    #[test]
+    fn transfer_overlap_work_is_capped_before_comparisons_and_handles_high_addresses() {
+        for n in [1, 8, 32, 33] {
+            let mut text = String::from(
+                "neonwake-fixture 1 synthetic\nrequires synthetic\nbacking size=512 fill=0\n",
+            );
+            for i in 0..n {
+                text.push_str(&format!("map va={} size=4 backing=0 offset={} access=r\nmap va={} size=4 backing=0 offset={} access=rw\n",0x10000+i*4,i*4,0x20000+i*4,256+i*4));
+            }
+            text.push_str("payload kind=synthetic-commands hex=0206574e0000010000000000000002000000000001000000\nsubmit queue=0 payload=0 work=1\nexpect backing=0 offset=0 hex=00000000\nend\n");
+            let f = Fixture::parse(text.as_bytes()).unwrap();
+            let c = Canonical::new(&f).unwrap();
+            OVERLAP_COMPARISONS.set(0);
+            let result = transfer(&f, &c, 0x10000, 0x20000, n * 4, &[]);
+            if n <= 32 {
+                assert!(result.is_ok());
+                assert_eq!(OVERLAP_COMPARISONS.get(), n * n);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Diagnostic {
+                        reason: Reason::LimitExceeded,
+                        ..
+                    })
+                ));
+                assert_eq!(OVERLAP_COMPARISONS.get(), 0);
+            }
+        }
+        let text = "neonwake-fixture 1 synthetic\nrequires synthetic\nbacking size=256 fill=0\nmap va=0xffffffffffffffe0 size=16 backing=0 offset=128 access=r\nmap va=0x20000 size=16 backing=0 offset=192 access=rw\npayload kind=synthetic-commands hex=0206574ee0ffffffffffffff000002000000000004000000\nsubmit queue=0 payload=0 work=1\nexpect backing=0 offset=192 hex=00000000\nend\n";
+        let f = Fixture::parse(text.as_bytes()).unwrap();
+        let c = Canonical::new(&f).unwrap();
+        assert!(transfer(&f, &c, u64::MAX - 31, 0x20000, 16, &[]).is_ok());
+    }
+
+    #[test]
+    fn canonical_transfer_overlap_rejects_before_chunk_lowering() {
+        for data in CROSS_CHUNK {
+            let f = Fixture::parse(data).unwrap();
+            assert_eq!(
+                crate::replay(Fixture::parse(data).unwrap(), None).verdict,
+                Verdict::Pass
+            );
+            let c = Canonical::new(&f).unwrap();
+            let result = transfer(&f, &c, 0x10000, 0x20000, 8, &[]);
+            assert!(matches!(
+                result,
+                Err(Diagnostic {
+                    reason: Reason::UnsupportedCapability,
+                    ..
+                })
+            ));
+            assert_eq!(c.memory.pending_operations(), Ok(0));
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn gpu_cross_chunk_overlap_never_submits_or_publishes() {
+        for data in CROSS_CHUNK {
+            let report = replay_gpu(Fixture::parse(data).unwrap(), 0);
+            assert_eq!(report.verdict, Verdict::Fail, "{}", report.to_json());
+            assert_eq!(report.submissions[0].executed, 0);
+            assert!(report.submissions[0].generations.is_empty());
+            assert!(report.outputs.is_empty());
+            let stats = report.gpu.unwrap().stats;
+            assert_eq!(
+                (stats.submitted, stats.gpu_complete, stats.published),
+                (0, 0, 0)
+            );
+        }
+    }
     #[test]
     fn canonical_fixture_initialization_preserves_guest_permissions_and_aliases() {
         let f = Fixture::parse(FIXTURE).unwrap();
