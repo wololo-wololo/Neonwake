@@ -10,7 +10,7 @@ use cost::Owned;
 
 #[cfg(test)]
 pub(in crate::container) use build::assert_budget_lifetimes;
-pub use identity::Identity;
+pub use identity::{Identity, is_nid};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
