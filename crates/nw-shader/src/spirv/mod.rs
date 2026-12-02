@@ -35,6 +35,7 @@
 
 mod words;
 
+use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
@@ -103,6 +104,17 @@ pub enum Error {
     TooLarge,
     /// More LDS than a workgroup can have.
     LdsSize(u32),
+    /// A workgroup barrier (`value`) that an invocation could skip by leaving
+    /// first: through a return or unreachable block it does not dominate, or
+    /// through the loop bound of a loop that runs before it. Vulkan leaves a
+    /// barrier that not every invocation reaches undefined (a hang or device
+    /// loss), while the guest releases it once the other waves have ended.
+    SkippableBarrier {
+        value: u32,
+    },
+    /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
+    /// operand type is invalid, so no valid SPIR-V could be emitted for it.
+    Invalid(String),
 }
 
 /// What the host must provide to run a module. The pipeline must request a
@@ -193,6 +205,10 @@ pub fn emit_compute(
     if function.stage != Stage::Compute {
         return Err(Error::Stage(function.stage));
     }
+    // The emitter assumes well-formed SSA and operand types, so a function
+    // built or edited outside the translator is checked before lowering.
+    crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
+    check_barriers(function)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
     }
@@ -1259,12 +1275,21 @@ impl<'f> Emitter<'f> {
                 };
                 self.capabilities.insert(capability);
                 self.interface.shuffle |= data.op == Op::Shuffle;
+                // `mask_bit` reads bit `lane & 31` of a word, so a lane at or
+                // past the wave would alias a launched one: check it first,
+                // as the interpreter stops there too.
                 let present = self.builtins().present;
+                let wave = self.u32(self.interface.wave_size)?;
+                let in_wave = self.icmp(op::U_LESS_THAN, args[1], wave)?;
                 let launched = self.mask_bit(present, args[1])?;
-                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[launched])?;
+                let readable = self.emit(op::LOGICAL_AND, Type::BOOL, &[in_wave, launched])?;
+                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[readable])?;
                 self.flag(absent, status::ABSENT_LANE)?;
+                // Never name an id past the subgroup, whose result is undefined.
+                let zero = self.u32(0)?;
+                let lane = self.select(Type::U32, in_wave, args[1], zero)?;
                 let scope = self.u32(words::SCOPE_SUBGROUP)?;
-                self.emit_to(opcode, type_id, id, &[scope, args[0], args[1]]);
+                self.emit_to(opcode, type_id, id, &[scope, args[0], lane]);
             }
             Op::UserData(i) if t == Type::U32 => {
                 let word = self.interface.user_data_word(i);
@@ -1374,7 +1399,8 @@ impl<'f> Emitter<'f> {
         let offset = if attr.offen { voffset } else { zero };
         let offset = self.iop_imm(op::I_ADD, offset, attr.offset)?;
 
-        // Swizzled: (index_msb * stride + offset_msb) * n + index_lsb * 4 + offset_lsb.
+        // Swizzled, with group = 2^(INDEX_STRIDE + 3) lanes:
+        // (index_msb * stride + offset_msb) * group + index_lsb * 4 + offset_lsb.
         let shift = self.iop_imm(op::I_ADD, index_stride, 3)?;
         let one = self.u32(1)?;
         let group = self.iop(op::SHIFT_LEFT_LOGICAL, one, shift)?;
@@ -1792,6 +1818,91 @@ impl<'f> Emitter<'f> {
     }
 }
 
+/// Fails with [`Error::SkippableBarrier`] unless every invocation reaches each
+/// workgroup barrier: its block must dominate every exit an invocation can
+/// reach (a guest return, an unreachable block), and no loop may reach it,
+/// since a loop's iteration bound is an exit of its own. O(v + b + e) for v values, b blocks and e edges.
+fn check_barriers(f: &Function) -> Result<(), Error> {
+    let barriers: Vec<(usize, Value)> = f
+        .order
+        .iter()
+        .flat_map(|&b| {
+            f.block(b)
+                .insts
+                .iter()
+                .filter(|&&v| f.op(v) == Op::Barrier)
+                .map(move |&v| (b.index(), v))
+        })
+        .collect();
+    if barriers.is_empty() {
+        return Ok(());
+    }
+    let succs = crate::ssa::build::block_successors(f);
+    let entry = f.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
+    // A structured merge nothing branches to (an unreachable block the
+    // structurizer adds) never runs, so it is not an exit.
+    let mut reachable = vec![false; f.blocks.len()];
+    reachable[entry] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let exits: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| {
+            matches!(
+                f.block(b).term,
+                Terminator::Return | Terminator::Unreachable
+            )
+        })
+        .map(|b| b.index())
+        .filter(|&b| reachable[b])
+        .collect();
+    // Loop headers, where the bound is checked, and every block after one.
+    let mut after_loop = vec![false; f.blocks.len()];
+    let mut stack: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| matches!(f.block(b).merge, Merge::Loop { .. }))
+        .map(|b| b.index())
+        .collect();
+    for &header in &stack {
+        after_loop[header] = true;
+    }
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !after_loop[s] {
+                after_loop[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    for (block, value) in barriers {
+        if after_loop[block] || !exits.iter().all(|&e| dominance.dominates(block, e)) {
+            return Err(Error::SkippableBarrier { value: value.0 });
+        }
+    }
+    Ok(())
+}
+
+/// The register type of an `n`-dword raw buffer access.
+fn dwords(n: u8) -> Type {
+    match n {
+        1 => Type::U32,
+        2 => Type::U32X2,
+        3 => Type::U32X3,
+        4 => Type::U32X4,
+        _ => Type::Void,
+    }
+}
+
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
 /// handles with the interpreter's meaning. Vector arithmetic is rejected: the
 /// interpreter computes only its first component. Lane reads take 32-bit
@@ -1850,6 +1961,18 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
         Op::LdsStore { .. } => matches!(a, [Type::U32, _, Type::BOOL]),
+        // `(desc, vindex, voffset, soffset, [data,] exec)`, as `buffer` reads them.
+        Op::BufferLoad {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => t == dwords(n) && a == [Type::U32X4, Type::U32, Type::U32, Type::U32, Type::BOOL],
+        Op::BufferStore {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => {
+            t == Type::Void
+                && matches!(a, [Type::U32X4, Type::U32, Type::U32, Type::U32, d, Type::BOOL] if *d == dwords(n))
+        }
         // The remaining operations check their own types when lowered.
         _ => true,
     }

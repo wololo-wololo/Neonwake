@@ -183,6 +183,15 @@ an address only the device knows (`ResourceBinding::DeviceAddress`) returns
 `Error::Unplanned`, until modules bind the device-address table. Because the
 address computation is still lowered, a program with `s_load` needs `shaderInt64`.
 
+`emit_compute` first runs `ssa::verify` and checks each operation's operand types,
+including buffer accesses, so a function built or edited outside the translator is
+rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
+SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+
+`guest::run_compute` binds guest memory: bindings with the same base, length and
+words share one host buffer, so a store through one is seen through the other, and
+any other overlap between bindings is rejected with `Error::GuestInterface`.
+
 **LDS.** The dispatch's LDS allocation (`lds_bytes`, at most `spirv::MAX_LDS_BYTES`)
 is a zero-initialized workgroup array of `lds_bytes / 4` words
 (`shaderZeroInitializeWorkgroupMemory`), declared only if the program uses LDS and
@@ -202,10 +211,12 @@ it and its later reads must. The runner rejects allocations above the device's
 - Within one instruction, SPIR-V doesn't define the order of different lanes'
   stores to the same dword, while the interpreter stores in lane order.
 - Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
-  interpreter instead releases a barrier when the other waves have ended, so a guest
-  program whose waves end before a barrier others reach has no defined lowering. An
-  invocation that returns early with `LOOP_LIMIT` or at an unreachable block before
-  a barrier can hang the dispatch instead of reporting its status.
+  interpreter instead releases a barrier when the other waves have ended. So
+  `emit_compute` lowers a barrier only if every invocation reaches it: its block
+  must dominate every reachable exit (a guest return or an unreachable block), and
+  no loop may run before it or around it, since the `LOOP_LIMIT` bound returns.
+  Anything else fails with `Error::SkippableBarrier` rather than risking a hang or
+  device loss. This rejects valid guest programs with loops before a barrier.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between
@@ -232,8 +243,11 @@ types without the interpreter's meaning) and growth. Its
 ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Eleven integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
-  with expected values computed without the compiler. `int-ops` covers most
+- Eleven integer fixtures (`testing::int_programs`), compared with expected values
+  computed per wave without the compiler. The nine without LDS run 64 invocations:
+  one full wave64, or two wave32 waves; the two LDS fixtures run one wave32's lanes.
+  The interpreter checks the same expectations, running two wave32 waves as a
+  workgroup that shares memory. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
   merge with a phi, and `nested-break` breaks from an arm of an inner loop.
@@ -252,9 +266,12 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
   `ComputeRun::run_group` runs the same program as an interpreter wave group.
 - A buffer-mode matrix: eight V# variants, each on the load and the store side,
-  compared word for word with the interpreter.
+  over one full wave of each size, compared word for word with the interpreter.
+- Aliased bindings: the load and store V#s name one guest buffer; both bindings
+  read back the interpreter's result. Partially overlapping bindings are rejected.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
-  loads, with a moved and an unaligned base), `ABSENT_LANE`,
+  loads, with a moved and an unaligned base), `ABSENT_LANE`
+  (a lane outside the launched lanes, and a lane past a full wave),
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
 
@@ -264,7 +281,9 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip. `neonwake
+reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
+on a device needs one whose subgroup size range includes 64. `neonwake
 vulkan-info` reports each device's `required_size_stage_bits`.
 
 ## Tests and limits
