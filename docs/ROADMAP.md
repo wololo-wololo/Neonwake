@@ -55,6 +55,12 @@ Neither issue is complete: queue semantics, SPIR-V and GPU execution remain.
 Its adoption table also maps later loader, wave, texture and RT candidates to the
 existing issues; these candidates do not change their acceptance gates.
 
+NW-21 (#22) implements [bounded GPU scheduling and publication](GPU_SCHEDULING.md)
+from its [researched plan](ISSUE_22_IMPLEMENTATION_PLAN.md): canonical-memory
+ownership, actual timeline completion, exact publication, deferred retirement and
+Vulkan replay. See the contract for hardware evidence and integration limits;
+synthetic completion does not establish title playability.
+
 NW-16 (#17) now has a [checked synthetic ELF64 loader](GUEST_LOADING.md) using the
 canonical memory service, with alias/publication tests, bounded ELF64 relocations
 and named imports between explicit modules in one process image. It establishes

@@ -1,5 +1,6 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -15,7 +16,17 @@ pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Call {
     Allocate,
+    /// The flush in `upload`.
+    Flush,
+    /// The invalidate in `download`.
+    Invalidate,
+    /// The descriptor pool and update in `check::record_dispatch`.
+    Descriptor,
+    /// Fails before `submit` submits.
     Submit,
+    /// After `enqueue` submitted: the work may run, and its outcome is
+    /// reported as unknown.
+    Submitted,
     Wait,
     #[cfg(windows)]
     PresentWait,
@@ -24,25 +35,44 @@ pub enum Call {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    /// The next call of this kind returns this result instead of running, as
+    /// if Vulkan had returned it.
+    Call(Call, vk::Result),
+    /// Counts every call. Call number `at`, from 1, fails with
+    /// `ERROR_OUT_OF_DEVICE_MEMORY`; `at == 0` only counts.
+    Nth { at: usize, count: usize },
+}
+
+#[cfg(test)]
 thread_local! {
-    /// The next matching call on this thread returns this result instead of
-    /// running, as if Vulkan had returned it.
-    pub static FAULT: std::cell::Cell<Option<(Call, vk::Result)>> =
-        const { std::cell::Cell::new(None) };
+    /// The fault injected on this thread, if any.
+    pub static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
     /// Set when a `Gpu` on this thread is dropped with completion unknown, so
     /// its objects are leaked rather than destroyed.
     pub static LEAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Returns the injected result for `call`, once. Always `Ok` outside tests.
+/// Returns the injected result for `call`. Always `Ok` outside tests.
 #[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
 pub(crate) fn injected(call: Call) -> Result<(), Error> {
     #[cfg(test)]
-    if let Some((target, result)) = FAULT.get()
-        && target == call
-    {
-        FAULT.set(None);
-        return Err(result.into());
+    match FAULT.get() {
+        Some(Fault::Call(target, result)) if target == call => {
+            FAULT.set(None);
+            return Err(result.into());
+        }
+        Some(Fault::Nth { at, count }) => {
+            FAULT.set(Some(Fault::Nth {
+                at,
+                count: count + 1,
+            }));
+            if at == count + 1 {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -73,6 +103,7 @@ pub struct Buffer {
     pub handle: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: usize,
+    allocation_size: u64,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -87,9 +118,9 @@ pub enum Object {
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
     Shader(vk::ShaderModule),
-    #[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
-    Semaphore(vk::Semaphore),
     View(vk::ImageView),
+    Semaphore(vk::Semaphore),
+    CommandBuffer(vk::CommandPool, vk::CommandBuffer),
 }
 
 impl Object {
@@ -117,8 +148,9 @@ impl Object {
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
                 Self::Shader(handle) => device.destroy_shader_module(handle, None),
-                Self::Semaphore(handle) => device.destroy_semaphore(handle, None),
                 Self::View(handle) => device.destroy_image_view(handle, None),
+                Self::Semaphore(handle) => device.destroy_semaphore(handle, None),
+                Self::CommandBuffer(pool, handle) => device.free_command_buffers(pool, &[handle]),
             }
         }
     }
@@ -130,6 +162,9 @@ pub struct Gpu {
     // without a custom allocator, owned only by this list and listed after
     // every object it was created from.
     objects: Vec<Object>,
+    batches: BTreeMap<u64, Vec<Object>>,
+    timeline: vk::Semaphore,
+    latest: u64,
     // Safety invariant: live, and owned by `objects`.
     pool: vk::CommandPool,
     // Safety invariant: live, and owned by `objects`.
@@ -141,14 +176,23 @@ pub struct Gpu {
     queue: vk::Queue,
     // Safety invariant: the memory properties of the device's physical device.
     memory: vk::PhysicalDeviceMemoryProperties,
+    atom_size: u64,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    // Safety invariant: if true, `in_flight` is true. Set when a submission's
+    // outcome is unknown, so its work may still run with no timeline value
+    // that proves it finished. Never cleared.
+    uncertain: bool,
+    closed: bool,
     // Safety invariant: initialized until `Drop::drop` runs.
     context: ManuallyDrop<Context>,
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
         if self.in_flight {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
@@ -156,6 +200,19 @@ impl Drop for Gpu {
             #[cfg(test)]
             LEAKED.set(true);
             return;
+        }
+        self.destroy_idle();
+    }
+}
+impl Gpu {
+    fn destroy_idle(&mut self) {
+        debug_assert!(!self.in_flight && !self.uncertain && !self.closed);
+        for (_, objects) in std::mem::take(&mut self.batches) {
+            for object in objects.into_iter().rev() {
+                // SAFETY: no work is pending and these uniquely owned children
+                // are destroyed in reverse construction order before parents.
+                unsafe { object.destroy(&self.device) };
+            }
         }
         for object in self.objects.drain(..).rev() {
             // SAFETY: `Object::destroy` needs a live, unused, unshared child
@@ -173,6 +230,7 @@ impl Drop for Gpu {
         // used again. The field invariant proves the first; this is its last
         // use. Its only child, the device, was just destroyed.
         unsafe { ManuallyDrop::drop(&mut self.context) };
+        self.closed = true;
     }
 }
 
@@ -181,9 +239,10 @@ impl Gpu {
     ///
     /// The caller must ensure that `physical` was enumerated from the instance
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
-    /// `dynamicRendering`, that `family` is one of its graphics and compute
-    /// queue families, and that the instance enabled every extension that the
-    /// device `extensions` depend on. Unsupported extensions are an error.
+    /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
+    /// graphics and compute queue families, and that the instance enabled every
+    /// extension that the device `extensions` depend on. Unsupported extensions
+    /// are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
@@ -224,11 +283,13 @@ impl Gpu {
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .dynamic_rendering(true);
+        let mut timeline_features =
+            vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .push_next(&mut features);
-        let mut info = info;
+        let mut info = info.push_next(&mut timeline_features);
         if presentation {
             info = info.push_next(&mut maintenance);
         }
@@ -239,6 +300,10 @@ impl Gpu {
                 .instance
                 .get_physical_device_memory_properties(physical)
         };
+        // SAFETY: physical belongs to this live context.
+        let atom_size = unsafe { context.instance.get_physical_device_properties(physical) }
+            .limits
+            .non_coherent_atom_size;
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
@@ -253,12 +318,18 @@ impl Gpu {
         // reads the null pool and fence, which are replaced before returning.
         let mut gpu = Self {
             objects: Vec::new(),
+            batches: BTreeMap::new(),
+            timeline: vk::Semaphore::null(),
+            latest: 0,
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             device,
             queue,
             memory,
+            atom_size,
             in_flight: false,
+            uncertain: false,
+            closed: false,
             context: ManuallyDrop::new(context),
         };
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
@@ -273,6 +344,14 @@ impl Gpu {
         gpu.fence = unsafe { gpu.device.create_fence(&info, None) }?;
         // SAFETY: as for the pool.
         unsafe { gpu.own(Object::Fence(gpu.fence)) };
+        let mut timeline_info =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
+        // SAFETY: timeline support was enabled, initial value is zero and the
+        // device is live. This semaphore is owned until all submissions retire.
+        gpu.timeline = unsafe { gpu.device.create_semaphore(&info, None) }?;
+        // SAFETY: new, uniquely owned child of this device.
+        unsafe { gpu.own(Object::Semaphore(gpu.timeline)) };
         Ok(gpu)
     }
 
@@ -330,7 +409,7 @@ impl Gpu {
     /// # Safety
     ///
     /// The caller must ensure that `size` is not zero, and that `usage` is a
-    /// non-empty combination of transfer and storage-buffer flags.
+    /// non-empty combination of transfer, vertex, indirect and storage-buffer flags.
     ///
     /// If this succeeds, the buffer is live until `self` is dropped, and its
     /// memory has every `required` flag and at least `size` bytes.
@@ -362,6 +441,7 @@ impl Gpu {
             handle,
             memory,
             size,
+            allocation_size: needs.size,
         })
     }
 
@@ -382,6 +462,8 @@ impl Gpu {
         // the count is 1. The pool is private to `self`, so `&mut self` gives
         // exclusive access.
         let commands = unsafe { self.device.allocate_command_buffers(&info) }?[0];
+        // SAFETY: the command buffer is a new child of the owned pool.
+        unsafe { self.own(Object::CommandBuffer(self.pool, commands)) };
         let info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `vkBeginCommandBuffer` needs a command buffer in the initial
@@ -457,13 +539,14 @@ impl Gpu {
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        injected(Call::Flush)?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
-        // range inside the mapping. The whole allocation is mapped, and offset 0
-        // with `WHOLE_SIZE` always meets the alignment rules. Flushing coherent
-        // memory is allowed.
+        // range inside the mapping. The whole allocation is mapped; mapped_range
+        // checks atom alignment and the allocation-tail exception against its size.
+        // Flushing coherent memory is allowed.
         unsafe {
             self.device
-                .flush_mapped_memory_ranges(&[whole_range(buffer)])
+                .flush_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
         }?;
         // SAFETY: `vkUnmapMemory` needs mapped memory. It was mapped above, and
         // `target` is not used again.
@@ -480,12 +563,13 @@ impl Gpu {
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
+        injected(Call::Invalidate)?;
         // SAFETY: as for the flush in `upload`, for
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
         unsafe {
             self.device
-                .invalidate_mapped_memory_ranges(&[whole_range(buffer)])
+                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
         }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
         // a target valid for writes of `buffer.size` bytes, with no overlap. `u8`
@@ -565,7 +649,9 @@ impl Gpu {
             // borrowing this Gpu; the presentation owner is on this thread.
             unsafe { self.device.device_wait_idle() }.map_err(Error::from)
         });
-        self.in_flight = result.is_err();
+        // An uncertain submission keeps `in_flight` set, as its invariant
+        // requires, even though the device is now idle.
+        self.in_flight = result.is_err() || self.uncertain;
         result
     }
 
@@ -601,15 +687,161 @@ impl Gpu {
     /// dropped. Use it when work outside [`Self::submit`], such as presentation,
     /// fails in a way that leaves its state unknown.
     pub fn mark_unknown(&mut self) {
+        // `uncertain` stops a later `completed` from declaring the device idle.
         self.in_flight = true;
+        self.uncertain = true;
     }
 }
 
-fn whole_range(buffer: Buffer) -> vk::MappedMemoryRange<'static> {
-    vk::MappedMemoryRange::default()
+impl Gpu {
+    pub fn retained_objects(&self) -> usize {
+        self.batches.values().map(Vec::len).sum()
+    }
+    pub fn noncoherent_available(&self) -> bool {
+        self.memory.memory_types_as_slice().iter().any(|m| {
+            m.property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && !m
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        })
+    }
+    pub fn checkpoint(&self) -> usize {
+        self.objects.len()
+    }
+    /// Move the newly recorded resources into a retained batch. Objects before
+    /// the checkpoint are persistent parents. If `id` is already retained, this
+    /// fails and the new objects stay owned by `self` until it is destroyed.
+    pub fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
+        match self.batches.entry(id) {
+            Entry::Occupied(_) => Err(Error::DuplicateBatch),
+            Entry::Vacant(batch) => {
+                batch.insert(self.objects.split_off(checkpoint));
+                Ok(())
+            }
+        }
+    }
+    /// # Safety
+    /// No pending work may use this batch, or any of its children.
+    pub unsafe fn retire(&mut self, id: u64) {
+        if let Some(objects) = self.batches.remove(&id) {
+            for object in objects.into_iter().rev() {
+                // SAFETY: caller proved completion; batch owns each object and
+                // reverse order destroys dependent children first.
+                unsafe { object.destroy(&self.device) };
+            }
+        }
+    }
+    /// # Safety
+    /// Commands must be executable, correctly synchronized, owned by a sealed
+    /// batch on this device and never previously submitted. value is the next
+    /// strictly increasing timeline value within the queried device limit.
+    pub unsafe fn enqueue(
+        &mut self,
+        commands: &[vk::CommandBuffer],
+        value: u64,
+    ) -> Result<(), Error> {
+        let commands: Vec<_> = commands
+            .iter()
+            .map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
+            .collect();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(self.latest)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let last = commands.len() - 1;
+        let infos: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let info = vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(c));
+                let info = if i == 0 && self.latest != 0 {
+                    info.wait_semaphore_infos(&waits)
+                } else {
+                    info
+                };
+                if i == last {
+                    info.signal_semaphore_infos(&signals)
+                } else {
+                    info
+                }
+            })
+            .collect();
+        let was_pending = self.in_flight;
+        self.in_flight = true;
+        // SAFETY: caller supplies valid recorded work, queue and semaphore are
+        // live and exclusively accessed; only earlier accepted work is waited
+        // on. ALL_COMMANDS signals cover the entire batch's resource uses.
+        let result = unsafe {
+            self.device
+                .queue_submit2(self.queue, &infos, vk::Fence::null())
+        };
+        // Tests can report an unknown outcome for work that was submitted.
+        let result =
+            result.and_then(|()| injected(Call::Submitted).map_err(|_| vk::Result::ERROR_UNKNOWN));
+        match result {
+            Ok(()) => {
+                self.latest = value;
+                Ok(())
+            }
+            Err(
+                e @ (vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            ) => {
+                // Vulkan guarantees this rejected submission changed no state.
+                self.in_flight = was_pending;
+                Err(e.into())
+            }
+            Err(e) => {
+                // The work may run, but `latest` can't say when it finishes.
+                // `in_flight` is set above, and `uncertain` keeps it set.
+                self.uncertain = true;
+                Err(e.into())
+            }
+        }
+    }
+    pub fn completed(&mut self) -> Result<u64, Error> {
+        if self.closed {
+            return Ok(self.latest);
+        }
+        // SAFETY: a live timeline semaphore owned by this device. No other
+        // thread can destroy it while this exclusive borrow exists.
+        let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
+        // After an unknown outcome, reaching `latest` doesn't prove that the
+        // uncertain submission finished.
+        if value >= self.latest && !self.uncertain {
+            self.in_flight = false;
+        }
+        Ok(value)
+    }
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if self.closed {
+            return Ok(());
+        }
+        if self.uncertain {
+            // Quarantined until process exit: `Drop` leaks everything.
+            return Err(Error::CompletionUnknown);
+        }
+        // SAFETY: exclusive access to this device and its only queue. Errors
+        // are propagated before claiming success; unknown work stays retained.
+        unsafe { self.device.device_wait_idle() }?;
+        self.in_flight = false;
+        self.destroy_idle();
+        Ok(())
+    }
+}
+
+fn mapped_range(buffer: Buffer, atom: u64) -> Result<vk::MappedMemoryRange<'static>, Error> {
+    let (offset, size) =
+        crate::schedule::atom_range(0, buffer.size as u64, buffer.allocation_size, atom)
+            .map_err(|_| Error::InvalidMemoryRange)?;
+    Ok(vk::MappedMemoryRange::default()
         .memory(buffer.memory)
-        .offset(0)
-        .size(vk::WHOLE_SIZE)
+        .offset(offset)
+        .size(size))
 }
 
 #[cfg(test)]

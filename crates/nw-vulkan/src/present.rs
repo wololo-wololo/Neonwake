@@ -859,7 +859,10 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop; process exit releases quarantined window"]
     fn presentation_wait_failure_retains_resources_and_fails() {
-        crate::gpu::FAULT.set(Some((Call::PresentWait, vk::Result::TIMEOUT)));
+        crate::gpu::FAULT.set(Some(crate::gpu::Fault::Call(
+            Call::PresentWait,
+            vk::Result::TIMEOUT,
+        )));
         crate::gpu::LEAKED.set(false);
         let expected = profiles(true).unwrap();
         let result = present_device(&expected, 0).unwrap();
@@ -873,7 +876,10 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU, the Khronos validation layer and a desktop"]
     fn finalization_failure_cannot_pass() {
-        crate::gpu::FAULT.set(Some((Call::Finish, vk::Result::ERROR_DEVICE_LOST)));
+        crate::gpu::FAULT.set(Some(crate::gpu::Fault::Call(
+            Call::Finish,
+            vk::Result::ERROR_DEVICE_LOST,
+        )));
         crate::gpu::LEAKED.set(false);
         let expected = profiles(true).unwrap();
         let result = present_device(&expected, 0).unwrap();

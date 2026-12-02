@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod fixture;
+mod gpu;
 pub mod json;
 mod matrix;
 mod memory;
@@ -13,6 +14,7 @@ mod report;
 mod synthetic;
 
 pub use fixture::{Fixture, MAX_FILE_BYTES};
+pub use gpu::replay_gpu;
 pub use matrix::{MAX_RESULTS_BYTES, Results, matrix_json};
 pub use replay::{Injection, replay};
 pub use report::{Completeness, Report, Verdict};

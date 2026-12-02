@@ -1,0 +1,799 @@
+//! Bounded canonical-memory admission and single-queue completion ownership.
+//! No Vulkan calls or unsafe code: the private driver owns that boundary.
+#![forbid(unsafe_code)]
+
+use nw_memory::{BackingId, ByteRange, Completion, CpuLease, Mapping, Memory, Publication};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+mod tests;
+
+pub const MAX_BINDINGS: usize = 64;
+pub const MAX_OPERATIONS: usize = 256;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Memory(nw_memory::Error),
+    Vulkan(crate::Error),
+    Capacity,
+    Invalid,
+    Unsupported,
+    StaleToken,
+    Shutdown,
+    Timeout,
+    DeviceLost,
+    CompletionUnknown,
+    Publication,
+}
+impl From<nw_memory::Error> for Error {
+    fn from(value: nw_memory::Error) -> Self {
+        Self::Memory(value)
+    }
+}
+impl From<crate::Error> for Error {
+    fn from(value: crate::Error) -> Self {
+        match value {
+            crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) => Self::DeviceLost,
+            crate::Error::CompletionUnknown => Self::CompletionUnknown,
+            value => Self::Vulkan(value),
+        }
+    }
+}
+
+/// A checked guest interval. Read/write means GPU output is published here.
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub mapping: Mapping,
+    pub range: ByteRange,
+    pub write: bool,
+}
+
+/// Deliberately bounded authored operations. Unknown guest shaders/pointers are
+/// not accepted by this API. Every index names a binding in the same submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Fill {
+        target: usize,
+        value: u32,
+    },
+    Word {
+        words: usize,
+        op: WordOp,
+    },
+    Transform {
+        words: usize,
+    },
+    Copy {
+        source: usize,
+        target: usize,
+    },
+    Draw {
+        vertices: usize,
+        target: usize,
+        arguments: Option<usize>,
+    },
+    DispatchIndirect {
+        words: usize,
+        arguments: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordOp {
+    Add(u32),
+    Xor(u32),
+    Mul(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    FillWrite,
+    CopyRead,
+    CopyWrite,
+    ComputeReadWrite,
+    VertexRead,
+    IndirectRead,
+    ImageCopyWrite,
+}
+impl Access {
+    fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::FillWrite | Self::CopyWrite | Self::ComputeReadWrite | Self::ImageCopyWrite
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub group: usize,
+    pub before: Access,
+    pub after: Access,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Slice {
+    pub group: usize,
+    pub offset: usize,
+    pub len: usize,
+    pub write: bool,
+}
+pub(crate) struct Plan {
+    pub inputs: Vec<Vec<u8>>,
+    /// Whether each group publishes output, and so needs to be read back.
+    pub outputs: Vec<bool>,
+    pub slices: Vec<Slice>,
+    pub operations: Vec<Operation>,
+    pub barriers: Vec<Vec<Dependency>>,
+}
+struct Part {
+    group: usize,
+    offset: usize,
+    len: usize,
+}
+struct Ownership {
+    publications: Vec<Publication>,
+    parts: Vec<Vec<Part>>,
+    _leases: Vec<CpuLease>,
+}
+struct Submitted {
+    completions: Vec<Completion>,
+    settled: usize,
+    parts: Vec<Vec<Part>>,
+    _leases: Vec<CpuLease>,
+}
+impl Ownership {
+    fn submit(self) -> Result<Submitted, Error> {
+        let mut completions: Vec<Completion> = Vec::new();
+        for publication in self.publications {
+            match publication.submit() {
+                Ok(c) => completions.push(c),
+                Err(e) => {
+                    // No driver submission has happened yet.
+                    for c in &mut completions {
+                        c.confirm_cancelled()?;
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(Submitted {
+            completions,
+            settled: 0,
+            parts: self.parts,
+            _leases: self._leases,
+        })
+    }
+}
+impl Submitted {
+    fn cancel(&mut self) -> Result<(), Error> {
+        for c in &mut self.completions[self.settled..] {
+            c.confirm_cancelled()?;
+            self.settled += 1;
+        }
+        Ok(())
+    }
+    fn publish(&mut self, bytes: &[Vec<u8>]) -> Result<(), Error> {
+        // Validate ALL output extents before changing any backing.
+        for parts in &self.parts {
+            for p in parts {
+                if bytes
+                    .get(p.group)
+                    .and_then(|b| b.get(p.offset..p.offset + p.len))
+                    .is_none()
+                {
+                    return Err(Error::Publication);
+                }
+            }
+        }
+        for (c, parts) in self
+            .completions
+            .iter_mut()
+            .zip(&self.parts)
+            .skip(self.settled)
+        {
+            let slices: Vec<_> = parts
+                .iter()
+                .map(|p| &bytes[p.group][p.offset..p.offset + p.len])
+                .collect();
+            c.publish_ranges(&slices)?;
+            self.settled += 1;
+        }
+        Ok(())
+    }
+}
+
+fn accesses(op: Operation) -> Vec<(usize, Access)> {
+    match op {
+        Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
+        Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
+        Operation::Transform { words } => vec![(words, Access::ComputeReadWrite)],
+        Operation::Copy { source, target } => {
+            vec![(source, Access::CopyRead), (target, Access::CopyWrite)]
+        }
+        Operation::Draw {
+            vertices,
+            target,
+            arguments,
+        } => {
+            let mut a = vec![
+                (vertices, Access::VertexRead),
+                (target, Access::ImageCopyWrite),
+            ];
+            if let Some(i) = arguments {
+                a.push((i, Access::IndirectRead));
+            }
+            a
+        }
+        Operation::DispatchIndirect { words, arguments } => vec![
+            (words, Access::ComputeReadWrite),
+            (arguments, Access::IndirectRead),
+        ],
+    }
+}
+
+/// Conservative per-backing hazards; remember every read since the last write.
+/// A single last-read record is insufficient when different consumers read it.
+pub(crate) fn dependencies(
+    slices: &[Slice],
+    operations: &[Operation],
+    groups: usize,
+) -> Result<Vec<Vec<Dependency>>, Error> {
+    let mut previous = vec![vec![Access::CopyWrite]; groups];
+    let mut result = Vec::with_capacity(operations.len());
+    for &op in operations {
+        let mut current: BTreeMap<usize, Vec<Access>> = BTreeMap::new();
+        for (index, access) in accesses(op) {
+            let s = slices.get(index).ok_or(Error::Invalid)?;
+            if access.writes() && !s.write {
+                return Err(Error::Invalid);
+            }
+            current.entry(s.group).or_default().push(access);
+        }
+        let mut barriers = Vec::new();
+        for (group, accesses) in current {
+            for &after in &accesses {
+                for &before in &previous[group] {
+                    if before.writes() || after.writes() {
+                        barriers.push(Dependency {
+                            group,
+                            before,
+                            after,
+                        });
+                    }
+                }
+            }
+            if accesses.iter().any(|a| a.writes()) {
+                previous[group] = accesses;
+            } else {
+                for a in accesses {
+                    if !previous[group].contains(&a) {
+                        previous[group].push(a);
+                    }
+                }
+            }
+        }
+        result.push(barriers);
+    }
+    Ok(result)
+}
+
+fn prepare(
+    memory: &Memory,
+    bindings: &[Binding],
+    operations: &[Operation],
+    budget: usize,
+) -> Result<(Plan, Ownership, usize), Error> {
+    if bindings.is_empty()
+        || bindings.len() > MAX_BINDINGS
+        || operations.is_empty()
+        || operations.len() > MAX_OPERATIONS
+    {
+        return Err(Error::Capacity);
+    }
+    let mut groups: BTreeMap<BackingId, Vec<(usize, CpuLease, usize, u64)>> = BTreeMap::new();
+    let mut sum = 0usize;
+    for (i, b) in bindings.iter().enumerate() {
+        let len = usize::try_from(b.range.len()).map_err(|_| Error::Capacity)?;
+        sum = sum
+            .checked_add(len)
+            .filter(|n| *n <= MAX_BYTES && *n <= budget)
+            .ok_or(Error::Capacity)?;
+        if b.range.start().0 % 4 != 0 || len % 4 != 0 {
+            return Err(Error::Invalid);
+        }
+        let lease = memory.try_lease_read(b.mapping)?;
+        let (id, version) = lease.backing_version()?;
+        let relative = b
+            .range
+            .start()
+            .0
+            .checked_sub(b.mapping.range().start().0)
+            .ok_or(Error::Invalid)?;
+        if relative
+            .checked_add(b.range.len())
+            .is_none_or(|end| end > b.mapping.range().len())
+        {
+            return Err(Error::Invalid);
+        }
+        let offset = lease
+            .backing_offset()
+            .checked_add(relative as usize)
+            .ok_or(Error::Capacity)?;
+        groups
+            .entry(id)
+            .or_default()
+            .push((i, lease, offset, version));
+    }
+    let mut plan = Plan {
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        slices: vec![
+            Slice {
+                group: 0,
+                offset: 0,
+                len: 0,
+                write: false
+            };
+            bindings.len()
+        ],
+        operations: operations.to_vec(),
+        barriers: Vec::new(),
+    };
+    let mut ownership = Ownership {
+        publications: Vec::new(),
+        parts: Vec::new(),
+        _leases: Vec::new(),
+    };
+    let mut total = 0usize;
+    for (_, mut entries) in groups {
+        entries.sort_by_key(|e| e.2);
+        let start = entries[0].2;
+        let end = entries
+            .iter()
+            .map(|e| e.2 + bindings[e.0].range.len() as usize)
+            .max()
+            .ok_or(Error::Invalid)?;
+        let size = end - start;
+        total = total
+            .checked_add(size)
+            .filter(|n| *n <= MAX_BYTES && *n <= budget)
+            .ok_or(Error::Capacity)?;
+        let mut input = vec![0; size];
+        let group = plan.inputs.len();
+        let version = entries[0].3;
+        let mut ranges = Vec::new();
+        let mut parts = Vec::new();
+        for (i, lease, offset, v) in &entries {
+            if *v != version {
+                return Err(Error::Memory(nw_memory::Error::Conflict));
+            }
+            let b = bindings[*i];
+            let offset = offset - start;
+            if offset % 4 != 0 {
+                return Err(Error::Unsupported);
+            }
+            let len = b.range.len() as usize;
+            lease.read(b.range.start(), &mut input[offset..offset + len])?;
+            plan.slices[*i] = Slice {
+                group,
+                offset,
+                len,
+                write: b.write,
+            };
+            if b.write {
+                ranges.push((b.mapping, b.range));
+                parts.push(Part { group, offset, len });
+            }
+        }
+        plan.outputs.push(!ranges.is_empty());
+        if ranges.is_empty() {
+            ownership._leases.extend(entries.into_iter().map(|e| e.1));
+        } else {
+            drop(entries);
+            ownership
+                .publications
+                .push(memory.begin_publication_ranges(&ranges, version)?);
+            ownership.parts.push(parts);
+        }
+        plan.inputs.push(input);
+    }
+    plan.barriers = dependencies(&plan.slices, operations, plan.inputs.len())?;
+    validate_operations(&plan)?;
+    Ok((plan, ownership, total))
+}
+
+fn validate_operations(plan: &Plan) -> Result<(), Error> {
+    for &op in &plan.operations {
+        let slice = |i| plan.slices.get(i).copied().ok_or(Error::Invalid);
+        match op {
+            Operation::Fill { target, .. } => {
+                slice(target)?;
+            }
+            Operation::Word { words, .. } => {
+                slice(words)?;
+            }
+            Operation::Transform { words } => {
+                slice(words)?;
+            }
+            Operation::Copy { source, target } => {
+                let (s, t) = (slice(source)?, slice(target)?);
+                if s.len != t.len
+                    || (s.group == t.group
+                        && s.offset < t.offset + t.len
+                        && t.offset < s.offset + s.len)
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            Operation::Draw {
+                vertices,
+                target,
+                arguments,
+            } => {
+                if slice(vertices)?.len != 24 || slice(target)?.len != 64 * 64 * 4 {
+                    return Err(Error::Unsupported);
+                }
+                if let Some(i) = arguments
+                    && slice(i)?.len != 16
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            Operation::DispatchIndirect { words, arguments } => {
+                slice(words)?;
+                if slice(arguments)?.len != 12 {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) enum SubmitError {
+    Rejected(Error),
+    Unknown(Error),
+}
+pub(crate) trait Driver {
+    type Batch;
+    fn prepare(&mut self, plan: &Plan) -> Result<Self::Batch, Error>;
+    fn submit(&mut self, batch: &mut Self::Batch, value: u64) -> Result<(), SubmitError>;
+    fn completed(&mut self) -> Result<u64, Error>;
+    fn readback(&mut self, batch: &mut Self::Batch) -> Result<Vec<Vec<u8>>, Error>;
+    fn retire(&mut self, batch: Self::Batch) -> Result<(), Error>;
+    fn finish(&mut self) -> Result<(), Error>;
+    fn max_difference(&self) -> u64;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    epoch: u64,
+    value: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Submitted,
+    GpuComplete,
+    CpuVisible,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub submitted: u64,
+    pub uncertain_submissions: u64,
+    pub gpu_complete: u64,
+    pub published: u64,
+    pub live_batches: usize,
+    pub live_bytes: usize,
+    pub peak_bytes: usize,
+}
+struct Pending<B> {
+    value: u64,
+    bytes: usize,
+    batch: B,
+    ownership: Submitted,
+}
+
+pub(crate) struct Core<D: Driver> {
+    driver: D,
+    memory: Memory,
+    pending: VecDeque<Pending<D::Batch>>,
+    epoch: u64,
+    stats: Stats,
+    capacity: usize,
+    budget: usize,
+    closing: bool,
+    failure: Option<Error>,
+}
+impl<D: Driver> Core<D> {
+    fn fail(&mut self, error: Error) -> Error {
+        self.failure = Some(error);
+        self.closing = true;
+        let _ = self.memory.shutdown();
+        // Completed work may be retired even when its output is invalid. Close
+        // guest memory first, so cancellation cannot expose stale RAM as valid.
+        // Later/unknown device uses remain quarantined, never force-completed.
+        while self
+            .pending
+            .front()
+            .is_some_and(|p| p.value <= self.stats.gpu_complete)
+        {
+            if let Some(mut p) = self.pending.pop_front() {
+                let _ = p.ownership.cancel();
+                let _ = self.driver.retire(p.batch);
+                self.stats.live_bytes -= p.bytes;
+            }
+        }
+        self.stats.live_batches = self.pending.len();
+        error
+    }
+    pub fn new(driver: D, memory: Memory, capacity: usize, budget: usize) -> Result<Self, Error> {
+        validate_limits(capacity, budget)?;
+        let epoch = EPOCH
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Capacity)?;
+        Ok(Self {
+            driver,
+            memory,
+            pending: VecDeque::new(),
+            epoch,
+            stats: Stats::default(),
+            capacity,
+            budget,
+            closing: false,
+            failure: None,
+        })
+    }
+    pub fn submit(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+    ) -> Result<Token, Error> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        if self.closing {
+            return Err(Error::Shutdown);
+        }
+        if self.pending.len() >= self.capacity {
+            return Err(Error::Capacity);
+        }
+        let value = self.stats.submitted.checked_add(1).ok_or(Error::Capacity)?;
+        if value - self.stats.gpu_complete > self.driver.max_difference() {
+            return Err(Error::Capacity);
+        }
+        let available = self.budget.saturating_sub(self.stats.live_bytes);
+        let (plan, ownership, bytes) = prepare(&self.memory, bindings, operations, available / 3)?;
+        // Upload and device representations plus the CPU snapshot of every
+        // group, and a device and CPU readback of each output group. This is
+        // logical accounting, not an assertion of measured OS/VRAM residency.
+        let output: usize = plan
+            .inputs
+            .iter()
+            .zip(&plan.outputs)
+            .filter(|(_, output)| **output)
+            .map(|(input, _)| input.len())
+            .sum();
+        let extra: usize = operations
+            .iter()
+            .map(|op| match op {
+                Operation::Draw { arguments, .. } => {
+                    64 * 64 * 4 + if arguments.is_some() { 40 } else { 0 }
+                }
+                Operation::DispatchIndirect { .. } => 40,
+                _ => 0,
+            })
+            .sum();
+        let bytes = bytes
+            .checked_mul(3)
+            .and_then(|b| b.checked_add(output.checked_mul(2)?))
+            .and_then(|b| b.checked_add(extra))
+            .ok_or(Error::Capacity)?;
+        if bytes > self.budget.saturating_sub(self.stats.live_bytes) {
+            return Err(Error::Capacity);
+        }
+        let mut batch = match self.driver.prepare(&plan) {
+            Ok(batch) => batch,
+            Err(e @ (Error::DeviceLost | Error::Vulkan(crate::Error::Validation))) => {
+                return Err(self.fail(e));
+            }
+            Err(e) => return Err(e),
+        };
+        let mut ownership = match ownership.submit() {
+            Ok(o) => o,
+            Err(e) => {
+                self.driver.retire(batch).map_err(|e| self.fail(e))?;
+                return Err(e);
+            }
+        };
+        match self.driver.submit(&mut batch, value) {
+            Err(SubmitError::Rejected(e)) => {
+                let cancelled = ownership.cancel();
+                self.driver.retire(batch).map_err(|e| self.fail(e))?;
+                cancelled.map_err(|e| self.fail(e))?;
+                return Err(e);
+            }
+            Err(SubmitError::Unknown(e)) => {
+                self.fail(e);
+            }
+            Ok(()) => {}
+        }
+        if self.failure.is_none() {
+            self.stats.submitted = value;
+        } else {
+            self.stats.uncertain_submissions += 1;
+        }
+        self.stats.live_bytes += bytes;
+        self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.live_bytes);
+        self.pending.push_back(Pending {
+            value,
+            bytes,
+            batch,
+            ownership,
+        });
+        self.stats.live_batches = self.pending.len();
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        Ok(Token {
+            epoch: self.epoch,
+            value,
+        })
+    }
+    pub fn poll(&mut self) -> Result<Stats, Error> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        let done = match self.driver.completed() {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(self.fail(e));
+            }
+        };
+        if done < self.stats.gpu_complete || done > self.stats.submitted {
+            return Err(self.fail(Error::CompletionUnknown));
+        }
+        self.stats.gpu_complete = done;
+        while let Some(p) = self.pending.front_mut() {
+            if p.value > done {
+                break;
+            }
+            let result = self
+                .driver
+                .readback(&mut p.batch)
+                .and_then(|bytes| p.ownership.publish(&bytes));
+            if let Err(e) = result {
+                return Err(self.fail(e));
+            }
+            let p = self.pending.pop_front().ok_or(Error::Invalid)?;
+            let retired = self.driver.retire(p.batch);
+            self.stats.live_bytes -= p.bytes;
+            self.stats.live_batches = self.pending.len();
+            retired.map_err(|e| self.fail(e))?;
+            self.stats.published = p.value;
+        }
+        self.stats.live_batches = self.pending.len();
+        Ok(self.stats)
+    }
+    pub fn status(&self, token: Token) -> Result<Status, Error> {
+        if token.epoch != self.epoch || token.value == 0 || token.value > self.stats.submitted {
+            return Err(Error::StaleToken);
+        }
+        if token.value <= self.stats.published {
+            return Ok(Status::CpuVisible);
+        }
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        Ok(if token.value <= self.stats.gpu_complete {
+            Status::GpuComplete
+        } else {
+            Status::Submitted
+        })
+    }
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.closing = true;
+        self.poll()?;
+        if !self.pending.is_empty() {
+            return Err(Error::Timeout);
+        }
+        if let Err(e) = self.driver.finish() {
+            return Err(self.fail(e));
+        }
+        Ok(())
+    }
+}
+
+impl<D: Driver> Drop for Core<D> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            // A dropped scheduler is not a GPU fence. Close admission to guest
+            // memory and retain every lease/publication in this terminal epoch.
+            // The driver separately retains possibly in-use Vulkan objects.
+            let _ = self.memory.shutdown();
+            for p in self.pending.drain(..) {
+                std::mem::forget(p.ownership);
+            }
+        }
+    }
+}
+
+/// Checked atom-aligned range in a wholly mapped allocation. Both staging
+/// ownership and cache operations cover this interval, including padding.
+pub fn atom_range(offset: u64, len: u64, allocation: u64, atom: u64) -> Result<(u64, u64), Error> {
+    if atom == 0 || !atom.is_power_of_two() || len == 0 {
+        return Err(Error::Invalid);
+    }
+    let end = offset
+        .checked_add(len)
+        .filter(|v| *v <= allocation)
+        .ok_or(Error::Invalid)?;
+    let start = offset & !(atom - 1);
+    let end = end.checked_add(atom - 1).ok_or(Error::Invalid)? & !(atom - 1);
+    Ok((start, end.min(allocation) - start))
+}
+
+/// Actual Vulkan scheduler; construction requires an explicit discovered device.
+pub struct Scheduler {
+    core: Core<crate::schedule_driver::Vulkan>,
+}
+impl Scheduler {
+    /// Batched Vulkan objects, excluding the persistent device/pool/timeline.
+    pub fn retained_device_objects(&self) -> usize {
+        self.core.driver.retained_objects()
+    }
+    pub fn noncoherent_host_memory_available(&self) -> bool {
+        self.core.driver.noncoherent_available()
+    }
+    pub fn validation_messages(&self) -> Vec<String> {
+        self.core.driver.messages()
+    }
+    pub fn new(
+        memory: Memory,
+        device_index: usize,
+        capacity: usize,
+        budget: usize,
+    ) -> Result<Self, Error> {
+        validate_limits(capacity, budget)?;
+        Ok(Self {
+            core: Core::new(
+                crate::schedule_driver::Vulkan::new(device_index)?,
+                memory,
+                capacity,
+                budget,
+            )?,
+        })
+    }
+    pub fn submit(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+    ) -> Result<Token, Error> {
+        self.core.submit(bindings, operations)
+    }
+    pub fn poll(&mut self) -> Result<Stats, Error> {
+        self.core.poll()
+    }
+    pub fn status(&self, token: Token) -> Result<Status, Error> {
+        self.core.status(token)
+    }
+    pub fn stats(&self) -> Stats {
+        self.core.stats
+    }
+    /// Nonblocking shutdown. Timeout retains every live resource; call again
+    /// after progress. Dropping does not publish or manufacture completion.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.core.finish()
+    }
+}
+
+fn validate_limits(capacity: usize, budget: usize) -> Result<(), Error> {
+    if capacity == 0 || capacity > 64 || budget == 0 || budget > 64 * MAX_BYTES {
+        Err(Error::Capacity)
+    } else {
+        Ok(())
+    }
+}

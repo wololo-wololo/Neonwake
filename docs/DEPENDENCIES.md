@@ -38,6 +38,10 @@ declarations or third-party implementation code are copied.
 The safe `nw-memory` API exposes no host handles or pointers. `nw-memory` and
 `nw-kernel` forbid unsafe code.
 
+NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
+`nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
+consumer uses canonical host memory. No third-party Rust dependency was added.
+
 `ash` uses only its `loaded` and `std` features, not the default `debug` feature.
 `loaded` finds Vulkan at run time, so building does not need the Vulkan SDK. The
 bindings target Vulkan 1.3.281, so newer extensions need another review. No GPU memory

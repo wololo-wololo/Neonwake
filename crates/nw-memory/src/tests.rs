@@ -8,6 +8,100 @@ fn range() -> ByteRange {
 }
 
 #[test]
+fn publication_near_address_limit_uses_relative_offset_without_overflow() {
+    let m = Memory::with_backend(32, Backend::Model);
+    let id = m.allocate(32).unwrap();
+    let r = ByteRange::new(GuestVa(u64::MAX - 8), 8).unwrap();
+    let map = m.map(r, id, 16, Protection::ReadWrite).unwrap();
+    let mut done = m.begin_publication(map, r, 0).unwrap().submit().unwrap();
+    done.publish(&[3; 8]).unwrap();
+    let mut out = [0; 8];
+    m.read_exact(r.start(), &mut out).unwrap();
+    assert_eq!(out, [3; 8]);
+}
+
+#[test]
+fn ranged_publication_preserves_holes_and_excludes_all_aliases() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(32, backend);
+        let b = m.allocate(32).unwrap();
+        let r = |start, len| ByteRange::new(GuestVa(start), len).unwrap();
+        let a = m.map(r(0, 32), b, 0, Protection::ReadWrite).unwrap();
+        let alias = m.map(r(128, 16), b, 8, Protection::ReadWrite).unwrap();
+        m.write_exact(GuestVa(0), &[0x55; 32]).unwrap();
+        let lease = m.try_lease_read(a).unwrap();
+        assert_eq!(lease.backing_offset(), 0);
+        let (_, version) = lease.backing_version().unwrap();
+        assert!(matches!(
+            m.begin_publication(a, r(0, 4), version),
+            Err(Error::Busy)
+        ));
+        drop(lease);
+        assert!(matches!(
+            m.begin_publication_ranges(&[(a, r(4, 8)), (alias, r(128, 4))], version),
+            Err(Error::Overlap)
+        ));
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut token = m
+            .begin_publication_ranges(&[(a, r(0, 4)), (alias, r(132, 4))], version)
+            .unwrap()
+            .submit()
+            .unwrap();
+        assert_eq!(m.unmap(alias), Err(Error::Busy));
+        assert!(matches!(m.try_lease_read(a), Err(Error::Busy)));
+        assert_eq!(
+            token.publish_ranges(&[&[1; 4], &[2; 3]]),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(m.pending_operations(), Ok(1));
+        token.publish_ranges(&[&[1; 4], &[2; 4]]).unwrap();
+        assert_eq!(
+            token.publish_ranges(&[&[1; 4], &[2; 4]]),
+            Err(Error::InvalidOperation)
+        );
+        let lease = m.try_lease_read(a).unwrap();
+        assert_eq!(lease.backing_version().unwrap().1, version + 1);
+        let mut bytes = [0; 32];
+        lease.read(GuestVa(0), &mut bytes).unwrap();
+        let mut expected = [0x55; 32];
+        expected[..4].fill(1);
+        expected[12..16].fill(2);
+        assert_eq!(bytes, expected);
+    }
+}
+
+#[test]
+fn ranged_publication_rejects_stale_permission_capacity_and_version() {
+    let m = Memory::new(16);
+    let b = m.allocate(16).unwrap();
+    let a = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+    assert!(matches!(
+        m.begin_publication_ranges(&[], 0),
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        m.begin_publication_ranges(&[(a, range()); 65], 0),
+        Err(Error::Capacity)
+    ));
+    m.lease(a).unwrap().write(GuestVa(0), &[7]).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 0),
+        Err(Error::Conflict)
+    ));
+    m.protect(a, Protection::Read).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 1),
+        Err(Error::Permission)
+    ));
+    m.unmap(a).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 1),
+        Err(Error::StaleMapping)
+    ));
+    assert_eq!(m.pending_operations(), Ok(0));
+}
+
+#[test]
 fn host_failures_restore_capacity_mapping_reservations_and_permissions() {
     for backend in [Backend::Model, Backend::Host] {
         let m = Memory::with_backend(8, backend);
@@ -96,11 +190,23 @@ fn poisoned_metadata_and_version_overflow_are_explicit() {
 
 #[test]
 fn publication_rechecks_protection_after_a_concurrent_change() {
-    for backend in [Backend::Model, Backend::Host] {
+    // The change is on the first part, or on another alias of the same backing.
+    for (backend, changed) in [
+        (Backend::Model, 0),
+        (Backend::Host, 0),
+        (Backend::Model, 1),
+        (Backend::Host, 1),
+    ] {
         let m = Memory::with_backend(8, backend);
         let b = m.allocate(8).unwrap();
         let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
-        let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+        let alias_range = ByteRange::new(GuestVa(64), 8).unwrap();
+        let alias = m.map(alias_range, b, 0, Protection::ReadWrite).unwrap();
+        let parts = [
+            (view, ByteRange::new(GuestVa(0), 4).unwrap()),
+            (alias, ByteRange::new(GuestVa(68), 4).unwrap()),
+        ];
+        let entry = Memory::entry(&m.0.space.lock().unwrap(), parts[changed].0).unwrap();
         // Stop the publication at the backing lock, then finish a protection
         // change before it continues.
         let access = entry.backing.access.lock().unwrap();
@@ -108,7 +214,7 @@ fn publication_rechecks_protection_after_a_concurrent_change() {
         let (started, running) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
-            other.begin_publication(view, range(), 0).err()
+            other.begin_publication_ranges(&parts, 0).err()
         });
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         // The worker keeps the address-space lock while it waits.
@@ -133,8 +239,8 @@ fn publication_rechecks_protection_after_a_concurrent_change() {
 
         assert_eq!(worker.join().unwrap(), Some(Error::Permission));
         assert_eq!(m.pending_operations(), Ok(0));
-        m.protect(view, Protection::ReadWrite).unwrap();
-        drop(m.begin_publication(view, range(), 0).unwrap());
+        m.protect(parts[changed].0, Protection::ReadWrite).unwrap();
+        drop(m.begin_publication_ranges(&parts, 0).unwrap());
     }
 }
 

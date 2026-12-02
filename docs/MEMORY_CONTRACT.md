@@ -1,5 +1,20 @@
 # Memory contract (#18)
 
+## NW-21 publication extension
+
+`try_lease_read` acquires shared ownership without waiting. A lease also exposes
+its mapping's canonical backing offset, pinned by that ownership.
+`begin_publication_ranges` reserves 1-64 disjoint ranges through aliases of one
+backing, sorted by backing offset. Every mapping, range, permission and expected
+version is checked before ownership changes. `Completion::publish_ranges` checks
+all lengths before copying, preserves holes and increments the backing version
+once. Exclusion lasts through all copies. A host failure during copying leaves
+the operation pending; callers must stop the affected session rather than claim
+rollback or publish partial success. Existing single-range methods delegate to
+this protocol. Preparation/commit cost is O(r log m + b) for r ranges, m mappings
+and b copied bytes, with r <= 64, and O(r) metadata. These tokens still do not
+prove actual GPU completion.
+
 `nw-memory` is the canonical CPU memory service. Memory::new uses actual shared OS
 storage through nw-host; with_backend(Model) uses Vec storage with the same ownership
 implementation. Both run the same tests. Neither consumer nor Vulkan is a

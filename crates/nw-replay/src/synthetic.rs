@@ -13,7 +13,7 @@ const MAX_RANGE_BYTES: u64 = 16 << 20;
 pub const WORK_BUDGET: u64 = 256 << 20;
 
 #[derive(Clone, Copy)]
-enum ShaderOp {
+pub(crate) enum ShaderOp {
     Add(u32),
     Xor(u32),
     Mul(u32),
@@ -31,7 +31,7 @@ impl ShaderOp {
 
 /// Decodes little-endian words, rejecting input that is not a whole number of
 /// `unit`-word items.
-fn words(bytes: &[u8], unit: usize, malformed: Reason) -> Result<Vec<u32>, Reason> {
+pub(crate) fn words(bytes: &[u8], unit: usize, malformed: Reason) -> Result<Vec<u32>, Reason> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4 * unit) {
         return Err(malformed);
     }
@@ -39,7 +39,7 @@ fn words(bytes: &[u8], unit: usize, malformed: Reason) -> Result<Vec<u32>, Reaso
     Ok(words.iter().copied().map(u32::from_le_bytes).collect())
 }
 
-fn decode_shader(bytes: &[u8]) -> Result<Vec<ShaderOp>, Diagnostic> {
+pub(crate) fn decode_shader(bytes: &[u8]) -> Result<Vec<ShaderOp>, Diagnostic> {
     words(bytes, 2, Reason::MalformedShader)?
         .as_chunks()
         .0
@@ -58,7 +58,7 @@ fn decode_shader(bytes: &[u8]) -> Result<Vec<ShaderOp>, Diagnostic> {
 
 /// Charges `count` words of work before anything is allocated for them, and
 /// returns their size in bytes.
-fn charge(budget: &mut u64, count: u32, operations: usize) -> Result<usize, Reason> {
+pub(crate) fn charge(budget: &mut u64, count: u32, operations: usize) -> Result<usize, Reason> {
     let len = u64::from(count) * 4;
     if len == 0 {
         return Err(Reason::MalformedPacket);

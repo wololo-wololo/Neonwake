@@ -20,6 +20,9 @@ impl Messages {
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
     }
+    pub fn snapshot(&self) -> Vec<String> {
+        self.lock().clone()
+    }
 
     pub fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.lock())

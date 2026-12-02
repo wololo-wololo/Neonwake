@@ -89,6 +89,10 @@ dependencies = [
 [[package]]
 name = "nw-replay"
 version = "0.1.0"
+dependencies = [
+ "nw-memory",
+ "nw-vulkan",
+]
 
 [[package]]
 name = "nw-shader"
@@ -103,6 +107,7 @@ name = "nw-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nw-memory",
  "windows-sys",
 ]
 
