@@ -38,6 +38,7 @@ name = "neonwake"
 version = "0.1.0"
 dependencies = [
  "nw-gpu",
+ "nw-loader",
  "nw-memory",
  "nw-replay",
  "nw-shader",

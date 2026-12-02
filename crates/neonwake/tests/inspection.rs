@@ -36,6 +36,88 @@ impl Drop for Fixture {
     }
 }
 
+fn module_fixture() -> Vec<u8> {
+    let mut b = vec![0; 880];
+    b[..8].copy_from_slice(&[0x4f, 0x15, 0x3d, 0x1d, 0, 1, 1, 0x12]);
+    for (at, value) in [
+        (12, 336u16),
+        (14, 496),
+        (24, 2),
+        (26, 0x22),
+        (96 + 16, 2),
+        (96 + 18, 62),
+        (96 + 52, 64),
+        (96 + 54, 56),
+        (96 + 56, 1),
+    ] {
+        b[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [(8, 0x101u32), (96 + 20, 1), (160, 1), (164, 5)] {
+        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [
+        (16, 880u64),
+        (32, 0x110004),
+        (40, 832),
+        (48, 32),
+        (56, 32),
+        (64, 0x2804),
+        (72, 864),
+        (80, 4),
+        (88, 4),
+        (96 + 24, 0x10000),
+        (96 + 32, 64),
+        (160 + 8, 4096),
+        (160 + 16, 0x10000),
+        (160 + 32, 4),
+        (160 + 40, 8),
+        (160 + 48, 4096),
+    ] {
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    b[96..103].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    b[864..868].copy_from_slice(b"SECR");
+    b
+}
+
+#[test]
+fn module_inspection_separates_mapping_execution_and_unavailable_payloads() {
+    let bytes = module_fixture();
+    let file = Fixture::new(&bytes);
+    let result = file.run("inspect-module");
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("\"payload_mapping\":\"mapped\""));
+    assert!(text.contains("\"execution\":\"not-attempted\""));
+    assert!(text.contains("\"loader_abi\":\"not-checked\""));
+    assert!(!text.contains("SECR"));
+    assert_eq!(fs::read(&file.0).unwrap(), bytes);
+    let mut encrypted = bytes.clone();
+    encrypted[64] |= 2;
+    let result = Fixture::new(&encrypted).run("inspect-module");
+    assert_eq!(result.status.code(), Some(3));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("encrypted-payload-unavailable")
+    );
+    let mut invalid = bytes;
+    invalid[88] = 5;
+    let result = Fixture::new(&invalid).run("inspect-module");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("payload-length-mismatch")
+    );
+    assert_eq!(
+        Fixture::new(b"SECR").run("inspect-module").status.code(),
+        Some(1)
+    );
+    fs::remove_file(&file.0).unwrap();
+    assert_eq!(file.run("inspect-module").status.code(), Some(3));
+}
+
 #[test]
 fn shader_inspection_is_explicitly_decode_only() {
     let fixture = Fixture::new(&[0x01, 0x03, 0x80, 0xbe, 0, 0, 0x81, 0xbf]);

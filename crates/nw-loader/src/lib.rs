@@ -2,6 +2,8 @@
 //! Parsed images are plans, not permission to execute guest instructions.
 #![forbid(unsafe_code)]
 
+pub mod container;
+
 use std::{fmt, ops::Range};
 
 use nw_memory::{Backend, BackingId, ByteRange, GuestVa, Mapping, Memory, Protection};

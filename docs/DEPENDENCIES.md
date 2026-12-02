@@ -38,6 +38,11 @@ declarations or third-party implementation code are copied.
 The safe `nw-memory` API exposes no host handles or pointers. `nw-memory` and
 `nw-kernel` forbid unsafe code.
 
+Module-container inspection adds only a workspace path dependency from the
+`neonwake` CLI to `nw-loader`. It adds no external Rust dependency; parser code
+and fixtures are authored locally, with public format research recorded in
+`docs/MODULE_CONTAINERS.md`.
+
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
 consumer uses canonical host memory. No third-party Rust dependency was added.

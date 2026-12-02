@@ -1,6 +1,6 @@
 # Module container inspection and payload mapping
 
-Research and implementation plan, 2 December 2026. Related: #16 and the remaining
+Research and implementation, 2 December 2026. Related: #16 and the remaining
 console-format boundary after #17. This milestone establishes a non-executing
 container reader; it does not authorize executing arbitrary input or establish
 target-title startup. Private input and module-specific findings stay ignored.
@@ -35,7 +35,7 @@ subranges of a load without owning a separate container entry. The writer also
 has a special version trailer beyond its declared file extent; unexplained
 trailers will be explicitly unsupported in the first payload profile.
 
-## Planned contract
+## Implemented contract
 
 1. Parse borrowed immutable input, with caps before allocation/traversal. Validate
    fixed header, entry table, declared extents and ELF64 little-endian x86-64
@@ -44,12 +44,26 @@ trailers will be explicitly unsupported in the first payload profile.
 2. Admit only an explicit public plaintext legacy profile for payload mapping.
    Reject encryption, compression, unknown flags/profiles, extent transforms,
    duplicate data owners, invalid digest references and unexplained trailers.
+   Follow-up research verified the writer's exact version-trailer rule: one
+   PT_SCE_VERSION may map the bytes after the declared container extent, only if
+   its file length equals the entire trailer. Its logical range participates in
+   the same overlap and coverage checks. Multiple records or surplus bytes fail.
    No entropy-based guesses, key handling or decryption paths are planned.
+   Enforce the profile's complete metadata envelope: aligned end of the embedded
+   program table plus 64-byte extended info and 48-byte control block; metadata
+   is 80 bytes per entry plus an 80-byte footer and 256-byte signature. Shortened
+   prefixes cannot make metadata eligible as initialized program bytes. Contents
+   of authentication metadata and digests are not authenticated.
 3. Keep container, ELF-file and guest-address coordinates distinct. Bind each
    data row to exactly one program ordinal and validate its exact initialized
    length. Check every nonempty program-file range has proven source coverage;
    non-owning records may reuse an existing range. Reject ambiguous overlapping
    data sources. Compare header/table bytes if a payload also claims them.
+   Coverage alone is not ownership: each file-backed owning program requires its
+   own data row, with a unique digest companion. Only known non-owning records may
+   inherit coverage. The header and program table are separate proven spans;
+   padding between them is not initialized data. Ignore undefined PT_NULL fields.
+   Reject physical payload overlap, including with the header/metadata prefix.
 4. Provide bounded logical ELF reconstruction only after coverage is complete.
    Gaps are file padding, never initialized guest bytes. Section tables remain
    unsupported in this initial reconstruction profile. Feed compatible authored
