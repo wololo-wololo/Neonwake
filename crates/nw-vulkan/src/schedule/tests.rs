@@ -20,8 +20,22 @@ fn invalid_limits_are_rejected_before_device_discovery() {
 fn first_access_retains_table_through_completion_and_releases_on_rejection() {
     use crate::residency::{Walk, admit};
     for rejected in [false, true] {
-        let (m, mut b, _) = fixture(Backend::Model);
-        b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+        let m = Memory::with_backend(128, Backend::Model);
+        let id = m.allocate(64).unwrap();
+        let mapping = m
+            .map(
+                ByteRange::new(GuestVa(0x1000), 64).unwrap(),
+                id,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+        let b = Binding {
+            mapping,
+            range: ByteRange::new(GuestVa(0x1000), 8).unwrap(),
+            write: true,
+        };
+        let new_id = m.allocate(8).unwrap();
         let walk = Walk {
             root: b.range.start(),
             selector: 0,
@@ -51,10 +65,26 @@ fn first_access_retains_table_through_completion_and_releases_on_rejection() {
                 Err(nw_memory::Error::Busy)
             );
             assert_eq!(m.unmap(b.mapping), Err(nw_memory::Error::Busy));
+            assert_eq!(
+                m.map(
+                    ByteRange::new(GuestVa(0x2000), 8).unwrap(),
+                    new_id,
+                    0,
+                    Protection::Read
+                ),
+                Err(nw_memory::Error::Busy)
+            );
             c.driver.done = 1;
             c.poll().unwrap();
         }
         m.unmap(b.mapping).unwrap();
+        m.map(
+            ByteRange::new(GuestVa(0x2000), 8).unwrap(),
+            new_id,
+            0,
+            Protection::Read,
+        )
+        .unwrap();
     }
 }
 
