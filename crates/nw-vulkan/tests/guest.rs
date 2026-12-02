@@ -9,7 +9,8 @@ use nw_shader::{
     spirv::{self, Module, status},
     ssa::{Function, Op},
     testing::{
-        ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor, int_programs,
+        CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
+        int_programs,
     },
 };
 use nw_vulkan::{
@@ -24,21 +25,33 @@ struct Lowered {
     user_data: Vec<u32>,
     /// V# base of each buffer binding, from the canonical-memory boundary.
     bases: Vec<u64>,
+    /// The flattened resource table, from the same boundary.
+    table: Vec<u32>,
+    /// Words at `CONST_BASE`, for its bindings.
+    constants: Vec<u32>,
 }
 
 fn lower(code: &[u32], wave: u32, local: [u32; 3], lds_bytes: u32) -> Lowered {
     lower_run(
         &IoTest::with_wave(code, wave, LANES as u32, LANES).run,
+        &[],
         local,
         lds_bytes,
         |_| {},
     )
 }
 
-/// Lowers `run`, with `lds_bytes` of LDS, after `edit` changes its compiled
-/// function.
+/// Lowers a fixture at `wave` for a workgroup of `local`.
+fn lower_program(program: &int_programs::IntProgram, wave: u32, local: [u32; 3]) -> Lowered {
+    let test = program.io_test(wave);
+    lower_run(&test.run, &test.constants, local, program.lds_bytes, |_| {})
+}
+
+/// Lowers `run`, with `constants` at `CONST_BASE` and `lds_bytes` of LDS,
+/// after `edit` changes its compiled function.
 fn lower_run(
     run: &ComputeRun,
+    constants: &[u32],
     local: [u32; 3],
     lds_bytes: u32,
     edit: impl FnOnce(&mut Function),
@@ -60,14 +73,19 @@ fn lower_run(
     )
     .unwrap();
     let module = spirv::emit_compute(&function, &plan, local, lds_bytes).unwrap();
-    // These descriptors come from user data, so no guest memory is read, but
-    // the boundary still needs a snapshot to read from.
+    // The boundary reads the scalar loads it performs from this snapshot,
+    // which holds the constants.
     let mem = Memory::new(4096);
     let backing = mem.allocate(4096).unwrap();
-    let range = ByteRange::new(GuestVa(0x1000), 4096).unwrap();
-    let mapping = mem.map(range, backing, 0, Protection::Read).unwrap();
+    let range = ByteRange::new(GuestVa(CONST_BASE), 4096).unwrap();
+    let mapping = mem.map(range, backing, 0, Protection::ReadWrite).unwrap();
+    let bytes: Vec<u8> = constants.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if !bytes.is_empty() {
+        mem.write_exact(GuestVa(CONST_BASE), &bytes).unwrap();
+    }
     let snapshot = Snapshot::capture(&mem, mapping, range).unwrap();
     let (resources, _) = memory::materialize(&plan, &user_data, &snapshot).unwrap();
+    assert!(resources.deferred_table_reads.is_empty());
     let bases = resources
         .buffers
         .iter()
@@ -80,6 +98,8 @@ fn lower_run(
         module,
         user_data,
         bases,
+        table: resources.flattened_resource_table,
+        constants: constants.to_vec(),
     }
 }
 
@@ -93,6 +113,7 @@ fn buffers(lowered: &Lowered, input: &[u32], words: usize) -> Vec<GuestBuffer> {
             words: match base {
                 INPUT_BASE => input.to_vec(),
                 OUTPUT_BASE => vec![0xDEAD_BEEF; words],
+                CONST_BASE => lowered.constants.clone(),
                 other => panic!("unexpected buffer base {other:#x}"),
             },
         })
@@ -115,7 +136,14 @@ fn devices() -> usize {
 
 /// Runs, or reports an explicit skip when the device cannot run the wave.
 fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
-    match run_compute(device, &lowered.module, &lowered.user_data, buffers, 1) {
+    match run_compute(
+        device,
+        &lowered.module,
+        &lowered.user_data,
+        &lowered.table,
+        buffers,
+        1,
+    ) {
         Ok(run) => {
             assert!(run.messages.is_empty(), "{:?}", run.messages);
             Some(run)
@@ -133,7 +161,7 @@ fn guest_programs_match_independent_expectations() {
     for device in 0..devices() {
         for program in int_programs::all() {
             for wave in [32, 64] {
-                let lowered = lower(&program.code, wave, local, program.lds_bytes);
+                let lowered = lower_program(&program, wave, local);
                 let bound = buffers(&lowered, &program.input, LANES);
                 let Some(run) = run(device, &lowered, &bound) else {
                     eprintln!("device {device}: {} wave{wave} skipped", program.name);
@@ -188,6 +216,41 @@ fn unsupported_runs_report_status_instead_of_results() {
             assert_eq!(output(&lowered, &run), vec![0xDEAD_BEEF; LANES]);
         }
 
+        // Scalar buffer loads check their binding too: one moved away from
+        // the V#'s base (in its high word), and one bound at a V# base that isn't dword aligned
+        // (the guest reads from the aligned base below it).
+        let program = int_programs::scalar_loads();
+        let lowered = lower_program(&program, 32, local);
+        let constants: Vec<usize> = (0..lowered.bases.len())
+            .filter(|&i| lowered.bases[i] == CONST_BASE)
+            .collect();
+        assert_eq!(constants.len(), 3);
+        let mut moved = buffers(&lowered, &program.input, LANES);
+        for &i in &constants {
+            moved[i].base += 1 << 32;
+        }
+        if let Some(run) = run(device, &lowered, &moved) {
+            assert_eq!(run.status, status::BINDING_BASE);
+        }
+        let mut short = buffers(&lowered, &program.input, LANES);
+        for &i in &constants {
+            short[i].words.truncate(8);
+        }
+        if let Some(run) = run(device, &lowered, &short) {
+            assert_eq!(run.status, status::BINDING_RANGE);
+        }
+        let mut unaligned = lowered;
+        for word in [8, 14, 18] {
+            unaligned.user_data[word] += 2;
+        }
+        let mut bound = buffers(&unaligned, &program.input, LANES);
+        for &i in &constants {
+            bound[i].base += 2;
+        }
+        if let Some(run) = run(device, &unaligned, &bound) {
+            assert_eq!(run.status, status::BINDING_BASE);
+        }
+
         // readlane(v2, 5) in a wave of four launched lanes.
         let program = int_programs::lane_mask();
         let lowered = lower(&program.code, 32, [4, 1, 1], 0);
@@ -200,7 +263,7 @@ fn unsupported_runs_report_status_instead_of_results() {
         // amount is 32 or more get a result the interpreter stops at.
         let program = int_programs::int_ops();
         let test = IoTest::with_wave(&program.code, 32, LANES as u32, LANES);
-        let lowered = lower_run(&test.run, local, 0, |f| {
+        let lowered = lower_run(&test.run, &[], local, 0, |f| {
             let shift = f
                 .values
                 .iter_mut()
@@ -234,7 +297,7 @@ fn inputs_that_do_not_match_the_interface_are_rejected() {
     let lowered = lower(&program.code, 32, [LANES as u32, 1, 1], 0);
     let bound = buffers(&lowered, &program.input, LANES);
     let fail = |user: &[u32], buffers: &[GuestBuffer], groups| {
-        run_compute(0, &lowered.module, user, buffers, groups).unwrap_err()
+        run_compute(0, &lowered.module, user, &[], buffers, groups).unwrap_err()
     };
     assert_eq!(
         fail(&lowered.user_data[..7], &bound, 1),
@@ -250,6 +313,15 @@ fn inputs_that_do_not_match_the_interface_are_rejected() {
     assert_eq!(fail(&lowered.user_data, &bound, 0), Error::GuestInterface);
     assert_eq!(
         fail(&lowered.user_data, &bound, 65536),
+        Error::GuestInterface
+    );
+    // A program whose scalar loads read the flattened table needs its words.
+    let program = int_programs::scalar_loads();
+    let lowered = lower_program(&program, 32, [LANES as u32, 1, 1]);
+    let bound = buffers(&lowered, &program.input, LANES);
+    let short = &lowered.table[..lowered.table.len() - 1];
+    assert_eq!(
+        run_compute(0, &lowered.module, &lowered.user_data, short, &bound, 1).unwrap_err(),
         Error::GuestInterface
     );
 }
@@ -332,7 +404,7 @@ fn buffer_modes_match_the_interpreter() {
                         .unwrap()
                         .memory
                         .read_words(OUTPUT_BASE, MATRIX_WORDS);
-                    let lowered = lower_run(&guest, [LANES as u32, 1, 1], 0, |_| {});
+                    let lowered = lower_run(&guest, &[], [LANES as u32, 1, 1], 0, |_| {});
                     let bound = buffers(&lowered, &input, MATRIX_WORDS);
                     let side = if on_store { "store" } else { "load" };
                     let name = format!("{} on {side}, wave{wave}", variant.0);
@@ -374,8 +446,7 @@ fn lds_is_shared_across_the_waves_of_a_workgroup() {
     let mut ran = 0;
     for device in 0..devices() {
         for wave in [32, 64] {
-            let test = IoTest::with_wave(&program.code, wave, lanes as u32, lanes);
-            let lowered = lower_run(&test.run, [lanes as u32, 1, 1], program.lds_bytes, |_| {});
+            let lowered = lower_program(&program, wave, [lanes as u32, 1, 1]);
             for _ in 0..20 {
                 let bound = buffers(&lowered, &program.input, lanes);
                 let Some(run) = run(device, &lowered, &bound) else {
@@ -413,7 +484,7 @@ fn sub_dword_lds_stores_to_one_byte_leave_one_lanes_value() {
     for device in 0..devices() {
         for wave in [32, 64] {
             let test = IoTest::with_wave(&code, wave, LANES as u32, LANES);
-            let lowered = lower_run(&test.run, [LANES as u32, 1, 1], 4, |_| {});
+            let lowered = lower_run(&test.run, &[], [LANES as u32, 1, 1], 4, |_| {});
             for _ in 0..20 {
                 let bound = buffers(&lowered, &input, LANES);
                 let Some(run) = run(device, &lowered, &bound) else {

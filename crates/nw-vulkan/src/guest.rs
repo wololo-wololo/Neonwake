@@ -41,7 +41,10 @@ const MAX_BUFFER_BYTES: usize = 1 << 27;
 
 /// Runs `module` as `groups` workgroups on the device at `index` in
 /// [`crate::discover`] order. `user_data` must hold the module's user-data
-/// words, and `buffers` one entry per buffer binding.
+/// words, `table` its flattened resource table words
+/// (`ResourceSnapshot::flattened_resource_table`), and `buffers` one entry per
+/// buffer binding. The module reads `table` as given, so a snapshot's
+/// `deferred_table_reads` must already be copied into it.
 ///
 /// Returns [`Error::UnsupportedWave`] when the device cannot run the guest wave
 /// as the module requires. That is an explicit skip, never a pass.
@@ -51,11 +54,12 @@ pub fn run_compute(
     index: usize,
     module: &Module,
     user_data: &[u32],
+    table: &[u32],
     buffers: &[GuestBuffer],
     groups: u32,
 ) -> Result<GuestRun, Error> {
     let interface = module.interface();
-    let control = control_words(interface, user_data, buffers)?;
+    let control = control_words(interface, user_data, table, buffers)?;
     if !(1..=65535).contains(&groups) {
         return Err(Error::GuestInterface);
     }
@@ -109,17 +113,25 @@ pub fn run_compute(
     })
 }
 
-/// The control binding's words: status, user data, then each bound base.
+/// The control binding's words: status, user data, each bound base, then the
+/// flattened table.
 fn control_words(
     interface: &Interface,
     user_data: &[u32],
+    table: &[u32],
     buffers: &[GuestBuffer],
 ) -> Result<Vec<u32>, Error> {
     let user = interface.user_data_words as usize;
     let sizes_ok = buffers
         .iter()
         .all(|b| !b.words.is_empty() && b.words.len() * 4 <= MAX_BUFFER_BYTES);
-    if user_data.len() < user || buffers.len() != interface.buffers as usize || !sizes_ok {
+    let slots = interface.table_words as usize;
+    if user_data.len() < user
+        || table.len() < slots
+        || (1 + user + 2 * buffers.len() + slots) * 4 > MAX_BUFFER_BYTES
+        || buffers.len() != interface.buffers as usize
+        || !sizes_ok
+    {
         return Err(Error::GuestInterface);
     }
     let mut words = vec![0];
@@ -127,6 +139,7 @@ fn control_words(
     for buffer in buffers {
         words.extend([buffer.base as u32, (buffer.base >> 32) as u32]);
     }
+    words.extend_from_slice(&table[..slots]);
     debug_assert_eq!(words.len(), interface.control_words() as usize);
     Ok(words)
 }

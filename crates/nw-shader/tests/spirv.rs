@@ -9,7 +9,11 @@ use nw_shader::{
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Error, Module},
     ssa::{Function, Op, Type},
-    testing::{INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, int_programs},
+    testing::{
+        INPUT_BASE, IoTest, OUTPUT_BASE,
+        asm::*,
+        int_programs::{self, IntProgram},
+    },
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,9 +21,19 @@ use std::process::Command;
 const LOCAL: [u32; 3] = [int_programs::LANES as u32, 1, 1];
 
 fn compile(code: &[u32], wave: u32) -> (Function, ShaderResourcePlan) {
-    let test = IoTest::with_wave(code, wave, int_programs::LANES as u32, int_programs::LANES);
+    compile_test(&IoTest::with_wave(
+        code,
+        wave,
+        int_programs::LANES as u32,
+        int_programs::LANES,
+    ))
+}
+
+/// The function and resource plan of `test`'s program.
+fn compile_test(test: &IoTest) -> (Function, ShaderResourcePlan) {
+    let wave = test.run.wave_size;
     let function = test.run.compile(true).unwrap();
-    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = test.run.code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let program = decode_blob(&bytes, test.run.code_address).unwrap();
     let user = test.run.user_data.len() as u32;
     let plan =
@@ -32,19 +46,19 @@ fn lower(code: &[u32], wave: u32, lds_bytes: u32) -> Result<Module, Error> {
     spirv::emit_compute(&function, &plan, LOCAL, lds_bytes)
 }
 
+/// Lowers a fixture at `wave`, with a workgroup of its invocations.
+fn lower_program(program: &IntProgram, wave: u32) -> Module {
+    let (function, plan) = compile_test(&program.io_test(wave));
+    let local = [program.input.len() as u32, 1, 1];
+    spirv::emit_compute(&function, &plan, local, program.lds_bytes).unwrap()
+}
+
 #[test]
 fn fixtures_match_their_independent_expectations_in_the_interpreter() {
     for program in int_programs::all() {
         for wave in [32, 64] {
-            let mut test = IoTest::with_wave(
-                &program.code,
-                wave,
-                int_programs::LANES as u32,
-                int_programs::LANES,
-            );
-            test.lds_bytes = program.lds_bytes as usize;
             assert_eq!(
-                test.run(&program.input).unwrap(),
+                program.io_test(wave).run(&program.input).unwrap(),
                 program.expected,
                 "{} wave{wave}",
                 program.name
@@ -57,7 +71,7 @@ fn fixtures_match_their_independent_expectations_in_the_interpreter() {
 fn modules_have_a_valid_header_and_interface() {
     for program in int_programs::all() {
         for wave in [32, 64] {
-            let module = lower(&program.code, wave, program.lds_bytes).unwrap();
+            let module = lower_program(&program, wave);
             let w = module.words();
             assert_eq!(w[0], 0x0723_0203);
             assert_eq!(w[1], 0x0001_0600);
@@ -72,9 +86,15 @@ fn modules_have_a_valid_header_and_interface() {
             assert_eq!(at, w.len());
             let i = module.interface();
             assert_eq!(i.wave_size, wave);
-            assert_eq!(i.user_data_words, 8);
-            assert_eq!(i.buffers, 2);
-            assert_eq!(i.control_words(), 1 + 8 + 4);
+            let user = program.io_test(wave).run.user_data.len() as u32;
+            assert_eq!(i.user_data_words, user, "{}", program.name);
+            // Input and output, plus the constants' three V#s.
+            let constants = !program.constants.is_empty();
+            assert_eq!(i.buffers, if constants { 5 } else { 2 }, "{}", program.name);
+            // Only scalar loads the host performs read the table.
+            assert_eq!(i.table_words > 0, constants, "{}", program.name);
+            let words = 1 + user + 2 * i.buffers + i.table_words;
+            assert_eq!(i.control_words(), words);
         }
     }
 }
@@ -161,7 +181,7 @@ pub fn validate(name: &str, module: &Module) {
 fn every_fixture_validates_for_vulkan_1_3() {
     for program in int_programs::all() {
         for wave in [32, 64] {
-            let module = lower(&program.code, wave, program.lds_bytes).unwrap();
+            let module = lower_program(&program, wave);
             validate(&format!("{}-wave{wave}", program.name), &module);
         }
     }
@@ -236,7 +256,7 @@ fn lds_across_waves_matches_its_expectation_in_the_interpreter() {
     let program = int_programs::lds_across_waves();
     let lanes = int_programs::GROUP_LANES;
     for wave in [32, 64] {
-        let test = IoTest::with_wave(&program.code, wave, lanes as u32, lanes);
+        let test = program.io_test(wave);
         let function = test.run.compile(true).unwrap();
         let setup = |m: &mut Machine| {
             m.lds.resize(program.lds_bytes as usize, 0);
@@ -256,17 +276,23 @@ fn lds_across_waves_matches_its_expectation_in_the_interpreter() {
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn lds_across_waves_validates_for_vulkan_1_3() {
     let program = int_programs::lds_across_waves();
-    let lanes = int_programs::GROUP_LANES;
     for wave in [32, 64] {
-        let test = IoTest::with_wave(&program.code, wave, lanes as u32, lanes);
-        let function = test.run.compile(true).unwrap();
-        let bytes: Vec<u8> = program.code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let decoded = decode_blob(&bytes, test.run.code_address).unwrap();
-        let plan = ShaderResourcePlan::extract(decoded, ShaderStage::Compute, 0, 0, 8, None, wave)
-            .unwrap();
-        let module =
-            spirv::emit_compute(&function, &plan, [lanes as u32, 1, 1], program.lds_bytes).unwrap();
+        let module = lower_program(&program, wave);
         assert_eq!(module.interface().lds_bytes, program.lds_bytes);
         validate(&format!("{}-wave{wave}", program.name), &module);
     }
+}
+
+/// A scalar load from an address the host cannot evaluate needs the device
+/// address table, which modules don't bind yet.
+#[test]
+fn scalar_loads_from_device_addresses_are_rejected() {
+    let mut code = int_programs::prologue();
+    code.push(vop1(0x02, 44, 256 + 2)); // v_readfirstlane_b32 s44, v2
+    code.push(sop1(0x03, 45, inline_u32(0))); // s_mov_b32 s45, 0
+    code.extend(smem(0x00, 40, 22, 0, NULL)); // s_load_dword s40, s[44:45]
+    code.push(vop1(OP_V_MOV_B32, 3, 40));
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    assert!(matches!(lower(&code, 32, 0), Err(Error::Unplanned { .. })));
 }

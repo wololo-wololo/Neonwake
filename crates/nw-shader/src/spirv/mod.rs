@@ -89,7 +89,8 @@ pub enum Error {
         op: String,
     },
     UnsupportedType(Type),
-    /// A buffer access the resource plan did not give a dense buffer binding.
+    /// A buffer access or scalar load the resource plan did not give a dense
+    /// buffer binding (or, for a scalar load, a flattened-table slot).
     Unplanned {
         pc: u32,
     },
@@ -118,6 +119,10 @@ pub struct Interface {
     pub int64: bool,
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
+    /// Words of the flattened resource table
+    /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
+    /// scalar loads the host performs. They follow the buffer bases.
+    pub table_words: u32,
     /// Bytes of zero-initialized workgroup memory the module declares for
     /// LDS (`shaderZeroInitializeWorkgroupMemory`); 0 if it uses none.
     pub lds_bytes: u32,
@@ -136,8 +141,13 @@ impl Interface {
         1 + self.user_data_words + 2 * buffer
     }
 
+    /// Word of flattened-table slot `slot`.
+    pub fn table_word(&self, slot: u32) -> u32 {
+        1 + self.user_data_words + 2 * self.buffers + slot
+    }
+
     pub fn control_words(&self) -> u32 {
-        1 + self.user_data_words + 2 * self.buffers
+        self.table_word(self.table_words)
     }
 }
 
@@ -169,8 +179,8 @@ impl Module {
 /// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
 /// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer or LDS access dword, lane read, loop header and
-/// return.
+/// of instructions per buffer, scalar or LDS access dword, lane read, loop
+/// header and return.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -194,9 +204,13 @@ pub fn emit_compute(
     }
     let buffers = plan.info.buffers.len() as u32;
     let mut bindings = HashMap::default();
+    let mut slots = HashMap::default();
     for usage in plan.resource_uses() {
         if usage.operand == ResourceOperand::Resource {
             match usage.binding {
+                ResourceBinding::FlattenedSlot(slot) => {
+                    slots.insert((usage.pc, usage.component), slot);
+                }
                 ResourceBinding::Buffer(i) => {
                     bindings.insert(usage.pc, i);
                 }
@@ -221,9 +235,10 @@ pub fn emit_compute(
         buffers,
         int64: false,
         shuffle: false,
+        table_words: 0,
         lds_bytes: 0,
     };
-    let mut emitter = Emitter::new(function, interface, bindings);
+    let mut emitter = Emitter::new(function, interface, bindings, slots);
     emitter.lds_words = lds_bytes / 4;
     emitter.run()
 }
@@ -257,6 +272,9 @@ struct Emitter<'f> {
     f: &'f Function,
     interface: Interface,
     bindings: HashMap<u32, u32>,
+    /// Flattened-table slot of each host-performed scalar load, by
+    /// `(pc, dword)`.
+    slots: HashMap<(u32, u32), u32>,
     next: u32,
     labels: u32,
     capabilities: BTreeSet<u32>,
@@ -286,12 +304,18 @@ struct Emitter<'f> {
 }
 
 impl<'f> Emitter<'f> {
-    fn new(f: &'f Function, interface: Interface, bindings: HashMap<u32, u32>) -> Self {
+    fn new(
+        f: &'f Function,
+        interface: Interface,
+        bindings: HashMap<u32, u32>,
+        slots: HashMap<(u32, u32), u32>,
+    ) -> Self {
         let values = f.values.len() as u32;
         Emitter {
             f,
             interface,
             bindings,
+            slots,
             next: 1 + values + f.blocks.len() as u32,
             labels: 1 + values,
             capabilities: BTreeSet::from([capability::SHADER, capability::GROUP_NON_UNIFORM]),
@@ -1288,6 +1312,9 @@ impl<'f> Emitter<'f> {
                 attr,
                 data: BufferData::Raw(Access::Dwords(n)),
             } => self.buffer(v, attr, n.into(), Some(args[4]), &args)?,
+            Op::ScalarLoad { pc, dword } | Op::ScalarBufferLoad { pc, dword } => {
+                self.scalar_load(v, pc, dword, &args)?
+            }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
@@ -1384,13 +1411,7 @@ impl<'f> Emitter<'f> {
             })
             .collect::<Result<_, _>>()?;
 
-        // The host bound this binding at the V#'s base.
-        let bound_word = self.interface.buffer_base_word(binding);
-        let bound_lo = self.control_word(bound_word)?;
-        let bound_hi = self.control_word(bound_word + 1)?;
-        let same_lo = self.icmp(op::I_EQUAL, bound_lo, d[0])?;
-        let same_hi = self.icmp(op::I_EQUAL, bound_hi, base_hi)?;
-        let same_base = self.and(same_lo, same_hi)?;
+        let same_base = self.bound_at(binding, d[0], base_hi)?;
         let wrong_base = self.emit(op::LOGICAL_NOT, Type::BOOL, &[same_base])?;
         let active_wrong = self.and(exec, wrong_base)?;
         self.flag(active_wrong, status::BINDING_BASE)?;
@@ -1399,17 +1420,9 @@ impl<'f> Emitter<'f> {
         let mut loaded = Vec::with_capacity(n as usize);
         for k in 0..n {
             let extra = 4 * k;
-            // payload(size): size >= 4 && offset + extra <= size - 4.
             let offset_k = self.iop_imm(op::I_ADD, offset, extra)?;
-            let payload = |e: &mut Self, size: u32| -> Result<u32, Error> {
-                let four = e.u32(4)?;
-                let fits = e.icmp(op::U_GREATER_THAN_EQUAL, size, four)?;
-                let room = e.iop(op::I_SUB, size, four)?;
-                let within = e.icmp(op::U_LESS_THAN_EQUAL, offset_k, room)?;
-                e.and(fits, within)
-            };
-            let in_stride = payload(self, stride)?;
-            let in_raw = payload(self, raw)?;
+            let in_stride = self.dword_fits(offset_k, stride)?;
+            let in_raw = self.dword_fits(offset_k, raw)?;
             let mode0 = self.and(index_in, in_stride)?;
             let swizzled_raw = self.and(index_in_raw, in_stride)?;
             let raw_case = self.select(Type::BOOL, swizzled_stride, swizzled_raw, in_raw)?;
@@ -1421,20 +1434,13 @@ impl<'f> Emitter<'f> {
             // Dword accesses drop the low two bits of the relative offset.
             let byte = self.iop_imm(op::I_ADD, relative, extra)?;
             let element = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, byte, 2)?;
-            let in_host = self.icmp(op::U_LESS_THAN, element, length)?;
+            let active = self.and(in_range, exec)?;
+            let in_host = self.in_host(element, length, active)?;
             let usable = self.and(in_range, in_host)?;
             let usable = self.and(usable, same_base)?;
-            let not_host = self.emit(op::LOGICAL_NOT, Type::BOOL, &[in_host])?;
-            let missing = self.and(in_range, not_host)?;
-            let missing = self.and(missing, exec)?;
-            self.flag(missing, status::BINDING_RANGE)?;
 
             match data {
-                None => {
-                    let safe = self.select(ty_u32, in_host, element, zero)?;
-                    let word = self.load_word(variable, safe)?;
-                    loaded.push(self.select(ty_u32, usable, word, zero)?);
-                }
+                None => loaded.push(self.load_usable(variable, element, in_host, usable)?),
                 Some(value) => {
                     let word = if n == 1 {
                         value
@@ -1461,6 +1467,121 @@ impl<'f> Emitter<'f> {
             self.emit_to(opcode, type_id, 1 + v.0, &loaded);
         }
         Ok(())
+    }
+
+    /// A scalar load: from its flattened-table slot when the host performs
+    /// it, else, for `s_buffer_load`, from its planned buffer as
+    /// `interp` reads it: the dword at `(base & !3) + offset` if the offset
+    /// is aligned and `offset + 4 <= records * max(stride, 1)`, else 0. The
+    /// load is wave-uniform, so it ignores EXEC. Operands: `(address)` or
+    /// `(desc, offset)`.
+    fn scalar_load(&mut self, v: Value, pc: u32, dword: u8, args: &[u32]) -> Result<(), Error> {
+        let ty_u32 = Type::U32;
+        let u32_type = self.ty(ty_u32)?;
+        if let Some(&slot) = self.slots.get(&(pc, u32::from(dword))) {
+            self.interface.table_words = self.interface.table_words.max(slot + 1);
+            let word = self.control_word(self.interface.table_word(slot))?;
+            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[word]);
+            return Ok(());
+        }
+        let binding = match self.bindings.get(&pc) {
+            Some(&b) if b < self.interface.buffers && args.len() == 2 => b,
+            _ => return Err(Error::Unplanned { pc }),
+        };
+        let (desc, offset) = (args[0], args[1]);
+        let variable = self.buffers[binding as usize];
+        let zero = self.u32(0)?;
+        let d: Vec<u32> = (0..3)
+            .map(|i| self.extract(ty_u32, desc, i))
+            .collect::<Result<_, _>>()?;
+        let base_hi = self.iop_imm(op::BITWISE_AND, d[1], 0xFFFF)?;
+        let stride = self.field(d[1], 16, 14)?;
+        let records = d[2];
+
+        // The host bound this binding at the V#'s base, which must be aligned
+        // for word k to hold `(base & !3) + 4k`.
+        let same_base = self.bound_at(binding, d[0], base_hi)?;
+        let base_low = self.iop_imm(op::BITWISE_AND, d[0], 3)?;
+        let aligned_base = self.icmp(op::I_EQUAL, base_low, zero)?;
+        let same_base = self.and(same_base, aligned_base)?;
+        let wrong_base = self.emit(op::LOGICAL_NOT, Type::BOOL, &[same_base])?;
+        self.flag(wrong_base, status::BINDING_BASE)?;
+
+        // Without a stride, `records` bytes.
+        let in_bytes = self.dword_fits(offset, records)?;
+        // With one, in 32 bits: offset = q * stride + r, and the dword ends
+        // in record q + ceil((r + 4) / stride) - 1, which must be below
+        // records.
+        let has_stride = self.icmp(op::I_NOT_EQUAL, stride, zero)?;
+        let one = self.u32(1)?;
+        let divisor = self.select(ty_u32, has_stride, stride, one)?;
+        let q = self.iop(op::U_DIV, offset, divisor)?;
+        let r = self.iop(op::U_MOD, offset, divisor)?;
+        let end = self.iop_imm(op::I_ADD, r, 3)?;
+        let end = self.iop(op::I_ADD, end, divisor)?;
+        let span = self.iop(op::U_DIV, end, divisor)?;
+        let fits = self.icmp(op::U_LESS_THAN_EQUAL, span, records)?;
+        let room = self.iop(op::I_SUB, records, span)?;
+        let within = self.icmp(op::U_LESS_THAN_EQUAL, q, room)?;
+        let in_records = self.and(fits, within)?;
+        let in_range = self.select(Type::BOOL, has_stride, in_records, in_bytes)?;
+        let offset_low = self.iop_imm(op::BITWISE_AND, offset, 3)?;
+        let aligned = self.icmp(op::I_EQUAL, offset_low, zero)?;
+        let in_range = self.and(in_range, aligned)?;
+
+        let element = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, offset, 2)?;
+        let length = self.emit(op::ARRAY_LENGTH, ty_u32, &[variable, 0])?;
+        let in_host = self.in_host(element, length, in_range)?;
+        let usable = self.and(in_range, in_host)?;
+        let usable = self.and(usable, same_base)?;
+        let value = self.load_usable(variable, element, in_host, usable)?;
+        self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[value]);
+        Ok(())
+    }
+
+    /// Whether the host bound buffer `binding` at the base `(lo, hi)`.
+    fn bound_at(&mut self, binding: u32, lo: u32, hi: u32) -> Result<u32, Error> {
+        let bound_word = self.interface.buffer_base_word(binding);
+        let bound_lo = self.control_word(bound_word)?;
+        let bound_hi = self.control_word(bound_word + 1)?;
+        let same_lo = self.icmp(op::I_EQUAL, bound_lo, lo)?;
+        let same_hi = self.icmp(op::I_EQUAL, bound_hi, hi)?;
+        self.and(same_lo, same_hi)
+    }
+
+    /// Whether a dword at byte `offset` fits in `size` bytes, without
+    /// wrapping: `size >= 4 && offset <= size - 4`.
+    fn dword_fits(&mut self, offset: u32, size: u32) -> Result<u32, Error> {
+        let four = self.u32(4)?;
+        let fits = self.icmp(op::U_GREATER_THAN_EQUAL, size, four)?;
+        let room = self.iop(op::I_SUB, size, four)?;
+        let within = self.icmp(op::U_LESS_THAN_EQUAL, offset, room)?;
+        self.and(fits, within)
+    }
+
+    /// Whether word `element` is inside a binding of `length` words; where
+    /// it is not but `needed` holds, sets `BINDING_RANGE`.
+    fn in_host(&mut self, element: u32, length: u32, needed: u32) -> Result<u32, Error> {
+        let in_host = self.icmp(op::U_LESS_THAN, element, length)?;
+        let not_host = self.emit(op::LOGICAL_NOT, Type::BOOL, &[in_host])?;
+        let missing = self.and(needed, not_host)?;
+        self.flag(missing, status::BINDING_RANGE)?;
+        Ok(in_host)
+    }
+
+    /// Word `element` of buffer `variable` where `usable`, else 0, reading
+    /// word 0 where it is outside the binding (`in_host` is false).
+    fn load_usable(
+        &mut self,
+        variable: u32,
+        element: u32,
+        in_host: u32,
+        usable: u32,
+    ) -> Result<u32, Error> {
+        let zero = self.u32(0)?;
+        let safe = self.select(Type::U32, in_host, element, zero)?;
+        let word = self.load_word(variable, safe)?;
+        self.select(Type::U32, usable, word, zero)
     }
 
     // ---- LDS ----
@@ -1680,6 +1801,8 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
     let all_t = |xs: &[Type]| xs.iter().all(|&x| x == t);
     let component = |x: Type| x.scalar().map(Type::Scalar);
     match op {
+        Op::ScalarLoad { .. } => t == Type::U32 && a == [Type::U64],
+        Op::ScalarBufferLoad { .. } => t == Type::U32 && a == [Type::u32xn(4), Type::U32],
         Op::IAdd
         | Op::ISub
         | Op::IMul
