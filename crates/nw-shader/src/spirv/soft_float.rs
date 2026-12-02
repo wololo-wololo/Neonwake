@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Exact binary32 RTE arithmetic using integer bits. Written from the binary32
+//! Exact binary32 RTE arithmetic (add, subtract, multiply and fused
+//! multiply-add) using integer bits. Written from the binary32
 //! representation and Khronos integer instruction semantics, with no imported
 //! arithmetic implementation. Host float flushing and contraction cannot affect
 //! these operations. Every helper emits a fixed number of instructions (O(1)).
@@ -151,25 +152,10 @@ impl Emitter<'_> {
         let sa = self.emit(op::U_CONVERT, Type::U64, &[sa])?;
         let sb = self.emit(op::U_CONVERT, Type::U64, &[sb])?;
         let product = self.emit(op::I_MUL, Type::U64, &[sa, sb])?;
-        let shift32 = self.u32(32)?;
-        let high = self.emit(op::SHIFT_RIGHT_LOGICAL, Type::U64, &[product, shift32])?;
-        let high = self.emit(op::U_CONVERT, Type::U32, &[high])?;
-        let low = self.emit(op::U_CONVERT, Type::U32, &[product])?;
-        let low_msb = self.msb32(low)?;
-        let high_msb = self.msb32(high)?;
-        let high_msb = self.iop_imm(op::I_ADD, high_msb, 32)?;
-        let zero = self.u32(0)?;
-        let has_high = self.icmp(op::I_NOT_EQUAL, high, zero)?;
-        let msb = self.select(Type::U32, has_high, high_msb, low_msb)?;
+        let msb = self.msb64(product)?;
         let target = self.u32(26)?;
-        let right = self.icmp(op::U_GREATER_THAN, msb, target)?;
-        let rshift = self.iop(op::I_SUB, msb, target)?;
-        let rshift = self.select(Type::U32, right, rshift, zero)?;
-        let lshift = self.iop(op::I_SUB, target, msb)?;
-        let lshift = self.select(Type::U32, right, zero, lshift)?;
-        let shifted_right = self.right_jam(Type::U64, product, rshift)?;
-        let shifted_left = self.emit(op::SHIFT_LEFT_LOGICAL, Type::U64, &[product, lshift])?;
-        let sig = self.select(Type::U64, right, shifted_right, shifted_left)?;
+        let shift = self.iop(op::I_SUB, target, msb)?;
+        let sig = self.scale_jam(product, shift)?;
         let sig = self.emit(op::U_CONVERT, Type::U32, &[sig])?;
         let exp = self.iop(op::I_ADD, ea, eb)?;
         let exp = self.iop(op::I_ADD, exp, msb)?;
@@ -177,6 +163,140 @@ impl Emitter<'_> {
         let sign = self.iop(op::BITWISE_XOR, a, b)?;
         let sign = self.iop_imm(op::BITWISE_AND, sign, 0x8000_0000)?;
         self.round_float(sig, exp, sign)
+    }
+
+    /// Most significant bit of a u64, zero's index being zero.
+    fn msb64(&mut self, x: u32) -> Result<u32, Error> {
+        let shift32 = self.u32(32)?;
+        let high = self.emit(op::SHIFT_RIGHT_LOGICAL, Type::U64, &[x, shift32])?;
+        let high = self.emit(op::U_CONVERT, Type::U32, &[high])?;
+        let low = self.emit(op::U_CONVERT, Type::U32, &[x])?;
+        let high_msb = self.msb32(high)?;
+        let high_msb = self.iop_imm(op::I_ADD, high_msb, 32)?;
+        let low_msb = self.msb32(low)?;
+        let zero = self.u32(0)?;
+        let has_high = self.icmp(op::I_NOT_EQUAL, high, zero)?;
+        self.select(Type::U32, has_high, high_msb, low_msb)
+    }
+
+    /// `x` (u64) scaled by 2^`distance` (a signed u32): a left shift, or a
+    /// right shift that jams the bits it drops. The caller bounds a left
+    /// shift of a nonzero `x` so that no bit leaves the word; a zero may get
+    /// any distance, and the shift is clamped below the width, which SPIR-V
+    /// requires even on a discarded select arm.
+    fn scale_jam(&mut self, x: u32, distance: u32) -> Result<u32, Error> {
+        let zero = self.u32(0)?;
+        let left = self.icmp(op::S_GREATER_THAN_EQUAL, distance, zero)?;
+        let limit = self.u32(63)?;
+        let far = self.icmp(op::S_GREATER_THAN, distance, limit)?;
+        let distance_left = self.select(Type::U32, far, limit, distance)?;
+        let shift_left = self.select(Type::U32, left, distance_left, zero)?;
+        let shifted = self.emit(op::SHIFT_LEFT_LOGICAL, Type::U64, &[x, shift_left])?;
+        let right = self.emit(op::S_NEGATE, Type::U32, &[distance])?;
+        let right = self.select(Type::U32, left, zero, right)?;
+        let jammed = self.right_jam(Type::U64, x, right)?;
+        self.select(Type::U64, left, shifted, jammed)
+    }
+
+    /// The f32 `a * b + c` on the bits, rounded once to nearest even. The
+    /// exact 48-bit product and the addend are placed in a 64-bit word with
+    /// the larger magnitude's leading bit at 62; the smaller is jammed only
+    /// when it lies below bit 47, where the sum keeps its leading bit within
+    /// one place of 62, so the sticky bit stays below the rounding bits.
+    pub(super) fn fma_float_bits(&mut self, a: u32, b: u32, c: u32) -> Result<u32, Error> {
+        let u = Type::U32;
+        let zero = self.u32(0)?;
+        let (sa, ea) = self.float_parts(a)?;
+        let (sb, eb) = self.float_parts(b)?;
+        let (sc, ec) = self.float_parts(c)?;
+        let sa = self.emit(op::U_CONVERT, Type::U64, &[sa])?;
+        let sb = self.emit(op::U_CONVERT, Type::U64, &[sb])?;
+        let product = self.emit(op::I_MUL, Type::U64, &[sa, sb])?;
+        let addend = self.emit(op::U_CONVERT, Type::U64, &[sc])?;
+        // The product is product * 2^(pe-150) and the addend sc * 2^(ec-150).
+        let pe = self.iop(op::I_ADD, ea, eb)?;
+        let pe = self.iop_imm(op::I_SUB, pe, 150)?;
+        let zero64 = self.constant(Type::U64, 0)?;
+        let product_zero = self.icmp(op::I_EQUAL, product, zero64)?;
+        let addend_zero = self.icmp(op::I_EQUAL, sc, zero)?;
+        // Each operand's leading-bit exponent; the larger is the window's.
+        let product_msb = self.msb64(product)?;
+        let product_top = self.iop(op::I_ADD, pe, product_msb)?;
+        let addend_msb = self.msb32(sc)?;
+        let addend_top = self.iop(op::I_ADD, ec, addend_msb)?;
+        let product_above = self.icmp(op::S_GREATER_THAN, product_top, addend_top)?;
+        let product_leads = self.emit(op::LOGICAL_OR, Type::BOOL, &[product_above, addend_zero])?;
+        let not_zero = self.emit(op::LOGICAL_NOT, Type::BOOL, &[product_zero])?;
+        let product_leads = self.and(product_leads, not_zero)?;
+        let top = self.select(u, product_leads, product_top, addend_top)?;
+        // Scale each so that weight 2^(top-150) is bit 62.
+        let base = self.iop_imm(op::I_SUB, top, 62)?;
+        let product_shift = self.iop(op::I_SUB, pe, base)?;
+        let x = self.scale_jam(product, product_shift)?;
+        let addend_shift = self.iop(op::I_SUB, ec, base)?;
+        let y = self.scale_jam(addend, addend_shift)?;
+        let sign_p = self.iop(op::BITWISE_XOR, a, b)?;
+        let sign_p = self.iop_imm(op::BITWISE_AND, sign_p, 0x8000_0000)?;
+        let sign_c = self.iop_imm(op::BITWISE_AND, c, 0x8000_0000)?;
+        let opposite = self.icmp(op::I_NOT_EQUAL, sign_p, sign_c)?;
+        let sum = self.emit(op::I_ADD, Type::U64, &[x, y])?;
+        let x_larger = self.icmp(op::U_GREATER_THAN_EQUAL, x, y)?;
+        let x_minus = self.emit(op::I_SUB, Type::U64, &[x, y])?;
+        let y_minus = self.emit(op::I_SUB, Type::U64, &[y, x])?;
+        let difference = self.select(Type::U64, x_larger, x_minus, y_minus)?;
+        let z = self.select(Type::U64, opposite, difference, sum)?;
+        let larger_sign = self.select(u, x_larger, sign_p, sign_c)?;
+        let sign = self.select(u, opposite, larger_sign, sign_p)?;
+        // Leading bit to 26, as round_float takes it: z * 2^(top-212) is
+        // sig * 2^(e-153) with e = msb + top - 85.
+        let msb = self.msb64(z)?;
+        let shift = self.u32(26)?;
+        let shift = self.iop(op::I_SUB, shift, msb)?;
+        let sig = self.scale_jam(z, shift)?;
+        let sig = self.emit(op::U_CONVERT, u, &[sig])?;
+        let exp = self.iop(op::I_ADD, msb, top)?;
+        let exp = self.iop_imm(op::I_SUB, exp, 85)?;
+        let rounded = self.round_float(sig, exp, sign)?;
+        // An exact zero: -0 only for two negative zeros, else +0.
+        let z_zero = self.icmp(op::I_EQUAL, z, zero64)?;
+        let both_zero = self.and(product_zero, addend_zero)?;
+        let zero_sign = self.iop(op::BITWISE_AND, sign_p, sign_c)?;
+        let zero_sign = self.select(u, both_zero, zero_sign, zero)?;
+        let finite = self.select(u, z_zero, zero_sign, rounded)?;
+        // Infinities: an infinite product (or addend) wins; infinity times
+        // zero, or infinities of opposite signs, are invalid.
+        let inf = self.u32(0x7F80_0000)?;
+        let magnitude = |e: &mut Self, x: u32| e.iop_imm(op::BITWISE_AND, x, 0x7FFF_FFFF);
+        let (am, bm, cm) = (
+            magnitude(self, a)?,
+            magnitude(self, b)?,
+            magnitude(self, c)?,
+        );
+        let a_inf = self.icmp(op::I_EQUAL, am, inf)?;
+        let b_inf = self.icmp(op::I_EQUAL, bm, inf)?;
+        let c_inf = self.icmp(op::I_EQUAL, cm, inf)?;
+        let product_inf = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_inf, b_inf])?;
+        let a_zero = self.icmp(op::I_EQUAL, am, zero)?;
+        let b_zero = self.icmp(op::I_EQUAL, bm, zero)?;
+        let inf_zero_a = self.and(a_inf, b_zero)?;
+        let inf_zero_b = self.and(b_inf, a_zero)?;
+        let inf_times_zero = self.emit(op::LOGICAL_OR, Type::BOOL, &[inf_zero_a, inf_zero_b])?;
+        let both_inf = self.and(product_inf, c_inf)?;
+        let cancel = self.and(both_inf, opposite)?;
+        let invalid = self.emit(op::LOGICAL_OR, Type::BOOL, &[inf_times_zero, cancel])?;
+        let product_infinity = self.iop(op::BITWISE_OR, inf, sign_p)?;
+        let bits = self.select(u, c_inf, c, finite)?;
+        let bits = self.select(u, product_inf, product_infinity, bits)?;
+        let canonical = self.u32(0xFFC0_0000)?;
+        let bits = self.select(u, invalid, canonical, bits)?;
+        // A NaN operand, quieted: a's, then b's, then c's.
+        let mut bits = bits;
+        for x in [c, b, a] {
+            let nan = self.is_nan(x)?;
+            let quiet = self.quiet(x)?;
+            bits = self.select(u, nan, quiet, bits)?;
+        }
+        Ok(bits)
     }
 
     pub(super) fn float_arithmetic(

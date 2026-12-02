@@ -117,6 +117,16 @@ pub struct Features {
     /// Lets a module declare `MaximallyReconvergesKHR`. The caller must also
     /// pass `VK_KHR_shader_maximal_reconvergence` in the extensions.
     pub maximal_reconvergence: bool,
+    /// Lets vertex and fragment shaders store to and atomically update
+    /// storage buffers (guest status words).
+    pub graphics_stores: bool,
+    /// Lets a fragment shader demote itself to a helper invocation (guest
+    /// pixel kills).
+    pub demote_to_helper: bool,
+    /// Lets a fragment shader read per-vertex inputs and barycentrics (guest
+    /// interpolation). The caller must also pass
+    /// `VK_KHR_fragment_shader_barycentric` in the extensions.
+    pub fragment_barycentric: bool,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -269,7 +279,9 @@ impl Gpu {
     /// extension that the device `extensions` depend on, that it supports every
     /// feature `optional` requests, and that `extensions` holds
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
-    /// reconvergence. Unsupported presentation extensions are an error.
+    /// reconvergence and `VK_KHR_fragment_shader_barycentric` if it requests
+    /// fragment barycentrics. Unsupported presentation extensions are an
+    /// error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
@@ -312,8 +324,12 @@ impl Gpu {
             .synchronization2(true)
             .dynamic_rendering(true)
             .subgroup_size_control(optional.subgroup_size_control)
-            .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory);
-        let core = vk::PhysicalDeviceFeatures::default().shader_int64(optional.shader_int64);
+            .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory)
+            .shader_demote_to_helper_invocation(optional.demote_to_helper);
+        let core = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(optional.shader_int64)
+            .vertex_pipeline_stores_and_atomics(optional.graphics_stores)
+            .fragment_stores_and_atomics(optional.graphics_stores);
         let mut timeline_features =
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
@@ -329,6 +345,11 @@ impl Gpu {
         }
         if optional.maximal_reconvergence {
             info = info.push_next(&mut reconvergence);
+        }
+        let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
+        if optional.fragment_barycentric {
+            info = info.push_next(&mut barycentric);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.

@@ -12,7 +12,7 @@ const WORDS: u32 = 16 << 10;
 /// Must match `local_size_x` in `sentinel.comp`.
 const GROUP_WORDS: u32 = 64;
 /// Width and height of the triangle's target, as `triangle.vert` expects.
-const EXTENT: u32 = 64;
+pub(crate) const EXTENT: u32 = 64;
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 const COPY_READ: Access = (Stage::COPY, AccessFlags::TRANSFER_READ);
@@ -204,7 +204,7 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 /// bytes and at most 128 bytes long.
 ///
 /// If this succeeds, the layout is live until `gpu` is dropped.
-unsafe fn pipeline_layout(
+pub(crate) unsafe fn pipeline_layout(
     gpu: &mut Gpu,
     sets: &[vk::DescriptorSetLayout],
     push: &[vk::PushConstantRange],
@@ -221,6 +221,105 @@ unsafe fn pipeline_layout(
     // `layout` is new, and the precondition covers the set layouts.
     unsafe { gpu.own(Object::PipelineLayout(layout)) };
     Ok(layout)
+}
+
+/// A set layout of `bindings` storage buffers, at bindings `0..bindings`,
+/// that `stages` use.
+///
+/// # Safety
+///
+/// The caller must ensure that `bindings` is at least 1 and at most the
+/// device's `maxPerStageDescriptorStorageBuffers`.
+///
+/// If this succeeds, the layout is live until `gpu` is dropped.
+pub(crate) unsafe fn storage_set_layout(
+    gpu: &mut Gpu,
+    bindings: u32,
+    stages: vk::ShaderStageFlags,
+) -> Result<vk::DescriptorSetLayout, Error> {
+    let kind = vk::DescriptorType::STORAGE_BUFFER;
+    let list: Vec<_> = (0..bindings)
+        .map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(kind)
+                .descriptor_count(1)
+                .stage_flags(stages)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
+    // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
+    // bindings: distinct numbers, within `maxPerStageDescriptorStorageBuffers`
+    // by the precondition.
+    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
+    unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    Ok(set_layout)
+}
+
+/// A descriptor set of `set_layout` holding `buffers`, from a new pool.
+///
+/// # Safety
+///
+/// The caller must ensure that `set_layout` came from [`storage_set_layout`]
+/// on `gpu` with `buffers.len()` bindings, and that each buffer came from
+/// [`Gpu::buffer`] on `gpu` with storage usage and at most `2^27` bytes, the
+/// minimum `maxStorageBufferRange`.
+///
+/// If this succeeds, the pool is live until `gpu` is dropped.
+pub(crate) unsafe fn storage_set(
+    gpu: &mut Gpu,
+    set_layout: vk::DescriptorSetLayout,
+    buffers: &[Buffer],
+) -> Result<vk::DescriptorSet, Error> {
+    let kind = vk::DescriptorType::STORAGE_BUFFER;
+    let sizes = [vk::DescriptorPoolSize {
+        ty: kind,
+        descriptor_count: buffers.len() as u32,
+    }];
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&sizes);
+    // SAFETY: `vkCreateDescriptorPool` needs a live device and non-zero counts.
+    // `storage_set_layout` requires at least one binding.
+    let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
+    // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
+    unsafe { gpu.own(Object::DescriptorPool(pool)) };
+    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
+    let set_layouts = [set_layout];
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&set_layouts);
+    // SAFETY: `vkAllocateDescriptorSets` needs a live pool with enough space,
+    // exclusive access to it, and live layouts. The pool is new, local and big
+    // enough for this one set, and `gpu` keeps the layout live. The pool frees
+    // the set.
+    let sets = unsafe { gpu.device().allocate_descriptor_sets(&info) }?;
+    let infos: Vec<_> = buffers
+        .iter()
+        .map(|b| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.size as u64)
+        })
+        .collect();
+    let writes: Vec<_> = (0u32..)
+        .zip(&infos)
+        .map(|(binding, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[0])
+                .dst_binding(binding)
+                .descriptor_type(kind)
+                .buffer_info(std::slice::from_ref(info))
+        })
+        .collect();
+    // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use,
+    // matching bindings, and live, bound buffers with storage usage and valid
+    // ranges. The set is new, the precondition gives one binding per buffer,
+    // and each whole buffer from offset 0 is within the minimum range limit.
+    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
+    Ok(sets[0])
 }
 
 /// A compute pipeline whose set 0 holds `bindings` storage buffers. Its
@@ -259,23 +358,8 @@ pub(crate) unsafe fn compute_pipeline(
     push: u32,
     subgroup: Option<u32>,
 ) -> Result<ComputePipeline, Error> {
-    let kind = vk::DescriptorType::STORAGE_BUFFER;
-    let list: Vec<_> = (0..bindings)
-        .map(|binding| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(kind)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        })
-        .collect();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
-    // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
-    // bindings: distinct numbers, within `maxPerStageDescriptorStorageBuffers`
-    // by the precondition.
-    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
-    // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
-    unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    // SAFETY: the precondition bounds `bindings`.
+    let set_layout = unsafe { storage_set_layout(gpu, bindings, vk::ShaderStageFlags::COMPUTE) }?;
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push)];
@@ -352,53 +436,9 @@ pub(crate) unsafe fn record_dispatch(
 ) -> Result<(), Error> {
     debug_assert_eq!(pipeline.bindings as usize, buffers.len());
     debug_assert_eq!(pipeline.push as usize, push.len() * 4);
-    let kind = vk::DescriptorType::STORAGE_BUFFER;
-    let sizes = [vk::DescriptorPoolSize {
-        ty: kind,
-        descriptor_count: pipeline.bindings,
-    }];
-    let info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
-        .pool_sizes(&sizes);
-    // SAFETY: `vkCreateDescriptorPool` needs a live device and non-zero counts.
-    // `compute_pipeline` requires at least one binding.
-    let pool = unsafe { gpu.device().create_descriptor_pool(&info, None) }?;
-    // SAFETY: `Gpu::own` needs a new, unowned child, which `pool` is.
-    unsafe { gpu.own(Object::DescriptorPool(pool)) };
-    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
-    let set_layouts = [pipeline.set_layout];
-    let info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&set_layouts);
-    // SAFETY: `vkAllocateDescriptorSets` needs a live pool with enough space,
-    // exclusive access to it, and live layouts. The pool is new, local and big
-    // enough for this one set, and `compute_pipeline` keeps the layout live.
-    // The pool frees the set.
-    let sets = unsafe { gpu.device().allocate_descriptor_sets(&info) }?;
-    let infos: Vec<_> = buffers
-        .iter()
-        .map(|b| {
-            vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(b.size as u64)
-        })
-        .collect();
-    let writes: Vec<_> = (0u32..)
-        .zip(&infos)
-        .map(|(binding, info)| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(sets[0])
-                .dst_binding(binding)
-                .descriptor_type(kind)
-                .buffer_info(std::slice::from_ref(info))
-        })
-        .collect();
-    // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use,
-    // matching bindings, and live, bound buffers with storage usage and valid
-    // ranges. The set is new, the precondition gives one binding per buffer,
-    // and each whole buffer from offset 0 is within the minimum range limit.
-    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
-    crate::gpu::injected(crate::gpu::Call::Descriptor)?;
+    // SAFETY: `compute_pipeline` made the layout with `storage_set_layout` and
+    // one binding per buffer, and the precondition bounds the buffers.
+    let sets = [unsafe { storage_set(gpu, pipeline.set_layout, buffers) }?];
     let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
     let bind_point = vk::PipelineBindPoint::COMPUTE;
     let device = gpu.device();
@@ -507,16 +547,6 @@ pub(crate) unsafe fn triangle_pipeline(
             shader(gpu, include_bytes!("../shaders/triangle.frag.spv"))?,
         )
     };
-    let stage = |stage, module| {
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(stage)
-            .module(module)
-            .name(c"main")
-    };
-    let stages = [
-        stage(vk::ShaderStageFlags::VERTEX, vertex),
-        stage(vk::ShaderStageFlags::FRAGMENT, fragment),
-    ];
     let bindings = [vk::VertexInputBindingDescription::default().stride(8)];
     let attributes =
         [vk::VertexInputAttributeDescription::default().format(vk::Format::R32G32_SFLOAT)];
@@ -528,6 +558,47 @@ pub(crate) unsafe fn triangle_pipeline(
     } else {
         vertex_input
     };
+    // SAFETY: both shaders were compiled for Vulkan 1.3 and passed
+    // `spirv-val`: they define `main`, have no resources, and the vertex
+    // shader's inputs are those of `vertex_input`. The only fragment output
+    // is a float color at location 0, which matches the `FORMAT` attachment.
+    unsafe { graphics_pipeline(gpu, layout, (vertex, fragment), &vertex_input, &[FORMAT]) }
+}
+
+/// A graphics pipeline drawing triangle lists with `stages` (vertex, then
+/// fragment) to single-sampled color attachments of `formats`, `EXTENT` by
+/// `EXTENT` pixels, without blending, culling or depth.
+///
+/// # Safety
+///
+/// The caller must ensure that both modules are live children of `gpu`,
+/// valid for the device's enabled features, with entry points `main` of their
+/// stage whose interfaces match each other, `vertex_input` and, at location
+/// k, an output of the class of `formats[k]` (an integer format needs an
+/// integer output); that their resources are exactly those of `layout`, a
+/// live layout `gpu` owns; that each format supports color attachments; that
+/// there are at most `maxColorAttachments` formats and the interface between
+/// the stages fits the device's component limits; and that the pipeline is
+/// only used with dynamic rendering to such attachments.
+///
+/// If this succeeds, the pipeline is live until `gpu` is dropped.
+pub(crate) unsafe fn graphics_pipeline(
+    gpu: &mut Gpu,
+    layout: vk::PipelineLayout,
+    (vertex, fragment): (vk::ShaderModule, vk::ShaderModule),
+    vertex_input: &vk::PipelineVertexInputStateCreateInfo,
+    formats: &[vk::Format],
+) -> Result<vk::Pipeline, Error> {
+    let stage = |stage, module| {
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(stage)
+            .module(module)
+            .name(c"main")
+    };
+    let stages = [
+        stage(vk::ShaderStageFlags::VERTEX, vertex),
+        stage(vk::ShaderStageFlags::FRAGMENT, fragment),
+    ];
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewports = [vk::Viewport {
@@ -546,15 +617,17 @@ pub(crate) unsafe fn triangle_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let attachments = vec![
+        vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        formats.len()
+    ];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-    let formats = [FORMAT];
     let mut rendering =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
     let infos = [vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
-        .vertex_input_state(&vertex_input)
+        .vertex_input_state(vertex_input)
         .input_assembly_state(&assembly)
         .viewport_state(&viewport)
         .rasterization_state(&rasterization)
@@ -564,11 +637,10 @@ pub(crate) unsafe fn triangle_pipeline(
         .push_next(&mut rendering)];
     // SAFETY: `vkCreateGraphicsPipelines` needs live objects, existing entry
     // points with matching interfaces, complete state within limits, and
-    // `dynamicRendering`, as there is no render pass. Both shaders define
-    // `main`, have no vertex inputs or resources, and the only fragment output
-    // matches the attachment. The state needs no optional feature, color
-    // attachment support for `FORMAT` is mandatory, and `Gpu::device` gives the
-    // feature. All borrowed state outlives the call.
+    // `dynamicRendering`, as there is no render pass. The precondition gives
+    // the modules, entry points, interfaces, layout, formats and their limits. The state
+    // needs no optional feature, and `Gpu::device` enables dynamic rendering.
+    // All borrowed state outlives the call.
     let pipeline = single(unsafe {
         gpu.device()
             .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
@@ -586,17 +658,22 @@ fn area() -> vk::Rect2D {
     })
 }
 
-/// Creates the triangle's render target and a view of it.
+/// Creates a render target of `format`, which must be `FORMAT` or
+/// `R32G32B32A32_UINT`, and a view of it.
 ///
 /// # Safety-usable invariant
 ///
-/// The image is a new single-sampled `FORMAT` image of `EXTENT` by `EXTENT`
+/// The image is a new single-sampled `format` image of `EXTENT` by `EXTENT`
 /// pixels, with color-attachment and transfer-source usage, bound memory and
 /// the `UNDEFINED` layout. Both handles are live until `gpu` is dropped.
-fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
+pub(crate) fn target(
+    gpu: &mut Gpu,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::ImageView), Error> {
+    debug_assert!(matches!(format, FORMAT | vk::Format::R32G32B32A32_UINT));
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(FORMAT)
+        .format(format)
         .extent(vk::Extent3D {
             width: EXTENT,
             height: EXTENT,
@@ -608,8 +685,8 @@ fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
     // SAFETY: `vkCreateImage` needs a live device and a supported format, usage
-    // and size. Vulkan requires `FORMAT` to support these uses with optimal
-    // tiling, and 64x64 is always within limits. The defaults are exclusive
+    // and size. Vulkan requires both formats to support these uses with
+    // optimal tiling, and 64x64 is always within limits. The defaults are exclusive
     // sharing and the `UNDEFINED` layout.
     let image = unsafe { gpu.device().create_image(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `image` is.
@@ -626,7 +703,7 @@ fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
     let info = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
-        .format(FORMAT)
+        .format(format)
         .subresource_range(color_range());
     // SAFETY: `vkCreateImageView` needs a live, bound image with a compatible
     // usage, type, format and range. All of them match the image created above.
@@ -713,68 +790,173 @@ pub(crate) unsafe fn record_draw(
     vertices: Option<(Buffer, u64)>,
     arguments: Option<Buffer>,
 ) -> Result<(), Error> {
+    let (image, view) = target(gpu, FORMAT)?;
+    let clear = vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        },
+    };
+    // SAFETY: the preconditions are this function's, with a pipeline from
+    // `triangle_pipeline`, which made it with `graphics_pipeline` for one
+    // `FORMAT` attachment and no descriptors, and a new `FORMAT` target of 4
+    // bytes a pixel.
+    unsafe {
+        record_rendering(
+            gpu,
+            commands,
+            Rendering {
+                pipeline,
+                sets: None,
+                targets: &[(image, view, FORMAT)],
+                clear,
+            },
+            (readback, output_offset),
+            vertices,
+            arguments,
+        )
+    }
+}
+
+/// What [`record_rendering`] draws: `pipeline`, with `sets` bound when
+/// present, to `targets`, cleared to `clear`.
+pub(crate) struct Rendering<'a> {
+    pub pipeline: vk::Pipeline,
+    pub sets: Option<(vk::PipelineLayout, &'a [vk::DescriptorSet])>,
+    pub targets: &'a [(vk::Image, vk::ImageView, vk::Format)],
+    pub clear: vk::ClearValue,
+}
+
+/// Records a draw of three vertices with `rendering`, and copies of its
+/// targets' pixels to `readback` from its offset: target k's tightly packed
+/// after the k targets before it.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
+///   rendering;
+/// - each target came from [`target`] on `gpu` and is unused, and
+///   `pipeline` from [`graphics_pipeline`] on `gpu` with one format per
+///   target, each target's own;
+/// - `sets`, if present, is `pipeline`'s layout and live sets for each of
+///   its set layouts, whose buffers the draw only accesses inside, with
+///   earlier writes to them made visible to vertex and fragment shaders;
+///   without `sets` the pipeline has no descriptors;
+/// - `readback` is an unused buffer of `gpu` with `TRANSFER_DST` usage and
+///   room from its offset for every target's pixels;
+/// - `vertices`, present exactly when the pipeline fetches vertices, is a
+///   bound `VERTEX_BUFFER` with six initialized f32 values at its offset, and
+///   `arguments`, if present, a validated `INDIRECT_BUFFER` with one draw of
+///   at most three vertices, one instance, and an in-range first vertex,
+///   their producers' writes made visible to their consuming stages.
+pub(crate) unsafe fn record_rendering(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    rendering: Rendering,
+    (readback, output_offset): (Buffer, u64),
+    vertices: Option<(Buffer, u64)>,
+    arguments: Option<Buffer>,
+) -> Result<(), Error> {
     use vk::ImageLayout as Layout;
 
-    let (image, view) = target(gpu)?;
-    let transition = |source, target, old, new| [image_barrier(image, source, target, (old, new))];
-    let to_color = transition(
-        (Stage::NONE, AccessFlags::NONE),
-        COLOR_WRITE,
-        Layout::UNDEFINED,
-        Layout::COLOR_ATTACHMENT_OPTIMAL,
-    );
-    let to_copy = transition(
-        COLOR_WRITE,
-        COPY_READ,
-        Layout::COLOR_ATTACHMENT_OPTIMAL,
-        Layout::TRANSFER_SRC_OPTIMAL,
-    );
+    let Rendering {
+        pipeline,
+        sets,
+        targets,
+        clear,
+    } = rendering;
+    let to_color: Vec<_> = targets
+        .iter()
+        .map(|&(image, ..)| {
+            image_barrier(
+                image,
+                (Stage::NONE, AccessFlags::NONE),
+                COLOR_WRITE,
+                (Layout::UNDEFINED, Layout::COLOR_ATTACHMENT_OPTIMAL),
+            )
+        })
+        .collect();
+    let to_copy: Vec<_> = targets
+        .iter()
+        .map(|&(image, ..)| {
+            image_barrier(
+                image,
+                COLOR_WRITE,
+                COPY_READ,
+                (
+                    Layout::COLOR_ATTACHMENT_OPTIMAL,
+                    Layout::TRANSFER_SRC_OPTIMAL,
+                ),
+            )
+        })
+        .collect();
     let to_color = vk::DependencyInfo::default().image_memory_barriers(&to_color);
     let to_copy = vk::DependencyInfo::default().image_memory_barriers(&to_copy);
-    let attachments = [vk::RenderingAttachmentInfo::default()
-        .image_view(view)
-        .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .clear_value(vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0.0, 0.0, 0.0, 1.0],
-            },
-        })];
+    let attachments: Vec<_> = targets
+        .iter()
+        .map(|&(_, view, _)| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear)
+        })
+        .collect();
     let rendering = vk::RenderingInfo::default()
         .render_area(area())
         .layer_count(1)
         .color_attachments(&attachments);
-    let regions = [copy_region(vk::Extent2D {
+    let extent = vk::Extent2D {
         width: EXTENT,
         height: EXTENT,
-    })
-    .buffer_offset(output_offset)];
+    };
+    let mut offset = output_offset;
+    let regions: Vec<_> = targets
+        .iter()
+        .map(|&(.., format)| {
+            let region = [copy_region(extent).buffer_offset(offset)];
+            let bytes = if format == FORMAT { 4 } else { 16 };
+            offset += u64::from(EXTENT * EXTENT) * bytes;
+            region
+        })
+        .collect();
 
     let device = gpu.device();
     // SAFETY: every command needs a recording command buffer whose queue family
     // supports it, given by the preconditions and `begin`, and exclusive access
     // to the command pool, given by `&mut Gpu`. Borrowed data outlives its call.
-    // 1. The first barrier needs `synchronization2` and the image's current
+    // 1. The first barrier needs `synchronization2` and the images' current
     //    layout. `Gpu::device` gives the feature, and `target` says the layout
     //    is `UNDEFINED`.
-    // 2. Rendering needs `dynamicRendering` and an attachment that matches its
+    // 2. Rendering needs `dynamicRendering` and attachments that match their
     //    layout, usage and area. These come from `Gpu::device`, the first
     //    barrier and `target`.
     // 3. The draw needs a matching pipeline with all its state set. By the
-    //    precondition, `pipeline` came from `triangle_pipeline`: its formats
-    //    and sample count match, all its state is static, it uses no
-    //    descriptors, and it fetches vertices exactly when a vertex buffer is
-    //    bound above. Rendering then ends in the same buffer.
+    //    precondition, `pipeline` came from `graphics_pipeline` with these
+    //    targets' formats and one sample: all its state is static, its sets
+    //    are bound when it has any, and it fetches vertices exactly when a
+    //    vertex buffer is bound above. Rendering then ends in the same buffer.
     // 4. The second barrier is recorded outside rendering, starts from the
     //    layout set by the first, and makes the color writes visible to copies.
-    // 5. The copy needs matching layout, usage and ranges. The second barrier
-    //    and `target` cover the image. `readback` is big enough for tightly
-    //    packed 4-byte pixels, and nothing else uses it.
+    // 5. The copies need matching layouts, usage and ranges. The second barrier
+    //    and `target` cover the images. `readback` has room for the tightly
+    //    packed pixels of every target, at distinct offsets, and nothing else
+    //    uses it.
     unsafe {
         device.cmd_pipeline_barrier2(commands, &to_color);
         device.cmd_begin_rendering(commands, &rendering);
         device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        if let Some((layout, sets)) = sets {
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                sets,
+                &[],
+            );
+        }
         if let Some((buffer, offset)) = vertices {
             device.cmd_bind_vertex_buffers(commands, 0, &[buffer.handle], &[offset]);
         }
@@ -785,13 +967,15 @@ pub(crate) unsafe fn record_draw(
         }
         device.cmd_end_rendering(commands);
         device.cmd_pipeline_barrier2(commands, &to_copy);
-        device.cmd_copy_image_to_buffer(
-            commands,
-            image,
-            Layout::TRANSFER_SRC_OPTIMAL,
-            readback.handle,
-            &regions,
-        );
+        for (&(image, ..), region) in targets.iter().zip(&regions) {
+            device.cmd_copy_image_to_buffer(
+                commands,
+                image,
+                Layout::TRANSFER_SRC_OPTIMAL,
+                readback.handle,
+                region,
+            );
+        }
     }
     Ok(())
 }

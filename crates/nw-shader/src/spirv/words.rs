@@ -109,6 +109,7 @@ pub mod op {
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+    pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 }
 
 /// GLSL.std.450 instruction numbers.
@@ -134,19 +135,26 @@ pub mod capability {
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
     pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     pub const ROUNDING_MODE_RTE: u32 = 4467;
+    pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    pub const DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 }
 
 pub mod decoration {
     pub const BLOCK: u32 = 2;
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILT_IN: u32 = 11;
+    pub const FLAT: u32 = 14;
     pub const ALIASED: u32 = 20;
+    pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
+    pub const PER_VERTEX_KHR: u32 = 5285;
 }
 
 pub mod builtin {
+    pub const POSITION: u32 = 0;
+    pub const FRAG_COORD: u32 = 15;
     pub const WORKGROUP_ID: u32 = 26;
     pub const LOCAL_INVOCATION_ID: u32 = 27;
     pub const GLOBAL_INVOCATION_ID: u32 = 28;
@@ -154,16 +162,24 @@ pub mod builtin {
     pub const SUBGROUP_SIZE: u32 = 36;
     pub const SUBGROUP_ID: u32 = 40;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+    pub const VERTEX_INDEX: u32 = 42;
+    pub const INSTANCE_INDEX: u32 = 43;
+    pub const BARY_COORD_KHR: u32 = 5286;
+    pub const BARY_COORD_NO_PERSP_KHR: u32 = 5287;
 }
 
 pub mod storage {
     pub const INPUT: u32 = 1;
+    pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;
     pub const FUNCTION: u32 = 7;
     pub const STORAGE_BUFFER: u32 = 12;
 }
 
+pub const EXECUTION_MODEL_VERTEX: u32 = 0;
+pub const EXECUTION_MODEL_FRAGMENT: u32 = 4;
 pub const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 pub const EXECUTION_MODE_DENORM_PRESERVE: u32 = 4459;
 pub const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
