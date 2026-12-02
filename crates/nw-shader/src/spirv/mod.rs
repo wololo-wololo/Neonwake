@@ -48,6 +48,8 @@ pub const CONTROL_BINDING: u32 = 0;
 pub const FIRST_BUFFER_BINDING: u32 = 1;
 /// Largest workgroup a guest compute dispatch can have.
 pub const MAX_WORKGROUP_INVOCATIONS: u32 = 1024;
+/// Largest LDS allocation a workgroup can have.
+pub const MAX_LDS_BYTES: u32 = 65536;
 
 /// Bits of the status word. Each means the guest program did not run as
 /// written, so the dispatch's results must not be used.
@@ -98,6 +100,8 @@ pub enum Error {
     },
     /// An instruction or the module exceeds SPIR-V's encoding limits.
     TooLarge,
+    /// More LDS than a workgroup can have.
+    LdsSize(u32),
 }
 
 /// What the host must provide to run a module. The pipeline must request a
@@ -114,6 +118,9 @@ pub struct Interface {
     pub int64: bool,
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
+    /// Bytes of zero-initialized workgroup memory the module declares for
+    /// LDS (`shaderZeroInitializeWorkgroupMemory`); 0 if it uses none.
+    pub lds_bytes: u32,
 }
 
 impl Interface {
@@ -158,15 +165,21 @@ impl Module {
 }
 
 /// Lowers `function`, whose buffer accesses `plan` resolved, to a compute
-/// module with workgroups of `local_size`.
+/// module with workgroups of `local_size` and `lds_bytes` of LDS (the
+/// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
 /// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer access dword, lane read and return.
+/// of instructions per buffer or LDS access dword, lane read, loop header and
+/// return.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
     local_size: [u32; 3],
+    lds_bytes: u32,
 ) -> Result<Module, Error> {
+    if lds_bytes > MAX_LDS_BYTES {
+        return Err(Error::LdsSize(lds_bytes));
+    }
     if function.stage != Stage::Compute {
         return Err(Error::Stage(function.stage));
     }
@@ -208,8 +221,11 @@ pub fn emit_compute(
         buffers,
         int64: false,
         shuffle: false,
+        lds_bytes: 0,
     };
-    Emitter::new(function, interface, bindings).run()
+    let mut emitter = Emitter::new(function, interface, bindings);
+    emitter.lds_words = lds_bytes / 4;
+    emitter.run()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,6 +236,8 @@ enum TypeKey {
     Pair(Type),
     Words,
     Buffer,
+    /// `u32[n]`, the LDS array.
+    Array(u32),
     Pointer(u32, u32),
     Function,
 }
@@ -255,6 +273,10 @@ struct Emitter<'f> {
     status: u32,
     /// This invocation's loop iterations so far.
     iterations: u32,
+    /// Words of LDS the dispatch allocated, and the workgroup array that
+    /// holds them once an access declares it.
+    lds_words: u32,
+    lds: Option<u32>,
     builtins: Option<Builtins>,
     current: u32,
     end_labels: Vec<u32>,
@@ -285,6 +307,8 @@ impl<'f> Emitter<'f> {
             buffers: Vec::new(),
             status: 0,
             iterations: 0,
+            lds_words: 0,
+            lds: None,
             builtins: None,
             current: 0,
             end_labels: vec![0; f.blocks.len()],
@@ -317,6 +341,7 @@ impl<'f> Emitter<'f> {
                 vec![t, t]
             }
             TypeKey::Words => vec![self.ty(Type::U32)?],
+            TypeKey::Array(n) => vec![self.ty(Type::U32)?, self.u32(n)?],
             TypeKey::Buffer => vec![self.type_key(TypeKey::Words)?],
             TypeKey::Pointer(class, pointee) => vec![class, pointee],
             TypeKey::Function => vec![self.type_key(TypeKey::Void)?],
@@ -326,6 +351,7 @@ impl<'f> Emitter<'f> {
             TypeKey::Void => op::TYPE_VOID,
             TypeKey::Pair(_) | TypeKey::Buffer => op::TYPE_STRUCT,
             TypeKey::Words => op::TYPE_RUNTIME_ARRAY,
+            TypeKey::Array(_) => op::TYPE_ARRAY,
             TypeKey::Pointer(..) => op::TYPE_POINTER,
             TypeKey::Function => op::TYPE_FUNCTION,
             TypeKey::Data(_) => unreachable!(),
@@ -1262,6 +1288,10 @@ impl<'f> Emitter<'f> {
                 attr,
                 data: BufferData::Raw(Access::Dwords(n)),
             } => self.buffer(v, attr, n.into(), Some(args[4]), &args)?,
+            Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
+            Op::LdsStore { access } => self.lds_store(v, access, &args)?,
+            Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
+            Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
         }
         Ok(())
@@ -1432,6 +1462,213 @@ impl<'f> Emitter<'f> {
         }
         Ok(())
     }
+
+    // ---- LDS ----
+
+    /// The workgroup array holding the dispatch's LDS, declared on first use
+    /// and zero-initialized, as the interpreter's LDS starts.
+    fn lds_variable(&mut self) -> Result<u32, Error> {
+        if let Some(id) = self.lds {
+            return Ok(id);
+        }
+        let array = self.type_key(TypeKey::Array(self.lds_words))?;
+        let zero = self.fresh();
+        inst(&mut self.globals, op::CONSTANT_NULL, &[array, zero]);
+        let pointer = self.pointer(storage::WORKGROUP, array)?;
+        let id = self.fresh();
+        inst(
+            &mut self.globals,
+            op::VARIABLE,
+            &[pointer, id, storage::WORKGROUP, zero],
+        );
+        self.variables.push(id);
+        self.interface.lds_bytes = 4 * self.lds_words;
+        self.lds = Some(id);
+        Ok(id)
+    }
+
+    /// Whether the dword holding byte `addr` lies inside the allocation, and
+    /// a pointer to it (to word 0 when it does not). The allocation must not
+    /// be empty.
+    fn lds_word(&mut self, addr: u32) -> Result<(u32, u32), Error> {
+        let variable = self.lds_variable()?;
+        let index = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, addr, 2)?;
+        let words = self.u32(self.lds_words)?;
+        let inside = self.icmp(op::U_LESS_THAN, index, words)?;
+        let zero = self.u32(0)?;
+        let safe = self.select(Type::U32, inside, index, zero)?;
+        let u32_type = self.ty(Type::U32)?;
+        let pointer_type = self.pointer(storage::WORKGROUP, u32_type)?;
+        let pointer = self.fresh();
+        self.emit_to(op::ACCESS_CHAIN, pointer_type, pointer, &[variable, safe]);
+        Ok((inside, pointer))
+    }
+
+    /// The dword holding byte `addr`, or 0 past the allocation.
+    fn lds_read(&mut self, addr: u32) -> Result<u32, Error> {
+        let zero = self.u32(0)?;
+        if self.lds_words == 0 {
+            return Ok(zero);
+        }
+        let (inside, pointer) = self.lds_word(addr)?;
+        let u32_type = self.ty(Type::U32)?;
+        let word = self.fresh();
+        self.emit_to(op::LOAD, u32_type, word, &[pointer]);
+        self.select(Type::U32, inside, word, zero)
+    }
+
+    /// `LdsLoad`, as the interpreter's `ds_read`: each dword at `addr + 4k`
+    /// (wrapping), or the byte or half-word at `addr` within its dword, zero-
+    /// or sign-extended. Every lane reads, whatever EXEC holds.
+    fn lds_load(&mut self, v: Value, access: Access, args: &[u32]) -> Result<(), Error> {
+        let t = self.f.ty(v);
+        let addr = args[0];
+        let parts = match access {
+            Access::Dwords(n) if (1..=4).contains(&n) && t == Type::u32xn(n.into()) => {
+                let mut parts = Vec::with_capacity(n.into());
+                for k in 0..u32::from(n) {
+                    let at = self.iop_imm(op::I_ADD, addr, 4 * k)?;
+                    parts.push(self.lds_read(at)?);
+                }
+                parts
+            }
+            Access::U8 | Access::I8 | Access::U16 | Access::I16 if t == Type::U32 => {
+                let word = self.lds_read(addr)?;
+                let bits = 8 * access.bytes();
+                let byte = self.iop_imm(op::BITWISE_AND, addr, 3)?;
+                let shift = self.iop_imm(op::SHIFT_LEFT_LOGICAL, byte, 3)?;
+                let value = self.iop(op::SHIFT_RIGHT_LOGICAL, word, shift)?;
+                let value = self.iop_imm(op::BITWISE_AND, value, (1 << bits) - 1)?;
+                let value = if matches!(access, Access::I8 | Access::I16) {
+                    let up = self.iop_imm(op::SHIFT_LEFT_LOGICAL, value, 32 - bits)?;
+                    self.iop_imm(op::SHIFT_RIGHT_ARITHMETIC, up, 32 - bits)?
+                } else {
+                    value
+                };
+                vec![value]
+            }
+            _ => return Err(self.unsupported(v)),
+        };
+        let type_id = self.ty(t)?;
+        let opcode = if parts.len() == 1 {
+            op::COPY_OBJECT
+        } else {
+            op::COMPOSITE_CONSTRUCT
+        };
+        self.emit_to(opcode, type_id, 1 + v.0, &parts);
+        Ok(())
+    }
+
+    /// `LdsStore`, as the interpreter's `ds_write`, for active lanes: whole
+    /// dwords are stored, and a byte or half-word replaces only its bits with
+    /// an atomic compare-exchange loop, so that other lanes' bytes of the
+    /// same dword survive and a byte that several lanes store ends up as one
+    /// lane's. Stores past the allocation are dropped. Subgroup barriers
+    /// before and after it order it with the wave's other LDS accesses, as
+    /// the guest wave's lockstep does.
+    fn lds_store(&mut self, v: Value, access: Access, args: &[u32]) -> Result<(), Error> {
+        let (addr, data, exec) = (args[0], args[1], args[2]);
+        let data_type = self.f.ty(self.f.args(v)[1]);
+        let n = match access {
+            Access::Dwords(n) if (1..=4).contains(&n) && data_type == Type::u32xn(n.into()) => n,
+            Access::U8 | Access::I8 | Access::U16 | Access::I16 if data_type == Type::U32 => 0,
+            _ => return Err(self.unsupported(v)),
+        };
+        if self.lds_words == 0 {
+            return Ok(());
+        }
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        if n == 0 {
+            let (inside, pointer) = self.lds_word(addr)?;
+            let write = self.and(inside, exec)?;
+            let bits = 8 * access.bytes();
+            self.guarded(write, |e| {
+                let byte = e.iop_imm(op::BITWISE_AND, addr, 3)?;
+                let shift = e.iop_imm(op::SHIFT_LEFT_LOGICAL, byte, 3)?;
+                let ones = e.u32((1 << bits) - 1)?;
+                let mask = e.iop(op::SHIFT_LEFT_LOGICAL, ones, shift)?;
+                let keep = e.emit(op::NOT, Type::U32, &[mask])?;
+                let moved = e.iop(op::SHIFT_LEFT_LOGICAL, data, shift)?;
+                let value = e.iop(op::BITWISE_AND, moved, mask)?;
+                e.replace_bits(pointer, keep, value)
+            })?;
+        }
+        for k in 0..u32::from(n) {
+            let word = if n == 1 {
+                data
+            } else {
+                self.extract(Type::U32, data, k)?
+            };
+            let at = self.iop_imm(op::I_ADD, addr, 4 * k)?;
+            let (inside, pointer) = self.lds_word(at)?;
+            let write = self.and(inside, exec)?;
+            self.guarded(write, |e| {
+                inst(&mut e.body, op::STORE, &[pointer, word]);
+                Ok(())
+            })?;
+        }
+        self.control_barrier(words::SCOPE_SUBGROUP)
+    }
+
+    /// Atomically sets the workgroup word at `pointer` to
+    /// `(old & keep) | value`, retrying until no other invocation changed it
+    /// in between. Each retry follows another invocation's success, so the
+    /// loop ends.
+    fn replace_bits(&mut self, pointer: u32, keep: u32, value: u32) -> Result<(), Error> {
+        let u32_type = self.ty(Type::U32)?;
+        let scope = self.u32(words::SCOPE_WORKGROUP)?;
+        let relaxed = self.u32(words::SEMANTICS_RELAXED)?;
+        let first = self.fresh();
+        self.emit_to(op::ATOMIC_LOAD, u32_type, first, &[pointer, scope, relaxed]);
+        let entry = self.current;
+        let [header, body, retry, merge] = [(); 4].map(|_| self.fresh());
+        inst(&mut self.body, op::BRANCH, &[header]);
+        self.start_block(header);
+        let (expected, seen) = (self.fresh(), self.fresh());
+        inst(
+            &mut self.body,
+            op::PHI,
+            &[u32_type, expected, first, entry, seen, retry],
+        );
+        inst(
+            &mut self.body,
+            op::LOOP_MERGE,
+            &[merge, retry, words::CONTROL_NONE],
+        );
+        inst(&mut self.body, op::BRANCH, &[body]);
+        self.start_block(body);
+        let kept = self.iop(op::BITWISE_AND, expected, keep)?;
+        let new = self.iop(op::BITWISE_OR, kept, value)?;
+        self.emit_to(
+            op::ATOMIC_COMPARE_EXCHANGE,
+            u32_type,
+            seen,
+            &[pointer, scope, relaxed, relaxed, new, expected],
+        );
+        let done = self.icmp(op::I_EQUAL, seen, expected)?;
+        inst(
+            &mut self.body,
+            op::BRANCH_CONDITIONAL,
+            &[done, merge, retry],
+        );
+        self.start_block(retry);
+        inst(&mut self.body, op::BRANCH, &[header]);
+        self.start_block(merge);
+        Ok(())
+    }
+
+    /// Waits for the invocations of `scope` and orders their LDS accesses.
+    fn control_barrier(&mut self, scope: u32) -> Result<(), Error> {
+        let scope = self.u32(scope)?;
+        let semantics =
+            self.u32(words::SEMANTICS_ACQUIRE_RELEASE | words::SEMANTICS_WORKGROUP_MEMORY)?;
+        inst(
+            &mut self.body,
+            op::CONTROL_BARRIER,
+            &[scope, scope, semantics],
+        );
+        Ok(())
+    }
 }
 
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
@@ -1488,6 +1725,8 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
+        Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
+        Op::LdsStore { .. } => matches!(a, [Type::U32, _, Type::BOOL]),
         // The remaining operations check their own types when lowered.
         _ => true,
     }

@@ -112,6 +112,8 @@ pub struct Features {
     /// Lets a pipeline require a subgroup size (guest waves).
     pub subgroup_size_control: bool,
     pub shader_int64: bool,
+    /// Lets a module zero-initialize workgroup memory (guest LDS).
+    pub zero_initialize_workgroup_memory: bool,
     /// Lets a module declare `MaximallyReconvergesKHR`. The caller must also
     /// pass `VK_KHR_shader_maximal_reconvergence` in the extensions.
     pub maximal_reconvergence: bool,
@@ -309,7 +311,8 @@ impl Gpu {
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .dynamic_rendering(true)
-            .subgroup_size_control(optional.subgroup_size_control);
+            .subgroup_size_control(optional.subgroup_size_control)
+            .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory);
         let core = vk::PhysicalDeviceFeatures::default().shader_int64(optional.shader_int64);
         let mut timeline_features =
             vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);

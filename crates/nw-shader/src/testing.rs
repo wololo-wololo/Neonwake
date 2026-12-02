@@ -7,7 +7,7 @@
 //! compiles raw machine code and executes it in the IR interpreter, so
 //! instruction semantics can be checked against reference vectors.
 
-use crate::interp::Machine;
+use crate::interp::{GroupMemory, Machine, WaveGroup};
 use crate::program::decode_blob;
 use crate::ssa::{Function, Stage, SystemValue};
 use crate::translate::{FloatMode, InputValue, TranslateOptions, compile};
@@ -457,19 +457,22 @@ impl ComputeRun {
     }
 
     fn machine(&self) -> Machine<'static> {
-        let mut m = Machine::new(self.wave_size, self.threads);
-        m.user_data = self.user_data.clone();
+        let mut m = self.lanes(0..self.threads);
         m.memory.write_words(self.code_address, &self.code);
-        let ids: Vec<u32> = (0..self.threads).collect();
-        m.system.insert(SystemValue::LocalInvocationId(0), ids);
-        m.system.insert(
-            SystemValue::LocalInvocationId(1),
-            vec![0; self.threads as usize],
-        );
-        m.system.insert(
-            SystemValue::LocalInvocationId(2),
-            vec![0; self.threads as usize],
-        );
+        m
+    }
+
+    /// A machine for the invocations `ids` (along x), without memory.
+    fn lanes(&self, ids: std::ops::Range<u32>) -> Machine<'static> {
+        let count = ids.len();
+        let mut m = Machine::new(self.wave_size, count as u32);
+        m.user_data = self.user_data.clone();
+        m.system
+            .insert(SystemValue::LocalInvocationId(0), ids.collect());
+        for c in 1..3 {
+            m.system
+                .insert(SystemValue::LocalInvocationId(c), vec![0; count]);
+        }
         m
     }
 
@@ -494,6 +497,47 @@ impl ComputeRun {
         setup(&mut m);
         m.run(f).map_err(|e| format!("run: {e}\n{f}"))?;
         Ok(m)
+    }
+
+    /// Runs `f` as the workgroup's `threads / wave_size` waves, one thread
+    /// each, sharing memory and LDS through a [`WaveGroup`]: one wave runs
+    /// at a time and hands over at `s_barrier`. `setup` prepares the shared
+    /// memory; the memory after every wave ended is returned.
+    pub fn run_group(
+        &self,
+        f: &Function,
+        setup: &dyn Fn(&mut Machine),
+    ) -> Result<GroupMemory, String> {
+        let wave = self.wave_size;
+        let mut first = self.machine();
+        setup(&mut first);
+        let shared = GroupMemory {
+            memory: std::mem::take(&mut first.memory),
+            lds: std::mem::take(&mut first.lds),
+            gds: std::mem::take(&mut first.gds),
+        };
+        let waves = self.threads.div_ceil(wave);
+        let group = std::sync::Arc::new(WaveGroup::new(waves, shared));
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..waves)
+                .map(|w| {
+                    let group = group.clone();
+                    scope.spawn(move || {
+                        let first = w * wave;
+                        let mut m = self.lanes(first..self.threads.min(first + wave));
+                        m.group = Some(group);
+                        m.run(f).map_err(|e| format!("wave {w}: {e}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("a wave panicked".into())))
+                .collect()
+        });
+        results.into_iter().collect::<Result<(), String>>()?;
+        let group = std::sync::Arc::into_inner(group).ok_or("a wave kept its group")?;
+        Ok(group.into_memory())
     }
 
     /// Run both unoptimized and optimized; the memory must agree. Returns
@@ -528,6 +572,8 @@ pub struct IoTest {
     pub input_base: u64,
     pub output_base: u64,
     pub dwords: usize,
+    /// The LDS allocation the interpreter runs with.
+    pub lds_bytes: usize,
 }
 
 pub const INPUT_BASE: u64 = 0x1_0000_0000;
@@ -549,6 +595,7 @@ impl IoTest {
             input_base: INPUT_BASE,
             output_base: OUTPUT_BASE,
             dwords,
+            lds_bytes: 65536,
         }
     }
 
@@ -562,7 +609,9 @@ impl IoTest {
     /// after checking the optimized and unoptimized runs agree.
     pub fn run(&self, input: &[u32]) -> Result<Vec<u32>, String> {
         let (ib, ob, n) = (self.input_base, self.output_base, self.dwords);
+        let lds = self.lds_bytes;
         let setup = move |m: &mut Machine| {
+            m.lds.resize(lds, 0);
             m.memory.write_words(ib, input);
             m.memory.write_words(ob, &vec![0xDEAD_BEEF; n]);
         };
@@ -582,6 +631,8 @@ pub mod int_programs {
 
     pub struct IntProgram {
         pub name: &'static str,
+        /// The dispatch's LDS allocation; 0 for programs without LDS.
+        pub lds_bytes: u32,
         pub code: Vec<u32>,
         pub input: Vec<u32>,
         pub expected: Vec<u32>,
@@ -641,6 +692,7 @@ pub mod int_programs {
         let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
         IntProgram {
             name: "if-else",
+            lds_bytes: 0,
             code: finish(code, 3),
             input,
             expected,
@@ -667,6 +719,7 @@ pub mod int_programs {
         let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
         IntProgram {
             name: "store-in-arms",
+            lds_bytes: 0,
             code,
             input,
             expected,
@@ -692,6 +745,7 @@ pub mod int_programs {
         let expected = input.iter().map(|&x| x + add).collect();
         IntProgram {
             name: "uniform-branch",
+            lds_bytes: 0,
             code: finish(code, 3),
             input,
             expected,
@@ -713,6 +767,7 @@ pub mod int_programs {
         let input: Vec<u32> = (0..LANES as u32).map(|i| (i * 7) % 13).collect();
         IntProgram {
             name: "divergent-loop",
+            lds_bytes: 0,
             code: finish(code, 3),
             expected: input.clone(),
             input,
@@ -745,6 +800,7 @@ pub mod int_programs {
         let expected = input.iter().map(|&x| x + add).collect();
         IntProgram {
             name: "two-exit-loop",
+            lds_bytes: 0,
             code: finish(code, 3),
             input,
             expected,
@@ -782,6 +838,7 @@ pub mod int_programs {
         let expected = input.iter().map(|&x| x + 3 * 8).collect();
         IntProgram {
             name: "nested-break",
+            lds_bytes: 0,
             code: finish(code, 3),
             input,
             expected,
@@ -801,6 +858,7 @@ pub mod int_programs {
         let odd = input.iter().filter(|&&x| x & 1 == 1).count() as u32;
         IntProgram {
             name: "lane-mask",
+            lds_bytes: 0,
             code: finish(code, 3),
             expected: vec![odd + input[5]; LANES],
             input,
@@ -907,6 +965,219 @@ pub mod int_programs {
             .collect();
         IntProgram {
             name: "int-ops",
+            lds_bytes: 0,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// A byte model of LDS for expectations computed without the compiler,
+    /// from the ISA's rules: a dword is inside the allocation when all its
+    /// bytes are, dwords past it read 0, and stores to them are dropped.
+    struct LdsModel(Vec<u8>);
+
+    impl LdsModel {
+        fn new(bytes: usize) -> Self {
+            Self(vec![0; bytes])
+        }
+
+        fn inside(&self, addr: u32) -> bool {
+            (addr as usize & !3) + 4 <= self.0.len()
+        }
+
+        fn read(&self, addr: u32) -> u32 {
+            let a = addr as usize & !3;
+            if self.inside(addr) {
+                u32::from_le_bytes(self.0[a..a + 4].try_into().unwrap())
+            } else {
+                0
+            }
+        }
+
+        /// The `mask`ed bits at byte `addr` of its dword.
+        fn field(&self, addr: u32, mask: u32) -> u32 {
+            (self.read(addr) >> (8 * (addr & 3))) & mask
+        }
+
+        fn write(&mut self, addr: u32, bytes: &[u8]) {
+            if self.inside(addr) {
+                let a = addr as usize;
+                self.0[a..a + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+    }
+
+    /// LDS within one wave, with a 256-byte allocation. Each lane:
+    /// - stores its input at dword tid and at dword 32 + tid, and reads its
+    ///   neighbour's (dword tid ^ 1);
+    /// - stores its low byte at byte 128 + 2 tid, so each dword of 32..47
+    ///   keeps two bytes of the earlier store, and reads byte 191 - 2 tid
+    ///   (one that was kept) and a sign-extended half-word from 128 + 2 (tid
+    ///   & 7) (one stored byte, one kept);
+    /// - stores its input at dword 40 + tid, past the allocation for lanes 24
+    ///   and up, then reads dwords 39 + tid and 40 + tid, and dword 0.
+    pub fn lds_exchange() -> IntProgram {
+        const LDS: u32 = 256;
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.extend(ds(0x0D, 0, 1, 2, 0, 128, 0)); // ds_write_b32 v1, v2 offset:128
+        code.push(vop2(0x1D, 5, inline_u32(4), 1)); // v_xor_b32 v5, 4, v1
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.push(vop2(0x1A, 6, inline_u32(1), 0)); // v_lshlrev_b32 v6, 1, v0
+        code.extend(ds(0x1E, 0, 6, 2, 0, 128, 0)); // ds_write_b8 v6, v2 offset:128
+        code.push(vop2(0x26, 7, inline_u32(31), 0)); // v_sub_nc_u32 v7, 31, v0
+        code.push(vop2(0x1A, 7, inline_u32(1), 7)); // v_lshlrev_b32 v7, 1, v7
+        code.extend(ds(0x3A, 7, 7, 0, 0, 129, 0)); // ds_read_u8 v7, v7 offset:129
+        code.push(vop2(0x1B, 8, inline_u32(7), 0)); // v_and_b32 v8, 7, v0
+        code.push(vop2(0x1A, 8, inline_u32(1), 8)); // v_lshlrev_b32 v8, 1, v8
+        code.extend(ds(0x3B, 8, 8, 0, 0, 128, 0)); // ds_read_i16 v8, v8 offset:128
+        code.extend(ds(0x0D, 0, 1, 2, 0, 160, 0)); // ds_write_b32 v1, v2 offset:160
+        code.extend(ds(0x76, 10, 1, 0, 0, 156, 0)); // ds_read_b64 v[10:11], v1 offset:156
+        code.push(vop1(OP_V_MOV_B32, 12, inline_u32(0)));
+        code.extend(ds(0x36, 12, 12, 0, 0, 0, 0)); // ds_read_b32 v12, v12
+        code.push(vop2(0x25, 3, vgpr(7), 3)); // v_add_nc_u32 v3, v7, v3
+        code.push(vop2(0x1D, 3, vgpr(8), 3)); // v_xor_b32 v3, v8, v3
+        code.push(vop2(0x25, 3, vgpr(10), 3));
+        code.push(vop2(0x1D, 3, vgpr(11), 3));
+        code.push(vop2(0x25, 3, vgpr(12), 3));
+        let input: Vec<u32> = (1..=LANES as u32)
+            .map(|i| i.wrapping_mul(0x0101_7F35) ^ (i << 24))
+            .collect();
+
+        let mut lds = LdsModel::new(LDS as usize);
+        let lanes = 0..LANES as u32;
+        for t in lanes.clone() {
+            let bytes = input[t as usize].to_le_bytes();
+            lds.write(4 * t, &bytes);
+            lds.write(128 + 4 * t, &bytes);
+        }
+        let v3: Vec<u32> = lanes.clone().map(|t| lds.read(4 * (t ^ 1))).collect();
+        for t in lanes.clone() {
+            lds.write(128 + 2 * t, &[input[t as usize] as u8]);
+        }
+        let v7: Vec<u32> = lanes
+            .clone()
+            .map(|t| lds.field(129 + 2 * (31 - t), 0xFF))
+            .collect();
+        let v8: Vec<u32> = lanes
+            .clone()
+            .map(|t| lds.field(128 + 2 * (t & 7), 0xFFFF) as u16 as i16 as i32 as u32)
+            .collect();
+        for t in lanes.clone() {
+            lds.write(160 + 4 * t, &input[t as usize].to_le_bytes());
+        }
+        let expected = lanes
+            .map(|t| {
+                let (v10, v11) = (lds.read(156 + 4 * t), lds.read(160 + 4 * t));
+                let x = v3[t as usize].wrapping_add(v7[t as usize]) ^ v8[t as usize];
+                (x.wrapping_add(v10) ^ v11).wrapping_add(lds.read(0))
+            })
+            .collect();
+        IntProgram {
+            name: "lds-exchange",
+            lds_bytes: LDS,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// The other LDS forms, with a 256-byte allocation. Each lane:
+    /// - reads dword tid before any store (zero-initialized LDS);
+    /// - stores the pair (input, input ^ 4 tid) at byte 8 tid with
+    ///   `ds_write_b64`;
+    /// - with EXEC holding only lanes 17 and up, stores the half-word 4 tid
+    ///   at byte 8 tid + 2;
+    /// - reads the half-word at 8 tid + 2 (`ds_read_u16`) and the sign-
+    ///   extended byte at 8 tid + 7 (`ds_read_i8`);
+    /// - reads two dwords at byte 0xFFFF_FFFC: the first is past the
+    ///   allocation and the second wraps to dword 0.
+    pub fn lds_forms() -> IntProgram {
+        const LDS: u32 = 256;
+        const MINUS_4: u32 = 196;
+        let mut code = prologue();
+        code.extend(ds(0x36, 12, 1, 0, 0, 0, 0)); // ds_read_b32 v12, v1
+        code.push(vop1(OP_V_MOV_B32, 4, vgpr(2)));
+        code.push(vop2(0x1D, 5, vgpr(1), 2)); // v_xor_b32 v5, v1, v2
+        code.push(vop2(0x1A, 6, inline_u32(3), 0)); // v_lshlrev_b32 v6, 3, v0
+        code.extend(ds(0x4D, 0, 6, 4, 0, 0, 0)); // ds_write_b64 v6, v[4:5]
+        code.push(vopc(0xC1, inline_u32(16), 0)); // v_cmp_lt_u32 vcc, 16, v0
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        code.extend(ds(0x1F, 0, 6, 1, 0, 2, 0)); // ds_write_b16 v6, v1 offset:2
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        code.extend(ds(0x3C, 8, 6, 0, 0, 2, 0)); // ds_read_u16 v8, v6 offset:2
+        code.extend(ds(0x39, 9, 6, 0, 0, 7, 0)); // ds_read_i8 v9, v6 offset:7
+        code.push(vop1(OP_V_MOV_B32, 10, MINUS_4));
+        code.extend(ds(0x76, 10, 10, 0, 0, 0, 0)); // ds_read_b64 v[10:11], v10
+        code.push(vop2(0x25, 3, vgpr(12), 8)); // v_add_nc_u32 v3, v12, v8
+        code.push(vop2(0x1D, 3, vgpr(9), 3)); // v_xor_b32 v3, v9, v3
+        code.push(vop2(0x25, 3, vgpr(10), 3));
+        code.push(vop2(0x1D, 3, vgpr(11), 3));
+        let input: Vec<u32> = (1..=LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+
+        let mut lds = LdsModel::new(LDS as usize);
+        let lanes = 0..LANES as u32;
+        let v12: Vec<u32> = lanes.clone().map(|t| lds.read(4 * t)).collect();
+        for t in lanes.clone() {
+            let x = input[t as usize];
+            lds.write(8 * t, &x.to_le_bytes());
+            lds.write(8 * t + 4, &(x ^ (4 * t)).to_le_bytes());
+        }
+        for t in lanes.clone().filter(|&t| t > 16) {
+            lds.write(8 * t + 2, &(4 * t as u16).to_le_bytes());
+        }
+        let expected = lanes
+            .map(|t| {
+                let v8 = lds.field(8 * t + 2, 0xFFFF);
+                let v9 = lds.field(8 * t + 7, 0xFF) as u8 as i8 as i32 as u32;
+                let (v10, v11) = (lds.read(0xFFFF_FFFC), lds.read(0));
+                (v12[t as usize].wrapping_add(v8) ^ v9).wrapping_add(v10) ^ v11
+            })
+            .collect();
+        IntProgram {
+            name: "lds-forms",
+            lds_bytes: LDS,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// Lanes of [`lds_across_waves`]: two waves at wave32.
+    pub const GROUP_LANES: usize = 64;
+
+    /// LDS between waves, for [`GROUP_LANES`] invocations and 256 bytes of
+    /// LDS: each lane stores its input at dword tid; after `s_barrier` it
+    /// reads dword 63 - tid, then, after a second barrier so that no wave
+    /// overwrites a dword another has yet to read, stores that value at
+    /// dword tid and, after a third, reads dword 63 - tid again (its own
+    /// input). v3 = input[63 - tid] ^ (input[tid] + 1).
+    pub fn lds_across_waves() -> IntProgram {
+        const S_BARRIER: u32 = 0x0A;
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.push(sopp(S_BARRIER, 0));
+        code.push(vop2(0x26, 5, inline_u32(63), 0)); // v_sub_nc_u32 v5, 63, v0
+        code.push(vop2(0x1A, 5, inline_u32(2), 5)); // v_lshlrev_b32 v5, 2, v5
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x0D, 0, 1, 3, 0, 0, 0)); // ds_write_b32 v1, v3
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x36, 4, 5, 0, 0, 0, 0)); // ds_read_b32 v4, v5
+        code.push(vop2(0x25, 4, inline_u32(1), 4)); // v_add_nc_u32 v4, 1, v4
+        code.push(vop2(0x1D, 3, vgpr(4), 3)); // v_xor_b32 v3, v4, v3
+        let input: Vec<u32> = (0..GROUP_LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+        let expected = (0..GROUP_LANES)
+            .map(|t| input[GROUP_LANES - 1 - t] ^ input[t].wrapping_add(1))
+            .collect();
+        IntProgram {
+            name: "lds-across-waves",
+            lds_bytes: 256,
             code: finish(code, 3),
             input,
             expected,
@@ -923,6 +1194,8 @@ pub mod int_programs {
             nested_break(),
             lane_mask(),
             int_ops(),
+            lds_exchange(),
+            lds_forms(),
         ]
     }
 }

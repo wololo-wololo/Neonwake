@@ -26,16 +26,23 @@ struct Lowered {
     bases: Vec<u64>,
 }
 
-fn lower(code: &[u32], wave: u32, local: [u32; 3]) -> Lowered {
+fn lower(code: &[u32], wave: u32, local: [u32; 3], lds_bytes: u32) -> Lowered {
     lower_run(
         &IoTest::with_wave(code, wave, LANES as u32, LANES).run,
         local,
+        lds_bytes,
         |_| {},
     )
 }
 
-/// Lowers `run` after `edit` changes its compiled function.
-fn lower_run(run: &ComputeRun, local: [u32; 3], edit: impl FnOnce(&mut Function)) -> Lowered {
+/// Lowers `run`, with `lds_bytes` of LDS, after `edit` changes its compiled
+/// function.
+fn lower_run(
+    run: &ComputeRun,
+    local: [u32; 3],
+    lds_bytes: u32,
+    edit: impl FnOnce(&mut Function),
+) -> Lowered {
     let wave = run.wave_size;
     let mut function = run.compile(true).unwrap();
     edit(&mut function);
@@ -52,7 +59,7 @@ fn lower_run(run: &ComputeRun, local: [u32; 3], edit: impl FnOnce(&mut Function)
         wave,
     )
     .unwrap();
-    let module = spirv::emit_compute(&function, &plan, local).unwrap();
+    let module = spirv::emit_compute(&function, &plan, local, lds_bytes).unwrap();
     // These descriptors come from user data, so no guest memory is read, but
     // the boundary still needs a snapshot to read from.
     let mem = Memory::new(4096);
@@ -126,7 +133,7 @@ fn guest_programs_match_independent_expectations() {
     for device in 0..devices() {
         for program in int_programs::all() {
             for wave in [32, 64] {
-                let lowered = lower(&program.code, wave, local);
+                let lowered = lower(&program.code, wave, local, program.lds_bytes);
                 let bound = buffers(&lowered, &program.input, LANES);
                 let Some(run) = run(device, &lowered, &bound) else {
                     eprintln!("device {device}: {} wave{wave} skipped", program.name);
@@ -156,7 +163,7 @@ fn unsupported_runs_report_status_instead_of_results() {
     let local = [LANES as u32, 1, 1];
     for device in 0..devices() {
         let program = int_programs::if_else();
-        let lowered = lower(&program.code, 32, local);
+        let lowered = lower(&program.code, 32, local, 0);
 
         // The output binding is too small for the accesses the V# allows.
         let mut short = buffers(&lowered, &program.input, LANES);
@@ -183,7 +190,7 @@ fn unsupported_runs_report_status_instead_of_results() {
 
         // readlane(v2, 5) in a wave of four launched lanes.
         let program = int_programs::lane_mask();
-        let lowered = lower(&program.code, 32, [4, 1, 1]);
+        let lowered = lower(&program.code, 32, [4, 1, 1], 0);
         let bound = buffers(&lowered, &program.input, LANES);
         if let Some(run) = run(device, &lowered, &bound) {
             assert_eq!(run.status, status::ABSENT_LANE);
@@ -193,7 +200,7 @@ fn unsupported_runs_report_status_instead_of_results() {
         // amount is 32 or more get a result the interpreter stops at.
         let program = int_programs::int_ops();
         let test = IoTest::with_wave(&program.code, 32, LANES as u32, LANES);
-        let lowered = lower_run(&test.run, local, |f| {
+        let lowered = lower_run(&test.run, local, 0, |f| {
             let shift = f
                 .values
                 .iter_mut()
@@ -213,7 +220,7 @@ fn unsupported_runs_report_status_instead_of_results() {
         code.push(branch(SOPP_BRANCH, -1));
         code.extend(int_programs::store(2));
         code.push(S_ENDPGM);
-        let lowered = lower(&code, 32, local);
+        let lowered = lower(&code, 32, local, 0);
         let bound = buffers(&lowered, &program.input, LANES);
         if let Some(run) = run(device, &lowered, &bound) {
             assert_eq!(run.status, status::LOOP_LIMIT);
@@ -224,7 +231,7 @@ fn unsupported_runs_report_status_instead_of_results() {
 #[test]
 fn inputs_that_do_not_match_the_interface_are_rejected() {
     let program = int_programs::if_else();
-    let lowered = lower(&program.code, 32, [LANES as u32, 1, 1]);
+    let lowered = lower(&program.code, 32, [LANES as u32, 1, 1], 0);
     let bound = buffers(&lowered, &program.input, LANES);
     let fail = |user: &[u32], buffers: &[GuestBuffer], groups| {
         run_compute(0, &lowered.module, user, buffers, groups).unwrap_err()
@@ -325,7 +332,7 @@ fn buffer_modes_match_the_interpreter() {
                         .unwrap()
                         .memory
                         .read_words(OUTPUT_BASE, MATRIX_WORDS);
-                    let lowered = lower_run(&guest, [LANES as u32, 1, 1], |_| {});
+                    let lowered = lower_run(&guest, [LANES as u32, 1, 1], 0, |_| {});
                     let bound = buffers(&lowered, &input, MATRIX_WORDS);
                     let side = if on_store { "store" } else { "load" };
                     let name = format!("{} on {side}, wave{wave}", variant.0);
@@ -354,4 +361,74 @@ fn buffer_modes_match_the_interpreter() {
         }
     }
     assert!(ran > 0, "no device ran the matrix");
+}
+
+/// Two wave32 waves (and one wave64) of one workgroup exchange values through
+/// LDS across `s_barrier`, matching expectations computed without the
+/// compiler. Repeated, since a missing barrier would show only as a race.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn lds_is_shared_across_the_waves_of_a_workgroup() {
+    let program = int_programs::lds_across_waves();
+    let lanes = int_programs::GROUP_LANES;
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = IoTest::with_wave(&program.code, wave, lanes as u32, lanes);
+            let lowered = lower_run(&test.run, [lanes as u32, 1, 1], program.lds_bytes, |_| {});
+            for _ in 0..20 {
+                let bound = buffers(&lowered, &program.input, lanes);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    println!("device {device}: wave{wave} skipped");
+                    break;
+                };
+                assert_eq!(run.status, 0, "device {device} wave{wave}");
+                assert_eq!(
+                    output(&lowered, &run),
+                    program.expected,
+                    "device {device} wave{wave}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the workgroup");
+}
+
+/// Every lane stores a different byte (tid + 1) to LDS byte 0 in one
+/// `ds_write_b8`, then reads it. SPIR-V doesn't order the lanes' stores, but
+/// the byte must be one lane's, the same for every lane, never a mix.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn sub_dword_lds_stores_to_one_byte_leave_one_lanes_value() {
+    let mut code = int_programs::prologue();
+    code.push(vop2(0x25, 3, inline_u32(1), 0)); // v_add_nc_u32 v3, 1, v0
+    code.push(vop1(OP_V_MOV_B32, 4, inline_u32(0)));
+    code.extend(ds(0x1E, 0, 4, 3, 0, 0, 0)); // ds_write_b8 v4, v3
+    code.extend(ds(0x3A, 3, 4, 0, 0, 0, 0)); // ds_read_u8 v3, v4
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    let input = vec![0; LANES];
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = IoTest::with_wave(&code, wave, LANES as u32, LANES);
+            let lowered = lower_run(&test.run, [LANES as u32, 1, 1], 4, |_| {});
+            for _ in 0..20 {
+                let bound = buffers(&lowered, &input, LANES);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    println!("device {device}: wave{wave} skipped");
+                    break;
+                };
+                assert_eq!(run.status, 0);
+                let out = output(&lowered, &run);
+                assert!(
+                    (1..=LANES as u32).contains(&out[0]) && out.iter().all(|&x| x == out[0]),
+                    "device {device} wave{wave}: {out:?}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the program");
 }

@@ -21,6 +21,7 @@ pub mod op {
     pub const TYPE_BOOL: u16 = 20;
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -84,6 +85,9 @@ pub mod op {
     pub const BIT_FIELD_U_EXTRACT: u16 = 203;
     pub const BIT_REVERSE: u16 = 204;
     pub const BIT_COUNT: u16 = 205;
+    pub const CONTROL_BARRIER: u16 = 224;
+    pub const ATOMIC_LOAD: u16 = 227;
+    pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
     pub const ATOMIC_OR: u16 = 241;
     pub const PHI: u16 = 245;
     pub const LOOP_MERGE: u16 = 246;
@@ -138,6 +142,7 @@ pub mod builtin {
 
 pub mod storage {
     pub const INPUT: u32 = 1;
+    pub const WORKGROUP: u32 = 4;
     pub const FUNCTION: u32 = 7;
     pub const STORAGE_BUFFER: u32 = 12;
 }
@@ -148,8 +153,11 @@ pub const EXECUTION_MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 pub const ADDRESSING_LOGICAL: u32 = 0;
 pub const MEMORY_MODEL_GLSL450: u32 = 1;
 pub const SCOPE_DEVICE: u32 = 1;
+pub const SCOPE_WORKGROUP: u32 = 2;
 pub const SCOPE_SUBGROUP: u32 = 3;
 pub const SEMANTICS_RELAXED: u32 = 0;
+pub const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x8;
+pub const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x100;
 pub const CONTROL_NONE: u32 = 0;
 
 /// Largest id bound every consumer must accept (the universal limit).

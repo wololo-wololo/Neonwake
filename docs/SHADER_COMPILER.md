@@ -109,19 +109,21 @@ include a compiler version, all semantic options and backend capabilities in its
 
 ## SPIR-V lowering
 
-`spirv::emit_compute(function, plan, local_size)` (`src/spirv/`) lowers verified
-compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
+`spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
+verified compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
 the SPIR-V specification. Neither the upstream `ps5gpu` emitter nor `rspirv` is used,
 so it adds no dependency and no imported code.
 
 **Supported:** scalar 32- and 64-bit integer and boolean arithmetic, comparisons,
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
-compute system values; and raw buffer loads and stores of 1 to 4 dwords. Everything
+compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
+writes of bytes, half-words and 1 to 4 dwords; and `s_barrier`. Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
 floats (float controls are not validated on a device yet), vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads, LDS, images, atomics and barriers.
+formatted buffer accesses, scalar loads, LDS atomics and appends, GDS, images and
+buffer atomics.
 Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
 only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
 
@@ -165,10 +167,31 @@ in-range access is inside the bound buffer. Instead of skipping such an access, 
 sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
 program, and its results must not be used.
 
+**LDS.** The dispatch's LDS allocation (`lds_bytes`, at most `spirv::MAX_LDS_BYTES`)
+is a zero-initialized workgroup array of `lds_bytes / 4` words
+(`shaderZeroInitializeWorkgroupMemory`), declared only if the program uses LDS and
+reported as `Interface::lds_bytes`. Accesses follow `interp`: a dword past the
+allocation reads 0 and a store to it is dropped, reads ignore EXEC, and a byte or
+half-word store replaces only its bits with an atomic compare-exchange loop, so other
+lanes' bytes of the same dword survive and a byte several lanes store is one lane's.
+`s_barrier` lowers to a workgroup control barrier with acquire-release
+workgroup-memory semantics. Each LDS store has a subgroup control barrier before and
+after it: the guest wave runs in lockstep, so the wave's earlier reads must not see
+it and its later reads must. The runner rejects allocations above the device's
+`maxComputeSharedMemorySize`, or devices without
+`shaderZeroInitializeWorkgroupMemory`, with `UnsupportedDevice`.
+
 **Limits.**
 
 - Within one instruction, SPIR-V doesn't define the order of different lanes'
   stores to the same dword, while the interpreter stores in lane order.
+- Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
+  interpreter instead releases a barrier when the other waves have ended, so a guest
+  program whose waves end before a barrier others reach has no defined lowering. An
+  invocation that returns early with `LOOP_LIMIT` or at an unreachable block before
+  a barrier can hang the dispatch instead of reporting its status.
+- No test catches a missing subgroup barrier around LDS stores: devices tested so
+  far keep a subgroup in lockstep without them.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between
   invocations through buffers during one dispatch is not claimed.
 - A loop header that holds a store and ends in a conditional branch is rejected
@@ -180,7 +203,8 @@ program, and its results must not be used.
   scheduler is later work.
 
 **Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
-constant number of instructions per buffer dword, lane read and return. A register
+constant number of instructions per buffer or LDS dword, lane read, loop header and
+return. A register
 window costs O(w) selects for w registers. In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
 in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
@@ -192,11 +216,20 @@ types without the interpreter's meaning) and growth. Its
 ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Eight integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
+- Ten integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
   with expected values computed without the compiler. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
   merge with a phi, and `nested-break` breaks from an arm of an inner loop.
+  `lds-exchange` stores and reads dwords, bytes, sign-extended half-words and
+  dwords past a 256-byte allocation, against a byte model of the rules above.
+  `lds-forms` covers zero-initialized LDS, a 64-bit store, a half-word store with
+  lanes masked off by EXEC, unsigned half-word and signed byte reads, and a
+  two-dword read whose address wraps.
+- Every lane stores a different byte to one LDS byte; the result must be one lane's.
+- `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
+  exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
+  `ComputeRun::run_group` runs the same program as an interpreter wave group.
 - A buffer-mode matrix: eight V# variants, each on the load and the store side,
   compared word for word with the interpreter.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`,
@@ -234,6 +267,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: LDS, scalar buffer loads, float operations with float controls validated on
+Next: scalar buffer loads, LDS atomics, float operations with float controls validated on
 each supported device profile, a guest vertex and fragment pair, and binding guest
 memory through the scheduler.

@@ -81,6 +81,7 @@ pub fn run_compute(
         subgroup_size_control: true,
         shader_int64: interface.int64,
         maximal_reconvergence: true,
+        zero_initialize_workgroup_memory: interface.lds_bytes > 0,
     };
     let extensions = [ash::khr::shader_maximal_reconvergence::NAME];
     // SAFETY: `physical` came from `context`, and a supported profile means
@@ -163,6 +164,8 @@ fn check_support(
     let subgroups = invocations.div_ceil(u64::from(wave));
     let fits = invocations <= u64::from(limits.max_compute_work_group_invocations)
         && subgroups <= u64::from(details.max_workgroup_subgroups)
+        && interface.lds_bytes <= limits.max_compute_shared_memory_size
+        && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)
