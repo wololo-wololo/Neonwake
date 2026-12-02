@@ -14,12 +14,36 @@ pub struct Function {
 /// Validated translations retain read leases on code and imported pointer slots.
 /// This prevents stale code after writes through any canonical backing alias.
 pub struct Plan {
-    pub(crate) code: BTreeMap<GuestVa, Translation>,
-    pub(crate) leases: Vec<CpuLease>,
+    code: BTreeMap<GuestVa, Translation>,
+    leases: Vec<CpuLease>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) memory: nw_memory::Memory,
+    memory: nw_memory::Memory,
 }
 impl Plan {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn memory(&self) -> &nw_memory::Memory {
+        &self.memory
+    }
+
+    /// Only this module can change audited bytes or patch offsets. Patch targets
+    /// are fixed bridges, never caller-provided addresses. The returned bytes
+    /// are immutable and remain tied to this plan's source leases.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn patched_code(&mut self) -> impl Iterator<Item = (GuestVa, &[u8])> {
+        for t in self.code.values_mut() {
+            for &offset in &t.tls {
+                t.bytes[offset..offset + 8]
+                    .copy_from_slice(&(crate::native::tls_address() as u64).to_le_bytes());
+            }
+            for &offset in &t.imports {
+                t.bytes[offset..offset + 8]
+                    .copy_from_slice(&(crate::runtime::service_address() as u64).to_le_bytes());
+            }
+        }
+        self.code
+            .iter()
+            .map(|(&address, t)| (address, t.bytes.as_slice()))
+    }
     pub fn functions(&self) -> usize {
         self.code.len()
     }
@@ -116,12 +140,12 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// the bytes, entered at their first byte with the six-u64 SysV `Entry` ABI,
 /// access only registers and a fixed-size stack frame below the entry RSP,
 /// call only those patched targets, and return with RSP restored.
-pub(crate) struct Translation {
-    pub bytes: Vec<u8>,
+struct Translation {
+    bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub imports: Vec<usize>,
+    imports: Vec<usize>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub tls: Vec<usize>,
+    tls: Vec<usize>,
 }
 
 fn translate(

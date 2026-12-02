@@ -90,7 +90,7 @@ fn worker() -> Result<(), nw_exec::Error> {
         Protection::ReadWrite,
     )?;
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let run = |index: usize, args, seed: u64| {
         runtime.run(
             declarations[index].address,
@@ -108,7 +108,7 @@ fn worker() -> Result<(), nw_exec::Error> {
     };
     // Two runtimes over one Memory: while the first holds TLS slot 0, the
     // second's slot 0 must map elsewhere and still see its own template.
-    let second = Runtime::new(audit(&program, &declarations)?)?;
+    let mut second = Runtime::new(audit(&program, &declarations)?)?;
     let cancel = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| -> Result<(), Error> {
         let held = {

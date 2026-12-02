@@ -33,6 +33,7 @@ pub enum Error {
     ImportPanic,
     Cancelled,
     UnsupportedHost,
+    Closed,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -54,6 +55,7 @@ impl Error {
             Self::Reentry => "unsupported-reentry",
             Self::ImportPanic => "import-panic",
             Self::Cancelled => "cancelled",
+            Self::Closed => "execution-closed",
             Self::UnsupportedHost => "unsupported-host",
         }
     }

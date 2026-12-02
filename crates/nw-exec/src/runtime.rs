@@ -1,10 +1,10 @@
 use crate::{Error, Plan, native};
-use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory, Protection};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -24,12 +24,29 @@ pub struct Runtime {
     // Built once; each run shares it instead of rebuilding it.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
-    plan: Plan,
+    plan: Option<Plan>,
+    pending_tls: Mutex<BTreeMap<u32, TlsOwner>>,
+    close_error: Option<Error>,
     slots: AtomicU64,
     /// The TLS window that last mapped; a hint, not a reservation.
     tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
 }
+struct TlsOwner {
+    mapping: Option<Mapping>,
+    backing: BackingId,
+}
+impl TlsOwner {
+    fn release(&mut self, memory: &Memory) -> Result<(), Error> {
+        if let Some(mapping) = self.mapping {
+            memory.unmap(mapping)?;
+            self.mapping = None;
+        }
+        memory.free(self.backing)?;
+        Ok(())
+    }
+}
+
 struct State {
     memory: Memory,
     tls: GuestVa,
@@ -46,24 +63,18 @@ thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None
 impl Runtime {
     pub fn new(mut plan: Plan) -> Result<Self, Error> {
         let mut code = BTreeMap::new();
-        for (&address, translation) in &mut plan.code {
-            for &offset in &translation.tls {
-                translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(native::tls_address() as u64).to_le_bytes());
-            }
-            for &offset in &translation.imports {
-                translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
-            }
-            // Establishes the `code` invariant: the translation is now patched.
-            let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
+        for (address, bytes) in plan.patched_code() {
+            // Audit exclusively owns the encodings and patches fixed bridge addresses.
+            let native = native::Code::new(bytes).map_err(|_| Error::Host)?;
             code.insert(address, native);
         }
         let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
         Ok(Self {
             code,
             callbacks,
-            plan,
+            plan: Some(plan),
+            pending_tls: Mutex::new(BTreeMap::new()),
+            close_error: None,
             slots: AtomicU64::new(0),
             tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
@@ -119,6 +130,8 @@ impl Runtime {
         cancel: Arc<AtomicBool>,
         sentinels: Option<u64>,
     ) -> Result<u64, Error> {
+        let memory = self.plan.as_ref().ok_or(Error::Closed)?.memory();
+        self.collect_tls()?;
         if template.len() > 64 {
             return Err(Error::Limit);
         }
@@ -134,14 +147,15 @@ impl Runtime {
             })
             .map_err(|_| Error::Limit)?;
         let slot = old.trailing_ones();
-        struct Slot<'a>(&'a AtomicU64, u32);
+        struct Slot<'a>(&'a AtomicU64, u32, bool);
         impl Drop for Slot<'_> {
             fn drop(&mut self) {
-                self.0.fetch_and(!(1 << self.1), Ordering::Release);
+                if self.2 {
+                    self.0.fetch_and(!(1 << self.1), Ordering::Release);
+                }
             }
         }
-        let _slot = Slot(&self.slots, slot);
-        let memory = &self.plan.memory;
+        let mut slot_owner = Slot(&self.slots, slot, true);
         let backing = memory.allocate(64)?;
         // Map this slot's page in the first TLS window, starting from the last
         // one that worked, that no other mapping of this Memory overlaps.
@@ -227,21 +241,65 @@ impl Runtime {
         })();
         // Cleanup failures invalidate success. No source leases are dropped until
         // the worker and every synchronous callback has finished.
-        memory.unmap(mapping)?;
-        memory.free(backing)?;
+        let mut owner = TlsOwner {
+            mapping: Some(mapping),
+            backing,
+        };
+        if let Err(error) = owner.release(memory) {
+            // Keep the worker slot reserved until both unmap and free succeed.
+            self.pending_tls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(slot, owner);
+            slot_owner.2 = false;
+            return Err(error);
+        }
         result
     }
-    pub fn close(self) -> Result<(), Error> {
-        let Self { code, plan, .. } = self;
-        let mut failed = false;
-        for (_, code) in code {
+    /// Retry completed workers' TLS cleanup. Busy keeps ownership and the slot;
+    /// at most 64 owners can remain, and new work first retries this queue.
+    pub fn collect_tls(&self) -> Result<(), Error> {
+        let Some(plan) = &self.plan else {
+            return Ok(());
+        };
+        let mut error = None;
+        self.pending_tls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&slot, owner| match owner.release(plan.memory()) {
+                Ok(()) => {
+                    self.slots.fetch_and(!(1 << slot), Ordering::Release);
+                    false
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                    true
+                }
+            });
+        error.map_or(Ok(()), Err)
+    }
+    /// Busy/BackingInUse leaves this runtime intact: release external pins or aliases
+    /// and retry.
+    /// Dropping instead can retain TLS in shared Memory until Memory shutdown.
+    /// Native close failure is terminal and remains an error on later calls.
+    pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.close_error {
+            return Err(error);
+        }
+        self.collect_tls()?;
+        self.callbacks = Arc::new(BTreeMap::new());
+        for (_, code) in std::mem::take(&mut self.code) {
             if code.close().is_err() {
-                failed = true;
+                self.close_error = Some(Error::Host);
             }
         }
-        drop(plan);
-        if failed { Err(Error::Host) } else { Ok(()) }
+        self.plan.take();
+        self.close_error.map_or(Ok(()), Err)
     }
+}
+
+pub(crate) fn service_address() -> usize {
+    nw_exec_service as *const () as usize
 }
 
 fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
