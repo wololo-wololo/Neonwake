@@ -559,7 +559,7 @@ mod tests {
         }
         assert_eq!(gpu.submissions[0].generations, vec![(1, 3)]);
         assert_eq!(gpu.submissions[1].generations, vec![(1, 5)]);
-        let evidence = gpu.gpu.unwrap();
+        let evidence = gpu.gpu.as_ref().unwrap();
         assert_eq!(
             (
                 evidence.stats.submitted,
@@ -569,6 +569,15 @@ mod tests {
             (4, 4, 4)
         );
         assert_eq!(evidence.generations, vec![vec![2, 3], vec![3, 5]]);
+        // Both replays must attribute publication to the same backings; their
+        // canonical version numbers are counted independently.
+        let backings = |r: &crate::Report| -> Vec<Vec<usize>> {
+            r.submissions
+                .iter()
+                .map(|s| s.generations.iter().map(|g| g.0).collect())
+                .collect()
+        };
+        assert_eq!(backings(&gpu), backings(&cpu));
         let text = std::str::from_utf8(FIXTURE)
             .unwrap()
             .replacen("work=2", "work=3", 1);

@@ -44,11 +44,7 @@ fn run_gpu_replay(path: &OsStr, device: usize) -> ExitCode {
         Err(_) => Report::unavailable(),
     };
     println!("{}", report.to_json());
-    match report.verdict {
-        Verdict::Pass => ExitCode::SUCCESS,
-        Verdict::Fail => ExitCode::from(1),
-        Verdict::Untested => ExitCode::from(3),
-    }
+    exit_code(report.verdict)
 }
 
 fn run_matrix(path: &OsStr) -> ExitCode {
