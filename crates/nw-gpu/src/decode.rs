@@ -17,6 +17,9 @@
 //!   conditional execution) and every packet outside the subset are rejected
 //!   with a reason code, never skipped.
 use crate::{Packet, pm4, pm4::op};
+mod memory;
+use memory::CommandMemory;
+pub use memory::{MAX_MAPPINGS, MAX_TRANSLATED_SPANS};
 use nw_memory::{ByteRange, GuestVa, Memory};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -126,7 +129,7 @@ pub enum Reason {
     ChainCycle {
         address: u64,
     },
-    /// Over [`MAX_SUBMISSION_DWORDS`] or [`MAX_BUFFERS`].
+    /// Over a dword, buffer, mapping or translated-span limit.
     Budget,
     /// A buffer would be fetched from bytes an earlier packet writes.
     GpuProducedCommands {
@@ -263,6 +266,7 @@ pub enum Op {
     Release {
         event: u32,
         write: Option<(ByteRange, u64)>,
+        /// With data, interrupt after write confirmation; without data, at EOP.
         interrupt: bool,
     },
     Event {
@@ -313,19 +317,18 @@ impl Op {
 
 /// Decodes the `dwords`-long buffer at `root` on `queue`.
 ///
-/// Cost: O(D + (B + W) log(B + W)) time for D fetched dwords, B buffers and W
-/// written ranges; D and B are capped before anything is read. Memory is the
-/// commands and data produced, plus the words of at most two buffers (the
-/// submitted one and one it called), since a buffer's words are dropped once
-/// it has been decoded.
+/// Cost: O(M + D + (B + W) log M + S log S) time and O(M + D + S) memory,
+/// for M mappings, D fetched dwords, B buffers, W writes and S translated
+/// mapping spans. M, D, B and S have explicit limits checked before work.
+/// Mapping metadata and fetched backing contents stay pinned until return.
+/// The returned IR is not a reservation for later execution; its caller must
+/// provide submission ordering and execution-time memory ownership separately.
 pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Result<Decoded, Error> {
     let mut d = Decoder {
-        memory,
+        memory: CommandMemory::new(memory).map_err(|reason| Error { at: None, reason })?,
         queue,
         buffers: Vec::new(),
         fetched_dwords: 0,
-        fetched: Intervals::default(),
-        written: Intervals::default(),
         shader_work: false,
         scratch: Vec::new(),
         state: State::default(),
@@ -410,12 +413,10 @@ enum Next {
 }
 
 struct Decoder<'m> {
-    memory: &'m Memory,
+    memory: CommandMemory<'m>,
     queue: Queue,
     buffers: Vec<ByteRange>,
     fetched_dwords: usize,
-    fetched: Intervals,
-    written: Intervals,
     /// A dispatch or draw has been decoded, so later fetches may see bytes a
     /// shader is yet to write.
     shader_work: bool,
@@ -439,17 +440,12 @@ impl Decoder<'_> {
         if total > MAX_SUBMISSION_DWORDS || self.buffers.len() == MAX_BUFFERS {
             return Err(Reason::Budget);
         }
-        if let Some(address) = self.written.overlap(range) {
-            return Err(Reason::GpuProducedCommands { address });
-        }
         if self.shader_work {
             return Err(Reason::FetchAfterShaderWork { address });
         }
         let bytes = &mut self.scratch;
         bytes.resize(dwords as usize * 4, 0);
-        self.memory
-            .read_exact(range.start(), bytes)
-            .map_err(|error| Reason::Memory { address, error })?;
+        self.memory.fetch(range, bytes)?;
         let words = bytes
             .as_chunks::<4>()
             .0
@@ -457,24 +453,17 @@ impl Decoder<'_> {
             .map(|&b| u32::from_le_bytes(b))
             .collect();
         self.fetched_dwords = total;
-        self.fetched.insert(range);
         self.buffers.push(range);
         Ok((self.buffers.len() - 1, words))
     }
 
     /// Records a write by a packet, rejecting writes to fetched commands.
     fn record(&mut self, range: ByteRange) -> Result<(), Reason> {
-        match self.fetched.overlap(range) {
-            Some(address) => Err(Reason::WritesCommands { address }),
-            None => {
-                self.written.insert(range);
-                Ok(())
-            }
-        }
+        self.memory.record(range)
     }
 }
 
-/// Disjoint, merged half-open guest ranges.
+/// Disjoint, merged half-open byte ranges (also used for backing offsets).
 #[derive(Default)]
 struct Intervals(BTreeMap<u64, u64>);
 
@@ -585,6 +574,12 @@ impl Decoder<'_> {
             Queue::Compute => Err(Reason::WrongQueue { opcode }),
         };
         let unsupported = |field| Reason::UnsupportedField { opcode, field };
+        if packet.header & 1 != 0 {
+            return Err(unsupported("predication"));
+        }
+        if packet.header & 0xFC != 0 {
+            return Err(unsupported("header control"));
+        }
         let shader_type = (packet.header >> 1 & 1) as usize;
         let state = &mut self.state;
         let op = match opcode {
@@ -592,6 +587,9 @@ impl Decoder<'_> {
             op::CONTEXT_CONTROL => {
                 graphics_only()?;
                 exact(2)?;
+                if p != [0, 0] {
+                    return Err(unsupported("context load or shadow control"));
+                }
                 return Ok(Next::Continue);
             }
             op::PFP_SYNC_ME => {
@@ -641,6 +639,9 @@ impl Decoder<'_> {
             op::CLEAR_STATE => {
                 graphics_only()?;
                 exact(1)?;
+                if p[0] != 0 {
+                    return Err(unsupported("clear state command"));
+                }
                 Op::ClearState
             }
             op::INDIRECT_BUFFER => {
@@ -649,8 +650,17 @@ impl Decoder<'_> {
                 if !address.is_multiple_of(4) {
                     return Err(Reason::Misaligned { address });
                 }
-                if p[2] >> 23 & 1 == 0 {
+                // AMD's MEC requires VALID. The graphics PFP reserves the
+                // same bit. Neither form changes VMID in this subset.
+                let valid = match queue {
+                    Queue::Graphics => 0,
+                    Queue::Compute => 1 << 23,
+                };
+                if p[2] & valid != valid {
                     return Err(unsupported("buffer not valid"));
+                }
+                if p[2] & !(0xF_FFFF | (1 << 20) | valid) != 0 {
+                    return Err(unsupported("indirect buffer control"));
                 }
                 let dwords = p[2] & 0xF_FFFF;
                 return Ok(if p[2] >> 20 & 1 != 0 {
@@ -724,6 +734,9 @@ impl Decoder<'_> {
             op::INDEX_TYPE => {
                 graphics_only()?;
                 exact(1)?;
+                if p[0] & !3 != 0 {
+                    return Err(unsupported("index type control"));
+                }
                 state.index_type = Some(match p[0] & 3 {
                     0 => IndexType::U16,
                     1 => IndexType::U32,
@@ -803,6 +816,9 @@ impl Decoder<'_> {
                     }
                     _ => {
                         exact(4)?;
+                        if p[1] != 0 || p[2] != 0 {
+                            return Err(unsupported("indirect draw register locations"));
+                        }
                         let base = state.indirect_base[0]
                             .ok_or(Reason::MissingState { what: "SET_BASE" })?;
                         let args = base
@@ -855,6 +871,9 @@ impl Decoder<'_> {
                 if initiator >> 6 & 1 != 0 {
                     return Err(unsupported("opaque draw"));
                 }
+                if initiator != source {
+                    return Err(unsupported("draw initiator"));
+                }
                 self.shader_work = true;
                 Op::Draw(draw)
             }
@@ -869,6 +888,9 @@ impl Decoder<'_> {
                 if p[0] >> 16 & 1 != 0 {
                     return Err(unsupported("one address"));
                 }
+                if p[0] != 5 << 8 {
+                    return Err(unsupported("write control"));
+                }
                 let values = &p[3..];
                 let dst = aligned(address(p[1], p[2])?, values.len() as u64 * 4, 4)?;
                 self.record(dst)?;
@@ -881,11 +903,14 @@ impl Decoder<'_> {
             }
             op::WAIT_REG_MEM => {
                 exact(6)?;
-                if p[0] >> 4 & 1 == 0 {
+                if p[0] >> 4 & 3 != 1 {
                     return Err(unsupported("register wait"));
                 }
                 if p[0] >> 6 & 3 != 0 {
                     return Err(unsupported("operation"));
+                }
+                if p[0] & !0x17 != 0 || p[5] > 0xFFFF {
+                    return Err(unsupported("wait control"));
                 }
                 let compare = match p[0] & 7 {
                     0 => Compare::Always,
@@ -906,15 +931,24 @@ impl Decoder<'_> {
             }
             op::RELEASE_MEM => {
                 exact(7)?;
+                // BOTTOM_OF_PIPE_TS, EOP index 5. Other event stages, DMA
+                // waits and GCR/cache operations need additional IR semantics.
+                const BOTTOM_OF_PIPE_EOP: u32 = 0x28 | 5 << 8;
+                if p[0] != BOTTOM_OF_PIPE_EOP {
+                    return Err(unsupported("release event or cache control"));
+                }
                 let data_select = p[1] >> 29;
-                if data_select != 0 && p[1] >> 16 & 3 != 0 {
+                if p[1] >> 16 & 3 != 0 {
                     return Err(unsupported("destination"));
                 }
-                // 0: none, 1: interrupt, 2: interrupt once the write is
-                // confirmed. Higher values interrupt conditionally.
-                let interrupt = match p[1] >> 24 & 7 {
-                    0 => false,
-                    1 | 2 => true,
+                if p[1] & !(7 << 29 | 7 << 24) != 0 || p[6] != 0 {
+                    return Err(unsupported("release notification control"));
+                }
+                // An interrupt without data is immediate at EOP. With data,
+                // the sole supported interrupt occurs after write confirmation.
+                let interrupt = match (p[1] >> 24 & 7, data_select) {
+                    (0, _) => false,
+                    (1, 0) | (2, 1 | 2) => true,
                     _ => return Err(unsupported("interrupt select")),
                 };
                 let target = address(p[2], p[3])?;
@@ -940,17 +974,34 @@ impl Decoder<'_> {
                 if p.len() != 1 {
                     return Err(unsupported("event with address"));
                 }
-                Op::Event { event: p[0] & 0x3F }
+                // AMD GFX10's addressless flushes have a fixed event index.
+                // Match the full control word so sample, timestamp and MEC
+                // offload modes never become an ordinary flush in the IR.
+                let event = match p[0] {
+                    0x407 => 0x07, // CS_PARTIAL_FLUSH, index 4
+                    0x40f | 0x410 | 0x24 => {
+                        graphics_only()?;
+                        p[0] & 0x3f // VS/PS partial flush, or VGT_FLUSH (index 0)
+                    }
+                    _ => return Err(unsupported("addressless event control")),
+                };
+                Op::Event { event }
             }
             op::ACQUIRE_MEM => {
                 // The RDNA form: coherence control, size (2), base (2), poll
                 // interval and GCR_CNTL.
                 exact(7)?;
+                if p.iter().any(|&value| value != 0) {
+                    return Err(unsupported("acquire range or cache control"));
+                }
                 Op::Acquire
             }
             op::DMA_DATA => {
                 exact(6)?;
                 let (control, command) = (p[0], p[5]);
+                if control & (1 << 1 | 1 << 2) != 0 {
+                    return Err(unsupported("indirect DMA address"));
+                }
                 if command >> 26 & 3 != 0 {
                     return Err(unsupported("register address space"));
                 }
@@ -964,6 +1015,9 @@ impl Decoder<'_> {
                 let source = control >> 29 & 3;
                 if source == 1 {
                     return Err(unsupported("source"));
+                }
+                if control & !(3 << 29) != 0 || command & !0x3FF_FFFF != 0 {
+                    return Err(unsupported("DMA control"));
                 }
                 let bytes = u64::from(command & 0x3FF_FFFF);
                 if bytes == 0 {

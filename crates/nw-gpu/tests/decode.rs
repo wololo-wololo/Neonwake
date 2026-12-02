@@ -9,7 +9,12 @@ use nw_gpu::{
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 
 const BASE: u64 = 0x12_0000_0000;
+const BOTTOM_OF_PIPE_EOP: u32 = 0x28 | 5 << 8;
 const SIZE: usize = 20 * 1024 * 1024;
+const CS_PARTIAL_FLUSH: u32 = 0x407;
+const VS_PARTIAL_FLUSH: u32 = 0x40f;
+const PS_PARTIAL_FLUSH: u32 = 0x410;
+const VGT_FLUSH: u32 = 0x24;
 
 fn memory() -> Memory {
     let m = Memory::new(SIZE);
@@ -49,7 +54,7 @@ fn ib(address: u64, dwords: u32, chain: bool) -> Vec<u32> {
         &[
             address as u32,
             (address >> 32) as u32,
-            dwords | u32::from(chain) << 20 | 1 << 23,
+            dwords | u32::from(chain) << 20,
         ],
     )
 }
@@ -339,9 +344,17 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
         packet(op::WAIT_REG_MEM, &[1 << 4 | 3, lo, hi, 1, !0, 10]),
         packet(
             op::RELEASE_MEM,
-            &[0x28, 2 << 29 | 1 << 24, lo + 0x300, hi, 5, 6, 0],
+            &[
+                BOTTOM_OF_PIPE_EOP,
+                2 << 29 | 2 << 24,
+                lo + 0x300,
+                hi,
+                5,
+                6,
+                0,
+            ],
         ),
-        packet(op::EVENT_WRITE, &[0x14]),
+        packet(op::EVENT_WRITE, &[VGT_FLUSH]),
         packet(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0, 0]),
     ]
     .concat();
@@ -374,7 +387,7 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
                 write: Some((r(0x300, 8), 6 << 32 | 5)),
                 interrupt: true
             },
-            Op::Event { event: 0x14 },
+            Op::Event { event: 0x24 },
             Op::Acquire,
         ]
     );
@@ -395,7 +408,10 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
             "register wait",
         ),
         (
-            packet(op::RELEASE_MEM, &[0, 3 << 29, lo, hi, 0, 0, 0]),
+            packet(
+                op::RELEASE_MEM,
+                &[BOTTOM_OF_PIPE_EOP, 3 << 29, lo, hi, 0, 0, 0],
+            ),
             "data select",
         ),
         (
@@ -426,7 +442,10 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
         reason(
             &m,
             Queue::Graphics,
-            &packet(op::RELEASE_MEM, &[0, 2 << 29, lo + 4, hi, 0, 0, 0])
+            &packet(
+                op::RELEASE_MEM,
+                &[BOTTOM_OF_PIPE_EOP, 2 << 29, lo + 4, hi, 0, 0, 0]
+            )
         ),
         Reason::Misaligned { address: a + 4 }
     );
@@ -436,13 +455,13 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
 fn calls_return_chains_do_not_and_depth_and_cycles_are_bounded() {
     let m = memory();
     let (one, two) = (BASE + 0x1_0000, BASE + 0x2_0000);
-    put(&m, one, &packet(op::EVENT_WRITE, &[1]));
-    put(&m, two, &packet(op::EVENT_WRITE, &[2]));
+    put(&m, one, &packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]));
+    put(&m, two, &packet(op::EVENT_WRITE, &[VS_PARTIAL_FLUSH]));
     let words = [
         ib(one, 2, false),
-        packet(op::EVENT_WRITE, &[3]),
+        packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH]),
         ib(two, 2, true),
-        packet(op::EVENT_WRITE, &[4]),
+        packet(op::EVENT_WRITE, &[VGT_FLUSH]),
     ]
     .concat();
     let d = run(&m, Queue::Graphics, &words).unwrap();
@@ -454,7 +473,7 @@ fn calls_return_chains_do_not_and_depth_and_cycles_are_bounded() {
             _ => unreachable!(),
         })
         .collect();
-    assert_eq!(events, [(1, 1), (3, 0), (2, 2)]);
+    assert_eq!(events, [(0x07, 1), (0x10, 0), (0x0f, 2)]);
     assert_eq!(d.buffers[1], ByteRange::new(GuestVa(one), 8).unwrap());
 
     // A called buffer can't call again.
@@ -497,7 +516,7 @@ fn commands_produced_or_changed_by_the_submission_are_rejected() {
     let m = memory();
     let target = BASE + 0x3_0000;
     let (lo, hi) = (target as u32, (target >> 32) as u32);
-    put(&m, target, &packet(op::EVENT_WRITE, &[1]));
+    put(&m, target, &packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]));
     let produced = [
         packet(op::WRITE_DATA, &[5 << 8, lo, hi, 0]),
         ib(target, 2, false),
@@ -539,7 +558,7 @@ fn commands_produced_or_changed_by_the_submission_are_rejected() {
 #[test]
 fn unsupported_framing_and_queue_errors_name_their_packet() {
     let m = memory();
-    let prefix = packet(op::EVENT_WRITE, &[1]);
+    let prefix = packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]);
     for (bad, expected) in [
         (
             packet(op::SET_PREDICATION, &[0, 0, 0]),
@@ -634,7 +653,11 @@ fn buffer_and_dword_budgets_are_checked_before_fetching() {
     put(
         &m,
         at(MAX_BUFFERS as u64 - 1),
-        &[packet(op::EVENT_WRITE, &[1]), vec![pm4::FILLER; 2]].concat(),
+        &[
+            packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]),
+            vec![pm4::FILLER; 2],
+        ]
+        .concat(),
     );
     let d = decode(&m, Queue::Graphics, GuestVa(at(0)), 4).unwrap();
     assert_eq!(d.buffers.len(), MAX_BUFFERS);
@@ -676,7 +699,7 @@ fn calling_one_chained_buffer_twice_is_not_a_cycle() {
     let m = memory();
     let (x, y) = (BASE + 0x1_0000, BASE + 0x2_0000);
     put(&m, x, &ib(y, 2, true));
-    put(&m, y, &packet(op::EVENT_WRITE, &[7]));
+    put(&m, y, &packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]));
     let words = [ib(x, 4, false), ib(x, 4, false)].concat();
     let d = run(&m, Queue::Graphics, &words).unwrap();
     assert_eq!(d.buffers.len(), 5);
@@ -701,7 +724,7 @@ fn buffers_after_shader_work_are_not_fetched() {
     // when decoding.
     let m = memory();
     let x = BASE + 0x1_0000;
-    put(&m, x, &packet(op::EVENT_WRITE, &[1]));
+    put(&m, x, &packet(op::EVENT_WRITE, &[CS_PARTIAL_FLUSH]));
     for work in [
         [compute_state(0x1000), dispatch([1, 1, 1])].concat(),
         [
@@ -818,19 +841,25 @@ fn reserved_and_unmodelled_fields_are_rejected() {
         ),
         (packet(op::SET_SH_REG, &[1 << 28, 1]), "register index"),
         (
-            packet(op::INDIRECT_BUFFER, &[lo, hi, 4]),
-            "buffer not valid",
+            packet(op::INDIRECT_BUFFER, &[lo, hi, 4 | 1 << 23]),
+            "indirect buffer control",
         ),
         (
             packet(op::WAIT_REG_MEM, &[1 << 4 | 1 << 6 | 3, lo, hi, 0, 0, 0]),
             "operation",
         ),
         (
-            packet(op::RELEASE_MEM, &[0, 3 << 24, 0, 0, 0, 0, 0]),
+            packet(
+                op::RELEASE_MEM,
+                &[BOTTOM_OF_PIPE_EOP, 3 << 24, 0, 0, 0, 0, 0],
+            ),
             "interrupt select",
         ),
         (
-            packet(op::RELEASE_MEM, &[0, 1 << 29 | 1 << 16, lo, hi, 0, 0, 0]),
+            packet(
+                op::RELEASE_MEM,
+                &[BOTTOM_OF_PIPE_EOP, 1 << 29 | 1 << 16, lo, hi, 0, 0, 0],
+            ),
             "destination",
         ),
     ] {
@@ -875,11 +904,14 @@ fn reserved_and_unmodelled_fields_are_rejected() {
         ),
         Reason::Misaligned { address: a + 2 }
     );
-    // Interrupt selects 1 and 2 both interrupt.
+    // Interrupt-only sends the notification without an accompanying write.
     let d = run(
         &m,
         Queue::Graphics,
-        &packet(op::RELEASE_MEM, &[0, 2 << 24, 0, 0, 0, 0, 0]),
+        &packet(
+            op::RELEASE_MEM,
+            &[BOTTOM_OF_PIPE_EOP, 1 << 24, 0, 0, 0, 0, 0],
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -894,7 +926,7 @@ fn reserved_and_unmodelled_fields_are_rejected() {
     let words = packet(
         op::RELEASE_MEM,
         &[
-            0,
+            BOTTOM_OF_PIPE_EOP,
             1 << 29,
             fetched as u32 + 4,
             (fetched >> 32) as u32,

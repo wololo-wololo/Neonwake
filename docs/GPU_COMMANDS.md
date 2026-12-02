@@ -13,16 +13,17 @@ GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 | Packets | Result |
 | --- | --- |
 | `SET_CONFIG_REG`, `SET_SH_REG`, `SET_CONTEXT_REG`, `SET_UCONFIG_REG` | `SetRegisters`, checked against each space's size. Values are kept in `Decoded::data`. |
-| `CLEAR_STATE` | `ClearState`. Compute (SH) registers are unaffected. |
-| `INDIRECT_BUFFER` with its valid bit set | A call returns to the caller; a chain replaces the rest of the current buffer. |
+| `CLEAR_STATE` with command zero | `ClearState`. Compute (SH) registers are unaffected; push/pop are rejected. |
+| `INDIRECT_BUFFER` | A call returns to the caller; a chain replaces the rest of the current buffer. Graphics reserves bit 23 (must be zero); compute requires that valid bit. Only size, chain and compute-valid controls are accepted. |
 | `DISPATCH_DIRECT`, `DISPATCH_INDIRECT` | `Dispatch` with direct or indirect group counts, the program address from `COMPUTE_PGM_LO/HI`, the thread counts and wave32. On the graphics queue an indirect dispatch takes an offset from `SET_BASE` (index 1); on the compute queue it carries the argument address itself, and `SET_BASE` is rejected. |
 | `INDEX_TYPE`, `INDEX_BASE`, `INDEX_BUFFER_SIZE`, `NUM_INSTANCES`, `DRAW_INDEX_AUTO`, `DRAW_INDEX_2`, `DRAW_INDIRECT`, `DRAW_INDEX_INDIRECT` | `Draw` with its vertex, index and argument ranges. |
 | `WRITE_DATA` to memory | `WriteData` |
 | `DMA_DATA` memory copy or fill | `Copy` or `Fill` |
 | `WAIT_REG_MEM` on memory | `Wait` with its compare function, reference and mask |
-| `RELEASE_MEM` with no data, 32-bit or 64-bit data | `Release`, with an unconditional interrupt request kept |
-| `EVENT_WRITE` without an address, `ACQUIRE_MEM` (RDNA 7-dword form) | `Event`, `Acquire` |
-| `NOP`, type-2 filler, `CONTEXT_CONTROL`, `PFP_SYNC_ME` | No command. The last two are graphics queue only. |
+| `RELEASE_MEM` bottom-of-pipe event, index 5, with no data, 32-bit or 64-bit data | `Release`: no interrupt, interrupt-only without data, or interrupt after write confirmation with data. Cache/DMA-wait/notification extensions are rejected. |
+| `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4) and VGT flush (index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
+| `ACQUIRE_MEM` (RDNA 7-dword form, all zero payload) | Ordering-only `Acquire`; cache/range actions are not modelled. |
+| `NOP`, type-2 filler, `CONTEXT_CONTROL` with zero payload, `PFP_SYNC_ME` | No command. The last two are graphics queue only; context load/shadow changes are rejected. |
 
 `Op::accesses()` lists every fixed guest range a command reads or writes. A
 dispatch's program has no fixed length here, so only its start is reported.
@@ -33,11 +34,11 @@ Every other packet, and every unsupported field value, fails with a `Reason` and
 the buffer and dword offset of the packet. Nothing is skipped, and every packet
 except `NOP` must have its exact payload length. In particular:
 
-- **GPU-time decisions:** `SET_PREDICATION` and `COND_EXEC` depend on memory
+- **GPU-time decisions:** the predicate bit on any type-3 header, `SET_PREDICATION` and `COND_EXEC` depend on memory
   values when the GPU runs, so they are unsupported, as are timestamps in
   `RELEASE_MEM` and register-space waits and writes.
 - **Missing state:** a dispatch without its program registers, a draw without an
-  index type or instance count, and an indirect command without `SET_BASE` fail
+  index type or instance count, and a graphics indirect command without `SET_BASE` fail
   with `MissingState`. Defaults are not guessed.
 - **Graphics-only packets** on a compute queue fail with `WrongQueue`.
 - **Draw initiators** must select the right index source; opaque draws and index
@@ -50,6 +51,15 @@ except `NOP` must have its exact payload length. In particular:
   increment, register address spaces or zero bytes, a register index in
   `SET_*_REG`, a `WAIT_REG_MEM` operation other than a plain wait, conditional
   release interrupts, and address bits above 47.
+- **Unmodelled addressing/state:** indirect DMA source/destination offsets,
+  nonzero indirect-draw register destinations, indirect-buffer VMID and other
+  controls, context load/shadow masks, state push/pop and acquire cache/range
+  fields are rejected. Accepted indirect draws use register locations zero.
+- **Discarded controls:** header filter controls, extra index/draw modes,
+  write-confirm/engine/cache controls and DMA synchronization modes are rejected.
+  Waits use the plain memory-space form; their poll interval is a scheduling
+  hint, not a change to the comparison. Release interrupt timing is determined
+  by whether a write is present, and no context/notification payload is accepted.
 
 ## Fetch timing
 
@@ -64,8 +74,17 @@ command buffers has published to canonical memory. Within one submission:
   `FetchAfterShaderWork`. A shader may write any memory, and which memory isn't
   known until it has been compiled and run.
 
-So a submission is never decoded from bytes the GPU might not see. This is
-strict: a graphics submission that chains to its next buffer after a draw is
+Hazards use canonical backing identity and byte offsets, including nonzero
+offset aliases and ranges crossing several mappings. The complete mapping table
+is frozen for the decode. Each fetched mapping retains a nonblocking read lease;
+earlier command backings cannot change through CPU aliases or GPU publication
+while later buffers are fetched. Contention fails with `Busy`, without waiting
+while holding other leases. Missing mappings and inaccessible command bytes or
+write destinations fail explicitly. All guards are released on return or error.
+
+This establishes a coherent decode-time snapshot, not an execution reservation.
+The returned IR holds no leases: integration must provide ordering and ownership
+when it later executes the commands. A graphics submission that chains to its next buffer after a draw is
 rejected today. Lifting it needs execution-time fetch, which is not
 implemented.
 
@@ -77,12 +96,16 @@ implemented.
 | Chains | A chain back to a buffer (address and size) already chained to at the same call level is a `ChainCycle`. Each call starts a new level, so calling one chained buffer twice is fine. |
 | Dwords fetched per submission | 4,194,304 (16 MiB), checked before each read |
 | Buffers per submission | 4,096, checked before each read |
-| Buffer size | The packet's 20-bit size field, so under 1,048,576 dwords |
+| Indirect buffer size | The packet's 20-bit size field, so under 1,048,576 dwords; the submitted root instead uses the total dword cap |
+| Complete mapping table | 65,536 entries, checked before enumeration |
+| Translated mapping spans | 65,536 cumulatively across fetches and writes, charged before each span |
 
-For D fetched dwords, B buffers and W written ranges, decoding takes
-O(D + (B + W) log(B + W)) time. Fetched and written ranges are kept as merged
-interval sets: each overlap query is O(log n) and each insert is amortized
-O(log n). Register writes cost O(1) per value. There is no recursion: nested
+For M mappings, D fetched dwords, B buffers, W written ranges and S translated
+mapping spans, decoding takes O(M + D + (B + W) log M + S log S) time and
+O(M + D + S) memory. Translation starts with a binary search and walks only the
+touched views. Fetched and written offsets are kept in merged interval sets per
+backing: each overlap query is O(log n) and each insert is amortized O(log n).
+Register writes cost O(1) per value. There is no recursion: nested
 buffers use an explicit stack, and each level keeps its own chain targets.
 
 Memory is the commands and data produced, which are O(D), plus the words of at
@@ -98,7 +121,7 @@ chained buffer called twice), both budgets at their boundaries, fetches after
 shader work, and self-produced or self-modified commands. The interval set is
 checked against a naive model on 12,800 random operations.
 
-40 deliberate mistakes were made in the decoder, one at a time, and a test
+On the author's pre-review revision, 40 deliberate mistakes were made in the decoder, one at a time, and a test
 failed for each. They include every check named above, each payload length,
 each field width and each queue restriction.
 
@@ -111,8 +134,29 @@ calls (so B = W = n), best of 20 runs:
 | 1,024 | 9,212 | 441 µs | 215 ns |
 | 4,096 | 36,860 | 1,805 µs | 220 ns |
 
-The time per packet grows by about 30% over a 16 times larger input, as the
-log factor predicts, not by 16 times.
+Those timings describe the author's pre-canonical-hazard revision. The corrected
+translation path additionally has deterministic growth checks for 256, 1,024 and
+4,096 adjacent views: respectively 256/1,024/4,096 translated spans and retained
+read leases, copying 1,024/4,096/16,384 bytes. Both new budgets are checked at
+their boundary. Fragmented ranges cannot multiply decode work without consuming
+the cumulative span budget.
+
+Review regressions in `tests/canonical_memory.rs`, `tests/packet_modes.rs` and
+`src/decode/memory/tests.rs` cover both alias hazard directions, distinct backing
+identities, nonzero offsets, adjacent disjoint ranges, cross-view copies and
+writes, holes, permissions, busy writers and guard release. Sixteen additional
+mutations were caught: guest-VA hazard keys, dropped backing offsets, missing
+write permission, early lease release, missing span cap, ignored predication,
+indirect DMA acceptance, the wrong graphics valid bit, header/write/index/draw/DMA
+controls, release cache/notification fields and event controls. The two alias and
+six packet-mode regression tests failed before their respective fixes. Separate
+release and event regressions also failed before their fixes; the event matrix
+checks both queues, all 64 event kinds and all 16 event indices.
+
+Packet field semantics were checked against AMD's public
+[command builder](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp)
+and [packet layouts](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_f32_pfp_pm4_packets.h).
+The fixes use independently written checks and authored fixtures.
 
 ## Not done yet
 
