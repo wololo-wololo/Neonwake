@@ -9,6 +9,39 @@ use crate::{Context, Error};
 
 const TIMEOUT_NS: u64 = 10_000_000_000;
 
+/// A Vulkan call that tests can make fail. Real allocation failure, timeout
+/// and device loss can't be caused safely on demand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    Allocate,
+    Submit,
+    Wait,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next matching call on this thread returns this result instead of
+    /// running, as if Vulkan had returned it.
+    pub static FAULT: std::cell::Cell<Option<(Call, vk::Result)>> =
+        const { std::cell::Cell::new(None) };
+    /// Set when a `Gpu` on this thread is dropped with completion unknown, so
+    /// its objects are leaked rather than destroyed.
+    pub static LEAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns the injected result for `call`, once. Always `Ok` outside tests.
+#[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
+fn injected(call: Call) -> Result<(), Error> {
+    #[cfg(test)]
+    if let Some((target, result)) = FAULT.get()
+        && target == call
+    {
+        FAULT.set(None);
+        return Err(result.into());
+    }
+    Ok(())
+}
+
 /// Finds a memory type with every `required` flag. Types with any flag outside
 /// the basic set are skipped, because some need a feature that is not enabled.
 fn memory_type(
@@ -112,6 +145,8 @@ impl Drop for Gpu {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
             self.objects.clear();
+            #[cfg(test)]
+            LEAKED.set(true);
             return;
         }
         for object in self.objects.drain(..).rev() {
@@ -235,6 +270,7 @@ impl Gpu {
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind);
+        injected(Call::Allocate)?;
         // SAFETY: `vkAllocateMemory` needs a live device, a non-zero size and a
         // memory type that exists and needs no extra feature. Vulkan never
         // reports a required size of zero. `kind` indexes this device's list,
@@ -432,6 +468,7 @@ impl Gpu {
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
         let submit = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
         self.in_flight = true;
+        injected(Call::Submit)?;
         // SAFETY: `vkQueueSubmit2` needs `synchronization2`, an executable
         // command buffer for this queue's family, an unsignaled and unused
         // fence, and exclusive access to the queue and fence. `new` enabled the
@@ -439,6 +476,7 @@ impl Gpu {
         // submission. `&mut self` gives exclusive access. The resources stay
         // alive because `Drop` destroys nothing while `in_flight` is set.
         unsafe { self.device.queue_submit2(self.queue, &submit, self.fence) }?;
+        injected(Call::Wait)?;
         // SAFETY: `vkWaitForFences` needs a non-empty list of live fences of
         // this device, which the field invariant and `new` establish.
         unsafe { self.device.wait_for_fences(&[self.fence], true, TIMEOUT_NS) }?;
