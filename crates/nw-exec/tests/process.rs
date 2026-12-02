@@ -99,7 +99,7 @@ fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
     );
     assert!(
         String::from_utf8_lossy(&output.stdout)
-            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1")
+            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=1")
     );
 }
 

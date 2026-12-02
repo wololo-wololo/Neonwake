@@ -145,8 +145,7 @@ fn worker() -> Result<(), nw_exec::Error> {
     })?;
     second.close()?;
     runtime.check_host_preservation(declarations[3].address)?;
-    // A failed service is reported, and the poll after the import leaves the
-    // guest frame before it reaches its MOV EAX, 42.
+    // A failed service is the run's error, reported before the sentinel result.
     if runtime.check_host_preservation(declarations[12].address) != Err(Error::MissingImport) {
         return Err(Error::Host);
     }
@@ -358,6 +357,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
         f::poll_preserves_arguments(),
         f::service_then_spin(at(10)),
         f::service_twice(at(11)),
+        f::tls_then_write(at(12)),
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
@@ -477,6 +477,54 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
             ensure(result == Err(error))?;
             ensure(runtime.import_calls() == calls + 1 && runtime.safepoint_polls() == polls + 1)?;
         }
+        // A TLS load fails: the guest is held at its first poll while its TLS
+        // block is made inaccessible. The import after the failed load has no
+        // effect and the run returns the TLS error.
+        memory.write_exact(GuestVa(f::DATA), &0u64.to_le_bytes())?;
+        let port = ModelPort::new(model.clone());
+        let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
+        let participant = coordinator.enter()?;
+        std::thread::scope(|scope| -> Result<(), Error> {
+            // Request the stop first, so the guest parks at its first poll.
+            let quiesced = scope.spawn(|| coordinator.quiesce(LONG));
+            while !coordinator.wait_for_request(LONG)? {}
+            let runtime = &runtime;
+            let entry = declarations[12].address;
+            let worker =
+                scope.spawn(move || runtime.run_participant(entry, [0; 6], &[], participant));
+            let sealed = quiesced
+                .join()
+                .map_err(|_| Error::Thread)
+                .and_then(|q| q)
+                .and_then(|q| coordinator.seal(q).map_err(|e| e.1));
+            // The parked run's TLS block: worker slot 0 of the first window.
+            let blocked = ByteRange::new(GuestVa(0x60000000), 64)
+                .and_then(|range| memory.resolve(range))
+                .and_then(|mapping| memory.protect(mapping, Protection::None));
+            // Release the worker on every outcome before checking results.
+            let resumed = match sealed {
+                Ok(sealed) if blocked.is_ok() => coordinator.resume(sealed).map_err(|e| e.1),
+                Ok(sealed) => {
+                    coordinator.cancel();
+                    coordinator.close(sealed).map_err(|e| e.1)
+                }
+                Err(error) => {
+                    coordinator.cancel();
+                    Err(error)
+                }
+            };
+            let result = worker.join().map_err(|_| Error::Thread)?;
+            blocked?;
+            resumed?;
+            ensure(result == Err(Error::Memory(nw_memory::Error::Permission)))?;
+            let sealed = coordinator
+                .seal(coordinator.quiesce(LONG)?)
+                .map_err(|e| e.1)?;
+            coordinator.close(sealed).map_err(|e| e.1)
+        })?;
+        let mut data = [0; 8];
+        memory.read_exact(GuestVa(f::DATA), &mut data)?;
+        ensure(u64::from_le_bytes(data) == 0)?;
         let port = ModelPort::new(model.clone());
         let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
         // A participant whose run returns, or fails before entering guest
@@ -524,7 +572,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
     println!(
-        "loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1"
+        "loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=1"
     );
     Ok(())
 }

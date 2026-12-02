@@ -130,7 +130,7 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// returns from the function at once with RSP restored (`xor eax, eax; ret`),
 /// so no further guest instruction of that frame runs. A back-edge poll
 /// preserves every guest register and the flags except R11; an import poll
-/// may also change RCX and the flags, which a SysV call clobbers anyway.
+/// also changes the flags, which a SysV call clobbers anyway, and keeps RAX.
 /// R11 is never a guest-visible register: no admitted encoding reads it.
 pub(crate) struct Translation {
     pub bytes: Vec<u8>,
@@ -224,8 +224,8 @@ fn back_edge(
 }
 
 /// Emits the poll that follows an import call (always at guest stack depth 8,
-/// so RSP is entry - 136, 0 mod 16). RCX, R11 and the flags are dead after a
-/// SysV call; RAX (the result) is preserved by `nw_exec_poll`. A sticky error
+/// so RSP is entry - 136, 0 mod 16). It changes only R11 and the flags, both
+/// dead after a SysV call; RAX (the result) is preserved by `nw_exec_poll`. A sticky error
 /// raised by the import re-points the poll cell at a set flag, so the frame
 /// leaves here instead of running more guest code.
 fn import_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>) {

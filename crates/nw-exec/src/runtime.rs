@@ -278,7 +278,6 @@ impl Runtime {
                                 }
                             };
                             let poll = Box::new(AtomicPtr::new(flag.cast_mut()));
-                            let poll_cell = &*poll as *const AtomicPtr<AtomicBool> as u64;
                             *cell.borrow_mut() = Some(State {
                                 memory: memory.clone(),
                                 tls,
@@ -291,6 +290,12 @@ impl Runtime {
                                 participant,
                                 poll,
                             });
+                            // From the stored box, as `dispatch` takes it.
+                            let poll_cell = cell
+                                .borrow()
+                                .as_ref()
+                                .map(|state| &*state.poll as *const AtomicPtr<AtomicBool> as u64)
+                                .ok_or(Error::Reentry)?;
                             // SAFETY: `invoke` and `sentinels` need `code.address()`
                             // to be a `Code` holding a patched translation that stays
                             // live until the call returns. `code` is a `self.code`
@@ -350,6 +355,11 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
         let (address, poll) = STATE.with(|cell| {
             let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
             let state = state.as_mut().ok_or(Error::Reentry)?;
+            // A sticky error (for example a failed TLS load) ends the run's
+            // services: no import has effects after it.
+            if let Some(error) = state.error {
+                return Err(error);
+            }
             if state.cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -381,6 +391,9 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
     STATE.with(|cell| {
         let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
         let state = state.as_mut().ok_or(Error::Reentry)?;
+        if let Some(error) = state.error {
+            return Err(error);
+        }
         if state.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
