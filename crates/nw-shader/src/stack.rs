@@ -12,13 +12,14 @@ thread_local! {
 /// A thread with a large stack couldn't be started, for example because
 /// address space is limited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoLargeStack;
+pub(crate) struct NoLargeStack;
 
 /// Runs `f` on a thread with a 1 GiB stack, or directly if this thread
 /// already has one. That only reserves address space: the OS backs the
 /// pages that are used. The compiler and the resource planner recurse along
 /// chains of values. The instruction and block limits bound their length,
-/// but long ones don't fit on an ordinary stack.
+/// but long ones don't fit on an ordinary stack. Nested calls share the
+/// stack of the outermost one.
 pub(crate) fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, NoLargeStack> {
     if LARGE.get() {
         return Ok(f());
