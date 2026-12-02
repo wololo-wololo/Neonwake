@@ -295,3 +295,8 @@ alias overwrite/concurrency policy and native CPU coherence; #6 owns image forma
 and publication. Noncoherent host-visible hardware and a second GPU vendor remain
 untested here. No private title inputs were used and no game was launched. Required
 dependency reviews and integrated title gates remain open.
+
+Status eviction is conservative: after an outcome is evicted, every token at or
+below that token is stale, including older successful tokens. Publication counts
+remain exact and separate from the private token frontier. A final permitted visit
+that empties the traversal stack is NoHit; TraversalLimit requires pending work.

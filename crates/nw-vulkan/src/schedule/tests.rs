@@ -294,12 +294,17 @@ fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
         c.driver.done = 2;
         c.poll().unwrap();
         assert_eq!(c.status(walked), Ok(Status::CpuVisible));
+        assert_eq!(
+            (c.stats.submitted, c.stats.gpu_complete, c.stats.published),
+            (2, 2, 1)
+        );
         let transformed = c
             .submit(&[b], &[Operation::Transform { words: 0 }])
             .unwrap();
         c.driver.done = 3;
         c.poll().unwrap();
         assert_eq!(c.status(transformed), Ok(Status::CpuVisible));
+        assert_eq!(c.stats.published, 2);
         assert_eq!(c.status(t), Err(outcome));
         m.read_exact(b.range.start(), &mut bytes).unwrap();
         assert_ne!(bytes, [0x55; 8]);

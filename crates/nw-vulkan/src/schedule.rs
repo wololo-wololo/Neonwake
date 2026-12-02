@@ -599,6 +599,7 @@ pub(crate) struct Core<D: Driver> {
     pending: VecDeque<Pending<D::Batch>>,
     epoch: u64,
     stats: Stats,
+    published_through: u64,
     capacity: usize,
     budget: usize,
     closing: bool,
@@ -642,6 +643,7 @@ impl<D: Driver> Core<D> {
             pending: VecDeque::new(),
             epoch,
             stats: Stats::default(),
+            published_through: 0,
             capacity,
             budget,
             closing: false,
@@ -829,7 +831,10 @@ impl<D: Driver> Core<D> {
                         self.forgotten = value;
                     }
                 }
-                None => self.stats.published = p.value,
+                None => {
+                    self.stats.published += 1;
+                    self.published_through = p.value;
+                }
             }
         }
         self.stats.live_batches = self.pending.len();
@@ -846,7 +851,7 @@ impl<D: Driver> Core<D> {
             // Its outcome may have been evicted; don't claim it was published.
             return Err(Error::StaleToken);
         }
-        if token.value <= self.stats.published {
+        if token.value <= self.published_through {
             return Ok(Status::CpuVisible);
         }
         if let Some(e) = self.failure {

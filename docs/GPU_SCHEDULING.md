@@ -64,7 +64,7 @@ or successful command recording cannot advance GPU completion. Caller-visible
 success requires all required outputs to have been published and retirement checks
 to have succeeded.
 
-The persistent command pool, timeline, and the two compute pipelines and fetched
+The persistent command pool, timeline, and the three compute pipelines and fetched
 draw pipeline (with their layouts and shaders) are created once per device and
 outlive every batch. Each sealed batch owns command buffers, buffers/memory,
 staging, descriptor pools/sets and image/view resources. Resources are destroyed

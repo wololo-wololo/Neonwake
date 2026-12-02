@@ -282,7 +282,7 @@ impl Vulkan {
                     //   and `checked` has 20 bytes; all have STORAGE_BUFFER usage.
                     // - one group, and in-bounds accesses: the shader checks every
                     //   arena index against the arena length, reads only `rows`
-                    //   eight-word table rows, writes the five `checked` words,
+                    //   six-word table rows, writes the five `checked` words,
                     //   and writes the two output words admission placed inside
                     //   the eight-byte output slice of that group.
                     // - synchronized earlier commands: the barrier above orders

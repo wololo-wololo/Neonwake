@@ -186,7 +186,7 @@ fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
         let walk = Walk {
             root: GuestVa(root),
             selector: 0,
-            max_steps: 3,
+            max_steps: if matches!(tree, Tree::Miss) { 1 } else { 3 },
         };
         let t = s.submit_first_access(&[], walk, out).unwrap();
         assert_eq!(wait(&mut s, t), Err(expected));
@@ -211,6 +211,14 @@ fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
         let next = s.submit_first_access(&[], walk, out).unwrap();
         wait(&mut s, next).unwrap();
         assert_eq!(s.status(t), Err(expected));
+        assert_eq!(
+            (
+                s.stats().submitted,
+                s.stats().gpu_complete,
+                s.stats().published
+            ),
+            (2, 2, 1)
+        );
         m.read_exact(out.range.start(), &mut bytes).unwrap();
         assert_eq!(&bytes[..4], &0x600d_1eafu32.to_le_bytes());
         assert_eq!(&bytes[4..], &1u32.to_le_bytes());
