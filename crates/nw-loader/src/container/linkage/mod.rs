@@ -34,6 +34,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Default and maximum declaration/attribute records across the supplied set.
+pub const MAX_DECLARATIONS: usize = 16_384;
+
 /// Limits apply to the entire supplied set. Callers may only reduce defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -46,7 +49,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            declarations: 16_384,
+            declarations: MAX_DECLARATIONS,
             symbols: 262_144,
             relocations: 1_000_000,
             workspace: 64 << 20,
