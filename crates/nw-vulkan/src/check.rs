@@ -829,6 +829,7 @@ pub fn check_devices() -> CheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::{Call, FAULT, LEAKED};
 
     #[test]
     fn expected_outputs_match_hand_calculated_values() {
@@ -971,6 +972,55 @@ mod tests {
     fn checks_are_exact_and_validation_is_proven_and_clean() {
         let run = check_devices();
         assert_eq!(run.passed(), Some(true), "{run:#?}");
+    }
+
+    /// Proves that validation is on, then runs the copy check on every
+    /// supported device with the first `call` failing with `result`. Checks
+    /// that the error is reported, whether the objects were leaked, and that
+    /// validation reported nothing. Without a leak, that includes teardown.
+    fn assert_fault_is_reported(call: Call, result: vk::Result, leaked: bool) {
+        let expected = profiles(true).unwrap();
+        prove_validation(&expected, &mut Vec::new()).unwrap();
+        let mut tested = 0;
+        for (index, profile) in expected.iter().enumerate() {
+            if !profile.is_supported() {
+                continue;
+            }
+            FAULT.set(Some((call, result)));
+            LEAKED.set(false);
+            let run = check_device(&expected, index, Check::Copy, None).unwrap();
+            assert_eq!(FAULT.get(), None, "{call:?} was never reached");
+            assert_eq!(run.result, Err(Error::Vulkan(result)), "{call:?}");
+            assert_eq!(LEAKED.get(), leaked, "{call:?}");
+            assert!(run.messages.is_empty(), "{call:?}: {:?}", run.messages);
+            tested += 1;
+        }
+        assert!(tested > 0);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn allocation_failure_is_reported_and_teardown_is_clean() {
+        for result in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        ] {
+            assert_fault_is_reported(Call::Allocate, result, false);
+        }
+    }
+
+    /// After a failed submission or wait, completion is unknown, so everything
+    /// is leaked. Nothing is destroyed, so validation has no teardown to check.
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn lost_or_timed_out_work_is_reported_and_never_destroyed() {
+        for (call, result) in [
+            (Call::Submit, vk::Result::ERROR_DEVICE_LOST),
+            (Call::Wait, vk::Result::ERROR_DEVICE_LOST),
+            (Call::Wait, vk::Result::TIMEOUT),
+        ] {
+            assert_fault_is_reported(call, result, true);
+        }
     }
 
     #[test]
