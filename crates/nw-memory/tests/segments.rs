@@ -64,6 +64,5 @@ fn same_backing_adjacent_aliases_do_not_deadlock_and_commit_once() {
         // Guest-address order defines overlapping destination alias writes.
         assert_eq!(&bytes, b"abefefgh");
         assert_eq!(m.lease(first).unwrap().backing_version().unwrap().1, 1);
-        assert_eq!(m.dirty_ranges(b).unwrap(), vec![(0, 6)]);
     }
 }

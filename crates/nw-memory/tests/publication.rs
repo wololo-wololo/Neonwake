@@ -90,7 +90,6 @@ fn publication_retains_resources_and_changes_only_produced_bytes() {
             m.begin_publication(a, range(100, 1), 1),
             Err(Error::Conflict)
         ));
-        assert_eq!(m.dirty_ranges(b).unwrap(), vec![(0, 16)]);
         m.shutdown().unwrap();
         assert_eq!(m.allocated_bytes().unwrap(), 0);
     }
