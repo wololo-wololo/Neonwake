@@ -9,6 +9,8 @@ use nw_replay::{
 };
 use nw_vulkan::{Details, Profile};
 
+mod module;
+
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
 fn read_input(path: &OsStr, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -256,6 +258,7 @@ fn main() -> ExitCode {
              neonwake matrix <results>\n       \
              neonwake vulkan-info | vulkan-check | vulkan-present\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
+             neonwake inspect-module <file> (non-executing container inspection)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
@@ -265,6 +268,7 @@ fn main() -> ExitCode {
         ["inspect-shader", _] => return run_tool(inspect(&args[1], true)),
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
+        ["inspect-module", _] => return module::inspect(&args[1]),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
         #[cfg(windows)]
