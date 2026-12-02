@@ -253,8 +253,7 @@ impl Fixture {
             "backing" => {
                 let bytes = self.backing(&mut fields, MAX_BACKING_BYTES - *backing_bytes)?;
                 *backing_bytes += bytes.len();
-                let generation = 1;
-                push(&mut self.memory.backings, Backing { bytes, generation })?;
+                push(&mut self.memory.backings, Backing::new(bytes))?;
             }
             "map" => {
                 check_count(self.memory.mapping_count())?;
