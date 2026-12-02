@@ -8,9 +8,11 @@ executor, which keeps its tests and profile.
 
 What it proves: coordinator behavior (roster, safepoints, quiescence, import
 phase transfers, capability ordering and terminal failures) over a model port
-built on real `nw-memory` ownership. What it does not prove: native placement,
-native execution under an epoch, version sealing of in-place native writes,
-GPU handoff or target-title fit. Those gates stay open until #64's provider and
+built on real `nw-memory` ownership, and a native Windows x64 guest loop with
+no import that stops at an inserted safepoint poll (see
+[Native safepoint polls](#native-safepoint-polls)). What it does not prove:
+native placement, native guest memory access under an epoch, version sealing
+of in-place native writes, GPU handoff or target-title fit. Those gates stay open until #64's provider and
 the joint decisions below are accepted.
 
 ## Decisions
@@ -47,20 +49,22 @@ decoder adapter's explicit classification (separate PR). Every instruction is
 classified before code is admitted; an unknown or invalid decode stops
 admission, it is never skipped.
 
-Planned stop points. Only the participant API exists today; the translator does not yet insert polls or dispatch indirect transfers (next slices):
+Stop points. The translator inserts polls at admitted loop back-edges (see
+[Native safepoint polls](#native-safepoint-polls)); it does not yet dispatch
+indirect transfers, which stay rejected:
 
 | Stop point | Mechanism |
 | --- | --- |
-| Loop headers and backward branch targets | An inserted safepoint poll (`Participant::safepoint`), O(1) and lock-free unless a stop is requested |
+| Backward branches (implemented for one form) | An inserted safepoint poll before the branch: an inline test of the coordinator's stop flag, then `Participant::safepoint` only when a stop is requested |
 | Indirect transfers (call/jmp through register or memory, RET to a non-local target) | Dispatch through the validated derived-code table, which polls first |
 | Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call |
 | Callback entry | Admission check (`Coordinator::enter`); rejected while a service runs |
 
-Once polls are inserted, straight-line code between them is finite because
-function extents are bounded, so every admitted path reaches a stop point in
-bounded work. Until then, the #17 auditor keeps rejecting loops and indirect
-transfers. `SuspendThread`-style
-asynchronous stops are not used.
+Every admitted backward branch is polled, and code between polls is
+straight-line forward code in a bounded function extent, so every admitted
+path reaches a stop point, an import or its return in bounded work. Indirect
+transfers, unconditional back-edges and other loop forms stay rejected.
+`SuspendThread`-style asynchronous stops are not used.
 
 Rejected until separately proved: non-temporal stores (no store-drain proof
 before acknowledgment), self-modifying
@@ -243,13 +247,72 @@ drop, ends the session with `Host` and wakes every waiter. Guest memory access i
 coordinator mutex; the native provider does not route guest accesses through
 it.
 
+## Native safepoint polls
+
+The #17 translator (`audit.rs`) admits one loop form: a backward conditional
+branch (`Jcc rel8` or `Jcc rel32`, any of the 16 conditions) whose target is an
+earlier instruction start of the same function at the same guest stack depth.
+`DEC` of a volatile register (EAX, ECX, EDX, ESI, EDI, 32 or 64 bit) is
+admitted so a loop can count. Rejected as before: forward branches, a branch to
+itself or before the function, unconditional `JMP` back-edges, `LOOP`/`JRCXZ`,
+indirect branches and `DEC` of RSP or a nonvolatile register. A target that is
+not an instruction start is `Range`; one at another stack depth is `Stack`.
+
+Before each admitted branch the translation inserts a poll:
+
+1. Fast path: save flags and R11, load the stop flag's address from the
+   entry's seventh (stack) argument, compare the flag byte with zero, restore
+   R11 and flags, then branch. No call, lock or atomic read-modify-write.
+2. Slow path, when the flag is set: call `nw_exec_poll` on an aligned stack.
+   It saves every volatile integer register and the full FXSAVE state (the
+   same macros as the TLS helper), then calls `nw_exec_safepoint`, which
+   catches panics and asks the run's stop source:
+   - a plain `Runtime::run`: its cancellation flag (stop: `Cancelled`);
+   - `Runtime::run_participant`: the coordinator's stop flag, then
+     `Participant::safepoint`, which acknowledges and parks until `resume`,
+     or returns `Cancelled` or `Closed`.
+3. On an error the runtime records it as the run's sticky error, and the
+   translation returns from the guest frame at once with RSP restored. No
+   further guest instruction of that frame runs, and nothing unwinds through
+   guest frames. Later polls (for example in a caller after a callback)
+   see the sticky error and leave too.
+
+The participant is the guest thread: `run_participant` takes it by value and
+calls `exit` when the run ends (it is dropped, so lost, if the run fails before
+entering guest code). The native runtime's guest memory is not routed through
+the coordinator's port in this slice; that is next slice 3.
+
+The only change to `coordinator.rs` is the crate-internal `Safepoint` trait
+(`stop_flag`, `safepoint`, `exit`) and its implementation for `Participant`,
+so the Windows runtime can hold any participant without being generic.
+
+Costs: the fast path is O(1), eight instructions including `PUSHFQ`/`POPFQ`.
+The slow path is O(1) plus the coordinator's `safepoint` (which parks while
+stopped). Translation stays O(B) for B input bytes: an O(B) instruction-start
+index gives each branch target in O(1), and each back-edge expands to a fixed
+65 bytes at stack depth 0 (55 at depth 8), within the existing 32 KiB
+per-function translation cap (the cap check now keeps a 128-byte margin).
+
+Evidence (Windows x64, `nw-exec-probe loops 100` under the process supervisor,
+test `polled_loops_stop_at_safepoints_without_imports_repeat_100_times`; each
+round runs every case below):
+
+| Proof | Result |
+| --- | --- |
+| Counted loops (rel8/rel32, depth 0/8) return 3n for n = 1, 1,000, 1,000,000 | Exact; no slow poll taken |
+| Every poll takes the slow path: Windows nonvolatiles and all 16 XMM (mode 0), RDI/RSI/all XMM, RAX and CF (mode 2), the six SysV argument registers (mode 1) | Preserved; exactly 9 slow polls. The helper deliberately clobbers every volatile register before calling Rust, so a missing restore fails deterministically |
+| An entered loop (seen through an import before the loop) is cancelled, at depth 0 and 8 | `Cancelled`, exactly one slow poll |
+| A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed | Exactly one slow poll per stop; `Cancelled` |
+| Cancel while running; close while parked | `Cancelled`; `Closed` |
+| Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 82/937/7,321 at depth 8) | `cargo test -p nw-exec --test audit` |
+
 ## Next slices
 
 1. iced-x86 decoder adapter and admitted-instruction classification (separate
    PR, in progress).
-2. Native safepoint polls: translate a bounded backward loop with an inserted
-   poll that calls `Participant::safepoint`, and stop it on Windows without an
-   import.
+2. Native safepoint polls: done for one backward-branch form (above). Other
+   loop forms and indirect transfers wait for the decoder adapter and the
+   derived-code dispatch table.
 3. Replace the model with #64's provider: native alias A write / B read and
    CPU -> real GPU -> CPU exact-byte and version tests. Model tests cannot close
    this gate. Phase drains use the scheduler's `poll`, not `finish`.
@@ -267,6 +330,11 @@ Known limits of this slice, to resolve in those slices:
   other participants can run while the waiter holds no memory access.
 - `Request` carries only the six argument registers. #67 needs the import
   identity and a typed reply (value, block, spawn, callback).
+- Native polls: a failed fixture import makes its error sticky but sets no
+  stop flag, so a polled loop after it runs to its own exit (or a stop) before
+  the run reports the error. Poll throughput is not measured; only counts are.
+  One participant serves one run (its callbacks included); a guest thread
+  that makes several runs needs several participants for now.
 - Every import stops all participants, O(P + B) per call. Services that touch
   no guest memory (clock reads) are a candidate fast path, only with a joint
   ownership decision and after correctness is shown.

@@ -36,7 +36,11 @@ console formats and target boot are explicitly separate. No game input is needed
 Audit all declared function extents before allocating executable storage. Whitelist
 individual instruction encodings, operand forms, direct import targets and balanced
 stack adjustments. Reject unknown instructions, raw guest pointers, unsupported FS/GS access,
-syscalls, arbitrary indirect branches, loops, unwind and recursive callbacks.
+syscalls, arbitrary indirect branches, unwind and recursive callbacks. The only admitted
+loop form is a backward conditional branch to an earlier instruction start at the same
+stack depth, with an inserted safepoint poll (#63, see
+[native safepoint polls](EXECUTION_COORDINATOR.md#native-safepoint-polls)); every other
+loop or backward branch is rejected.
 Native translation is a derived immutable code cache, not another guest-memory
 source of truth. Hold canonical read leases for code and import slots while it is
 used. Guest data and per-thread TLS use checked nw-memory operations through real
@@ -118,15 +122,20 @@ paths. `audit` consumes explicit nonoverlapping function extents in initialized 
 loads. The executor supports selected volatile-register integer moves/additions,
 ADC, NOP/RET, the alignment query, balanced eight-byte stack adjustments, bounded
 red-zone RAX loads/stores, self-XOR XMM instructions, calls through the registered
-GOT service token, and the static TLS load described above. All other encodings
-fail before RX allocation. The fixed entry/import/callback signature is six u64
-arguments returning u64; this is not a general varargs/aggregate/vector ABI.
+GOT service token, the static TLS load described above, DEC of a volatile register
+and polled backward conditional branches (#63). All other encodings fail before RX
+allocation. The fixed entry/import/callback signature is six u64 arguments returning
+u64, plus a seventh stack argument that only the runtime passes: the address of the
+stop flag that inserted polls read. Guest code cannot address that slot. This is
+not a general varargs/aggregate/vector ABI.
 
 Caps are 64 functions, 4 KiB input/function, 64 KiB aggregate input, 32 KiB
 translated bytes/function and 512 KiB aggregate translation. Runtime limits are
 64 live workers, a requested 1 MiB OS stack per worker, 64 canonical TLS bytes per
-worker, and callback depth one. The native TLS helper saves the complete FXSAVE
-state in an aligned 512-byte frame; the caller saves/restores flags. AVX/AVX-512,
+worker, and callback depth one. The native TLS and poll helpers save the complete
+FXSAVE state in an aligned 512-byte frame; the caller saves/restores flags. Each
+backward branch expands to 65 translated bytes at stack depth 0 (55 at depth 8),
+under the same per-function cap. AVX/AVX-512,
 arbitrary indirect control flow, general native data pointers and guest unwinding
 are not supported. An explicit diagnostic wait import requires cancellation; the
 test supervisor enforces a 30-second worker deadline and always reaps killed workers.
@@ -134,7 +143,8 @@ test supervisor enforces a 30-second worker deadline and always reaps killed wor
 For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H) time and
 O(H + F + B + I) metadata. Translation has a fixed expansion bound and no graph
-walk or input-controlled recursion. RX construction copies/protects the bounded
+walk or input-controlled recursion; backward-branch targets are found in O(1)
+through an O(B) instruction-start index. A poll's fast path is O(1). RX construction copies/protects the bounded
 output once, and Runtime construction builds the callback table once in O(F log F).
 Per-worker context construction shares that table in O(1), TLS allocates 64
 logical bytes, and each checked eight-byte service access costs O(log H). Callback
@@ -194,6 +204,7 @@ Growth evidence is deterministic rather than timing-based:
 | 16 / 256 / 4,096 simple source bytes | 32 / 272 / 4,112 translated bytes |
 | 1 / 8 / 64 six-byte functions | 22 / 176 / 1,408 translated bytes |
 | 1 / 16 / 128 static TLS loads | 51 / 561 / 4,369 translated bytes |
+| 1 / 16 / 128 polled loops (#63), depth 0 / depth 8 | 84 / 1,089 / 8,593 and 82 / 937 / 7,321 translated bytes |
 | 1 / 8 / 64 held native workers | +64 / +512 / +4,096 logical TLS bytes; +1 / +8 / +64 backings and mappings, then exact baseline after joining |
 
 These are execution-boundary acceptance results, not measured title performance.
