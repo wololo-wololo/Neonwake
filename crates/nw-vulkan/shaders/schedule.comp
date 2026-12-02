@@ -1,8 +1,14 @@
 #version 460
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) buffer Words { uint words[]; };
-layout(push_constant) uniform Parameters { uint first; uint count; } p;
+layout(push_constant) uniform Parameters { uint first; uint count; uint kind; uint operand; } p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < p.count) words[p.first+i] = (words[p.first+i] * 3u + i) ^ 0xa5a5a5a5u;
+    if (i >= p.count) return;
+    uint x = words[p.first+i];
+    if (p.kind == 0) x = (x * 3u + i) ^ 0xa5a5a5a5u;
+    else if (p.kind == 1) x += p.operand;
+    else if (p.kind == 2) x ^= p.operand;
+    else if (p.kind == 3) x *= p.operand;
+    words[p.first+i] = x;
 }

@@ -33,7 +33,7 @@ pub struct Span {
 pub struct Memory {
     pub backings: Vec<Backing>,
     /// Non-overlapping mappings, keyed by guest address.
-    mappings: BTreeMap<u64, Mapping>,
+    pub(crate) mappings: BTreeMap<u64, Mapping>,
 }
 
 impl Memory {

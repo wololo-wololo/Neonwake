@@ -114,6 +114,10 @@ fn actual_gpu_ordering_publication_and_reuse() {
         let dispatch: Vec<u8> = [5u32, 1, 1].iter().flat_map(|w| w.to_le_bytes()).collect();
         let dispatch = binding(&m, 65536, &inverse(&dispatch), true);
         let mut s = Scheduler::new(m.clone(), device, 4, 1024 * 1024).unwrap();
+        eprintln!(
+            "noncoherent_host_memory_available={}",
+            s.noncoherent_host_memory_available()
+        );
         let token = s
             .submit(
                 &[a, copy],
@@ -179,6 +183,7 @@ fn actual_gpu_ordering_publication_and_reuse() {
             wait(&mut s, u).unwrap();
             assert_eq!(bytes(&m, a), transformed(&before));
             assert_eq!(s.stats().live_bytes, 0);
+            assert_eq!(s.retained_device_objects(), 0);
         }
         assert_eq!(m.pending_operations(), Ok(0));
         s.finish().unwrap();
@@ -204,6 +209,10 @@ fn invalid_indirect_arguments_never_publish() {
         .unwrap();
     assert_eq!(wait(&mut s, t), Err(Error::Invalid));
     assert_eq!(s.stats().published, 0);
-    assert_eq!(m.pending_operations(), Ok(1));
+    assert_eq!(m.pending_operations(), Ok(0));
+    assert!(matches!(
+        m.try_lease_read(words.mapping),
+        Err(nw_memory::Error::Shutdown)
+    ));
     assert!(s.validation_messages().is_empty());
 }

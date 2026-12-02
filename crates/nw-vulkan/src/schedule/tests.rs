@@ -9,11 +9,18 @@ struct Fake {
     submit_error: Option<bool>,
     read_error: bool,
     finish_error: bool,
+    prepare_error: bool,
+    query_error: bool,
+    retire_error: bool,
+    truncate: bool,
 }
 impl Driver for Fake {
     type Batch = Vec<Vec<u8>>;
     fn prepare(&mut self, p: &Plan) -> Result<Self::Batch, Error> {
         self.calls += 1;
+        if self.prepare_error {
+            return Err(Error::Capacity);
+        }
         let mut bytes = p.inputs.clone();
         for &op in &p.operations {
             match op {
@@ -44,17 +51,27 @@ impl Driver for Fake {
         }
     }
     fn completed(&mut self) -> Result<u64, Error> {
+        if self.query_error {
+            return Err(Error::DeviceLost);
+        }
         Ok(self.done)
     }
     fn readback(&mut self, b: &mut Self::Batch) -> Result<Vec<Vec<u8>>, Error> {
         if self.read_error {
             Err(Error::Publication)
         } else {
-            Ok(b.clone())
+            let mut out = b.clone();
+            if self.truncate {
+                out[0].clear();
+            }
+            Ok(out)
         }
     }
     fn retire(&mut self, _: Self::Batch) -> Result<(), Error> {
         self.retired += 1;
+        if self.retire_error {
+            return Err(Error::Vulkan(crate::Error::Validation));
+        }
         Ok(())
     }
     fn finish(&mut self) -> Result<(), Error> {
@@ -144,6 +161,8 @@ fn rejected_submission_rolls_back_but_unknown_submission_quarantines() {
         assert_eq!(m.pending_operations(), Ok(usize::from(unknown)));
         assert_eq!(c.driver.retired, usize::from(!unknown));
         if unknown {
+            assert_eq!(c.stats.submitted, 0);
+            assert_eq!(c.stats.uncertain_submissions, 1);
             assert_eq!(c.poll(), Err(Error::DeviceLost));
         }
     }
@@ -159,8 +178,8 @@ fn publication_and_finalization_errors_cannot_pass() {
     c.driver.read_error = true;
     assert_eq!(c.poll(), Err(Error::Publication));
     assert_eq!(c.status(token), Err(Error::Publication));
-    assert_eq!(c.driver.retired, 0);
-    assert_eq!(m.pending_operations(), Ok(1));
+    assert_eq!(c.driver.retired, 1);
+    assert_eq!(m.pending_operations(), Ok(0));
     let mut c = Core::new(
         Fake {
             finish_error: true,
@@ -249,4 +268,194 @@ fn atom_ranges_cover_only_owned_atoms_and_allocation_tail() {
     ] {
         assert!(atom_range(args.0, args.1, args.2, args.3).is_err());
     }
+}
+
+#[test]
+fn preparation_query_readback_and_retirement_failures_preserve_authority() {
+    for mode in 0..4 {
+        let (m, b, _) = fixture(Backend::Model);
+        let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+        if mode == 0 {
+            c.driver.prepare_error = true;
+            assert_eq!(
+                c.submit(&[b], &[Operation::Transform { words: 0 }]),
+                Err(Error::Capacity)
+            );
+            assert_eq!(m.pending_operations(), Ok(0));
+            assert!(m.try_lease_read(b.mapping).is_ok());
+            continue;
+        }
+        let t = c
+            .submit(&[b], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        if mode == 1 {
+            c.driver.query_error = true;
+        } else {
+            c.driver.done = 1;
+            if mode == 2 {
+                c.driver.truncate = true;
+            } else {
+                c.driver.retire_error = true;
+            }
+        }
+        assert!(c.poll().is_err());
+        assert!(c.status(t).is_err());
+        assert_eq!(c.stats.published, 0);
+        assert_eq!(m.pending_operations(), Ok(usize::from(mode == 1)));
+        assert!(matches!(
+            m.try_lease_read(b.mapping),
+            Err(nw_memory::Error::Shutdown)
+        ));
+    }
+}
+
+#[test]
+fn disjoint_publication_aliases_and_readonly_inputs_share_one_backing() {
+    let (m, b, alias) = fixture(Backend::Model);
+    let other = Binding {
+        mapping: alias,
+        range: ByteRange::new(GuestVa(160), 8).unwrap(),
+        write: true,
+    };
+    let read = Binding {
+        mapping: alias,
+        range: ByteRange::new(GuestVa(136), 16).unwrap(),
+        write: false,
+    };
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+    c.submit(
+        &[b, other, read],
+        &[
+            Operation::Transform { words: 0 },
+            Operation::Transform { words: 1 },
+        ],
+    )
+    .unwrap();
+    assert_eq!(m.pending_operations(), Ok(1));
+    c.driver.done = 1;
+    c.poll().unwrap();
+    let lease = m.try_lease_read(b.mapping).unwrap();
+    assert_eq!(lease.backing_version().unwrap().1, 2);
+    let mut hole = [0; 8];
+    lease.read(GuestVa(24), &mut hole).unwrap();
+    assert_eq!(hole, [0x55; 8]);
+}
+
+#[test]
+fn multibacking_busy_rolls_back_without_waiting_and_does_not_block_retirement() {
+    let m = Memory::with_backend(128, Backend::Model);
+    let mut bindings = Vec::new();
+    for i in 0..2 {
+        let id = m.allocate(64).unwrap();
+        let r = ByteRange::new(GuestVa(i * 128), 64).unwrap();
+        let mapping = m.map(r, id, 0, Protection::ReadWrite).unwrap();
+        bindings.push(Binding {
+            mapping,
+            range: r,
+            write: true,
+        });
+    }
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+    c.submit(&[bindings[1]], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    assert_eq!(
+        c.submit(&bindings, &[Operation::Transform { words: 0 }]),
+        Err(Error::Memory(nw_memory::Error::Busy))
+    );
+    assert_eq!(m.pending_operations(), Ok(1));
+    assert!(m.try_lease(bindings[0].mapping).is_ok());
+    c.driver.done = 1;
+    c.poll().unwrap();
+    c.submit(
+        &bindings,
+        &[
+            Operation::Transform { words: 0 },
+            Operation::Transform { words: 1 },
+        ],
+    )
+    .unwrap();
+    c.driver.done = 2;
+    c.poll().unwrap();
+    assert_eq!(m.pending_operations(), Ok(0));
+}
+
+#[test]
+fn bounded_growth_and_retirement_counts_at_three_sizes() {
+    for count in [4usize, 16, 64] {
+        let m = Memory::with_backend(count * 64, Backend::Model);
+        let mut bindings = Vec::new();
+        for i in 0..count {
+            let id = m.allocate(64).unwrap();
+            let r = ByteRange::new(GuestVa((i * 128) as u64), 64).unwrap();
+            let mapping = m.map(r, id, 0, Protection::ReadWrite).unwrap();
+            bindings.push(Binding {
+                mapping,
+                range: r,
+                write: true,
+            });
+        }
+        let mut c = Core::new(Fake::default(), m.clone(), count, count * 64 * 5).unwrap();
+        for b in &bindings {
+            c.submit(&[*b], &[Operation::Transform { words: 0 }])
+                .unwrap();
+        }
+        assert_eq!(c.stats.live_batches, count);
+        assert_eq!(c.stats.peak_bytes, count * 64 * 5);
+        assert_eq!(m.pending_operations(), Ok(count));
+        c.driver.done = count as u64;
+        c.poll().unwrap();
+        assert_eq!(c.driver.retired, count);
+        assert_eq!(c.stats.live_bytes, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+        eprintln!(
+            "growth batches={count} driver_prepares={} retired={} peak_logical_bytes={}",
+            c.driver.calls, c.driver.retired, c.stats.peak_bytes
+        );
+    }
+    for count in [16usize, 64, 256] {
+        let (m, b, _) = fixture(Backend::Model);
+        let ops = vec![Operation::Transform { words: 0 }; count];
+        let (p, _, _) = prepare(&m, &[b], &ops, 4096).unwrap();
+        let barriers: usize = p.barriers.iter().map(Vec::len).sum();
+        assert_eq!(barriers, count);
+        eprintln!(
+            "growth operations={count} dependencies={barriers} input_bytes={}",
+            p.inputs[0].len()
+        );
+    }
+}
+
+#[test]
+fn remap_rejects_old_generation_and_timeline_limit_cannot_wrap() {
+    let (m, b, _) = fixture(Backend::Model);
+    m.unmap(b.mapping).unwrap();
+    let id = m.allocate(1);
+    assert!(id.is_err());
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+    assert_eq!(
+        c.submit(&[b], &[Operation::Transform { words: 0 }]),
+        Err(Error::Memory(nw_memory::Error::StaleMapping))
+    );
+    c.stats.submitted = u64::MAX;
+    assert_eq!(
+        c.submit(&[b], &[Operation::Transform { words: 0 }]),
+        Err(Error::Capacity)
+    );
+    c.stats.submitted = 64;
+    c.stats.gpu_complete = 0;
+    assert_eq!(
+        c.submit(&[b], &[Operation::Transform { words: 0 }]),
+        Err(Error::Capacity)
+    );
+}
+
+#[test]
+fn dropped_scheduler_does_not_release_pending_mapping_leases() {
+    let (m, b, _) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+    c.submit(&[b], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    drop(c);
+    assert_eq!(m.pending_operations(), Ok(1));
+    assert_eq!(m.shutdown(), Err(nw_memory::Error::Busy));
 }

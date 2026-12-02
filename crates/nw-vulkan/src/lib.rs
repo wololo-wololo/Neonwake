@@ -43,6 +43,7 @@ pub enum Error {
     InvalidShader,
     /// No usable memory type has the required properties.
     NoMemoryType,
+    InvalidMemoryRange,
     Vulkan(vk::Result),
 }
 

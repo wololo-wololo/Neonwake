@@ -36,6 +36,7 @@ pub struct Buffer {
     pub handle: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: usize,
+    allocation_size: u64,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -108,6 +109,7 @@ pub struct Gpu {
     queue: vk::Queue,
     // Safety invariant: the memory properties of the device's physical device.
     memory: vk::PhysicalDeviceMemoryProperties,
+    atom_size: u64,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
     closed: bool,
@@ -190,6 +192,10 @@ impl Gpu {
                 .instance
                 .get_physical_device_memory_properties(physical)
         };
+        // SAFETY: physical belongs to this live context.
+        let atom_size = unsafe { context.instance.get_physical_device_properties(physical) }
+            .limits
+            .non_coherent_atom_size;
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
@@ -211,6 +217,7 @@ impl Gpu {
             device,
             queue,
             memory,
+            atom_size,
             in_flight: false,
             closed: false,
             context: ManuallyDrop::new(context),
@@ -271,6 +278,7 @@ impl Gpu {
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
+        crate::schedule_driver::checkpoint()?;
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
             .ok_or(Error::NoMemoryType)?;
         let info = vk::MemoryAllocateInfo::default()
@@ -323,6 +331,7 @@ impl Gpu {
             handle,
             memory,
             size,
+            allocation_size: needs.size,
         })
     }
 
@@ -420,13 +429,14 @@ impl Gpu {
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        crate::schedule_driver::checkpoint()?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
         // range inside the mapping. The whole allocation is mapped, and offset 0
         // with `WHOLE_SIZE` always meets the alignment rules. Flushing coherent
         // memory is allowed.
         unsafe {
             self.device
-                .flush_mapped_memory_ranges(&[whole_range(buffer)])
+                .flush_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
         }?;
         // SAFETY: `vkUnmapMemory` needs mapped memory. It was mapped above, and
         // `target` is not used again.
@@ -443,12 +453,13 @@ impl Gpu {
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
+        crate::schedule_driver::checkpoint()?;
         // SAFETY: as for the flush in `upload`, for
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
         unsafe {
             self.device
-                .invalidate_mapped_memory_ranges(&[whole_range(buffer)])
+                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
         }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
         // a target valid for writes of `buffer.size` bytes, with no overlap. `u8`
@@ -493,6 +504,18 @@ impl Gpu {
 }
 
 impl Gpu {
+    pub fn retained_objects(&self) -> usize {
+        self.batches.values().map(Vec::len).sum()
+    }
+    pub fn noncoherent_available(&self) -> bool {
+        self.memory.memory_types_as_slice().iter().any(|m| {
+            m.property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && !m
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        })
+    }
     pub fn checkpoint(&self) -> usize {
         self.objects.len()
     }
@@ -600,11 +623,14 @@ impl Gpu {
     }
 }
 
-fn whole_range(buffer: Buffer) -> vk::MappedMemoryRange<'static> {
-    vk::MappedMemoryRange::default()
+fn mapped_range(buffer: Buffer, atom: u64) -> Result<vk::MappedMemoryRange<'static>, Error> {
+    let (offset, size) =
+        crate::schedule::atom_range(0, buffer.size as u64, buffer.allocation_size, atom)
+            .map_err(|_| Error::InvalidMemoryRange)?;
+    Ok(vk::MappedMemoryRange::default()
         .memory(buffer.memory)
-        .offset(0)
-        .size(vk::WHOLE_SIZE)
+        .offset(offset)
+        .size(size))
 }
 
 #[cfg(test)]

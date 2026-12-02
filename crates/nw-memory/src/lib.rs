@@ -768,7 +768,7 @@ impl Memory {
             if e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8 {
                 return Err(Error::Permission);
             }
-            let start = e.offset as u64 + range.start.0 - mapping.range.start.0;
+            let start = e.offset as u64 + (range.start.0 - mapping.range.start.0);
             if let Some(id) = backing
                 && (id != e.backing.id || start < previous_end)
             {

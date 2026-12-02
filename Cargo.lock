@@ -73,6 +73,10 @@ dependencies = [
 [[package]]
 name = "nw-replay"
 version = "0.1.0"
+dependencies = [
+ "nw-memory",
+ "nw-vulkan",
+]
 
 [[package]]
 name = "nw-shader"

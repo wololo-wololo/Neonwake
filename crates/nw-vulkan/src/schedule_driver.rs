@@ -1,6 +1,6 @@
 //! Vulkan-only boundary for the safe scheduler. All child resources are retained
 //! by Gpu, including during partial construction and unknown completion.
-use crate::schedule::{Access, Driver, Error, Operation, Plan, SubmitError};
+use crate::schedule::{Access, Driver, Error, Operation, Plan, SubmitError, WordOp};
 use crate::{
     Context,
     gpu::{Buffer, Gpu, Object},
@@ -11,6 +11,28 @@ use vk::{
     AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
     PipelineStageFlags2 as Stage,
 };
+
+#[cfg(test)]
+thread_local! {
+    static FAULT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
+}
+/// Deterministic test-only resource failure; no environment-controlled behavior.
+pub(crate) fn checkpoint() -> Result<(), crate::Error> {
+    #[cfg(test)]
+    {
+        FAULT.with(|f| {
+            let (at, count) = f.get();
+            f.set((at, count + 1));
+            if at != 0 && at == count + 1 {
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    #[cfg(not(test))]
+    Ok(())
+}
 
 pub(crate) struct Vulkan {
     gpu: Gpu,
@@ -26,6 +48,12 @@ pub(crate) struct Batch {
 }
 
 impl Vulkan {
+    pub fn retained_objects(&self) -> usize {
+        self.gpu.retained_objects()
+    }
+    pub fn noncoherent_available(&self) -> bool {
+        self.gpu.noncoherent_available()
+    }
     pub fn messages(&self) -> Vec<String> {
         self.messages.snapshot()
     }
@@ -107,13 +135,44 @@ impl Vulkan {
                 unsafe { self.gpu.barrier(cmd, scope(d.before), scope(d.after)) };
             }
             match op {
+                Operation::Fill { target, value } => {
+                    let t = plan.slices[target];
+                    // SAFETY: checked nonempty four-byte aligned range in an
+                    // owned TRANSFER_DST buffer; hazard scopes precede this.
+                    unsafe {
+                        self.gpu.device().cmd_fill_buffer(
+                            cmd,
+                            buffers[t.group].handle,
+                            t.offset as u64,
+                            t.len as u64,
+                            value,
+                        )
+                    };
+                }
+                Operation::Word { words, op } => {
+                    let s = plan.slices[words];
+                    let (kind, operand) = match op {
+                        WordOp::Add(v) => (1, v),
+                        WordOp::Xor(v) => (2, v),
+                        WordOp::Mul(v) => (3, v),
+                    };
+                    compute(
+                        &mut self.gpu,
+                        cmd,
+                        &[buffers[s.group]],
+                        &[s.offset as u32 / 4, s.len as u32 / 4, kind, operand],
+                        None,
+                        s.len.div_ceil(256) as u32,
+                        false,
+                    )?;
+                }
                 Operation::Transform { words } => {
                     let s = plan.slices[words];
                     compute(
                         &mut self.gpu,
                         cmd,
                         &[buffers[s.group]],
-                        &[s.offset as u32 / 4, s.len as u32 / 4],
+                        &[s.offset as u32 / 4, s.len as u32 / 4, 0, 0],
                         None,
                         s.len.div_ceil(256) as u32,
                         false,
@@ -170,7 +229,7 @@ impl Vulkan {
                         &mut self.gpu,
                         cmd,
                         &[buffers[s.group]],
-                        &[s.offset as u32 / 4, s.len as u32 / 4],
+                        &[s.offset as u32 / 4, s.len as u32 / 4, 0, 0],
                         Some(args),
                         0,
                         false,
@@ -335,6 +394,7 @@ impl Driver for Vulkan {
 
 fn scope(access: Access) -> (Stage, Flags) {
     match access {
+        Access::FillWrite => (Stage::CLEAR, Flags::TRANSFER_WRITE),
         Access::CopyRead => (Stage::COPY, Flags::TRANSFER_READ),
         Access::CopyWrite | Access::ImageCopyWrite => (Stage::COPY, Flags::TRANSFER_WRITE),
         Access::ComputeReadWrite => (
@@ -402,6 +462,7 @@ fn compute(
         .map_err(crate::Error::from)?;
     // SAFETY: new uniquely owned child.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    checkpoint()?;
     let layouts = [set_layout];
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -414,6 +475,7 @@ fn compute(
         unsafe { gpu.device().create_pipeline_layout(&info, None) }.map_err(crate::Error::from)?;
     // SAFETY: new child, all parents are owned.
     unsafe { gpu.own(Object::PipelineLayout(layout)) };
+    checkpoint()?;
     let sizes = [vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(buffers.len() as u32)];
@@ -425,6 +487,7 @@ fn compute(
         unsafe { gpu.device().create_descriptor_pool(&info, None) }.map_err(crate::Error::from)?;
     // SAFETY: new uniquely owned child.
     unsafe { gpu.own(Object::DescriptorPool(pool)) };
+    checkpoint()?;
     let info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
         .set_layouts(&layouts);
@@ -453,6 +516,7 @@ fn compute(
     // SAFETY: new unused descriptors, valid owned bound storage buffers, offset
     // zero and <=8MiB ranges within mandatory storage-buffer limits.
     unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+    checkpoint()?;
     // SAFETY: authored SPIR-V built for Vulkan 1.3 with basic Shader capability;
     // the two known layouts and push ranges above match the chosen shader.
     let shader = unsafe {
@@ -480,6 +544,7 @@ fn compute(
     })?;
     // SAFETY: new pipeline with owned parents.
     unsafe { gpu.own(Object::Pipeline(pipeline)) };
+    checkpoint()?;
     let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
     // SAFETY: command is recording outside rendering; all bound objects match.
     // Authored shader checks the element count. Direct counts <=32768; indirect
@@ -506,4 +571,84 @@ fn compute(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn invalidate_failure_after_gpu_completion_closes_memory_and_retires() {
+        use crate::schedule::{Binding, Core};
+        use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+        let m = Memory::new(64);
+        let b = m.allocate(64).unwrap();
+        let r = ByteRange::new(GuestVa(0), 64).unwrap();
+        let mapping = m.map(r, b, 0, Protection::ReadWrite).unwrap();
+        let mut core = Core::new(Vulkan::new(0).unwrap(), m.clone(), 2, 4096).unwrap();
+        FAULT.set((0, 0));
+        core.submit(
+            &[Binding {
+                mapping,
+                range: r,
+                write: true,
+            }],
+            &[Operation::Transform { words: 0 }],
+        )
+        .unwrap();
+        FAULT.set((1, 0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Err(e) = core.poll() {
+                assert_eq!(
+                    e,
+                    Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        FAULT.set((0, 0));
+        assert_eq!(m.pending_operations(), Ok(0));
+        assert!(matches!(
+            m.try_lease_read(mapping),
+            Err(nw_memory::Error::Shutdown)
+        ));
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn every_prepare_failure_destroys_partial_resources_before_success() {
+        use crate::schedule::{Dependency, Slice};
+        let plan = Plan {
+            inputs: vec![vec![0; 64]],
+            slices: vec![Slice {
+                group: 0,
+                offset: 0,
+                len: 64,
+                write: true,
+            }],
+            operations: vec![Operation::Transform { words: 0 }],
+            barriers: vec![vec![Dependency {
+                group: 0,
+                before: Access::CopyWrite,
+                after: Access::ComputeReadWrite,
+            }]],
+        };
+        let mut driver = Vulkan::new(0).unwrap();
+        FAULT.set((0, 0));
+        let batch = driver.prepare(&plan).unwrap();
+        let count = FAULT.get().1;
+        driver.retire(batch).unwrap();
+        assert!(count >= 9);
+        for at in 1..=count {
+            FAULT.set((at, 0));
+            assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
+            FAULT.set((0, 0));
+            assert_eq!(driver.retained_objects(), 0, "checkpoint {at}");
+            assert!(driver.messages().is_empty(), "{:?}", driver.messages());
+        }
+        driver.finish().unwrap();
+        eprintln!("actual Vulkan preparation failure checkpoints={count}");
+    }
 }

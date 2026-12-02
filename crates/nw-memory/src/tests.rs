@@ -8,6 +8,19 @@ fn range() -> ByteRange {
 }
 
 #[test]
+fn publication_near_address_limit_uses_relative_offset_without_overflow() {
+    let m = Memory::with_backend(32, Backend::Model);
+    let id = m.allocate(32).unwrap();
+    let r = ByteRange::new(GuestVa(u64::MAX - 8), 8).unwrap();
+    let map = m.map(r, id, 16, Protection::ReadWrite).unwrap();
+    let mut done = m.begin_publication(map, r, 0).unwrap().submit().unwrap();
+    done.publish(&[3; 8]).unwrap();
+    let mut out = [0; 8];
+    m.read_exact(r.start(), &mut out).unwrap();
+    assert_eq!(out, [3; 8]);
+}
+
+#[test]
 fn ranged_publication_preserves_holes_and_excludes_all_aliases() {
     for backend in [Backend::Model, Backend::Host] {
         let m = Memory::with_backend(32, backend);

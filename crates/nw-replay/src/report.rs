@@ -52,6 +52,8 @@ impl Output {
 /// The default report is untested, so nothing passes by omission.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// None preserves the CPU interpreter's existing report format.
+    pub gpu: Option<GpuEvidence>,
     pub verdict: Verdict,
     pub completeness: Completeness,
     /// `None` when the input could not be read or parsed.
@@ -66,6 +68,38 @@ pub struct Report {
     pub outputs: Vec<Output>,
     pub diagnostics: Vec<Diagnostic>,
     pub suppressed: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct GpuEvidence {
+    pub profile: Option<nw_vulkan::Profile>,
+    pub stats: nw_vulkan::schedule::Stats,
+    pub error: Option<nw_vulkan::schedule::Error>,
+    /// Canonical versions observed after each completed/failed fixture submission.
+    pub generations: Vec<Vec<u64>>,
+}
+impl GpuEvidence {
+    fn to_json(&self) -> String {
+        let profile = optional(self.profile.as_ref(), |p| {
+            format!(
+                r#"{{"vendor":{},"device":{},"driver":{},"api":[{},{},{}]}}"#,
+                p.vendor, p.device, p.driver, p.api[0], p.api[1], p.api[2]
+            )
+        });
+        let s = self.stats;
+        format!(
+            r#"{{"profile":{profile},"submitted":{},"uncertain_submissions":{},"gpu_complete":{},"cpu_visible":{},"live_batches":{},"logical_live_bytes":{},"logical_peak_bytes":{},"error":{},"submission_generations":{}}}"#,
+            s.submitted,
+            s.uncertain_submissions,
+            s.gpu_complete,
+            s.published,
+            s.live_batches,
+            s.live_bytes,
+            s.peak_bytes,
+            optional(self.error, |e| quote(&format!("{e:?}"))),
+            list(&self.generations, |g| list(g, |n| n.to_string()))
+        )
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -150,9 +184,23 @@ impl Report {
             ("toolchain", quote(env!("NW_TOOLCHAIN"))),
             // The only interpreter runs on the CPU and keeps no cache between
             // runs. NW-19 must report real values once a GPU is involved.
-            ("executor", quote("synthetic-cpu")),
-            ("gpu", "null".to_owned()),
-            ("cache", quote("cold")),
+            (
+                "executor",
+                quote(if self.gpu.is_some() {
+                    "synthetic-vulkan"
+                } else {
+                    "synthetic-cpu"
+                }),
+            ),
+            ("gpu", optional(self.gpu.as_ref(), GpuEvidence::to_json)),
+            (
+                "cache",
+                quote(if self.gpu.is_some() {
+                    "no-application-cache;driver-unmeasured"
+                } else {
+                    "cold"
+                }),
+            ),
             (
                 "rt_paths",
                 r#"{"recognized":0,"hardware":0,"software":0,"rejected":0}"#.to_owned(),

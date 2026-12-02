@@ -35,7 +35,11 @@ impl From<nw_memory::Error> for Error {
 }
 impl From<crate::Error> for Error {
     fn from(value: crate::Error) -> Self {
-        Self::Vulkan(value)
+        if value == crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) {
+            Self::DeviceLost
+        } else {
+            Self::Vulkan(value)
+        }
     }
 }
 
@@ -51,6 +55,14 @@ pub struct Binding {
 /// not accepted by this API. Every index names a binding in the same submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Fill {
+        target: usize,
+        value: u32,
+    },
+    Word {
+        words: usize,
+        op: WordOp,
+    },
     Transform {
         words: usize,
     },
@@ -70,7 +82,15 @@ pub enum Operation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordOp {
+    Add(u32),
+    Xor(u32),
+    Mul(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
+    FillWrite,
     CopyRead,
     CopyWrite,
     ComputeReadWrite,
@@ -82,7 +102,7 @@ impl Access {
     fn writes(self) -> bool {
         matches!(
             self,
-            Self::CopyWrite | Self::ComputeReadWrite | Self::ImageCopyWrite
+            Self::FillWrite | Self::CopyWrite | Self::ComputeReadWrite | Self::ImageCopyWrite
         )
     }
 }
@@ -119,6 +139,7 @@ struct Ownership {
 }
 struct Submitted {
     completions: Vec<Completion>,
+    settled: usize,
     parts: Vec<Vec<Part>>,
     _leases: Vec<CpuLease>,
 }
@@ -139,6 +160,7 @@ impl Ownership {
         }
         Ok(Submitted {
             completions,
+            settled: 0,
             parts: self.parts,
             _leases: self._leases,
         })
@@ -146,8 +168,9 @@ impl Ownership {
 }
 impl Submitted {
     fn cancel(&mut self) -> Result<(), Error> {
-        for c in &mut self.completions {
+        for c in &mut self.completions[self.settled..] {
             c.confirm_cancelled()?;
+            self.settled += 1;
         }
         Ok(())
     }
@@ -164,12 +187,18 @@ impl Submitted {
                 }
             }
         }
-        for (c, parts) in self.completions.iter_mut().zip(&self.parts) {
+        for (c, parts) in self
+            .completions
+            .iter_mut()
+            .zip(&self.parts)
+            .skip(self.settled)
+        {
             let slices: Vec<_> = parts
                 .iter()
                 .map(|p| &bytes[p.group][p.offset..p.offset + p.len])
                 .collect();
             c.publish_ranges(&slices)?;
+            self.settled += 1;
         }
         Ok(())
     }
@@ -177,6 +206,8 @@ impl Submitted {
 
 fn accesses(op: Operation) -> Vec<(usize, Access)> {
     match op {
+        Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
+        Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
         Operation::Transform { words } => vec![(words, Access::ComputeReadWrite)],
         Operation::Copy { source, target } => {
             vec![(source, Access::CopyRead), (target, Access::CopyWrite)]
@@ -339,6 +370,9 @@ fn prepare(
             }
             let b = bindings[*i];
             let offset = offset - start;
+            if offset % 4 != 0 {
+                return Err(Error::Unsupported);
+            }
             let len = b.range.len() as usize;
             lease.read(b.range.start(), &mut input[offset..offset + len])?;
             plan.slices[*i] = Slice {
@@ -372,6 +406,12 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
     for &op in &plan.operations {
         let slice = |i| plan.slices.get(i).copied().ok_or(Error::Invalid);
         match op {
+            Operation::Fill { target, .. } => {
+                slice(target)?;
+            }
+            Operation::Word { words, .. } => {
+                slice(words)?;
+            }
             Operation::Transform { words } => {
                 slice(words)?;
             }
@@ -439,6 +479,7 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub submitted: u64,
+    pub uncertain_submissions: u64,
     pub gpu_complete: u64,
     pub published: u64,
     pub live_batches: usize,
@@ -468,6 +509,21 @@ impl<D: Driver> Core<D> {
         self.failure = Some(error);
         self.closing = true;
         let _ = self.memory.shutdown();
+        // Completed work may be retired even when its output is invalid. Close
+        // guest memory first, so cancellation cannot expose stale RAM as valid.
+        // Later/unknown device uses remain quarantined, never force-completed.
+        while self
+            .pending
+            .front()
+            .is_some_and(|p| p.value <= self.stats.gpu_complete)
+        {
+            if let Some(mut p) = self.pending.pop_front() {
+                let _ = p.ownership.cancel();
+                let _ = self.driver.retire(p.batch);
+                self.stats.live_bytes -= p.bytes;
+            }
+        }
+        self.stats.live_batches = self.pending.len();
         error
     }
     pub fn new(driver: D, memory: Memory, capacity: usize, budget: usize) -> Result<Self, Error> {
@@ -528,7 +584,13 @@ impl<D: Driver> Core<D> {
         if bytes > self.budget.saturating_sub(self.stats.live_bytes) {
             return Err(Error::Capacity);
         }
-        let mut batch = self.driver.prepare(&plan)?;
+        let mut batch = match self.driver.prepare(&plan) {
+            Ok(batch) => batch,
+            Err(e @ (Error::DeviceLost | Error::Vulkan(crate::Error::Validation))) => {
+                return Err(self.fail(e));
+            }
+            Err(e) => return Err(e),
+        };
         let mut ownership = match ownership.submit() {
             Ok(o) => o,
             Err(e) => {
@@ -548,7 +610,11 @@ impl<D: Driver> Core<D> {
             }
             Ok(()) => {}
         }
-        self.stats.submitted = value;
+        if self.failure.is_none() {
+            self.stats.submitted = value;
+        } else {
+            self.stats.uncertain_submissions += 1;
+        }
         self.stats.live_bytes += bytes;
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.live_bytes);
         self.pending.push_back(Pending {
@@ -664,6 +730,13 @@ pub struct Scheduler {
     core: Core<crate::schedule_driver::Vulkan>,
 }
 impl Scheduler {
+    /// Batched Vulkan objects, excluding the persistent device/pool/timeline.
+    pub fn retained_device_objects(&self) -> usize {
+        self.core.driver.retained_objects()
+    }
+    pub fn noncoherent_host_memory_available(&self) -> bool {
+        self.core.driver.noncoherent_available()
+    }
     pub fn validation_messages(&self) -> Vec<String> {
         self.core.driver.messages()
     }

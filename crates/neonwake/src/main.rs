@@ -30,6 +30,20 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
     }
 }
 
+fn run_gpu_replay(path: &OsStr, device: usize) -> ExitCode {
+    let report = match read_input(path, MAX_FILE_BYTES).map(|input| Fixture::parse(&input)) {
+        Ok(Ok(fixture)) => nw_replay::replay_gpu(fixture, device),
+        Ok(Err(diagnostic)) => Report::rejected(diagnostic),
+        Err(_) => Report::unavailable(),
+    };
+    println!("{}", report.to_json());
+    match report.verdict {
+        Verdict::Pass => ExitCode::SUCCESS,
+        Verdict::Fail => ExitCode::from(1),
+        Verdict::Untested => ExitCode::from(3),
+    }
+}
+
 fn details_json(details: &Details) -> String {
     let features = list(&details.features, |(name, supported)| {
         format!(r#"{{"name":{},"supported":{supported}}}"#, quote(name))
@@ -224,13 +238,14 @@ fn main() -> ExitCode {
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
+             neonwake replay-gpu <fixture> --device <index>\n       \
              neonwake vulkan-info | vulkan-check\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
-            "Stage: Rust bootstrap\nSynthetic replay: implemented (CPU only)\nGuest execution: not implemented\nGraphics: Vulkan device discovery and host-authored offscreen checks only\nTarget-title compatibility: unverified"
+            "Stage: Rust bootstrap\nSynthetic replay: CPU oracle and bounded canonical-memory Vulkan execution\nGuest execution: not implemented\nGraphics: Vulkan scheduling and host-authored offscreen checks\nTarget-title compatibility: unverified"
         ),
         ["inspect-shader", _] => return run_tool(inspect(&args[1], true)),
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
@@ -238,6 +253,12 @@ fn main() -> ExitCode {
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(),
         ["replay", _] => return run_replay(&args[1], None),
+        ["replay-gpu", _, "--device", index] => {
+            return match index.parse::<usize>() {
+                Ok(index) => run_gpu_replay(&args[1], index),
+                Err(_) => unsupported_command(),
+            };
+        }
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {
                 Some(injection) => run_replay(&args[1], Some(injection)),
