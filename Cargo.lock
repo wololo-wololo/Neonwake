@@ -64,6 +64,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-loader"
+version = "0.1.0"
+dependencies = [
+ "nw-memory",
+]
+
+[[package]]
 name = "nw-memory"
 version = "0.1.0"
 dependencies = [

@@ -4,6 +4,7 @@ members = [
     "crates/nw-gpu",
     "crates/nw-host",
     "crates/nw-kernel",
+    "crates/nw-loader",
     "crates/nw-memory",
     "crates/nw-replay",
     "crates/nw-shader",
