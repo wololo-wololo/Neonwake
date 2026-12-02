@@ -2,12 +2,13 @@
 //! Model evidence only: no native access, no GPU. See EXECUTION_COORDINATOR.md.
 use nw_exec::Error;
 use nw_exec::coordinator::{
-    AddressMode, Coordinator, MAX_PARTICIPANTS, MemoryPort, ModelPort, Operation, PortKind,
-    QuiescedEpoch, Request,
+    AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, MemoryPort, ModelPort, Operation,
+    PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken,
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Barrier, mpsc};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DATA: GuestVa = GuestVa(0x10000);
@@ -37,6 +38,25 @@ fn start(memory: &Memory) -> Arc<Coordinator<ModelPort>> {
 }
 fn u64_at(bytes: [u8; 8]) -> u64 {
     u64::from_le_bytes(bytes)
+}
+/// The guest stack pointer used by calls that pass no stack arguments.
+const STACK: GuestVa = GuestVa(DATA.0 + 0x800);
+fn request(import: u32, args: [u64; 6]) -> Request {
+    Request {
+        import: ImportId(import),
+        args,
+        rsp: STACK,
+    }
+}
+/// A guest return value in RAX, with RDX zero.
+fn value(rax: u64) -> Reply {
+    Reply::Return { rax, rdx: 0 }
+}
+/// A guest error code the test services choose: an ordinary return value.
+const EFAULT: u64 = -14i64 as u64;
+fn seal_now(coordinator: &Coordinator<ModelPort>) -> Sealed {
+    let quiesced = coordinator.quiesce(LONG).unwrap();
+    coordinator.seal(quiesced).map_err(|e| e.1).unwrap()
 }
 
 #[test]
@@ -277,9 +297,7 @@ fn import_is_a_phase_transfer_with_a_blocking_wait_outside_access() {
     // During the CPU epoch ordinary checked writers cannot touch guest memory.
     assert_eq!(memory.write_exact(DATA, &[0]), Err(MemoryError::Busy));
     let worker = thread::spawn(move || {
-        let result = guest.call(Request {
-            args: [1, DATA.0, 0, 0, 0, 0],
-        });
+        let result = guest.call(request(1, [1, DATA.0, 0, 0, 0, 0]));
         let mut out = [0; 8];
         guest.read(DATA, &mut out).unwrap();
         guest.exit();
@@ -313,14 +331,14 @@ fn import_is_a_phase_transfer_with_a_blocking_wait_outside_access() {
             Ok(value)
         })
         .unwrap();
-    coordinator.respond(&mut sealed, id, Ok(result)).unwrap();
+    coordinator.respond(&mut sealed, id, value(result)).unwrap();
     assert_eq!(
-        coordinator.respond(&mut sealed, id, Ok(0)),
+        coordinator.respond(&mut sealed, id, value(0)),
         Err(Error::OutOfOrder),
         "a request is answered once"
     );
     coordinator.resume(sealed).map_err(|e| e.1).unwrap();
-    assert_eq!(worker.join().unwrap(), (Ok(42), 42));
+    assert_eq!(worker.join().unwrap(), (Ok(value(42)), 42));
 }
 
 #[test]
@@ -329,9 +347,7 @@ fn cancelled_service_writes_nothing_and_never_readmits() {
     let coordinator = start(&memory);
     let mut guest = coordinator.enter().unwrap();
     let worker = thread::spawn(move || {
-        let result = guest.call(Request {
-            args: [6, 0, 0, 0, 0, 0],
-        });
+        let result = guest.call(request(6, [6, 0, 0, 0, 0, 0]));
         guest.exit();
         result
     });
@@ -361,9 +377,7 @@ fn cancelled_service_writes_nothing_and_never_readmits() {
     assert_eq!((last.operation, last.result), (Operation::Release, Ok(())));
     // The participant was woken by cancellation, not by a response.
     assert_eq!(worker.join().unwrap(), Err(Error::Cancelled));
-    coordinator
-        .respond(&mut sealed, id, Err(Error::Cancelled))
-        .unwrap();
+    coordinator.respond(&mut sealed, id, value(0)).unwrap();
     let (sealed, error) = coordinator.resume(sealed).unwrap_err();
     assert_eq!(error, Error::Cancelled);
     coordinator.close(sealed).map_err(|e| e.1).unwrap();
@@ -474,7 +488,7 @@ fn a_pending_import_closes_admission_before_quiescence() {
     let coordinator = start(&memory);
     let mut guest = coordinator.enter().unwrap();
     let worker = thread::spawn(move || {
-        let result = guest.call(Request { args: [0; 6] });
+        let result = guest.call(request(0, [0; 6]));
         guest.exit();
         result
     });
@@ -485,9 +499,9 @@ fn a_pending_import_closes_admission_before_quiescence() {
         .map_err(|e| e.1)
         .unwrap();
     let (id, _) = sealed.requests().next().unwrap();
-    coordinator.respond(&mut sealed, id, Ok(5)).unwrap();
+    coordinator.respond(&mut sealed, id, value(5)).unwrap();
     coordinator.resume(sealed).map_err(|e| e.1).unwrap();
-    assert_eq!(worker.join().unwrap(), Ok(5));
+    assert_eq!(worker.join().unwrap(), Ok(value(5)));
 }
 
 #[test]
@@ -554,6 +568,9 @@ impl MemoryPort for PanickingPort {
     fn write(&mut self, _: u64, _: GuestVa, _: &[u8]) -> Result<(), Error> {
         panic!("provider bug")
     }
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        self.0.check(epoch, address, len, write)
+    }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         self.0.seal_cpu_epoch(quiesced)
     }
@@ -579,7 +596,7 @@ fn a_panic_under_the_lock_ends_the_session_and_wakes_parked_participants() {
     let mut parked = coordinator.enter().unwrap();
     let mut faulty = coordinator.enter().unwrap();
     let waiter = thread::spawn(move || {
-        let result = parked.call(Request { args: [0; 6] });
+        let result = parked.call(request(0, [0; 6]));
         parked.exit();
         result
     });
@@ -588,5 +605,459 @@ fn a_panic_under_the_lock_ends_the_session_and_wakes_parked_participants() {
     assert!(crash.join().is_err());
     assert_eq!(waiter.join().unwrap(), Err(Error::Closed));
     assert_eq!(coordinator.failure(), Some(Error::Host));
+    assert_eq!(coordinator.quiesce(LONG).err(), Some(Error::Closed));
+}
+
+#[test]
+fn import_id_and_rsp_reach_the_service_and_stack_arguments_are_checked() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let rsp = GuestVa(DATA.0 + 0x100);
+    // At the call, the seventh integer argument is at rsp + 8.
+    guest
+        .write(GuestVa(rsp.0 + 8), &700u64.to_le_bytes())
+        .unwrap();
+    let worker = thread::spawn(move || {
+        let result = guest.call(Request {
+            import: ImportId(7),
+            args: [1, 2, 3, 4, 5, 6],
+            rsp,
+        });
+        guest.exit();
+        result
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(&coordinator);
+    let (id, call) = sealed.requests().next().unwrap();
+    assert_eq!((call.import, call.rsp), (ImportId(7), rsp));
+    let seventh = coordinator
+        .service(&mut sealed, |access| {
+            let mut out = [0; 8];
+            access.read(GuestVa(call.rsp.0 + 8), &mut out)?;
+            Ok(u64_at(out))
+        })
+        .unwrap();
+    // A stack argument outside guest memory is a checked error, not a read.
+    let outside = coordinator.service(&mut sealed, |access| {
+        access.read(GuestVa(CODE.0 + 4096 - 4), &mut [0; 8])
+    });
+    assert_eq!(outside, Err(Error::Memory(MemoryError::OutOfBounds)));
+    let sum = call.args.iter().sum::<u64>() + seventh;
+    coordinator.respond(&mut sealed, id, value(sum)).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(value(721)));
+}
+
+#[test]
+fn a_guest_error_is_a_return_value_and_a_host_failure_aborts() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let first = guest.call(request(1, [0; 6]));
+        // The guest goes on after a guest error code.
+        let write = guest.write(DATA, &3u64.to_le_bytes());
+        let second = guest.call(request(2, [0; 6]));
+        guest.exit();
+        (first, write, second)
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(&coordinator);
+    let (id, _) = sealed.requests().next().unwrap();
+    let einval = Reply::Return {
+        rax: -22i64 as u64,
+        rdx: 0,
+    };
+    coordinator.respond(&mut sealed, id, einval).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let sealed = seal_now(&coordinator);
+    assert_eq!(coordinator.failure(), None);
+    assert_eq!(sealed.requests().next().unwrap().1.import, ImportId(2));
+    // A host failure never reaches the guest as a reply: it aborts.
+    let other = start(&self::memory());
+    let (sealed, error) = other.abort(sealed, Error::Host).unwrap_err();
+    assert_eq!(
+        error,
+        Error::StaleCapability,
+        "a rejected seal is handed back"
+    );
+    coordinator
+        .abort(sealed, Error::Host)
+        .map_err(|e| e.1)
+        .unwrap();
+    assert_eq!(coordinator.failure(), Some(Error::Host));
+    let (first, write, second) = worker.join().unwrap();
+    assert_eq!(first, Ok(einval));
+    assert_eq!(write, Ok(()));
+    assert_eq!(second, Err(Error::Closed));
+    assert_eq!(coordinator.quiesce(LONG).err(), Some(Error::Closed));
+    let sealed = seal_now(&other);
+    other.close(sealed).map_err(|e| e.1).unwrap();
+}
+
+#[test]
+fn a_panicking_service_ends_the_session() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let result = guest.call(request(1, [0; 6]));
+        guest.exit();
+        result
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(&coordinator);
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        coordinator.service(&mut sealed, |_| -> Result<(), Error> { panic!("host bug") })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(coordinator.failure(), Some(Error::ImportPanic));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+    let (_, error) = coordinator.close(sealed).unwrap_err();
+    assert_eq!(error, Error::Closed);
+}
+
+/// Admits one participant that calls `import` and is answered with a block.
+/// Returns in the CPU phase, with the participant blocked.
+fn block_one(
+    coordinator: &Coordinator<ModelPort>,
+    import: u32,
+) -> (WaitToken, JoinHandle<Result<Reply, Error>>) {
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let result = guest.call(request(import, [0; 6]));
+        guest.exit();
+        result
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(coordinator);
+    let (id, _) = sealed.requests().next().unwrap();
+    let token = coordinator.block(&mut sealed, id).unwrap();
+    assert_eq!(token.participant(), id);
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    (token, worker)
+}
+
+#[test]
+fn a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let out = GuestVa(DATA.0 + 0x200);
+    let mut waiter = coordinator.enter().unwrap();
+    let mut writer = coordinator.enter().unwrap();
+    let writer_id = writer.id();
+    let waiting = thread::spawn(move || {
+        let result = waiter.call(request(1, [out.0, 0, 0, 0, 0, 0]));
+        let mut bytes = [0; 8];
+        let read = waiter.read(out, &mut bytes).map(|()| u64_at(bytes));
+        waiter.exit();
+        (result, read)
+    });
+    let (progress, written) = mpsc::sync_channel(1);
+    let writing = thread::spawn(move || {
+        let mut counter = 0u64;
+        loop {
+            counter += 1;
+            let step = writer.write(DATA, &counter.to_le_bytes());
+            if let Err(error) = step.and_then(|()| writer.safepoint()) {
+                writer.exit();
+                return error;
+            }
+            let _ = progress.try_send(counter);
+        }
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(&coordinator);
+    let requests: Vec<_> = sealed.requests().collect();
+    assert_eq!(requests.len(), 1);
+    let (id, call) = requests[0];
+    let token = coordinator.block(&mut sealed, id).unwrap();
+    // A request is answered once, by `block` or `respond`.
+    assert_eq!(
+        coordinator.block(&mut sealed, id).err(),
+        Some(Error::OutOfOrder)
+    );
+    assert_eq!(
+        coordinator.respond(&mut sealed, id, value(0)),
+        Err(Error::OutOfOrder)
+    );
+    // Completing in the epoch that blocked is out of order: no wait yet.
+    let (token, error) = coordinator
+        .complete(&mut sealed, token, value(0))
+        .unwrap_err();
+    assert_eq!(error, Error::OutOfOrder);
+    while written.try_recv().is_ok() {}
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    // The writer runs while the waiter is blocked, across epochs that do not
+    // complete the wait: the waiter stays blocked through their resumes.
+    written.recv_timeout(LONG).unwrap();
+    for _ in 0..2 {
+        let sealed = seal_now(&coordinator);
+        while written.try_recv().is_ok() {}
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        written.recv_timeout(LONG).unwrap();
+    }
+    // Quiescence waits for the writer only.
+    let quiesced = coordinator.quiesce(LONG).unwrap();
+    assert_eq!(quiesced.roster(), 1 << writer_id.index());
+    assert!(quiesced.requests().is_empty());
+    let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    // Revalidate under this epoch's access and copy the result out.
+    let latest = coordinator
+        .service(&mut sealed, |access| {
+            let destination = GuestVa(call.args[0]);
+            access.check(destination, 8, true)?;
+            let mut bytes = [0; 8];
+            access.read(DATA, &mut bytes)?;
+            let latest = u64_at(bytes);
+            access.write(destination, &(latest + 1000).to_le_bytes())?;
+            Ok(latest)
+        })
+        .unwrap();
+    assert!(latest >= 1);
+    coordinator
+        .complete(&mut sealed, token, value(latest))
+        .unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let (result, read) = waiting.join().unwrap();
+    assert_eq!(result, Ok(value(latest)));
+    assert_eq!(read, Ok(latest + 1000));
+    coordinator.cancel();
+    assert_eq!(writing.join().unwrap(), Error::Cancelled);
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+}
+
+#[test]
+fn stale_and_early_completions_reject_and_hand_the_token_back() {
+    let first = start(&memory());
+    let second = start(&memory());
+    // The same slot in both coordinators: only the identity differs.
+    let (a, a_worker) = block_one(&first, 1);
+    let (b, b_worker) = block_one(&second, 2);
+    let mut a_sealed = seal_now(&first);
+    let mut b_sealed = seal_now(&second);
+    let (b, error) = first.complete(&mut a_sealed, b, value(1)).unwrap_err();
+    assert_eq!(error, Error::StaleCapability);
+    let (a, error) = second.complete(&mut a_sealed, a, value(1)).unwrap_err();
+    assert_eq!(
+        error,
+        Error::StaleCapability,
+        "sealed epoch of another coordinator"
+    );
+    let (a, error) = first.complete(&mut b_sealed, a, value(1)).unwrap_err();
+    assert_eq!(error, Error::StaleCapability, "own token, another's seal");
+    // The rejected tokens still complete their own waits.
+    first.complete(&mut a_sealed, a, value(10)).unwrap();
+    second.complete(&mut b_sealed, b, value(20)).unwrap();
+    first.resume(a_sealed).map_err(|e| e.1).unwrap();
+    second.resume(b_sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(a_worker.join().unwrap(), Ok(value(10)));
+    assert_eq!(b_worker.join().unwrap(), Ok(value(20)));
+    for coordinator in [first, second] {
+        let sealed = seal_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    }
+}
+
+#[test]
+fn cancel_wakes_a_blocked_waiter_and_rejects_its_token() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let (token, worker) = block_one(&coordinator, 1);
+    coordinator.cancel();
+    assert_eq!(worker.join().unwrap(), Err(Error::Cancelled));
+    let mut sealed = seal_now(&coordinator);
+    let (_, error) = coordinator
+        .complete(&mut sealed, token, value(1))
+        .unwrap_err();
+    assert_eq!(error, Error::Cancelled);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+}
+
+#[test]
+fn a_completed_wait_rejoins_only_at_resume_and_close_wakes_it() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let (token, worker) = block_one(&coordinator, 1);
+    let mut sealed = seal_now(&coordinator);
+    coordinator.complete(&mut sealed, token, value(1)).unwrap();
+    // Closing instead of resuming never runs the completed participant.
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+}
+
+#[test]
+fn one_eight_and_sixty_four_blocked_waiters() {
+    for count in [1, 8, MAX_PARTICIPANTS] {
+        let memory = memory();
+        let coordinator = start(&memory);
+        // Admit all before any calls: a pending call closes admission.
+        let guests: Vec<_> = (0..count).map(|_| coordinator.enter().unwrap()).collect();
+        if count == MAX_PARTICIPANTS {
+            assert_eq!(coordinator.enter().err(), Some(Error::Limit));
+        }
+        let workers: Vec<_> = (0..count as u64)
+            .zip(guests)
+            .map(|(index, mut guest)| {
+                thread::spawn(move || {
+                    let result = guest.call(request(1, [index, 0, 0, 0, 0, 0]));
+                    guest.exit();
+                    (index, result)
+                })
+            })
+            .collect();
+        assert!(coordinator.wait_for_request(LONG).unwrap());
+        let mut sealed = seal_now(&coordinator);
+        let calls: Vec<_> = sealed.requests().collect();
+        assert_eq!(calls.len(), count);
+        let tokens: Vec<_> = calls
+            .iter()
+            .map(|&(id, call)| (coordinator.block(&mut sealed, id).unwrap(), call.args[0]))
+            .collect();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        // Every participant is blocked: quiescence has nobody to wait for.
+        let quiesced = coordinator.quiesce(Duration::ZERO).unwrap();
+        assert_eq!((quiesced.roster(), quiesced.requests().len()), (0, 0));
+        let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        for (token, index) in tokens {
+            coordinator
+                .complete(&mut sealed, token, value(index * 2 + 1))
+                .unwrap();
+        }
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        for worker in workers {
+            let (index, result) = worker.join().unwrap();
+            assert_eq!(result, Ok(value(index * 2 + 1)), "{count} waiters");
+        }
+        let sealed = seal_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    }
+}
+
+#[test]
+fn check_makes_multi_output_services_all_or_nothing() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let first = GuestVa(DATA.0 + 0x300);
+    let worker = thread::spawn(move || {
+        // Two outputs: the second is read-only code.
+        let bad = guest.call(request(1, [first.0, CODE.0, 0, 0, 0, 0]));
+        let good = guest.call(request(1, [first.0, first.0 + 8, 0, 0, 0, 0]));
+        guest.exit();
+        (bad, good)
+    });
+    // A bad destination is the guest's error: the service returns a guest
+    // code after checking every output, before writing any.
+    let outputs = |access: &mut nw_exec::coordinator::ServiceAccess<'_, ModelPort>,
+                   call: Request|
+     -> Result<u64, Error> {
+        let destinations = [GuestVa(call.args[0]), GuestVa(call.args[1])];
+        for destination in destinations {
+            if access.check(destination, 8, true).is_err() {
+                return Ok(EFAULT);
+            }
+        }
+        for (index, destination) in destinations.into_iter().enumerate() {
+            access.write(destination, &(index as u64 + 1).to_le_bytes())?;
+        }
+        Ok(0)
+    };
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        assert!(coordinator.wait_for_request(LONG).unwrap());
+        let mut sealed = seal_now(&coordinator);
+        let (id, call) = sealed.requests().next().unwrap();
+        let reply = value(
+            coordinator
+                .service(&mut sealed, |access| outputs(access, call))
+                .unwrap(),
+        );
+        let first_output = coordinator
+            .service(&mut sealed, |access| {
+                let mut bytes = [0; 8];
+                access.read(first, &mut bytes)?;
+                Ok(u64_at(bytes))
+            })
+            .unwrap();
+        replies.push((reply, first_output));
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    }
+    assert_eq!(
+        replies,
+        [
+            // Nothing was written when the second destination was invalid.
+            (value(EFAULT), 0),
+            (value(0), 1),
+        ]
+    );
+    let (bad, good) = worker.join().unwrap();
+    assert_eq!(bad, Ok(value(EFAULT)));
+    assert_eq!(good, Ok(value(0)));
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    let mut second = [0; 8];
+    memory
+        .read_exact(GuestVa(first.0 + 8), &mut second)
+        .unwrap();
+    assert_eq!(u64_at(second), 2);
+}
+
+#[test]
+fn a_copy_that_fails_after_a_write_ends_the_session() {
+    // Two writable backings; the test holds a read lease on the second.
+    let memory = memory();
+    let second = memory.allocate(4096).unwrap();
+    let range = ByteRange::new(GuestVa(0x50000), 4096).unwrap();
+    let mapping = memory.map(range, second, 0, Protection::ReadWrite).unwrap();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let result = guest.call(request(1, [DATA.0, 0x50000, 0, 0, 0, 0]));
+        guest.exit();
+        result
+    });
+    assert!(coordinator.wait_for_request(LONG).unwrap());
+    let mut sealed = seal_now(&coordinator);
+    let (_, call) = sealed.requests().next().unwrap();
+    // Another owner reads the second backing while the epoch is sealed.
+    let reader = memory.try_lease_read(mapping).unwrap();
+    // Before any write, a failed copy is an ordinary, recoverable error.
+    let early = coordinator.service(&mut sealed, |access| {
+        access.read(GuestVa(0x60000), &mut [0; 8])
+    });
+    assert_eq!(early, Err(Error::Memory(MemoryError::OutOfBounds)));
+    assert_eq!(coordinator.failure(), None);
+    let copies = coordinator.service(&mut sealed, |access| {
+        let destinations = [GuestVa(call.args[0]), GuestVa(call.args[1])];
+        for destination in destinations {
+            access.check(destination, 8, true)?; // contention is not checked
+        }
+        let first = access.write(destinations[0], &1u64.to_le_bytes());
+        let second = access.write(destinations[1], &2u64.to_le_bytes());
+        Ok((first, second))
+    });
+    // The second write found the backing Busy after the first landed: the
+    // session failed instead of handing a partial result back.
+    assert_eq!(copies, Err(Error::Closed));
+    assert_eq!(coordinator.failure(), Some(Error::Host));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+    drop(reader);
+    let (_, error) = coordinator.close(sealed).unwrap_err();
+    assert_eq!(error, Error::Closed);
+}
+
+#[test]
+fn dropping_an_uncompleted_wait_token_ends_the_session() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let (token, worker) = block_one(&coordinator, 1);
+    drop(token);
+    assert_eq!(coordinator.failure(), Some(Error::ParticipantLost));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
     assert_eq!(coordinator.quiesce(LONG).err(), Some(Error::Closed));
 }
