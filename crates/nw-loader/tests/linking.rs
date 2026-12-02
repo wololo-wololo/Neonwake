@@ -545,3 +545,78 @@ fn static_and_relocatable_modules_can_coexist_without_rebasing_static_entry() {
     assert_eq!(program.modules()[1].entry(), GuestVa(TEXT + BIAS));
     assert_eq!(read(program.memory(), TARGET + BIAS), BIAS);
 }
+
+/// A separate layout exercises large hash/symbol/string tables without relying
+/// on the small fixture's convenient fixed offsets. Count includes STN_UNDEF.
+fn many_symbols(count: usize) -> Vec<u8> {
+    let mut bytes = module(Some(DATA), &[]);
+    let hash = FILE + 0x1000;
+    let strings = hash + (3 + count) * 4;
+    let symbols = strings + 1 + (count - 1) * 6;
+    bytes.resize(symbols + count * 24, 0);
+    put32(&mut bytes, hash, 1);
+    put32(&mut bytes, hash + 4, count as u32);
+    for i in 1..count {
+        let name = format!("s{:04}", i - 1);
+        let name_offset = 1 + (i - 1) * 6;
+        bytes[strings + name_offset..strings + name_offset + 5].copy_from_slice(name.as_bytes());
+        put32(&mut bytes, symbols + i * 24, name_offset as u32);
+        bytes[symbols + i * 24 + 4] = 0x11;
+        put16(&mut bytes, symbols + i * 24 + 6, 1);
+        put64(&mut bytes, symbols + i * 24 + 8, DATA);
+        put64(&mut bytes, symbols + i * 24 + 16, 8);
+    }
+    tag(&mut bytes, 0, 4, va(hash));
+    tag(&mut bytes, 1, 5, va(strings));
+    tag(&mut bytes, 2, 6, va(symbols));
+    tag(&mut bytes, 3, 10, (symbols - strings) as u64);
+    let size = (bytes.len() - FILE) as u64;
+    put64(&mut bytes, ph(1) + 32, size);
+    put64(&mut bytes, ph(1) + 40, size + 64);
+    bytes
+}
+
+#[test]
+fn increasing_symbol_counts_resolve_distinct_names_with_bounded_storage() {
+    for count in [16, 256, 4096] {
+        let bytes = many_symbols(count);
+        // Resolve the final export, forcing the entire index to be constructed.
+        let mut consumer = module(None, &[(6, 1, 0)]);
+        let name = format!("s{:04}", count - 2);
+        consumer[STRINGS + 1..STRINGS + 6].copy_from_slice(name.as_bytes());
+        consumer[STRINGS + 6] = 0;
+        if count == 4096 {
+            // The aggregate symbol cap includes each module's null symbol.
+            assert!(matches!(
+                load_program(
+                    vec![
+                        Image::parse_relocatable(&bytes, BIAS).unwrap(),
+                        Image::parse_relocatable(&consumer, BIAS * 2).unwrap()
+                    ],
+                    Backend::Model,
+                    BUDGET
+                ),
+                Err(Error::LimitExceeded)
+            ));
+        } else {
+            let program = load_program(
+                vec![
+                    Image::parse_relocatable(&bytes, BIAS).unwrap(),
+                    Image::parse_relocatable(&consumer, BIAS * 2).unwrap(),
+                ],
+                Backend::Model,
+                BUDGET,
+            )
+            .unwrap();
+            assert_eq!(read(program.memory(), TARGET + BIAS * 2), DATA + BIAS);
+        }
+        let image = Image::parse_relocatable(&bytes, BIAS).unwrap();
+        let expected = 64 + bytes.len() - FILE + 64;
+        let loaded = image.load(Backend::Model, BUDGET).unwrap();
+        let stats = loaded.memory().stats().unwrap();
+        assert_eq!(
+            (stats.logical_bytes, stats.backings, stats.mappings),
+            (expected, 2, 2)
+        );
+    }
+}
