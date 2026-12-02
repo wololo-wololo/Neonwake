@@ -302,6 +302,7 @@ pub(super) fn map<'a>(c: &Container<'a>) -> Result<ProgramPayloads<'a>, Error> {
         source,
         &c.programs,
         sections_absent,
-        u64_at(eh, 24)?,
+        c.facts,
+        b.len(),
     ))
 }

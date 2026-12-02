@@ -43,6 +43,10 @@ Module-container inspection adds only a workspace path dependency from the
 and fixtures are authored locally, with public format research recorded in
 `docs/MODULE_CONTAINERS.md`.
 
+Sparse-loading tests add a workspace-only dev dependency from `nw-loader` to
+`nw-host`, enabling its explicit `fault-injection` test harness. Runtime dependencies
+do not enable that feature. It adds no third-party package or OS binding.
+
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
 consumer uses canonical host memory. No third-party Rust dependency was added.

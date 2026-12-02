@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 nw-memory = { path = "../nw-memory" }
 
+[dev-dependencies]
+nw-host = { path = "../nw-host", features = ["fault-injection"] }
+
 [lints]
 workspace = true

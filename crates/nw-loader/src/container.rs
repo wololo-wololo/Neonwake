@@ -7,6 +7,7 @@ use std::{fmt, ops::Range};
 pub mod dynamic;
 mod payload;
 mod programs;
+pub mod sparse;
 pub use payload::Payloads;
 pub use programs::{MAX_PROGRAM_FILE_BYTES, ProgramPayloads, ProgramRange};
 
@@ -128,6 +129,18 @@ pub struct Container<'a> {
     phend: usize,
     declared: usize,
     prefix: usize,
+    facts: HeaderFacts,
+}
+#[derive(Clone, Copy)]
+struct HeaderFacts {
+    osabi: u8,
+    abi_version: u8,
+    kind: u16,
+    flags: u32,
+    padding_zero: bool,
+    entry: u64,
+    phoff: u64,
+    phbytes: u64,
 }
 impl fmt::Debug for Container<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -253,6 +266,16 @@ impl<'a> Container<'a> {
             phend: phend as usize,
             declared: declared as usize,
             prefix,
+            facts: HeaderFacts {
+                osabi: eh[7],
+                abi_version: eh[8],
+                kind: u16_at(eh, 16)?,
+                flags: u32_at(eh, 48)?,
+                padding_zero: eh[9..16].iter().all(|&b| b == 0),
+                entry: u64_at(eh, 24)?,
+                phoff,
+                phbytes: phend - phoff,
+            },
         })
     }
     pub fn family(&self) -> Family {
