@@ -352,7 +352,7 @@ mod tests {
             let decoded = decode(address, bytes).unwrap();
             let got: Vec<u16> = decoded.iter().map(|d| d.length).collect();
             assert_eq!(&got, lengths, "{bytes:02x?}");
-            assert_eq!(decoded.last().unwrap().flow, Flow::Return);
+            assert_eq!(decoded.last().unwrap().flow, Flow::Return(0));
             // The decoder resolves the same import slot the auditor pinned.
             let rips: Vec<GuestVa> = decoded
                 .iter()
