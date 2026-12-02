@@ -274,6 +274,48 @@ fn module_size_grows_linearly_with_the_program() {
     assert!(first >= 1000, "{words:?}");
 }
 
+/// Software arithmetic has a fixed instruction cost per SSA operation, with
+/// no native f32 arithmetic or optional denormal mode. Runs in ordinary CI.
+#[test]
+fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
+    let (_, plan) = compile(&[S_ENDPGM], 32);
+    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+        let sizes: Vec<_> = [1, 10, 100]
+            .into_iter()
+            .map(|n| {
+                let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+                let block = function.new_block();
+                function.order.push(block);
+                let a = function.const_f32(1.0);
+                let b = function.const_f32(f32::from_bits(1));
+                let mut value = a;
+                for _ in 0..n {
+                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                }
+                function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+                let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
+                assert!(!module.interface().denorm_preserve32);
+                assert_eq!(module.interface().int64, operation == Op::FMul);
+                let words = module.words();
+                let mut at = 5;
+                while at < words.len() {
+                    let opcode = words[at] & 0xFFFF;
+                    assert!(!matches!(opcode, 129 | 131 | 133));
+                    assert!(!(opcode == 17 && words[at + 1] == 4464));
+                    at += (words[at] >> 16) as usize;
+                }
+                words.len()
+            })
+            .collect();
+        assert_eq!(
+            sizes[2] - sizes[1],
+            10 * (sizes[1] - sizes[0]),
+            "{operation:?}: {sizes:?}"
+        );
+        eprintln!("{operation:?}: {sizes:?} SPIR-V words for 1, 10, 100 operations");
+    }
+}
+
 /// Values the interpreter reads differently from SPIR-V, or that need device
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
@@ -380,8 +422,7 @@ fn scalar_loads_from_device_addresses_are_rejected() {
 }
 
 /// Float programs declare the float controls that make f32 exact, and
-/// validate: denormal preservation only with additions, subtractions or
-/// multiplications, the operations it covers. The interpreter runs each on
+/// validate: integer arithmetic needs no denormal preservation. The interpreter runs each on
 /// the edge-case inputs.
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
@@ -410,27 +451,29 @@ fn float_programs_declare_their_controls_and_validate() {
             for mode in [4461, 4462] {
                 assert!(declares(mode), "{name}: mode {mode}");
             }
-            // Every OpFAdd, OpFSub and OpFMul is decorated NoContraction.
+            // Arithmetic is entirely integer: native floating operations would
+            // silently reintroduce a dependency on optional denormal controls.
             let mut at = 5;
-            let (mut arithmetic, mut exact) = (Vec::new(), Vec::new());
+            let mut arithmetic = Vec::new();
             while at < words.len() {
                 let w = &words[at..at + (words[at] >> 16) as usize];
                 match w[0] & 0xFFFF {
                     129 | 131 | 133 => arithmetic.push(w[2]),
-                    71 if w[2] == 42 => exact.push(w[1]),
                     _ => {}
                 }
                 at += w.len();
             }
             assert!(
-                arithmetic.iter().all(|id| exact.contains(id)),
-                "{name}: {arithmetic:?} not all in {exact:?}"
+                arithmetic.is_empty(),
+                "{name}: native arithmetic {arithmetic:?}"
             );
-            let preserves = !arithmetic.is_empty();
-            assert_eq!(declares(4459), preserves, "{name}: DenormPreserve");
-            assert_eq!(module.interface().denorm_preserve32, preserves, "{name}");
+            assert!(!declares(4459), "{name}: DenormPreserve");
+            assert!(!module.interface().denorm_preserve32, "{name}");
             // OpCapability DenormPreserve
-            assert_eq!(words.contains(&4464), preserves, "{name}: capability");
+            assert!(
+                !words.windows(2).any(|w| w == [(2 << 16) | 17, 4464]),
+                "{name}: capability"
+            );
             validate(&format!("{name}-wave{wave}"), &module);
         }
     }

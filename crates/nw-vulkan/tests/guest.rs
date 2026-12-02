@@ -729,6 +729,87 @@ fn float_programs_match_the_interpreter() {
     assert!(ran > 0, "no device ran the float programs");
 }
 
+/// A separate native-CPU arithmetic oracle over all edge pairs, every finite
+/// exponent near cancellation/rounding distances, and full-bit random inputs.
+/// UnsupportedDevice is a failure: this portable path must run without the
+/// optional f32 denormal feature. UnsupportedWave remains explicit (wave64 is
+/// unavailable on some devices). Guest NaN payload/quiet rules are checked too.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn portable_float_arithmetic_matches_native_oracle() {
+    let pairs = float_programs::arithmetic_inputs();
+    let mode = float_programs::modes()[1].1;
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let mut wave_ran = 0;
+            for (name, code) in float_programs::all()
+                .into_iter()
+                .filter(|(name, _)| matches!(*name, "v_add_f32" | "v_sub_f32" | "v_mul_f32"))
+            {
+                // Reuse one emitted module for fixed 1024-lane
+                // batches; the last is padded, and every live result checked.
+                const N: usize = 1024;
+                let test = IoTest::with_wave(&code, wave, N as u32, 2 * N).with_float_mode(mode);
+                let lowered = lower_run(&test.run, &[], [N as u32, 1, 1], 0, |_| {});
+                assert!(!lowered.module.interface().denorm_preserve32);
+                let mut checked = 0;
+                for batch in pairs.chunks(2 * N) {
+                    let mut input = batch.to_vec();
+                    input.resize(2 * N, 0);
+                    let bound = buffers(&lowered, &input, 2 * N);
+                    let Some(run) = run(device, &lowered, &bound) else {
+                        eprintln!("device {device}: {name} wave{wave} unsupported wave");
+                        break;
+                    };
+                    assert_eq!(run.status, 0, "{name} wave{wave}");
+                    let out = output(&lowered, &run);
+                    for (lane, pair) in batch.as_chunks::<2>().0.iter().enumerate() {
+                        let [a, mut b] = [pair[0], pair[1]];
+                        if name == "v_sub_f32" {
+                            b ^= 0x8000_0000;
+                        }
+                        let af = f32::from_bits(a);
+                        let bf = f32::from_bits(b);
+                        let native = if name == "v_mul_f32" {
+                            af * bf
+                        } else {
+                            af + bf
+                        };
+                        let want = if af.is_nan() {
+                            a | 0x0040_0000
+                        } else if bf.is_nan() {
+                            b | 0x0040_0000
+                        } else if native.is_nan() {
+                            0xFFC0_0000
+                        } else {
+                            native.to_bits()
+                        };
+                        assert_eq!(
+                            out[lane],
+                            want,
+                            "device {device} {name} wave{wave} pair {} ({a:#010x}, {b:#010x})",
+                            checked + lane
+                        );
+                    }
+                    checked += batch.len() / 2;
+                }
+                if checked != 0 {
+                    assert_eq!(checked, pairs.len() / 2);
+                    eprintln!("device {device}: {name} wave{wave} checked {checked} pairs");
+                    wave_ran += 1;
+                }
+            }
+            assert!(
+                wave_ran == 0 || wave_ran == 3,
+                "partial arithmetic coverage"
+            );
+            ran += wave_ran;
+        }
+    }
+    assert!(ran >= 3, "no device ran all portable arithmetic operations");
+}
+
 /// `FNeg` and `FAbs` flip and clear the sign bit, keeping NaN payloads.
 /// The translator folds its negations and absolutes into integer
 /// operations, so the IEEE-mode `v_trunc_f32` has its `FTrunc` replaced;

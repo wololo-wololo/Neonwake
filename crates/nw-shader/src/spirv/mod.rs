@@ -5,7 +5,8 @@
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
 //! be the guest wave (see [`Interface`]). The supported subset is integer and
-//! boolean arithmetic, the f32 operations Vulkan computes exactly, lane masks,
+//! boolean arithmetic, exact f32 operations (including integer software
+//! add/subtract/multiply), lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
 //! stores, LDS, barriers and scalar loads. Anything else is rejected with
 //! [`Error::Unsupported`].
@@ -33,6 +34,7 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod soft_float;
 mod words;
 
 use crate::cfg::dom;
@@ -135,9 +137,8 @@ pub struct Interface {
     /// make it exact: round to nearest even, and signed zeros, infinities and
     /// NaNs preserved.
     pub float32: bool,
-    /// The module also declares f32 denormals preserved, which its
-    /// additions, subtractions and multiplications need. Its other f32
-    /// operations decide denormals on the bits, needing no device mode.
+    /// Whether the module needs the optional f32 denormal-preservation mode.
+    /// Currently false: arithmetic and denormal decisions use integer bits.
     pub denorm_preserve32: bool,
     /// Words of the flattened resource table
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
@@ -1162,9 +1163,6 @@ impl<'f> Emitter<'f> {
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
             Op::Select => Some(op::SELECT),
-            Op::FAdd => Some(op::F_ADD),
-            Op::FSub => Some(op::F_SUB),
-            Op::FMul => Some(op::F_MUL),
             Op::FToS => Some(op::CONVERT_F_TO_S),
             Op::FToU => Some(op::CONVERT_F_TO_U),
             Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
@@ -1175,22 +1173,13 @@ impl<'f> Emitter<'f> {
         let type_id = self.ty(t)?;
         if let Some(opcode) = simple {
             self.emit_to(opcode, type_id, id, &args);
-            if matches!(data.op, Op::FAdd | Op::FSub | Op::FMul) {
-                // Vulkan's DenormPreserve covers these: without it a device
-                // may flush a denormal operand or result.
-                self.capabilities.insert(capability::DENORM_PRESERVE);
-                self.interface.denorm_preserve32 = true;
-                // Vulkan may otherwise rearrange or fuse float arithmetic.
-                inst(
-                    &mut self.decorations,
-                    op::DECORATE,
-                    &[id, decoration::NO_CONTRACTION],
-                );
-            }
             return Ok(());
         }
         let bits32 = |x: Type| x == Type::U32;
         match data.op {
+            Op::FAdd | Op::FSub | Op::FMul => {
+                self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
                 self.emit_to(op::BITCAST, type_id, id, &args)
@@ -1282,8 +1271,8 @@ impl<'f> Emitter<'f> {
                     rounded,
                     &[self.glsl, instruction, args[0]],
                 );
-                // DenormPreserve doesn't cover these instructions, so a device
-                // may flush a denormal input: its sign decides the result.
+                // Without optional denormal controls a device may flush the
+                // input. Handle denormals on the bits: their sign decides it.
                 let bits = self.emit(op::BITCAST, Type::U32, &args)?;
                 let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
                 let below = self.iop_imm(op::I_SUB, magnitude, 1)?;
@@ -1307,8 +1296,8 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::BITCAST, type_id, id, &[bits]);
             }
             Op::FMin | Op::FMax => self.float_min_max(id, data.op == Op::FMax, args[0], args[1])?,
-            // On the bits: Vulkan's DenormPreserve doesn't cover comparisons,
-            // so a device could flush a denormal operand and compare it as 0.
+            // On the bits so comparisons need no optional denormal controls:
+            // without those a device could compare a denormal operand as 0.
             Op::FCmp(p) => {
                 let r = self.float_compare(p, args[0], args[1])?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[r]);
