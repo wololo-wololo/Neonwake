@@ -1780,8 +1780,52 @@ pub mod float_programs {
     /// Input words: two per lane.
     pub const WORDS: usize = 2 * LANES;
 
-    /// Invocations: two per edge case.
-    pub const LANES: usize = 2 * EDGES.len();
+    /// The LDS the programs use: a dword per lane.
+    pub const LDS_BYTES: u32 = 4 * LANES as u32;
+
+    /// Invocations: one per edge case, then one per pair of [`PAIRS`].
+    pub const LANES: usize = EDGES.len() + PAIRS.len();
+
+    /// Pairs (a, b) the edge pairing misses: ties between denormals and
+    /// zeros of their sign or equal values, a quiet or signaling NaN with a
+    /// number both ways round, two signaling NaNs, infinities with numbers
+    /// and an invalid product,
+    /// sums of normals that are denormal or zero, overflows and rounding
+    /// ties of an addition.
+    pub const PAIRS: [(u32, u32); 32] = [
+        (0x0000_0001, 0x0000_0000),
+        (0x0000_0000, 0x0000_0001),
+        (0x8000_0001, 0x8000_0000),
+        (0x8000_0000, 0x8000_0001),
+        (0x0000_0001, 0x0000_0002),
+        (0x0000_0002, 0x0000_0001),
+        (0x8000_0002, 0x8000_0001),
+        (0x8000_0001, 0x8000_0002),
+        (0x0000_0001, 0x0000_0001),
+        (0x3F80_0000, 0x3F80_0000),
+        (0x7FA0_0000, 0x7FA0_0001),
+        (0x7FA0_0001, 0x7FA0_0000),
+        (0x3F80_0000, 0x7FA0_0000), // a number with a signaling NaN
+        (0x7FA0_0000, 0xC020_0000), // a signaling NaN with a number
+        (0xFF80_0000, 0x0000_0000), // an invalid product
+        (0x7F80_0000, 0x3F80_0000), // infinities with numbers
+        (0x0080_0001, 0x8080_0000), // sums to 2^-149
+        (0x8080_0001, 0x0080_0000), // sums to -2^-149
+        (0x8080_0000, 0x0080_0000), // sums to +0
+        (0xFF7F_FFFF, 0xFF7F_FFFF), // overflows to -inf
+        (0x7FC0_0000, 0x3F80_0000), // a NaN with a number
+        (0x3F80_0001, 0xB380_0000), // a tie that rounds down to even
+        (0x3F80_0003, 0x3380_0000), // a tie that rounds up to even
+        (0x3F80_0000, 0x7FC0_0000), // a number with a NaN
+        (0x3F80_0000, 0xFFC0_0000),
+        (0xC2F6_E979, 0xFF80_0000),
+        (0x8000_0000, 0x8000_0000),
+        (0x8040_0000, 0x8000_0000),
+        (0x007F_FFFF, 0x0000_0001),
+        (0x0080_0000, 0x007F_FFFF),
+        (0x8080_0000, 0x807F_FFFF),
+        (0xBF80_0000, 0x8000_0001),
+    ];
 
     /// Edge cases, in neighbouring pairs that meet each other in
     /// [`inputs`]: signed zeros, denormals (with a negation, and one that
@@ -1824,16 +1868,13 @@ pub mod float_programs {
         0xFFC0_0000, // negative NaN
     ];
 
-    /// The inputs: lane t takes edge t mod 32 as `a`, paired in the first 32
-    /// lanes with its neighbour (so each pair meets both ways round) and in
-    /// the others with an edge 7t + 3 on.
+    /// The inputs: lane t < 32 takes edge t as `a`, paired with its
+    /// neighbour (so each pair meets both ways round); the other lanes take
+    /// [`PAIRS`].
     pub fn inputs() -> Vec<u32> {
-        let n = EDGES.len();
-        (0..LANES)
-            .flat_map(|t| {
-                let b = if t < n { t ^ 1 } else { t * 7 + 3 };
-                [EDGES[t % n], EDGES[b % n]]
-            })
+        (0..EDGES.len())
+            .flat_map(|t| [EDGES[t], EDGES[t ^ 1]])
+            .chain(PAIRS.iter().flat_map(|&(a, b)| [a, b]))
             .collect()
     }
 
@@ -1888,12 +1929,21 @@ pub mod float_programs {
     }
 
     /// The float modes each program runs in: the default (f32 denormals
-    /// flushed by the translator, DX10 clamp) and denormals kept with IEEE
-    /// mode. Arithmetic preserves denormals on integer bits in either case;
-    /// explicit guest-mode operations decide whether to flush them.
-    pub fn modes() -> [(&'static str, FloatMode); 2] {
+    /// flushed by the translator, DX10 clamp), input denormals kept but
+    /// results flushed, and denormals kept with IEEE mode. Arithmetic
+    /// preserves denormals on integer bits in each case; explicit guest-mode
+    /// operations decide whether to flush them.
+    pub fn modes() -> [(&'static str, FloatMode); 3] {
         [
             ("default", FloatMode::default()),
+            // f32 input denormals kept and result denormals flushed.
+            (
+                "mixed",
+                FloatMode {
+                    mode: 0xD0,
+                    ..FloatMode::default()
+                },
+            ),
             (
                 "ieee",
                 FloatMode {
@@ -1904,6 +1954,15 @@ pub mod float_programs {
                 },
             ),
         ]
+    }
+
+    /// The mode of [`modes`] called `name`.
+    pub fn mode(name: &str) -> FloatMode {
+        modes()
+            .into_iter()
+            .find(|&(n, _)| n == name)
+            .expect("a float mode name")
+            .1
     }
 
     /// Loads a and b, runs `body`, stores v3 and ends.
@@ -1991,6 +2050,29 @@ pub mod float_programs {
                     vop2(0x01, 3, inline_u32(0), 6), // v_cndmask_b32 v3, 0, v6, vcc
                 ]),
             ));
+        }
+        // LDS atomics: lane t's dword 4t holds b, the atomic applies a, and
+        // v3 is the dword read back, XOR the returned old value rotated.
+        for (name, atomic) in [
+            ("ds_add_rtn_f32", ds(0x55, 8, 7, 2, 0, 0, 0)),
+            ("ds_min_rtn_f32", ds(0x32, 8, 7, 2, 0, 0, 0)),
+            ("ds_max_rtn_f32", ds(0x33, 8, 7, 2, 0, 0, 0)),
+            // Comparator a, new value 0x12345678.
+            ("ds_cmpst_rtn_f32", ds(0x31, 8, 7, 2, 9, 0, 0)),
+        ] {
+            let mut body = vec![
+                vop2(0x1A, 7, inline_u32(2), 0), // v_lshlrev_b32 v7, 2, v0
+                vop1(OP_V_MOV_B32, 9, 255),
+                0x1234_5678,
+            ];
+            body.extend(ds(0x0D, 0, 7, 4, 0, 0, 0)); // ds_write_b32 v7, v4
+            body.extend(atomic);
+            body.extend(ds(0x36, 3, 7, 0, 0, 0, 0)); // ds_read_b32 v3, v7
+            // v3 ^= the returned old value rotated by 16:
+            // v_alignbit_b32 v8, v8, v8, 16; v_xor_b32 v3, v8, v3
+            body.extend(vop3(0x14E, 8, vgpr(8), vgpr(8), inline_u32(16)));
+            body.push(vop2(0x1D, 3, vgpr(8), 3));
+            out.push((name, program(&body)));
         }
         out
     }

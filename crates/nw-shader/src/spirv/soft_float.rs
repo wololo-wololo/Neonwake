@@ -187,7 +187,21 @@ impl Emitter<'_> {
         b: u32,
     ) -> Result<(), Error> {
         let a = self.emit(op::BITCAST, Type::U32, &[a])?;
-        let mut b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        let bits = self.float_arithmetic_bits(operation, a, b)?;
+        let ty = self.ty(Type::F32)?;
+        self.emit_to(op::BITCAST, ty, id, &[bits]);
+        Ok(())
+    }
+
+    /// [`Self::float_arithmetic`] of the f32 bits `a` and `b` (u32 ids), as
+    /// bits.
+    pub(super) fn float_arithmetic_bits(
+        &mut self,
+        operation: Op,
+        a: u32,
+        mut b: u32,
+    ) -> Result<u32, Error> {
         if operation == Op::FSub {
             b = self.iop_imm(op::BITWISE_XOR, b, 0x8000_0000)?;
         }
@@ -224,12 +238,9 @@ impl Emitter<'_> {
         // IEEE_MODE quieting are explicitly selected by the translator afterward.
         let a_nan = self.is_nan(a)?;
         let b_nan = self.is_nan(b)?;
-        let aq = self.iop_imm(op::BITWISE_OR, a, 0x0040_0000)?;
-        let bq = self.iop_imm(op::BITWISE_OR, b, 0x0040_0000)?;
+        let aq = self.quiet(a)?;
+        let bq = self.quiet(b)?;
         let bits = self.select(Type::U32, b_nan, bq, bits)?;
-        let bits = self.select(Type::U32, a_nan, aq, bits)?;
-        let ty = self.ty(Type::F32)?;
-        self.emit_to(op::BITCAST, ty, id, &[bits]);
-        Ok(())
+        self.select(Type::U32, a_nan, aq, bits)
     }
 }
