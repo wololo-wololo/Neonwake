@@ -8,16 +8,18 @@
 //! are not rolled back: a failure records its call and stops.
 #![forbid(unsafe_code)]
 
-use nw_loader::container::dynamic::{Initialization, MAX_ARRAY_ENTRIES};
+use nw_loader::container::dynamic::{Initialization, MAX_ARRAY_ENTRIES, MAX_PROCESS_ARRAY_ENTRIES};
+use nw_loader::container::linkage::MAX_DECLARATIONS;
 use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
 
-/// Hard upper bounds. A caller's [`InitCaps`] may be lower, never higher.
+/// Hard upper bounds, shared with the loader so they cannot drift. A caller's
+/// [`InitCaps`] may be lower, never higher.
 pub const MAX_INIT_MODULES: usize = nw_loader::MAX_MODULES;
-/// Dependency edges across the whole set (the linkage declaration cap).
-pub const MAX_INIT_EDGES: usize = 16_384;
-/// Array entries across every module and phase.
-pub const MAX_INIT_ENTRIES: usize = 1 << 18;
+/// Dependency edges across the set: each is one linkage declaration.
+pub const MAX_INIT_EDGES: usize = MAX_DECLARATIONS;
+/// Array entries across every module and phase: the inspection array budget.
+pub const MAX_INIT_ENTRIES: usize = MAX_PROCESS_ARRAY_ENTRIES;
 
 const DT_INIT: u64 = 12;
 const DT_FINI: u64 = 13;
@@ -58,7 +60,7 @@ pub enum Phase {
 }
 
 /// One module of the set. Its position in the input slice is its identity, as
-/// in `LinkageReport` module indexes; `placement.ordinal` must be unique.
+/// in `LinkageReport` module indexes. `placement` supplies role and bias.
 pub struct InitModule<'a> {
     pub placement: ModulePlacement,
     /// Dependencies (positions in the input slice), in declaration order.
@@ -80,9 +82,6 @@ pub struct InitCall {
 /// Makes guest calls. #63 implements it over the admitted CPU profile; tests
 /// use a recording model.
 pub trait InitCaller {
-    /// Whether `target` is an admitted call target. Asked for every target
-    /// while planning, before the first call.
-    fn admit(&self, target: GuestVa) -> bool;
     fn call(&mut self, call: InitCall) -> Result<(), crate::Error>;
 }
 
@@ -99,13 +98,14 @@ pub enum Error {
     Limit,
     /// The set does not contain exactly one `Role::Main` module.
     MainModule,
-    /// Two modules share a placement ordinal.
-    DuplicateModule { ordinal: usize },
-    /// A dependency outside the set, or on the main module.
+    /// A dependency outside the set.
     Dependency { module: usize },
     /// Dependency cycle, as module positions: each one needs the next, and
     /// the last needs the first. Rejected in the first profile.
     Cycle(Box<[usize]>),
+    /// Not reachable from main through dependencies. Preloading is not
+    /// supported in the first profile.
+    Unreachable { module: usize },
     /// Unknown or repeated record tag, or a preinit array outside main.
     Record { module: usize },
     /// Misaligned or overflowing array, or an overflowing DT_INIT/DT_FINI.
@@ -131,9 +131,9 @@ impl Error {
         match self {
             Self::Limit => "init-limit",
             Self::MainModule => "init-main-module",
-            Self::DuplicateModule { .. } => "init-duplicate-module",
             Self::Dependency { .. } => "init-dependency",
             Self::Cycle(_) => "init-dependency-cycle",
+            Self::Unreachable { .. } => "init-unreachable-module",
             Self::Record { .. } => "init-record",
             Self::Address { .. } => "init-address",
             Self::Memory { .. } => "guest-memory-error",
@@ -153,6 +153,9 @@ pub enum State {
     InitCall(InitCall),
     Initialized,
     InitFailed(Failure),
+    /// The owner stopped initialization between calls (for example the
+    /// contained process was cancelled).
+    InitAborted,
     /// Finalization not finished; no call in flight.
     Finalizing,
     FiniCall(InitCall),
@@ -174,8 +177,9 @@ pub struct Lifecycle {
     /// Start of `order[p]`'s block in `fini`.
     fini_starts: Box<[usize]>,
     state: State,
+    /// Next or in-flight initializer; frozen once initialization ends.
     cursor: usize,
-    completed: usize,
+    fini_cursor: usize,
 }
 
 struct Records<'a>([Option<&'a Initialization>; 5]);
@@ -198,10 +202,12 @@ impl<'a> Records<'a> {
     }
 }
 
-/// Dependency post-order. Roots are visited in reverse input order with main
-/// last; a module's dependencies in reverse declaration order (FreeBSD
-/// `initlist_add_neededs` recurses into the next entry first). Iterative,
-/// O(M + E); a gray dependency is a back edge, so a cycle.
+/// Dependency post-order from main, as rtld's startup
+/// `initlist_for_loaded_obj(main, preload_tail)`: main has no preloaded
+/// successors, so every library is reached through `initlist_add_neededs`,
+/// which visits a module's dependencies in reverse declaration order.
+/// Iterative, O(M + E). A gray dependency is a back edge, so a cycle; a module
+/// left white is unreachable from main.
 fn post_order(modules: &[InitModule<'_>], main: usize) -> Result<Vec<usize>, Error> {
     const WHITE: u8 = 0;
     const GRAY: u8 = 1;
@@ -210,50 +216,44 @@ fn post_order(modules: &[InitModule<'_>], main: usize) -> Result<Vec<usize>, Err
     let mut depth = vec![0usize; modules.len()];
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(modules.len());
     let mut order = Vec::with_capacity(modules.len());
-    let roots = (0..modules.len())
-        .rev()
-        .filter(|&i| i != main)
-        .chain([main]);
-    for root in roots {
-        if colour[root] != WHITE {
+    colour[main] = GRAY;
+    stack.push((main, modules[main].needed.len()));
+    while let Some(top) = stack.last_mut() {
+        let (module, cursor) = *top;
+        if cursor == 0 {
+            stack.pop();
+            colour[module] = BLACK;
+            order.push(module);
             continue;
         }
-        colour[root] = GRAY;
-        stack.push((root, modules[root].needed.len()));
-        while let Some(top) = stack.last_mut() {
-            let (module, cursor) = *top;
-            if cursor == 0 {
-                stack.pop();
-                colour[module] = BLACK;
-                order.push(module);
-                continue;
+        top.1 -= 1;
+        let dependency = modules[module].needed[cursor - 1];
+        match colour[dependency] {
+            WHITE => {
+                colour[dependency] = GRAY;
+                depth[dependency] = stack.len();
+                stack.push((dependency, modules[dependency].needed.len()));
             }
-            top.1 -= 1;
-            let dependency = modules[module].needed[cursor - 1];
-            match colour[dependency] {
-                WHITE => {
-                    colour[dependency] = GRAY;
-                    depth[dependency] = stack.len();
-                    stack.push((dependency, modules[dependency].needed.len()));
-                }
-                GRAY => {
-                    let cycle = stack[depth[dependency]..].iter().map(|&(m, _)| m);
-                    return Err(Error::Cycle(cycle.collect()));
-                }
-                _ => {}
+            GRAY => {
+                let cycle = stack[depth[dependency]..].iter().map(|&(m, _)| m);
+                return Err(Error::Cycle(cycle.collect()));
             }
+            _ => {}
         }
+    }
+    if let Some(module) = colour.iter().position(|&c| c == WHITE) {
+        return Err(Error::Unreachable { module });
     }
     Ok(order)
 }
 
 /// Planning context: the module set, where arrays are read and who admits targets.
-struct Builder<'a, C> {
+struct Builder<'a, A> {
     modules: &'a [InitModule<'a>],
     memory: &'a Memory,
-    caller: &'a C,
+    admit: A,
 }
-impl<C: InitCaller> Builder<'_, C> {
+impl<A: Fn(GuestVa) -> bool> Builder<'_, A> {
     fn address(&self, module: usize, offset: u64, phase: Phase) -> Result<u64, Error> {
         let bias = self.modules[module].placement.bias;
         bias.checked_add(offset)
@@ -338,7 +338,7 @@ impl<C: InitCaller> Builder<'_, C> {
             index,
             target: GuestVa(target),
         };
-        if !self.caller.admit(call.target) {
+        if !(self.admit)(call.target) {
             return Err(Error::Unadmitted(call));
         }
         out.push(call);
@@ -348,14 +348,15 @@ impl<C: InitCaller> Builder<'_, C> {
 
 impl Lifecycle {
     /// Plans every call. For M modules, E edges and A array entries:
-    /// O(M log M + E + A) time and O(M + A) memory (the log term is the
-    /// ordinal duplicate check, M <= 64). One checked read per array. Runs
-    /// after relocation, so array entries are final guest addresses.
+    /// O(M + E + A) time and O(M + A) memory, with at most 2M + 1 checked
+    /// reads (one per array). Runs after relocation, so array entries are final
+    /// guest addresses. `admit` decides, for every target of every phase before
+    /// the first call, whether it is an admitted call target (#63).
     pub fn new(
         modules: &[InitModule<'_>],
         memory: &Memory,
         caps: InitCaps,
-        caller: &impl InitCaller,
+        admit: impl Fn(GuestVa) -> bool,
     ) -> Result<Self, Error> {
         if caps.modules > MAX_INIT_MODULES
             || caps.edges > MAX_INIT_EDGES
@@ -388,14 +389,9 @@ impl Lifecycle {
             (Some((i, _)), None) => i,
             _ => return Err(Error::MainModule),
         };
-        let mut ordinals: Vec<usize> = modules.iter().map(|m| m.placement.ordinal).collect();
-        ordinals.sort_unstable();
-        if let Some(pair) = ordinals.windows(2).find(|p| p[0] == p[1]) {
-            return Err(Error::DuplicateModule { ordinal: pair[0] });
-        }
         let mut records = Vec::with_capacity(modules.len());
         for (i, m) in modules.iter().enumerate() {
-            if m.needed.iter().any(|&d| d >= modules.len() || d == main) {
+            if m.needed.iter().any(|&d| d >= modules.len()) {
                 return Err(Error::Dependency { module: i });
             }
             records.push(Records::new(i, m, i == main)?);
@@ -405,7 +401,7 @@ impl Lifecycle {
         let b = Builder {
             modules,
             memory,
-            caller,
+            admit,
         };
         let mut init = Vec::with_capacity(entries + 2 * modules.len());
         let mut ends = Vec::with_capacity(modules.len());
@@ -433,7 +429,7 @@ impl Lifecycle {
             fini_starts: fini_starts.into_boxed_slice(),
             state: State::Initializing,
             cursor: 0,
-            completed: 0,
+            fini_cursor: 0,
         })
     }
 
@@ -452,8 +448,11 @@ impl Lifecycle {
         self.state
     }
     /// Modules whose every initializer returned, in initialization order.
+    /// Observable at any time: during initialization it grows as calls return.
+    /// O(log M).
     pub fn completed(&self) -> &[usize] {
-        &self.order[..self.completed]
+        // Calls before `cursor` returned; the in-flight or failed one did not.
+        &self.order[..self.ends.partition_point(|&end| end <= self.cursor)]
     }
 
     /// Next initializer, marking it in flight, or `None` once all returned.
@@ -464,7 +463,6 @@ impl Lifecycle {
             _ => return Err(Error::Duplicate),
         }
         let Some(&call) = self.init.get(self.cursor) else {
-            self.completed = self.order.len();
             self.state = State::Initialized;
             return Ok(None);
         };
@@ -472,11 +470,24 @@ impl Lifecycle {
         Ok(Some(call))
     }
 
+    /// Stops initialization between calls. Completed modules stay completed
+    /// and can be finalized; the remaining initializers never run.
+    pub fn abort(&mut self) -> Result<(), Error> {
+        match self.state {
+            State::Initializing => {
+                self.state = State::InitAborted;
+                Ok(())
+            }
+            State::InitCall(_) | State::FiniCall(_) => Err(Error::Reentry),
+            _ => Err(Error::Order),
+        }
+    }
+
     /// Starts or continues finalization of the completed modules, in reverse.
     pub fn begin_fini(&mut self) -> Result<Option<InitCall>, Error> {
         match self.state {
-            State::Initialized | State::InitFailed(_) => {
-                self.cursor = match self.completed {
+            State::Initialized | State::InitFailed(_) | State::InitAborted => {
+                self.fini_cursor = match self.completed().len() {
                     0 => self.fini.len(),
                     c => self.fini_starts[c - 1],
                 };
@@ -487,7 +498,7 @@ impl Lifecycle {
             State::Initializing => return Err(Error::Order),
             State::Finalized | State::FiniFailed(_) => return Err(Error::Duplicate),
         }
-        let Some(&call) = self.fini.get(self.cursor) else {
+        let Some(&call) = self.fini.get(self.fini_cursor) else {
             self.state = State::Finalized;
             return Ok(None);
         };
@@ -504,21 +515,20 @@ impl Lifecycle {
         };
         if let Err(error) = result {
             let failure = Failure { call, error };
-            if fini {
-                self.state = State::FiniFailed(failure);
+            self.state = if fini {
+                State::FiniFailed(failure)
             } else {
-                // Modules whose calls all precede the failed one completed.
-                self.completed = self.ends.partition_point(|&end| end <= self.cursor);
-                self.state = State::InitFailed(failure);
-            }
+                State::InitFailed(failure)
+            };
             return Err(Error::Failed(failure));
         }
-        self.cursor += 1;
-        self.state = if fini {
-            State::Finalizing
+        if fini {
+            self.fini_cursor += 1;
+            self.state = State::Finalizing;
         } else {
-            State::Initializing
-        };
+            self.cursor += 1;
+            self.state = State::Initializing;
+        }
         Ok(())
     }
 

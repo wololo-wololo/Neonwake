@@ -28,16 +28,17 @@ fn rec(tag: u64, address: u64, count: usize) -> Initialization {
     }
 }
 
-/// Recording model: admits the code range, fails the call numbered `fail_at`.
+/// Admission model: only the code range.
+fn admitted(target: GuestVa) -> bool {
+    (CODE..CODE + CODE_BYTES).contains(&target.0)
+}
+/// Recording model: fails the call numbered `fail_at`.
 #[derive(Default)]
 struct Model {
     calls: Vec<InitCall>,
     fail_at: Option<usize>,
 }
 impl InitCaller for Model {
-    fn admit(&self, target: GuestVa) -> bool {
-        (CODE..CODE + CODE_BYTES).contains(&target.0)
-    }
     fn call(&mut self, call: InitCall) -> Result<(), crate::Error> {
         let n = self.calls.len();
         self.calls.push(call);
@@ -50,7 +51,6 @@ impl InitCaller for Model {
 
 struct Spec {
     role: Role,
-    ordinal: usize,
     bias: u64,
     needed: Vec<usize>,
     records: Vec<Initialization>,
@@ -58,29 +58,29 @@ struct Spec {
 fn spec(main: bool, needed: &[usize]) -> Spec {
     Spec {
         role: if main { Role::Main } else { Role::Shared },
-        ordinal: 0,
         bias: 0,
         needed: needed.to_vec(),
         records: Vec::new(),
     }
 }
-/// Module 0 is main; ordinals are positions unless a spec overrides them.
-fn graph(needed: &[&[usize]]) -> Vec<Spec> {
+/// Module `main` is the main module.
+fn graph_at(needed: &[&[usize]], main: usize) -> Vec<Spec> {
     needed
         .iter()
         .enumerate()
-        .map(|(i, n)| Spec {
-            ordinal: i,
-            ..spec(i == 0, n)
-        })
+        .map(|(i, n)| spec(i == main, n))
         .collect()
+}
+fn graph(needed: &[&[usize]]) -> Vec<Spec> {
+    graph_at(needed, 0)
 }
 fn modules(specs: &[Spec]) -> Vec<InitModule<'_>> {
     specs
         .iter()
-        .map(|s| InitModule {
+        .enumerate()
+        .map(|(i, s)| InitModule {
             placement: ModulePlacement {
-                ordinal: s.ordinal,
+                ordinal: i,
                 role: s.role,
                 bias: s.bias,
             },
@@ -90,7 +90,7 @@ fn modules(specs: &[Spec]) -> Vec<InitModule<'_>> {
         .collect()
 }
 fn plan_with(specs: &[Spec], m: &Memory, caps: InitCaps) -> Result<Lifecycle, Error> {
-    Lifecycle::new(&modules(specs), m, caps, &Model::default())
+    Lifecycle::new(&modules(specs), m, caps, admitted)
 }
 fn plan(specs: &[Spec]) -> Result<Lifecycle, Error> {
     plan_with(specs, &memory(), InitCaps::MAX)
@@ -99,26 +99,44 @@ fn order(needed: &[&[usize]]) -> Vec<usize> {
     plan(&graph(needed)).unwrap().order().to_vec()
 }
 
-/// Independent recursive statement of the documented rule.
-fn oracle(needed: &[Vec<usize>]) -> Vec<usize> {
-    fn visit(m: usize, needed: &[Vec<usize>], seen: &mut [bool], out: &mut Vec<usize>) {
-        if std::mem::replace(&mut seen[m], true) {
-            return;
-        }
-        for &d in needed[m].iter().rev() {
-            visit(d, needed, seen, out);
-        }
-        out.push(m);
+/// Independent statement of FreeBSD rtld's startup rule, written from
+/// `initlist_add_objects`/`initlist_add_neededs` rather than from the planner:
+/// mark scanned before descending, process the rest of the needed list before
+/// the current entry, append the object after its needed objects.
+fn rtld_oracle(needed: &[Vec<usize>], main: usize) -> Vec<usize> {
+    struct Walk<'a> {
+        needed: &'a [Vec<usize>],
+        scanned: Vec<bool>,
+        list: Vec<usize>,
     }
-    let mut seen = vec![false; needed.len()];
-    let mut out = Vec::new();
-    for root in (1..needed.len()).rev().chain([0]) {
-        visit(root, needed, &mut seen, &mut out);
+    impl Walk<'_> {
+        fn add_objects(&mut self, obj: usize) {
+            if self.scanned[obj] {
+                return;
+            }
+            self.scanned[obj] = true;
+            if !self.needed[obj].is_empty() {
+                self.add_neededs(obj, 0);
+            }
+            self.list.push(obj);
+        }
+        fn add_neededs(&mut self, obj: usize, entry: usize) {
+            if entry + 1 < self.needed[obj].len() {
+                self.add_neededs(obj, entry + 1);
+            }
+            self.add_objects(self.needed[obj][entry]);
+        }
     }
-    out
+    let mut walk = Walk {
+        needed,
+        scanned: vec![false; needed.len()],
+        list: Vec::new(),
+    };
+    walk.add_objects(main);
+    walk.list
 }
 /// Order-free property: a permutation, every dependency first, main last.
-fn valid(order: &[usize], needed: &[Vec<usize>]) -> bool {
+fn valid(order: &[usize], needed: &[Vec<usize>], main: usize) -> bool {
     let mut at = vec![usize::MAX; needed.len()];
     for (p, &m) in order.iter().enumerate() {
         if at[m] != usize::MAX {
@@ -127,30 +145,44 @@ fn valid(order: &[usize], needed: &[Vec<usize>]) -> bool {
         at[m] = p;
     }
     order.len() == needed.len()
-        && order.last() == Some(&0)
+        && order.last() == Some(&main)
         && (0..needed.len()).all(|m| needed[m].iter().all(|&d| at[d] < at[m]))
 }
 
 #[test]
-fn chain_diamond_and_forest_orders_put_dependencies_first_and_main_last() {
+fn chain_diamond_and_load_order_cases_follow_rtld_startup_order() {
     // main -> 1 -> 2 -> 3
     assert_eq!(order(&[&[1], &[2], &[3], &[]]), [3, 2, 1, 0]);
-    // Diamond: main needs 1 and 2; both need 3. Roots in reverse input
-    // (load) order visit 3, 2, 1 before main, whatever main declares.
+    // Diamond: 1 and 2 need 3. Main's last declared dependency goes first.
     assert_eq!(order(&[&[1, 2], &[3], &[3], &[]]), [3, 2, 1, 0]);
-    assert_eq!(order(&[&[2, 1], &[3], &[3], &[]]), [3, 2, 1, 0]);
-    // Root 3 needs 1 and 2: the last declared dependency is visited first.
-    assert_eq!(order(&[&[3], &[], &[], &[1, 2]]), [2, 1, 3, 0]);
+    assert_eq!(order(&[&[2, 1], &[3], &[3], &[]]), [3, 1, 2, 0]);
+    // Load order [main, A, B, C], main needs [A, B], A needs [C]: B, C, A, main.
+    assert_eq!(order(&[&[1, 2], &[3], &[], &[]]), [2, 3, 1, 0]);
+    // Input position does not matter, only the walk from main.
     assert_eq!(order(&[&[3], &[], &[], &[2, 1]]), [1, 2, 3, 0]);
-    // Forest: 3 and 4 are unreachable from main; roots in reverse input order.
-    assert_eq!(order(&[&[1], &[], &[], &[2], &[]]), [4, 2, 3, 1, 0]);
+    // Main need not be first.
+    let g = graph_at(&[&[], &[0, 2], &[]], 1);
+    assert_eq!(plan(&g).unwrap().order(), [2, 0, 1]);
     // Duplicate edges (an import and a DT_NEEDED to one provider) are harmless.
     assert_eq!(order(&[&[1, 1], &[]]), [1, 0]);
     assert_eq!(order(&[&[]]), [0]);
 }
 
 #[test]
-fn random_acyclic_sets_match_the_recursive_oracle() {
+fn modules_unreachable_from_main_are_rejected() {
+    assert_eq!(
+        plan(&graph(&[&[1], &[], &[]])).unwrap_err(),
+        Error::Unreachable { module: 2 }
+    );
+    // Reaching main from a preloaded-style module does not make it reachable.
+    assert_eq!(
+        plan(&graph(&[&[], &[2], &[]])).unwrap_err(),
+        Error::Unreachable { module: 1 }
+    );
+}
+
+#[test]
+fn random_acyclic_sets_match_the_rtld_oracle() {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |n: u64| {
         x ^= x << 13;
@@ -160,18 +192,35 @@ fn random_acyclic_sets_match_the_recursive_oracle() {
     };
     for _ in 0..2000 {
         let count = 1 + next(10) as usize;
-        // Edges only to higher positions: acyclic, and never onto main (0).
-        let needed: Vec<Vec<usize>> = (0..count)
-            .map(|m| {
-                let higher = (count - m - 1) as u64;
-                let edges = if higher == 0 { 0 } else { next(4) };
-                (0..edges).map(|_| m + 1 + next(higher) as usize).collect()
-            })
-            .collect();
+        // rank -> position, shuffled; rank 0 is main. Edges go from a lower to a
+        // higher rank (acyclic), so in positions they point both ways.
+        let mut position: Vec<usize> = (0..count).collect();
+        for i in (1..count).rev() {
+            position.swap(i, next(i as u64 + 1) as usize);
+        }
+        let mut by_rank: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for rank in 1..count {
+            // One edge from an earlier rank keeps every module reachable.
+            by_rank[next(rank as u64) as usize].push(rank);
+        }
+        for (rank, deps) in by_rank.iter_mut().enumerate().take(count - 1) {
+            for _ in 0..next(3) {
+                let higher = (count - rank - 1) as u64;
+                deps.push(rank + 1 + next(higher) as usize);
+            }
+        }
+        let mut needed = vec![Vec::new(); count];
+        for (rank, deps) in by_rank.iter_mut().enumerate() {
+            for i in (1..deps.len()).rev() {
+                deps.swap(i, next(i as u64 + 1) as usize);
+            }
+            needed[position[rank]] = deps.iter().map(|&d| position[d]).collect();
+        }
+        let main = position[0];
         let refs: Vec<&[usize]> = needed.iter().map(Vec::as_slice).collect();
-        let got = order(&refs);
-        assert_eq!(got, oracle(&needed), "{needed:?}");
-        assert!(valid(&got, &needed), "{needed:?}");
+        let got = plan(&graph_at(&refs, main)).unwrap().order().to_vec();
+        assert_eq!(got, rtld_oracle(&needed, main), "{needed:?} main {main}");
+        assert!(valid(&got, &needed, main), "{needed:?} main {main}");
     }
 }
 
@@ -181,23 +230,20 @@ fn cycles_are_rejected_naming_the_cycle() {
         plan(&graph(&[&[1], &[1]])).unwrap_err(),
         Error::Cycle([1].into())
     );
-    // 1 -> 2 -> 3 -> 1. Root 3 is visited first.
+    // 1 -> 2 -> 3 -> 1.
     let err = plan(&graph(&[&[1], &[2], &[3], &[1]])).unwrap_err();
-    assert_eq!(err, Error::Cycle([3, 1, 2].into()));
+    assert_eq!(err, Error::Cycle([1, 2, 3].into()));
     assert_eq!(err.code(), "init-dependency-cycle");
-    // A cycle beside an acyclic prefix names only the cycle.
+    // A cycle below an acyclic prefix names only the cycle.
     let err = plan(&graph(&[&[1], &[2], &[3], &[4], &[3]])).unwrap_err();
-    assert_eq!(err, Error::Cycle([4, 3].into()));
+    assert_eq!(err, Error::Cycle([3, 4].into()));
+    // A dependency on main is a cycle through main.
+    let err = plan(&graph(&[&[1], &[0]])).unwrap_err();
+    assert_eq!(err, Error::Cycle([0, 1].into()));
 }
 
 #[test]
 fn set_shape_is_checked_before_ordering() {
-    let mut dup = graph(&[&[1], &[]]);
-    dup[1].ordinal = 0;
-    assert_eq!(
-        plan(&dup).unwrap_err(),
-        Error::DuplicateModule { ordinal: 0 }
-    );
     let mut none = graph(&[&[]]);
     none[0].role = Role::Shared;
     assert_eq!(plan(&none).unwrap_err(), Error::MainModule);
@@ -208,10 +254,6 @@ fn set_shape_is_checked_before_ordering() {
     assert_eq!(
         plan(&graph(&[&[2], &[]])).unwrap_err(),
         Error::Dependency { module: 0 }
-    );
-    assert_eq!(
-        plan(&graph(&[&[], &[0]])).unwrap_err(),
-        Error::Dependency { module: 1 }
     );
 }
 
@@ -310,6 +352,77 @@ fn phases_follow_rtld_order_and_arrays_come_from_memory() {
     lc.run_fini(&mut model).unwrap();
     assert_eq!(model.calls[7..], fini_sequence());
     assert_eq!(lc.state(), State::Finalized);
+}
+
+#[test]
+fn zero_init_and_fini_mean_none_even_with_a_bias() {
+    let m = memory();
+    let mut g = process(&m);
+    // lib's bias is nonzero, so bias + 0 is a nonzero target if 0 were not
+    // "none"; admit everything so such a call could not hide as Unadmitted.
+    g[1].records[0].address = 0;
+    g[1].records[1].address = 0;
+    let lc = Lifecycle::new(&modules(&g), &m, InitCaps::MAX, |_| true).unwrap();
+    let init: Vec<_> = init_sequence()
+        .into_iter()
+        .filter(|c| c.phase != Phase::Init || c.module != 1)
+        .collect();
+    let fini: Vec<_> = fini_sequence()
+        .into_iter()
+        .filter(|c| c.phase != Phase::Fini)
+        .collect();
+    assert_eq!(lc.init_calls(), init);
+    assert_eq!(lc.fini_calls(), fini);
+}
+
+#[test]
+fn completed_is_observable_during_initialization() {
+    let m = memory();
+    let mut lc = plan_with(&process(&m), &m, InitCaps::MAX).unwrap();
+    let mut seen = Vec::new();
+    while let Some(_call) = lc.begin_init().unwrap() {
+        seen.push(lc.completed().len());
+        lc.finish(Ok(())).unwrap();
+    }
+    // Calls 0-4 run before lib completes (end 5), 5-6 before main does.
+    assert_eq!(seen, [0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(lc.completed(), [1, 0]);
+    // A module with no calls completes as soon as its predecessors have.
+    let g = graph(&[&[1], &[]]);
+    let lc = plan_with(&g, &m, InitCaps::MAX).unwrap();
+    assert_eq!(lc.completed(), [1, 0]);
+}
+
+#[test]
+fn abort_between_calls_keeps_completed_modules_finalizable() {
+    let m = memory();
+    let mut lc = plan_with(&process(&m), &m, InitCaps::MAX).unwrap();
+    let mut model = Model::default();
+    for _ in 0..6 {
+        let call = lc.begin_init().unwrap().unwrap();
+        lc.finish(model.call(call)).unwrap();
+    }
+    let in_flight = lc.begin_init().unwrap().unwrap();
+    assert_eq!(lc.abort(), Err(Error::Reentry));
+    lc.finish(model.call(in_flight)).unwrap();
+    // Every call returned, but initialization has not been declared finished.
+    lc.abort().unwrap();
+    assert_eq!(lc.state(), State::InitAborted);
+    assert_eq!(lc.abort(), Err(Error::Order));
+    assert_eq!(lc.begin_init(), Err(Error::Duplicate));
+    assert_eq!(lc.completed(), [1, 0]);
+
+    let mut lc = plan_with(&process(&m), &m, InitCaps::MAX).unwrap();
+    let mut model = Model::default();
+    for _ in 0..5 {
+        let call = lc.begin_init().unwrap().unwrap();
+        lc.finish(model.call(call)).unwrap();
+    }
+    lc.abort().unwrap();
+    assert_eq!(lc.completed(), [1]);
+    lc.run_fini(&mut model).unwrap();
+    assert_eq!(model.calls[5..], fini_sequence()[2..]);
+    assert_eq!(lc.abort(), Err(Error::Order));
 }
 
 #[test]
@@ -537,10 +650,8 @@ fn caps_hold_at_the_limit_and_reject_one_past_it() {
     let want: Vec<usize> = (0..MAX_INIT_MODULES).rev().collect();
     assert_eq!(plan_with(&g, &m, InitCaps::MAX).unwrap().order(), want);
     let mut over = graph(&refs);
-    over.push(Spec {
-        ordinal: MAX_INIT_MODULES,
-        ..spec(false, &[])
-    });
+    over[MAX_INIT_MODULES - 1].needed.push(MAX_INIT_MODULES);
+    over.push(spec(false, &[]));
     assert_eq!(
         plan_with(&over, &m, InitCaps::MAX).unwrap_err(),
         Error::Limit
