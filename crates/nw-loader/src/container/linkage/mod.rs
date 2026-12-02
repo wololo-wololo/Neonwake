@@ -218,9 +218,11 @@ impl<'a> LinkageReport<'a> {
     pub fn dependencies(&self) -> &[DependencyRequirement] {
         &self.dependencies
     }
-    pub fn candidates(&self, symbol_index: usize) -> Option<&[Candidate<'a>]> {
+    /// Candidates of `symbols()[requirement_index]`, an index into the flattened
+    /// supplied-set list rather than a per-module `SymbolRequirement::symbol_index`.
+    pub fn candidates(&self, requirement_index: usize) -> Option<&[Candidate<'a>]> {
         self.symbols
-            .get(symbol_index)
+            .get(requirement_index)
             .map(|s| &self.exports[s.candidates.clone()])
     }
     pub fn dependency_candidates(

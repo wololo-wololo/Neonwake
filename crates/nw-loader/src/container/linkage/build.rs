@@ -22,7 +22,8 @@ fn analyze_budgeted<'a>(
         let d = m.metadata();
         cost::charge(&mut records, d.names().len(), w.limits.declarations)?;
         cost::charge(&mut records, d.attributes().len(), w.limits.declarations)?;
-        cost::charge(&mut names, d.names().len(), w.limits.declarations)?;
+        // Names are a subset of the records already admitted above.
+        names += d.names().len();
         cost::charge(&mut symbols, d.symbols().len(), w.limits.symbols)?;
         cost::charge(
             &mut relocations,
