@@ -737,6 +737,8 @@ fn graphics_programs_lower_with_their_interfaces() {
         assert_eq!((i.stage, i.params, i.targets), (Stage::Pixel, 1, 0b111));
         assert!(i.barycentric);
         assert_eq!(i.descriptor_set(), 1);
+        // Two subgroup scalars, FragCoord, and both barycentric triples.
+        assert_eq!(i.pixel_builtin_components, 12);
         // The interpreter runs both: the vertices get their positions.
         let f = graphics_programs::compile(wave, Stage::Vertex).unwrap();
         let exports = graphics_programs::run_vertex(&f).unwrap();
@@ -819,6 +821,59 @@ fn stages_reject_operations_of_other_stages() {
     ));
 }
 
+#[test]
+fn graphics_reject_missing_required_exports() {
+    let (function, plan) = compile_stage(&[S_ENDPGM], 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Invalid(_))
+    ));
+    let mut position = exp(12, 0xF, [0; 4], false, false).to_vec();
+    position.push(S_ENDPGM);
+    let (function, plan) = compile_stage(&position, 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Invalid(_))
+    ));
+    for (done, vm) in [(true, false), (false, true)] {
+        let mut color = exp(0, 0xF, [0; 4], done, vm).to_vec();
+        color.push(S_ENDPGM);
+        let (function, plan) = compile_stage(&color, 32, Stage::Pixel);
+        assert!(matches!(
+            spirv::emit_pixel(&function, &plan),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn graphics_reject_operations_that_observe_wave_packing() {
+    let mut exec_hi = vec![vop1(OP_V_MOV_B32, 0, EXEC_HI)];
+    exec_hi.extend(exp(0, 0xF, [0; 4], true, true));
+    exec_hi.push(S_ENDPGM);
+    let (function, plan) = compile_stage(&exec_hi, 64, Stage::Pixel);
+    assert!(matches!(
+        spirv::emit_pixel(&function, &plan),
+        Err(Error::Unsupported { .. })
+    ));
+
+    let mut vertex = vop3(0x360, 0, vgpr(0), inline_u32(0), 0).to_vec(); // v_readlane_b32
+    vertex.push(vop1(OP_V_MOV_B32, 0, 0));
+    vertex.extend(exp(12, 0xF, [0; 4], true, false));
+    vertex.push(S_ENDPGM);
+    let mut options = TranslateOptions::with_user_data(32, Stage::Vertex, 0);
+    options.vgprs = vec![(
+        0,
+        nw_shader::translate::InputValue::System(nw_shader::ssa::SystemValue::VertexIndex),
+    )];
+    let (function, plan) =
+        compile_planned(&vertex, graphics_programs::CODE_ADDRESS, &options).unwrap();
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
 /// The pixel program on the interpreter: what each lane writes, against values
 /// computed here from the fixture's attributes.
 #[test]
@@ -846,6 +901,9 @@ fn graphics_pixel_program_writes_kills_and_overwrites() {
     for wave in [32, 64] {
         let f = graphics_programs::compile(wave, Stage::Pixel).unwrap();
         let exports = run_pixel(&f, params, &launch).unwrap();
+        let completion = exports.last().unwrap();
+        assert!(completion.attr.done && !completion.attr.valid_mask);
+        assert!(completion.lanes.iter().all(|&(_, exec)| !exec));
         for (k, &[i, j, li, lj]) in lanes.iter().enumerate() {
             let got = written(&exports, k);
             if k == 2 {

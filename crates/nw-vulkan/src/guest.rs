@@ -523,12 +523,7 @@ pub fn run_graphics(
     if !(runs_waves(details, v, stages) && runs_waves(details, p, stages)) {
         return Err(Error::UnsupportedWave);
     }
-    // Locations below the highest param each take four components.
-    let components = 4 * (32 - v.params.leading_zeros());
-    let supported = targets <= limits.max_color_attachments
-        && targets <= limits.max_fragment_output_attachments
-        && components <= limits.max_vertex_output_components
-        && components <= limits.max_fragment_input_components
+    let supported = graphics_limits(&limits, v, p, targets)
         && feature("vertexPipelineStoresAndAtomics")
         && feature("fragmentStoresAndAtomics")
         && feature("shaderDemoteToHelperInvocation")
@@ -572,6 +567,27 @@ pub fn run_graphics(
         targets,
         messages: messages.take(),
     })
+}
+
+fn graphics_limits(
+    limits: &vk::PhysicalDeviceLimits,
+    vertex: &Interface,
+    pixel: &Interface,
+    targets: u32,
+) -> bool {
+    // User-defined locations consume slots through the highest location, and
+    // built-in inputs and outputs also count (VUID-RuntimeSpirv-Location-06272).
+    let param_components = |params: u32| 4 * (32 - params.leading_zeros());
+    let vertex_components = param_components(vertex.params) + 4; // Position
+    let pixel_components = param_components(pixel.params) + pixel.pixel_builtin_components;
+    // Only the declared color outputs and one fragment status buffer count
+    // against the combined output limit (VUID-RuntimeSpirv-Location-06428).
+    let pixel_outputs = pixel.targets.count_ones() + 1;
+    targets <= limits.max_color_attachments
+        && targets <= limits.max_fragment_output_attachments
+        && vertex_components <= limits.max_vertex_output_components
+        && pixel_components <= limits.max_fragment_input_components
+        && pixel_outputs <= limits.max_fragment_combined_output_resources
 }
 
 /// A draw's status words and target pixels.
@@ -749,6 +765,42 @@ unsafe fn draw(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn graphics_limits_count_stage_locations_builtins_and_storage() {
+        use nw_shader::{ssa::Stage, testing::graphics_programs};
+
+        let vertex = graphics_programs::module(32, Stage::Vertex).unwrap();
+        let pixel = graphics_programs::module(32, Stage::Pixel).unwrap();
+        let mut v = vertex.interface().clone();
+        let mut p = pixel.interface().clone();
+        let mut limits = vk::PhysicalDeviceLimits {
+            max_color_attachments: 8,
+            max_fragment_output_attachments: 8,
+            max_vertex_output_components: 128,
+            max_fragment_input_components: 16,
+            max_fragment_combined_output_resources: 4,
+            ..Default::default()
+        };
+        // A sparse vertex location neither disappears from the vertex check
+        // nor consumes fragment input slots if the pixel shader does not use it.
+        v.params |= 1 << 30;
+        assert!(graphics_limits(&limits, &v, &p, 3));
+        v.params |= 1 << 31;
+        assert!(!graphics_limits(&limits, &v, &p, 3));
+        v.params &= !(1 << 31);
+
+        limits.max_fragment_input_components -= 1;
+        assert!(!graphics_limits(&limits, &v, &p, 3));
+        limits.max_fragment_input_components += 1;
+
+        p.targets |= 1 << 3;
+        assert!(!graphics_limits(&limits, &v, &p, 4));
+        p.targets = 0b1000_0011;
+        assert!(graphics_limits(&limits, &v, &p, 8));
+        limits.max_fragment_output_attachments -= 1;
+        assert!(!graphics_limits(&limits, &v, &p, 8));
+    }
 
     thread_local! {
         static CONTENT_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };

@@ -1211,3 +1211,112 @@ fn guest_triangles_match_the_interpreter() {
     }
     assert!(ran > 0, "no device drew the guest triangle");
 }
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
+    use nw_shader::{
+        ssa::{ExportAttr, ICmp, Merge, Stage, SystemValue, Terminator},
+        testing::{compile_planned, graphics_programs},
+        translate::TranslateOptions,
+    };
+    use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Path {
+        MissingVm,
+        MissingDone,
+        EarlyDone,
+    }
+
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let vertex = graphics_programs::module(wave, Stage::Vertex).unwrap();
+        let address = graphics_programs::CODE_ADDRESS;
+        let options = TranslateOptions::with_user_data(wave, Stage::Pixel, 0);
+        let (_, plan) = compile_planned(&[S_ENDPGM], address, &options).unwrap();
+        for path in [Path::MissingVm, Path::MissingDone, Path::EarlyDone] {
+            let mut f = Function::new(wave, Stage::Pixel, address);
+            let entry = f.new_block();
+            let send = f.new_block();
+            let finish = f.new_block();
+            f.order = vec![entry, send, finish];
+            let color = f.const_u32(1);
+            let exec = f.const_bool(true);
+            let export = |f: &mut Function, block, target, done, valid_mask| {
+                f.append(
+                    block,
+                    Op::Export(ExportAttr {
+                        target,
+                        enable: if target == 0 { 0xF } else { 0 },
+                        compressed: false,
+                        done,
+                        valid_mask,
+                    }),
+                    Type::VOID,
+                    vec![color, color, color, color, exec],
+                );
+            };
+            export(
+                &mut f,
+                entry,
+                0,
+                path == Path::EarlyDone,
+                path != Path::MissingVm,
+            );
+
+            // FragCoord.x is positive here, so comparing its f32 encoding
+            // splits the triangle at the viewport midpoint.
+            let x = f.append(
+                entry,
+                Op::SystemValue(SystemValue::FragCoord(0)),
+                Type::U32,
+                vec![],
+            );
+            let midpoint = f.const_u32((TARGET_EXTENT as f32 * 0.5).to_bits());
+            let send_export = f.append(entry, Op::ICmp(ICmp::ULt), Type::BOOL, vec![x, midpoint]);
+            f.block_mut(entry).merge = Merge::Selection { merge: finish };
+            f.block_mut(entry).term = Terminator::CondBranch {
+                cond: send_export,
+                then_block: send,
+                else_block: finish,
+            };
+
+            export(
+                &mut f,
+                send,
+                9,
+                path == Path::MissingDone,
+                path == Path::MissingVm,
+            );
+            f.block_mut(send).term = Terminator::Branch(finish);
+            if path == Path::MissingVm {
+                export(&mut f, finish, 9, true, false);
+            }
+            f.block_mut(finish).term = Terminator::Return;
+            let preds = f.compute_preds();
+            for (block, preds) in f.blocks.iter_mut().zip(preds) {
+                block.preds = preds;
+            }
+            let pixel = spirv::emit_pixel(&f, &plan).unwrap();
+            for device in 0..devices() {
+                let run = match run_graphics(device, &vertex, &pixel, [0; 4]) {
+                    Ok(run) => run,
+                    Err(Error::UnsupportedWave | Error::UnsupportedDevice) => continue,
+                    Err(error) => panic!("device {device}: {error:?}"),
+                };
+                assert!(run.messages.is_empty(), "{:?}", run.messages);
+                if run.status.iter().any(|&s| s & status::WAVE_LAYOUT != 0) {
+                    continue;
+                }
+                assert_eq!(
+                    run.status,
+                    [0, status::UNDEFINED],
+                    "device {device} wave{wave}: {path:?}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device drew the guest triangle");
+}
