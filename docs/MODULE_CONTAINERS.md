@@ -114,6 +114,8 @@ separate from the borrowed parser's metadata costs above. Output is redacted JSO
 structure is valid, unsupported, rejected or untested; payload_mapping is mapped,
 unavailable, rejected or not-attempted. Exit 0 means the bounded payload map was
 proven, 1 means malformed/rejected input and 3 means unavailable/unsupported work.
+A valid container whose non-owning program ranges lack proven bytes reports
+`missing-file-source` as unavailable (exit 3); a LOAD without its owner is rejected.
 Unknown logical_file_bytes is null, never a fabricated zero. Authentication is
 always not-verified, loader_abi not-checked and execution not-attempted. A mapped
 result does not imply the reconstructed ELF meets the existing loader's ABI.
