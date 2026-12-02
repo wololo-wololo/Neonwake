@@ -1,0 +1,349 @@
+use super::*;
+
+pub(super) fn tls(address: u64, init: u64, memory: u64, alignment: u64) -> Tls {
+    Tls {
+        address,
+        initialized_bytes: init,
+        memory_bytes: memory,
+        alignment,
+    }
+}
+pub(super) const LAYOUT: TlsLayout = TlsLayout {
+    tcb_bytes: 64,
+    tcb_align: 16,
+    self_pointer: Some(0),
+    dtv_pointer: Some(8),
+};
+fn plan(modules: &[Tls]) -> Result<StaticTlsPlan, Error> {
+    let refs: Vec<&Tls> = modules.iter().collect();
+    StaticTlsPlan::new(&refs, LAYOUT, TlsCaps::MAX)
+}
+fn offsets(p: &StaticTlsPlan) -> Vec<u64> {
+    (0..p.len())
+        .map(|i| p.tp_offset(p.module_id(i).unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn offsets_are_nonzero_and_follow_variant_two() {
+    // 5 bytes @8 -> 8; 3 @16 -> round_up(8 + 3, 16) = 16; 100 @64 -> 128.
+    let p = plan(&[tls(0, 5, 5, 8), tls(16, 1, 3, 16), tls(64, 0, 100, 64)]).unwrap();
+    assert_eq!(offsets(&p), [8, 16, 128]);
+    assert_eq!(p.alignment(), 64);
+    assert_eq!(p.static_bytes(), 128);
+    // DTV after the 64-byte TCB: generation plus three entries.
+    assert_eq!(p.dtv_offset(), Some(192));
+    assert_eq!(p.block_bytes(), 192 + 4 * 8);
+    let id = p.module_id(1).unwrap();
+    assert_eq!((id.index(), id.generation()), (2, p.generation()));
+    assert_eq!(p.template_bytes(id), Ok((1, 3)));
+}
+
+#[test]
+fn mixed_alignments_keep_every_block_aligned_below_an_aligned_tp() {
+    let p = plan(&[
+        tls(0, 1, 1, 1),
+        tls(0, 7, 9, 4096),
+        tls(0, 0, 3, 2),
+        tls(0, 2, 2, 32),
+    ])
+    .unwrap();
+    assert_eq!(offsets(&p), [1, 4096, 4100, 4128]);
+    assert_eq!(p.alignment(), 4096);
+    assert_eq!(p.static_bytes(), 8192);
+    let aligns = [1, 4096, 2, 32];
+    for (i, off) in offsets(&p).into_iter().enumerate() {
+        // tp = static_bytes for a block starting at 0.
+        assert!((p.static_bytes() - off).is_multiple_of(aligns[i]));
+    }
+}
+
+#[test]
+fn zero_memory_module_and_empty_plan_are_supported() {
+    let p = plan(&[tls(0, 0, 0, 1), tls(0, 4, 4, 4)]).unwrap();
+    assert_eq!(offsets(&p), [0, 4]);
+    let empty = plan(&[]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.static_bytes(), 0);
+    assert_eq!(empty.block_bytes(), 64 + 8);
+    let no_dtv = StaticTlsPlan::new(
+        &[],
+        TlsLayout {
+            dtv_pointer: None,
+            ..LAYOUT
+        },
+        TlsCaps::MAX,
+    )
+    .unwrap();
+    assert_eq!((no_dtv.dtv_offset(), no_dtv.block_bytes()), (None, 64));
+}
+
+#[test]
+fn every_descriptor_rejection_is_distinct() {
+    assert_eq!(plan(&[tls(0, 0, 1, 0)]).err(), Some(Error::Alignment));
+    assert_eq!(plan(&[tls(0, 0, 1, 12)]).err(), Some(Error::Alignment));
+    assert_eq!(plan(&[tls(0, 2, 1, 1)]).err(), Some(Error::TemplateSize));
+    assert_eq!(plan(&[tls(4, 1, 1, 8)]).err(), Some(Error::Misaligned));
+    assert_eq!(
+        plan(&[tls(0, 0, 1, MAX_TLS_ALIGNMENT * 2)]).err(),
+        Some(Error::Limit)
+    );
+    assert_eq!(
+        plan(&[tls(0, 0, 8, 8), tls(0, 0, u64::MAX - 4, 1)]).err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(
+        plan(&[tls(0, 0, u64::MAX, 16)]).err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(
+        plan(&[tls(0, 0, MAX_STATIC_TLS_BYTES + 1, 1)]).err(),
+        Some(Error::Limit)
+    );
+    // Within the cap per module, but the sum plus padding is not.
+    let half = MAX_STATIC_TLS_BYTES / 2;
+    assert!(plan(&[tls(0, 0, half, 1), tls(0, 0, half, 1)]).is_ok());
+    assert_eq!(
+        plan(&[tls(0, 0, half, 1), tls(0, 0, half, 1), tls(0, 0, 1, 1)]).err(),
+        Some(Error::Limit)
+    );
+    // Final rounding to the TCB alignment counts against the cap.
+    assert_eq!(
+        plan(&[tls(0, 0, MAX_STATIC_TLS_BYTES - 1, 1)]).map(|p| p.static_bytes()),
+        Ok(MAX_STATIC_TLS_BYTES)
+    );
+    let caps = TlsCaps {
+        static_bytes: 17,
+        ..TlsCaps::MAX
+    };
+    let m = tls(0, 0, 17, 1);
+    assert_eq!(
+        StaticTlsPlan::new(&[&m], LAYOUT, caps).err(),
+        Some(Error::Limit)
+    );
+}
+
+#[test]
+fn caps_are_checked_before_module_work() {
+    let bad = tls(0, 9, 1, 3);
+    let many: Vec<&Tls> = vec![&bad; MAX_TLS_MODULES + 1];
+    // The count fails before the first (invalid) descriptor is examined.
+    assert_eq!(
+        StaticTlsPlan::new(&many, LAYOUT, TlsCaps::MAX).err(),
+        Some(Error::Limit)
+    );
+    let caps = TlsCaps {
+        modules: 1,
+        ..TlsCaps::MAX
+    };
+    assert_eq!(
+        StaticTlsPlan::new(&[&bad, &bad], LAYOUT, caps).err(),
+        Some(Error::Limit)
+    );
+    for caps in [
+        TlsCaps {
+            modules: MAX_TLS_MODULES + 1,
+            ..TlsCaps::MAX
+        },
+        TlsCaps {
+            static_bytes: MAX_STATIC_TLS_BYTES + 1,
+            ..TlsCaps::MAX
+        },
+        TlsCaps {
+            alignment: MAX_TLS_ALIGNMENT * 2,
+            ..TlsCaps::MAX
+        },
+    ] {
+        assert_eq!(
+            StaticTlsPlan::new(&[], LAYOUT, caps).err(),
+            Some(Error::Limit)
+        );
+    }
+    let ok = tls(0, 0, 1, 1);
+    let full: Vec<&Tls> = vec![&ok; MAX_TLS_MODULES];
+    let p = StaticTlsPlan::new(&full, LAYOUT, TlsCaps::MAX).unwrap();
+    assert_eq!(p.module_id(MAX_TLS_MODULES - 1).unwrap().index(), 256);
+    assert_eq!(p.module_id(MAX_TLS_MODULES), None);
+}
+
+#[test]
+fn layout_parameter_is_validated() {
+    let check = |layout| StaticTlsPlan::new(&[], layout, TlsCaps::MAX).err();
+    assert_eq!(
+        check(TlsLayout {
+            tcb_align: 0,
+            ..LAYOUT
+        }),
+        Some(Error::Alignment)
+    );
+    assert_eq!(
+        check(TlsLayout {
+            tcb_align: 24,
+            ..LAYOUT
+        }),
+        Some(Error::Alignment)
+    );
+    assert_eq!(
+        check(TlsLayout {
+            tcb_align: MAX_TLS_ALIGNMENT * 2,
+            ..LAYOUT
+        }),
+        Some(Error::Limit)
+    );
+    for bad in [
+        TlsLayout {
+            tcb_bytes: 0,
+            ..LAYOUT
+        },
+        TlsLayout {
+            tcb_bytes: MAX_TCB_BYTES + 1,
+            ..LAYOUT
+        },
+        TlsLayout {
+            self_pointer: Some(4),
+            ..LAYOUT
+        },
+        TlsLayout {
+            dtv_pointer: Some(64),
+            ..LAYOUT
+        },
+        TlsLayout {
+            dtv_pointer: Some(u64::MAX - 7),
+            ..LAYOUT
+        },
+        TlsLayout {
+            dtv_pointer: Some(0),
+            ..LAYOUT
+        },
+    ] {
+        assert_eq!(check(bad), Some(Error::Layout), "{bad:?}");
+    }
+    // A nonzero self-pointer offset is a valid parameter, not a fixed constant.
+    assert!(
+        check(TlsLayout {
+            self_pointer: Some(56),
+            dtv_pointer: None,
+            ..LAYOUT
+        })
+        .is_none()
+    );
+}
+
+#[test]
+fn identities_from_other_plans_or_positions_are_stale() {
+    let a = plan(&[tls(0, 1, 1, 1)]).unwrap();
+    let b = plan(&[tls(0, 1, 1, 1)]).unwrap();
+    assert_ne!(a.generation(), b.generation());
+    let id = a.module_id(0).unwrap();
+    assert_eq!(a.tp_offset(id), Ok(1));
+    assert_eq!(b.tp_offset(id), Err(Error::StaleModule));
+    let forged = TlsModuleId {
+        index: 2,
+        generation: a.generation(),
+    };
+    assert_eq!(a.tp_offset(forged), Err(Error::StaleModule));
+    let zero = TlsModuleId {
+        index: 0,
+        generation: a.generation(),
+    };
+    assert_eq!(a.template_bytes(zero), Err(Error::StaleModule));
+}
+
+/// Independent reference: u128 arithmetic, ceiling division, separate checks.
+fn oracle(modules: &[Tls], caps: TlsCaps) -> Result<(Vec<u64>, u64), Error> {
+    if modules.len() > caps.modules {
+        return Err(Error::Limit);
+    }
+    let mut previous: u128 = 0;
+    let mut max_align: u128 = u128::from(LAYOUT.tcb_align);
+    let mut out = Vec::new();
+    for m in modules {
+        let align = u128::from(m.alignment);
+        if align == 0 || align.count_ones() != 1 {
+            return Err(Error::Alignment);
+        }
+        if align > u128::from(caps.alignment) {
+            return Err(Error::Limit);
+        }
+        if m.initialized_bytes > m.memory_bytes {
+            return Err(Error::TemplateSize);
+        }
+        if u128::from(m.address) % align != 0 {
+            return Err(Error::Misaligned);
+        }
+        let end = previous + u128::from(m.memory_bytes);
+        let offset = end.div_ceil(align) * align;
+        if end > u128::from(u64::MAX) || offset > u128::from(u64::MAX) {
+            return Err(Error::Overflow);
+        }
+        if offset > u128::from(caps.static_bytes) {
+            return Err(Error::Limit);
+        }
+        max_align = max_align.max(align);
+        out.push(offset as u64);
+        previous = offset;
+    }
+    let total = previous.div_ceil(max_align) * max_align;
+    if total > u128::from(caps.static_bytes) {
+        return Err(Error::Limit);
+    }
+    Ok((out, total as u64))
+}
+
+#[test]
+fn planner_matches_independent_oracle_on_generated_inputs() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let caps = TlsCaps {
+        modules: 12,
+        static_bytes: 1 << 16,
+        alignment: 1 << 12,
+    };
+    let mut accepted = 0;
+    let mut errors = std::collections::BTreeMap::new();
+    for _ in 0..20_000 {
+        let count = (next() % 14) as usize;
+        let modules: Vec<Tls> = (0..count)
+            .map(|_| {
+                let r = next();
+                let alignment = match r % 23 {
+                    0 => 0,
+                    1 => 3 << (r % 5),
+                    2 => 1 << 13,
+                    n => 1 << (n % 13),
+                };
+                let memory = match (r >> 8) % 41 {
+                    0 => u64::MAX - (r >> 20) % 64,
+                    1 => 0,
+                    2 => 1 << 15,
+                    _ => (r >> 16) % 3000,
+                };
+                let init = match (r >> 24) % 29 {
+                    0 => memory.saturating_add(1),
+                    _ => memory.min((r >> 32) % 3000),
+                };
+                let address = match (r >> 40) % 37 {
+                    0 => 5,
+                    _ => alignment.max(1) * ((r >> 44) % 4),
+                };
+                tls(address, init, memory, alignment)
+            })
+            .collect();
+        let refs: Vec<&Tls> = modules.iter().collect();
+        let got = StaticTlsPlan::new(&refs, LAYOUT, caps).map(|p| (offsets(&p), p.static_bytes()));
+        let want = oracle(&modules, caps);
+        assert_eq!(got, want);
+        match want {
+            Ok(_) => accepted += 1,
+            Err(e) => *errors.entry(e.code()).or_insert(0) += 1,
+        }
+    }
+    // The generator reaches acceptance and every descriptor rejection.
+    assert!(accepted > 1000, "{accepted}");
+    assert_eq!(errors.len(), 5, "{errors:?}");
+}
