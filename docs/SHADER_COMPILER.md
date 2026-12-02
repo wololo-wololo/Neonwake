@@ -70,8 +70,8 @@ compiler. `memory::compile` also has these limits:
 | Nested selections and loops | 512. A loop can use two levels, and deep loops usually reach the IR limit first | Loops are checked before lowering, and all nesting before translation |
 | Control-flow blocks | 8,192, including the comparisons that jump tables expand to. Repeated targets in a table are only compared once | Before the blocks are built. Optional block copies also stop here |
 | Values the structurizer's dispatches and guards will add to the IR | 1,048,576 (`MAX_LOWERED_VALUES`). Going over it returns `CfgError::TooComplex` | While lowering, before each dispatch or guard is built. A dispatch that would be nested too deeply returns `TooDeep` before it is built |
-| IR values before optimization, plus the operands of SSA phis | 1,048,576 | After each translated instruction, and before SSA construction adds each phi. Constants for missing initial values can be added afterwards |
-| Descriptor phi splitting | 10,000 splits, and the IR value limit above | Before each split. When either is reached, the remaining reads are left unsplit. Phis in loop headers are never split: see below |
+| IR values before optimization, plus the operands of SSA phis | 1,048,576. Translation stops above it, and SSA construction before adding a phi would reach it | After each translated instruction, and before SSA construction adds each phi. Constants for missing initial values can be added afterwards |
+| Descriptor phi splitting | 10,001 splits (the pass stops once it has made more than 10,000), and the IR value limit above | Before each split. When either is reached, the remaining reads are left unsplit. Phis in loop headers are never split: see below |
 | Plain masked-select walks | 16 steps per instruction, and at least 262,144 in each round | When this runs out, the remaining selects that need a plain walk are kept. This is always correct, but less optimized |
 
 `memory::compile`, `ShaderResourcePlan::extract` and `memory::materialize` run

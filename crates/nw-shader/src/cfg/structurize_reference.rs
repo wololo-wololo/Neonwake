@@ -26,6 +26,7 @@ pub(crate) fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
         }
         Ok(structured)
     })
+    .map_err(|_| CfgError::NoLargeStack)?
 }
 
 fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {

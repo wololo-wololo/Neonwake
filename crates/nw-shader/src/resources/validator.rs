@@ -15,8 +15,11 @@ use std::collections::{HashMap, HashSet};
 type Key = (Option<ValueId>, ValueId);
 
 /// What a validator learned that holds wherever a value is met again. It
-/// carries over to a validator of the same graph and table-read count;
-/// values added to the graph later do not change it.
+/// carries over to a validator of the same graph and table-read count.
+/// Planning can add first-lane masks to the graph later. A `mask_dependent`
+/// answer found before that can then miss a dependency, but only in the safe
+/// direction: a value valid without a mask is valid under any mask, so the
+/// worst case is a rejection that a fresh validator wouldn't make.
 #[derive(Default)]
 pub(super) struct ValidationMemo {
     /// Values accepted: an accepted value never met a value being walked

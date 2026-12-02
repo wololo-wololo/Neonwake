@@ -20,11 +20,15 @@ pub enum Error {
     CompileBudget,
     InvalidOptions,
     Decode(crate::DecodeError),
-    UnsupportedOpcode { pc: u32 },
+    UnsupportedOpcode {
+        pc: u32,
+    },
     Translate(translate::TranslateError),
     MissingDescriptorData,
     InvalidUserData,
     Materialize(resources::MaterializationError),
+    /// A thread with a large stack couldn't be started.
+    NoLargeStack,
 }
 
 impl From<nw_memory::Error> for Error {
@@ -171,6 +175,7 @@ pub fn compile(
     let compiled = crate::stack::with_large_stack(|| {
         translate::compile_checked(&program, options, Some(&source))
     })
+    .map_err(|_| Error::NoLargeStack)?
     .map_err(Error::Translate)?;
     Ok(CompiledShader {
         source,
@@ -197,6 +202,7 @@ pub fn materialize(
         return Err(Error::InvalidUserData);
     }
     crate::stack::with_large_stack(|| materialize_checked(plan, user_data, snapshot))
+        .map_err(|_| Error::NoLargeStack)?
 }
 
 fn materialize_checked(

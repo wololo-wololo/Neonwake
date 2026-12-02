@@ -7,7 +7,9 @@
 
 use super::reference::{self, Counter};
 use super::*;
-use crate::testing::asm::{OP_V_MOV_B32, inline_u32, smem as smem_at, vop1, vop2};
+use crate::testing::asm::{
+    LITERAL, OP_V_MOV_B32, inline_u32, s_mov_b32, smem as smem_at, vop1, vop2,
+};
 use graph::{EquivalenceIndex, RestsOn};
 use validator::{RuntimeValueValidator, ValidationMemo};
 
@@ -233,6 +235,22 @@ pub(in super::super) fn graphs() -> Vec<ScalarValueGraph> {
         let t = g.operation(ScalarOp::Xor32, ValueType::U32, &[x, y]);
         values.extend([p, x, q, r, s, t]);
     }
+    // b = phi(u, f) with f = b + 1 is on a cycle; a = phi(u, f) is not, but
+    // is equivalent to b. Both must be in one class.
+    let b = g.phi(0, ValueType::U32);
+    let f = g.operation(ScalarOp::IAdd32, ValueType::U32, &[b, one]);
+    g.set_phi_operands(b, vec![-1, 0], vec![user, f]);
+    let a = g.phi(0, ValueType::U32);
+    g.set_phi_operands(a, vec![-1, 0], vec![user, f]);
+    assert!(g.equivalent(a, b));
+    // Merging phis of one block, without cycles, with different operands.
+    let c = g.constant(7);
+    for k in 0..8 {
+        let lit = g.constant(0x100 + k);
+        let phi = g.phi(1, ValueType::U32);
+        g.set_phi_operands(phi, vec![-1, 0], vec![c, lit]);
+        g.operation(ScalarOp::IAdd32, ValueType::U32, &[phi, user]);
+    }
     graphs.push(g);
     graphs
 }
@@ -355,6 +373,7 @@ fn plan_counts(
         }
         (reference::take_counts(), plan)
     })
+    .unwrap()
 }
 
 /// `loads` `s_load_dwordx16`, the second half reading what the first half
@@ -405,6 +424,49 @@ fn many_descriptor_sources_intern_in_linear_steps() {
             "{counts:?}"
         );
     }
+}
+
+/// `loads` buffer loads after a join of `branches` branches, each through a
+/// V# loaded from an address that adds two registers merged by phis. All
+/// those phis had one class, so each address was compared with every other.
+#[test]
+fn addresses_behind_merging_phis_intern_in_linear_steps() {
+    let program = |loads: u32, branches: u32| {
+        let mut words = Vec::new();
+        for r in 16..80 {
+            words.push(s_mov_b32(r, LITERAL));
+            words.push(0x800);
+        }
+        // Each branch skips to the join; falling through sets new values.
+        let skip = 2 * 64 + branches - 1;
+        for b in 0..branches {
+            words.push(sopp(OP_S_CBRANCH_SCC1, (skip - b) as i16));
+        }
+        for r in 16..80 {
+            words.push(s_mov_b32(r, LITERAL));
+            words.push(0x900 + r);
+        }
+        for i in 0..loads {
+            let (a, b) = (16 + i % 64, 16 + (i / 64) % 64);
+            // s100 = a + b; s101 = s1; s[104:107] = load s[100:101].
+            words.push(sop2(OP_S_ADD_U32, 100, a, b));
+            words.push(s_mov_b32(101, 1));
+            // SMEM names the base as a register pair (50 is s[100:101]).
+            words.extend(smem_at(2, 104, 50, 0, NULL));
+            words.extend(buffer_load_dword(1, 0, 104));
+        }
+        words.push(S_ENDPGM);
+        words
+    };
+    let mut steps = Vec::new();
+    for loads in [300, 1200] {
+        let (counts, _) = plan_counts(program(loads, 60), 16, 32, false);
+        steps.push(counts[Counter::Equivalent as usize]);
+    }
+    // Before the fix: 11.5 million steps at 300 loads, and 184 million at
+    // 1,200. Quadratic growth is about 16 times as many steps for 4 times the
+    // loads; this takes about 3.6 times.
+    assert!(steps[1] < 6 * steps[0] && steps[1] < 64 * 1200, "{steps:?}");
 }
 
 /// A V# word behind a 4000-instruction chain, read by 400 buffer loads:

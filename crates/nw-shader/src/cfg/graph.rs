@@ -127,6 +127,8 @@ pub enum CfgError {
     TooComplex,
     /// More than [`MAX_BLOCKS`] blocks.
     TooManyBlocks,
+    /// A thread with a large stack couldn't be started.
+    NoLargeStack,
     InvalidBranchTarget {
         pc: u32,
         target: i64,
@@ -160,6 +162,7 @@ impl fmt::Display for CfgError {
             CfgError::TooDeep => write!(f, "control flow is nested too deeply"),
             CfgError::TooComplex => write!(f, "control flow needs too many goto variables"),
             CfgError::TooManyBlocks => write!(f, "control flow has too many blocks"),
+            CfgError::NoLargeStack => write!(f, "could not start a thread with a large stack"),
             CfgError::InvalidBranchTarget { pc, target } => {
                 write!(f, "branch at {pc:#x} targets invalid pc {target:#x}")
             }
@@ -285,12 +288,19 @@ fn next_offset(i: &Instruction) -> u64 {
     i.program_offset() + i.size_bytes() as u64
 }
 
-fn resolve_setpc(p: &Program, index: usize, code: Option<&dyn CodeSource>) -> Option<SetpcTarget> {
+/// `targets`: every branch target in the program, sorted.
+fn resolve_setpc(
+    p: &Program,
+    targets: &[u32],
+    index: usize,
+    code: Option<&dyn CodeSource>,
+) -> Option<SetpcTarget> {
     if let Some(offset) = direct_setpc_target(&p.instructions, index) {
         return Some(SetpcTarget::Direct(offset));
     }
     let code = code?;
-    resolve_qword_table(p, index, code).or_else(|| resolve_dword_table(p, index, code))
+    resolve_qword_table(p, targets, index, code)
+        .or_else(|| resolve_dword_table(p, targets, index, code))
 }
 
 /// Program offset an S_SETPC_B64 / S_SWAPPC_B64 at `index` transfers to
@@ -362,7 +372,12 @@ fn read_code(p: &Program, code: &dyn CodeSource, offset: u64) -> Option<u32> {
 /// addc sB+1, 0; s_load_dwordx2 sE, sB, sI; ...; getpc sP; add sP, sE;
 /// addc sP+1, sE+1; setpc sP` — table of signed 64-bit offsets relative to
 /// the second getpc.
-fn resolve_qword_table(p: &Program, index: usize, code: &dyn CodeSource) -> Option<SetpcTarget> {
+fn resolve_qword_table(
+    p: &Program,
+    targets: &[u32],
+    index: usize,
+    code: &dyn CodeSource,
+) -> Option<SetpcTarget> {
     let ins = &p.instructions;
     if index < 9 {
         return None;
@@ -448,7 +463,7 @@ fn resolve_qword_table(p: &Program, index: usize, code: &dyn CodeSource) -> Opti
         if max > 255 || (base_reg..=base_reg + 1).contains(&index_reg) {
             return None;
         }
-        if branch_into(p, bound.pc, ins[index].pc) {
+        if branch_into(targets, bound.pc, ins[index].pc) {
             return None;
         }
         let table = next_offset(base_pc) as i64 + disp as i64 + smem.immediate_offset_bytes as i64;
@@ -475,10 +490,22 @@ fn resolve_qword_table(p: &Program, index: usize, code: &dyn CodeSource) -> Opti
     None
 }
 
-fn branch_into(p: &Program, from_pc: u32, to_pc: u32) -> bool {
-    p.instructions
+/// Some branch targets a pc in `from_pc + 1 ..= to_pc`. `targets` is
+/// sorted, so this is a binary search.
+fn branch_into(targets: &[u32], from_pc: u32, to_pc: u32) -> bool {
+    let first = targets.partition_point(|&t| t <= from_pc);
+    targets.get(first).is_some_and(|&t| t <= to_pc)
+}
+
+/// Every branch target in `p`, sorted, for [`branch_into`].
+fn branch_targets(p: &Program) -> Vec<u32> {
+    let mut targets: Vec<u32> = p
+        .instructions
         .iter()
-        .any(|i| branch::branch_target(i).is_some_and(|t| t > from_pc && t <= to_pc))
+        .filter_map(branch::branch_target)
+        .collect();
+    targets.sort_unstable();
+    targets
 }
 
 /// Last instruction before `end` (exclusive) writing one of `regs`, in the
@@ -513,7 +540,12 @@ fn last_writer(p: &Program, end: usize, regs: &[u32]) -> Option<usize> {
 /// `s_min_u32 sI, sI, max; s_lshl_b32 sI, sI, 2; getpc sP; add sP, disp;
 /// addc sP+1, 0; s_load_dword sE, sP, sI; sub sP, sP, sE; subb sP+1, 0;
 /// setpc sP` — table of 32-bit backward offsets from the table base.
-fn resolve_dword_table(p: &Program, index: usize, code: &dyn CodeSource) -> Option<SetpcTarget> {
+fn resolve_dword_table(
+    p: &Program,
+    targets: &[u32],
+    index: usize,
+    code: &dyn CodeSource,
+) -> Option<SetpcTarget> {
     let ins = &p.instructions;
     if index < 2 {
         return None;
@@ -582,7 +614,7 @@ fn resolve_dword_table(p: &Program, index: usize, code: &dyn CodeSource) -> Opti
         return None;
     }
     let first_pc = ins[bound_i.min(base_i - 2)].pc;
-    if branch_into(p, first_pc, ins[index].pc) {
+    if branch_into(targets, first_pc, ins[index].pc) {
         return None;
     }
     let base = next_offset(base_pc) as i64 + disp as i64;
@@ -633,6 +665,7 @@ impl Cfg {
         let call_at: HashMap<usize, usize> = calls.iter().map(|c| (c.call, c.target)).collect();
         let return_at: HashMap<usize, usize> = calls.iter().map(|c| (c.ret, c.call)).collect();
 
+        let branch_pcs = branch_targets(p);
         // Per-instruction control transfer.
         enum Transfer {
             None,
@@ -676,57 +709,61 @@ impl Cfg {
                         None => Transfer::Jump(target as u32),
                     }
                 }
-                Opcode::SSetpcB64 | Opcode::SSwappcB64 => match resolve_setpc(p, k, code) {
-                    Some(SetpcTarget::Direct(off)) => {
-                        // A computed jump never targets the end of the decoded
-                        // code: it continues there.
-                        if off >= end_offset {
-                            return Err(CfgError::TargetPastEnd {
-                                pc: i.pc,
-                                offset: off,
-                            });
+                Opcode::SSetpcB64 | Opcode::SSwappcB64 => {
+                    match resolve_setpc(p, &branch_pcs, k, code) {
+                        Some(SetpcTarget::Direct(off)) => {
+                            // A computed jump never targets the end of the decoded
+                            // code: it continues there.
+                            if off >= end_offset {
+                                return Err(CfgError::TargetPastEnd {
+                                    pc: i.pc,
+                                    offset: off,
+                                });
+                            }
+                            let Some(target) = offset_to_pc(off) else {
+                                return Err(CfgError::InvalidBranchTarget {
+                                    pc: i.pc,
+                                    target: off as i64,
+                                });
+                            };
+                            Transfer::Jump(target)
                         }
-                        let Some(target) = offset_to_pc(off) else {
-                            return Err(CfgError::InvalidBranchTarget {
-                                pc: i.pc,
-                                target: off as i64,
-                            });
-                        };
-                        Transfer::Jump(target)
-                    }
-                    Some(SetpcTarget::Table { sgpr, targets }) => {
-                        if let Some(&far) = targets.iter().filter(|&&off| off >= end_offset).max() {
-                            return Err(CfgError::TargetPastEnd {
-                                pc: i.pc,
-                                offset: far,
-                            });
-                        }
-                        let mut pcs = Vec::new();
-                        for off in targets {
-                            match offset_to_pc(off) {
-                                Some(pc) => pcs.push(pc),
-                                _ => {
-                                    return Err(CfgError::InvalidBranchTarget {
-                                        pc: i.pc,
-                                        target: off as i64,
-                                    });
+                        Some(SetpcTarget::Table { sgpr, targets }) => {
+                            if let Some(&far) =
+                                targets.iter().filter(|&&off| off >= end_offset).max()
+                            {
+                                return Err(CfgError::TargetPastEnd {
+                                    pc: i.pc,
+                                    offset: far,
+                                });
+                            }
+                            let mut pcs = Vec::new();
+                            for off in targets {
+                                match offset_to_pc(off) {
+                                    Some(pc) => pcs.push(pc),
+                                    _ => {
+                                        return Err(CfgError::InvalidBranchTarget {
+                                            pc: i.pc,
+                                            target: off as i64,
+                                        });
+                                    }
                                 }
                             }
+                            // The last target is the default, so it needs no
+                            // comparison. Others need one each, even if repeated.
+                            let default = pcs.pop();
+                            let mut seen: BTreeSet<u32> = default.into_iter().collect();
+                            pcs.retain(|&pc| seen.insert(pc));
+                            pcs.extend(default);
+                            comparisons += pcs.len().saturating_sub(2);
+                            if comparisons > MAX_BLOCKS {
+                                return Err(CfgError::TooManyBlocks);
+                            }
+                            Transfer::Table { sgpr, targets: pcs }
                         }
-                        // The last target is the default, so it needs no
-                        // comparison. Others need one each, even if repeated.
-                        let default = pcs.pop();
-                        let mut seen: BTreeSet<u32> = default.into_iter().collect();
-                        pcs.retain(|&pc| seen.insert(pc));
-                        pcs.extend(default);
-                        comparisons += pcs.len().saturating_sub(2);
-                        if comparisons > MAX_BLOCKS {
-                            return Err(CfgError::TooManyBlocks);
-                        }
-                        Transfer::Table { sgpr, targets: pcs }
+                        None => return Err(CfgError::UnsupportedSetpc { pc: i.pc }),
                     }
-                    None => return Err(CfgError::UnsupportedSetpc { pc: i.pc }),
-                },
+                }
                 _ => Transfer::None,
             };
             match &t {

@@ -25,6 +25,7 @@ pub mod program;
 pub mod resources;
 pub mod ssa;
 mod stack;
+pub use stack::NoLargeStack;
 pub mod testing;
 pub mod translate;
 

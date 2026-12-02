@@ -225,6 +225,7 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
         }
         Ok(structured)
     })
+    .map_err(|_| CfgError::NoLargeStack)?
 }
 
 pub(super) fn structurize_impl(cfg: &Cfg, limits: Limits) -> Result<Structured, CfgError> {

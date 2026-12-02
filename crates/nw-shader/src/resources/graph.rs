@@ -1173,18 +1173,97 @@ enum ClassShape<'g> {
 /// Bottom-up structural classes of values (hash-consing): two values
 /// [`ScalarValueGraph::equivalent`] accepts are always in one class, so a
 /// search for an equivalent value need only compare those of its class.
+///
+/// A phi merging different values is classed by its operands too, unless
+/// it reaches such a phi on a cycle ("tainted"). Then it is classed only by
+/// its block and predecessors, which keeps loops classed. Equivalent values
+/// are tainted alike: one that isn't has only finite paths, which can't
+/// match a path around a cycle, and can't reach that cycle's values.
 #[derive(Default)]
 pub(super) struct EquivalenceClasses {
     /// `None`: the value rests on a cycle that does not pass through a
     /// phi merging different values; it may be equivalent to any value.
     class_of: HashMap<ValueId, Option<u32>>,
     ids: HashMap<ClassKey, u32>,
+    /// Found once for each value, by [`Self::find_tainted`]. A value's
+    /// operands never change once set, and older values never use newer
+    /// ones, so the answer doesn't depend on when it's asked.
+    tainted: HashMap<ValueId, bool>,
 }
 
 impl EquivalenceClasses {
+    /// Finds whether `root` and everything it reaches are tainted, with
+    /// Tarjan's strongly connected components. Each value is visited once
+    /// over the life of these classes.
+    fn find_tainted(&mut self, graph: &ScalarValueGraph, root: ValueId) {
+        if self.tainted.contains_key(&root) {
+            return;
+        }
+        let merging = |v: ValueId| {
+            graph.kind(v) == ValueKind::Phi && graph.resolve_invariant_phi(v).is_none()
+        };
+        let targets = |v: ValueId| -> Vec<ValueId> {
+            match graph.resolve_invariant_phi(v) {
+                Some(invariant) if graph.kind(v) == ValueKind::Phi => vec![invariant],
+                _ => graph.node(v).operands.to_vec(),
+            }
+        };
+        // Depth-first order and lowest reachable order of open values.
+        let mut order: HashMap<ValueId, (u32, u32)> = HashMap::new();
+        let mut open: Vec<ValueId> = Vec::new();
+        let mut frames: Vec<(ValueId, Vec<ValueId>, usize)> = vec![(root, targets(root), 0)];
+        order.insert(root, (0, 0));
+        open.push(root);
+        while let Some(frame) = frames.last_mut() {
+            let (value, next) = (frame.0, frame.1.get(frame.2).copied());
+            frame.2 += 1;
+            if let Some(target) = next {
+                if self.tainted.contains_key(&target) {
+                    continue;
+                }
+                match order.get(&target) {
+                    Some(&(index, _)) => {
+                        // Still open: on the stack, so in this component.
+                        let low = &mut order.get_mut(&value).unwrap().1;
+                        *low = (*low).min(index);
+                    }
+                    None => {
+                        let index = order.len() as u32;
+                        order.insert(target, (index, index));
+                        open.push(target);
+                        frames.push((target, targets(target), 0));
+                    }
+                }
+                continue;
+            }
+            frames.pop();
+            let (index, low) = order[&value];
+            if let Some(parent) = frames.last() {
+                let parent_low = &mut order.get_mut(&parent.0).unwrap().1;
+                *parent_low = (*parent_low).min(low);
+            }
+            if low != index {
+                continue;
+            }
+            let start = open.iter().rposition(|&v| v == value).unwrap();
+            let members = open.split_off(start);
+            let cycle = members.len() > 1 || targets(value).contains(&value);
+            let tainted = (cycle && members.iter().any(|&m| merging(m)))
+                || members.iter().any(|&m| {
+                    targets(m)
+                        .iter()
+                        .any(|t| self.tainted.get(t).copied().unwrap_or(false))
+                });
+            for m in members {
+                order.remove(&m);
+                self.tainted.insert(m, tainted);
+            }
+        }
+    }
+
     /// `equivalent` resolves a phi to its invariant value first and
     /// compares the rest field by field, operands last.
-    fn shape(graph: &ScalarValueGraph, value: ValueId) -> ClassShape<'_> {
+    fn shape<'g>(&self, graph: &'g ScalarValueGraph, value: ValueId) -> ClassShape<'g> {
         let node = graph.node(value);
         let key = |fields: &[u64]| ClassKey {
             kind: node.kind,
@@ -1212,7 +1291,11 @@ impl EquivalenceClasses {
                 None => {
                     let mut fields = vec![node.payload, node.operands.len() as u64];
                     fields.extend(node.phi_predecessors.iter().map(|&p| p as u32 as u64));
-                    ClassShape::Node(key(&fields), &[])
+                    if self.tainted.get(&value).copied().unwrap_or(true) {
+                        ClassShape::Node(key(&fields), &[])
+                    } else {
+                        ClassShape::Node(key(&fields), &node.operands)
+                    }
                 }
             },
             ValueKind::Constant
@@ -1246,6 +1329,10 @@ impl EquivalenceClasses {
     /// `value`'s class; `None` when its structure is cyclic past its
     /// invariant phis.
     pub(super) fn class(&mut self, graph: &ScalarValueGraph, value: ValueId) -> Option<u32> {
+        if let Some(&class) = self.class_of.get(&value) {
+            return class;
+        }
+        self.find_tainted(graph, value);
         let mut pending = vec![(value, false)];
         let mut walking = HashSet::new();
         while let Some((current, expanded)) = pending.pop() {
@@ -1255,7 +1342,7 @@ impl EquivalenceClasses {
                     continue;
                 }
                 pending.push((current, true));
-                let operands = match Self::shape(graph, current) {
+                let operands = match self.shape(graph, current) {
                     ClassShape::As(other) => vec![other],
                     ClassShape::Node(_, operands) => operands.to_vec(),
                 };
@@ -1268,7 +1355,7 @@ impl EquivalenceClasses {
                 continue;
             }
             walking.remove(&current);
-            let class = match Self::shape(graph, current) {
+            let class = match self.shape(graph, current) {
                 ClassShape::As(other) => self.class_of.get(&other).copied().flatten(),
                 ClassShape::Node(mut key, operands) => operands
                     .iter()

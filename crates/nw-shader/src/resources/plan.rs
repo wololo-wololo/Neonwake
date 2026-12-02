@@ -186,6 +186,7 @@ impl ShaderResourcePlan {
             super::tests::reference::check(&graph, stage, hash, options);
             Self::from_graph_with(graph, stage, hash, options)
         })
+        .map_err(|_| ResourcePlanError::new("could not start a thread with a large stack"))?
     }
 
     /// Plan an already built graph.
