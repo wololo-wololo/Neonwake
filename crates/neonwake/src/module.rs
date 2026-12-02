@@ -6,7 +6,7 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
         Ok(bytes) => bytes,
         Err(_) => {
             println!(
-                r#"{{"structure":"untested","reason":"input-unavailable","execution":"not-attempted"}}"#
+                r#"{{"structure":"untested","payload_mapping":"not-attempted","reason":"input-unavailable","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}}"#
             );
             return ExitCode::from(3);
         }
@@ -14,8 +14,13 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
     let container = match Container::parse(&bytes) {
         Ok(container) => container,
         Err(error) => {
+            let state = if error.unsupported() {
+                "unsupported"
+            } else {
+                "rejected"
+            };
             println!(
-                r#"{{"structure":"rejected","reason":"{}","execution":"not-attempted"}}"#,
+                r#"{{"structure":"{state}","payload_mapping":"not-attempted","reason":"{}","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}}"#,
                 error.code()
             );
             return ExitCode::from(if error.unsupported() { 3 } else { 1 });
@@ -26,9 +31,19 @@ pub(super) fn inspect(path: &OsStr) -> ExitCode {
         Family::Newer => "newer",
     };
     let (state, reason, output, exit) = match container.payloads() {
-        Ok(payloads) => ("mapped", "none", payloads.file_bytes(), ExitCode::SUCCESS),
-        Err(error) if error.unsupported() => ("unavailable", error.code(), 0, ExitCode::from(3)),
-        Err(error) => ("rejected", error.code(), 0, ExitCode::from(1)),
+        Ok(payloads) => (
+            "mapped",
+            "none",
+            payloads.file_bytes().to_string(),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) if error.unsupported() => (
+            "unavailable",
+            error.code(),
+            "null".into(),
+            ExitCode::from(3),
+        ),
+        Err(error) => ("rejected", error.code(), "null".into(), ExitCode::from(1)),
     };
     println!(
         r#"{{"structure":"valid","family":"{family}","entries":{},"programs":{},"payload_mapping":"{state}","reason":"{reason}","logical_file_bytes":{output},"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}}"#,

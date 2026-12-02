@@ -115,6 +115,12 @@ fn real_payload_offsets_feed_existing_loader_and_canonical_aliases() {
 #[test]
 fn structural_inspection_does_not_guess_transformed_or_unknown_payloads() {
     let original = wrap(&fixture(1));
+    for (field, value) in [(4, 1), (5, 2), (18, 183)] {
+        let mut b = original.clone();
+        let base = elf(&b);
+        b[base + field] = value;
+        assert_eq!(Container::parse(&b).unwrap_err(), Error::Encoding);
+    }
     for (mask, error) in [
         (2, Error::Encrypted),
         (8, Error::Compressed),
@@ -179,6 +185,44 @@ fn references_lengths_and_source_overlap_are_checked() {
 }
 
 #[test]
+fn wrapped_dynamic_program_reaches_existing_relocatable_linker() {
+    let mut image = fixture(2);
+    image.resize(8208, 0);
+    image[8192..8208].fill(0); // One authored DT_NULL record.
+    put16(&mut image, 16, 3);
+    put16(&mut image, 56, 3);
+    put64(&mut image, ph(1) + 32, 16);
+    put32(&mut image, ph(2), 2);
+    put32(&mut image, ph(2) + 4, 6);
+    put64(&mut image, ph(2) + 8, 8192);
+    put64(&mut image, ph(2) + 16, DATA);
+    put64(&mut image, ph(2) + 32, 16);
+    put64(&mut image, ph(2) + 40, 16);
+    let mut b = wrap(&image);
+    let reconstructed = Container::parse(&b)
+        .unwrap()
+        .payloads()
+        .unwrap()
+        .reconstruct();
+    assert_eq!(reconstructed, image);
+    let bias = 0x100000;
+    for backend in [Backend::Model, Backend::Host] {
+        let parsed = Image::parse_relocatable(&reconstructed, bias).unwrap();
+        let loaded = nw_loader::load_program(vec![parsed], backend, 128).unwrap();
+        assert_eq!(loaded.modules()[0].entry(), GuestVa(TEXT + bias));
+        let mut bytes = [0xff; 16];
+        loaded
+            .memory()
+            .read_exact(GuestVa(DATA + bias), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0; 16]);
+    }
+    let base = elf(&b);
+    put64(&mut b, base + ph(2) + 8, 6000);
+    assert_eq!(mapping_error(&b), Error::MissingSource);
+}
+
+#[test]
 fn nonowners_need_complete_proven_bytes_and_owners_need_their_own_row() {
     let mut image = fixture(2);
     put32(&mut image, ph(1), 7);
@@ -220,6 +264,12 @@ fn header_claims_must_agree_and_padding_is_not_payload() {
 
 #[test]
 fn null_program_fields_are_ignored_and_entry_order_is_not_program_order() {
+    let mut empty = fixture(2);
+    put64(&mut empty, ph(1) + 32, 0);
+    let mut b = wrap(&empty);
+    let base = elf(&b);
+    put64(&mut b, base + ph(1) + 8, u64::MAX);
+    Container::parse(&b).unwrap().payloads().unwrap();
     let mut image = fixture(2);
     put32(&mut image, ph(1), 0);
     put64(&mut image, ph(1) + 8, u64::MAX);

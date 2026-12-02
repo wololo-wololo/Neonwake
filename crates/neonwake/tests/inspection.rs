@@ -90,32 +90,47 @@ fn module_inspection_separates_mapping_execution_and_unavailable_payloads() {
     assert!(text.contains("\"payload_mapping\":\"mapped\""));
     assert!(text.contains("\"execution\":\"not-attempted\""));
     assert!(text.contains("\"loader_abi\":\"not-checked\""));
+    assert!(text.contains("\"logical_file_bytes\":4100"));
+    assert!(text.contains("\"authentication\":\"not-verified\""));
     assert!(!text.contains("SECR"));
     assert_eq!(fs::read(&file.0).unwrap(), bytes);
+    let mut other_machine = bytes.clone();
+    other_machine[96 + 18] = 183;
+    let result = Fixture::new(&other_machine).run("inspect-module");
+    assert_eq!(result.status.code(), Some(3));
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("\"structure\":\"unsupported\""));
+    assert!(text.contains("\"payload_mapping\":\"not-attempted\""));
+    assert!(text.contains("\"reason\":\"unsupported-encoding\""));
     let mut encrypted = bytes.clone();
     encrypted[64] |= 2;
     let result = Fixture::new(&encrypted).run("inspect-module");
     assert_eq!(result.status.code(), Some(3));
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .contains("encrypted-payload-unavailable")
-    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("\"payload_mapping\":\"unavailable\""));
+    assert!(text.contains("\"reason\":\"encrypted-payload-unavailable\""));
+    assert!(text.contains("\"logical_file_bytes\":null"));
     let mut invalid = bytes;
     invalid[88] = 5;
     let result = Fixture::new(&invalid).run("inspect-module");
     assert_eq!(result.status.code(), Some(1));
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .contains("payload-length-mismatch")
-    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("\"payload_mapping\":\"rejected\""));
+    assert!(text.contains("\"reason\":\"payload-length-mismatch\""));
+    assert!(text.contains("\"logical_file_bytes\":null"));
+    let short = Fixture::new(b"SECR").run("inspect-module");
+    assert_eq!(short.status.code(), Some(1));
     assert_eq!(
-        Fixture::new(b"SECR").run("inspect-module").status.code(),
-        Some(1)
+        String::from_utf8(short.stdout).unwrap().trim(),
+        r#"{"structure":"rejected","payload_mapping":"not-attempted","reason":"truncated-container","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}"#
     );
     fs::remove_file(&file.0).unwrap();
-    assert_eq!(file.run("inspect-module").status.code(), Some(3));
+    let missing = file.run("inspect-module");
+    assert_eq!(missing.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8(missing.stdout).unwrap().trim(),
+        r#"{"structure":"untested","payload_mapping":"not-attempted","reason":"input-unavailable","logical_file_bytes":null,"authentication":"not-verified","loader_abi":"not-checked","execution":"not-attempted"}"#
+    );
 }
 
 #[test]

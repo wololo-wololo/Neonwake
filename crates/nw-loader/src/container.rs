@@ -165,12 +165,13 @@ impl<'a> Container<'a> {
             return Err(Error::Header);
         }
         let eh = &bytes[elf..elf + 64];
-        if &eh[..7] != b"\x7fELF\x02\x01\x01"
-            || u16_at(eh, 18)? != 62
-            || u32_at(eh, 20)? != 1
-            || u16_at(eh, 52)? != 64
-            || u16_at(eh, 54)? != 56
-        {
+        if &eh[..4] != b"\x7fELF" {
+            return Err(Error::Elf);
+        }
+        if eh[4..6] != [2, 1] || u16_at(eh, 18)? != 62 {
+            return Err(Error::Encoding);
+        }
+        if eh[6] != 1 || u32_at(eh, 20)? != 1 || u16_at(eh, 52)? != 64 || u16_at(eh, 54)? != 56 {
             return Err(Error::Elf);
         }
         let pcount = usize::from(u16_at(eh, 56)?);
