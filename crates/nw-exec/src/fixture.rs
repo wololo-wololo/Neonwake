@@ -168,3 +168,72 @@ pub fn tls_preserves_flags() -> Vec<u8> {
     code.extend_from_slice(&[0x48, 0x83, 0xd0, 0, 0xc3]);
     code
 }
+
+/// Returns 3 * RDI for RDI >= 1: `mov eax, 0; L: add rax, 3; dec rdi; jnz L`,
+/// at stack depth 8 if `stack`, with a rel32 back-edge if `near`.
+pub fn counted_loop(stack: bool, near: bool) -> Vec<u8> {
+    let mut code = vec![0xb8, 0, 0, 0, 0];
+    if stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
+    }
+    let target = code.len();
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 3, 0x48, 0xff, 0xcf]);
+    back_edge(&mut code, target, near);
+    if stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
+    }
+    code.push(0xc3);
+    code
+}
+/// `L: dec rdi; jnz L`: with RDI = 0 it runs 2^64 iterations, so it ends only
+/// at a safepoint stop. At stack depth 8 if `stack`. If `entered`, it first
+/// calls the service with RDI = 0 (a TLS read) so a driver can see it start;
+/// `address` is where the function is loaded.
+pub fn spin(address: u64, stack: bool, entered: bool) -> Vec<u8> {
+    let mut code = Vec::new();
+    if stack || entered {
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
+    }
+    if entered {
+        code.extend_from_slice(&[0xbf, 0, 0, 0, 0, 0xff, 0x15]);
+        let next = address as i64 + code.len() as i64 + 4;
+        code.extend_from_slice(&((GOT as i64 - next) as i32).to_le_bytes());
+        code.extend_from_slice(&[0xbf, 0, 0, 0, 0]);
+    }
+    if entered && !stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
+    }
+    let target = code.len();
+    code.extend_from_slice(&[0x48, 0xff, 0xcf]);
+    back_edge(&mut code, target, false);
+    if stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
+    }
+    code.push(0xc3);
+    code
+}
+/// Sets CF, loops three times with DEC (which keeps CF), then returns
+/// `0 + 41 + CF`: 42 only if RAX and the flags survive every poll.
+pub fn poll_preserves_flags() -> Vec<u8> {
+    vec![
+        0xb8, 0xff, 0xff, 0xff, 0xff, 0x05, 1, 0, 0, 0, 0xba, 3, 0, 0, 0, 0xff, 0xca, 0x75, 0xfc,
+        0x48, 0x83, 0xd0, 41, 0xc3,
+    ]
+}
+/// Loops three times on EAX, then returns the sum of the six SysV arguments.
+pub fn poll_preserves_arguments() -> Vec<u8> {
+    let mut code = vec![0xb8, 3, 0, 0, 0, 0xff, 0xc8, 0x75, 0xfc];
+    code.extend(sum_arguments());
+    code
+}
+/// Appends `jnz` from the end of `code` back to offset `target`.
+fn back_edge(code: &mut Vec<u8>, target: usize, near: bool) {
+    if near {
+        let displacement = target as i64 - (code.len() + 6) as i64;
+        code.extend_from_slice(&[0x0f, 0x85]);
+        code.extend_from_slice(&(displacement as i32).to_le_bytes());
+    } else {
+        let displacement = target as i64 - (code.len() + 2) as i64;
+        code.extend_from_slice(&[0x75, displacement as i8 as u8]);
+    }
+}

@@ -45,7 +45,7 @@ fn worker() -> Result<(), nw_exec::Error> {
                 std::thread::park();
             }
         }
-        Some("suite") => {}
+        Some("suite" | "loops") => {}
         _ => return Err(Error::UnsupportedInstruction),
     }
     let rounds = args
@@ -55,6 +55,10 @@ fn worker() -> Result<(), nw_exec::Error> {
         .unwrap_or(1);
     if !(1..=100).contains(&rounds) {
         return Err(Error::Limit);
+    }
+    if args[0] == "loops" {
+        loops(rounds)?;
+        return handler.close().map_err(|_| Error::Host);
     }
     let functions = vec![
         f::service_function(f::TEXT),
@@ -316,4 +320,148 @@ fn fault_probe(mode: &str) {
             _ => {}
         }
     }
+}
+
+/// Authored loops with inserted safepoint polls and no import inside the loop:
+/// exact counts, register/flag/XMM preservation, cancellation, and stops by a
+/// coordinator (three quiesce/resume rounds then cancel, cancel while running,
+/// close while parked).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
+    use nw_exec::coordinator::{AddressMode, Coordinator, ModelPort};
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_memory::{Backend, ByteRange, GuestVa, Memory, MemoryStats, Protection};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    const LONG: Duration = Duration::from_secs(10);
+    let at = |index: u64| f::TEXT + index * 4096;
+    let functions = vec![
+        f::counted_loop(false, false),
+        f::counted_loop(false, true),
+        f::counted_loop(true, false),
+        f::counted_loop(true, true),
+        f::spin(at(4), false, false),
+        f::spin(at(5), true, false),
+        f::spin(at(6), false, true),
+        f::spin(at(7), true, true),
+        f::poll_preserves_flags(),
+        f::poll_preserves_arguments(),
+    ];
+    let (program, declarations) = f::load(&functions)?;
+    let memory = program.memory();
+    let baseline = memory.stats()?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    let idle = || Arc::new(AtomicBool::new(false));
+    // The coordinator's model port has its own Memory: the native runtime's
+    // guest memory is not routed through a port in this slice.
+    let model = Memory::with_backend(1 << 20, Backend::Model);
+    let data = model.allocate(4096)?;
+    let range = ByteRange::new(GuestVa(0x10000), 4096)?;
+    model.map(range, data, 0, Protection::ReadWrite)?;
+    for round in 0..rounds {
+        // Exact counts on the poll's fast path: no slow poll is taken.
+        let polls = runtime.safepoint_polls();
+        for entry in &declarations[..4] {
+            for n in [1u64, 1000, 1_000_000] {
+                let value = runtime.run(entry.address, [n, 0, 0, 0, 0, 0], &[], idle())?;
+                ensure(value == 3 * n)?;
+            }
+        }
+        ensure(runtime.safepoint_polls() == polls)?;
+        // Every poll takes the slow path: three per checked call.
+        runtime.check_poll_preservation(declarations[8].address, declarations[9].address)?;
+        ensure(runtime.safepoint_polls() == polls + 9)?;
+        // Cancellation stops an entered loop at its next poll (depth 0 and 8).
+        for entry in &declarations[6..8] {
+            let cancel = idle();
+            let (calls, polls) = (runtime.import_calls(), runtime.safepoint_polls());
+            let (entered, result) = std::thread::scope(|scope| {
+                let worker = {
+                    let cancel = cancel.clone();
+                    let runtime = &runtime;
+                    scope.spawn(move || runtime.run(entry.address, [0; 6], &[], cancel))
+                };
+                let deadline = Instant::now() + LONG;
+                while runtime.import_calls() == calls && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let entered = runtime.import_calls() == calls + 1;
+                cancel.store(true, Ordering::Release);
+                (entered, worker.join().map_err(|_| Error::Thread))
+            });
+            ensure(entered && result? == Err(Error::Cancelled))?;
+            ensure(runtime.safepoint_polls() == polls + 1)?;
+        }
+        // A coordinator stops a loop that makes no import: three quiesce and
+        // resume rounds then cancel while sealed, cancel while running, and
+        // close while parked. Alternate depth 0 and depth 8 loops.
+        let spin = declarations[4 + round % 2].address;
+        for (resumes, ending) in [(3, 0), (0, 1), (0, 2)] {
+            let port = ModelPort::new(model.clone());
+            let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
+            let participant = coordinator.enter()?;
+            let polls = runtime.safepoint_polls();
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let runtime = &runtime;
+                let worker =
+                    scope.spawn(move || runtime.run_participant(spin, [0; 6], &[], participant));
+                let stop = || {
+                    coordinator
+                        .quiesce(LONG)
+                        .and_then(|q| coordinator.seal(q).map_err(|e| e.1))
+                };
+                let mut driven = Ok(());
+                for resume in 0..resumes {
+                    driven = stop().and_then(|sealed| {
+                        // Parked at a poll: exactly one slow poll per stop.
+                        ensure(runtime.safepoint_polls() == polls + resume + 1)?;
+                        coordinator.resume(sealed).map_err(|e| e.1)
+                    });
+                    if driven.is_err() {
+                        break;
+                    }
+                }
+                let mut sealed = None;
+                if driven.is_ok() {
+                    match ending {
+                        0 => match stop() {
+                            Ok(stopped) => sealed = Some(stopped),
+                            Err(error) => driven = Err(error),
+                        },
+                        1 => {}
+                        _ => driven = stop().and_then(|s| coordinator.close(s).map_err(|e| e.1)),
+                    }
+                }
+                // Cancels (endings 0 and 1) and releases the worker on every
+                // outcome before checking results. A closed session stays
+                // Closed: the parked participant sees the close first.
+                coordinator.cancel();
+                let result = worker.join().map_err(|_| Error::Thread)?;
+                if let Some(sealed) = sealed {
+                    driven = coordinator.close(sealed).map_err(|e| e.1);
+                }
+                driven?;
+                let expected = if ending == 2 {
+                    Error::Closed
+                } else {
+                    Error::Cancelled
+                };
+                ensure(result == Err(expected))?;
+                ensure(runtime.safepoint_polls() == polls + resumes + 1)?;
+                ensure(coordinator.failure().is_none())
+            })?;
+        }
+        ensure(memory.stats()? == baseline)?;
+    }
+    runtime.close()?;
+    memory.shutdown()?;
+    ensure(memory.stats()? == MemoryStats::default())?;
+    println!("loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3");
+    Ok(())
 }

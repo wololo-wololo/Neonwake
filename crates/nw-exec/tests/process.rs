@@ -88,3 +88,17 @@ fn stuck_worker_is_killed_and_reaped_after_readiness_100_times() {
         assert!(child.try_wait().unwrap().is_some());
     }
 }
+
+#[test]
+fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
+    let output = run("loops", "100");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3")
+    );
+}
