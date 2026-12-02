@@ -180,10 +180,13 @@ heuristics requested. Existing negative controls must detect their known hazards
 before the acceptance harness reports a pass. GPU validation is not enabled by
 silently overriding a failed setup.
 
-The new shaders were compiled using glslang 16.7.0 for Vulkan 1.3 and independently
-validated by SPIRV-Tools v2026.4 (`ef96ed76`). They use only the Shader capability;
-the compute workgroup uses literal LocalSize. Shader sources and binaries are
-self-authored and committed together. Existing shaders were also revalidated.
+The new shaders (`guard.comp`, `schedule.comp`, `schedule.vert`) are built like the
+existing ones, with the [development guide](NEONWAKE_DEVELOPMENT.md)'s command:
+`glslc --target-env=vulkan1.3 -O` from Vulkan SDK 1.4.363.0 (shaderc v2026.4),
+then `spirv-val --target-env vulkan1.3` (SPIRV-Tools v2026.4, `ef96ed76`). The
+same SDK reproduces the existing binaries byte-for-byte. They use only the Shader
+capability; the compute workgroups use literal LocalSize. Shader sources and
+binaries are self-authored and committed together.
 
 With a local SDK, set `VK_LAYER_PATH` to its `Bin` directory on Windows for that
 command session. A copy-only SDK installation is sufficient; no registry or global
