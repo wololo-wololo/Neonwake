@@ -485,6 +485,8 @@ fn sub_dword_lds_stores_to_one_byte_leave_one_lanes_value() {
     code.extend(ds(0x3A, 3, 4, 0, 0, 0, 0)); // ds_read_u8 v3, v4
     code.extend(int_programs::store(3));
     code.push(S_ENDPGM);
+    // One wave32's lanes: a second wave would race on the byte without a barrier.
+    const LANES: usize = int_programs::ONE_WAVE;
     let input = vec![0; LANES];
     let mut ran = 0;
     for device in 0..devices() {
