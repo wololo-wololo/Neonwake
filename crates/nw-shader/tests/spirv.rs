@@ -17,7 +17,7 @@ use std::process::Command;
 const LOCAL: [u32; 3] = [int_programs::LANES as u32, 1, 1];
 
 fn compile(code: &[u32], wave: u32) -> (Function, ShaderResourcePlan) {
-    let test = IoTest::with_wave(code, wave, int_programs::LANES as u32, int_programs::LANES);
+    let test = IoTest::with_wave(code, wave, wave, int_programs::LANES);
     let function = test.run.compile(true).unwrap();
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let program = decode_blob(&bytes, test.run.code_address).unwrap();
@@ -34,18 +34,16 @@ fn lower(code: &[u32], wave: u32, lds_bytes: u32) -> Result<Module, Error> {
 
 #[test]
 fn fixtures_match_their_independent_expectations_in_the_interpreter() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
-            let mut test = IoTest::with_wave(
-                &program.code,
-                wave,
-                int_programs::LANES as u32,
-                int_programs::LANES,
-            );
+    // The interpreter models one wave, so it runs at most one full wave.
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
+            let lanes = program.lanes.min(wave as usize);
+            let mut test =
+                IoTest::with_wave(&program.code, wave, lanes as u32, int_programs::LANES);
             test.lds_bytes = program.lds_bytes as usize;
             assert_eq!(
-                test.run(&program.input).unwrap(),
-                program.expected,
+                test.run(&program.input).unwrap()[..lanes],
+                program.expected[..lanes],
                 "{} wave{wave}",
                 program.name
             );
@@ -55,8 +53,8 @@ fn fixtures_match_their_independent_expectations_in_the_interpreter() {
 
 #[test]
 fn modules_have_a_valid_header_and_interface() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
             let module = lower(&program.code, wave, program.lds_bytes).unwrap();
             let w = module.words();
             assert_eq!(w[0], 0x0723_0203);
@@ -90,7 +88,7 @@ fn floats_and_other_stages_are_rejected() {
         Err(Error::Unsupported { .. })
     ));
 
-    let program = int_programs::if_else();
+    let program = int_programs::if_else(32);
     let (mut function, plan) = compile(&program.code, 32);
     for local in [[0, 1, 1], [1025, 1, 1], [32, 32, 2], [u32::MAX, 2, 1]] {
         assert_eq!(
@@ -107,7 +105,7 @@ fn floats_and_other_stages_are_rejected() {
 
 #[test]
 fn accesses_without_a_dense_buffer_binding_are_rejected() {
-    let program = int_programs::if_else();
+    let program = int_programs::if_else(32);
     let (function, mut plan) = compile(&program.code, 32);
     plan.info.buffers.truncate(1);
     assert!(matches!(
@@ -159,8 +157,8 @@ pub fn validate(name: &str, module: &Module) {
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn every_fixture_validates_for_vulkan_1_3() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
             let module = lower(&program.code, wave, program.lds_bytes).unwrap();
             validate(&format!("{}-wave{wave}", program.name), &module);
         }
@@ -197,7 +195,7 @@ fn module_size_grows_linearly_with_the_program() {
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
 fn operand_shapes_without_the_interpreters_meaning_are_rejected() {
-    let (function, plan) = compile(&int_programs::int_ops().code, 32);
+    let (function, plan) = compile(&int_programs::int_ops(32).code, 32);
     let placed = |op: Op| {
         function
             .values
@@ -221,7 +219,28 @@ fn operand_shapes_without_the_interpreters_meaning_are_rejected() {
         changed.values[index].ty = ty;
         let result = spirv::emit_compute(&changed, &plan, LOCAL, 0);
         assert!(
-            matches!(result, Err(Error::Unsupported { .. })),
+            matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+            "{name}: {result:?}"
+        );
+    }
+    // Operands the emitter would otherwise pass to the driver as invalid
+    // SPIR-V: a buffer store's exec that is not a bool, and a 64-bit index.
+    let store = function
+        .values
+        .iter()
+        .position(|d| d.block.is_some() && matches!(d.op, Op::BufferStore { .. }))
+        .expect("int_ops stores");
+    let exec = function.values[store].args.last().unwrap().0 as usize;
+    let index = function.values[shuffle].args[1].0 as usize;
+    for (name, value, ty) in [
+        ("u32 exec", exec, Type::U32),
+        ("u64 index", index, Type::U64),
+    ] {
+        let mut changed = function.clone();
+        changed.values[value].ty = ty;
+        let result = spirv::emit_compute(&changed, &plan, LOCAL, 0);
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
             "{name}: {result:?}"
         );
     }
