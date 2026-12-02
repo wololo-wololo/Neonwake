@@ -406,7 +406,7 @@ fn module_size_grows_linearly_with_the_program() {
 #[test]
 fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
     let (_, plan) = compile(&[S_ENDPGM], 32);
-    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+    for operation in [Op::FAdd, Op::FSub, Op::FMul, Op::FFma] {
         let sizes: Vec<_> = [1, 10, 100]
             .into_iter()
             .map(|n| {
@@ -417,12 +417,19 @@ fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
                 let b = function.const_f32(f32::from_bits(1));
                 let mut value = a;
                 for _ in 0..n {
-                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                    let mut args = vec![value, b];
+                    if operation == Op::FFma {
+                        args.push(b);
+                    }
+                    value = function.append(block, operation, Type::F32, args);
                 }
                 function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
                 let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
                 assert!(!module.interface().denorm_preserve32);
-                assert_eq!(module.interface().int64, operation == Op::FMul);
+                assert_eq!(
+                    module.interface().int64,
+                    matches!(operation, Op::FMul | Op::FFma)
+                );
                 let words = module.words();
                 let mut at = 5;
                 while at < words.len() {
@@ -910,8 +917,8 @@ fn graphics_pixel_program_writes_kills_and_overwrites() {
                 assert_eq!(got, [None; 3], "a killed pixel writes nothing");
                 continue;
             }
-            let x = i * p10(0) + p0(0) + j * p20(0);
-            let y = li * p10(1) + p0(1) + lj * p20(1);
+            let x = j.mul_add(p20(0), i.mul_add(p10(0), p0(0)));
+            let y = lj.mul_add(p20(1), li.mul_add(p10(1), p0(1)));
             let first = if k == 1 {
                 [p10(0), p10(1), p0(2), j]
             } else {

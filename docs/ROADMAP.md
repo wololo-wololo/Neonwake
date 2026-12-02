@@ -55,7 +55,7 @@ Neither issue is complete. NW-18 still needs queue semantics. NW-20 lowers an
 integer compute subset to SPIR-V and runs it on devices in
 checks, with LDS, 32-bit LDS atomics, barriers, scalar loads and exact f32
 arithmetic, and a guest vertex and pixel pair that draws a triangle; inexact
-float operations, `fma` and graphics memory access remain.
+float operations and graphics memory access remain.
 Its adoption table also maps later loader, wave, texture and RT candidates to the
 existing issues; these candidates do not change their acceptance gates.
 

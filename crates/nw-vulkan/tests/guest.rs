@@ -1320,3 +1320,68 @@ fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
     }
     assert!(ran > 0, "no device drew the guest triangle");
 }
+
+/// `v_fma_f32` over `float_programs::fma_inputs` in IEEE mode, against the
+/// interpreter bit for bit, NaN payloads included (the translator's guest NaN
+/// rules), and against the CPU's correctly rounded `f32::mul_add` wherever no
+/// operand is a NaN. `UnsupportedDevice` fails; only an unsupported wave skips.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn fused_multiply_add_matches_native_oracle() {
+    const N: usize = 1024;
+    let triples = float_programs::fma_inputs();
+    let mode = float_programs::mode("ieee");
+    let test = |wave| {
+        IoTest::with_wave(&float_programs::fma_program(), wave, N as u32, 3 * N)
+            .with_float_mode(mode)
+    };
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = test(wave);
+            let lowered = lower_run(&test.run, &[], [N as u32, 1, 1], 0, |_| {});
+            let mut checked = 0;
+            for batch in triples.chunks(3 * N) {
+                let mut input = batch.to_vec();
+                input.resize(3 * N, 0);
+                let bound = buffers(&lowered, &input, 3 * N);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    eprintln!("device {device}: v_fma_f32 wave{wave} unsupported wave");
+                    break;
+                };
+                assert_eq!(run.status, 0, "wave{wave}");
+                let out = output(&lowered, &run);
+                let expected = test.run_workgroup(&input).unwrap();
+                for (lane, &[a, b, c]) in batch.as_chunks::<3>().0.iter().enumerate() {
+                    let [af, bf, cf] = [a, b, c].map(f32::from_bits);
+                    let native = af.mul_add(bf, cf);
+                    let want = expected[lane];
+                    if !(af.is_nan() || bf.is_nan() || cf.is_nan()) {
+                        let interp = f32::from_bits(want);
+                        assert!(
+                            if native.is_nan() {
+                                interp.is_nan()
+                            } else {
+                                want == native.to_bits()
+                            },
+                            "interpreter ({a:#010x}, {b:#010x}, {c:#010x}): {want:#010x}"
+                        );
+                    }
+                    assert_eq!(
+                        out[lane],
+                        want,
+                        "device {device} wave{wave} triple {} ({a:#010x}, {b:#010x}, {c:#010x})",
+                        checked + lane
+                    );
+                }
+                checked += batch.len() / 3;
+            }
+            if checked != 0 {
+                assert_eq!(checked, triples.len() / 3);
+                eprintln!("device {device}: v_fma_f32 wave{wave} checked {checked} triples");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the fma oracle");
+}

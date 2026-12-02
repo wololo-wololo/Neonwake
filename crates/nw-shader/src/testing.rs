@@ -340,15 +340,21 @@ pub mod asm {
         ]
     }
 
-    /// `v_interp_mov_f32 vdst, p, attr.chan`: `p` 0 is P10, 1 is P20 and
-    /// 2 is P0.
-    pub const fn v_interp_mov(vdst: u32, p: u32, attr: u32, chan: u32) -> u32 {
+    /// VINTRP `op` 0 (`v_interp_p1_f32`) or 1 (`v_interp_p2_f32`) of
+    /// `vdst` with the barycentric in `vsrc`, or 2 (`v_interp_mov_f32`) with
+    /// `vsrc` selecting P10 (0), P20 (1) or P0 (2), from `attr.chan`.
+    pub const fn v_interp(op: u32, vdst: u32, vsrc: u32, attr: u32, chan: u32) -> u32 {
         (0x32 << 26)
             | ((vdst & 0xFF) << 18)
-            | (2 << 16)
+            | ((op & 3) << 16)
             | ((attr & 0x3F) << 10)
             | ((chan & 3) << 8)
-            | p
+            | (vsrc & 0xFF)
+    }
+
+    /// `v_interp_mov_f32 vdst, p, attr.chan` (see [`v_interp`]).
+    pub const fn v_interp_mov(vdst: u32, p: u32, attr: u32, chan: u32) -> u32 {
+        v_interp(2, vdst, p, attr, chan)
     }
 
     /// s_branch / s_cbranch_*: `op` SOPP opcode, `delta` dwords from the next
@@ -1986,6 +1992,71 @@ pub mod float_programs {
         pairs
     }
 
+    /// `v_fma_f32 v3, a, b, c` with each lane's three input words (a, b, c).
+    pub fn fma_program() -> Vec<u32> {
+        let mut code = vec![vop2(0x0B, 5, inline_u32(3), 0)]; // v_mul_u32_u24 v5, 3, v0
+        for (reg, offset) in [(2, 0), (4, 4), (6, 8)] {
+            code.extend(mubuf(
+                OP_BUFFER_LOAD_DWORD,
+                reg,
+                5,
+                0,
+                inline_u32(0),
+                offset,
+                true,
+                false,
+                false,
+            ));
+        }
+        code.extend(vop3(0x14B, 3, vgpr(2), vgpr(4), vgpr(6)));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// (a, b, c) triples for `fma_program`: every edge triple; products
+    /// with the negated rounded product as addend, whose sum is the
+    /// product's exact rounding error (the deepest cancellation); addends
+    /// from far below to far above the product, of both signs; and
+    /// fixed-seed full-bit random words.
+    pub fn fma_inputs() -> Vec<u32> {
+        let mut words = Vec::new();
+        for a in EDGES {
+            for b in EDGES {
+                for c in EDGES {
+                    words.extend([a, b, c]);
+                }
+            }
+        }
+        let mut state = 0xBB67_AE85u32;
+        let mut next = move || {
+            // A fixed-seed xorshift, unrelated to the arithmetic under test.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..4096 {
+            let (a, b) = (next(), next());
+            let product = f32::from_bits(a) * f32::from_bits(b);
+            words.extend([a, b, (-product).to_bits()]);
+        }
+        for _ in 0..512 {
+            // Operands near 1, whose product sits in binade 0 or 1.
+            let a = 0x3F80_0000 | (next() & 0x7F_FFFF);
+            let b = 0x3F80_0000 | (next() & 0x7F_FFFF);
+            let fraction = next() & 0x7F_FFFF;
+            for exp in (0u32..255).step_by(3) {
+                let c = (exp << 23) | fraction;
+                words.extend([a, b, c, a, b, c ^ 0x8000_0000]);
+            }
+        }
+        for _ in 0..16384 {
+            words.extend([next(), next(), next()]);
+        }
+        words
+    }
+
     /// The float modes each program runs in: the default (f32 denormals
     /// flushed by the translator, DX10 clamp), input denormals kept but
     /// results flushed, and denormals kept with IEEE mode. Arithmetic
@@ -2140,8 +2211,8 @@ pub mod float_programs {
 /// program picks each vertex's clip position and attribute 0 by its index;
 /// the pixel program reads attribute 0's P0, P10 and P20 with
 /// `v_interp_mov_f32`, interpolates channel x with the perspective and
-/// channel y with the linear barycentrics (one rounding per multiply and
-/// add, the fused `v_interp_p1/p2` aside), exports its first target again
+/// channel y with the linear barycentrics through the fused
+/// `v_interp_p1/p2_f32`, exports its first target again
 /// with EXEC narrowed to the pixels whose perspective j is below
 /// [`NARROW_J`], and sends a valid mask for pixels whose perspective i is
 /// below [`KILL_I`] before completing the exports with EXEC clear.
@@ -2221,10 +2292,8 @@ pub mod graphics_programs {
             code.push(v_interp_mov(p0, 2, 0, chan));
             code.push(v_interp_mov(p10, 0, 0, chan));
             code.push(v_interp_mov(p20, 1, 0, chan));
-            code.push(vop2(0x08, dst, vgpr(i), p10)); // v_mul_f32
-            code.push(vop2(0x03, dst, vgpr(dst), p0)); // v_add_f32
-            code.push(vop2(0x08, 10, vgpr(j), p20)); // v_mul_f32 v10
-            code.push(vop2(0x03, dst, vgpr(dst), 10)); // v_add_f32
+            code.push(v_interp(0, dst, i, 0, chan)); // v_interp_p1_f32
+            code.push(v_interp(1, dst, j, 0, chan)); // v_interp_p2_f32
         }
         // P0.z, P10.z and P20.w, which hold a denormal and a large value.
         code.push(v_interp_mov(15, 2, 0, 2));

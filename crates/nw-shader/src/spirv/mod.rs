@@ -1617,6 +1617,12 @@ impl<'f> Emitter<'f> {
             Op::FAdd | Op::FSub | Op::FMul => {
                 self.float_arithmetic(id, data.op, args[0], args[1])?
             }
+            Op::FFma => {
+                let [a, b, c] =
+                    [args[0], args[1], args[2]].map(|x| self.emit(op::BITCAST, Type::U32, &[x]));
+                let bits = self.fma_float_bits(a?, b?, c?)?;
+                self.emit_to(op::BITCAST, type_id, id, &[bits]);
+            }
             // Selected as u32 bits: without float controls, a driver may
             // assume that an f32 a select yields is not a denormal, and drop
             // a later flush of it on the bits.
@@ -3193,17 +3199,16 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::FAdd | Op::FSub | Op::FMul | Op::FMin | Op::FMax => {
             t == Type::F32 && a == [Type::F32; 2]
         }
+        Op::FFma => t == Type::F32 && a == [Type::F32; 3],
         Op::FNeg | Op::FAbs | Op::FFloor | Op::FCeil | Op::FTrunc | Op::FRoundEven => {
             t == Type::F32 && a == [Type::F32]
         }
         Op::FCmp(_) => t.is_bool() && a == [Type::F32; 2],
         Op::FToS | Op::FToU => t == Type::U32 && a == [Type::F32],
         Op::SToF(Rounding::Rte) | Op::UToF(Rounding::Rte) => t == Type::F32 && a == [Type::U32],
-        // Vulkan doesn't round these exactly (or, for fma, fuse them), and
-        // the RTZ conversions need a rounding mode Vulkan allows only for
-        // 16-bit results.
+        // Vulkan doesn't round these exactly, and the RTZ conversions need a
+        // rounding mode Vulkan allows only for 16-bit results.
         Op::FDiv
-        | Op::FFma
         | Op::FSqrt
         | Op::FInvSqrt
         | Op::FRcp
