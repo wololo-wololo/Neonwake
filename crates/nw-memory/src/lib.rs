@@ -796,9 +796,14 @@ impl Memory {
         if a.busy() {
             return Err(Error::Busy);
         }
-        // A protection change can't be in progress here, as it makes the backing
-        // busy, and none can start while this lock is held.
-        if e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8 {
+        // Every part is an alias of this backing. A protection change on any of
+        // them can't be in progress here, as it makes the backing busy, and none
+        // can start while the space lock is held. One that finished after the
+        // check above is seen here, so check every part again.
+        if parts
+            .iter()
+            .any(|(e, _)| e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8)
+        {
             return Err(Error::Permission);
         }
         if a.version != expected_version {

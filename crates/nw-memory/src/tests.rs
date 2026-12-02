@@ -190,11 +190,23 @@ fn poisoned_metadata_and_version_overflow_are_explicit() {
 
 #[test]
 fn publication_rechecks_protection_after_a_concurrent_change() {
-    for backend in [Backend::Model, Backend::Host] {
+    // The change is on the first part, or on another alias of the same backing.
+    for (backend, changed) in [
+        (Backend::Model, 0),
+        (Backend::Host, 0),
+        (Backend::Model, 1),
+        (Backend::Host, 1),
+    ] {
         let m = Memory::with_backend(8, backend);
         let b = m.allocate(8).unwrap();
         let view = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
-        let entry = Memory::entry(&m.0.space.lock().unwrap(), view).unwrap();
+        let alias_range = ByteRange::new(GuestVa(64), 8).unwrap();
+        let alias = m.map(alias_range, b, 0, Protection::ReadWrite).unwrap();
+        let parts = [
+            (view, ByteRange::new(GuestVa(0), 4).unwrap()),
+            (alias, ByteRange::new(GuestVa(68), 4).unwrap()),
+        ];
+        let entry = Memory::entry(&m.0.space.lock().unwrap(), parts[changed].0).unwrap();
         // Stop the publication at the backing lock, then finish a protection
         // change before it continues.
         let access = entry.backing.access.lock().unwrap();
@@ -202,7 +214,7 @@ fn publication_rechecks_protection_after_a_concurrent_change() {
         let (started, running) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
-            other.begin_publication(view, range(), 0).err()
+            other.begin_publication_ranges(&parts, 0).err()
         });
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         // The worker keeps the address-space lock while it waits.
@@ -227,8 +239,8 @@ fn publication_rechecks_protection_after_a_concurrent_change() {
 
         assert_eq!(worker.join().unwrap(), Some(Error::Permission));
         assert_eq!(m.pending_operations(), Ok(0));
-        m.protect(view, Protection::ReadWrite).unwrap();
-        drop(m.begin_publication(view, range(), 0).unwrap());
+        m.protect(parts[changed].0, Protection::ReadWrite).unwrap();
+        drop(m.begin_publication_ranges(&parts, 0).unwrap());
     }
 }
 

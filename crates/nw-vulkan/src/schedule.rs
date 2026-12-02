@@ -40,10 +40,10 @@ impl From<nw_memory::Error> for Error {
 }
 impl From<crate::Error> for Error {
     fn from(value: crate::Error) -> Self {
-        if value == crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) {
-            Self::DeviceLost
-        } else {
-            Self::Vulkan(value)
+        match value {
+            crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) => Self::DeviceLost,
+            crate::Error::CompletionUnknown => Self::CompletionUnknown,
+            value => Self::Vulkan(value),
         }
     }
 }
@@ -136,6 +136,8 @@ pub(crate) struct Slice {
 pub(crate) struct Plan {
     pub table: Option<crate::residency::AddressTable>,
     pub inputs: Vec<Vec<u8>>,
+    /// Whether each group publishes output, and so needs to be read back.
+    pub outputs: Vec<bool>,
     pub slices: Vec<Slice>,
     pub operations: Vec<Operation>,
     pub barriers: Vec<Vec<Dependency>>,
@@ -252,7 +254,7 @@ fn accesses(op: Operation) -> Vec<(usize, Access)> {
 
 /// Conservative per-backing hazards; remember every read since the last write.
 /// A single last-read record is insufficient when different consumers read it.
-fn dependencies(
+pub(crate) fn dependencies(
     slices: &[Slice],
     operations: &[Operation],
     groups: usize,
@@ -346,6 +348,7 @@ fn prepare(
     let mut plan = Plan {
         table: None,
         inputs: Vec::new(),
+        outputs: Vec::new(),
         slices: vec![
             Slice {
                 group: 0,
@@ -405,6 +408,7 @@ fn prepare(
                 parts.push(Part { group, offset, len });
             }
         }
+        plan.outputs.push(!ranges.is_empty());
         if ranges.is_empty() {
             ownership._leases.extend(entries.into_iter().map(|e| e.1));
         } else {
@@ -606,13 +610,21 @@ impl<D: Driver> Core<D> {
         }
         let available = self.budget.saturating_sub(self.stats.live_bytes);
         let (mut plan, mut ownership, bytes) =
-            prepare(&self.memory, bindings, operations, available / 5)?;
+            prepare(&self.memory, bindings, operations, available / 3)?;
         if let Some(snapshot) = snapshot {
             plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan)?);
             ownership.table_lease = Some(snapshot);
         }
-        // Three device representations plus CPU snapshot and CPU readback. This
-        // is logical accounting, not an assertion of measured OS/VRAM residency.
+        // Upload and device representations plus the CPU snapshot of every
+        // group, and a device and CPU readback of each output group. This is
+        // logical accounting, not an assertion of measured OS/VRAM residency.
+        let output: usize = plan
+            .inputs
+            .iter()
+            .zip(&plan.outputs)
+            .filter(|(_, output)| **output)
+            .map(|(input, _)| input.len())
+            .sum();
         let extra: usize = operations
             .iter()
             .map(|op| match op {
@@ -629,7 +641,8 @@ impl<D: Driver> Core<D> {
             })
             .sum();
         let bytes = bytes
-            .checked_mul(5)
+            .checked_mul(3)
+            .and_then(|b| b.checked_add(output.checked_mul(2)?))
             .and_then(|b| b.checked_add(extra))
             .ok_or(Error::Capacity)?;
         if bytes > self.budget.saturating_sub(self.stats.live_bytes) {

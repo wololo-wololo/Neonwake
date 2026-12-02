@@ -148,10 +148,12 @@ pointer reachable set. Excessive mapped memory returns Capacity before dispatch;
 raising these bounds for real workloads needs measured resource and performance
 evidence. The scheduler retains its 64-batch / 512-MiB maximum logical limits.
 
-For T table bytes and G canonical groups, logical admission charges 6B + 3T + 60
-bytes, excluding bounded metadata and driver padding. Actual Vulkan payloads use
-3G+4 allocations: three representations per canonical group, an arena, a table,
-an error buffer and its readback. `AllocationUsage` reports actual requested Vulkan
+For T table bytes, O output-group bytes, R read-only groups and W output groups,
+logical admission charges 4B + 2O + 3T + 60 bytes (#43 charges a readback only
+for groups that publish output), excluding bounded metadata and driver padding.
+Actual Vulkan payloads use 2R+3W+4 allocations: upload and device buffers per
+group, a readback per output group, an arena, a table, an error buffer and its
+readback. `AllocationUsage` reports actual requested Vulkan
 allocation sizes (including resource requirement padding), device-local allocation
 bytes, allocation count, high-water mark and cumulative uploads. Counts update in
 O(1) on allocation/destruction; maxMemoryAllocationCount is checked before allocation.
@@ -163,13 +165,23 @@ is an evidence limit for title memory/performance gates, not a claim that backin
 can be skipped. Successful complete non-sparse binding/upload and exact output
 checks establish accessible bytes for these accepted workloads.
 
-Measured on RTX 5090 / driver 617.42, Vulkan 1.4.351:
+Measured on RTX 5090 / driver 617.42, Vulkan 1.4.351, before merging #43's
+fixes (every group then had a readback):
 
 | Data input | Upload bytes, including output/table | Live allocated bytes | Device-local bytes | Allocations |
 | ---: | ---: | ---: | ---: | ---: |
 | 65,536 | 65,616 | 262,336 | 131,136 | 10 |
 | 262,144 | 262,224 | 1,048,768 | 524,352 | 10 |
 | 1,048,576 | 1,048,656 | 4,194,496 | 2,097,216 | 10 |
+
+Measured on RTX 4070 Ti SUPER / driver 621.24 after merging them; the read-only
+data group no longer has a readback:
+
+| Data input | Upload bytes, including output/table | Live allocated bytes | Device-local bytes | Allocations |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 65,616 | 196,800 | 131,136 | 9 |
+| 262,144 | 262,224 | 786,624 | 524,352 | 9 |
+| 1,048,576 | 1,048,656 | 3,145,920 | 2,097,216 | 9 |
 
 Every case reads the sentinel at the end of the allocation, matches its exact
 payload and counter=1, and retires to zero live allocations/bytes. These are size
@@ -217,7 +229,8 @@ more than 2 MiB from the root, virtual aliases, eight full eviction/rebuild epoc
 unmap/remap/backing replacement and exactly one atomic increment per successful
 dispatch. Separate cases cover adjacent mappings, address zero, 32-bit carry,
 near-u64-limit addresses, invalid addresses, protected views, misalignment and
-cycles. Fourteen real Vulkan preparation fault points release all allocations.
+cycles. Eleven real Vulkan preparation fault points release all allocations
+(pipelines are created once per device, so they are not preparation points).
 Pure state tests prove delayed completion, full descriptor coverage, snapshot
 immutability, unrelated new-map exclusion, rollback and unknown-submit quarantine.
 

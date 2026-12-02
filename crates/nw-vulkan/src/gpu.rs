@@ -1,6 +1,6 @@
 //! Owns the Vulkan objects of one check and destroys them safely.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem::ManuallyDrop;
 use std::ptr;
 
@@ -114,6 +114,10 @@ pub struct Gpu {
     max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    // Safety invariant: if true, `in_flight` is true. Set when a submission's
+    // outcome is unknown, so its work may still run with no timeline value
+    // that proves it finished. Never cleared.
+    uncertain: bool,
     closed: bool,
     // Safety invariant: initialized until `Drop::drop` runs.
     context: ManuallyDrop<Context>,
@@ -135,7 +139,7 @@ impl Drop for Gpu {
 }
 impl Gpu {
     fn destroy_idle(&mut self) {
-        debug_assert!(!self.in_flight && !self.closed);
+        debug_assert!(!self.in_flight && !self.uncertain && !self.closed);
         for (_, objects) in std::mem::take(&mut self.batches) {
             for object in objects.into_iter().rev() {
                 // SAFETY: no work is pending and these uniquely owned children
@@ -222,6 +226,7 @@ impl Gpu {
             usage: crate::residency::AllocationUsage::default(),
             max_allocations: limits.max_memory_allocation_count,
             in_flight: false,
+            uncertain: false,
             closed: false,
             context: ManuallyDrop::new(context),
         };
@@ -555,11 +560,17 @@ impl Gpu {
     pub fn checkpoint(&self) -> usize {
         self.objects.len()
     }
-    /// Move the newly recorded resources into a retained batch. The caller must
-    /// use a fresh id; objects before the checkpoint are persistent parents.
-    pub fn seal(&mut self, checkpoint: usize, id: u64) {
-        assert!(!self.batches.contains_key(&id));
-        self.batches.insert(id, self.objects.split_off(checkpoint));
+    /// Move the newly recorded resources into a retained batch. Objects before
+    /// the checkpoint are persistent parents. If `id` is already retained, this
+    /// fails and the new objects stay owned by `self` until it is destroyed.
+    pub fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
+        match self.batches.entry(id) {
+            Entry::Occupied(_) => Err(Error::DuplicateBatch),
+            Entry::Vacant(batch) => {
+                batch.insert(self.objects.split_off(checkpoint));
+                Ok(())
+            }
+        }
     }
     /// # Safety
     /// No pending work may use this batch, or any of its children.
@@ -616,10 +627,15 @@ impl Gpu {
         // SAFETY: caller supplies valid recorded work, queue and semaphore are
         // live and exclusively accessed; only earlier accepted work is waited
         // on. ALL_COMMANDS signals cover the entire batch's resource uses.
-        match unsafe {
+        let result = unsafe {
             self.device
                 .queue_submit2(self.queue, &infos, vk::Fence::null())
-        } {
+        };
+        // Tests can report an unknown outcome for work that was submitted.
+        let result = result.and_then(|()| {
+            crate::schedule_driver::checkpoint().map_err(|_| vk::Result::ERROR_UNKNOWN)
+        });
+        match result {
             Ok(()) => {
                 self.latest = value;
                 Ok(())
@@ -631,7 +647,12 @@ impl Gpu {
                 self.in_flight = was_pending;
                 Err(e.into())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                // The work may run, but `latest` can't say when it finishes.
+                // `in_flight` is set above, and `uncertain` keeps it set.
+                self.uncertain = true;
+                Err(e.into())
+            }
         }
     }
     pub fn completed(&mut self) -> Result<u64, Error> {
@@ -641,7 +662,9 @@ impl Gpu {
         // SAFETY: a live timeline semaphore owned by this device. No other
         // thread can destroy it while this exclusive borrow exists.
         let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
-        if value >= self.latest {
+        // After an unknown outcome, reaching `latest` doesn't prove that the
+        // uncertain submission finished.
+        if value >= self.latest && !self.uncertain {
             self.in_flight = false;
         }
         Ok(value)
@@ -649,6 +672,10 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
+        }
+        if self.uncertain {
+            // Quarantined until process exit: `Drop` leaks everything.
+            return Err(Error::CompletionUnknown);
         }
         // SAFETY: exclusive access to this device and its only queue. Errors
         // are propagated before claiming success; unknown work stays retained.
