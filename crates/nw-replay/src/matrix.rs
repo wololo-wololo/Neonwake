@@ -184,7 +184,6 @@ impl Frames {
 
 #[derive(Debug)]
 struct Latency {
-    action: String,
     method: String,
     stats: Stats,
 }
@@ -205,7 +204,7 @@ impl Latency {
 struct Scenario {
     declared: BTreeMap<Gate, Status>,
     frames: Vec<Frames>,
-    latency: Vec<Latency>,
+    latency: BTreeMap<String, Latency>,
 }
 
 /// Fail if any status fails, untested if any is untested, otherwise pass.
@@ -233,7 +232,7 @@ impl Scenario {
                 combine(frames().chain((!both).then_some(Status::Untested)))
             }
             Gate::Responsiveness if self.latency.is_empty() => Status::Untested,
-            Gate::Responsiveness => combine(self.latency.iter().map(Latency::status)),
+            Gate::Responsiveness => combine(self.latency.values().map(Latency::status)),
             _ => self
                 .declared
                 .get(&gate)
@@ -327,6 +326,11 @@ impl Results {
             let key = rest.split_once('=').ok_or(Reason::MalformedFixture)?.0;
             let key = ProfileKey::parse(key).ok_or(Reason::MalformedFixture)?;
             let text = value(fields.text(key.name())?)?;
+            if key == ProfileKey::Commit
+                && (!(7..=40).contains(&text.len()) || !text.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(Reason::MalformedFixture);
+            }
             if self.profile.insert(key, text).is_some() {
                 return Err(Reason::MalformedFixture);
             }
@@ -380,12 +384,11 @@ impl Results {
                     });
                 } else {
                     let action = id(fields.text("action")?)?;
+                    if scenario.latency.contains_key(&action) {
+                        return Err(Reason::MalformedFixture);
+                    }
                     let stats = Stats::new(samples(fields.text("us")?, budget)?);
-                    scenario.latency.push(Latency {
-                        action,
-                        method,
-                        stats,
-                    });
+                    scenario.latency.insert(action, Latency { method, stats });
                 }
             }
             _ => return Err(Reason::MalformedFixture),
@@ -433,10 +436,10 @@ fn scenario_json((name, scenario): (&String, &Scenario)) -> String {
             quote(frames.status().name())
         )
     });
-    let latency = list(&scenario.latency, |latency| {
+    let latency = list(&scenario.latency, |(action, latency)| {
         format!(
             r#"{{"action":{},"method":{},{},"status":{}}}"#,
-            quote(&latency.action),
+            quote(action),
             quote(&latency.method),
             stats_json(&latency.stats),
             quote(latency.status().name())
@@ -555,6 +558,40 @@ mod tests {
         // Limits are exclusive: equal values are not counted.
         let stalls = Stats::new(vec![66_700, 66_701, 250_000, 250_001]);
         assert_eq!((stalls.over_p99_limit, stalls.over_worst_limit), (3, 1));
+    }
+
+    #[test]
+    fn profile_commit_requires_a_revision_identifier() {
+        for commit in ["unknown", "-", "012abc", "012345g", &"a".repeat(41)] {
+            let input = passing("").replace("commit=0123abc", &format!("commit={commit}"));
+            let error = parse(&input).expect_err("invalid revision must not count as evidence");
+            assert_eq!(error.1, Reason::MalformedFixture);
+            assert_eq!(matrix_json(Err(error)).1, Verdict::Fail);
+        }
+        for commit in ["0123ABC", &"a".repeat(40)] {
+            let input = passing("").replace("commit=0123abc", &format!("commit={commit}"));
+            assert_eq!(verdict(&input), Verdict::Pass);
+        }
+    }
+
+    #[test]
+    fn latency_action_requires_one_complete_series_per_scenario() {
+        let half = series(80_000, 50);
+        let original = format!(
+            "latency scenario=s1 action=a1 method=m2 us={}\n",
+            series(80_000, 100)
+        );
+        for method in ["m2", "different-method"] {
+            let split = format!(
+                "latency scenario=s1 action=a1 method=m2 us={half}\nlatency scenario=s1 action=a1 method={method} us={half}\n"
+            );
+            let input = passing("").replace(&original, &split);
+            assert_eq!(parse(&input).unwrap_err().1, Reason::MalformedFixture);
+        }
+        let separate =
+            format!("scenario id=s2\nlatency scenario=s2 action=a1 method=m2 us={half}\n");
+        assert!(parse(&passing(&separate)).is_ok());
+        assert_eq!(verdict(&passing("")), Verdict::Pass);
     }
 
     #[test]

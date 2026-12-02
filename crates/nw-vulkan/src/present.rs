@@ -14,9 +14,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SHOW_WINDOW_CMD, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    WM_CLOSE, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::check::{
@@ -123,13 +123,18 @@ impl Window {
         Ok(window)
     }
 
-    /// Handles every pending message of this thread.
+    /// Handles messages for this check's window; preserves thread quit messages.
     fn pump(&self) {
         // SAFETY: `MSG` is plain data, for which all-zero bytes are valid.
         let mut message: MSG = unsafe { std::mem::zeroed() };
-        // SAFETY: `PeekMessageW` needs a writable `MSG`. A null window means
-        // any window of this thread.
-        while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        // SAFETY: MSG is writable and hwnd is this thread's live window.
+        while unsafe { PeekMessageW(&mut message, self.hwnd, 0, 0, PM_REMOVE) } != 0 {
+            if message.message == WM_QUIT {
+                // SAFETY: PostQuitMessage has no pointer or handle arguments.
+                // Restore the thread's quit request for its owning event loop.
+                unsafe { PostQuitMessage(message.wParam as i32) };
+                break;
+            }
             // SAFETY: `DispatchMessageW` accepts any message that
             // `PeekMessageW` returned.
             unsafe { DispatchMessageW(&message) };
@@ -326,7 +331,11 @@ impl Presenter {
                 .surface_fns
                 .get_physical_device_surface_support(physical, family, surface)
         }?;
-        // SAFETY: as above.
+        if !supported {
+            return Err(Error::UnsupportedSurface);
+        }
+        // SAFETY: physical and surface belong to this instance, and the
+        // selected family was just proven to support this surface.
         let formats = unsafe {
             presenter
                 .surface_fns
@@ -338,7 +347,6 @@ impl Presenter {
             .find(|f| {
                 unorm.contains(&f.format) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
             })
-            .filter(|_| supported)
             .ok_or(Error::UnsupportedSurface)?
             .format;
         Ok(presenter)
@@ -461,7 +469,7 @@ impl Presenter {
         let replaced = old.is_some();
         if let Some(old) = old {
             // SAFETY: as in `Drop::drop`. Creation retired the old swapchain,
-            // even if it failed, and the device is idle.
+            // even if it failed. Submission and presentation fences have completed.
             unsafe { self.swapchain_fns.destroy_swapchain(old.handle, None) };
         }
         let handle = created?;

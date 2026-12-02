@@ -137,7 +137,8 @@ validation works, as `vulkan-check` does, it opens a window for each supported d
 
 Each presented frame clears the swapchain image to its own color, in a 32-bit UNORM
 format, and copies it back. Every pixel must match. Any validation message fails the
-check, and work is never submitted after one. The check requires
+check, and work is never submitted after one. Clipping is disabled so obscured
+pixels remain defined for the full-image comparison. The check requires
 `VK_EXT_swapchain_maintenance1` and its instance dependencies, and waits for an
 explicit present fence after every request. Finalization destroys the retired
 swapchain, surface and window, then performs fallible device finalization before
@@ -149,7 +150,10 @@ other platforms it prints a message and exits 3, untested, with no JSON.
 The window ignores the close button, so it stays alive while its surface exists. A
 device missing the explicit present-fence capability is untested. Other failures
 on a supported device, including finalization failures, fail the check. Validation
-messages always remain failures. See [integration evidence](INTEGRATION_COHERENCE.md).
+messages always remain failures. Unsupported surface support is rejected before
+querying its formats. The window pump preserves thread quit requests. The bounded
+scenario uses O(p) time and memory per image for p pixels and O(1) additional
+retirement state; it does not measure display timing or pacing. See [integration evidence](INTEGRATION_COHERENCE.md).
 
 The window appears on the desktop while the check runs. FIFO presentation is used, so
 frames wait for the display. This tests the swapchain lifecycle with host-authored
