@@ -54,18 +54,14 @@ pub mod op {
     pub const BITCAST: u16 = 124;
     pub const S_NEGATE: u16 = 126;
     pub const I_ADD: u16 = 128;
-    pub const F_ADD: u16 = 129;
     pub const I_SUB: u16 = 130;
-    pub const F_SUB: u16 = 131;
     pub const I_MUL: u16 = 132;
-    pub const F_MUL: u16 = 133;
     pub const U_DIV: u16 = 134;
     pub const U_MOD: u16 = 137;
     pub const I_ADD_CARRY: u16 = 149;
     pub const I_SUB_BORROW: u16 = 150;
     pub const U_MUL_EXTENDED: u16 = 151;
     pub const S_MUL_EXTENDED: u16 = 152;
-    pub const IS_NAN: u16 = 156;
     pub const LOGICAL_EQUAL: u16 = 164;
     pub const LOGICAL_NOT_EQUAL: u16 = 165;
     pub const LOGICAL_OR: u16 = 166;
@@ -82,18 +78,8 @@ pub mod op {
     pub const S_LESS_THAN: u16 = 177;
     pub const U_LESS_THAN_EQUAL: u16 = 178;
     pub const S_LESS_THAN_EQUAL: u16 = 179;
-    pub const F_ORD_EQUAL: u16 = 180;
-    pub const F_UNORD_EQUAL: u16 = 181;
-    pub const F_ORD_NOT_EQUAL: u16 = 182;
-    pub const F_UNORD_NOT_EQUAL: u16 = 183;
     pub const F_ORD_LESS_THAN: u16 = 184;
-    pub const F_UNORD_LESS_THAN: u16 = 185;
-    pub const F_ORD_GREATER_THAN: u16 = 186;
-    pub const F_UNORD_GREATER_THAN: u16 = 187;
-    pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
-    pub const F_UNORD_LESS_THAN_EQUAL: u16 = 189;
     pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
-    pub const F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -146,7 +132,6 @@ pub mod capability {
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
-    pub const DENORM_PRESERVE: u32 = 4464;
     pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     pub const ROUNDING_MODE_RTE: u32 = 4467;
 }
@@ -159,7 +144,6 @@ pub mod decoration {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
-    pub const NO_CONTRACTION: u32 = 42;
 }
 
 pub mod builtin {

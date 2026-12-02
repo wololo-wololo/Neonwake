@@ -657,25 +657,3 @@ impl Services {
         w.result.ok_or(Error::ThreadPanicked)?
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Service {
-    Thread,
-    Tls,
-    Event,
-    Mutex,
-    Clock,
-    File,
-}
-/// Synthetic dispatch namespace. Console import names are deliberately unsupported.
-pub fn lookup_import(name: &str) -> Result<Service, Error> {
-    match name {
-        "nw.thread" => Ok(Service::Thread),
-        "nw.tls" => Ok(Service::Tls),
-        "nw.event" => Ok(Service::Event),
-        "nw.mutex" => Ok(Service::Mutex),
-        "nw.clock" => Ok(Service::Clock),
-        "nw.file" => Ok(Service::File),
-        _ => Err(Error::UnsupportedService),
-    }
-}

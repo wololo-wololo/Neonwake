@@ -5,6 +5,7 @@
 //! guest memory through the scheduler.
 
 use ash::vk;
+use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
 
 use crate::check::{HOST_READ, SHADER_WRITE, compute_pipeline, record_dispatch, same_device};
@@ -36,30 +37,75 @@ impl GuestRun {
     }
 }
 
+/// The flattened resource-table words a module reads, each slot holding its
+/// guest word. A [`ResourceSnapshot`] leaves a slot zero while earlier GPU work
+/// still produces its word (`deferred_table_reads`), so a table is only built
+/// from a snapshot with none, or with the words the host read for them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedTable(Vec<u32>);
+
+impl ResolvedTable {
+    /// The snapshot's table. Fails with [`Error::GuestInterface`] while any
+    /// of its reads is deferred.
+    pub fn new(snapshot: &ResourceSnapshot) -> Result<Self, Error> {
+        Self::with_deferred(snapshot, &[])
+    }
+
+    /// The snapshot's table with `deferred[i]` in the slot of its `i`th
+    /// deferred read: the word the host read at that guest address after the
+    /// work producing it completed. Fails with [`Error::GuestInterface`]
+    /// unless there is one word per deferred read, each slot in the table.
+    pub fn with_deferred(snapshot: &ResourceSnapshot, deferred: &[u32]) -> Result<Self, Error> {
+        if deferred.len() != snapshot.deferred_table_reads.len() {
+            return Err(Error::GuestInterface);
+        }
+        let mut words = snapshot.flattened_resource_table.clone();
+        for (&(slot, _), &word) in snapshot.deferred_table_reads.iter().zip(deferred) {
+            *words.get_mut(slot as usize).ok_or(Error::GuestInterface)? = word;
+        }
+        Ok(Self(words))
+    }
+
+    /// A table without slots, for a module whose scalar loads read none.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 /// Largest storage buffer every device can bind (`maxStorageBufferRange`).
 const MAX_BUFFER_BYTES: usize = 1 << 27;
 
 /// Runs `module` as `groups` workgroups on the device at `index` in
 /// [`crate::discover`] order. `user_data` must hold the module's user-data
-/// words, `table` its flattened resource table words
-/// (`ResourceSnapshot::flattened_resource_table`), and `buffers` one entry per
-/// buffer binding. The module reads `table` as given, so a snapshot's
-/// `deferred_table_reads` must already be copied into it.
+/// words, `table` its flattened resource table, and `buffers` one entry per
+/// buffer binding. A [`ResolvedTable`] has every slot's guest word, so a slot
+/// whose word earlier GPU work still produces can't be read as zero.
+///
+/// Bindings are guest memory, so two that name the same guest range must be
+/// one host buffer: bindings with the same base, length and words share one
+/// `VkBuffer`, and any other overlap fails with [`Error::GuestInterface`]
+/// rather than running on two diverging copies of the same bytes.
 ///
 /// Returns [`Error::UnsupportedWave`] when the device cannot run the guest wave
 /// as the module requires. That is an explicit skip, never a pass.
 ///
-/// O(w) time and memory for w buffer words, plus one dispatch.
+/// O(b log b + w) time and O(b + w) memory for b bindings and w buffer
+/// words, plus one dispatch.
 pub fn run_compute(
     index: usize,
     module: &Module,
     user_data: &[u32],
-    table: &[u32],
+    table: &ResolvedTable,
     buffers: &[GuestBuffer],
     groups: u32,
 ) -> Result<GuestRun, Error> {
     let interface = module.interface();
-    let control = control_words(interface, user_data, table, buffers)?;
+    let control = control_words(interface, user_data, table.words(), buffers)?;
+    let shared = shared_bindings(buffers)?;
     if !(1..=65535).contains(&groups) {
         return Err(Error::GuestInterface);
     }
@@ -97,7 +143,7 @@ pub fn run_compute(
     // SAFETY: `run` needs a module this device supports, with every feature it
     // uses enabled, which `check_support` established, and control and buffer
     // words that match its interface, which `control_words` checked.
-    let words = unsafe { run(&mut gpu, module, &control, buffers, groups) }?;
+    let words = unsafe { run(&mut gpu, module, &control, buffers, &shared, groups) }?;
     let mut words = words.into_iter();
     // `run` returns the control binding first, and it holds the status word.
     let status = words
@@ -144,6 +190,46 @@ fn control_words(
     Ok(words)
 }
 
+/// For each binding, the index of the first binding naming the same guest
+/// range, which it shares a host buffer with. O(b log b + w) time and O(b)
+/// memory for b bindings and w words. Callers reject empty bindings first.
+fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
+    // A binding holds at most 2^27 bytes, so its end fits in a u128.
+    let range = |b: &GuestBuffer| {
+        let start = u128::from(b.base);
+        (start, start + 4 * b.words.len() as u128)
+    };
+    let mut ordered: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (start, end) = range(b);
+            (start, end, i)
+        })
+        .collect();
+    // The index breaks ties, so the first exact alias is the representative.
+    ordered.sort_unstable();
+    let mut shared: Vec<_> = (0..buffers.len()).collect();
+    for pair in ordered.windows(2) {
+        let [(previous_start, previous_end, previous), (start, end, i)] = pair else {
+            unreachable!("windows(2) has two elements");
+        };
+        if start < previous_end {
+            if start != previous_start || end != previous_end {
+                return Err(Error::GuestInterface);
+            }
+            let representative = shared[*previous];
+            #[cfg(test)]
+            tests::record_comparison(buffers[*i].words.len());
+            if buffers[*i].words != buffers[representative].words {
+                return Err(Error::GuestInterface);
+            }
+            shared[*i] = representative;
+        }
+    }
+    Ok(shared)
+}
+
 /// Fails with [`Error::UnsupportedWave`] unless the device can require the
 /// module's wave size for compute, reconverge maximally, and has every
 /// subgroup operation and feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
@@ -180,13 +266,9 @@ fn check_support(
         && interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
         && (!interface.float32
-            || [
-                "shaderDenormPreserveFloat32",
-                "shaderRoundingModeRTEFloat32",
-                "shaderSignedZeroInfNanPreserveFloat32",
-            ]
-            .into_iter()
-            .all(feature))
+            || feature("shaderRoundingModeRTEFloat32")
+                && feature("shaderSignedZeroInfNanPreserveFloat32"))
+        && (!interface.denorm_preserve32 || feature("shaderDenormPreserveFloat32"))
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)
@@ -206,19 +288,23 @@ fn check_support(
 /// The caller must ensure that `gpu`'s device supports `module`, with the
 /// features its interface needs enabled and its workgroup and bindings within
 /// limits, that `control` has the interface's control words, that `buffers`
-/// has one entry of at most `2^27` bytes per buffer binding, that `groups` is
-/// between 1 and 65535, and that nothing has been submitted on `gpu`.
+/// has one entry of at most `2^27` bytes per buffer binding, that `shared`
+/// came from [`shared_bindings`] for `buffers`, that `groups` is between 1 and
+/// 65535, and that nothing has been submitted on `gpu`.
 unsafe fn run(
     gpu: &mut Gpu,
     module: &Module,
     control: &[u32],
     buffers: &[GuestBuffer],
+    shared: &[usize],
     groups: u32,
 ) -> Result<Vec<Vec<u32>>, Error> {
+    // The control binding, then each binding that owns its host buffer.
+    let owners: Vec<usize> = (0..buffers.len()).filter(|&i| shared[i] == i).collect();
     let contents: Vec<&[u32]> = std::iter::once(control)
-        .chain(buffers.iter().map(|b| b.words.as_slice()))
+        .chain(owners.iter().map(|&i| buffers[i].words.as_slice()))
         .collect();
-    let mut bound: Vec<Buffer> = Vec::with_capacity(contents.len());
+    let mut created: Vec<Buffer> = Vec::with_capacity(contents.len());
     for words in &contents {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         // SAFETY: `bytes` is not empty, because the control binding has the
@@ -234,14 +320,25 @@ unsafe fn run(
         // SAFETY: `buffer` is new, unmapped and host-visible, with
         // `bytes.len()` bytes, and nothing has been submitted.
         unsafe { gpu.upload(buffer, &bytes) }?;
-        bound.push(buffer);
+        created.push(buffer);
     }
+    // Binding k + 1 uses its owner's buffer; aliases of one guest range bind it
+    // more than once.
+    let mut owner_slots = vec![0; buffers.len()];
+    for (k, &owner) in owners.iter().enumerate() {
+        owner_slots[owner] = 1 + k;
+    }
+    let slots: Vec<_> = shared.iter().map(|&owner| owner_slots[owner]).collect();
+    let bound: Vec<Buffer> = std::iter::once(created[0])
+        .chain(slots.iter().map(|&k| created[k]))
+        .collect();
     let interface = module.interface();
     // SAFETY: the precondition gives a module the device supports, with its
     // bindings and workgroup within limits. A `Module` only comes from
-    // `emit_compute`, which emits valid SPIR-V for Vulkan 1.3 (checked by
-    // `spirv-val` in `nw-shader`'s tests, and by the validation layer here)
-    // declaring exactly `1 + buffers` storage buffers at set 0, no push
+    // `emit_compute`, which rejects a function that fails SSA verification
+    // or whose operand types it cannot lower, and otherwise emits SPIR-V for
+    // Vulkan 1.3 (checked by `spirv-val` over `nw-shader`'s fixtures, and by
+    // the validation layer here, whose messages fail the run) declaring exactly `1 + buffers` storage buffers at set 0, no push
     // constants, and the workgroup size its interface states. The workgroup
     // has at most `maxComputeWorkgroupSubgroups` subgroups of the required
     // size, which `check_support` found allowed for compute.
@@ -277,7 +374,7 @@ unsafe fn run(
     // The barrier above orders the shader's writes before host reads, and
     // nothing else is pending. `gpu` owns every object used.
     unsafe { gpu.submit(commands, &[], &[]) }?;
-    bound
+    let words: Vec<Vec<u32>> = created
         .into_iter()
         .map(|buffer| {
             // SAFETY: each buffer is unmapped and host-visible. The completed
@@ -291,5 +388,101 @@ unsafe fn run(
                 .map(|b| u32::from_le_bytes(*b))
                 .collect())
         })
-        .collect()
+        .collect::<Result<_, Error>>()?;
+    Ok(std::iter::once(words[0].clone())
+        .chain(slots.iter().map(|&k| words[k].clone()))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CONTENT_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn record_comparison(words: usize) {
+        CONTENT_WORK.with(|work| {
+            let (comparisons, compared_words) = work.get();
+            work.set((comparisons + 1, compared_words + words));
+        });
+    }
+
+    fn buffer(base: u64, words: usize, value: u32) -> GuestBuffer {
+        GuestBuffer {
+            base,
+            words: vec![value; words],
+        }
+    }
+
+    #[test]
+    fn sharing_keeps_first_aliases_and_rejects_other_overlaps() {
+        let a = buffer(32, 4, 7);
+        let b = buffer(16, 4, 9); // touches a, without overlapping it
+        let c = buffer(u64::MAX - 3, 2, 11); // endpoint must not wrap
+        let bindings = [a.clone(), b.clone(), a.clone(), c.clone(), b, c];
+        assert_eq!(shared_bindings(&bindings).unwrap(), [0, 1, 0, 3, 1, 3]);
+        assert_eq!(shared_bindings(&[]).unwrap(), Vec::<usize>::new());
+        for other in [
+            buffer(36, 4, 7), // partial overlap
+            buffer(32, 2, 7), // contained, same start
+            buffer(36, 2, 7), // contained, different start
+            buffer(32, 4, 8), // same range, divergent words
+        ] {
+            for pair in [[a.clone(), other.clone()], [other.clone(), a.clone()]] {
+                assert_eq!(shared_bindings(&pair), Err(Error::GuestInterface));
+            }
+        }
+    }
+
+    // Independent small-input oracle: the old all-pairs contract.
+    fn pairwise(bindings: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
+        let mut representatives: Vec<_> = (0..bindings.len()).collect();
+        for (i, a) in bindings.iter().enumerate() {
+            for (j, b) in bindings[..i].iter().enumerate() {
+                let a_end = u128::from(a.base) + 4 * a.words.len() as u128;
+                let b_end = u128::from(b.base) + 4 * b.words.len() as u128;
+                if u128::from(a.base) < b_end && u128::from(b.base) < a_end {
+                    if a != b {
+                        return Err(Error::GuestInterface);
+                    }
+                    representatives[i] = representatives[i].min(j);
+                }
+            }
+        }
+        Ok(representatives)
+    }
+
+    #[test]
+    fn sorted_sharing_matches_pairwise_ranges() {
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..1024 {
+            let mut bindings = Vec::new();
+            for _ in 0..8 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                bindings.push(buffer(
+                    u64::from(seed % 16) * 4,
+                    ((seed >> 8) % 4 + 1) as usize,
+                    (seed >> 16) % 3,
+                ));
+            }
+            assert_eq!(shared_bindings(&bindings), pairwise(&bindings));
+        }
+    }
+
+    #[test]
+    fn sharing_compares_each_alias_contents_once() {
+        for count in [256, 512, 1024] {
+            let bindings = vec![buffer(4096, 64, 17); count];
+            CONTENT_WORK.with(|work| work.set((0, 0)));
+            assert_eq!(shared_bindings(&bindings).unwrap(), vec![0; count]);
+            let cost = CONTENT_WORK.with(Cell::get);
+            assert_eq!(cost, (count - 1, (count - 1) * 64));
+            eprintln!("{count} aliases: {} comparisons, {} words", cost.0, cost.1);
+        }
+    }
 }

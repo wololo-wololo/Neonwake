@@ -24,6 +24,10 @@ section is current:
   unmap is never retried.
 - The duplicate reference memory model and the `nw.memory` import, which wasn't
   connected to anything, were removed. The shared tests now run on Model and Host.
+- #37: content versions stay per backing, and the unused dirty-range tracking was
+  removed. The `nw.thread`/`tls`/`event`/`mutex`/`clock`/`file` labels were also
+  removed, since nothing resolved them; the loader's MissingSymbol tests cover
+  "no missing service silently succeeds".
 
 Windows x86-64, Rust 1.98.1, release build, one run of each version. Mapping times are
 means of 50 operations on a 4 KiB alias. Round trips are means of 2,000. These are

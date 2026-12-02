@@ -22,12 +22,7 @@ use std::process::Command;
 const LOCAL: [u32; 3] = [int_programs::LANES as u32, 1, 1];
 
 fn compile(code: &[u32], wave: u32) -> (Function, ShaderResourcePlan) {
-    compile_test(&IoTest::with_wave(
-        code,
-        wave,
-        int_programs::LANES as u32,
-        int_programs::LANES,
-    ))
+    compile_test(&IoTest::with_wave(code, wave, wave, int_programs::LANES))
 }
 
 /// The function and resource plan of `test`'s program.
@@ -50,16 +45,18 @@ fn lower(code: &[u32], wave: u32, lds_bytes: u32) -> Result<Module, Error> {
 /// Lowers a fixture at `wave`, with a workgroup of its invocations.
 fn lower_program(program: &IntProgram, wave: u32) -> Module {
     let (function, plan) = compile_test(&program.io_test(wave));
-    let local = [program.input.len() as u32, 1, 1];
+    let local = [program.lanes as u32, 1, 1];
     spirv::emit_compute(&function, &plan, local, program.lds_bytes).unwrap()
 }
 
 #[test]
 fn fixtures_match_their_independent_expectations_in_the_interpreter() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
+    // A device runs each program's lanes as one workgroup: one wave, or two
+    // wave32 waves, which the interpreter runs as a group sharing memory.
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
             assert_eq!(
-                program.io_test(wave).run(&program.input).unwrap(),
+                program.io_test(wave).run_workgroup(&program.input).unwrap(),
                 program.expected,
                 "{} wave{wave}",
                 program.name
@@ -70,8 +67,8 @@ fn fixtures_match_their_independent_expectations_in_the_interpreter() {
 
 #[test]
 fn modules_have_a_valid_header_and_interface() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
             let module = lower_program(&program, wave);
             let w = module.words();
             assert_eq!(w[0], 0x0723_0203);
@@ -115,7 +112,7 @@ fn inexact_floats_and_other_stages_are_rejected() {
         ));
     }
 
-    let program = int_programs::if_else();
+    let program = int_programs::if_else(32);
     let (mut function, plan) = compile(&program.code, 32);
     for local in [[0, 1, 1], [1025, 1, 1], [32, 32, 2], [u32::MAX, 2, 1]] {
         assert_eq!(
@@ -132,13 +129,198 @@ fn inexact_floats_and_other_stages_are_rejected() {
 
 #[test]
 fn accesses_without_a_dense_buffer_binding_are_rejected() {
-    let program = int_programs::if_else();
+    let program = int_programs::if_else(32);
     let (function, mut plan) = compile(&program.code, 32);
     plan.info.buffers.truncate(1);
     assert!(matches!(
         spirv::emit_compute(&function, &plan, LOCAL, 0),
         Err(Error::Unplanned { .. })
     ));
+}
+
+const S_BARRIER: u32 = 0x0A;
+
+/// s20 counts to 3 in a uniform loop.
+fn counted_loop(code: &mut Vec<u32>) {
+    code.push(s_mov_b32(20, inline_u32(0)));
+    let start = code.len();
+    code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+    code.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+    let delta = start as i32 - (code.len() as i32 + 1);
+    code.push(branch(SOPP_CBRANCH_SCC1, delta));
+}
+
+/// Vulkan leaves a barrier that some invocations never reach undefined, so a
+/// barrier an invocation could skip by leaving first is rejected.
+#[test]
+fn barriers_an_invocation_could_skip_are_rejected() {
+    let finish = |mut code: Vec<u32>| {
+        code.extend(int_programs::store(2));
+        code.push(S_ENDPGM);
+        code
+    };
+    // A loop before the barrier: its iteration bound can end an invocation.
+    let mut before = int_programs::prologue();
+    counted_loop(&mut before);
+    before.push(sopp(S_BARRIER, 0));
+    // A barrier inside a loop.
+    let mut inside = int_programs::prologue();
+    inside.push(s_mov_b32(20, inline_u32(0)));
+    let start = inside.len();
+    inside.push(sopp(S_BARRIER, 0));
+    inside.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+    inside.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+    let delta = start as i32 - (inside.len() as i32 + 1);
+    inside.push(branch(SOPP_CBRANCH_SCC1, delta));
+    // A guest return in an arm before the barrier: one wave may end while
+    // another waits.
+    let mut early = int_programs::prologue();
+    early.push(sopc(0x06, 0, inline_u32(0))); // s_cmp_eq_u32 s0, 0
+    early.push(branch(SOPP_CBRANCH_SCC0, 1));
+    early.push(S_ENDPGM);
+    early.push(sopp(S_BARRIER, 0));
+    for (name, code) in [
+        ("loop before", before),
+        ("inside a loop", inside),
+        ("early return", early),
+    ] {
+        let result = lower(&finish(code), 32, 0);
+        assert!(
+            matches!(result, Err(Error::SkippableBarrier { .. })),
+            "{name}: {result:?}"
+        );
+    }
+    // A barrier every invocation passes before a loop is lowered.
+    let mut after = int_programs::prologue();
+    after.push(sopp(S_BARRIER, 0));
+    counted_loop(&mut after);
+    lower(&finish(after), 32, 0).unwrap();
+}
+
+/// A loop on another branch cannot reach the barrier, but its injected
+/// iteration-limit return can still leave another wave waiting there.
+#[test]
+fn barrier_bypassed_by_an_endless_loop_is_rejected() {
+    let mut code = int_programs::prologue();
+    code.push(vop1(0x02, 20, vgpr(0))); // v_readfirstlane_b32 s20, v0
+    code.push(sopc(0x06, 20, inline_u32(0))); // s_cmp_eq_u32 s20, 0
+    code.push(branch(SOPP_CBRANCH_SCC0, 1));
+    code.push(branch(SOPP_BRANCH, -1)); // first wave never reaches the barrier
+    code.push(sopp(S_BARRIER, 0)); // second wave waits here
+    code.extend(int_programs::store(2));
+    code.push(S_ENDPGM);
+    let (function, plan) = compile(&code, 32);
+    let result = spirv::emit_compute(&function, &plan, [64, 1, 1], 0);
+    assert!(matches!(result, Err(Error::SkippableBarrier { .. })));
+}
+
+/// Ordered multiwave atomics have workgroup barriers, so they require the
+/// same convergence proof. A single wave needs no additional restriction.
+#[test]
+fn skippable_multiwave_atomic_sites_are_rejected() {
+    for (name, site) in [
+        ("add", ds(0x20, 3, 2, 2, 0, 0, 0)),
+        ("append", ds(0x3E, 3, 0, 0, 0, 0, 0)),
+        ("consume", ds(0x3D, 3, 0, 0, 0, 0, 0)),
+    ] {
+        let finish = |mut code: Vec<u32>| {
+            code.extend(int_programs::store(3));
+            code.push(S_ENDPGM);
+            code
+        };
+        let mut optional = int_programs::prologue();
+        optional.push(vop1(0x02, 20, vgpr(0))); // first invocation of this wave
+        optional.push(sopc(0x06, 20, inline_u32(0)));
+        optional.push(branch(SOPP_CBRANCH_SCC0, site.len() as i32));
+        optional.extend(&site);
+        let mut early = int_programs::prologue();
+        early.push(sopc(0x06, 0, inline_u32(0)));
+        early.push(branch(SOPP_CBRANCH_SCC0, 1));
+        early.push(S_ENDPGM);
+        early.extend(&site);
+        let mut before = int_programs::prologue();
+        counted_loop(&mut before);
+        before.extend(&site);
+        let mut inside = int_programs::prologue();
+        inside.extend(&site);
+        inside.push(branch(SOPP_BRANCH, -(site.len() as i32 + 1)));
+        let mut alternate_loop = int_programs::prologue();
+        alternate_loop.push(vop1(0x02, 20, vgpr(0)));
+        alternate_loop.push(sopc(0x06, 20, inline_u32(0)));
+        alternate_loop.push(branch(SOPP_CBRANCH_SCC0, 1));
+        alternate_loop.push(branch(SOPP_BRANCH, -1));
+        alternate_loop.extend(&site);
+        for (case, code) in [
+            ("optional", optional),
+            ("early return", early),
+            ("earlier loop", before),
+            ("inside loop", inside),
+            ("alternate loop", alternate_loop),
+        ] {
+            let (function, plan) = compile(&finish(code), 32);
+            let result = spirv::emit_compute(&function, &plan, [64, 1, 1], 8);
+            assert!(
+                matches!(result, Err(Error::SkippableAtomic { .. })),
+                "{name} {case}: {result:?}"
+            );
+            spirv::emit_compute(&function, &plan, [32, 1, 1], 8).unwrap();
+        }
+    }
+}
+
+/// The ordering loop has constant source size across increasing workgroup
+/// sizes and two workgroup barriers: before the phase and after each turn.
+#[test]
+fn multiwave_atomic_synchronization_is_bounded() {
+    for site in [ds(0x20, 3, 2, 2, 0, 0, 0), ds(0x3E, 3, 0, 0, 0, 0, 0)] {
+        let mut code = int_programs::prologue();
+        code.extend(site);
+        code.extend(int_programs::store(3));
+        code.push(S_ENDPGM);
+        for wave in [32, 64] {
+            let (function, plan) = compile(&code, wave);
+            let mut sizes = Vec::new();
+            for waves in [1, 2, 4, 8] {
+                let module =
+                    spirv::emit_compute(&function, &plan, [wave * waves, 1, 1], 8).unwrap();
+                let mut constants = std::collections::BTreeMap::new();
+                let mut barriers = 0;
+                let mut at = 5;
+                while at < module.words().len() {
+                    let words = &module.words()[at..];
+                    match words[0] & 0xFFFF {
+                        43 if words[0] >> 16 == 4 => {
+                            constants.insert(words[2], words[3]);
+                        }
+                        224 if constants.get(&words[1]) == Some(&2) => barriers += 1,
+                        _ => {}
+                    }
+                    at += (words[0] >> 16) as usize;
+                }
+                assert_eq!(barriers, if waves == 1 { 0 } else { 2 });
+                if waves > 1 {
+                    eprintln!(
+                        "wave{wave}, {waves} subgroups: {} words, {barriers} workgroup barrier sites",
+                        module.words().len()
+                    );
+                    sizes.push(module.words().len());
+                }
+            }
+            // Only literal constants can be shared differently at these sizes.
+            assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 8);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn ordered_multiwave_atomics_validate_for_vulkan_1_3() {
+    for wave in [32, 64] {
+        let program = int_programs::lds_atomics(wave);
+        let (function, plan) = compile_test(&program.io_test(wave));
+        let module = spirv::emit_compute(&function, &plan, [256, 1, 1], program.lds_bytes).unwrap();
+        validate(&format!("ordered-atomics-wave{wave}"), &module);
+    }
 }
 
 /// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory.
@@ -184,8 +366,8 @@ pub fn validate(name: &str, module: &Module) {
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn every_fixture_validates_for_vulkan_1_3() {
-    for program in int_programs::all() {
-        for wave in [32, 64] {
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
             let module = lower_program(&program, wave);
             validate(&format!("{}-wave{wave}", program.name), &module);
         }
@@ -218,11 +400,143 @@ fn module_size_grows_linearly_with_the_program() {
     assert!(first >= 1000, "{words:?}");
 }
 
+/// Software arithmetic has a fixed instruction cost per SSA operation, with
+/// no native f32 arithmetic or optional denormal mode. Runs in ordinary CI.
+#[test]
+fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
+    let (_, plan) = compile(&[S_ENDPGM], 32);
+    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+        let sizes: Vec<_> = [1, 10, 100]
+            .into_iter()
+            .map(|n| {
+                let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+                let block = function.new_block();
+                function.order.push(block);
+                let a = function.const_f32(1.0);
+                let b = function.const_f32(f32::from_bits(1));
+                let mut value = a;
+                for _ in 0..n {
+                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                }
+                function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+                let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
+                assert!(!module.interface().denorm_preserve32);
+                assert_eq!(module.interface().int64, operation == Op::FMul);
+                let words = module.words();
+                let mut at = 5;
+                while at < words.len() {
+                    let opcode = words[at] & 0xFFFF;
+                    assert!(!matches!(opcode, 129 | 131 | 133));
+                    assert!(!(opcode == 17 && words[at + 1] == 4464));
+                    at += (words[at] >> 16) as usize;
+                }
+                words.len()
+            })
+            .collect();
+        assert_eq!(
+            sizes[2] - sizes[1],
+            10 * (sizes[1] - sizes[0]),
+            "{operation:?}: {sizes:?}"
+        );
+        eprintln!("{operation:?}: {sizes:?} SPIR-V words for 1, 10, 100 operations");
+    }
+}
+
+#[test]
+fn lane_reads_require_shuffle_without_dynamic_broadcast() {
+    for wave in [32, 64] {
+        let program = int_programs::lane_mask(wave);
+        let (function, _) = compile(&program.code, wave);
+        assert!(
+            function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::ReadLane)
+        );
+        assert!(
+            !function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::Shuffle)
+        );
+        let module = lower(&program.code, wave, 0).unwrap();
+        assert!(module.interface().shuffle);
+        let mut at = 5;
+        let mut shuffles = 0;
+        while at < module.words().len() {
+            let header = module.words()[at];
+            let opcode = header & 0xFFFF;
+            assert_ne!(
+                opcode, 337,
+                "broadcast requires an unenabled device feature"
+            );
+            shuffles += usize::from(opcode == 345);
+            at += (header >> 16) as usize;
+        }
+        assert!(shuffles > 0);
+    }
+}
+
+#[test]
+fn lane_id_requires_the_builtin_u32_type() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for ty in [Type::U64, Type::F32, Type::U32X2, Type::BOOL, Type::U32] {
+        let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+        let block = function.new_block();
+        function.entry = block;
+        function.order.push(block);
+        function.append(block, Op::LaneId, ty, vec![]);
+        function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+        let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
+        if ty == Type::U32 {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                "{ty:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arithmetic_operand_counts_are_checked_before_ssa_verification() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for (op, required) in [
+        (Op::INeg, 1),
+        (Op::Not, 1),
+        (Op::BitReverse, 1),
+        (Op::IAdd, 2),
+        (Op::UDiv, 2),
+        (Op::And, 2),
+        (Op::Shl, 2),
+    ] {
+        for count in 0..=3 {
+            let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+            let block = function.new_block();
+            function.entry = block;
+            function.order.push(block);
+            let operand = function.const_u32(1);
+            function.append(block, op, Type::U32, vec![operand; count]);
+            function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+            let result = spirv::emit_compute(&function, &plan, LOCAL, 0);
+            if count == required {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                    "{op:?} with {count} operands: {result:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Values the interpreter reads differently from SPIR-V, or that need device
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
 fn operand_shapes_without_the_interpreters_meaning_are_rejected() {
-    let (function, plan) = compile(&int_programs::int_ops().code, 32);
+    let (function, plan) = compile(&int_programs::int_ops(32).code, 32);
     let placed = |op: Op| {
         function
             .values
@@ -246,7 +560,28 @@ fn operand_shapes_without_the_interpreters_meaning_are_rejected() {
         changed.values[index].ty = ty;
         let result = spirv::emit_compute(&changed, &plan, LOCAL, 0);
         assert!(
-            matches!(result, Err(Error::Unsupported { .. })),
+            matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+            "{name}: {result:?}"
+        );
+    }
+    // Operands the emitter would otherwise pass to the driver as invalid
+    // SPIR-V: a buffer store's exec that is not a bool, and a 64-bit index.
+    let store = function
+        .values
+        .iter()
+        .position(|d| d.block.is_some() && matches!(d.op, Op::BufferStore { .. }))
+        .expect("int_ops stores");
+    let exec = function.values[store].args.last().unwrap().0 as usize;
+    let index = function.values[shuffle].args[1].0 as usize;
+    for (name, value, ty) in [
+        ("u32 exec", exec, Type::U32),
+        ("u64 index", index, Type::U64),
+    ] {
+        let mut changed = function.clone();
+        changed.values[value].ty = ty;
+        let result = spirv::emit_compute(&changed, &plan, LOCAL, 0);
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
             "{name}: {result:?}"
         );
     }
@@ -303,7 +638,8 @@ fn scalar_loads_from_device_addresses_are_rejected() {
 }
 
 /// Float programs declare the float controls that make f32 exact, and
-/// validate. The interpreter runs each on the edge-case inputs.
+/// validate: integer arithmetic needs no denormal preservation. The interpreter runs each on
+/// the edge-case inputs.
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn float_programs_declare_their_controls_and_validate() {
@@ -322,35 +658,41 @@ fn float_programs_declare_their_controls_and_validate() {
             let module =
                 spirv::emit_compute(&function, &plan, [lanes, 1, 1], float_programs::LDS_BYTES)
                     .unwrap();
-            // ds_min/max_f32 compute on the bits, without f32 arithmetic.
-            let float = !name.starts_with("ds_min") && !name.starts_with("ds_max");
+            // The float LDS atomics compute on the bits alone.
+            let float = !name.starts_with("ds_");
             assert_eq!(module.interface().float32, float, "{name}");
             let words = module.words();
-            for mode in [4459, 4461, 4462] {
-                // OpExecutionMode %main <mode> 32
-                assert_eq!(
-                    words
-                        .windows(4)
-                        .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32),
-                    float,
-                    "{name}: mode {mode}"
-                );
+            // OpExecutionMode %main <mode> 32
+            let declares = |mode| {
+                words
+                    .windows(4)
+                    .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32)
+            };
+            for mode in [4461, 4462] {
+                assert_eq!(declares(mode), float, "{name}: mode {mode}");
             }
-            // Every OpFAdd, OpFSub and OpFMul is decorated NoContraction.
+            // Arithmetic is entirely integer: native floating operations would
+            // silently reintroduce a dependency on optional denormal controls.
             let mut at = 5;
-            let (mut arithmetic, mut exact) = (Vec::new(), Vec::new());
+            let mut arithmetic = Vec::new();
             while at < words.len() {
                 let w = &words[at..at + (words[at] >> 16) as usize];
                 match w[0] & 0xFFFF {
                     129 | 131 | 133 => arithmetic.push(w[2]),
-                    71 if w[2] == 42 => exact.push(w[1]),
                     _ => {}
                 }
                 at += w.len();
             }
             assert!(
-                arithmetic.iter().all(|id| exact.contains(id)),
-                "{name}: {arithmetic:?} not all in {exact:?}"
+                arithmetic.is_empty(),
+                "{name}: native arithmetic {arithmetic:?}"
+            );
+            assert!(!declares(4459), "{name}: DenormPreserve");
+            assert!(!module.interface().denorm_preserve32, "{name}");
+            // OpCapability DenormPreserve
+            assert!(
+                !words.windows(2).any(|w| w == [(2 << 16) | 17, 4464]),
+                "{name}: capability"
             );
             validate(&format!("{name}-wave{wave}"), &module);
         }

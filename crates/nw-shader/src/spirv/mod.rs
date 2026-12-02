@@ -5,7 +5,8 @@
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
 //! be the guest wave (see [`Interface`]). The supported subset is integer and
-//! boolean arithmetic, the f32 operations Vulkan computes exactly, lane masks,
+//! boolean arithmetic, exact f32 operations (including integer software
+//! add/subtract/multiply), lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
 //! stores, LDS and its 32-bit atomics, barriers and scalar loads. Anything
 //! else is rejected with [`Error::Unsupported`].
@@ -33,8 +34,10 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod soft_float;
 mod words;
 
+use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
@@ -103,6 +106,23 @@ pub enum Error {
     TooLarge,
     /// More LDS than a workgroup can have.
     LdsSize(u32),
+    /// A workgroup barrier (`value`) that an invocation could skip by leaving
+    /// first: through a return or unreachable block it does not dominate, or
+    /// through a loop bound on any path bypassing it. Vulkan leaves a
+    /// barrier that not every invocation reaches undefined (a hang or device
+    /// loss), while the guest releases it once the other waves have ended.
+    SkippableBarrier {
+        value: u32,
+    },
+    /// A multiwave LDS atomic/append site that some invocation could skip.
+    /// Its ordered lowering needs workgroup barriers, so the same reachability
+    /// proof as a guest workgroup barrier is required.
+    SkippableAtomic {
+        value: u32,
+    },
+    /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
+    /// operand type is invalid, so no valid SPIR-V could be emitted for it.
+    Invalid(String),
 }
 
 /// What the host must provide to run a module. The pipeline must request a
@@ -120,9 +140,12 @@ pub struct Interface {
     /// The module uses subgroup shuffles.
     pub shuffle: bool,
     /// The module computes with f32 and declares the float controls that
-    /// make it exact: denormals preserved, round to nearest even, and signed
-    /// zeros, infinities and NaNs preserved.
+    /// make it exact: round to nearest even, and signed zeros, infinities and
+    /// NaNs preserved.
     pub float32: bool,
+    /// Whether the module needs the optional f32 denormal-preservation mode.
+    /// Currently false: arithmetic and denormal decisions use integer bits.
+    pub denorm_preserve32: bool,
     /// Words of the flattened resource table
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
     /// scalar loads the host performs. They follow the buffer bases.
@@ -182,9 +205,11 @@ impl Module {
 /// module with workgroups of `local_size` and `lds_bytes` of LDS (the
 /// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
-/// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer, scalar or LDS access dword, LDS atomic, lane
-/// read, loop header and return.
+/// Emission is O(v + b) time and memory for v values and b blocks, plus a
+/// constant number of instructions per buffer, scalar or LDS access dword,
+/// LDS atomic, lane read, loop header and return. Verification includes dominator
+/// analysis; synchronization validation adds O(e log b + k*x) time for e edges,
+/// k workgroup synchronization sites and x exit sites.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -197,6 +222,35 @@ pub fn emit_compute(
     if function.stage != Stage::Compute {
         return Err(Error::Stage(function.stage));
     }
+    // The emitter assumes well-formed SSA and operand types, so a function
+    // built or edited outside the translator is checked before lowering.
+    // Check supported operand shapes first: the SSA type verifier assumes
+    // the required operands exist when it inspects them.
+    for (index, data) in function.values.iter().enumerate() {
+        if data.block.is_none() {
+            continue;
+        }
+        let args = data
+            .args
+            .iter()
+            .map(|a| {
+                function
+                    .values
+                    .get(a.index())
+                    .map(|value| value.ty)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("value {index} has an out-of-range operand"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !types_supported(data.op, data.ty, &args) {
+            return Err(Error::Unsupported {
+                value: index as u32,
+                op: data.op.name(),
+            });
+        }
+    }
+    crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
     }
@@ -206,6 +260,10 @@ pub fn emit_compute(
     if !invocations.is_some_and(|n| n <= MAX_WORKGROUP_INVOCATIONS) {
         return Err(Error::LocalSize);
     }
+    check_workgroup_sites(
+        function,
+        invocations.is_some_and(|n| n > function.wave_size),
+    )?;
     let buffers = plan.info.buffers.len() as u32;
     let mut bindings = HashMap::default();
     let mut slots = HashMap::default();
@@ -240,6 +298,7 @@ pub fn emit_compute(
         int64: false,
         shuffle: false,
         float32: false,
+        denorm_preserve32: false,
         table_words: 0,
         lds_bytes: 0,
     };
@@ -269,6 +328,7 @@ struct Builtins {
     global_id: u32,
     local_index: u32,
     lane: u32,
+    wave: u32,
     /// The lanes the host launched in this subgroup, as a `u32x2` mask.
     present: u32,
 }
@@ -435,7 +495,6 @@ impl<'f> Emitter<'f> {
             }
             Type::Scalar(Scalar::F32) => {
                 self.capabilities.extend([
-                    capability::DENORM_PRESERVE,
                     capability::ROUNDING_MODE_RTE,
                     capability::SIGNED_ZERO_INF_NAN_PRESERVE,
                 ]);
@@ -738,6 +797,7 @@ impl<'f> Emitter<'f> {
             global_id,
             local_index,
             lane,
+            wave,
             present,
         });
         let wave_size = self.u32(self.interface.wave_size)?;
@@ -838,12 +898,15 @@ impl<'f> Emitter<'f> {
         );
         if self.interface.float32 {
             for mode in [
-                words::EXECUTION_MODE_DENORM_PRESERVE,
                 words::EXECUTION_MODE_ROUNDING_MODE_RTE,
                 words::EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE,
             ] {
                 inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
             }
+        }
+        if self.interface.denorm_preserve32 {
+            let mode = words::EXECUTION_MODE_DENORM_PRESERVE;
+            inst(&mut header, op::EXECUTION_MODE, &[main, mode, 32]);
         }
 
         let mut out = vec![words::MAGIC, words::VERSION_1_6, 0, self.next, 0];
@@ -1138,10 +1201,7 @@ impl<'f> Emitter<'f> {
             Op::Or => Some(op::BITWISE_OR),
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
-            Op::Select => Some(op::SELECT),
-            Op::FAdd => Some(op::F_ADD),
-            Op::FSub => Some(op::F_SUB),
-            Op::FMul => Some(op::F_MUL),
+            Op::Select if t != Type::F32 => Some(op::SELECT),
             Op::FToS => Some(op::CONVERT_F_TO_S),
             Op::FToU => Some(op::CONVERT_F_TO_U),
             Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
@@ -1152,18 +1212,22 @@ impl<'f> Emitter<'f> {
         let type_id = self.ty(t)?;
         if let Some(opcode) = simple {
             self.emit_to(opcode, type_id, id, &args);
-            // Vulkan may otherwise rearrange or fuse float arithmetic.
-            if matches!(data.op, Op::FAdd | Op::FSub | Op::FMul) {
-                inst(
-                    &mut self.decorations,
-                    op::DECORATE,
-                    &[id, decoration::NO_CONTRACTION],
-                );
-            }
             return Ok(());
         }
         let bits32 = |x: Type| x == Type::U32;
         match data.op {
+            Op::FAdd | Op::FSub | Op::FMul => {
+                self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
+            // Selected as u32 bits: without float controls, a driver may
+            // assume that an f32 a select yields is not a denormal, and drop
+            // a later flush of it on the bits.
+            Op::Select => {
+                let a = self.emit(op::BITCAST, Type::U32, &[args[1]])?;
+                let b = self.emit(op::BITCAST, Type::U32, &[args[2]])?;
+                let r = self.select(Type::U32, args[0], a, b)?;
+                self.emit_to(op::BITCAST, type_id, id, &[r]);
+            }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
                 self.emit_to(op::BITCAST, type_id, id, &args)
@@ -1255,8 +1319,8 @@ impl<'f> Emitter<'f> {
                     rounded,
                     &[self.glsl, instruction, args[0]],
                 );
-                // DenormPreserve doesn't cover these instructions, so a device
-                // may flush a denormal input: its sign decides the result.
+                // Without optional denormal controls a device may flush the
+                // input. Handle denormals on the bits: their sign decides it.
                 let bits = self.emit(op::BITCAST, Type::U32, &args)?;
                 let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
                 let below = self.iop_imm(op::I_SUB, magnitude, 1)?;
@@ -1280,34 +1344,11 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::BITCAST, type_id, id, &[bits]);
             }
             Op::FMin | Op::FMax => self.float_min_max(id, data.op == Op::FMax, args[0], args[1])?,
-            // Vulkan allows OpOrdered and OpUnordered only in kernels.
-            Op::FCmp(p @ (FCmp::Ord | FCmp::Uno)) => {
-                let a_nan = self.emit(op::IS_NAN, Type::BOOL, &[args[0]])?;
-                let b_nan = self.emit(op::IS_NAN, Type::BOOL, &[args[1]])?;
-                if p == FCmp::Uno {
-                    self.emit_to(op::LOGICAL_OR, type_id, id, &[a_nan, b_nan]);
-                } else {
-                    let uno = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
-                    self.emit_to(op::LOGICAL_NOT, type_id, id, &[uno]);
-                }
-            }
+            // On the bits so comparisons need no optional denormal controls:
+            // without those a device could compare a denormal operand as 0.
             Op::FCmp(p) => {
-                let opcode = match p {
-                    FCmp::OEq => op::F_ORD_EQUAL,
-                    FCmp::ONe => op::F_ORD_NOT_EQUAL,
-                    FCmp::OLt => op::F_ORD_LESS_THAN,
-                    FCmp::OLe => op::F_ORD_LESS_THAN_EQUAL,
-                    FCmp::OGt => op::F_ORD_GREATER_THAN,
-                    FCmp::OGe => op::F_ORD_GREATER_THAN_EQUAL,
-                    FCmp::Ord | FCmp::Uno => unreachable!("lowered above"),
-                    FCmp::UEq => op::F_UNORD_EQUAL,
-                    FCmp::UNe => op::F_UNORD_NOT_EQUAL,
-                    FCmp::ULt => op::F_UNORD_LESS_THAN,
-                    FCmp::ULe => op::F_UNORD_LESS_THAN_EQUAL,
-                    FCmp::UGt => op::F_UNORD_GREATER_THAN,
-                    FCmp::UGe => op::F_UNORD_GREATER_THAN_EQUAL,
-                };
-                self.emit_to(opcode, type_id, id, &args);
+                let r = self.float_compare(p, args[0], args[1])?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[r]);
             }
             // Vulkan allows these on 32-bit integers only.
             Op::BitReverse if bits32(t) => self.emit_to(op::BIT_REVERSE, type_id, id, &args),
@@ -1382,11 +1423,20 @@ impl<'f> Emitter<'f> {
             // shuffle too: `OpGroupNonUniformBroadcast` takes a non-constant
             // lane only with `subgroupBroadcastDynamicId`.
             Op::ReadLane | Op::Shuffle => {
+                // `mask_bit` reads bit `lane & 31` of a word, so a lane at or
+                // past the wave would alias a launched one: check it first,
+                // as the interpreter stops there too.
                 let present = self.builtins().present;
+                let wave = self.u32(self.interface.wave_size)?;
+                let in_wave = self.icmp(op::U_LESS_THAN, args[1], wave)?;
                 let launched = self.mask_bit(present, args[1])?;
-                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[launched])?;
+                let readable = self.emit(op::LOGICAL_AND, Type::BOOL, &[in_wave, launched])?;
+                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[readable])?;
                 self.flag(absent, status::ABSENT_LANE)?;
-                let value = self.broadcast(args[0], args[1])?;
+                // Never name a lane past the subgroup, whose result is undefined.
+                let zero = self.u32(0)?;
+                let lane = self.select(Type::U32, in_wave, args[1], zero)?;
+                let value = self.broadcast(args[0], lane)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
             Op::UserData(i) if t == Type::U32 => {
@@ -1440,8 +1490,14 @@ impl<'f> Emitter<'f> {
             }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
-            Op::LdsAtomic { op } => self.lds_atomic(v, op, &args)?,
-            Op::LdsAppend { consume } => self.lds_append(v, consume, &args)?,
+            Op::LdsAtomic { op } => {
+                let result = self.ordered_lds(|e| e.lds_atomic(v, op, &args))?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+            }
+            Op::LdsAppend { consume } => {
+                let result = self.ordered_lds(|e| e.lds_append(consume, &args))?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+            }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
@@ -1499,7 +1555,8 @@ impl<'f> Emitter<'f> {
         let offset = if attr.offen { voffset } else { zero };
         let offset = self.iop_imm(op::I_ADD, offset, attr.offset)?;
 
-        // Swizzled: (index_msb * stride + offset_msb) * n + index_lsb * 4 + offset_lsb.
+        // Swizzled, with group = 2^(INDEX_STRIDE + 3) lanes:
+        // (index_msb * stride + offset_msb) * group + index_lsb * 4 + offset_lsb.
         let shift = self.iop_imm(op::I_ADD, index_stride, 3)?;
         let one = self.u32(1)?;
         let group = self.iop(op::SHIFT_LEFT_LOGICAL, one, shift)?;
@@ -1667,31 +1724,106 @@ impl<'f> Emitter<'f> {
     /// `interp::eval::float_min_max` into `id`: a NaN operand yields the
     /// other (the first when both are), two zeros combine their signs so
     /// that -0 < +0, else the smaller (or, for `max`, the larger) operand.
+    /// Decided on the bits, as [`Self::float_compare`], so a device can't
+    /// flush a denormal operand to a zero.
     fn float_min_max(&mut self, id: u32, max: bool, a: u32, b: u32) -> Result<(), Error> {
-        let f = Type::F32;
-        let ordered = if max {
-            op::F_ORD_GREATER_THAN_EQUAL
-        } else {
-            op::F_ORD_LESS_THAN
-        };
-        let first = self.emit(ordered, Type::BOOL, &[a, b])?;
-        let pick = self.select(f, first, a, b)?;
-        let zero = self.constant(f, 0)?;
-        let a_zero = self.emit(op::F_ORD_EQUAL, Type::BOOL, &[a, zero])?;
-        let b_zero = self.emit(op::F_ORD_EQUAL, Type::BOOL, &[b, zero])?;
-        let zeros = self.and(a_zero, b_zero)?;
-        let a_bits = self.emit(op::BITCAST, Type::U32, &[a])?;
-        let b_bits = self.emit(op::BITCAST, Type::U32, &[b])?;
+        // Selected as u32 bits, as an f32 `Op::Select` is.
+        let u = Type::U32;
+        let a = self.emit(op::BITCAST, u, &[a])?;
+        let b = self.emit(op::BITCAST, u, &[b])?;
+        let first = if max { FCmp::OGe } else { FCmp::OLt };
+        let first = self.float_compare_bits(first, a, b)?;
+        let pick = self.select(u, first, a, b)?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
+        let zeros = self.is_zero(either)?;
         let signed = if max { op::BITWISE_AND } else { op::BITWISE_OR };
-        let zero_bits = self.iop(signed, a_bits, b_bits)?;
-        let signed_zero = self.emit(op::BITCAST, f, &[zero_bits])?;
-        let r = self.select(f, zeros, signed_zero, pick)?;
-        let a_nan = self.emit(op::IS_NAN, Type::BOOL, &[a])?;
-        let r = self.select(f, a_nan, b, r)?;
-        let b_nan = self.emit(op::IS_NAN, Type::BOOL, &[b])?;
-        let type_id = self.ty(f)?;
-        self.emit_to(op::SELECT, type_id, id, &[b_nan, a, r]);
+        let signed_zero = self.iop(signed, a, b)?;
+        let r = self.select(u, zeros, signed_zero, pick)?;
+        let a_nan = self.is_nan(a)?;
+        let r = self.select(u, a_nan, b, r)?;
+        let b_nan = self.is_nan(b)?;
+        let r = self.select(u, b_nan, a, r)?;
+        let type_id = self.ty(Type::F32)?;
+        self.emit_to(op::BITCAST, type_id, id, &[r]);
         Ok(())
+    }
+
+    /// Whether the f32 with `bits` is a NaN: an all-ones exponent and a
+    /// nonzero fraction.
+    fn is_nan(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let inf = self.u32(0x7F80_0000)?;
+        self.emit(op::U_GREATER_THAN, Type::BOOL, &[magnitude, inf])
+    }
+
+    /// Whether the f32 with `bits` is +0 or -0. Given two operands' bits
+    /// ORed, whether both are.
+    fn is_zero(&mut self, bits: u32) -> Result<u32, Error> {
+        let magnitude = self.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+        let zero = self.u32(0)?;
+        self.emit(op::I_EQUAL, Type::BOOL, &[magnitude, zero])
+    }
+
+    /// The IEEE comparison `p` of f32 `a` and `b` as a bool, on their bits
+    /// alone, so that denormals compare as themselves whatever the device's
+    /// denormal mode: NaNs are unordered, the zeros equal, and other values
+    /// ordered as their sign-magnitude bits mapped to unsigned keys.
+    fn float_compare(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
+        let a = self.emit(op::BITCAST, Type::U32, &[a])?;
+        let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        self.float_compare_bits(p, a, b)
+    }
+
+    /// [`Self::float_compare`] of the f32 bits `a` and `b` (u32 ids).
+    fn float_compare_bits(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
+        let a_nan = self.is_nan(a)?;
+        let b_nan = self.is_nan(b)?;
+        let unordered = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
+        let same = self.emit(op::I_EQUAL, Type::BOOL, &[a, b])?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
+        let zeros = self.is_zero(either)?;
+        let equal = self.emit(op::LOGICAL_OR, Type::BOOL, &[same, zeros])?;
+        // A negative value's key is its bits inverted, a positive one's its
+        // bits with the sign set: keys then order as the values do.
+        let mut key = |bits| -> Result<u32, Error> {
+            let sign = self.iop_imm(op::SHIFT_RIGHT_ARITHMETIC, bits, 31)?;
+            let mask = self.iop_imm(op::BITWISE_OR, sign, 0x8000_0000)?;
+            self.iop(op::BITWISE_XOR, bits, mask)
+        };
+        let (a_key, b_key) = (key(a)?, key(b)?);
+        let not_equal = self.emit(op::LOGICAL_NOT, Type::BOOL, &[equal])?;
+        let mut strictly = |opcode, x, y| -> Result<u32, Error> {
+            let order = self.emit(opcode, Type::BOOL, &[x, y])?;
+            self.and(order, not_equal)
+        };
+        let relation = match p {
+            FCmp::Ord | FCmp::Uno => None,
+            FCmp::OEq | FCmp::UEq => Some(equal),
+            FCmp::ONe | FCmp::UNe => Some(not_equal),
+            FCmp::OLt | FCmp::ULt => Some(strictly(op::U_LESS_THAN, a_key, b_key)?),
+            FCmp::OGt | FCmp::UGt => Some(strictly(op::U_GREATER_THAN, a_key, b_key)?),
+            FCmp::OLe | FCmp::ULe => {
+                let less = strictly(op::U_LESS_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[less, equal])?)
+            }
+            FCmp::OGe | FCmp::UGe => {
+                let greater = strictly(op::U_GREATER_THAN, a_key, b_key)?;
+                Some(self.emit(op::LOGICAL_OR, Type::BOOL, &[greater, equal])?)
+            }
+        };
+        let ordered = matches!(
+            p,
+            FCmp::Ord | FCmp::OEq | FCmp::ONe | FCmp::OLt | FCmp::OLe | FCmp::OGt | FCmp::OGe
+        );
+        match (relation, ordered) {
+            (None, true) => self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered]),
+            (None, false) => Ok(unordered),
+            (Some(r), true) => {
+                let not_unordered = self.emit(op::LOGICAL_NOT, Type::BOOL, &[unordered])?;
+                self.and(not_unordered, r)
+            }
+            (Some(r), false) => self.emit(op::LOGICAL_OR, Type::BOOL, &[unordered, r]),
+        }
     }
 
     /// Whether the host bound buffer `binding` at the base `(lo, hi)`.
@@ -1888,25 +2020,23 @@ impl<'f> Emitter<'f> {
 
     /// `LdsAtomic` on a dword, as the interpreter's: active lanes whose dword
     /// lies inside the allocation apply the operation in lane order, each
-    /// getting the value it replaced; other lanes get 0. The wave's update
-    /// of each dword is one atomic step, as a wave's DS instruction is on the
-    /// device and in the interpreter: the lanes of a dword, lowest first, fold
+    /// getting the value it replaced; other lanes get 0. `ordered_lds` keeps
+    /// the whole instruction in one wavefront-wide order across addresses.
+    /// Within the selected wave, the lanes of a dword, lowest first, fold
     /// their operations from its value, and the lowest of them stores the
-    /// result with a compare-exchange, the group retrying from the value seen
-    /// if another wave changed the dword in between. Subgroup barriers order
-    /// it with the wave's other LDS accesses.
-    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<(), Error> {
+    /// result with a compare-exchange. The retained retry is conservative:
+    /// ordered phases prevent other waves from changing the dword during it.
+    /// Subgroup barriers order it with the wave's other LDS accesses.
+    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<u32, Error> {
         let (addr, data) = (args[0], args[1]);
         let (cmp, exec) = match args {
             [_, _, cmp, exec] => (Some(*cmp), *exec),
             [_, _, exec] => (None, *exec),
             _ => return Err(self.unsupported(v)),
         };
-        let u32_type = self.ty(Type::U32)?;
         let zero = self.u32(0)?;
         if self.lds_words == 0 {
-            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
-            return Ok(());
+            return Ok(zero);
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
         let (inside, pointer, index) = self.lds_word(addr)?;
@@ -1988,8 +2118,41 @@ impl<'f> Emitter<'f> {
             },
         )?;
         self.control_barrier(words::SCOPE_SUBGROUP)?;
-        self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[groups[1]]);
-        Ok(())
+        Ok(groups[1])
+    }
+
+    /// Performs one whole wave's LDS instruction at a time, in subgroup-id
+    /// order, when several waves share this workgroup. All invocations must
+    /// reach this site in the same dynamic order (`check_workgroup_sites` proves
+    /// that before emission). Barriers outside the subgroup selection keep
+    /// ordinary LDS observers from seeing a partially completed instruction.
+    /// The finite turn loop has at most MAX_WORKGROUP_INVOCATIONS / 32 turns;
+    /// no subgroup spins waiting for another subgroup to make progress.
+    fn ordered_lds(
+        &mut self,
+        mut body: impl FnMut(&mut Self) -> Result<u32, Error>,
+    ) -> Result<u32, Error> {
+        let invocations: u32 = self.interface.local_size.iter().product();
+        let waves = invocations.div_ceil(self.interface.wave_size);
+        if waves == 1 {
+            return body(self);
+        }
+        let zero = self.u32(0)?;
+        let limit = self.u32(waves)?;
+        let wave = self.builtins().wave;
+        self.control_barrier(words::SCOPE_WORKGROUP)?;
+        let state = self.while_loop(
+            &[(Type::U32, zero), (Type::U32, zero)],
+            |e, s| e.icmp(op::U_LESS_THAN, s[0], limit),
+            |e, s| {
+                let mine = e.icmp(op::I_EQUAL, wave, s[0])?;
+                let result = e.guarded_value(mine, s[1], |e| body(e))?;
+                e.control_barrier(words::SCOPE_WORKGROUP)?;
+                let next = e.iop_imm(op::I_ADD, s[0], 1)?;
+                Ok(vec![next, result])
+            },
+        )?;
+        Ok(state[1])
     }
 
     /// Emits `while condition(state) { state = body(state) }` as a structured
@@ -2079,7 +2242,7 @@ impl<'f> Emitter<'f> {
         )
     }
 
-    /// `interp::atomic`'s new value for one of [`LDS_ATOMICS`].
+    /// `interp::atomic`'s new value for `DsFAdd` or one of [`LDS_ATOMICS`].
     fn atomic_value(
         &mut self,
         op_: AtomicOp,
@@ -2140,9 +2303,7 @@ impl<'f> Emitter<'f> {
                 self.select(u, fits, less, otherwise)?
             }
             AtomicOp::FCmpSwap => {
-                let old_f = self.emit(op::BITCAST, Type::F32, &[old])?;
-                let cmp_f = self.emit(op::BITCAST, Type::F32, &[extra()])?;
-                let equal = self.emit(op::F_ORD_EQUAL, Type::BOOL, &[old_f, cmp_f])?;
+                let equal = self.float_compare_bits(FCmp::OEq, old, extra())?;
                 self.select(u, equal, data, old)?
             }
             AtomicOp::DsFAdd {
@@ -2152,15 +2313,8 @@ impl<'f> Emitter<'f> {
             AtomicOp::DsFMin | AtomicOp::DsFMax => {
                 self.ds_float_min_max(old, data, op_ == AtomicOp::DsFMax)?
             }
-            _ => unreachable!("types_supported admits LDS_ATOMICS only"),
+            _ => unreachable!("types_supported admits DsFAdd and LDS_ATOMICS only"),
         })
-    }
-
-    /// Whether the f32 bits `x` are a NaN.
-    fn is_nan_bits(&mut self, x: u32) -> Result<u32, Error> {
-        let abs = self.iop_imm(op::BITWISE_AND, x, 0x7FFF_FFFF)?;
-        let inf = self.u32(0x7F80_0000)?;
-        self.icmp(op::U_GREATER_THAN, abs, inf)
     }
 
     /// `x | 0x0040_0000`: the NaN `x` quieted.
@@ -2170,7 +2324,8 @@ impl<'f> Emitter<'f> {
 
     /// `interp::ds_add_f32`: denormals flushed to a signed zero as `flush_*`
     /// says, a NaN operand returned quieted (`data` first), and an invalid
-    /// sum stored as 0xFFC00000. The sum is the exact f32 one.
+    /// sum stored as 0xFFC00000. The sum is the software f32 add's, on the
+    /// bits.
     fn ds_add_f32(
         &mut self,
         old: u32,
@@ -2191,23 +2346,13 @@ impl<'f> Emitter<'f> {
         };
         let a = flush(self, old, flush_inputs)?;
         let b = flush(self, data, flush_inputs)?;
-        let a = self.emit(op::BITCAST, Type::F32, &[a])?;
-        let b = self.emit(op::BITCAST, Type::F32, &[b])?;
-        let sum = self.emit(op::F_ADD, Type::F32, &[a, b])?;
-        inst(
-            &mut self.decorations,
-            op::DECORATE,
-            &[sum, decoration::NO_CONTRACTION],
-        );
-        let sum = self.emit(op::BITCAST, u, &[sum])?;
+        let sum = self.float_arithmetic_bits(Op::FAdd, a, b)?;
+        // An invalid sum is already 0xFFC00000.
         let r = flush(self, sum, flush_result)?;
-        let invalid = self.is_nan_bits(r)?;
-        let canonical = self.u32(0xFFC0_0000)?;
-        let r = self.select(u, invalid, canonical, r)?;
-        let old_nan = self.is_nan_bits(old)?;
+        let old_nan = self.is_nan(old)?;
         let old_quiet = self.quiet(old)?;
         let r = self.select(u, old_nan, old_quiet, r)?;
-        let data_nan = self.is_nan_bits(data)?;
+        let data_nan = self.is_nan(data)?;
         let data_quiet = self.quiet(data)?;
         self.select(u, data_nan, data_quiet, r)
     }
@@ -2222,7 +2367,7 @@ impl<'f> Emitter<'f> {
         let one = self.u32(1)?;
         // (NaN, signaling NaN, an unsigned key that orders the values).
         let classify = |e: &mut Self, bits: u32| -> Result<(u32, u32, u32), Error> {
-            let nan = e.is_nan_bits(bits)?;
+            let nan = e.is_nan(bits)?;
             let quiet_bit = e.iop_imm(op::BITWISE_AND, bits, 0x0040_0000)?;
             let unquiet = e.icmp(op::I_EQUAL, quiet_bit, zero)?;
             let signaling = e.and(nan, unquiet)?;
@@ -2264,13 +2409,12 @@ impl<'f> Emitter<'f> {
     /// whose old value every lane gets; past the allocation the counter is
     /// untouched and 0 returned. Subgroup barriers order it with the wave's
     /// other LDS accesses.
-    fn lds_append(&mut self, v: Value, consume: bool, args: &[u32]) -> Result<(), Error> {
+    fn lds_append(&mut self, consume: bool, args: &[u32]) -> Result<u32, Error> {
         let (addr, count) = (args[0], args[1]);
         let u32_type = self.ty(Type::U32)?;
         let zero = self.u32(0)?;
         if self.lds_words == 0 {
-            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
-            return Ok(());
+            return Ok(zero);
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
         let (inside, pointer, _) = self.lds_word(addr)?;
@@ -2289,13 +2433,15 @@ impl<'f> Emitter<'f> {
         })?;
         self.capabilities
             .insert(capability::GROUP_NON_UNIFORM_BALLOT);
+        let result = self.fresh();
         self.emit_to(
             op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
             u32_type,
-            1 + v.0,
+            result,
             &[scope, old],
         );
-        self.control_barrier(words::SCOPE_SUBGROUP)
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        Ok(result)
     }
 
     /// GLSL `FindILsb` of a 32-bit word.
@@ -2374,9 +2520,9 @@ impl<'f> Emitter<'f> {
     }
 }
 
-/// The 32-bit LDS atomic operations lowered: the integer ones and those of
-/// `ds_cmpst_f32`, `ds_add_f32` and `ds_min_f32`/`ds_max_f32`, which keep
-/// `interp`'s rounding, flushing and NaN rules.
+/// The 32-bit LDS atomic operations lowered besides `DsFAdd` (which carries
+/// its flush flags): the integer ones and those of `ds_cmpst_f32` and
+/// `ds_min_f32`/`ds_max_f32`, which keep `interp`'s flushing and NaN rules.
 const LDS_ATOMICS: [AtomicOp; 20] = [
     AtomicOp::Swap,
     AtomicOp::CmpSwap,
@@ -2400,6 +2546,103 @@ const LDS_ATOMICS: [AtomicOp; 20] = [
     AtomicOp::DsFMax,
 ];
 
+/// Fails with [`Error::SkippableBarrier`] or [`Error::SkippableAtomic`] unless
+/// every invocation reaches each workgroup synchronization site: a barrier,
+/// or a multiwave LDS atomic/append. Its block must dominate every exit an
+/// invocation can reach (a guest return, an unreachable block, or a loop header's injected
+/// iteration-limit return), and no loop may reach it. O(v + e log b + k*x)
+/// time and O(v + b + e) memory for v values, b blocks, e edges, k sites
+/// and x exit sites (including loop headers).
+fn check_workgroup_sites(f: &Function, multiwave: bool) -> Result<(), Error> {
+    let sites: Vec<(usize, Value)> = f
+        .order
+        .iter()
+        .flat_map(|&b| {
+            f.block(b)
+                .insts
+                .iter()
+                .filter(|&&v| {
+                    f.op(v) == Op::Barrier
+                        || multiwave
+                            && matches!(f.op(v), Op::LdsAtomic { .. } | Op::LdsAppend { .. })
+                })
+                .map(move |&v| (b.index(), v))
+        })
+        .collect();
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let succs = crate::ssa::build::block_successors(f);
+    let entry = f.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
+    // A structured merge nothing branches to (an unreachable block the
+    // structurizer adds) never runs, so it is not an exit.
+    let mut reachable = vec![false; f.blocks.len()];
+    reachable[entry] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let exits: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| {
+            matches!(f.block(b).merge, Merge::Loop { .. })
+                || matches!(
+                    f.block(b).term,
+                    Terminator::Return | Terminator::Unreachable
+                )
+        })
+        .map(|b| b.index())
+        .filter(|&b| reachable[b])
+        .collect();
+    // Loop headers, where the bound is checked, and every block after one.
+    let mut after_loop = vec![false; f.blocks.len()];
+    let mut stack: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| matches!(f.block(b).merge, Merge::Loop { .. }))
+        .map(|b| b.index())
+        .collect();
+    for &header in &stack {
+        after_loop[header] = true;
+    }
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !after_loop[s] {
+                after_loop[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    for (block, value) in sites {
+        if after_loop[block] || !exits.iter().all(|&e| dominance.dominates(block, e)) {
+            return Err(if f.op(value) == Op::Barrier {
+                Error::SkippableBarrier { value: value.0 }
+            } else {
+                Error::SkippableAtomic { value: value.0 }
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The register type of an `n`-dword raw buffer access.
+fn dwords(n: u8) -> Type {
+    match n {
+        1 => Type::U32,
+        2 => Type::U32X2,
+        3 => Type::U32X3,
+        4 => Type::U32X4,
+        _ => Type::Void,
+    }
+}
+
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
 /// handles with the interpreter's meaning. Vector arithmetic is rejected: the
 /// interpreter computes only its first component. Lane reads take 32-bit
@@ -2416,15 +2659,15 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         | Op::IMul
         | Op::UDiv
         | Op::UMod
-        | Op::INeg
         | Op::SMin
         | Op::SMax
         | Op::UMin
         | Op::UMax
         | Op::UMulHi
-        | Op::SMulHi
-        | Op::BitReverse => scalar_int(t) && all_t(a),
-        Op::And | Op::Or | Op::Xor | Op::Not => (scalar_int(t) || t.is_bool()) && all_t(a),
+        | Op::SMulHi => a.len() == 2 && scalar_int(t) && all_t(a),
+        Op::INeg | Op::BitReverse => a.len() == 1 && scalar_int(t) && all_t(a),
+        Op::And | Op::Or | Op::Xor => a.len() == 2 && (scalar_int(t) || t.is_bool()) && all_t(a),
+        Op::Not => a.len() == 1 && (scalar_int(t) || t.is_bool()) && all_t(a),
         Op::Shl | Op::LShr | Op::AShr => {
             matches!(a, [x, amount] if *x == t && scalar_int(*amount)) && scalar_int(t)
         }
@@ -2454,6 +2697,7 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::BitFieldUExtract | Op::BitFieldSExtract => t == Type::U32 && a == [Type::U32; 3],
         Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
+        Op::LaneId => t == Type::U32 && a.is_empty(),
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
@@ -2500,6 +2744,18 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         | Op::SToF(_)
         | Op::UToF(_) => false,
         Op::LdsStore { .. } => matches!(a, [Type::U32, _, Type::BOOL]),
+        // `(desc, vindex, voffset, soffset, [data,] exec)`, as `buffer` reads them.
+        Op::BufferLoad {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => t == dwords(n) && a == [Type::U32X4, Type::U32, Type::U32, Type::U32, Type::BOOL],
+        Op::BufferStore {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => {
+            t == Type::Void
+                && matches!(a, [Type::U32X4, Type::U32, Type::U32, Type::U32, d, Type::BOOL] if *d == dwords(n))
+        }
         // The remaining operations check their own types when lowered.
         _ => true,
     }
