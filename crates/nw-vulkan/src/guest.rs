@@ -1,4 +1,5 @@
-//! Runs lowered guest compute modules on one device, under validation.
+//! Runs lowered guest compute modules, and guest vertex and pixel module
+//! pairs, on one device, under validation.
 //!
 //! This is a check harness for NW-20, not the runtime executor: buffers are
 //! uploaded from and read back to host vectors rather than bound from canonical
@@ -8,9 +9,14 @@ use ash::vk;
 use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
 
-use crate::check::{HOST_READ, SHADER_WRITE, compute_pipeline, record_dispatch, same_device};
+use crate::check::{
+    COPY_WRITE, EXTENT, HOST_READ, Rendering, SHADER_WRITE, compute_pipeline, graphics_pipeline,
+    pipeline_layout, record_dispatch, record_rendering, same_device, shader, storage_set,
+    storage_set_layout, target,
+};
 use crate::gpu::{Buffer, Features, Gpu};
-use crate::{Context, Error, Profile, profiles};
+use crate::messages::Messages;
+use crate::{Context, Details, Error, Profile, profiles};
 
 /// One guest buffer binding: the V# base the host bound it at, and its words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,36 +115,28 @@ pub fn run_compute(
     if !(1..=65535).contains(&groups) {
         return Err(Error::GuestInterface);
     }
-    let expected = profiles(true)?;
-    let context = Context::new(true, false)?;
-    let devices = context.devices()?;
-    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
-    let messages = context.messages();
-    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
-    // invariant of `devices`.
-    let profile = unsafe { context.profile(physical) };
-    same_device(&expected, index, devices.len(), &profile)?;
-    // SAFETY: as above.
-    let family = unsafe { context.graphics_compute_family(physical) };
-    let family = match family {
-        Some(family) if profile.is_supported() => family,
-        _ => return Err(Error::UnsupportedDevice),
-    };
-    // SAFETY: as above.
-    let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+    let Opened {
+        context,
+        physical,
+        profile,
+        family,
+        limits,
+        messages,
+    } = open(index)?;
     check_support(&profile, &limits, interface)?;
     let features = Features {
         subgroup_size_control: true,
         shader_int64: interface.int64,
         maximal_reconvergence: true,
         zero_initialize_workgroup_memory: interface.lds_bytes > 0,
+        ..Features::default()
     };
     let extensions = [ash::khr::shader_maximal_reconvergence::NAME];
-    // SAFETY: `physical` came from `context`, and a supported profile means
-    // Vulkan 1.3 with the features `Gpu::new` always enables. `family` is a
-    // graphics and compute family of it. `check_support` found the optional
-    // features supported, the reconvergence one only when the device has its
-    // extension, which needs no instance extension.
+    // SAFETY: `open` gives a `physical` from `context` with a supported
+    // profile, which means Vulkan 1.3 with the features `Gpu::new` always
+    // enables, and a graphics and compute family of it. `check_support` found
+    // the optional features supported, the reconvergence one only when the
+    // device has its extension, which needs no instance extension.
     let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
     // SAFETY: `run` needs a module this device supports, with every feature it
     // uses enabled, which `check_support` established, and control and buffer
@@ -156,6 +154,48 @@ pub fn run_compute(
         status,
         buffers: words.collect(),
         messages: messages.take(),
+    })
+}
+
+/// A device [`open`] found: the one profiled at its index, with Vulkan 1.3
+/// and a graphics and compute queue family.
+struct Opened {
+    context: Context,
+    physical: vk::PhysicalDevice,
+    profile: Profile,
+    family: u32,
+    limits: vk::PhysicalDeviceLimits,
+    messages: Messages,
+}
+
+/// Opens the device at `index` in [`crate::discover`] order, under
+/// validation. Fails with [`Error::UnsupportedDevice`] unless its profile is
+/// supported and it has a graphics and compute queue family.
+fn open(index: usize) -> Result<Opened, Error> {
+    let expected = profiles(true)?;
+    let context = Context::new(true, false)?;
+    let devices = context.devices()?;
+    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
+    let messages = context.messages();
+    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
+    // invariant of `devices`.
+    let profile = unsafe { context.profile(physical) };
+    same_device(&expected, index, devices.len(), &profile)?;
+    // SAFETY: as above.
+    let family = unsafe { context.graphics_compute_family(physical) };
+    let family = match family {
+        Some(family) if profile.is_supported() => family,
+        _ => return Err(Error::UnsupportedDevice),
+    };
+    // SAFETY: as above.
+    let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+    Ok(Opened {
+        context,
+        physical,
+        profile,
+        family,
+        limits,
+        messages,
     })
 }
 
@@ -240,20 +280,13 @@ fn check_support(
     interface: &Interface,
 ) -> Result<(), Error> {
     let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
-    let feature = |name| details.features.iter().any(|&(n, on)| n == name && on);
-    let compute = vk::ShaderStageFlags::COMPUTE.as_raw();
-    let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
-    if interface.shuffle {
-        operations |= vk::SubgroupFeatureFlags::SHUFFLE;
-    }
+    let feature = |name| has_feature(details, name);
+    let compute = vk::ShaderStageFlags::COMPUTE;
     let wave = interface.wave_size;
     let wave_ok = feature("subgroupSizeControl")
         && (details.min_subgroup_size..=details.max_subgroup_size).contains(&wave)
-        && details.required_subgroup_stages & compute != 0
-        && details.subgroup_stages & compute != 0
-        && details.subgroup_operations & operations.as_raw() == operations.as_raw()
-        && feature("shaderMaximalReconvergence")
-        && (!interface.int64 || feature("shaderInt64"));
+        && details.required_subgroup_stages & compute.as_raw() != 0
+        && runs_waves(details, interface, compute);
     if !wave_ok {
         return Err(Error::UnsupportedWave);
     }
@@ -265,10 +298,7 @@ fn check_support(
         && subgroups <= u64::from(details.max_workgroup_subgroups)
         && interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
-        && (!interface.float32
-            || feature("shaderRoundingModeRTEFloat32")
-                && feature("shaderSignedZeroInfNanPreserveFloat32"))
-        && (!interface.denorm_preserve32 || feature("shaderDenormPreserveFloat32"))
+        && has_float_controls(details, interface)
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)
@@ -279,6 +309,32 @@ fn check_support(
         return Err(Error::UnsupportedDevice);
     }
     Ok(())
+}
+
+fn has_feature(details: &Details, name: &str) -> bool {
+    details.features.iter().any(|&(n, on)| n == name && on)
+}
+
+/// Whether `stages` run `interface`'s subgroup operations with maximal
+/// reconvergence, and its 64-bit integers.
+fn runs_waves(details: &Details, interface: &Interface, stages: vk::ShaderStageFlags) -> bool {
+    let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
+    if interface.shuffle {
+        operations |= vk::SubgroupFeatureFlags::SHUFFLE;
+    }
+    details.subgroup_stages & stages.as_raw() == stages.as_raw()
+        && details.subgroup_operations & operations.as_raw() == operations.as_raw()
+        && has_feature(details, "shaderMaximalReconvergence")
+        && (!interface.int64 || has_feature(details, "shaderInt64"))
+}
+
+/// Whether the device has the float controls `interface` declares.
+fn has_float_controls(details: &Details, interface: &Interface) -> bool {
+    let feature = |name| has_feature(details, name);
+    (!interface.float32
+        || feature("shaderRoundingModeRTEFloat32")
+            && feature("shaderSignedZeroInfNanPreserveFloat32"))
+        && (!interface.denorm_preserve32 || feature("shaderDenormPreserveFloat32"))
 }
 
 /// Uploads the bindings, dispatches and reads every binding back.
@@ -394,10 +450,357 @@ unsafe fn run(
         .collect())
 }
 
+/// What a guest draw produced.
+#[derive(Debug)]
+pub struct GraphicsRun {
+    pub profile: Profile,
+    /// The vertex and pixel modules' [`nw_shader::spirv::status`] bits. The
+    /// targets are guest results only when both are zero.
+    pub status: [u32; 2],
+    /// Each color target's pixels, row by row, [`TARGET_EXTENT`] by
+    /// [`TARGET_EXTENT`].
+    pub targets: Vec<Vec<[u32; 4]>>,
+    /// Validation messages. A run with any is not a pass.
+    pub messages: Vec<String>,
+}
+
+/// Width and height of a guest draw's targets.
+pub const TARGET_EXTENT: u32 = EXTENT;
+
+/// Draws one triangle, vertices 0, 1 and 2, with the guest `vertex` and `pixel`
+/// modules onto `R32G32B32A32_UINT` targets of [`TARGET_EXTENT`] pixels a
+/// side, one per color target up to the pixel module's highest, cleared to
+/// `clear`, and reads them back, on the device at `index` in
+/// [`crate::discover`] order. The viewport covers the targets with depths 0
+/// to 1; nothing is culled, blended or depth-tested.
+///
+/// This binds no guest memory: modules that read user data, the flattened
+/// table or buffers fail with [`Error::GuestInterface`], as do a pixel
+/// module whose attributes the vertex module doesn't export, or one without a
+/// color target. A device without stores and atomics in vertex and fragment
+/// shaders, demotion to helper invocations, (for a pixel module that
+/// interpolates) fragment barycentrics, or the color attachments and interface
+/// components the modules use fails with
+/// [`Error::UnsupportedDevice`], and one whose vertex and fragment stages lack
+/// the subgroup operations or reconvergence the modules use with
+/// [`Error::UnsupportedWave`]: explicit skips, never a pass. A host subgroup
+/// larger than a module's wave sets [`nw_shader::spirv::status::WAVE_LAYOUT`]
+/// in its status.
+///
+/// O(t) time and memory for t target pixels, plus one draw.
+pub fn run_graphics(
+    index: usize,
+    vertex: &Module,
+    pixel: &Module,
+    clear: [u32; 4],
+) -> Result<GraphicsRun, Error> {
+    use nw_shader::ssa::Stage;
+
+    let (v, p) = (vertex.interface(), pixel.interface());
+    let controls = [
+        control_words(v, &[], &[], &[])?,
+        control_words(p, &[], &[], &[])?,
+    ];
+    if v.stage != Stage::Vertex
+        || p.stage != Stage::Pixel
+        || p.params & !v.params != 0
+        || p.targets == 0
+    {
+        return Err(Error::GuestInterface);
+    }
+    let targets = 32 - p.targets.leading_zeros();
+    let Opened {
+        context,
+        physical,
+        profile,
+        family,
+        limits,
+        messages,
+    } = open(index)?;
+    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
+    let feature = |name| has_feature(details, name);
+    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+    if !(runs_waves(details, v, stages) && runs_waves(details, p, stages)) {
+        return Err(Error::UnsupportedWave);
+    }
+    let supported = graphics_limits(&limits, v, p, targets)
+        && feature("vertexPipelineStoresAndAtomics")
+        && feature("fragmentStoresAndAtomics")
+        && feature("shaderDemoteToHelperInvocation")
+        && (!p.barycentric || feature("fragmentShaderBarycentric"))
+        && has_float_controls(details, v)
+        && has_float_controls(details, p);
+    if !supported {
+        return Err(Error::UnsupportedDevice);
+    }
+    let features = Features {
+        shader_int64: v.int64 || p.int64,
+        maximal_reconvergence: true,
+        graphics_stores: true,
+        demote_to_helper: true,
+        fragment_barycentric: p.barycentric,
+        ..Features::default()
+    };
+    let mut extensions = vec![ash::khr::shader_maximal_reconvergence::NAME];
+    if p.barycentric {
+        extensions.push(ash::khr::fragment_shader_barycentric::NAME);
+    }
+    // SAFETY: `open` gives a `physical` from `context` with a supported
+    // profile, which means Vulkan 1.3 with the features `Gpu::new` always
+    // enables, and a graphics and compute family of it. The checks above
+    // found the requested features supported, the reconvergence and
+    // barycentric ones only when the device has their extensions, which need
+    // no instance extension.
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
+    // SAFETY: `draw` needs a device that supports both modules with the
+    // features they use enabled, which the checks above established, control
+    // words that match each interface, which `control_words` checked, a
+    // matching pair, and between 1 and 8 targets (a color target is at most
+    // mrt7) within the device's attachment limits, and params within its
+    // interface component limits, as checked above.
+    let words = unsafe { draw(&mut gpu, [vertex, pixel], &controls, targets, clear) }?;
+    drop(gpu);
+    let (status, targets) = words;
+    Ok(GraphicsRun {
+        profile,
+        status,
+        targets,
+        messages: messages.take(),
+    })
+}
+
+fn graphics_limits(
+    limits: &vk::PhysicalDeviceLimits,
+    vertex: &Interface,
+    pixel: &Interface,
+    targets: u32,
+) -> bool {
+    // User-defined locations consume slots through the highest location, and
+    // built-in inputs and outputs also count (VUID-RuntimeSpirv-Location-06272).
+    let param_components = |params: u32| 4 * (32 - params.leading_zeros());
+    let vertex_components = param_components(vertex.params) + 4; // Position
+    let pixel_components = param_components(pixel.params) + pixel.pixel_builtin_components;
+    // Only the declared color outputs and one fragment status buffer count
+    // against the combined output limit (VUID-RuntimeSpirv-Location-06428).
+    let pixel_outputs = pixel.targets.count_ones() + 1;
+    targets <= limits.max_color_attachments
+        && targets <= limits.max_fragment_output_attachments
+        && vertex_components <= limits.max_vertex_output_components
+        && pixel_components <= limits.max_fragment_input_components
+        && pixel_outputs <= limits.max_fragment_combined_output_resources
+}
+
+/// A draw's status words and target pixels.
+type Drawn = ([u32; 2], Vec<Vec<[u32; 4]>>);
+
+/// Records and runs [`run_graphics`]'s draw: its status words and targets.
+///
+/// # Safety
+///
+/// The caller must ensure that `gpu`'s device supports both modules, with
+/// the features their interfaces need enabled, that each `controls` entry
+/// holds its module's control words, that the pixel module's attributes are
+/// params of the vertex module, that `targets` is between 1 and 8 and covers
+/// the pixel module's color targets, and that nothing has been submitted on
+/// `gpu`.
+unsafe fn draw(
+    gpu: &mut Gpu,
+    modules: [&Module; 2],
+    controls: &[Vec<u32>; 2],
+    targets: u32,
+    clear: [u32; 4],
+) -> Result<Drawn, Error> {
+    let format = vk::Format::R32G32B32A32_UINT;
+    let pixel_bytes = 16;
+    let mut buffers = Vec::with_capacity(2);
+    for words in controls {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // SAFETY: `bytes` holds at least the status word. The usage is one
+        // storage flag.
+        let buffer = unsafe {
+            gpu.buffer(
+                bytes.len(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+            )
+        }?;
+        // SAFETY: `buffer` is new, unmapped and host-visible, with
+        // `bytes.len()` bytes, and nothing has been submitted.
+        unsafe { gpu.upload(buffer, &bytes) }?;
+        buffers.push(buffer);
+    }
+    let size = (targets * TARGET_EXTENT * TARGET_EXTENT) as usize * pixel_bytes;
+    // SAFETY: `size` is non-zero, as `targets` is at least 1. The usage is one
+    // transfer flag.
+    let readback = unsafe {
+        gpu.buffer(
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        )
+    }?;
+    // A module with no guest buffers declares only its control binding, at
+    // its interface's descriptor set: 0 for the vertex module, 1 for the
+    // pixel module.
+    let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
+    let mut set_layouts = Vec::with_capacity(2);
+    for stage in stages {
+        // SAFETY: one binding is within every device's limit.
+        set_layouts.push(unsafe { storage_set_layout(gpu, 1, stage) }?);
+    }
+    // SAFETY: `gpu` owns both set layouts; no push ranges are passed.
+    let layout = unsafe { pipeline_layout(gpu, &set_layouts, &[]) }?;
+    let mut shaders = Vec::with_capacity(2);
+    for module in modules {
+        // SAFETY: the precondition gives modules the device supports with
+        // their features enabled. A `Module` only comes from the `nw_shader`
+        // emitter, whose output is SPIR-V for Vulkan 1.3 (checked by
+        // `spirv-val` over its fixtures, and here by the validation layer,
+        // whose messages fail the run).
+        shaders.push(unsafe { shader(gpu, &module.bytes()) }?);
+    }
+    let formats = vec![format; targets as usize];
+    // SAFETY: the emitter gives the vertex module a `main` vertex entry point
+    // with no vertex inputs, writing the position and a `u32x4` output per
+    // param, and the pixel module a `main` fragment entry point reading
+    // per-vertex `u32x4` inputs at its attributes' locations, which are
+    // params of the vertex module by the precondition, and writing `u32x4`
+    // outputs at locations below `targets`, matching the integer formats.
+    // Their resources are their control bindings at sets 0 and 1, which
+    // `layout` holds, and `R32G32B32A32_UINT` supports color attachments.
+    let pipeline = unsafe {
+        graphics_pipeline(
+            gpu,
+            layout,
+            (shaders[0], shaders[1]),
+            &vk::PipelineVertexInputStateCreateInfo::default(),
+            &formats,
+        )
+    }?;
+    let mut sets = Vec::with_capacity(2);
+    for (&set_layout, &buffer) in set_layouts.iter().zip(&buffers) {
+        // SAFETY: each layout has one binding, from `storage_set_layout`, and
+        // each control buffer is a storage buffer of `gpu` within the range
+        // limit, since `control_words` bounds its words.
+        sets.push(unsafe { storage_set(gpu, set_layout, &[buffer]) }?);
+    }
+    let images = (0..targets)
+        .map(|_| target(gpu, format).map(|(image, view)| (image, view, format)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let commands = gpu.begin()?;
+    let clear = vk::ClearValue {
+        color: vk::ClearColorValue { uint32: clear },
+    };
+    // SAFETY: `commands` is recording outside rendering, by `begin`. The
+    // targets are new and unused, from `target`, and the pipeline came from
+    // `graphics_pipeline` with their format, one per target. `sets` are
+    // `layout`'s, holding the control buffers, whose words the modules only
+    // read below `control_words()` and whose uploads submission makes
+    // visible. The draw fetches no vertices, and `readback` has room for
+    // every target.
+    unsafe {
+        record_rendering(
+            gpu,
+            commands,
+            Rendering {
+                pipeline,
+                sets: Some((layout, &sets)),
+                targets: &images,
+                clear,
+            },
+            (readback, 0),
+            None,
+            None,
+        )
+    }?;
+    let shaders_write = (
+        vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        SHADER_WRITE.1,
+    );
+    // SAFETY: `commands` is recording outside rendering. These stages and
+    // accesses need no optional feature beyond those enabled.
+    unsafe {
+        gpu.barrier(commands, shaders_write, HOST_READ);
+        gpu.barrier(commands, COPY_WRITE, HOST_READ);
+    }
+    // SAFETY: `vkEndCommandBuffer` needs a recording command buffer outside
+    // rendering and queries, and exclusive access to its pool, which `begin`
+    // and `&mut Gpu` give.
+    unsafe { gpu.device().end_command_buffer(commands) }?;
+    if !gpu.context().messages().is_empty() {
+        return Err(Error::Validation);
+    }
+    // SAFETY: `commands` is executable, came from `gpu` and was not submitted.
+    // The barriers above order the shaders' and copies' writes before host
+    // reads, and nothing else is pending. `gpu` owns every object used.
+    unsafe { gpu.submit(commands, &[], &[]) }?;
+    let mut status = [0; 2];
+    for (k, buffer) in buffers.into_iter().enumerate() {
+        // SAFETY: each buffer is unmapped and host-visible. The completed
+        // upload initialized it, the draw's writes were made available to the
+        // host by the barrier, and nothing is pending.
+        let bytes = unsafe { gpu.download(buffer) }?;
+        let word = Interface::STATUS_WORD as usize * 4;
+        status[k] = u32::from_le_bytes(bytes[word..word + 4].try_into().expect("four bytes"));
+    }
+    // SAFETY: as above, for the copies' writes.
+    let bytes = unsafe { gpu.download(readback) }?;
+    let pixels: Vec<[u32; 4]> = bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|p| {
+            let (words, _) = p.as_chunks::<4>();
+            std::array::from_fn(|c| u32::from_le_bytes(words[c]))
+        })
+        .collect();
+    let per_target = (TARGET_EXTENT * TARGET_EXTENT) as usize;
+    Ok((
+        status,
+        pixels.chunks(per_target).map(<[_]>::to_vec).collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn graphics_limits_count_stage_locations_builtins_and_storage() {
+        use nw_shader::{ssa::Stage, testing::graphics_programs};
+
+        let vertex = graphics_programs::module(32, Stage::Vertex).unwrap();
+        let pixel = graphics_programs::module(32, Stage::Pixel).unwrap();
+        let mut v = vertex.interface().clone();
+        let mut p = pixel.interface().clone();
+        let mut limits = vk::PhysicalDeviceLimits {
+            max_color_attachments: 8,
+            max_fragment_output_attachments: 8,
+            max_vertex_output_components: 128,
+            max_fragment_input_components: 16,
+            max_fragment_combined_output_resources: 4,
+            ..Default::default()
+        };
+        // A sparse vertex location neither disappears from the vertex check
+        // nor consumes fragment input slots if the pixel shader does not use it.
+        v.params |= 1 << 30;
+        assert!(graphics_limits(&limits, &v, &p, 3));
+        v.params |= 1 << 31;
+        assert!(!graphics_limits(&limits, &v, &p, 3));
+        v.params &= !(1 << 31);
+
+        limits.max_fragment_input_components -= 1;
+        assert!(!graphics_limits(&limits, &v, &p, 3));
+        limits.max_fragment_input_components += 1;
+
+        p.targets |= 1 << 3;
+        assert!(!graphics_limits(&limits, &v, &p, 4));
+        p.targets = 0b1000_0011;
+        assert!(graphics_limits(&limits, &v, &p, 8));
+        limits.max_fragment_output_attachments -= 1;
+        assert!(!graphics_limits(&limits, &v, &p, 8));
+    }
 
     thread_local! {
         static CONTENT_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
