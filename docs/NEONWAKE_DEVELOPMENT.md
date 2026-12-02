@@ -11,8 +11,9 @@ or the [canonical-memory Vulkan scheduler](GPU_SCHEDULING.md), runs host-authore
 Vulkan checks, and inspects or compiles raw shader and PM4 snapshots. `nw-memory`
 implements the [memory contract](MEMORY_CONTRACT.md)
 on OS mappings from `nw-host`, and `nw-kernel` provides
-[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
-through `nw-memory`; Vulkan replay uses the same service. `nw-loader` validates and materializes
+[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation and the
+[PM4 command decoder](GPU_COMMANDS.md) read guest memory through `nw-memory`;
+Vulkan replay uses the same service. `nw-loader` validates and materializes
 sectionless synthetic ELF64 images through the same memory service. `nw-exec`
 executes audited, authored fixtures on Windows x64. Target-title execution and guest
 graphics remain planned.
@@ -98,9 +99,16 @@ any layer overrides before acceptance runs.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | The probes passed, and every check on every supported device returned the exact bytes with no validation warnings or errors, including during teardown |
-| 1 | A check failed, or a probe failed as described above, on a supported device, even if the run stopped early |
-| 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device is supported |
+| 0 | The probes passed, and every check on every tested device returned the exact bytes with no validation warnings or errors, including during teardown |
+| 1 | A check failed, or a probe failed as described above, on a tested device, even if the run stopped early |
+| 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device was tested |
+
+A device is tested if it meets the base profile. For `vulkan-present`, it must also
+support `VK_EXT_swapchain_maintenance1` with its feature enabled. That capability is
+checked before any object is created, so a device without it is reported as `untested`
+with `UnsupportedPresentation`, unless validation reported a message. It is never a
+pass. On a hybrid laptop, for example, the integrated GPU may lack it while the
+discrete GPU presents.
 
 **Failure paths.** After proving that validation is on, the GPU tests make the first
 memory allocation, the submission or the fence wait of the copy check fail with an
@@ -166,6 +174,14 @@ does not cover them. They run the full command logic and each probe. To run them
 cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
 ```
 
+These include the guest compute tests, which run lowered guest programs on each
+device. Validating the lowered modules needs `spirv-val` on `PATH` or in the Vulkan
+SDK, and is also ignored by default:
+
+```powershell
+cargo test -p nw-shader --locked --test spirv -- --include-ignored
+```
+
 Compiled shaders are committed next to their GLSL source, so building does not need
 shader tools. After editing a shader, rebuild and validate it, then commit both files.
 The current ones were built with `glslc` from Vulkan SDK 1.4.363.0 (shaderc v2026.4).
@@ -199,7 +215,9 @@ Both commands accept raw little-endian dwords, with a 1 MiB input limit. They pr
 counts and bounded failure offsets, never paths or file contents. Shader inspection
 is a linear walk of named instructions, not control-flow validation, translation or
 execution. PM4 inspection checks framing only; unknown opcodes and custom NOPs remain
-visible to library consumers and are not approved for execution. Neither command
+visible to library consumers and are not approved for execution. The library's
+[command decoder](GPU_COMMANDS.md) is the strict path: it rejects every packet outside
+its subset. Neither command
 accepts an ELF/SELF container. Keep private captures under ignored `local/`.
 
 The [RPS5E reuse review](RPS5E_REUSE.md) records the source revision, modifications,

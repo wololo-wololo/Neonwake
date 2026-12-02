@@ -1,9 +1,11 @@
 //! Bounded PM4 packet framing for immutable synthetic/replay snapshots.
 //!
-//! This does not execute packets, validate opcode payload semantics, follow
-//! indirect buffers, or establish when a live GPU fetches command memory.
+//! [`Packets`] only frames a snapshot. [`decode`] follows indirect buffers in
+//! canonical guest memory and decodes a bounded packet subset into ordered
+//! commands; it does not execute them or establish GPU completion.
 #![forbid(unsafe_code)]
 
+pub mod decode;
 pub mod pm4;
 
 pub const MAX_STREAM_DWORDS: usize = 1024 * 1024 / 4;
@@ -58,33 +60,40 @@ impl<'a> Iterator for Packets<'a> {
         if self.offset == self.words.len() {
             return None;
         }
-        let offset = self.offset;
-        let header = self.words[offset];
-        let packet_type = pm4::packet_type(header);
-        if packet_type != 2 && packet_type != 3 {
-            self.offset = self.words.len();
-            return Some(Err(Error::UnsupportedType {
-                offset,
-                packet_type,
-            }));
-        }
-        let required = pm4::packet_size(header) as usize;
-        let remaining = self.words.len() - offset;
-        if required > remaining {
-            self.offset = self.words.len();
-            return Some(Err(Error::Truncated {
-                offset,
-                required,
-                remaining,
-            }));
-        }
-        self.offset += required;
-        Some(Ok(Packet {
-            offset,
-            header,
-            payload: &self.words[offset + 1..self.offset],
-        }))
+        let result = packet_at(self.words, self.offset);
+        self.offset = match &result {
+            Ok(packet) => packet.offset + 1 + packet.payload.len(),
+            Err(_) => self.words.len(),
+        };
+        Some(result)
     }
+}
+
+/// Frames the packet starting at `offset`, which must be inside `words`.
+/// Shared by [`Packets`] and the command decoder.
+pub(crate) fn packet_at(words: &[u32], offset: usize) -> Result<Packet<'_>, Error> {
+    let header = words[offset];
+    let packet_type = pm4::packet_type(header);
+    if packet_type != 2 && packet_type != 3 {
+        return Err(Error::UnsupportedType {
+            offset,
+            packet_type,
+        });
+    }
+    let required = pm4::packet_size(header) as usize;
+    let remaining = words.len() - offset;
+    if required > remaining {
+        return Err(Error::Truncated {
+            offset,
+            required,
+            remaining,
+        });
+    }
+    Ok(Packet {
+        offset,
+        header,
+        payload: &words[offset + 1..offset + required],
+    })
 }
 
 impl std::iter::FusedIterator for Packets<'_> {}

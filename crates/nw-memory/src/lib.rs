@@ -145,7 +145,6 @@ struct Access {
     editing: bool,
     version: u64,
     mappings: usize,
-    dirty: Vec<(usize, usize)>,
 }
 impl Access {
     /// Reads can share the backing with other reads, but nothing else.
@@ -154,24 +153,6 @@ impl Access {
     }
     fn busy(&self) -> bool {
         self.readers != 0 || self.blocks_reads()
-    }
-    fn changed(&mut self, start: usize, end: usize, size: usize) {
-        // These are sorted and don't touch, so any that the new range overlaps
-        // or touches are next to each other.
-        let first = self.dirty.partition_point(|r| r.1 < start);
-        let last = self.dirty.partition_point(|r| r.0 <= end);
-        let merged = match &self.dirty[first..last] {
-            [] => (start, end),
-            touched => (
-                start.min(touched[0].0),
-                end.max(touched[touched.len() - 1].1),
-            ),
-        };
-        self.dirty.splice(first..last, [merged]);
-        if self.dirty.len() > 64 {
-            self.dirty.clear();
-            self.dirty.push((0, size));
-        }
     }
 }
 struct Backing {
@@ -349,10 +330,7 @@ impl Memory {
                 id: BackingId(fresh()?),
                 size,
                 storage,
-                access: Mutex::new(Access {
-                    dirty: Vec::with_capacity(65),
-                    ..Access::default()
-                }),
+                access: Mutex::new(Access::default()),
                 readable: Condvar::new(),
                 writable: Condvar::new(),
                 #[cfg(test)]
@@ -610,10 +588,6 @@ impl Memory {
         }
         drop(views);
         if input.is_some() {
-            for (e, offset, count) in &segments {
-                let start = e.offset + offset;
-                lock(&e.backing.access)?.changed(start, start + count, e.backing.size);
-            }
             for b in backings.values() {
                 lock(&b.access)?.version += 1;
             }
@@ -883,7 +857,6 @@ impl Memory {
             // No other access to this backing can occur until publication completes.
             // Release the global lock for the copy using a cloned operation entry.
             let parts = p.parts.clone();
-            let size = owner.backing.size;
             drop(a);
             drop(s);
             for ((e, range), bytes) in parts.iter().zip(data) {
@@ -894,10 +867,6 @@ impl Memory {
             s.operations.get(&id).ok_or(Error::InvalidOperation)?;
             a = lock(&owner.backing.access)?;
             a.version += 1;
-            for (e, range) in &parts {
-                let start = e.offset + (range.start.0 - e.mapping.range.start.0) as usize;
-                a.changed(start, start + range.len() as usize, size);
-            }
         }
         a.external = None;
         drop(a);
@@ -978,11 +947,6 @@ impl Memory {
     pub fn pending_operations(&self) -> Result<usize, Error> {
         Ok(lock(&self.0.space)?.operations.len())
     }
-    pub fn dirty_ranges(&self, id: BackingId) -> Result<Vec<(usize, usize)>, Error> {
-        let s = lock(&self.0.space)?;
-        let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?;
-        Ok(lock(&b.access)?.dirty.clone())
-    }
 }
 
 pub struct CpuLease {
@@ -1021,8 +985,6 @@ impl CpuLease {
         shared(&self.entry.view)?.write(offset, input)?;
         let mut a = lock(&self.entry.backing.access)?;
         a.version = next;
-        let start = self.entry.offset + offset;
-        a.changed(start, start + input.len(), self.entry.backing.size);
         Ok(())
     }
     pub fn backing_version(&self) -> Result<(BackingId, u64), Error> {

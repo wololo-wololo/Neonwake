@@ -492,11 +492,15 @@ impl<'a> Machine<'a> {
         if let Some(g) = &group {
             g.acquire(self);
         }
-        let r = Run::new(self, func).execute();
+        // A panicking wave still ends, so that the others are not left
+        // waiting for it at a barrier.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Run::new(self, func).execute()
+        }));
         if let Some(g) = &group {
             g.end(self);
         }
-        r
+        r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
 

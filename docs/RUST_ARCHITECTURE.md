@@ -64,7 +64,7 @@ coverage and license notices at those revisions.
 | [wgpu](https://github.com/gfx-rs/wgpu), [feature documentation](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.EXPERIMENTAL_RAY_QUERY) | Portable Rust API; current native features include experimental ray queries and other advanced features. | Not the primary emulation backend. This is not a claim that wgpu lacks RT. Proving guest aliasing, synchronization and shader behavior through its abstraction adds an unneeded constraint for the first backend. |
 | [Vulkano](https://vulkano.rs/) | Safe Vulkan wrapper with compile-time and runtime validity checks. | Viable alternative for a spike, but prefer a single application-owned resource and synchronization model to layering emulator ownership over wrapper ownership. No measured speed claim. |
 | [gpu-allocator](https://github.com/Traverse-Research/gpu-allocator) | Rust allocator with Vulkan support. | Initial allocator candidate. Validate BDA allocation flags, alignment, dedicated allocations and budget accounting before adoption. It does not implement guest alias coherence. |
-| [rspirv](https://docs.rs/rspirv/latest/rspirv/) | SPIR-V module builder, parser and grammar representation. | Candidate emission library after license/dependency review; otherwise a small emitter generated from an appropriately licensed pinned SPIR-V grammar. Neither supplies a guest ISA compiler. |
+| [rspirv](https://docs.rs/rspirv/latest/rspirv/) | SPIR-V module builder, parser and grammar representation. | Not used. `nw-shader::spirv` encodes the words it needs directly from the SPIR-V specification, so no grammar or library is a dependency. Neither supplies a guest ISA compiler. |
 | [Naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga) | Shader translation infrastructure in the wgpu repository. The older standalone repository is archived. | Not a guest RDNA decoder. Optional for helper shaders only after exact capability checks. |
 | [rust-gpu](https://github.com/Rust-GPU/rust-gpu) | Rust shader compilation infrastructure. | Optional later for authored helper kernels. It does not translate guest machine shaders; do not make a custom shader toolchain a bootstrap prerequisite. |
 | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | Validator, optimizer and standalone tools; validation is explicitly incomplete. | Run a pinned `spirv-val` as a development tool. Validation is necessary but does not establish semantic equivalence. Prefer a tool invocation initially to a runtime native-library dependency. |
@@ -85,7 +85,7 @@ Introduce modules when they have real work and tests; do not pre-create empty cr
 | Planned boundary | Owns | Must not own |
 | --- | --- | --- |
 | `nw-host` | OS mappings, executable memory, fault/trampoline boundary, platform handles | Guest semantics hidden in OS wrappers |
-| `nw-memory` | Guest VA mappings, canonical backing identity, byte-range generations, CPU/GPU publication | Vulkan device/queue handles |
+| `nw-memory` | Guest VA mappings, canonical backing identity, per-backing content versions, CPU/GPU publication | Vulkan device/queue handles |
 | `nw-loader` / `nw-runtime` | Checked image loading, relocations/imports, guest ABI, threads/TLS, kernel services, I/O | Graphics caches or host shader compilation |
 | `nw-gpu` | PM4/queue decoding, registers, ordered GPU operations and dependency declarations | Host-pointer serialization |
 | `nw-shader` | ISA decode, guest semantic IR, lowering, SPIR-V, capability requirements | Runtime memory mutation during compilation |
