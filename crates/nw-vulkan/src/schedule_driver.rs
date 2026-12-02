@@ -152,12 +152,20 @@ impl Vulkan {
             // SAFETY: new unmapped host-visible source; exact input length and no
             // pending use. Flush occurs before queue submission.
             unsafe { self.gpu.upload(source, bytes) }?;
-            copy(&mut self.gpu, upload, source, 0, local, 0, bytes.len());
+            // SAFETY: `upload` came from `begin` and records outside rendering.
+            // `source` (TRANSFER_SRC) and `local` (TRANSFER_DST) are new buffers
+            // of `self.gpu` with `bytes.len()` bytes, which is not zero, so the
+            // whole-buffer regions are in bounds and distinct. Neither has been
+            // used by earlier commands, and the host write is made visible by
+            // queue submission.
+            unsafe { copy(&mut self.gpu, upload, source, 0, local, 0, bytes.len()) };
             uploads.push(source);
             buffers.push(local);
             readbacks.push(readback);
         }
-        end(&mut self.gpu, upload)?;
+        // SAFETY: `upload` came from `begin`, records outside rendering and uses
+        // no queries.
+        unsafe { end(&mut self.gpu, upload) }?;
         commands.push(upload);
         let mut guards = Vec::new();
         for (i, &op) in plan.operations.iter().enumerate() {
@@ -200,15 +208,23 @@ impl Vulkan {
                 }
                 Operation::Copy { source, target } => {
                     let (s, t) = (plan.slices[source], plan.slices[target]);
-                    copy(
-                        &mut self.gpu,
-                        cmd,
-                        buffers[s.group],
-                        s.offset,
-                        buffers[t.group],
-                        t.offset,
-                        s.len,
-                    );
+                    // SAFETY: `cmd` came from `begin` and records outside
+                    // rendering. Local buffers have both transfer usages.
+                    // Admission placed each slice inside its group's buffer and
+                    // checked equal, nonzero lengths and no overlap within one
+                    // group. The barriers above order earlier accesses to both
+                    // backings before this copy.
+                    unsafe {
+                        copy(
+                            &mut self.gpu,
+                            cmd,
+                            buffers[s.group],
+                            s.offset,
+                            buffers[t.group],
+                            t.offset,
+                            s.len,
+                        )
+                    };
                 }
                 Operation::Draw {
                     vertices,
@@ -217,7 +233,10 @@ impl Vulkan {
                 } => {
                     let (v, t) = (plan.slices[vertices], plan.slices[target]);
                     let args = if let Some(a) = arguments {
-                        Some(self.guard(plan, &buffers, a, cmd, (true, 3), &mut guards)?)
+                        // SAFETY: `cmd` came from `begin` and records outside
+                        // rendering; `buffers` holds this plan's local buffers,
+                        // and the barriers above order writes to the arguments.
+                        Some(unsafe { self.guard(plan, &buffers, a, cmd, (true, 3), &mut guards) }?)
                     } else {
                         None
                     };
@@ -239,20 +258,25 @@ impl Vulkan {
                 }
                 Operation::DispatchIndirect { words, arguments } => {
                     let s = plan.slices[words];
-                    let args = self.guard(
-                        plan,
-                        &buffers,
-                        arguments,
-                        cmd,
-                        (false, s.len.div_ceil(256) as u32),
-                        &mut guards,
-                    )?;
+                    // SAFETY: as for the guard of an indirect draw.
+                    let args = unsafe {
+                        self.guard(
+                            plan,
+                            &buffers,
+                            arguments,
+                            cmd,
+                            (false, s.len.div_ceil(256) as u32),
+                            &mut guards,
+                        )
+                    }?;
                     // SAFETY: as for `Word`. `guard` returned the INDIRECT_BUFFER
                     // checked for this slice, and made it visible to indirect reads.
                     unsafe { self.words(cmd, buffers[s.group], s, (0, 0), Some(args)) }?;
                 }
             }
-            end(&mut self.gpu, cmd)?;
+            // SAFETY: `cmd` came from `begin`. Every helper above that renders
+            // also ends rendering, and no queries are used.
+            unsafe { end(&mut self.gpu, cmd) }?;
             commands.push(cmd);
         }
         let cmd = self.gpu.begin()?;
@@ -269,7 +293,11 @@ impl Vulkan {
             )
         };
         for (&source, &target) in buffers.iter().zip(&readbacks) {
-            copy(&mut self.gpu, cmd, source, 0, target, 0, source.size);
+            // SAFETY: `cmd` came from `begin` and records outside rendering. The
+            // local buffer (TRANSFER_SRC) and its new readback (TRANSFER_DST)
+            // are distinct buffers of `source.size` nonzero bytes. The barrier
+            // above orders every earlier access before these transfer reads.
+            unsafe { copy(&mut self.gpu, cmd, source, 0, target, 0, source.size) };
         }
         // SAFETY: every readback was written by a transfer or the guard's copy.
         unsafe {
@@ -279,7 +307,8 @@ impl Vulkan {
                 (Stage::HOST, Flags::HOST_READ),
             )
         };
-        end(&mut self.gpu, cmd)?;
+        // SAFETY: as for the other commands; nothing here renders.
+        unsafe { end(&mut self.gpu, cmd) }?;
         commands.push(cmd);
         self.check()?;
         Ok(Batch {
@@ -289,7 +318,19 @@ impl Vulkan {
             guards,
         })
     }
-    fn guard(
+    /// Records `guard.comp`, which checks the indirect arguments in slice
+    /// `binding` and writes them, or zero work, to a new buffer that it returns.
+    /// `mode` is (draw, limit): a draw is checked against the three fetched
+    /// vertices, a dispatch against `limit` groups. The five result words are
+    /// also copied to a readback added to `guards`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `cmd` came from `self.gpu.begin()` and is
+    /// recording outside rendering, that `buffers` holds this plan's local
+    /// buffers, and that earlier writes to the argument slice are synchronized
+    /// with compute storage reads.
+    unsafe fn guard(
         &mut self,
         plan: &Plan,
         buffers: &[Buffer],
@@ -312,13 +353,13 @@ impl Vulkan {
                     .buffer(20, Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
             )
         };
-        // SAFETY: `cmd` came from `begin` and records outside rendering.
+        // SAFETY: `cmd` records outside rendering, by the precondition.
         // `self.guard` has two bindings and 12 push bytes, matching two buffers
         // and three words. Both are STORAGE_BUFFERs of `self.gpu`, of at most
         // 8 MiB. Admission checked that the argument slice holds 12 or 16 bytes
         // from `offset`, and the shader reads only those words and writes the
-        // five words of `checked`, with one group. Barriers above order earlier
-        // writes to the arguments; `checked` is new.
+        // five words of `checked`, with one group. The precondition orders
+        // earlier writes to the arguments; `checked` is new.
         unsafe {
             record_dispatch(
                 &mut self.gpu,
@@ -342,7 +383,11 @@ impl Vulkan {
                 ),
             )
         };
-        copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20);
+        // SAFETY: `cmd` is recording outside rendering, by the precondition.
+        // `checked` (TRANSFER_SRC) and `readback` (TRANSFER_DST) are distinct
+        // new 20-byte buffers. The barrier above orders the guard's writes
+        // before this transfer read.
+        unsafe { copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20) };
         guards.push(readback);
         Ok(checked)
     }
@@ -481,13 +526,36 @@ fn scope(access: Access) -> (Stage, Flags) {
         ),
     }
 }
-fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
-    // SAFETY: this module only calls end on its own recording commands outside
-    // rendering, with exclusive access to their owned pool.
+/// Ends recording of `commands`.
+///
+/// # Safety
+///
+/// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
+/// is recording outside rendering, with no active query.
+unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
+    // SAFETY: `vkEndCommandBuffer` needs a command buffer in the recording state,
+    // outside rendering and queries, and exclusive access to its pool. The
+    // preconditions give the first two, and `&mut Gpu` the last, as `begin`
+    // allocates from a pool private to `gpu`.
     unsafe { gpu.device().end_command_buffer(commands) }.map_err(crate::Error::from)?;
     Ok(())
 }
-fn copy(
+/// Records a copy of `len` bytes from `source` to `target`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `cmd` came from [`Gpu::begin`] on `gpu` and is recording outside
+///   rendering;
+/// - `source` and `target` came from [`Gpu::buffer`] on `gpu`, with
+///   `TRANSFER_SRC` and `TRANSFER_DST` usage respectively;
+/// - `len` is not zero, and `source_offset..source_offset + len` and
+///   `target_offset..target_offset + len` lie inside the respective buffer
+///   and do not overlap if both are the same buffer;
+/// - earlier commands that access these ranges are synchronized with transfer
+///   reads of the source and transfer writes of the target, unless the
+///   commands are never submitted.
+unsafe fn copy(
     gpu: &mut Gpu,
     cmd: vk::CommandBuffer,
     source: Buffer,
@@ -500,9 +568,13 @@ fn copy(
         .src_offset(source_offset as u64)
         .dst_offset(target_offset as u64)
         .size(len as u64)];
-    // SAFETY: callers provide owned buffers with transfer usages and validated
-    // aligned, non-overlapping extents; command is recording outside rendering.
-    // Admission/recording supplies producer and consumer dependencies.
+    // SAFETY: `vkCmdCopyBuffer` needs a recording command buffer outside
+    // rendering whose family supports transfers, exclusive access to its pool,
+    // live bound buffers with transfer source and destination usage, and
+    // non-empty, in-bounds, non-overlapping regions. The preconditions give all
+    // of these except exclusive access, which `&mut Gpu` gives; `begin` says
+    // the family supports transfers. The synchronization precondition prevents
+    // a data hazard. `regions` outlives the call.
     unsafe {
         gpu.device()
             .cmd_copy_buffer(cmd, source.handle, target.handle, &regions)
