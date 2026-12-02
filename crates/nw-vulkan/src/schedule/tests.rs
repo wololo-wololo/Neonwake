@@ -271,6 +271,64 @@ fn hazards_retain_all_reader_scopes_and_alias_backing_identity() {
     assert!(deps[1].iter().all(|d| d.after == Access::ComputeReadWrite));
 }
 #[test]
+fn reads_in_separate_operations_all_precede_the_next_write() {
+    let slices = [
+        Slice {
+            group: 0,
+            offset: 0,
+            len: 24,
+            write: true,
+        },
+        Slice {
+            group: 1,
+            offset: 0,
+            len: 16384,
+            write: true,
+        },
+        Slice {
+            group: 2,
+            offset: 0,
+            len: 24,
+            write: true,
+        },
+    ];
+    // Two different readers of group 0, each in its own operation, then a writer.
+    let ops = [
+        Operation::Draw {
+            vertices: 0,
+            target: 1,
+            arguments: None,
+        },
+        Operation::Copy {
+            source: 0,
+            target: 2,
+        },
+        Operation::Fill {
+            target: 0,
+            value: 0,
+        },
+    ];
+    let deps = dependencies(&slices, &ops, 3).unwrap();
+    let group0 = |i: usize| -> Vec<_> {
+        deps[i]
+            .iter()
+            .filter(|d| d.group == 0)
+            .map(|d| (d.before, d.after))
+            .collect()
+    };
+    // Reads after the initial upload, but no read-after-read edge.
+    assert_eq!(group0(0), [(Access::CopyWrite, Access::VertexRead)]);
+    assert_eq!(group0(1), [(Access::CopyWrite, Access::CopyRead)]);
+    assert_eq!(
+        group0(2),
+        [
+            (Access::CopyWrite, Access::FillWrite),
+            (Access::VertexRead, Access::FillWrite),
+            (Access::CopyRead, Access::FillWrite),
+        ]
+    );
+}
+#[test]
 fn atom_ranges_cover_only_owned_atoms_and_allocation_tail() {
     assert_eq!(atom_range(65, 2, 256, 64), Ok((64, 64)));
     assert_eq!(atom_range(192, 13, 205, 64), Ok((192, 13)));
