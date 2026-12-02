@@ -571,6 +571,184 @@ impl IoTest {
     }
 }
 
+/// Integer programs in the [`IoTest`] layout, each with an input and its
+/// expected output computed here without the compiler. Shared by the
+/// interpreter, SPIR-V and device tests. Added for Neonwake on 2026-12-02.
+pub mod int_programs {
+    use super::asm::*;
+
+    /// Lanes, input words and output words of every program.
+    pub const LANES: usize = 32;
+
+    pub struct IntProgram {
+        pub name: &'static str,
+        pub code: Vec<u32>,
+        pub input: Vec<u32>,
+        pub expected: Vec<u32>,
+    }
+
+    /// v1 = tid * 4 (byte offset); v2 = input[tid] (s[0:3], idxen).
+    pub fn prologue() -> Vec<u32> {
+        let mut c = vec![vop2(0x1A, 1, inline_u32(2), 0)]; // v_lshlrev_b32 v1, 2, v0
+        c.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            2,
+            0,
+            0,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        c
+    }
+
+    /// Store v`reg` to output[tid] (s[4:7], idxen).
+    pub fn store(reg: u32) -> Vec<u32> {
+        mubuf(
+            OP_BUFFER_STORE_DWORD,
+            reg,
+            0,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        )
+    }
+
+    fn finish(mut code: Vec<u32>, reg: u32) -> Vec<u32> {
+        code.extend(store(reg));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// v3 = v2 > 16 ? 2 : 1, with s_and_saveexec / s_xor / execz branches.
+    pub fn if_else() -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(2)));
+        code.push(sop2(0x13, EXEC_LO, 10, EXEC_LO)); // s_xor_b64 exec, s[10:11], exec
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(1)));
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
+        IntProgram {
+            name: "if-else",
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// [`if_else`] with the store inside each arm, under a partial EXEC, so
+    /// each arm's store must keep the other arm's lanes unchanged.
+    pub fn store_in_arms() -> IntProgram {
+        let mut code = prologue();
+        code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
+        code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
+        let store_len = store(3).len() as i32;
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1 + store_len));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(2)));
+        code.extend(store(3));
+        code.push(sop2(0x13, EXEC_LO, 10, EXEC_LO)); // s_xor_b64 exec, s[10:11], exec
+        code.push(branch(SOPP_CBRANCH_EXECZ, 1 + store_len));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(1)));
+        code.extend(store(3));
+        code.push(sop2(0x11, EXEC_LO, EXEC_LO, 10)); // s_or_b64 exec, exec, s[10:11]
+        code.push(S_ENDPGM);
+        let input: Vec<u32> = (0..LANES as u32).collect();
+        let expected = input.iter().map(|&x| if x > 16 { 2 } else { 1 }).collect();
+        IntProgram {
+            name: "store-in-arms",
+            code,
+            input,
+            expected,
+        }
+    }
+
+    /// A wave-uniform SCC branch whose taken arm stores and sets s18, merged
+    /// with the other arm's s18: v3 = v2 + (input[5] < 50 ? 7 : 9), stored
+    /// over the arm's store.
+    pub fn uniform_branch() -> IntProgram {
+        let mut code = prologue();
+        code.extend(vop3(0x360, 17, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s17, v2, 5
+        code.push(sopc(0x0A, 17, inline_u32(50))); // s_cmp_lt_u32 s17, 50
+        let arm = 1 + store(2).len() as i32 + 1;
+        code.push(branch(SOPP_CBRANCH_SCC0, arm));
+        code.push(s_mov_b32(18, inline_u32(7)));
+        code.extend(store(2));
+        code.push(branch(SOPP_BRANCH, 1));
+        code.push(s_mov_b32(18, inline_u32(9)));
+        code.push(vop2(0x25, 3, 18, 2)); // v_add_nc_u32 v3, s18, v2
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let add = if input[5] < 50 { 7 } else { 9 };
+        let expected = input.iter().map(|&x| x + add).collect();
+        IntProgram {
+            name: "uniform-branch",
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
+    /// Counts v3 up to v2 in a loop whose lanes leave at different times.
+    pub fn divergent_loop() -> IntProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(sop1(0x04, 12, EXEC_LO)); // s_mov_b64 s[12:13], exec
+        let start = code.len();
+        code.push(vopc(0xD1, vgpr(3), 2)); // v_cmpx_lt_u32 v3, v2
+        code.push(branch(SOPP_CBRANCH_EXECZ, 2));
+        code.push(vop2(0x25, 3, inline_u32(1), 3)); // v_add_nc_u32 v3, 1, v3
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_BRANCH, delta));
+        code.push(sop1(0x04, EXEC_LO, 12)); // s_mov_b64 exec, s[12:13]
+        let input: Vec<u32> = (0..LANES as u32).map(|i| (i * 7) % 13).collect();
+        IntProgram {
+            name: "divergent-loop",
+            code: finish(code, 3),
+            expected: input.clone(),
+            input,
+        }
+    }
+
+    /// v3 = popcount(lanes with odd input) + readlane(v2, 5).
+    pub fn lane_mask() -> IntProgram {
+        let mut code = prologue();
+        code.push(vop2(0x1B, 4, inline_u32(1), 2)); // v_and_b32 v4, 1, v2
+        code.extend(vop3(0xC5, 20, inline_u32(0), vgpr(4), 0)); // v_cmp_ne_u32 s[20:21], 0, v4
+        code.push(sop1(0x10, 16, 20)); // s_bcnt1_i32_b64 s16, s[20:21]
+        code.extend(vop3(0x360, 17, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s17, v2, 5
+        code.push(sop2(0x00, 16, 16, 17)); // s_add_u32 s16, s16, s17
+        code.push(vop1(OP_V_MOV_B32, 3, 16));
+        let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
+        let odd = input.iter().filter(|&&x| x & 1 == 1).count() as u32;
+        IntProgram {
+            name: "lane-mask",
+            code: finish(code, 3),
+            expected: vec![odd + input[5]; LANES],
+            input,
+        }
+    }
+
+    pub fn all() -> Vec<IntProgram> {
+        vec![
+            if_else(),
+            store_in_arms(),
+            uniform_branch(),
+            divergent_loop(),
+            lane_mask(),
+        ]
+    }
+}
+
 /// Guest programs and input rows that reach the edges of the f32 / f16
 /// special-value handling (shared by the interpreter and device tests of
 /// the equivalent rewrites).

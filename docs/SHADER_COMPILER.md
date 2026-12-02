@@ -24,7 +24,7 @@ remaining subsystem candidates. It also covers
 Paths above are relative to `crates/nw-shader`. Most of the
 pure library is kept because analyses, lowering and resource planning share
 internal models. Unused modules and passes were removed.
-SPIR-V emission is a different upstream subsystem and is not included here.
+SPIR-V lowering is Neonwake's own; see [below](#spir-v-lowering).
 
 ## Canonical memory boundary
 
@@ -107,6 +107,83 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+## SPIR-V lowering
+
+`spirv::emit_compute(function, plan, local_size)` (`src/spirv/`) lowers verified
+compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
+the SPIR-V specification. Neither the upstream `ps5gpu` emitter nor `rspirv` is used,
+so it adds no dependency and no imported code.
+
+**Supported:** integer and boolean arithmetic, comparisons, selects, phis, vectors
+and register windows (`Pick`); lane masks, lane reads, shuffles and the lane id;
+user data; compute system values; and raw buffer loads and stores of 1 to 4 dwords.
+Everything else returns `Error::Unsupported` and is never lowered approximately.
+This includes floats (float controls are not validated on a device yet), sub-dword
+and formatted buffer accesses, scalar loads, LDS, images, atomics and barriers.
+Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
+only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
+
+**Waves.** Each invocation runs one guest lane, so the host subgroup must be the
+guest wave. The pipeline requires a subgroup size equal to the wave size
+(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
+and subgroup numbers with the local invocation index. Host waves that don't match
+the guest layout set a status bit, as does a lane read from a lane the host didn't
+launch (a partial wave).
+
+**Resources.** Set 0 holds storage buffers of 32-bit words:
+
+| Binding | Contents |
+| --- | --- |
+| 0 | Status word, then the user-data words, then the base (low, high) the host bound for each buffer |
+| 1 + i | Plan buffer `i`, word `k` being bytes `4k..4k+4` after its V# base |
+
+Each buffer access uses the dense binding that the resource plan gives its pc;
+anything else returns `Error::Unplanned`. Range checks use the descriptor the
+program computes at run time, with the same rules as `interp::buffer`: the four
+OOB_SELECT modes, swizzling, ADD_TID and the dropped low bits of dword accesses.
+The shader also checks that the bound base equals the V# base, and that each
+in-range access is inside the bound buffer. Instead of skipping such an access, it
+sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
+program, and its results must not be used.
+
+**Limits.**
+
+- Within one instruction, SPIR-V doesn't define the order of different lanes'
+  stores to the same dword, while the interpreter stores in lane order.
+- Buffers are declared `Aliased` but not `Coherent`. Communication between
+  invocations through buffers during one dispatch is not claimed.
+- A loop header that holds a store and ends in a conditional branch is rejected
+  with `Error::Unstructured`.
+- Only the check harness in `nw-vulkan` (`guest::run_compute`) runs modules. It
+  copies buffers from host vectors. Binding canonical guest memory through the
+  scheduler is later work.
+
+**Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
+constant number of instructions per buffer dword, lane read and return. A register
+window costs O(w) selects for w registers. In a release build, chains of 1,000,
+2,000, 4,000 and 8,000 instructions emitted 6,487, 11,487, 21,487 and 41,487 words
+in 0.15, 0.26, 0.45 and 1.0 ms. `module_size_grows_linearly_with_the_program`
+checks the word counts.
+
+**Tests.** `tests/spirv.rs` checks module structure, rejections and growth. Its
+ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
+`nw-vulkan/tests/guest.rs` has these ignored GPU tests:
+
+- Five integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
+  with expected values computed without the compiler.
+- A buffer-mode matrix: eight V# variants, each on the load and the store side,
+  compared word for word with the interpreter.
+- Negative runs that must set each status bit.
+
+```powershell
+cargo test -p nw-shader --locked --test spirv -- --include-ignored
+cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-threads=1
+```
+
+A device that can't require the wave size for compute reports
+`Error::UnsupportedWave`, and the test prints an explicit skip. `neonwake
+vulkan-info` reports each device's `required_size_stage_bits`.
+
 ## Tests and limits
 
 `tests/canonical_memory.rs` tests alias invalidation, immutable captured bytes,
@@ -123,12 +200,12 @@ optimization. The imported MODE-register tests were removed, and need to be rewr
 `tests/limits.rs` tests the limits above. Optimized and unoptimized results are compared, and selected tests
 also compare independent expected values or a direct control-flow oracle.
 
-No device objects, SPIR-V, Vulkan dispatch, texture upload, runtime RT structures,
-console equivalence or target-title performance are established.
+Texture upload, runtime RT structures, console equivalence and target-title
+performance are not established. Guest compute runs on a device only through the
+check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next integration: adapt `ps5gpu`'s SPIR-V emission against Neonwake's binding,
-publication and capability contracts, run `spirv-val`, then compare device readback
-with independent synthetic expectations. Validate float controls and wave behavior
-on each supported device profile before claiming fidelity.
+Next: LDS, scalar buffer loads, float operations with float controls validated on
+each supported device profile, a guest vertex and fragment pair, and binding guest
+memory through the scheduler.

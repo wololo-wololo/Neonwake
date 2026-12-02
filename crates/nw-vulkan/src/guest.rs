@@ -1,0 +1,258 @@
+//! Runs lowered guest compute modules on one device, under validation.
+//!
+//! This is a check harness for NW-20, not the runtime executor: buffers are
+//! uploaded from and read back to host vectors rather than bound from canonical
+//! guest memory through the scheduler.
+
+use ash::vk;
+use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
+
+use crate::check::{HOST_READ, SHADER_WRITE, compute_pipeline, record_dispatch, same_device};
+use crate::gpu::{Buffer, Features, Gpu};
+use crate::{Context, Error, Profile, profiles};
+
+/// One guest buffer binding: the V# base the host bound it at, and its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestBuffer {
+    pub base: u64,
+    pub words: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub struct GuestRun {
+    pub profile: Profile,
+    /// [`nw_shader::spirv::status`] bits. The buffers are guest results only
+    /// when this is zero.
+    pub status: u32,
+    /// Each binding's words after the dispatch.
+    pub buffers: Vec<Vec<u32>>,
+    /// Validation messages. A run with any is not a pass.
+    pub messages: Vec<String>,
+}
+
+impl GuestRun {
+    pub fn passed(&self) -> bool {
+        self.status == 0 && self.messages.is_empty()
+    }
+}
+
+/// Largest storage buffer every device can bind (`maxStorageBufferRange`).
+const MAX_BUFFER_BYTES: usize = 1 << 27;
+
+/// Runs `module` as `groups` workgroups on the device at `index` in
+/// [`crate::discover`] order. `user_data` must hold the module's user-data
+/// words, and `buffers` one entry per buffer binding.
+///
+/// Returns [`Error::UnsupportedWave`] when the device cannot run the guest wave
+/// as the module requires. That is an explicit skip, never a pass.
+///
+/// O(w) time and memory for w buffer words, plus one dispatch.
+pub fn run_compute(
+    index: usize,
+    module: &Module,
+    user_data: &[u32],
+    buffers: &[GuestBuffer],
+    groups: u32,
+) -> Result<GuestRun, Error> {
+    let interface = &module.interface;
+    let control = control_words(interface, user_data, buffers)?;
+    if !(1..=65535).contains(&groups) {
+        return Err(Error::GuestInterface);
+    }
+    let expected = profiles(true)?;
+    let context = Context::new(true, false)?;
+    let devices = context.devices()?;
+    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
+    let messages = context.messages();
+    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
+    // invariant of `devices`.
+    let profile = unsafe { context.profile(physical) };
+    same_device(&expected, index, devices.len(), &profile)?;
+    // SAFETY: as above.
+    let family = unsafe { context.graphics_compute_family(physical) };
+    let family = match family {
+        Some(family) if profile.is_supported() => family,
+        _ => return Err(Error::UnsupportedDevice),
+    };
+    // SAFETY: as above.
+    let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+    check_support(&profile, &limits, interface)?;
+    let features = Features {
+        subgroup_size_control: true,
+        shader_int64: interface.int64,
+    };
+    // SAFETY: `physical` came from `context`, and a supported profile means
+    // Vulkan 1.3 with the features `Gpu::new` always enables. `family` is a
+    // graphics and compute family of it. `check_support` found the optional
+    // features supported. No extensions are requested.
+    let mut gpu = unsafe { Gpu::new(context, physical, family, &[], features) }?;
+    // SAFETY: `run` needs a module this device supports, which `check_support`
+    // established, and control and buffer words that match its interface,
+    // which `control_words` checked.
+    let words = unsafe { run(&mut gpu, module, &control, buffers, groups) }?;
+    let mut words = words.into_iter();
+    let status = words
+        .next()
+        .map_or(0, |control| control[Interface::STATUS_WORD as usize]);
+    drop(gpu);
+    Ok(GuestRun {
+        profile,
+        status,
+        buffers: words.collect(),
+        messages: messages.take(),
+    })
+}
+
+/// The control binding's words: status, user data, then each bound base.
+fn control_words(
+    interface: &Interface,
+    user_data: &[u32],
+    buffers: &[GuestBuffer],
+) -> Result<Vec<u32>, Error> {
+    let user = interface.user_data_words as usize;
+    let sizes_ok = buffers
+        .iter()
+        .all(|b| !b.words.is_empty() && b.words.len() * 4 <= MAX_BUFFER_BYTES);
+    if user_data.len() < user || buffers.len() != interface.buffers as usize || !sizes_ok {
+        return Err(Error::GuestInterface);
+    }
+    let mut words = vec![0];
+    words.extend_from_slice(&user_data[..user]);
+    for buffer in buffers {
+        words.extend([buffer.base as u32, (buffer.base >> 32) as u32]);
+    }
+    debug_assert_eq!(words.len(), interface.control_words() as usize);
+    Ok(words)
+}
+
+/// Fails with [`Error::UnsupportedWave`] unless the device can require the
+/// module's wave size for compute and has every subgroup operation and
+/// feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
+/// the workgroup and bindings.
+fn check_support(
+    profile: &Profile,
+    limits: &vk::PhysicalDeviceLimits,
+    interface: &Interface,
+) -> Result<(), Error> {
+    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
+    let feature = |name| details.features.iter().any(|&(n, on)| n == name && on);
+    let compute = vk::ShaderStageFlags::COMPUTE.as_raw();
+    let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
+    if interface.shuffle {
+        operations |= vk::SubgroupFeatureFlags::SHUFFLE;
+    }
+    let wave = interface.wave_size;
+    let wave_ok = feature("subgroupSizeControl")
+        && (details.min_subgroup_size..=details.max_subgroup_size).contains(&wave)
+        && details.required_subgroup_stages & compute != 0
+        && details.subgroup_stages & compute != 0
+        && details.subgroup_operations & operations.as_raw() == operations.as_raw()
+        && (!interface.int64 || feature("shaderInt64"));
+    if !wave_ok {
+        return Err(Error::UnsupportedWave);
+    }
+    let [x, y, z] = interface.local_size;
+    let invocations = x * y * z;
+    let fits = invocations <= limits.max_compute_work_group_invocations
+        && [x, y, z]
+            .iter()
+            .zip(limits.max_compute_work_group_size)
+            .all(|(&d, max)| d <= max)
+        && FIRST_BUFFER_BINDING + interface.buffers
+            <= limits.max_per_stage_descriptor_storage_buffers;
+    if !fits {
+        return Err(Error::UnsupportedDevice);
+    }
+    Ok(())
+}
+
+/// Uploads the bindings, dispatches and reads every binding back.
+///
+/// # Safety
+///
+/// The caller must ensure that `gpu`'s device supports `module`, with the
+/// features its interface needs enabled and its workgroup and bindings within
+/// limits, that `control` has the interface's control words, that `buffers`
+/// has one entry of at most `2^27` bytes per buffer binding, that `groups` is
+/// between 1 and 65535, and that nothing has been submitted on `gpu`.
+unsafe fn run(
+    gpu: &mut Gpu,
+    module: &Module,
+    control: &[u32],
+    buffers: &[GuestBuffer],
+    groups: u32,
+) -> Result<Vec<Vec<u32>>, Error> {
+    let contents: Vec<&[u32]> = std::iter::once(control)
+        .chain(buffers.iter().map(|b| b.words.as_slice()))
+        .collect();
+    let mut bound: Vec<Buffer> = Vec::with_capacity(contents.len());
+    for words in &contents {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // SAFETY: `bytes` is not empty, because the control binding has the
+        // status word and `control_words` rejects empty buffers. The usage is
+        // one storage flag.
+        let buffer = unsafe {
+            gpu.buffer(
+                bytes.len(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+            )
+        }?;
+        // SAFETY: `buffer` is new, unmapped and host-visible, with
+        // `bytes.len()` bytes, and nothing has been submitted.
+        unsafe { gpu.upload(buffer, &bytes) }?;
+        bound.push(buffer);
+    }
+    let interface = &module.interface;
+    // SAFETY: the precondition gives a module the device supports, with its
+    // bindings and workgroup within limits. The emitter declares exactly
+    // `1 + buffers` storage buffers at set 0 and no push constants, and
+    // `check_support` found the required size allowed for compute.
+    let pipeline = unsafe {
+        compute_pipeline(
+            gpu,
+            &module.bytes(),
+            FIRST_BUFFER_BINDING + interface.buffers,
+            0,
+            Some(interface.wave_size),
+        )
+    }?;
+    let commands = gpu.begin()?;
+    // SAFETY: `commands` is recording outside rendering, by `begin`. The
+    // pipeline came from `gpu` with one binding per buffer and no push
+    // constants. Each buffer is a storage buffer of `gpu` within the range
+    // limit. The module only accesses words below each binding's length: it
+    // checks every buffer index against `OpArrayLength`, and reads control
+    // words below `control_words()`. Submission makes the host writes visible,
+    // so no earlier command needs synchronizing.
+    unsafe { record_dispatch(gpu, commands, pipeline, &bound, &[], None, groups) }?;
+    // SAFETY: `commands` is recording outside rendering. Compute and host stages
+    // with these accesses need no optional feature.
+    unsafe { gpu.barrier(commands, SHADER_WRITE, HOST_READ) };
+    // SAFETY: `vkEndCommandBuffer` needs a recording command buffer outside
+    // rendering and queries, and exclusive access to its pool, which `begin`
+    // and `&mut Gpu` give.
+    unsafe { gpu.device().end_command_buffer(commands) }?;
+    if !gpu.context().messages().is_empty() {
+        return Err(Error::Validation);
+    }
+    // SAFETY: `commands` is executable, came from `gpu` and was not submitted.
+    // The barrier above orders the shader's writes before host reads, and
+    // nothing else is pending. `gpu` owns every object used.
+    unsafe { gpu.submit(commands, &[], &[]) }?;
+    bound
+        .into_iter()
+        .map(|buffer| {
+            // SAFETY: each buffer is unmapped and host-visible. The completed
+            // upload initialized it, the dispatch's writes were made available
+            // to the host by the barrier, and nothing is pending.
+            let bytes = unsafe { gpu.download(buffer) }?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect())
+        })
+        .collect()
+}

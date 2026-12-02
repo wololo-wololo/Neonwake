@@ -4,6 +4,7 @@
 
 mod check;
 mod gpu;
+pub mod guest;
 mod messages;
 #[cfg(windows)]
 mod present;
@@ -62,6 +63,12 @@ pub enum Error {
     UnsupportedSurface,
     /// Explicit presentation-fence capability is absent.
     UnsupportedPresentation,
+    /// The device cannot run the guest wave: its compute subgroups cannot be
+    /// required to have the wave's size, or lack an operation or feature the
+    /// module uses.
+    UnsupportedWave,
+    /// Guest inputs do not match the module's interface.
+    GuestInterface,
     Vulkan(vk::Result),
 }
 
@@ -95,6 +102,9 @@ pub struct Details {
     /// Raw `VkShaderStageFlags` and `VkSubgroupFeatureFlags` bits.
     pub subgroup_stages: u32,
     pub subgroup_operations: u32,
+    /// Raw `VkShaderStageFlags` bits of the stages that can require a subgroup
+    /// size.
+    pub required_subgroup_stages: u32,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared_memory: u32,
     pub min_storage_buffer_alignment: u64,
@@ -408,6 +418,7 @@ impl Context {
             max_subgroup_size: properties13.max_subgroup_size,
             subgroup_stages: properties11.subgroup_supported_stages.as_raw(),
             subgroup_operations: properties11.subgroup_supported_operations.as_raw(),
+            required_subgroup_stages: properties13.required_subgroup_size_stages.as_raw(),
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_compute_shared_memory: limits.max_compute_shared_memory_size,
             min_storage_buffer_alignment: limits.min_storage_buffer_offset_alignment,
@@ -465,6 +476,7 @@ mod tests {
                 max_subgroup_size: 0,
                 subgroup_stages: 0,
                 subgroup_operations: 0,
+                required_subgroup_stages: 0,
                 max_storage_buffer_range: 0,
                 max_compute_shared_memory: 0,
                 min_storage_buffer_alignment: 0,

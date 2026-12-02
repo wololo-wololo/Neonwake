@@ -4,7 +4,7 @@ use crate::schedule::{Access, Driver, Error, Operation, Plan, Slice, SubmitError
 use crate::{
     Context,
     check::{ComputePipeline, compute_pipeline, record_dispatch, triangle_pipeline},
-    gpu::{Buffer, Gpu},
+    gpu::{Buffer, Features, Gpu},
     messages::Messages,
 };
 use ash::vk;
@@ -74,7 +74,7 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: profile checks every enabled feature; family supports graphics
         // and compute and belongs to the physical device from this context.
-        let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
+        let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
         // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
@@ -88,13 +88,21 @@ impl Vulkan {
                     include_bytes!("../shaders/schedule.comp.spv"),
                     1,
                     16,
+                    None,
                 )?,
-                compute_pipeline(&mut gpu, include_bytes!("../shaders/guard.comp.spv"), 2, 12)?,
+                compute_pipeline(
+                    &mut gpu,
+                    include_bytes!("../shaders/guard.comp.spv"),
+                    2,
+                    12,
+                    None,
+                )?,
                 compute_pipeline(
                     &mut gpu,
                     include_bytes!("../shaders/residency.comp.spv"),
                     4,
                     24,
+                    None,
                 )?,
             )
         };

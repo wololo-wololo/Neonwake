@@ -66,12 +66,13 @@ fn details_json(details: &Details) -> String {
         format!(r#"{{"name":{},"optimal_tiling_bits":{bits}}}"#, quote(name))
     });
     let subgroup = format!(
-        r#"{{"size":{},"min_size":{},"max_size":{},"stage_bits":{},"operation_bits":{}}}"#,
+        r#"{{"size":{},"min_size":{},"max_size":{},"stage_bits":{},"operation_bits":{},"required_size_stage_bits":{}}}"#,
         details.subgroup_size,
         details.min_subgroup_size,
         details.max_subgroup_size,
         details.subgroup_stages,
-        details.subgroup_operations
+        details.subgroup_operations,
+        details.required_subgroup_stages
     );
     let limits = format!(
         r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,

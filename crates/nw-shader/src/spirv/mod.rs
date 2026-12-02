@@ -1,0 +1,1302 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Lowering of verified SSA to SPIR-V 1.6 for Vulkan 1.3 compute.
+//!
+//! Written for Neonwake from the SPIR-V specification; no upstream emitter is
+//! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
+//! be the guest wave (see [`Interface`]). The supported subset is integer and
+//! boolean arithmetic, lane masks, lane reads, user data, compute system values
+//! and raw dword buffer loads and stores. Anything else is rejected with
+//! [`Error::Unsupported`]; floats are rejected until float controls are
+//! validated on a device.
+//!
+//! # Resources
+//!
+//! Descriptor set 0 holds storage buffers of 32-bit words:
+//!
+//! * binding [`CONTROL_BINDING`]: word 0 is the status word the shader ORs
+//!   [`status`] bits into, then the user-data words, then the guest base
+//!   address (low, high) the host bound for each buffer binding.
+//! * binding [`FIRST_BUFFER_BINDING`] + `i`: plan buffer `i`
+//!   ([`ShaderResourceInfo::buffers`](crate::resources::ShaderResourceInfo)),
+//!   word `k` being guest bytes `4k..4k + 4` after the V# base.
+//!
+//! Range checks use the descriptor the program computes, exactly as the
+//! interpreter's `buffer_in_bounds` does. The host binding only has to cover
+//! the bytes the descriptor allows. An active access that the bound buffer
+//! cannot serve sets a status bit instead of being dropped, so a run whose
+//! status is not zero has not executed the guest program.
+
+mod words;
+
+use crate::hash::{HashMap, HashSet};
+use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
+use crate::ssa::{
+    Access, BufferAttr, BufferData, Function, ICmp, Merge, Op, Scalar, Stage, SystemValue,
+    Terminator, Type, Value,
+};
+use std::collections::BTreeSet;
+use words::{builtin, capability, decoration, glsl, inst, op, storage};
+
+pub const CONTROL_BINDING: u32 = 0;
+pub const FIRST_BUFFER_BINDING: u32 = 1;
+/// Largest workgroup a guest compute dispatch can have.
+pub const MAX_WORKGROUP_INVOCATIONS: u32 = 1024;
+
+/// Bits of the status word. Each means the guest program did not run as
+/// written, so the dispatch's results must not be used.
+pub mod status {
+    /// An in-range buffer access reached past the bound host buffer.
+    pub const BINDING_RANGE: u32 = 1;
+    /// The host subgroup is not the guest wave: its size, or its invocations'
+    /// lane and wave numbers, differ from the guest layout.
+    pub const WAVE_LAYOUT: u32 = 2;
+    /// A lane read named a lane the host did not launch (a partial wave).
+    pub const ABSENT_LANE: u32 = 4;
+    /// A buffer access's V# base differs from the base the host bound.
+    pub const BINDING_BASE: u32 = 8;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Only compute programs are lowered.
+    Stage(Stage),
+    WaveSize(u32),
+    /// A workgroup dimension is zero or the workgroup is too large.
+    LocalSize,
+    /// An operation outside the supported subset; `value` is its SSA number.
+    Unsupported {
+        value: u32,
+        op: String,
+    },
+    UnsupportedType(Type),
+    /// A buffer access the resource plan did not give a dense buffer binding.
+    Unplanned {
+        pc: u32,
+    },
+    /// A block without a terminator, or a loop header that would need a guarded
+    /// access before a conditional branch.
+    Unstructured {
+        block: u32,
+    },
+    /// An instruction or the module exceeds SPIR-V's encoding limits.
+    TooLarge,
+}
+
+/// What the host must provide to run a module. The pipeline must request a
+/// subgroup size of `wave_size` (`VK_EXT_subgroup_size_control`, core in 1.3)
+/// and dispatch workgroups of `local_size`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub wave_size: u32,
+    pub local_size: [u32; 3],
+    pub user_data_words: u32,
+    /// Plan buffers, bound at `FIRST_BUFFER_BINDING..FIRST_BUFFER_BINDING + buffers`.
+    pub buffers: u32,
+    /// The module uses 64-bit integers (`shaderInt64`).
+    pub int64: bool,
+    /// The module uses 16-bit integers (`shaderInt16`).
+    pub int16: bool,
+    /// The module uses subgroup shuffles.
+    pub shuffle: bool,
+}
+
+impl Interface {
+    pub const STATUS_WORD: u32 = 0;
+
+    pub fn user_data_word(&self, index: u32) -> u32 {
+        1 + index
+    }
+
+    /// Word of the low half of buffer `binding`'s bound base; the high half
+    /// follows it.
+    pub fn buffer_base_word(&self, buffer: u32) -> u32 {
+        1 + self.user_data_words + 2 * buffer
+    }
+
+    pub fn control_words(&self) -> u32 {
+        1 + self.user_data_words + 2 * self.buffers
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub words: Vec<u32>,
+    pub interface: Interface,
+}
+
+impl Module {
+    pub fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// Lowers `function`, whose buffer accesses `plan` resolved, to a compute
+/// module with workgroups of `local_size`.
+///
+/// O(v + b) time and memory for v values and b blocks, plus a constant number
+/// of instructions per buffer access dword, lane read and return.
+pub fn emit_compute(
+    function: &Function,
+    plan: &ShaderResourcePlan,
+    local_size: [u32; 3],
+) -> Result<Module, Error> {
+    if function.stage != Stage::Compute {
+        return Err(Error::Stage(function.stage));
+    }
+    if !matches!(function.wave_size, 32 | 64) {
+        return Err(Error::WaveSize(function.wave_size));
+    }
+    let invocations = local_size
+        .iter()
+        .try_fold(1u32, |n, &d| (d != 0).then(|| n.checked_mul(d)).flatten());
+    if !invocations.is_some_and(|n| n <= MAX_WORKGROUP_INVOCATIONS) {
+        return Err(Error::LocalSize);
+    }
+    let buffers = plan.info.buffers.len() as u32;
+    let mut bindings = HashMap::default();
+    for usage in plan.resource_uses() {
+        if usage.operand == ResourceOperand::Resource {
+            match usage.binding {
+                ResourceBinding::Buffer(i) => {
+                    bindings.insert(usage.pc, i);
+                }
+                _ => {
+                    bindings.entry(usage.pc).or_insert(u32::MAX);
+                }
+            }
+        }
+    }
+    let mut user_data_words = 0;
+    for &block in &function.order {
+        for &v in &function.block(block).insts {
+            if let Op::UserData(i) = function.op(v) {
+                user_data_words = user_data_words.max(i + 1);
+            }
+        }
+    }
+    let interface = Interface {
+        wave_size: function.wave_size,
+        local_size,
+        user_data_words,
+        buffers,
+        int64: false,
+        int16: false,
+        shuffle: false,
+    };
+    Emitter::new(function, interface, bindings).run()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TypeKey {
+    Void,
+    Data(Type),
+    /// `{T, T}`, the result of the extended arithmetic instructions.
+    Pair(Type),
+    Words,
+    Buffer,
+    Pointer(u32, u32),
+    Function,
+}
+
+/// Builtin input values, loaded once in the entry block.
+struct Builtins {
+    local_id: u32,
+    workgroup_id: u32,
+    global_id: u32,
+    local_index: u32,
+    lane: u32,
+    /// The lanes the host launched in this subgroup, as a `u32x2` mask.
+    present: u32,
+}
+
+struct Emitter<'f> {
+    f: &'f Function,
+    interface: Interface,
+    bindings: HashMap<u32, u32>,
+    next: u32,
+    labels: u32,
+    capabilities: BTreeSet<u32>,
+    decorations: Vec<u32>,
+    globals: Vec<u32>,
+    body: Vec<u32>,
+    types: HashMap<TypeKey, u32>,
+    constants: HashMap<(Type, u64), u32>,
+    emitted: HashSet<Value>,
+    variables: Vec<u32>,
+    glsl: u32,
+    control: u32,
+    buffers: Vec<u32>,
+    status: u32,
+    builtins: Option<Builtins>,
+    current: u32,
+    end_labels: Vec<u32>,
+    /// Word positions of phi parent labels, patched with the predecessor's
+    /// last label once every block is emitted.
+    phi_parents: Vec<(usize, u32)>,
+}
+
+impl<'f> Emitter<'f> {
+    fn new(f: &'f Function, interface: Interface, bindings: HashMap<u32, u32>) -> Self {
+        let values = f.values.len() as u32;
+        Emitter {
+            f,
+            interface,
+            bindings,
+            next: 1 + values + f.blocks.len() as u32,
+            labels: 1 + values,
+            capabilities: BTreeSet::from([capability::SHADER, capability::GROUP_NON_UNIFORM]),
+            decorations: Vec::new(),
+            globals: Vec::new(),
+            body: Vec::new(),
+            types: HashMap::default(),
+            constants: HashMap::default(),
+            emitted: HashSet::default(),
+            variables: Vec::new(),
+            glsl: 0,
+            control: 0,
+            buffers: Vec::new(),
+            status: 0,
+            builtins: None,
+            current: 0,
+            end_labels: vec![0; f.blocks.len()],
+            phi_parents: Vec::new(),
+        }
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    fn label(&self, block: crate::ssa::Block) -> u32 {
+        self.labels + block.0
+    }
+
+    // ---- types and constants ----
+
+    fn type_key(&mut self, key: TypeKey) -> Result<u32, Error> {
+        if let Some(&id) = self.types.get(&key) {
+            return Ok(id);
+        }
+        let operands = match key {
+            TypeKey::Void => vec![],
+            TypeKey::Data(t) => return self.data_type(t),
+            TypeKey::Pair(t) => {
+                let t = self.ty(t)?;
+                vec![t, t]
+            }
+            TypeKey::Words => vec![self.ty(Type::U32)?],
+            TypeKey::Buffer => vec![self.type_key(TypeKey::Words)?],
+            TypeKey::Pointer(class, pointee) => vec![class, pointee],
+            TypeKey::Function => vec![self.type_key(TypeKey::Void)?],
+        };
+        let id = self.fresh();
+        let opcode = match key {
+            TypeKey::Void => op::TYPE_VOID,
+            TypeKey::Pair(_) | TypeKey::Buffer => op::TYPE_STRUCT,
+            TypeKey::Words => op::TYPE_RUNTIME_ARRAY,
+            TypeKey::Pointer(..) => op::TYPE_POINTER,
+            TypeKey::Function => op::TYPE_FUNCTION,
+            TypeKey::Data(_) => unreachable!(),
+        };
+        let mut words = vec![id];
+        words.extend(operands);
+        inst(&mut self.globals, opcode, &words);
+        match key {
+            TypeKey::Words => inst(
+                &mut self.decorations,
+                op::DECORATE,
+                &[id, decoration::ARRAY_STRIDE, 4],
+            ),
+            TypeKey::Buffer => {
+                inst(
+                    &mut self.decorations,
+                    op::DECORATE,
+                    &[id, decoration::BLOCK],
+                );
+                inst(
+                    &mut self.decorations,
+                    op::MEMBER_DECORATE,
+                    &[id, 0, decoration::OFFSET, 0],
+                );
+            }
+            _ => {}
+        }
+        self.types.insert(key, id);
+        Ok(id)
+    }
+
+    fn data_type(&mut self, t: Type) -> Result<u32, Error> {
+        let key = TypeKey::Data(t);
+        if let Some(&id) = self.types.get(&key) {
+            return Ok(id);
+        }
+        let operands = match t {
+            Type::Void => return self.type_key(TypeKey::Void),
+            Type::Scalar(Scalar::Bool) => (op::TYPE_BOOL, vec![]),
+            Type::Scalar(s @ (Scalar::U16 | Scalar::U32 | Scalar::U64)) => {
+                match s {
+                    Scalar::U16 => {
+                        self.capabilities.insert(capability::INT16);
+                        self.interface.int16 = true;
+                    }
+                    Scalar::U64 => {
+                        self.capabilities.insert(capability::INT64);
+                        self.interface.int64 = true;
+                    }
+                    _ => {}
+                }
+                (op::TYPE_INT, vec![s.bits(), 0])
+            }
+            Type::Vector(s, n) if !s.is_float() => {
+                let component = self.ty(Type::Scalar(s))?;
+                (op::TYPE_VECTOR, vec![component, u32::from(n)])
+            }
+            _ => return Err(Error::UnsupportedType(t)),
+        };
+        let id = self.fresh();
+        let mut words = vec![id];
+        words.extend(operands.1);
+        inst(&mut self.globals, operands.0, &words);
+        self.types.insert(key, id);
+        Ok(id)
+    }
+
+    fn ty(&mut self, t: Type) -> Result<u32, Error> {
+        self.data_type(t)
+    }
+
+    fn pointer(&mut self, class: u32, pointee: u32) -> Result<u32, Error> {
+        self.type_key(TypeKey::Pointer(class, pointee))
+    }
+
+    /// A scalar constant made by the emitter itself.
+    fn constant(&mut self, t: Type, bits: u64) -> Result<u32, Error> {
+        if let Some(&id) = self.constants.get(&(t, bits)) {
+            return Ok(id);
+        }
+        let id = self.fresh();
+        self.define_constant(id, t, bits)?;
+        self.constants.insert((t, bits), id);
+        Ok(id)
+    }
+
+    fn u32(&mut self, x: u32) -> Result<u32, Error> {
+        self.constant(Type::U32, u64::from(x))
+    }
+
+    fn define_constant(&mut self, id: u32, t: Type, bits: u64) -> Result<(), Error> {
+        let type_id = self.ty(t)?;
+        match t {
+            Type::Scalar(Scalar::Bool) => {
+                let opcode = if bits != 0 {
+                    op::CONSTANT_TRUE
+                } else {
+                    op::CONSTANT_FALSE
+                };
+                inst(&mut self.globals, opcode, &[type_id, id]);
+            }
+            Type::Scalar(Scalar::U16 | Scalar::U32) => {
+                inst(&mut self.globals, op::CONSTANT, &[type_id, id, bits as u32]);
+            }
+            Type::Scalar(Scalar::U64) => inst(
+                &mut self.globals,
+                op::CONSTANT,
+                &[type_id, id, bits as u32, (bits >> 32) as u32],
+            ),
+            _ => return Err(Error::UnsupportedType(t)),
+        }
+        Ok(())
+    }
+
+    /// The id of an operand, defining it first if it is a constant or undef.
+    fn arg(&mut self, v: Value) -> Result<u32, Error> {
+        let data = self.f.value(v);
+        if let (None, Op::Const(bits)) = (data.block, data.op) {
+            // Shared with the emitter's own constants.
+            return self.constant(data.ty, bits);
+        }
+        if data.block.is_none() && self.emitted.insert(v) {
+            match data.op {
+                Op::Undef => {
+                    let t = self.ty(data.ty)?;
+                    inst(&mut self.globals, op::UNDEF, &[t, 1 + v.0]);
+                }
+                other => {
+                    return Err(Error::Unsupported {
+                        value: v.0,
+                        op: other.name(),
+                    });
+                }
+            }
+        }
+        Ok(1 + v.0)
+    }
+
+    // ---- instruction helpers ----
+
+    fn emit(&mut self, opcode: u16, t: Type, operands: &[u32]) -> Result<u32, Error> {
+        let type_id = self.ty(t)?;
+        let id = self.fresh();
+        self.emit_to(opcode, type_id, id, operands);
+        Ok(id)
+    }
+
+    fn emit_to(&mut self, opcode: u16, type_id: u32, id: u32, operands: &[u32]) {
+        let mut words = Vec::with_capacity(operands.len() + 2);
+        words.push(type_id);
+        words.push(id);
+        words.extend_from_slice(operands);
+        inst(&mut self.body, opcode, &words);
+    }
+
+    fn and(&mut self, a: u32, b: u32) -> Result<u32, Error> {
+        self.emit(op::LOGICAL_AND, Type::BOOL, &[a, b])
+    }
+
+    fn select(&mut self, t: Type, c: u32, a: u32, b: u32) -> Result<u32, Error> {
+        self.emit(op::SELECT, t, &[c, a, b])
+    }
+
+    fn icmp(&mut self, opcode: u16, a: u32, b: u32) -> Result<u32, Error> {
+        self.emit(opcode, Type::BOOL, &[a, b])
+    }
+
+    fn iop(&mut self, opcode: u16, a: u32, b: u32) -> Result<u32, Error> {
+        self.emit(opcode, Type::U32, &[a, b])
+    }
+
+    fn iop_imm(&mut self, opcode: u16, a: u32, b: u32) -> Result<u32, Error> {
+        let b = self.u32(b)?;
+        self.iop(opcode, a, b)
+    }
+
+    /// Bits `offset..offset + count` of the u32 `x`.
+    fn field(&mut self, x: u32, offset: u32, count: u32) -> Result<u32, Error> {
+        let offset = self.u32(offset)?;
+        let count = self.u32(count)?;
+        self.emit(op::BIT_FIELD_U_EXTRACT, Type::U32, &[x, offset, count])
+    }
+
+    fn extract(&mut self, t: Type, composite: u32, index: u32) -> Result<u32, Error> {
+        self.emit(op::COMPOSITE_EXTRACT, t, &[composite, index])
+    }
+
+    /// Starts a new block and makes it current.
+    fn start_block(&mut self, label: u32) {
+        inst(&mut self.body, op::LABEL, &[label]);
+        self.current = label;
+    }
+
+    /// Runs `body` only where `condition` holds, as its own selection
+    /// construct, leaving a new block current.
+    fn guarded(
+        &mut self,
+        condition: u32,
+        body: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let then_label = self.fresh();
+        let merge = self.fresh();
+        inst(
+            &mut self.body,
+            op::SELECTION_MERGE,
+            &[merge, words::CONTROL_NONE],
+        );
+        inst(
+            &mut self.body,
+            op::BRANCH_CONDITIONAL,
+            &[condition, then_label, merge],
+        );
+        self.start_block(then_label);
+        body(self)?;
+        inst(&mut self.body, op::BRANCH, &[merge]);
+        self.start_block(merge);
+        Ok(())
+    }
+
+    /// ORs `bit` into this invocation's status where `condition` holds.
+    fn flag(&mut self, condition: u32, bit: u32) -> Result<(), Error> {
+        let u32_type = self.ty(Type::U32)?;
+        let old = self.fresh();
+        self.emit_to(op::LOAD, u32_type, old, &[self.status]);
+        let bit = self.u32(bit)?;
+        let zero = self.u32(0)?;
+        let add = self.select(Type::U32, condition, bit, zero)?;
+        let new = self.iop(op::BITWISE_OR, old, add)?;
+        inst(&mut self.body, op::STORE, &[self.status, new]);
+        Ok(())
+    }
+
+    /// A pointer to word `index` of the storage buffer `variable`.
+    fn word_pointer(&mut self, variable: u32, index: u32) -> Result<u32, Error> {
+        let u32_type = self.ty(Type::U32)?;
+        let pointer = self.pointer(storage::STORAGE_BUFFER, u32_type)?;
+        let zero = self.u32(0)?;
+        let id = self.fresh();
+        self.emit_to(op::ACCESS_CHAIN, pointer, id, &[variable, zero, index]);
+        Ok(id)
+    }
+
+    fn load_word(&mut self, variable: u32, index: u32) -> Result<u32, Error> {
+        let pointer = self.word_pointer(variable, index)?;
+        let u32_type = self.ty(Type::U32)?;
+        let id = self.fresh();
+        self.emit_to(op::LOAD, u32_type, id, &[pointer]);
+        Ok(id)
+    }
+
+    fn control_word(&mut self, word: u32) -> Result<u32, Error> {
+        let index = self.u32(word)?;
+        self.load_word(self.control, index)
+    }
+
+    /// Whether lane `lane` of a `u32x2` lane mask is set.
+    fn mask_bit(&mut self, mask: u32, lane: u32) -> Result<u32, Error> {
+        let lo = self.extract(Type::U32, mask, 0)?;
+        let hi = self.extract(Type::U32, mask, 1)?;
+        let thirty_two = self.u32(32)?;
+        let low = self.icmp(op::U_LESS_THAN, lane, thirty_two)?;
+        let word = self.select(Type::U32, low, lo, hi)?;
+        let shift = self.iop_imm(op::BITWISE_AND, lane, 31)?;
+        let shifted = self.iop(op::SHIFT_RIGHT_LOGICAL, word, shift)?;
+        let bit = self.iop_imm(op::BITWISE_AND, shifted, 1)?;
+        let zero = self.u32(0)?;
+        self.icmp(op::I_NOT_EQUAL, bit, zero)
+    }
+
+    // ---- module structure ----
+
+    fn variable(&mut self, class: u32, pointee: u32) -> Result<u32, Error> {
+        let pointer = self.pointer(class, pointee)?;
+        let id = self.fresh();
+        inst(&mut self.globals, op::VARIABLE, &[pointer, id, class]);
+        self.variables.push(id);
+        Ok(id)
+    }
+
+    fn storage_buffer(&mut self, binding: u32, aliased: bool) -> Result<u32, Error> {
+        let block = self.type_key(TypeKey::Buffer)?;
+        let id = self.variable(storage::STORAGE_BUFFER, block)?;
+        inst(
+            &mut self.decorations,
+            op::DECORATE,
+            &[id, decoration::DESCRIPTOR_SET, 0],
+        );
+        inst(
+            &mut self.decorations,
+            op::DECORATE,
+            &[id, decoration::BINDING, binding],
+        );
+        if aliased {
+            inst(
+                &mut self.decorations,
+                op::DECORATE,
+                &[id, decoration::ALIASED],
+            );
+        }
+        Ok(id)
+    }
+
+    /// Declares and loads a builtin input.
+    fn builtin(&mut self, which: u32, t: Type) -> Result<u32, Error> {
+        let type_id = self.ty(t)?;
+        let variable = self.variable(storage::INPUT, type_id)?;
+        inst(
+            &mut self.decorations,
+            op::DECORATE,
+            &[variable, decoration::BUILT_IN, which],
+        );
+        let id = self.fresh();
+        self.emit_to(op::LOAD, type_id, id, &[variable]);
+        Ok(id)
+    }
+
+    /// The function's own entry block: the status variable, builtin loads and
+    /// the wave layout check.
+    fn prologue(&mut self) -> Result<(), Error> {
+        let entry = self.fresh();
+        self.start_block(entry);
+        let u32_type = self.ty(Type::U32)?;
+        let status_pointer = self.pointer(storage::FUNCTION, u32_type)?;
+        self.status = self.fresh();
+        let zero = self.u32(0)?;
+        inst(
+            &mut self.body,
+            op::VARIABLE,
+            &[status_pointer, self.status, storage::FUNCTION, zero],
+        );
+        let local_id = self.builtin(builtin::LOCAL_INVOCATION_ID, Type::U32X3)?;
+        let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
+        let global_id = self.builtin(builtin::GLOBAL_INVOCATION_ID, Type::U32X3)?;
+        let local_index = self.builtin(builtin::LOCAL_INVOCATION_INDEX, Type::U32)?;
+        let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
+        let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
+        let wave = self.builtin(builtin::SUBGROUP_ID, Type::U32)?;
+        // Every invocation is active here, so this is the launched lanes.
+        let true_id = self.constant(Type::BOOL, 1)?;
+        let present = self.ballot(true_id)?;
+        self.builtins = Some(Builtins {
+            local_id,
+            workgroup_id,
+            global_id,
+            local_index,
+            lane,
+            present,
+        });
+        let wave_size = self.u32(self.interface.wave_size)?;
+        let size_ok = self.icmp(op::I_EQUAL, size, wave_size)?;
+        let lane_expected = self.iop(op::U_MOD, local_index, wave_size)?;
+        let lane_ok = self.icmp(op::I_EQUAL, lane, lane_expected)?;
+        let wave_expected = self.iop(op::U_DIV, local_index, wave_size)?;
+        let wave_ok = self.icmp(op::I_EQUAL, wave, wave_expected)?;
+        let ok = self.and(size_ok, lane_ok)?;
+        let ok = self.and(ok, wave_ok)?;
+        let bad = self.emit(op::LOGICAL_NOT, Type::BOOL, &[ok])?;
+        self.flag(bad, status::WAVE_LAYOUT)?;
+        let first = self.label(self.f.entry);
+        inst(&mut self.body, op::BRANCH, &[first]);
+        Ok(())
+    }
+
+    fn ballot(&mut self, condition: u32) -> Result<u32, Error> {
+        self.capabilities
+            .insert(capability::GROUP_NON_UNIFORM_BALLOT);
+        let scope = self.u32(words::SCOPE_SUBGROUP)?;
+        let mask = self.emit(
+            op::GROUP_NON_UNIFORM_BALLOT,
+            Type::U32X4,
+            &[scope, condition],
+        )?;
+        self.emit(op::VECTOR_SHUFFLE, Type::U32X2, &[mask, mask, 0, 1])
+    }
+
+    fn run(mut self) -> Result<Module, Error> {
+        let import = words::string("GLSL.std.450");
+        self.glsl = self.fresh();
+        let mut words_ = vec![self.glsl];
+        words_.extend(import);
+        let mut imports = Vec::new();
+        inst(&mut imports, op::EXT_INST_IMPORT, &words_);
+
+        self.control = self.storage_buffer(CONTROL_BINDING, false)?;
+        for i in 0..self.interface.buffers {
+            let id = self.storage_buffer(FIRST_BUFFER_BINDING + i, true)?;
+            self.buffers.push(id);
+        }
+
+        let void = self.type_key(TypeKey::Void)?;
+        let function_type = self.type_key(TypeKey::Function)?;
+        let main = self.fresh();
+        inst(
+            &mut self.body,
+            op::FUNCTION,
+            &[void, main, words::CONTROL_NONE, function_type],
+        );
+        self.prologue()?;
+        for &block in &self.f.order {
+            self.block(block)?;
+        }
+        for &(position, pred) in &self.phi_parents {
+            self.body[position] = self.end_labels[pred as usize];
+        }
+        inst(&mut self.body, op::FUNCTION_END, &[]);
+
+        let mut header = Vec::new();
+        for &c in &self.capabilities {
+            inst(&mut header, op::CAPABILITY, &[c]);
+        }
+        header.extend(imports);
+        inst(
+            &mut header,
+            op::MEMORY_MODEL,
+            &[words::ADDRESSING_LOGICAL, words::MEMORY_MODEL_GLSL450],
+        );
+        let mut entry = vec![words::EXECUTION_MODEL_GL_COMPUTE, main];
+        entry.extend(words::string("main"));
+        entry.extend(&self.variables);
+        if entry.len() > words::MAX_OPERANDS {
+            return Err(Error::TooLarge);
+        }
+        inst(&mut header, op::ENTRY_POINT, &entry);
+        let [x, y, z] = self.interface.local_size;
+        inst(
+            &mut header,
+            op::EXECUTION_MODE,
+            &[main, words::EXECUTION_MODE_LOCAL_SIZE, x, y, z],
+        );
+
+        let mut out = vec![words::MAGIC, words::VERSION_1_6, 0, self.next, 0];
+        out.extend(header);
+        out.extend(self.decorations);
+        out.extend(self.globals);
+        out.extend(self.body);
+        Ok(Module {
+            words: out,
+            interface: self.interface,
+        })
+    }
+
+    fn block(&mut self, block: crate::ssa::Block) -> Result<(), Error> {
+        let f = self.f;
+        let data = f.block(block);
+        self.start_block(self.label(block));
+        let insts = &data.insts;
+        let phis = insts
+            .iter()
+            .take_while(|&&v| self.f.op(v) == Op::Phi)
+            .count();
+        for &v in &insts[..phis] {
+            self.phi(v, &data.preds)?;
+        }
+        let rest = &insts[phis..];
+        if let Merge::Loop {
+            merge,
+            continue_block,
+        } = data.merge
+        {
+            // A guarded access starts its own selection construct, which a
+            // loop header cannot hold: move the header's values to a block of
+            // their own. A conditional header branch would then need a merge
+            // of its own, so that case is rejected.
+            let guarded = rest.iter().any(|&v| self.needs_guard(v));
+            if guarded && matches!(data.term, Terminator::CondBranch { .. }) {
+                return Err(Error::Unstructured { block: block.0 });
+            }
+            if guarded {
+                let body = self.fresh();
+                self.loop_merge(merge, continue_block);
+                inst(&mut self.body, op::BRANCH, &[body]);
+                self.start_block(body);
+                self.values(rest)?;
+            } else {
+                self.values(rest)?;
+                self.loop_merge(merge, continue_block);
+            }
+        } else {
+            self.values(rest)?;
+            if let Merge::Selection { merge } = data.merge {
+                let merge = self.label(merge);
+                inst(
+                    &mut self.body,
+                    op::SELECTION_MERGE,
+                    &[merge, words::CONTROL_NONE],
+                );
+            }
+        }
+        match data.term {
+            Terminator::Branch(target) => {
+                let target = self.label(target);
+                inst(&mut self.body, op::BRANCH, &[target]);
+            }
+            Terminator::CondBranch {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cond = self.arg(cond)?;
+                let (a, b) = (self.label(then_block), self.label(else_block));
+                inst(&mut self.body, op::BRANCH_CONDITIONAL, &[cond, a, b]);
+            }
+            Terminator::Return => {
+                let u32_type = self.ty(Type::U32)?;
+                let status = self.fresh();
+                self.emit_to(op::LOAD, u32_type, status, &[self.status]);
+                let zero = self.u32(0)?;
+                let failed = self.icmp(op::I_NOT_EQUAL, status, zero)?;
+                self.guarded(failed, |e| {
+                    let index = e.u32(Interface::STATUS_WORD)?;
+                    let pointer = e.word_pointer(e.control, index)?;
+                    let scope = e.u32(words::SCOPE_DEVICE)?;
+                    let semantics = e.u32(words::SEMANTICS_RELAXED)?;
+                    e.emit(
+                        op::ATOMIC_OR,
+                        Type::U32,
+                        &[pointer, scope, semantics, status],
+                    )?;
+                    Ok(())
+                })?;
+                inst(&mut self.body, op::RETURN, &[]);
+            }
+            Terminator::Unreachable => inst(&mut self.body, op::UNREACHABLE, &[]),
+            Terminator::None => return Err(Error::Unstructured { block: block.0 }),
+        }
+        self.end_labels[block.index()] = self.current;
+        Ok(())
+    }
+
+    fn loop_merge(&mut self, merge: crate::ssa::Block, continue_block: crate::ssa::Block) {
+        let (m, c) = (self.label(merge), self.label(continue_block));
+        inst(&mut self.body, op::LOOP_MERGE, &[m, c, words::CONTROL_NONE]);
+    }
+
+    fn needs_guard(&self, v: Value) -> bool {
+        matches!(self.f.op(v), Op::BufferStore { .. })
+    }
+
+    fn phi(&mut self, v: Value, preds: &[crate::ssa::Block]) -> Result<(), Error> {
+        let args = self.f.args(v);
+        if args.len() != preds.len() || 2 * args.len() + 2 > words::MAX_OPERANDS {
+            return Err(Error::TooLarge);
+        }
+        let t = self.ty(self.f.ty(v))?;
+        let mut operands = vec![t, 1 + v.0];
+        for (&arg, &pred) in args.iter().zip(preds) {
+            operands.push(self.arg(arg)?);
+            operands.push(0);
+            // The label word's position once the opcode word is written.
+            self.phi_parents
+                .push((self.body.len() + operands.len(), pred.0));
+        }
+        inst(&mut self.body, op::PHI, &operands);
+        Ok(())
+    }
+
+    fn values(&mut self, values: &[Value]) -> Result<(), Error> {
+        values.iter().try_for_each(|&v| self.value(v))
+    }
+
+    fn unsupported(&self, v: Value) -> Error {
+        Error::Unsupported {
+            value: v.0,
+            op: self.f.op(v).name(),
+        }
+    }
+
+    fn value(&mut self, v: Value) -> Result<(), Error> {
+        let f = self.f;
+        let data = f.value(v);
+        let t = data.ty;
+        let id = 1 + v.0;
+        let int = |x: Type| x.is_int();
+        let arg_types: Vec<Type> = data.args.iter().map(|&a| f.ty(a)).collect();
+        // Float controls are not validated on a device yet.
+        if t.is_float() || arg_types.iter().any(|a| a.is_float()) {
+            return Err(self.unsupported(v));
+        }
+        let mut args = Vec::with_capacity(data.args.len());
+        for &a in &data.args {
+            args.push(self.arg(a)?);
+        }
+        let simple = match data.op {
+            Op::IAdd => Some(op::I_ADD),
+            Op::ISub => Some(op::I_SUB),
+            Op::IMul => Some(op::I_MUL),
+            Op::UDiv => Some(op::U_DIV),
+            Op::UMod => Some(op::U_MOD),
+            Op::INeg => Some(op::S_NEGATE),
+            Op::Shl => Some(op::SHIFT_LEFT_LOGICAL),
+            Op::LShr => Some(op::SHIFT_RIGHT_LOGICAL),
+            Op::AShr => Some(op::SHIFT_RIGHT_ARITHMETIC),
+            Op::And if t.is_bool() => Some(op::LOGICAL_AND),
+            Op::Or if t.is_bool() => Some(op::LOGICAL_OR),
+            Op::Xor if t.is_bool() => Some(op::LOGICAL_NOT_EQUAL),
+            Op::Not if t.is_bool() => Some(op::LOGICAL_NOT),
+            Op::And => Some(op::BITWISE_AND),
+            Op::Or => Some(op::BITWISE_OR),
+            Op::Xor => Some(op::BITWISE_XOR),
+            Op::Not => Some(op::NOT),
+            Op::Select => Some(op::SELECT),
+            Op::Construct => Some(op::COMPOSITE_CONSTRUCT),
+            _ => None,
+        };
+        let type_id = self.ty(t)?;
+        if let Some(opcode) = simple {
+            let ok = match data.op {
+                Op::Select | Op::Construct => true,
+                Op::And | Op::Or | Op::Xor | Op::Not => int(t) || t.is_bool(),
+                _ => int(t),
+            };
+            if !ok {
+                return Err(self.unsupported(v));
+            }
+            self.emit_to(opcode, type_id, id, &args);
+            return Ok(());
+        }
+        let bits32 = |x: Type| x == Type::U32;
+        match data.op {
+            Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
+            Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
+                self.emit_to(op::BITCAST, type_id, id, &args)
+            }
+            Op::UConvert | Op::SConvert if int(t) && int(arg_types[0]) => {
+                let opcode = if arg_types[0].bits() == t.bits() {
+                    op::COPY_OBJECT
+                } else if data.op == Op::UConvert {
+                    op::U_CONVERT
+                } else {
+                    op::S_CONVERT
+                };
+                self.emit_to(opcode, type_id, id, &args);
+            }
+            Op::Extract(i) => {
+                self.emit_to(op::COMPOSITE_EXTRACT, type_id, id, &[args[0], i.into()])
+            }
+            Op::Insert(i) => self.emit_to(
+                op::COMPOSITE_INSERT,
+                type_id,
+                id,
+                &[args[1], args[0], i.into()],
+            ),
+            Op::Pick => {
+                // (index, v0..vN-1, fallback): a select chain from the end.
+                let (index, rest) = args.split_first().ok_or(self.unsupported(v))?;
+                let (&fallback, window) = rest.split_last().ok_or(self.unsupported(v))?;
+                let mut result = fallback;
+                for (i, &candidate) in window.iter().enumerate().rev() {
+                    let n = self.u32(i as u32)?;
+                    let hit = self.icmp(op::I_EQUAL, *index, n)?;
+                    result = if i == 0 {
+                        self.emit_to(op::SELECT, type_id, id, &[hit, candidate, result]);
+                        id
+                    } else {
+                        self.select(t, hit, candidate, result)?
+                    };
+                }
+                if window.is_empty() {
+                    self.emit_to(op::COPY_OBJECT, type_id, id, &[fallback]);
+                }
+            }
+            Op::UMulHi | Op::SMulHi if int(t) && !t.is_vector() => {
+                let pair = self.type_key(TypeKey::Pair(t))?;
+                let wide = self.fresh();
+                let opcode = if data.op == Op::UMulHi {
+                    op::U_MUL_EXTENDED
+                } else {
+                    op::S_MUL_EXTENDED
+                };
+                self.emit_to(opcode, pair, wide, &args);
+                self.emit_to(op::COMPOSITE_EXTRACT, type_id, id, &[wide, 1]);
+            }
+            Op::IAddCarry | Op::ISubBorrow if t == Type::U32X2 => {
+                let pair = self.type_key(TypeKey::Pair(Type::U32))?;
+                let wide = self.fresh();
+                let opcode = if data.op == Op::IAddCarry {
+                    op::I_ADD_CARRY
+                } else {
+                    op::I_SUB_BORROW
+                };
+                self.emit_to(opcode, pair, wide, &args);
+                let lo = self.extract(Type::U32, wide, 0)?;
+                let hi = self.extract(Type::U32, wide, 1)?;
+                self.emit_to(op::COMPOSITE_CONSTRUCT, type_id, id, &[lo, hi]);
+            }
+            Op::SMin | Op::SMax | Op::UMin | Op::UMax if int(t) => {
+                let instruction = match data.op {
+                    Op::SMin => glsl::S_MIN,
+                    Op::SMax => glsl::S_MAX,
+                    Op::UMin => glsl::U_MIN,
+                    _ => glsl::U_MAX,
+                };
+                let mut operands = vec![self.glsl, instruction];
+                operands.extend(&args);
+                self.emit_to(op::EXT_INST, type_id, id, &operands);
+            }
+            // Vulkan allows these on 32-bit integers only.
+            Op::BitReverse if bits32(t) => self.emit_to(op::BIT_REVERSE, type_id, id, &args),
+            Op::BitCount if bits32(arg_types[0]) => self.emit_to(op::BIT_COUNT, type_id, id, &args),
+            Op::BitCount if arg_types[0] == Type::U64 && bits32(t) => {
+                let halves = self.emit(op::BITCAST, Type::U32X2, &args)?;
+                let lo = self.extract(Type::U32, halves, 0)?;
+                let hi = self.extract(Type::U32, halves, 1)?;
+                let lo = self.emit(op::BIT_COUNT, Type::U32, &[lo])?;
+                let hi = self.emit(op::BIT_COUNT, Type::U32, &[hi])?;
+                self.emit_to(op::I_ADD, type_id, id, &[lo, hi]);
+            }
+            Op::FindLsb | Op::FindUMsb | Op::FindSMsb if bits32(arg_types[0]) && bits32(t) => {
+                let instruction = match data.op {
+                    Op::FindLsb => glsl::FIND_I_LSB,
+                    Op::FindUMsb => glsl::FIND_U_MSB,
+                    _ => glsl::FIND_S_MSB,
+                };
+                self.emit_to(
+                    op::EXT_INST,
+                    type_id,
+                    id,
+                    &[self.glsl, instruction, args[0]],
+                );
+            }
+            Op::BitFieldUExtract | Op::BitFieldSExtract | Op::BitFieldInsert if bits32(t) => {
+                let opcode = match data.op {
+                    Op::BitFieldUExtract => op::BIT_FIELD_U_EXTRACT,
+                    Op::BitFieldSExtract => op::BIT_FIELD_S_EXTRACT,
+                    _ => op::BIT_FIELD_INSERT,
+                };
+                self.emit_to(opcode, type_id, id, &args);
+            }
+            Op::ICmp(predicate) if arg_types[0].is_bool() => {
+                let opcode = match predicate {
+                    ICmp::Eq => op::LOGICAL_EQUAL,
+                    ICmp::Ne => op::LOGICAL_NOT_EQUAL,
+                    _ => return Err(self.unsupported(v)),
+                };
+                self.emit_to(opcode, type_id, id, &args);
+            }
+            Op::ICmp(predicate) if int(arg_types[0]) => {
+                let opcode = match predicate {
+                    ICmp::Eq => op::I_EQUAL,
+                    ICmp::Ne => op::I_NOT_EQUAL,
+                    ICmp::ULt => op::U_LESS_THAN,
+                    ICmp::ULe => op::U_LESS_THAN_EQUAL,
+                    ICmp::UGt => op::U_GREATER_THAN,
+                    ICmp::UGe => op::U_GREATER_THAN_EQUAL,
+                    ICmp::SLt => op::S_LESS_THAN,
+                    ICmp::SLe => op::S_LESS_THAN_EQUAL,
+                    ICmp::SGt => op::S_GREATER_THAN,
+                    ICmp::SGe => op::S_GREATER_THAN_EQUAL,
+                };
+                self.emit_to(opcode, type_id, id, &args);
+            }
+            Op::LaneId => {
+                let lane = self.builtins().lane;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[lane]);
+            }
+            Op::Ballot => {
+                let mask = self.ballot(args[0])?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[mask]);
+            }
+            Op::InverseBallot => {
+                let mask = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &args)?;
+                let lane = self.builtins().lane;
+                let bit = self.mask_bit(mask, lane)?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[bit]);
+            }
+            Op::ReadLane | Op::Shuffle => {
+                let (opcode, capability) = if data.op == Op::ReadLane {
+                    (
+                        op::GROUP_NON_UNIFORM_BROADCAST,
+                        capability::GROUP_NON_UNIFORM_BALLOT,
+                    )
+                } else {
+                    (
+                        op::GROUP_NON_UNIFORM_SHUFFLE,
+                        capability::GROUP_NON_UNIFORM_SHUFFLE,
+                    )
+                };
+                self.capabilities.insert(capability);
+                self.interface.shuffle |= data.op == Op::Shuffle;
+                let present = self.builtins().present;
+                let launched = self.mask_bit(present, args[1])?;
+                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[launched])?;
+                self.flag(absent, status::ABSENT_LANE)?;
+                let scope = self.u32(words::SCOPE_SUBGROUP)?;
+                self.emit_to(opcode, type_id, id, &[scope, args[0], args[1]]);
+            }
+            Op::UserData(i) if t == Type::U32 => {
+                let word = self.interface.user_data_word(i);
+                let value = self.control_word(word)?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
+            }
+            Op::SystemValue(s) if t == Type::U32 => {
+                let b = self.builtins();
+                let (vector, component) = match s {
+                    SystemValue::LocalInvocationId(c) => (b.local_id, c),
+                    SystemValue::WorkgroupId(c) => (b.workgroup_id, c),
+                    SystemValue::GlobalInvocationId(c) => (b.global_id, c),
+                    SystemValue::LocalInvocationIndex => {
+                        let index = b.local_index;
+                        self.emit_to(op::COPY_OBJECT, type_id, id, &[index]);
+                        return Ok(());
+                    }
+                    SystemValue::SubgroupId => {
+                        // The prologue checked that the host subgroup id is
+                        // the guest wave.
+                        let index = b.local_index;
+                        let wave = self.u32(self.interface.wave_size)?;
+                        self.emit_to(op::U_DIV, type_id, id, &[index, wave]);
+                        return Ok(());
+                    }
+                    _ => return Err(self.unsupported(v)),
+                };
+                if component > 2 {
+                    return Err(self.unsupported(v));
+                }
+                self.emit_to(
+                    op::COMPOSITE_EXTRACT,
+                    type_id,
+                    id,
+                    &[vector, component.into()],
+                );
+            }
+            // A module-scope constant can carry the value's own id.
+            Op::CodeAddress if t == Type::U64 => self.define_constant(id, t, f.code_address)?,
+            Op::BufferLoad {
+                attr,
+                data: BufferData::Raw(Access::Dwords(n)),
+            } => self.buffer(v, attr, n.into(), None, &args)?,
+            Op::BufferStore {
+                attr,
+                data: BufferData::Raw(Access::Dwords(n)),
+            } => self.buffer(v, attr, n.into(), Some(args[4]), &args)?,
+            _ => return Err(self.unsupported(v)),
+        }
+        Ok(())
+    }
+
+    fn builtins(&self) -> &Builtins {
+        self.builtins.as_ref().expect("prologue loads the builtins")
+    }
+
+    /// A raw dword buffer load (`data` is `None`) or store of `n` dwords,
+    /// following `interp::buffer::{buffer_in_bounds, buffer_byte_address}`.
+    /// Operands: `(desc, vindex, voffset, soffset, [data,] exec)`.
+    fn buffer(
+        &mut self,
+        v: Value,
+        attr: BufferAttr,
+        n: u32,
+        data: Option<u32>,
+        args: &[u32],
+    ) -> Result<(), Error> {
+        let binding = match self.bindings.get(&attr.pc) {
+            Some(&b) if b < self.interface.buffers => b,
+            _ => return Err(Error::Unplanned { pc: attr.pc }),
+        };
+        if !(1..=4).contains(&n) {
+            return Err(self.unsupported(v));
+        }
+        let (desc, vindex, voffset, soffset) = (args[0], args[1], args[2], args[3]);
+        let exec = *args.last().ok_or(self.unsupported(v))?;
+        let variable = self.buffers[binding as usize];
+        let ty_u32 = Type::U32;
+        let zero = self.u32(0)?;
+
+        let d: Vec<u32> = (0..4)
+            .map(|i| self.extract(ty_u32, desc, i))
+            .collect::<Result<_, _>>()?;
+        // V# fields, as `interp::buffer::BufferDescriptor::new` reads them.
+        let base_hi = self.iop_imm(op::BITWISE_AND, d[1], 0xFFFF)?;
+        let stride = self.field(d[1], 16, 14)?;
+        let swizzle_bit = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, d[1], 31)?;
+        let records = d[2];
+        let oob = self.field(d[3], 28, 2)?;
+        let index_stride = self.field(d[3], 21, 2)?;
+        let add_tid = self.field(d[3], 23, 1)?;
+
+        // Lane address.
+        let index = if attr.idxen { vindex } else { zero };
+        let lane = self.builtins().lane;
+        let tid = self.iop_imm(op::BITWISE_AND, lane, 63)?;
+        let with_tid = self.iop(op::I_ADD, index, tid)?;
+        let has_tid = self.icmp(op::I_NOT_EQUAL, add_tid, zero)?;
+        let index = self.select(ty_u32, has_tid, with_tid, index)?;
+        let offset = if attr.offen { voffset } else { zero };
+        let offset = self.iop_imm(op::I_ADD, offset, attr.offset)?;
+
+        // Swizzled: (index_msb * stride + offset_msb) * n + index_lsb * 4 + offset_lsb.
+        let shift = self.iop_imm(op::I_ADD, index_stride, 3)?;
+        let one = self.u32(1)?;
+        let group = self.iop(op::SHIFT_LEFT_LOGICAL, one, shift)?;
+        let index_msb = self.iop(op::SHIFT_RIGHT_LOGICAL, index, shift)?;
+        let msb = self.iop(op::I_MUL, index_msb, stride)?;
+        let offset_msb = self.iop_imm(op::BITWISE_AND, offset, !3)?;
+        let msb = self.iop(op::I_ADD, msb, offset_msb)?;
+        let msb = self.iop(op::I_MUL, msb, group)?;
+        let group_mask = self.iop_imm(op::I_SUB, group, 1)?;
+        let index_lsb = self.iop(op::BITWISE_AND, index, group_mask)?;
+        let index_lsb = self.iop_imm(op::SHIFT_LEFT_LOGICAL, index_lsb, 2)?;
+        let offset_lsb = self.iop_imm(op::BITWISE_AND, offset, 3)?;
+        let lsb = self.iop(op::I_ADD, index_lsb, offset_lsb)?;
+        let swizzled = self.iop(op::I_ADD, msb, lsb)?;
+        // Linear: index * stride + offset.
+        let linear = self.iop(op::I_MUL, index, stride)?;
+        let linear = self.iop(op::I_ADD, linear, offset)?;
+        let is_swizzled = self.icmp(op::I_NOT_EQUAL, swizzle_bit, zero)?;
+        let has_stride = self.icmp(op::I_NOT_EQUAL, stride, zero)?;
+        let swizzled_stride = self.and(is_swizzled, has_stride)?;
+        let relative = self.select(ty_u32, swizzled_stride, swizzled, linear)?;
+        let relative = self.iop(op::I_ADD, relative, soffset)?;
+
+        // Range-check terms shared by every dword.
+        let index_in = self.icmp(op::U_LESS_THAN, index, records)?;
+        let has_records = self.icmp(op::I_NOT_EQUAL, records, zero)?;
+        let soffset_in = self.icmp(op::U_LESS_THAN_EQUAL, soffset, records)?;
+        let raw = self.iop(op::I_SUB, records, soffset)?;
+        let index_in_raw = self.icmp(op::U_LESS_THAN, index, raw)?;
+        let oob_is: Vec<u32> = (0..3)
+            .map(|k| {
+                let k = self.u32(k)?;
+                self.icmp(op::I_EQUAL, oob, k)
+            })
+            .collect::<Result<_, _>>()?;
+
+        // The host bound this binding at the V#'s base.
+        let bound_word = self.interface.buffer_base_word(binding);
+        let bound_lo = self.control_word(bound_word)?;
+        let bound_hi = self.control_word(bound_word + 1)?;
+        let same_lo = self.icmp(op::I_EQUAL, bound_lo, d[0])?;
+        let same_hi = self.icmp(op::I_EQUAL, bound_hi, base_hi)?;
+        let same_base = self.and(same_lo, same_hi)?;
+        let wrong_base = self.emit(op::LOGICAL_NOT, Type::BOOL, &[same_base])?;
+        let active_wrong = self.and(exec, wrong_base)?;
+        self.flag(active_wrong, status::BINDING_BASE)?;
+
+        let length = self.emit(op::ARRAY_LENGTH, ty_u32, &[variable, 0])?;
+        let mut loaded = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let extra = 4 * k;
+            // payload(size): size >= 4 && offset + extra <= size - 4.
+            let offset_k = self.iop_imm(op::I_ADD, offset, extra)?;
+            let payload = |e: &mut Self, size: u32| -> Result<u32, Error> {
+                let four = e.u32(4)?;
+                let fits = e.icmp(op::U_GREATER_THAN_EQUAL, size, four)?;
+                let room = e.iop(op::I_SUB, size, four)?;
+                let within = e.icmp(op::U_LESS_THAN_EQUAL, offset_k, room)?;
+                e.and(fits, within)
+            };
+            let in_stride = payload(self, stride)?;
+            let in_raw = payload(self, raw)?;
+            let mode0 = self.and(index_in, in_stride)?;
+            let swizzled_raw = self.and(index_in_raw, in_stride)?;
+            let raw_case = self.select(Type::BOOL, swizzled_stride, swizzled_raw, in_raw)?;
+            let mode3 = self.and(soffset_in, raw_case)?;
+            let r = self.select(Type::BOOL, oob_is[2], has_records, mode3)?;
+            let r = self.select(Type::BOOL, oob_is[1], index_in, r)?;
+            let in_range = self.select(Type::BOOL, oob_is[0], mode0, r)?;
+
+            // Dword accesses drop the low two bits of the relative offset.
+            let byte = self.iop_imm(op::I_ADD, relative, extra)?;
+            let element = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, byte, 2)?;
+            let in_host = self.icmp(op::U_LESS_THAN, element, length)?;
+            let usable = self.and(in_range, in_host)?;
+            let usable = self.and(usable, same_base)?;
+            let not_host = self.emit(op::LOGICAL_NOT, Type::BOOL, &[in_host])?;
+            let missing = self.and(in_range, not_host)?;
+            let missing = self.and(missing, exec)?;
+            self.flag(missing, status::BINDING_RANGE)?;
+
+            match data {
+                None => {
+                    let safe = self.select(ty_u32, in_host, element, zero)?;
+                    let word = self.load_word(variable, safe)?;
+                    loaded.push(self.select(ty_u32, usable, word, zero)?);
+                }
+                Some(value) => {
+                    let word = if n == 1 {
+                        value
+                    } else {
+                        self.extract(ty_u32, value, k)?
+                    };
+                    let write = self.and(usable, exec)?;
+                    self.guarded(write, |e| {
+                        let pointer = e.word_pointer(variable, element)?;
+                        inst(&mut e.body, op::STORE, &[pointer, word]);
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        if data.is_none() {
+            let t = self.f.ty(v);
+            let type_id = self.ty(t)?;
+            let opcode = if n == 1 {
+                op::COPY_OBJECT
+            } else {
+                op::COMPOSITE_CONSTRUCT
+            };
+            self.emit_to(opcode, type_id, 1 + v.0, &loaded);
+        }
+        Ok(())
+    }
+}

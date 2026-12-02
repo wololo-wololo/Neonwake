@@ -277,6 +277,7 @@ impl Presenter {
                 physical,
                 family,
                 &[swapchain::NAME, ash::ext::swapchain_maintenance1::NAME],
+                crate::gpu::Features::default(),
             )
         }?;
         let context = gpu.context();
