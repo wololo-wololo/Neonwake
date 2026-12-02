@@ -125,6 +125,22 @@ struct Context {
     _entry: Entry,
 }
 
+#[cfg(windows)]
+impl Context {
+    /// The surface functions of this instance, for presentation.
+    fn surface_fns(
+        &self,
+    ) -> (
+        ash::khr::surface::Instance,
+        ash::khr::win32_surface::Instance,
+    ) {
+        (
+            ash::khr::surface::Instance::new(&self._entry, &self.instance),
+            ash::khr::win32_surface::Instance::new(&self._entry, &self.instance),
+        )
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         if let Some((functions, messenger)) = self.messenger.take() {

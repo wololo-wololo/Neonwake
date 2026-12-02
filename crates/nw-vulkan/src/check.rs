@@ -453,6 +453,38 @@ fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
     Ok((image, view))
 }
 
+/// A layout transition of `image`'s only color subresource, with no queue
+/// family transfer.
+pub(crate) fn image_barrier(
+    image: vk::Image,
+    (src_stage, src_access): Access,
+    (dst_stage, dst_access): Access,
+    (old, new): (vk::ImageLayout, vk::ImageLayout),
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(color_range())
+}
+
+/// A tightly packed copy of every pixel of a color image of `extent`.
+pub(crate) fn copy_region(extent: vk::Extent2D) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(extent.into())
+}
+
 pub(crate) fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -477,19 +509,7 @@ unsafe fn record_triangle(
     // SAFETY: the pipeline is only used below, with the attachment it requires.
     let pipeline = unsafe { triangle_pipeline(gpu) }?;
     let (image, view) = target(gpu)?;
-    let transition = |source: Access, target: Access, old, new| {
-        [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(source.0)
-            .src_access_mask(source.1)
-            .dst_stage_mask(target.0)
-            .dst_access_mask(target.1)
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(color_range())]
-    };
+    let transition = |source, target, old, new| [image_barrier(image, source, target, (old, new))];
     let to_color = transition(
         (Stage::NONE, AccessFlags::NONE),
         COLOR_WRITE,
@@ -518,17 +538,10 @@ unsafe fn record_triangle(
         .render_area(area())
         .layer_count(1)
         .color_attachments(&attachments);
-    let regions = [vk::BufferImageCopy::default()
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .layer_count(1),
-        )
-        .image_extent(vk::Extent3D {
-            width: EXTENT,
-            height: EXTENT,
-            depth: 1,
-        })];
+    let regions = [copy_region(vk::Extent2D {
+        width: EXTENT,
+        height: EXTENT,
+    })];
 
     let device = gpu.device();
     // SAFETY: every command needs a recording command buffer whose queue family

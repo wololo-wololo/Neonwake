@@ -6,25 +6,27 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 
-use ash::khr::{surface, swapchain, win32_surface};
+use ash::khr::{surface, swapchain};
 use ash::vk;
-use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND};
+use windows_sys::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
     PM_REMOVE, PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::check::{
-    COPY_WRITE, CheckResult, CheckRun, HOST_READ, color_range, prove_validation, same_device,
+    COPY_WRITE, CheckResult, CheckRun, HOST_READ, color_range, copy_region, image_barrier,
+    prove_validation, same_device,
 };
-use crate::gpu::{Buffer, Gpu};
+use crate::gpu::{Buffer, Gpu, TIMEOUT_NS};
 use crate::messages::Messages;
 use crate::{Context, Error, Profile, profiles};
 
-const TIMEOUT_NS: u64 = 10_000_000_000;
 /// Frames presented while the window is visible, before and after each change.
 const FRAMES: u32 = 3;
 /// Attempts per frame while the swapchain is out of date.
@@ -36,8 +38,26 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// A visible top-level window of this thread, destroyed when dropped.
-struct Window(HWND);
+/// Forwards every message except `WM_CLOSE`, so that the window is destroyed
+/// only by `Window::drop`, after its surface.
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_CLOSE {
+        return 0;
+    }
+    // SAFETY: the arguments are those this procedure was called with.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// A top-level window of this thread and its module, destroyed when dropped.
+struct Window {
+    hwnd: HWND,
+    module: HINSTANCE,
+}
 
 impl Window {
     fn new() -> Result<Self, Error> {
@@ -48,7 +68,7 @@ impl Window {
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         let info = WNDCLASSW {
             style: 0,
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
@@ -75,7 +95,7 @@ impl Window {
                 0,
                 class.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 width,
@@ -89,8 +109,14 @@ impl Window {
         if hwnd.is_null() {
             return Err(Error::Window);
         }
-        let window = Self(hwnd);
-        window.pump();
+        let window = Self {
+            hwnd,
+            module: instance,
+        };
+        // The first call may use the launcher's show state, such as minimized,
+        // instead of its argument. The second always shows the window.
+        window.show(SW_SHOWNORMAL);
+        window.show(SW_SHOWNORMAL);
         Ok(window)
     }
 
@@ -101,11 +127,9 @@ impl Window {
         // SAFETY: `PeekMessageW` needs a writable `MSG`. A null window means
         // any window of this thread.
         while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            // SAFETY: both accept any message that `PeekMessageW` returned.
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            // SAFETY: `DispatchMessageW` accepts any message that
+            // `PeekMessageW` returned.
+            unsafe { DispatchMessageW(&message) };
         }
     }
 
@@ -113,7 +137,8 @@ impl Window {
         let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: `SetWindowPos` needs a window handle; it fails safely if the
         // window was closed. The flags keep its position and order.
-        let resized = unsafe { SetWindowPos(self.0, ptr::null_mut(), 0, 0, width, height, flags) };
+        let resized =
+            unsafe { SetWindowPos(self.hwnd, ptr::null_mut(), 0, 0, width, height, flags) };
         self.pump();
         if resized != 0 {
             Ok(())
@@ -125,16 +150,17 @@ impl Window {
     fn show(&self, command: SHOW_WINDOW_CMD) {
         // SAFETY: as for `resize`. The result is the previous visibility, not
         // an error.
-        unsafe { ShowWindow(self.0, command) };
+        unsafe { ShowWindow(self.hwnd, command) };
         self.pump();
     }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // SAFETY: `DestroyWindow` needs a window of this thread. If the window
-        // was already closed, the call fails without effect.
-        unsafe { DestroyWindow(self.0) };
+        // SAFETY: `DestroyWindow` needs a window of this thread, which `Window`
+        // is, as it is not `Send`. `window_proc` ignores `WM_CLOSE`, so nothing
+        // else destroys it.
+        unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
@@ -145,15 +171,17 @@ fn color(index: u32) -> [u8; 4] {
     [16 + 8 * step, 240 - 8 * step, 128 + step, 255]
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub struct Stats {
+#[derive(Default)]
+struct Stats {
     /// Frames presented with every pixel read back and compared.
-    pub presented: u32,
-    pub matched: u32,
+    presented: u32,
+    matched: u32,
     /// Frames skipped because the window was minimized.
-    pub skipped: u32,
-    /// Swapchains replaced after the first.
-    pub recreated: u32,
+    skipped: u32,
+    /// Swapchains successfully replaced after the first.
+    recreated: u32,
+    /// Whether the frames after the resize used a new swapchain of a new size.
+    resized: bool,
 }
 
 impl Stats {
@@ -162,7 +190,7 @@ impl Stats {
     fn passed(&self) -> bool {
         self.presented == 3 * FRAMES
             && self.matched == self.presented
-            && self.recreated >= 1
+            && self.resized
             && self.skipped == FRAMES
     }
 }
@@ -195,7 +223,8 @@ struct Presenter {
     swapchain: Option<Swapchain>,
     /// Whether the swapchain must be replaced before the next frame.
     stale: bool,
-    // Safety invariant: owned by `gpu`, and unsignaled between frames.
+    // Safety invariant: owned by `gpu`, and unsignaled between frames. If an
+    // acquire signals it and no submission waits on it, `gpu` is marked unknown.
     acquired: vk::Semaphore,
     physical: vk::PhysicalDevice,
     format: vk::Format,
@@ -207,8 +236,9 @@ struct Presenter {
 impl Drop for Presenter {
     fn drop(&mut self) {
         // SAFETY: `vkDeviceWaitIdle` needs exclusive access to the device's
-        // queues, which `&mut self` gives. Presentation is not covered by the
-        // submission fence, so this also waits for it.
+        // queues, which `&mut self` gives. Like most programs, this assumes it
+        // also waits for presentation, which the submission fence doesn't
+        // cover. Only a present fence, from an extension, would prove it.
         if self.gpu.is_idle() && unsafe { self.gpu.device().device_wait_idle() }.is_ok() {
             if let Some(swapchain) = self.swapchain.take() {
                 // SAFETY: `vkDestroySwapchainKHR` needs a live swapchain whose
@@ -244,16 +274,14 @@ impl Presenter {
         // extension depends only on the surface extension, which is enabled.
         let gpu = unsafe { Gpu::new(context, physical, family, &[swapchain::NAME]) }?;
         let context = gpu.context();
-        let surface_fns = surface::Instance::new(&context._entry, &context.instance);
-        let win32 = win32_surface::Instance::new(&context._entry, &context.instance);
-        // SAFETY: as in `Window::new`.
-        let module = unsafe { GetModuleHandleW(ptr::null()) };
+        let (surface_fns, win32) = context.surface_fns();
         let info = vk::Win32SurfaceCreateInfoKHR::default()
-            .hinstance(module as vk::HINSTANCE)
-            .hwnd(window.0 as vk::HWND);
+            .hinstance(window.module as vk::HINSTANCE)
+            .hwnd(window.hwnd as vk::HWND);
         // SAFETY: `vkCreateWin32SurfaceKHR` needs a live instance with the Win32
-        // surface extension and a live window of this program. If this fails,
-        // `gpu` and `window` are dropped normally, as no surface exists.
+        // surface extension and a live window of this program, which only
+        // `Window::drop` destroys. If this fails, `gpu` and `window` are dropped
+        // normally, as no surface exists.
         let surface = unsafe { win32.create_win32_surface(&info, None) }?;
         let swapchain_fns = swapchain::Device::new(&context.instance, gpu.device());
         let messages = context.messages();
@@ -330,6 +358,8 @@ impl Presenter {
         };
         let extent = caps.current_extent;
         let size = extent.width as usize * extent.height as usize * 4;
+        // Each replacement adds a buffer and semaphores that `gpu` frees at the
+        // end. The check replaces the swapchain only a few times.
         // SAFETY: the size is not zero, and the usage is one transfer flag.
         let readback = unsafe {
             self.gpu.buffer(
@@ -365,13 +395,14 @@ impl Presenter {
         // FIFO is always supported. The old swapchain, if any, belongs to the
         // same surface.
         let created = unsafe { self.swapchain_fns.create_swapchain(&info, None) };
+        let replaced = old.is_some();
         if let Some(old) = old {
             // SAFETY: as in `Drop::drop`. Creation retired the old swapchain,
             // even if it failed, and the device is idle.
             unsafe { self.swapchain_fns.destroy_swapchain(old.handle, None) };
-            self.stats.recreated += 1;
         }
         let handle = created?;
+        self.stats.recreated += u32::from(replaced);
         // Stored at once, so `Drop` destroys it if a later step fails. A
         // failed presenter is never used again.
         self.swapchain = Some(Swapchain {
@@ -444,28 +475,16 @@ impl Presenter {
                 Err(error) => return Err(error.into()),
             };
             let (target, rendered) = (swapchain.images[image], swapchain.rendered[image]);
-            let commands = self.gpu.begin()?;
-            // SAFETY: `commands` is recording, `target` was just acquired and
-            // has `extent`, and `readback` has room for every pixel.
-            unsafe { record(&mut self.gpu, commands, target, extent, readback, index) };
-            // SAFETY: as for `vkEndCommandBuffer` in `check::run`.
-            unsafe { self.gpu.device().end_command_buffer(commands) }?;
-            // As in `check::run`, never submit after a validation message: the
-            // recording may be invalid, for example out of bounds.
-            if !self.messages.is_empty() {
-                return Err(Error::Validation);
+            // From here, an image is acquired and `acquired` will be signaled.
+            // If the frame stops before it is presented, neither can be proven
+            // finished, so everything is leaked.
+            let rendered_frame = self.render(target, rendered, extent, readback, index);
+            // Presentation is work too: never present after a validation
+            // message, which the submission itself may have reported.
+            if let Err(error) = rendered_frame.and_then(|()| self.check_messages()) {
+                self.gpu.mark_unknown();
+                return Err(error);
             }
-            let waits = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.acquired)
-                .stage_mask(vk::PipelineStageFlags2::CLEAR)];
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(rendered)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            // SAFETY: `commands` is executable and came from `gpu`, which owns
-            // everything it uses. `acquired` has a pending signal from the
-            // acquire, and `rendered` was last waited on by a presentation of
-            // this image, which finished before the image could be acquired.
-            unsafe { self.gpu.submit(commands, &waits, &signals) }?;
             let (semaphores, swapchains, images) = ([rendered], [handle], [image as u32]);
             let present = vk::PresentInfoKHR::default()
                 .wait_semaphores(&semaphores)
@@ -481,7 +500,9 @@ impl Presenter {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     // The image was not shown, but the semaphore wait still
-                    // happens. Try again with a new swapchain.
+                    // happens. `stale` makes the next attempt wait for the
+                    // device and replace the swapchain, so `rendered` is never
+                    // reused while that wait may be pending.
                     self.stale = true;
                     continue;
                 }
@@ -506,31 +527,79 @@ impl Presenter {
         Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DATE_KHR))
     }
 
-    /// Presents `FRAMES` frames, counting them in `self.stats`.
-    fn frames(&mut self, first: u32) -> Result<(), Error> {
+    fn check_messages(&self) -> Result<(), Error> {
+        if self.messages.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Validation)
+        }
+    }
+
+    /// Records and submits frame `index` to the acquired `target`.
+    fn render(
+        &mut self,
+        target: vk::Image,
+        rendered: vk::Semaphore,
+        extent: vk::Extent2D,
+        readback: Buffer,
+        index: u32,
+    ) -> Result<(), Error> {
+        let commands = self.gpu.begin()?;
+        // SAFETY: `commands` is recording, `target` was just acquired and has
+        // `extent`, and `readback` has room for every pixel.
+        unsafe { record(&mut self.gpu, commands, target, extent, readback, index) };
+        // SAFETY: as for `vkEndCommandBuffer` in `check::run`.
+        unsafe { self.gpu.device().end_command_buffer(commands) }?;
+        // As in `check::run`, never submit after a validation message: the
+        // recording may be invalid, for example out of bounds.
+        self.check_messages()?;
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.acquired)
+            .stage_mask(vk::PipelineStageFlags2::CLEAR)];
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(rendered)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        // SAFETY: `commands` is executable and came from `gpu`, which owns
+        // everything it uses. `acquired` has a pending signal from the acquire.
+        // `rendered` was last waited on by a presentation of this image, which
+        // finished before the image could be acquired again, or by one that
+        // returned out of date, after which this swapchain is replaced.
+        unsafe { self.gpu.submit(commands, &waits, &signals) }
+    }
+
+    /// Presents `FRAMES` frames, counting them in `self.stats`. If `visible`,
+    /// a skipped frame is an error: the window must have a size.
+    fn frames(&mut self, first: u32, visible: bool) -> Result<(), Error> {
         for index in first..first + FRAMES {
             match self.frame(index)? {
                 Some(matched) => {
                     self.stats.presented += 1;
                     self.stats.matched += u32::from(matched);
                 }
+                None if visible => return Err(Error::Window),
                 None => self.stats.skipped += 1,
             }
         }
         Ok(())
     }
 
+    fn extent(&self) -> Option<vk::Extent2D> {
+        self.swapchain.as_ref().map(|swapchain| swapchain.extent)
+    }
+
     /// Presents, resizes, minimizes and restores, then waits for the device.
     fn run(mut self) -> Result<Stats, Error> {
-        self.frames(0)?;
+        self.frames(0, true)?;
+        let (extent, recreated) = (self.extent(), self.stats.recreated);
         self.window.resize(SIZES[1])?;
-        self.frames(FRAMES)?;
+        self.frames(FRAMES, true)?;
+        self.stats.resized = self.stats.recreated > recreated && self.extent() != extent;
         self.window.show(SW_MINIMIZE);
         // Nothing should be presented while minimized, so the same indices are
         // used again after restoring.
-        self.frames(2 * FRAMES)?;
+        self.frames(2 * FRAMES, false)?;
         self.window.show(SW_RESTORE);
-        self.frames(2 * FRAMES)?;
+        self.frames(2 * FRAMES, true)?;
         Ok(std::mem::take(&mut self.stats))
     }
 }
@@ -555,54 +624,33 @@ unsafe fn record(
     use vk::AccessFlags2 as Access;
     use vk::ImageLayout as Layout;
     use vk::PipelineStageFlags2 as Stage;
-    let barrier = |(old, new): (Layout, Layout),
-                   (src_stage, src_access): (Stage, Access),
-                   (dst_stage, dst_access): (Stage, Access)| {
-        vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(src_stage)
-            .src_access_mask(src_access)
-            .dst_stage_mask(dst_stage)
-            .dst_access_mask(dst_access)
-            .old_layout(old)
-            .new_layout(new)
-            .image(target)
-            .subresource_range(color_range())
-    };
     let clear_write = (Stage::CLEAR, Access::TRANSFER_WRITE);
     let barriers = [
         // Waits for the acquire semaphore, whose wait stage is `CLEAR`.
-        barrier(
-            (Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL),
+        image_barrier(
+            target,
             (Stage::CLEAR, Access::NONE),
             clear_write,
+            (Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL),
         ),
-        barrier(
-            (Layout::TRANSFER_DST_OPTIMAL, Layout::TRANSFER_SRC_OPTIMAL),
+        image_barrier(
+            target,
             clear_write,
             (Stage::COPY, Access::TRANSFER_READ),
+            (Layout::TRANSFER_DST_OPTIMAL, Layout::TRANSFER_SRC_OPTIMAL),
         ),
         // The signal operation after the commands covers presentation.
-        barrier(
-            (Layout::TRANSFER_SRC_OPTIMAL, Layout::PRESENT_SRC_KHR),
+        image_barrier(
+            target,
             (Stage::COPY, Access::NONE),
             (Stage::NONE, Access::NONE),
+            (Layout::TRANSFER_SRC_OPTIMAL, Layout::PRESENT_SRC_KHR),
         ),
     ];
     let [r, g, b, a] = color(index).map(|channel| f32::from(channel) / 255.0);
     let clear = vk::ClearColorValue {
         float32: [r, g, b, a],
     };
-    let copy = vk::BufferImageCopy::default()
-        .image_subresource(
-            vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .layer_count(1),
-        )
-        .image_extent(vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: 1,
-        });
     fn dependency<'a>(barriers: &'a [vk::ImageMemoryBarrier2<'a>]) -> vk::DependencyInfo<'a> {
         vk::DependencyInfo::default().image_memory_barriers(barriers)
     }
@@ -627,7 +675,7 @@ unsafe fn record(
             target,
             Layout::TRANSFER_SRC_OPTIMAL,
             readback.handle,
-            &[copy],
+            &[copy_region(extent)],
         );
         device.cmd_pipeline_barrier2(commands, &dependency(&barriers[2..]));
         gpu.barrier(commands, COPY_WRITE, HOST_READ);
@@ -692,6 +740,42 @@ mod tests {
             let [r, g, b, _] = color(index);
             assert!(r != g && g != b && r != b, "{index}");
             assert_ne!(color(index), color(index + 1));
+        }
+    }
+
+    #[test]
+    fn stats_pass_only_with_every_phase() {
+        let passing = || Stats {
+            presented: 3 * FRAMES,
+            matched: 3 * FRAMES,
+            skipped: FRAMES,
+            recreated: 1,
+            resized: true,
+        };
+        assert!(passing().passed());
+        let failing = [
+            Stats {
+                matched: 3 * FRAMES - 1,
+                ..passing()
+            },
+            Stats {
+                presented: 4 * FRAMES,
+                matched: 4 * FRAMES,
+                skipped: 0,
+                ..passing()
+            },
+            Stats {
+                resized: false,
+                ..passing()
+            },
+            Stats {
+                presented: 2 * FRAMES,
+                matched: 2 * FRAMES,
+                ..passing()
+            },
+        ];
+        for stats in failing {
+            assert!(!stats.passed());
         }
     }
 

@@ -8,7 +8,7 @@ use ash::{Device, vk};
 
 use crate::{Context, Error};
 
-const TIMEOUT_NS: u64 = 10_000_000_000;
+pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// A Vulkan call that tests can make fail. Real allocation failure, timeout
 /// and device loss can't be caused safely on demand.

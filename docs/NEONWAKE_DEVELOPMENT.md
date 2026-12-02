@@ -101,7 +101,7 @@ destroyed while possibly in use.
 `neonwake vulkan-present` checks windowed presentation on Windows. After proving that
 validation works, as `vulkan-check` does, it opens a window for each supported device and:
 
-1. presents three frames;
+1. shows the window, then presents three frames;
 2. resizes the window and presents three more, which must replace the swapchain;
 3. minimizes it and tries three frames, which must be skipped rather than presented;
 4. restores it and presents three more.
@@ -110,8 +110,11 @@ Each presented frame clears the swapchain image to its own color, in a 32-bit UN
 format, and copies it back. Every pixel must match. Any validation message fails the
 check, and work is never submitted after one. Teardown waits for the device, then
 destroys the swapchain, surface and window. If completion is unknown, they are leaked
-with everything else. The exit codes and JSON are the same as for `vulkan-check`, and
-other platforms report untested.
+with everything else. The exit codes and JSON are the same as for `vulkan-check`. On
+other platforms it prints a message and exits 3, untested, with no JSON.
+
+The window ignores the close button, so it stays alive while its surface exists. A
+device that passes `vulkan-check` but can't present to the window fails the check.
 
 The window appears on the desktop while the check runs. FIFO presentation is used, so
 frames wait for the display. This tests the swapchain lifecycle with host-authored
