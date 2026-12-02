@@ -104,8 +104,7 @@ fn run_vulkan_info() -> ExitCode {
     }
 }
 
-fn run_vulkan_check() -> ExitCode {
-    let run = nw_vulkan::check_devices();
+fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
     let checks = list(&run.results, |check| {
         let verdict = match check.profile.is_supported() {
             true if check.passed() => Verdict::Pass,
@@ -243,7 +242,7 @@ fn main() -> ExitCode {
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
              neonwake matrix <results>\n       \
-             neonwake vulkan-info | vulkan-check\n       \
+             neonwake vulkan-info | vulkan-check | vulkan-present\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
@@ -255,7 +254,14 @@ fn main() -> ExitCode {
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["vulkan-info"] => return run_vulkan_info(),
-        ["vulkan-check"] => return run_vulkan_check(),
+        ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
+        #[cfg(windows)]
+        ["vulkan-present"] => return run_vulkan_check(nw_vulkan::check_presentation()),
+        #[cfg(not(windows))]
+        ["vulkan-present"] => {
+            eprintln!("The presentation check needs Windows.");
+            return ExitCode::from(3);
+        }
         ["replay", _] => return run_replay(&args[1], None),
         ["matrix", _] => return run_matrix(&args[1]),
         ["replay", _, "--inject", fault] => {

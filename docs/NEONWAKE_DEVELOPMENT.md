@@ -96,6 +96,40 @@ If validation reports anything before the commands are submitted, they never are
 completion can't be confirmed, the GPU objects are deliberately leaked rather than
 destroyed while possibly in use.
 
+### Presentation
+
+`neonwake vulkan-present` checks windowed presentation on Windows. After proving that
+validation works, as `vulkan-check` does, it opens a window for each supported device and:
+
+1. shows the window, then presents three frames;
+2. resizes the window and presents three more, which must replace the swapchain;
+3. minimizes it and tries three frames, which must be skipped rather than presented;
+4. restores it and presents three more.
+
+Each presented frame clears the swapchain image to its own color, in a 32-bit UNORM
+format, and copies it back. Every pixel must match. Any validation message fails the
+check, and work is never submitted after one. Clipping is disabled so obscured
+pixels remain defined for the full-image comparison. Presentation requires
+`VK_EXT_swapchain_maintenance1` and its instance dependencies. Each presentation
+has a fence, waited with a ten-second timeout before reuse or swapchain retirement;
+queue completion alone is not presentation retirement. Finalization propagates
+errors before reporting success, then destroys the swapchain, surface and window.
+If completion is unknown, they are leaked
+with everything else, and the window stays on screen, not responding, until the process
+exits. The exit codes and JSON are the same as for `vulkan-check`. On
+other platforms it prints a message and exits 3, untested, with no JSON.
+
+The window ignores the close button, so it stays alive while its surface exists. A
+device that passes `vulkan-check` but can't present to the window fails the check.
+Unsupported surface support is rejected before querying its formats. Injected
+presentation timeout and finalization device loss must fail and retain resources.
+The bounded scenario has O(p) time and memory per image for p pixels, and O(1)
+additional retirement state. It still does not measure display timing or pacing.
+
+The window appears on the desktop while the check runs. FIFO presentation is used, so
+frames wait for the display. This tests the swapchain lifecycle with host-authored
+clears, not guest rendering or frame pacing.
+
 The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
 does not cover them. They run the full command logic and each probe. To run them:
 
