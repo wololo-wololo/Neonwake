@@ -100,7 +100,8 @@ For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H) time and
 O(H + F + B + I) metadata. Translation has a fixed expansion bound and no graph
 walk or input-controlled recursion. RX construction copies/protects the bounded
-output once. Per-worker context construction costs O(F log F), TLS allocates 64
+output once, and Runtime construction builds the callback table once in O(F log F).
+Per-worker context construction shares that table in O(1), TLS allocates 64
 logical bytes, and each checked eight-byte service access costs O(log H). Callback
 depth and worker count are enforced before expansion/spawn. The diagnostic wait's
 duration is governed by cancellation and the parent deadline, not an instruction

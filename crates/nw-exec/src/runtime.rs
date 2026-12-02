@@ -14,6 +14,9 @@ pub struct Runtime {
     // every import slot patched to `nw_exec_service` and every TLS slot to
     // `native::tls_address()`, as the `Translation` invariant requires.
     code: BTreeMap<GuestVa, native::Code>,
+    // Safety invariant: maps each `code` key to that entry's `Code::address`.
+    // Built once; each run shares it instead of rebuilding it.
+    callbacks: Arc<BTreeMap<GuestVa, usize>>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
     slots: AtomicU64,
@@ -24,7 +27,7 @@ struct State {
     tls: GuestVa,
     // Safety invariant: every value is `Code::address` of a `Runtime::code`
     // entry, and that `Runtime` is borrowed for as long as this `State` is set.
-    callbacks: BTreeMap<GuestVa, usize>,
+    callbacks: Arc<BTreeMap<GuestVa, usize>>,
     cancel: Arc<AtomicBool>,
     depth: usize,
     error: Option<Error>,
@@ -47,8 +50,10 @@ impl Runtime {
             // Establishes the `code` invariant: the translation is now patched.
             code.insert(address, native::Code::new(&translation.bytes)?);
         }
+        let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
         Ok(Self {
             code,
+            callbacks,
             plan,
             slots: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
@@ -141,11 +146,7 @@ impl Runtime {
             if !template.is_empty() {
                 memory.write_exact(tls, template)?;
             }
-            let callbacks = self
-                .code
-                .iter()
-                .map(|(key, code)| (*key, code.address()))
-                .collect();
+            let callbacks = self.callbacks.clone();
             std::thread::scope(|scope| {
                 let worker = std::thread::Builder::new()
                     .name("guest-fixture".into())
