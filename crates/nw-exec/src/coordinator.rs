@@ -96,17 +96,73 @@ pub trait MemoryPort: Send {
     fn close(&mut self, epoch: u64) -> Result<(), Error>;
 }
 
-/// The six integer argument registers of a guest import call.
+/// The callee of an import call: an opaque index the linker assigns when it
+/// binds imports to providers. The coordinator never interprets it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ImportId(pub u32);
+
+/// A guest import call: its callee, the six integer argument registers and
+/// the guest stack pointer at the call. Stack arguments (the seventh and
+/// later at `rsp + 8 + 8 * i`) are read through checked service access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
+    pub import: ImportId,
     pub args: [u64; 6],
+    pub rsp: GuestVa,
 }
 
-/// The value an import call returns to its participant.
-pub type Response = Result<u64, Error>;
+/// The guest-visible answer to an import call. `Error` is a guest-visible
+/// failure: the participant receives it and goes on. A terminal host failure
+/// is instead the `Err` of [`Participant::call`]. A blocking answer is
+/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. Spawn and
+/// callback answers are future work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reply {
+    Value(u64),
+    Error(Error),
+}
+
+/// The driver's capability to finish one blocked import wait, issued by
+/// [`Coordinator::block`]. Move-only and unique, so a wait completes once.
+/// Only a successful completion consumes it, and every other way a wait ends
+/// (cancellation, close, failure) ends the session, so a token is never
+/// stale within its own coordinator:
+///
+/// ```compile_fail,E0382
+/// use nw_exec::coordinator::{Coordinator, ModelPort, Reply, Sealed, WaitToken};
+/// fn twice(c: &Coordinator<ModelPort>, sealed: &mut Sealed, token: WaitToken) {
+///     let _ = c.complete(sealed, token, Reply::Value(1));
+///     let _ = c.complete(sealed, token, Reply::Value(2));
+/// }
+/// ```
+#[must_use = "a blocked participant waits until its token is completed or the session ends"]
+#[derive(Debug)]
+pub struct WaitToken {
+    coordinator: u64,
+    participant: ParticipantId,
+}
+impl WaitToken {
+    pub fn participant(&self) -> ParticipantId {
+        self.participant
+    }
+}
+
+/// How the driver answered a parked request in the current sealed epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Answer {
+    Reply(Reply),
+    /// Leave the roster blocked until `complete`.
+    Block,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ParticipantId(usize);
+impl ParticipantId {
+    /// The participant's slot: its bit in a quiesced roster.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
@@ -128,7 +184,13 @@ enum Slot {
     },
     /// Admitted by `resume`; the participant has not woken yet.
     Readmitted {
-        response: Option<Response>,
+        reply: Option<Reply>,
+    },
+    /// Answered with `block`: outside the roster, never counted for
+    /// quiescence and without memory access. `complete` sets `reply`; the
+    /// next `resume` readmits it.
+    Blocked {
+        reply: Option<Reply>,
     },
     /// Dropped without `exit`: its stop is unproved.
     Lost,
@@ -233,6 +295,10 @@ impl Quiesced {
     pub fn requests(&self) -> &[(ParticipantId, Request)] {
         &self.requests
     }
+    /// One bit per parked participant slot; blocked participants are absent.
+    pub fn roster(&self) -> u64 {
+        self.epoch.roster
+    }
 }
 
 /// CPU writes are sealed; guest execution is stopped until `resume` or `close`.
@@ -241,7 +307,7 @@ pub struct Sealed {
     coordinator: u64,
     epoch: u64,
     versions: Vec<(BackingId, u64)>,
-    requests: Vec<(ParticipantId, Request, Option<Response>)>,
+    requests: Vec<(ParticipantId, Request, Option<Answer>)>,
 }
 impl Sealed {
     /// Sorted versions of every backing the epoch could write.
@@ -420,8 +486,9 @@ impl<P: MemoryPort> Coordinator<P> {
     }
 
     /// Runs `f` with checked copy-only memory access while every participant
-    /// stays parked. Access exists only during `f`: a service that must block
-    /// returns, waits outside, then calls `service` again to copy results.
+    /// stays parked. Access exists only during `f`: a service that must wait
+    /// copies its inputs, answers with [`Coordinator::block`], and copies its
+    /// results in a later epoch's `service` before [`Coordinator::complete`].
     /// Reentry into guest code from `f` is rejected. A panic in `f` ends the
     /// session.
     pub fn service<T>(
@@ -458,29 +525,99 @@ impl<P: MemoryPort> Coordinator<P> {
         result
     }
 
-    /// Records the result returned to the participant's import call. Every
-    /// request is answered exactly once before `resume`. O(R) for R <= P.
+    /// Records the reply returned to the participant's import call. Every
+    /// request is answered exactly once, by `respond` or `block`, before
+    /// `resume`. O(R) for R <= P requests.
     pub fn respond(
         &self,
         sealed: &mut Sealed,
         participant: ParticipantId,
-        result: Response,
+        reply: Reply,
     ) -> Result<(), Error> {
         let state = self.inner.lock();
-        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
-        let slot = sealed
-            .requests
-            .iter_mut()
-            .find(|(id, _, response)| *id == participant && response.is_none())
-            .ok_or(Error::OutOfOrder)?;
-        slot.2 = Some(result);
+        *self.unanswered(&state, sealed, participant)? = Some(Answer::Reply(reply));
         Ok(())
     }
 
+    /// Answers the participant's import with a wait: at `resume` it leaves
+    /// the roster (blocked, no memory access, not waited for by quiescence)
+    /// while the others are readmitted. The returned token finishes the wait
+    /// with [`Coordinator::complete`] in a later sealed epoch. O(R).
+    pub fn block(
+        &self,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+    ) -> Result<WaitToken, Error> {
+        let state = self.inner.lock();
+        *self.unanswered(&state, sealed, participant)? = Some(Answer::Block);
+        Ok(WaitToken {
+            coordinator: self.inner.id,
+            participant,
+        })
+    }
+
+    /// The answer slot of `participant`'s unanswered request in `sealed`.
+    fn unanswered<'s>(
+        &self,
+        state: &State<P>,
+        sealed: &'s mut Sealed,
+        participant: ParticipantId,
+    ) -> Result<&'s mut Option<Answer>, Error> {
+        self.inner.check(state, sealed.coordinator, sealed.epoch)?;
+        sealed
+            .requests
+            .iter_mut()
+            .find(|(id, _, answer)| *id == participant && answer.is_none())
+            .map(|(_, _, answer)| answer)
+            .ok_or(Error::OutOfOrder)
+    }
+
+    /// Finishes a blocked wait with its reply, after the driver revalidated
+    /// and copied any results through `service` in this sealed epoch. The
+    /// participant rejoins only at the next successful `resume`, never
+    /// mid-epoch. A rejected token is handed back: [`Error::OutOfOrder`]
+    /// while the wait has not started (blocked in this same epoch),
+    /// [`Error::StaleCapability`] for another coordinator's token,
+    /// [`Error::Cancelled`] after cancellation. O(1); O(R) when rejected.
+    pub fn complete(
+        &self,
+        sealed: &mut Sealed,
+        token: WaitToken,
+        reply: Reply,
+    ) -> Result<(), (WaitToken, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(error) = self
+            .inner
+            .check(&state, sealed.coordinator, sealed.epoch)
+            .and_then(|()| state.live())
+        {
+            return Err((token, error));
+        }
+        if token.coordinator != self.inner.id {
+            return Err((token, Error::StaleCapability));
+        }
+        match &mut state.slots[token.participant.0] {
+            Slot::Blocked { reply: slot @ None } => {
+                *slot = Some(reply);
+                Ok(())
+            }
+            _ if sealed
+                .requests
+                .iter()
+                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
+            {
+                Err((token, Error::OutOfOrder))
+            }
+            _ => Err((token, Error::StaleCapability)),
+        }
+    }
+
     /// Reacquires fresh ownership and readmits every parked participant with
-    /// its response. [`Error::Busy`] returns the sealed epoch for a later
-    /// attempt, as does an unanswered request ([`Error::OutOfOrder`]) or
-    /// cancellation ([`Error::Cancelled`], which never readmits guest code).
+    /// its reply, and every blocked participant whose wait was completed.
+    /// Participants answered with `block` become blocked instead. Busy
+    /// returns the sealed epoch for a later attempt, as does an unanswered
+    /// request ([`Error::OutOfOrder`]) or cancellation ([`Error::Cancelled`],
+    /// which never readmits guest code). O(P).
     pub fn resume(&self, sealed: Sealed) -> Result<(), (Sealed, Error)> {
         let mut state = self.inner.lock();
         if let Err(error) = self.inner.check(&state, sealed.coordinator, sealed.epoch) {
@@ -502,16 +639,33 @@ impl<P: MemoryPort> Coordinator<P> {
                 return Err((sealed, error));
             }
         };
-        let mut responses = [None; MAX_PARTICIPANTS];
-        for (id, _, response) in &sealed.requests {
-            responses[id.0] = *response;
+        let mut answers = [None; MAX_PARTICIPANTS];
+        for (id, _, answer) in &sealed.requests {
+            answers[id.0] = *answer;
         }
         let mut readmitted = 0;
-        for (slot, response) in state.slots.iter_mut().zip(responses) {
-            if matches!(slot, Slot::Parked { .. }) {
-                *slot = Slot::Readmitted { response };
-                readmitted += 1;
-            }
+        for (slot, answer) in state.slots.iter_mut().zip(answers) {
+            *slot = match (*slot, answer) {
+                (Slot::Parked { .. }, Some(Answer::Block)) => Slot::Blocked { reply: None },
+                (Slot::Parked { .. }, answer) => {
+                    readmitted += 1;
+                    let reply = match answer {
+                        Some(Answer::Reply(reply)) => Some(reply),
+                        _ => None,
+                    };
+                    Slot::Readmitted { reply }
+                }
+                (
+                    Slot::Blocked {
+                        reply: Some(reply), ..
+                    },
+                    _,
+                ) => {
+                    readmitted += 1;
+                    Slot::Readmitted { reply: Some(reply) }
+                }
+                (slot, _) => slot,
+            };
         }
         state.running += readmitted;
         state.epoch = epoch;
@@ -521,7 +675,7 @@ impl<P: MemoryPort> Coordinator<P> {
         Ok(())
     }
 
-    /// Releases the frozen space. Parked participants wake with
+    /// Releases the frozen space. Parked and blocked participants wake with
     /// [`Error::Closed`] and must exit. A rejected capability is returned.
     pub fn close(&self, sealed: Sealed) -> Result<(), (Sealed, Error)> {
         let mut state = self.inner.lock();
@@ -542,7 +696,8 @@ impl<P: MemoryPort> Coordinator<P> {
     }
 
     /// Cooperative cancellation: running participants stop at their next
-    /// safepoint and parked ones wake, all with [`Error::Cancelled`]. Guest
+    /// safepoint, and parked and blocked ones wake, all with
+    /// [`Error::Cancelled`]. Pending wait tokens are then rejected. Guest
     /// code is never readmitted afterward; the driver quiesces and closes.
     pub fn cancel(&self) {
         let mut state = self.inner.lock();
@@ -646,16 +801,16 @@ impl<P: MemoryPort> Participant<P> {
         self.park(None).map(|_| ())
     }
 
-    /// A guest import: parks with `request` and returns the service result
-    /// after the driver answers it and readmits this participant.
-    pub fn call(&mut self, request: Request) -> Result<u64, Error> {
-        match self.park(Some(request))? {
-            Some(result) => result,
-            None => Err(Error::OutOfOrder),
-        }
+    /// A guest import: parks with `request` and returns the driver's reply
+    /// once it readmits this participant. If the driver answers with
+    /// [`Coordinator::block`], the participant stays here, blocked outside
+    /// the roster and without memory access, until `complete` and a later
+    /// `resume`. `Err` is terminal (cancelled, closed or failed session).
+    pub fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        self.park(Some(request))?.ok_or(Error::OutOfOrder)
     }
 
-    fn park(&mut self, request: Option<Request>) -> Result<Option<Response>, Error> {
+    fn park(&mut self, request: Option<Request>) -> Result<Option<Reply>, Error> {
         let inner = &*self.inner;
         let mut state = inner.lock();
         state.live()?;
@@ -673,11 +828,11 @@ impl<P: MemoryPort> Participant<P> {
         inner.changed.notify_all();
         loop {
             // A session that failed after readmission reports the failure,
-            // not the response.
+            // not the reply. A blocked participant keeps waiting here.
             state.live()?;
-            if let Slot::Readmitted { response } = state.slots[self.slot] {
+            if let Slot::Readmitted { reply } = state.slots[self.slot] {
                 state.slots[self.slot] = Slot::Running;
-                return Ok(response);
+                return Ok(reply);
             }
             state = inner.wait(state, None);
         }
@@ -1451,5 +1606,34 @@ mod tests {
         );
         port.close(epoch).unwrap();
         assert_eq!(check(&port, epoch, 0x1000, 8, false), Err(Error::Closed));
+    }
+
+    #[test]
+    fn a_blocked_participant_has_no_memory_access_and_is_not_running() {
+        let coordinator =
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
+        let mut participant = coordinator.enter().unwrap();
+        participant.write(GuestVa(0x1000), &[1]).unwrap();
+        // The state `resume` gives a participant answered with `block`. The
+        // public API cannot reach it (`call` holds the participant), so set it.
+        {
+            let mut state = coordinator.inner.lock();
+            state.slots[participant.slot] = Slot::Blocked { reply: None };
+            state.running -= 1;
+        }
+        assert_eq!(
+            participant.read(GuestVa(0x1000), &mut [0]),
+            Err(Error::OutOfOrder)
+        );
+        assert_eq!(
+            participant.write(GuestVa(0x1000), &[2]),
+            Err(Error::OutOfOrder)
+        );
+        let quiesced = coordinator.quiesce(Duration::from_secs(10)).unwrap();
+        assert_eq!(quiesced.roster(), 0);
+        let sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        participant.exit();
+        assert_eq!(coordinator.inner.lock().running, 0);
     }
 }
