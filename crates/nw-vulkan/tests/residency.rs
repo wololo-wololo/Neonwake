@@ -221,6 +221,30 @@ fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
 
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
+fn a_node_at_the_top_of_the_address_space_never_wraps_to_address_zero() {
+    let m = Memory::new(256);
+    let out = output(&m);
+    let b = m.allocate(128).unwrap();
+    // A leaf at address zero, and a mapping ending four bytes below 2^64.
+    m.map(range(0, 64), b, 0, Protection::ReadWrite).unwrap();
+    m.map(range(u64::MAX - 67, 64), b, 64, Protection::ReadWrite)
+        .unwrap();
+    node(&m, 0, 0, 0, 0x0bad, true);
+    let mut s = Scheduler::new(m.clone(), 0, 1, 8192).unwrap();
+    // The node's second word would end at 2^64, and its later words would
+    // wrap around into the leaf at address zero.
+    let walk = Walk {
+        root: GuestVa(u64::MAX - 7),
+        selector: 0,
+        max_steps: 1,
+    };
+    let t = s.submit_first_access(&[], walk, out).unwrap();
+    assert_eq!(wait(&mut s, t), Err(Error::InvalidGuestAddress));
+    assert_eq!(s.stats().published, 0);
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
 fn the_traversal_stack_holds_exactly_thirty_one_levels() {
     // A left spine of branch nodes: each visit pops one entry and pushes both
     // children, so after `depth` branches `depth + 1` entries are live. The

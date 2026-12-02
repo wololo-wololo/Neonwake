@@ -141,7 +141,7 @@ impl AddressTable {
         plan: &Plan,
         bindings: &[Binding],
     ) -> Result<Self, Error> {
-        let mut bases = Vec::new();
+        let mut bases = Vec::with_capacity(plan.inputs.len());
         let mut size = 0;
         for bytes in &plan.inputs {
             bases.push(size);

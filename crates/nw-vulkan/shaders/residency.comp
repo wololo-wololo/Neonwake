@@ -43,9 +43,10 @@ void main() {
         if(sp==0u) { result.data[4]=6u; return; }
         uvec2 address=stack[--sp];
         uint node[12];
+        // Words load in order and load_word rejects a word that ends past
+        // 2^64, so a node cannot wrap around to low addresses.
         for(uint i=0u;i<12u;i++) {
             uvec2 at=add64(address,i*4u);
-            if(less64(at,address)) { result.data[4]=1u; return; }
             if(!load_word(at,node[i])) return;
         }
         bool inside=true;

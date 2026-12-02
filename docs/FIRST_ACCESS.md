@@ -176,7 +176,10 @@ group, a readback per output group, an arena, a table, an error buffer and its
 readback. `AllocationUsage` reports actual requested Vulkan
 allocation sizes (including resource requirement padding), device-local allocation
 bytes, allocation count, high-water mark and cumulative uploads. Counts update in
-O(1) on allocation/destruction; maxMemoryAllocationCount is checked before allocation.
+O(1) on allocation/destruction. maxMemoryAllocationCount is checked before
+allocation against this device's own count; the limit is the physical device's,
+and drivers may count other logical devices in the process against it, so the
+check cannot promise success, and a failed allocation is returned as an error.
 They cover owned Vulkan allocations, not driver-private allocations or process RAM.
 
 `resident_bytes` is explicitly unavailable. Portable Vulkan provides no exact

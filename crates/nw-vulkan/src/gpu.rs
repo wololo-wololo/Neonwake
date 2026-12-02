@@ -46,7 +46,12 @@ pub enum Object {
     DescriptorPool(vk::DescriptorPool),
     Fence(vk::Fence),
     Image(vk::Image),
-    Memory(vk::DeviceMemory, u64, bool),
+    Memory {
+        handle: vk::DeviceMemory,
+        // The allocation size, as accounted in `AllocationUsage`.
+        bytes: u64,
+        device_local: bool,
+    },
     Pipeline(vk::Pipeline),
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
@@ -76,7 +81,7 @@ impl Object {
                 Self::DescriptorPool(handle) => device.destroy_descriptor_pool(handle, None),
                 Self::Fence(handle) => device.destroy_fence(handle, None),
                 Self::Image(handle) => device.destroy_image(handle, None),
-                Self::Memory(handle, _, _) => device.free_memory(handle, None),
+                Self::Memory { handle, .. } => device.free_memory(handle, None),
                 Self::Pipeline(handle) => device.destroy_pipeline(handle, None),
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
@@ -111,6 +116,11 @@ pub struct Gpu {
     memory: vk::PhysicalDeviceMemoryProperties,
     atom_size: u64,
     usage: crate::residency::AllocationUsage,
+    // `maxMemoryAllocationCount`, checked against this `Gpu`'s own count. The
+    // limit belongs to the physical device, and a driver may count every
+    // logical device in the process against it, so other `Gpu`s' allocations
+    // are not seen here: passing this check does not guarantee that
+    // `vkAllocateMemory` succeeds, and its failure is returned as an error.
     max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
@@ -269,9 +279,14 @@ impl Gpu {
     /// created without a custom allocator, that nothing else owns or destroys
     /// it, and that `self` already owns every object it was created from.
     pub unsafe fn own(&mut self, object: Object) {
-        if let Object::Memory(_, bytes, local) = object {
+        if let Object::Memory {
+            bytes,
+            device_local,
+            ..
+        } = object
+        {
             self.usage.allocated_bytes += bytes;
-            self.usage.device_local_bytes += if local { bytes } else { 0 };
+            self.usage.device_local_bytes += if device_local { bytes } else { 0 };
             self.usage.allocations += 1;
             self.usage.peak_allocated_bytes = self
                 .usage
@@ -296,9 +311,7 @@ impl Gpu {
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
         crate::schedule_driver::checkpoint()?;
-        if self.usage.allocations >= self.max_allocations
-            || self.usage.allocated_bytes.checked_add(needs.size).is_none()
-        {
+        if self.usage.allocations >= self.max_allocations {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
@@ -312,11 +325,17 @@ impl Gpu {
         // by the field invariant, and `memory_type` only accepts basic flags.
         let memory = unsafe { self.device.allocate_memory(&info, None) }?;
         // SAFETY: `own` needs a new, unowned child, which `memory` is.
-        let local = self.memory.memory_types[kind as usize]
+        let device_local = self.memory.memory_types[kind as usize]
             .property_flags
             .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         // SAFETY: new uniquely owned allocation with its exact size/type metadata.
-        unsafe { self.own(Object::Memory(memory, needs.size, local)) };
+        unsafe {
+            self.own(Object::Memory {
+                handle: memory,
+                bytes: needs.size,
+                device_local,
+            })
+        };
         Ok(memory)
     }
 
@@ -537,9 +556,14 @@ impl Gpu {
     /// # Safety
     /// Same requirements as Object::destroy; object must be owned/accounted here.
     unsafe fn destroy_object(&mut self, object: Object) {
-        if let Object::Memory(_, bytes, local) = object {
+        if let Object::Memory {
+            bytes,
+            device_local,
+            ..
+        } = object
+        {
             self.usage.allocated_bytes -= bytes;
-            self.usage.device_local_bytes -= if local { bytes } else { 0 };
+            self.usage.device_local_bytes -= if device_local { bytes } else { 0 };
             self.usage.allocations -= 1;
         }
         // SAFETY: caller provides the destruction proof for this owned object.
