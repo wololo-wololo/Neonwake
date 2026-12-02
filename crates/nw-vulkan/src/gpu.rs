@@ -112,6 +112,10 @@ pub struct Gpu {
     atom_size: u64,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    // Safety invariant: if true, `in_flight` is true. Set when a submission's
+    // outcome is unknown, so its work may still run with no timeline value
+    // that proves it finished. Never cleared.
+    uncertain: bool,
     closed: bool,
     // Safety invariant: initialized until `Drop::drop` runs.
     context: ManuallyDrop<Context>,
@@ -133,7 +137,7 @@ impl Drop for Gpu {
 }
 impl Gpu {
     fn destroy_idle(&mut self) {
-        debug_assert!(!self.in_flight && !self.closed);
+        debug_assert!(!self.in_flight && !self.uncertain && !self.closed);
         for (_, objects) in std::mem::take(&mut self.batches) {
             for object in objects.into_iter().rev() {
                 // SAFETY: no work is pending and these uniquely owned children
@@ -219,6 +223,7 @@ impl Gpu {
             memory,
             atom_size,
             in_flight: false,
+            uncertain: false,
             closed: false,
             context: ManuallyDrop::new(context),
         };
@@ -586,10 +591,15 @@ impl Gpu {
         // SAFETY: caller supplies valid recorded work, queue and semaphore are
         // live and exclusively accessed; only earlier accepted work is waited
         // on. ALL_COMMANDS signals cover the entire batch's resource uses.
-        match unsafe {
+        let result = unsafe {
             self.device
                 .queue_submit2(self.queue, &infos, vk::Fence::null())
-        } {
+        };
+        // Tests can report an unknown outcome for work that was submitted.
+        let result = result.and_then(|()| {
+            crate::schedule_driver::checkpoint().map_err(|_| vk::Result::ERROR_UNKNOWN)
+        });
+        match result {
             Ok(()) => {
                 self.latest = value;
                 Ok(())
@@ -601,7 +611,12 @@ impl Gpu {
                 self.in_flight = was_pending;
                 Err(e.into())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                // The work may run, but `latest` can't say when it finishes.
+                // `in_flight` is set above, and `uncertain` keeps it set.
+                self.uncertain = true;
+                Err(e.into())
+            }
         }
     }
     pub fn completed(&mut self) -> Result<u64, Error> {
@@ -611,7 +626,9 @@ impl Gpu {
         // SAFETY: a live timeline semaphore owned by this device. No other
         // thread can destroy it while this exclusive borrow exists.
         let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
-        if value >= self.latest {
+        // After an unknown outcome, reaching `latest` doesn't prove that the
+        // uncertain submission finished.
+        if value >= self.latest && !self.uncertain {
             self.in_flight = false;
         }
         Ok(value)
@@ -619,6 +636,10 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
+        }
+        if self.uncertain {
+            // Quarantined until process exit: `Drop` leaks everything.
+            return Err(Error::CompletionUnknown);
         }
         // SAFETY: exclusive access to this device and its only queue. Errors
         // are propagated before claiming success; unknown work stays retained.

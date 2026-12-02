@@ -91,7 +91,9 @@ outputs can be cancelled and retired only after closing guest access. Unknown or
 later device uses remain quarantined, with the instance/loader and mapping leases
 kept alive. Dropping the scheduler is never a completion or cancellation signal.
 Unresolved quarantine lasts until process exit; automatic device restart/resume
-is unsupported. No uncertain dispatch is retried.
+is unsupported. No uncertain dispatch is retried. After an unknown submission
+outcome the device is never treated as idle, even when its timeline reaches the
+last accepted value: device finish reports `CompletionUnknown` and drop leaks it.
 
 `finish` stops admission, polls, returns Timeout while work remains, and performs
 fallible device-idle and destruction before returning success. Validation messages
@@ -210,7 +212,8 @@ publication, guard bytes, unmap while pending, independent backings in flight,
 A hardware test checks that extra dispatches and draws add only their per-batch
 objects. Six injected preparation failures exercise real Vulkan resources,
 including a mapped upload failure. An injected invalidate failure after actual completion
-closes guest memory and retires completed resources. Model tests additionally
+closes guest memory and retires completed resources. An injected unknown result
+for a real submission keeps the device quarantined. Model tests additionally
 cover unknown submission, device/query loss, truncated output, stale tokens,
 capacity, reversed/contended backing acquisition, teardown failure and shutdown.
 Injected device loss is not evidence of recovery from a real driver loss.

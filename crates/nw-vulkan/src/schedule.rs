@@ -35,10 +35,10 @@ impl From<nw_memory::Error> for Error {
 }
 impl From<crate::Error> for Error {
     fn from(value: crate::Error) -> Self {
-        if value == crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) {
-            Self::DeviceLost
-        } else {
-            Self::Vulkan(value)
+        match value {
+            crate::Error::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) => Self::DeviceLost,
+            crate::Error::CompletionUnknown => Self::CompletionUnknown,
+            value => Self::Vulkan(value),
         }
     }
 }

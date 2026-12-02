@@ -739,6 +739,29 @@ mod tests {
     }
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
+    fn an_unknown_submission_outcome_is_never_declared_idle() {
+        let mut driver = Vulkan::new(0).unwrap();
+        let mut batch = driver.prepare(&transform_plan()).unwrap();
+        // The work is submitted, but its outcome is reported as unknown.
+        FAULT.set((1, 0));
+        let result = driver.submit(&mut batch, 1);
+        FAULT.set((0, 0));
+        assert!(matches!(result, Err(SubmitError::Unknown(_))));
+        // The timeline still reports the last accepted value, zero, at once,
+        // and later even the uncertain value. Neither proves idleness.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while driver.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(driver.finish(), Err(Error::CompletionUnknown));
+        assert!(driver.retained_objects() > 0);
+        assert!(driver.messages().is_empty(), "{:?}", driver.messages());
+        // Dropping leaks the quarantined device instead of destroying it.
+        drop(driver);
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
     fn a_reused_batch_id_is_an_error_that_keeps_both_owners() {
         let mut driver = Vulkan::new(0).unwrap();
         let batch = driver.prepare(&transform_plan()).unwrap();

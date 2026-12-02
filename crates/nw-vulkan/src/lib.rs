@@ -46,6 +46,8 @@ pub enum Error {
     InvalidMemoryRange,
     /// A batch with this id is already retained; nothing was moved into it.
     DuplicateBatch,
+    /// A submission's outcome is unknown, so the device is never destroyed.
+    CompletionUnknown,
     Vulkan(vk::Result),
 }
 
