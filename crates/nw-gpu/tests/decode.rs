@@ -49,7 +49,7 @@ fn ib(address: u64, dwords: u32, chain: bool) -> Vec<u32> {
         &[
             address as u32,
             (address >> 32) as u32,
-            dwords | u32::from(chain) << 20,
+            dwords | u32::from(chain) << 20 | 1 << 23,
         ],
     )
 }
@@ -71,6 +71,16 @@ fn compute_state(shader: u64) -> Vec<u32> {
     .concat()
 }
 
+/// COMPUTE_SHADER_EN and FORCE_START_AT_000.
+const INITIATOR: u32 = 1 | 1 << 2;
+
+fn dispatch(groups: [u32; 3]) -> Vec<u32> {
+    packet(
+        op::DISPATCH_DIRECT,
+        &[groups[0], groups[1], groups[2], INITIATOR],
+    )
+}
+
 fn run(
     m: &Memory,
     queue: Queue,
@@ -88,11 +98,7 @@ fn reason(m: &Memory, queue: Queue, words: &[u32]) -> Reason {
 fn dispatch_records_registers_program_threads_and_order() {
     let m = memory();
     let shader = 0x1234_5678_9A00;
-    let words = [
-        compute_state(shader),
-        packet(op::DISPATCH_DIRECT, &[4, 2, 1, 1]),
-    ]
-    .concat();
+    let words = [compute_state(shader), dispatch([4, 2, 1])].concat();
     let d = run(&m, Queue::Compute, &words).unwrap();
     assert_eq!(d.buffers.len(), 1);
     assert_eq!(d.commands.len(), 3);
@@ -114,6 +120,7 @@ fn dispatch_records_registers_program_threads_and_order() {
             groups: Groups::Direct([4, 2, 1]),
             shader: GuestVa(shader),
             threads: [64, 1, 1],
+            wave32: false,
         }
     );
     assert_eq!(
@@ -129,9 +136,8 @@ fn dispatch_records_registers_program_threads_and_order() {
 #[test]
 fn missing_or_cleared_state_is_reported_not_guessed() {
     let m = memory();
-    let dispatch = packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]);
     assert_eq!(
-        reason(&m, Queue::Compute, &dispatch),
+        reason(&m, Queue::Compute, &dispatch([1, 1, 1])),
         Reason::MissingState {
             what: "COMPUTE_PGM_LO"
         }
@@ -147,11 +153,11 @@ fn missing_or_cleared_state_is_reported_not_guessed() {
     ));
     let indirect = [
         compute_state(0x1000),
-        packet(op::DISPATCH_INDIRECT, &[0, 1]),
+        packet(op::DISPATCH_INDIRECT, &[0, INITIATOR]),
     ]
     .concat();
     assert_eq!(
-        reason(&m, Queue::Compute, &indirect),
+        reason(&m, Queue::Graphics, &indirect),
         Reason::MissingState { what: "SET_BASE" }
     );
     // The same offsets in another register space are not compute state.
@@ -160,7 +166,7 @@ fn missing_or_cleared_state_is_reported_not_guessed() {
             op::SET_CONTEXT_REG,
             &[reg::COMPUTE_NUM_THREAD_X, 64, 1, 1, 0, 0, 0x10, 0],
         ),
-        packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
+        dispatch([1, 1, 1]),
     ]
     .concat();
     assert_eq!(
@@ -176,7 +182,7 @@ fn missing_or_cleared_state_is_reported_not_guessed() {
         packet(op::CLEAR_STATE, &[0]),
         packet(op::NUM_INSTANCES, &[1]),
         packet(op::DRAW_INDEX_AUTO, &[3, 2]),
-        packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
+        dispatch([1, 1, 1]),
     ]
     .concat();
     let d = run(&m, Queue::Graphics, &words).unwrap();
@@ -203,20 +209,67 @@ fn indirect_dispatch_and_draws_report_their_argument_and_index_ranges() {
             packet(op::SET_BASE, &payload)
         }
     };
-    let compute = [
+    let range = |a, n| ByteRange::new(GuestVa(a), n).unwrap();
+    let groups = |queue, words: &[u32]| match run(&m, queue, words).unwrap().commands.last() {
+        Some(c) => c.op.accesses().collect::<Vec<_>>(),
+        None => unreachable!(),
+    };
+    let on_graphics = [
         compute_state(0x2000),
         base(true),
-        compute_packet(op::DISPATCH_INDIRECT, &[12, 1]),
+        compute_packet(op::DISPATCH_INDIRECT, &[12, INITIATOR]),
     ]
     .concat();
-    let d = run(&m, Queue::Compute, &compute).unwrap();
-    let range = |a, n| ByteRange::new(GuestVa(a), n).unwrap();
-    assert_eq!(
-        d.commands.last().unwrap().op.accesses().collect::<Vec<_>>(),
+    let read = |a| {
         [Access {
-            range: range(args + 12, 12),
-            write: false
+            range: range(a, 12),
+            write: false,
         }]
+    };
+    assert_eq!(groups(Queue::Graphics, &on_graphics), read(args + 12));
+    let on_compute = [
+        compute_state(0x2000),
+        compute_packet(
+            op::DISPATCH_INDIRECT,
+            &[(args + 24) as u32, (args >> 32) as u32, INITIATOR],
+        ),
+    ]
+    .concat();
+    assert_eq!(groups(Queue::Compute, &on_compute), read(args + 24));
+    // Each queue rejects the other's form; the compute queue has no SET_BASE.
+    assert_eq!(
+        reason(
+            &m,
+            Queue::Compute,
+            &[
+                compute_state(0x2000),
+                compute_packet(op::DISPATCH_INDIRECT, &[12, INITIATOR])
+            ]
+            .concat()
+        ),
+        Reason::Malformed {
+            opcode: op::DISPATCH_INDIRECT
+        }
+    );
+    assert_eq!(
+        reason(&m, Queue::Graphics, &on_compute),
+        Reason::Malformed {
+            opcode: op::DISPATCH_INDIRECT
+        }
+    );
+    assert_eq!(
+        reason(&m, Queue::Compute, &base(true)),
+        Reason::WrongQueue {
+            opcode: op::SET_BASE
+        }
+    );
+    assert_eq!(
+        reason(
+            &m,
+            Queue::Graphics,
+            &packet(op::SET_BASE, &[1, args as u32 + 2, 0x12])
+        ),
+        Reason::Misaligned { address: args + 2 }
     );
     let index = BASE + 0x2000;
     let graphics = [
@@ -289,7 +342,7 @@ fn writes_copies_waits_and_releases_report_reads_and_writes() {
             &[0x28, 2 << 29 | 1 << 24, lo + 0x300, hi, 5, 6, 0],
         ),
         packet(op::EVENT_WRITE, &[0x14]),
-        packet(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0]),
+        packet(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0, 0]),
     ]
     .concat();
     let d = run(&m, Queue::Graphics, &words).unwrap();
@@ -402,7 +455,7 @@ fn calls_return_chains_do_not_and_depth_and_cycles_are_bounded() {
         })
         .collect();
     assert_eq!(events, [(1, 1), (3, 0), (2, 2)]);
-    assert_eq!(d.buffers[1].range, ByteRange::new(GuestVa(one), 8).unwrap());
+    assert_eq!(d.buffers[1], ByteRange::new(GuestVa(one), 8).unwrap());
 
     // A called buffer can't call again.
     put(&m, one, &ib(two, 2, false));
@@ -550,6 +603,11 @@ fn unsupported_framing_and_queue_errors_name_their_packet() {
         packet(op::DRAW_INDEX_AUTO, &[3, 2]),
         packet(op::NUM_INSTANCES, &[1]),
         packet(op::CLEAR_STATE, &[0]),
+        packet(op::INDEX_TYPE, &[0]),
+        packet(op::INDEX_BASE, &[0, 0]),
+        packet(op::INDEX_BUFFER_SIZE, &[1]),
+        packet(op::CONTEXT_CONTROL, &[0, 0]),
+        packet(op::PFP_SYNC_ME, &[0]),
     ] {
         assert_eq!(
             reason(&m, Queue::Compute, &graphics),
@@ -598,8 +656,9 @@ fn buffer_and_dword_budgets_are_checked_before_fetching() {
 }
 
 #[test]
-fn work_grows_linearly_with_the_submission() {
-    // Counts, not timings: commands, fetched buffers and data per size.
+fn commands_and_data_grow_one_entry_per_packet() {
+    // Counts, not timings. The interval sets' growth is measured separately
+    // (docs/GPU_COMMANDS.md).
     let m = memory();
     for n in [16u32, 256, 4096] {
         let words: Vec<u32> = (0..n)
@@ -610,4 +669,259 @@ fn work_grows_linearly_with_the_submission() {
         assert_eq!(d.data.len(), n as usize);
         assert_eq!(d.buffers.len(), 1);
     }
+}
+
+#[test]
+fn calling_one_chained_buffer_twice_is_not_a_cycle() {
+    let m = memory();
+    let (x, y) = (BASE + 0x1_0000, BASE + 0x2_0000);
+    put(&m, x, &ib(y, 2, true));
+    put(&m, y, &packet(op::EVENT_WRITE, &[7]));
+    let words = [ib(x, 4, false), ib(x, 4, false)].concat();
+    let d = run(&m, Queue::Graphics, &words).unwrap();
+    assert_eq!(d.buffers.len(), 5);
+    assert_eq!(d.commands.len(), 2);
+    // The cycle key includes the size: (x, 4) then (x, 8) is new, and the
+    // cycle is found on the second visit of (x, 8).
+    put(&m, x, &[ib(x, 8, true), vec![pm4::FILLER; 4]].concat());
+    let error = run(&m, Queue::Graphics, &ib(x, 4, true)).unwrap_err();
+    assert_eq!(error.reason, Reason::ChainCycle { address: x });
+    assert_eq!(
+        error.at,
+        Some(Location {
+            buffer: 2,
+            offset: 0
+        })
+    );
+}
+
+#[test]
+fn buffers_after_shader_work_are_not_fetched() {
+    // A shader may write any memory, so a later buffer's bytes are unknown
+    // when decoding.
+    let m = memory();
+    let x = BASE + 0x1_0000;
+    put(&m, x, &packet(op::EVENT_WRITE, &[1]));
+    for work in [
+        [compute_state(0x1000), dispatch([1, 1, 1])].concat(),
+        [
+            packet(op::NUM_INSTANCES, &[1]),
+            packet(op::DRAW_INDEX_AUTO, &[3, 2]),
+        ]
+        .concat(),
+    ] {
+        for chain in [false, true] {
+            let words = [work.clone(), ib(x, 2, chain)].concat();
+            assert_eq!(
+                reason(&m, Queue::Graphics, &words),
+                Reason::FetchAfterShaderWork { address: x }
+            );
+        }
+        // Buffers fetched before the work are fine.
+        let words = [ib(x, 2, false), work.clone()].concat();
+        assert!(run(&m, Queue::Graphics, &words).is_ok());
+    }
+}
+
+#[test]
+fn dispatch_threads_and_initiator_are_checked() {
+    let m = memory();
+    let with = |threads: [u32; 3], initiator: u32| {
+        [
+            sh(reg::COMPUTE_NUM_THREAD_X, &threads),
+            sh(reg::COMPUTE_PGM_LO, &[0x10, 0]),
+            packet(op::DISPATCH_DIRECT, &[1, 1, 1, initiator]),
+        ]
+        .concat()
+    };
+    let decoded = |threads, initiator| match run(&m, Queue::Compute, &with(threads, initiator))
+        .unwrap()
+        .commands
+        .last()
+        .map(|c| c.op.clone())
+    {
+        Some(Op::Dispatch {
+            threads, wave32, ..
+        }) => (threads, wave32),
+        _ => unreachable!(),
+    };
+    // 1024 needs 11 bits; NUM_THREAD_FULL has 16.
+    assert_eq!(decoded([1024, 1, 1], INITIATOR), ([1024, 1, 1], false));
+    assert_eq!(decoded([0xFFFF, 1, 1], INITIATOR), ([0xFFFF, 1, 1], false));
+    // ORDER_MODE is ordering only; CS_W32_EN selects wave32.
+    assert_eq!(
+        decoded([32, 1, 1], INITIATOR | 1 << 6 | 1 << 15),
+        ([32, 1, 1], true)
+    );
+    let field = |threads, initiator| match reason(&m, Queue::Compute, &with(threads, initiator)) {
+        Reason::UnsupportedField { field, .. } => field,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(field([64, 0, 1], INITIATOR), "zero threads");
+    assert_eq!(
+        field([64, 1, 1 << 16 | 1], INITIATOR),
+        "partial thread group"
+    );
+    assert_eq!(field([64, 1, 1], 1), "start offset");
+    // USE_THREAD_DIMENSIONS would make the counts threads, not groups.
+    assert_eq!(field([64, 1, 1], INITIATOR | 1 << 5), "dispatch initiator");
+    assert_eq!(field([64, 1, 1], INITIATOR | 1 << 1), "dispatch initiator");
+}
+
+#[test]
+fn reserved_and_unmodelled_fields_are_rejected() {
+    let m = memory();
+    let a = BASE + 0x4000;
+    let (lo, hi) = (a as u32, (a >> 32) as u32);
+    let fetched = BASE;
+    for (words, field) in [
+        // WR_ONE_ADDR
+        (
+            packet(op::WRITE_DATA, &[5 << 8 | 1 << 16, lo, hi, 1, 2]),
+            "one address",
+        ),
+        // Destination select is four bits: 0xD is not memory.
+        (
+            packet(op::WRITE_DATA, &[0xD << 8, lo, hi, 1]),
+            "destination",
+        ),
+        // SAIC, DAIC
+        (
+            packet(op::DMA_DATA, &[0, lo, hi, lo + 64, hi, 1 << 28 | 16]),
+            "no address increment",
+        ),
+        (
+            packet(op::DMA_DATA, &[0, lo, hi, lo + 64, hi, 1 << 29 | 16]),
+            "no address increment",
+        ),
+        // SAS and DAS each select a register address space.
+        (
+            packet(op::DMA_DATA, &[0, lo, hi, lo + 64, hi, 1 << 26 | 16]),
+            "register address space",
+        ),
+        (
+            packet(op::DMA_DATA, &[0, lo, hi, lo + 64, hi, 1 << 27 | 16]),
+            "register address space",
+        ),
+        (
+            packet(op::DMA_DATA, &[0, lo, hi, lo + 64, hi, 0]),
+            "zero bytes",
+        ),
+        // Selects are checked before the byte count.
+        (
+            packet(op::DMA_DATA, &[1 << 29, lo, hi, lo, hi, 0]),
+            "source",
+        ),
+        (
+            packet(op::DMA_DATA, &[1 << 20, lo, hi, lo, hi, 4]),
+            "destination",
+        ),
+        (packet(op::SET_SH_REG, &[1 << 28, 1]), "register index"),
+        (
+            packet(op::INDIRECT_BUFFER, &[lo, hi, 4]),
+            "buffer not valid",
+        ),
+        (
+            packet(op::WAIT_REG_MEM, &[1 << 4 | 1 << 6 | 3, lo, hi, 0, 0, 0]),
+            "operation",
+        ),
+        (
+            packet(op::RELEASE_MEM, &[0, 3 << 24, 0, 0, 0, 0, 0]),
+            "interrupt select",
+        ),
+        (
+            packet(op::RELEASE_MEM, &[0, 1 << 29 | 1 << 16, lo, hi, 0, 0, 0]),
+            "destination",
+        ),
+    ] {
+        assert_eq!(
+            reason(&m, Queue::Graphics, &words),
+            Reason::UnsupportedField {
+                opcode: pm4::opcode(words[0]),
+                field
+            },
+            "{field}"
+        );
+    }
+    for words in [
+        packet(op::ACQUIRE_MEM, &[0]),
+        packet(op::CLEAR_STATE, &[0, 0]),
+        packet(op::CONTEXT_CONTROL, &[0]),
+        packet(op::PFP_SYNC_ME, &[0, 0]),
+        // A fill writes whole dwords.
+        packet(op::DMA_DATA, &[2 << 29, 0, 0, lo, hi, 6]),
+    ] {
+        assert_eq!(
+            reason(&m, Queue::Graphics, &words),
+            Reason::Malformed {
+                opcode: pm4::opcode(words[0])
+            }
+        );
+    }
+    // Address bits above 47 are reserved.
+    assert_eq!(
+        reason(
+            &m,
+            Queue::Graphics,
+            &packet(op::WRITE_DATA, &[5 << 8, lo, 0xABCD_0012, 1])
+        ),
+        Reason::AddressOverflow
+    );
+    assert_eq!(
+        reason(
+            &m,
+            Queue::Graphics,
+            &packet(op::WAIT_REG_MEM, &[1 << 4, lo + 2, hi, 0, 0, 0])
+        ),
+        Reason::Misaligned { address: a + 2 }
+    );
+    // Interrupt selects 1 and 2 both interrupt.
+    let d = run(
+        &m,
+        Queue::Graphics,
+        &packet(op::RELEASE_MEM, &[0, 2 << 24, 0, 0, 0, 0, 0]),
+    )
+    .unwrap();
+    assert!(matches!(
+        d.commands[0].op,
+        Op::Release {
+            interrupt: true,
+            write: None,
+            ..
+        }
+    ));
+    // A release that writes the submitted buffer changes fetched commands.
+    let words = packet(
+        op::RELEASE_MEM,
+        &[
+            0,
+            1 << 29,
+            fetched as u32 + 4,
+            (fetched >> 32) as u32,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(
+        reason(&m, Queue::Graphics, &words),
+        Reason::WritesCommands {
+            address: fetched + 4
+        }
+    );
+    // An empty bound index buffer can't serve an indexed indirect draw.
+    let words = [
+        packet(op::SET_BASE, &[1, lo, hi]),
+        packet(op::INDEX_TYPE, &[0]),
+        packet(op::INDEX_BASE, &[lo, hi]),
+        packet(op::INDEX_BUFFER_SIZE, &[0]),
+        packet(op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]),
+    ]
+    .concat();
+    assert_eq!(
+        reason(&m, Queue::Graphics, &words),
+        Reason::MissingState {
+            what: "INDEX_BUFFER_SIZE"
+        }
+    );
 }

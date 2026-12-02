@@ -10,8 +10,9 @@
 //!   belong to the scheduler.
 //! - Command memory is read once, here. A submission whose commands would be
 //!   produced or changed by its own earlier packets is rejected
-//!   ([`Reason::GpuProducedCommands`], [`Reason::WritesCommands`]) rather than
-//!   decoded from bytes the GPU might not see.
+//!   ([`Reason::GpuProducedCommands`], [`Reason::WritesCommands`],
+//!   [`Reason::FetchAfterShaderWork`]) rather than decoded from bytes the GPU
+//!   might not see.
 //! - Packets whose effect depends on GPU-time memory values (predication,
 //!   conditional execution) and every packet outside the subset are rejected
 //!   with a reason code, never skipped.
@@ -47,7 +48,7 @@ pub enum RegSpace {
 
 impl RegSpace {
     /// Absolute dword register base and number of registers.
-    pub const fn bounds(self) -> (u32, u32) {
+    const fn bounds(self) -> (u32, u32) {
         match self {
             Self::Config => (0x2000, 0x0C00),
             Self::Sh => (0x2C00, 0x0400),
@@ -94,7 +95,7 @@ pub enum Reason {
         opcode: u32,
         field: &'static str,
     },
-    /// Wrong payload length or a reserved value.
+    /// Wrong payload length or a reserved value. `NOP` takes any length.
     Malformed {
         opcode: u32,
     },
@@ -113,12 +114,15 @@ pub enum Reason {
         address: u64,
         error: nw_memory::Error,
     },
+    /// Past the end of the address space, or reserved address bits above
+    /// bit 47 are set.
     AddressOverflow,
     Misaligned {
         address: u64,
     },
     EmptyBuffer,
     CallDepth,
+    /// A chain back to a buffer already chained to at the same call level.
     ChainCycle {
         address: u64,
     },
@@ -132,18 +136,19 @@ pub enum Reason {
     WritesCommands {
         address: u64,
     },
-}
-
-/// A fetched command buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Buffer {
-    pub range: ByteRange,
-    pub words: Vec<u32>,
+    /// A buffer would be fetched after a dispatch or draw of the same
+    /// submission. Shaders may write any memory, so its bytes can't be trusted
+    /// until that work has run, and decoding reads them now.
+    FetchAfterShaderWork {
+        address: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
-    pub buffers: Vec<Buffer>,
+    /// The guest range of each fetched buffer, in fetch order. Their words are
+    /// not kept: commands carry everything decoded from them.
+    pub buffers: Vec<ByteRange>,
     pub commands: Vec<Command>,
     /// Register values and `WRITE_DATA` payloads, referenced by range.
     pub data: Vec<u32>,
@@ -174,7 +179,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    pub const fn bytes(self) -> u64 {
+    const fn bytes(self) -> u64 {
         match self {
             Self::U8 => 1,
             Self::U16 => 2,
@@ -231,6 +236,8 @@ pub enum Op {
         /// Start of the compute program; its length is the compiler's to find.
         shader: GuestVa,
         threads: [u32; 3],
+        /// `CS_W32_EN`: the program runs in wave32 rather than wave64.
+        wave32: bool,
     },
     Draw(Draw),
     WriteData {
@@ -306,31 +313,37 @@ impl Op {
 
 /// Decodes the `dwords`-long buffer at `root` on `queue`.
 ///
-/// Cost: O(D log B + W log W) time and O(D) memory for D fetched dwords, B
-/// buffers and W written ranges; D and B are capped before anything is read.
+/// Cost: O(D + (B + W) log(B + W)) time for D fetched dwords, B buffers and W
+/// written ranges; D and B are capped before anything is read. Memory is the
+/// commands and data produced, plus the words of at most two buffers (the
+/// submitted one and one it called), since a buffer's words are dropped once
+/// it has been decoded.
 pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Result<Decoded, Error> {
     let mut d = Decoder {
         memory,
+        queue,
         buffers: Vec::new(),
         fetched_dwords: 0,
         fetched: Intervals::default(),
         written: Intervals::default(),
-        chains: BTreeSet::new(),
+        shader_work: false,
+        scratch: Vec::new(),
         state: State::default(),
         commands: Vec::new(),
         data: Vec::new(),
     };
-    let first = d
+    let (buffer, words) = d
         .fetch(root.0, dwords)
         .map_err(|reason| Error { at: None, reason })?;
     // Explicit stack: guest input never controls recursion.
     let mut stack = vec![Frame {
-        buffer: first,
+        buffer,
+        words,
         position: 0,
+        chains: BTreeSet::new(),
     }];
     while let Some(frame) = stack.last_mut() {
-        let words = &d.buffers[frame.buffer].words;
-        if frame.position == words.len() {
+        if frame.position == frame.words.len() {
             stack.pop();
             continue;
         }
@@ -343,45 +356,35 @@ pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Resu
             reason,
         };
         let packet =
-            crate::packet_at(words, frame.position).map_err(|e| fail(Reason::Framing(e)))?;
+            crate::packet_at(&frame.words, frame.position).map_err(|e| fail(Reason::Framing(e)))?;
+        let next = d.packet(&packet, at).map_err(fail)?;
         frame.position += 1 + packet.payload.len();
-        let next = d
-            .state
-            .packet(
-                queue,
-                &packet,
-                &mut d.commands,
-                &mut d.data,
-                &mut d.written,
-                &d.fetched,
-                at,
-            )
-            .map_err(fail)?;
         match next {
             Next::Continue => {}
             Next::Call { address, dwords } => {
                 if stack.len() > MAX_CALL_DEPTH {
                     return Err(fail(Reason::CallDepth));
                 }
-                let buffer = d.fetch(address, dwords).map_err(fail)?;
+                let (buffer, words) = d.fetch(address, dwords).map_err(fail)?;
                 stack.push(Frame {
                     buffer,
+                    words,
                     position: 0,
+                    chains: BTreeSet::new(),
                 });
             }
             Next::Chain { address, dwords } => {
                 // A chain never returns, so the rest of this buffer is unused.
-                // Revisiting a target can only loop until the budget runs out.
-                if !d.chains.insert((address, dwords)) {
+                // Revisiting a target at the same level can only loop until the
+                // budget runs out. Each call starts a new level, so calling one
+                // chained buffer twice is not a cycle.
+                if !frame.chains.insert((address, dwords)) {
                     return Err(fail(Reason::ChainCycle { address }));
                 }
-                let buffer = d.fetch(address, dwords).map_err(fail)?;
-                if let Some(top) = stack.last_mut() {
-                    *top = Frame {
-                        buffer,
-                        position: 0,
-                    };
-                }
+                let (buffer, words) = d.fetch(address, dwords).map_err(fail)?;
+                frame.buffer = buffer;
+                frame.words = words;
+                frame.position = 0;
             }
         }
     }
@@ -394,7 +397,10 @@ pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Resu
 
 struct Frame {
     buffer: usize,
+    words: Vec<u32>,
     position: usize,
+    /// Chain targets taken at this call level.
+    chains: BTreeSet<(u64, u32)>,
 }
 
 enum Next {
@@ -405,18 +411,23 @@ enum Next {
 
 struct Decoder<'m> {
     memory: &'m Memory,
-    buffers: Vec<Buffer>,
+    queue: Queue,
+    buffers: Vec<ByteRange>,
     fetched_dwords: usize,
     fetched: Intervals,
     written: Intervals,
-    chains: BTreeSet<(u64, u32)>,
+    /// A dispatch or draw has been decoded, so later fetches may see bytes a
+    /// shader is yet to write.
+    shader_work: bool,
+    /// Reused read buffer, so fetching doesn't allocate bytes per buffer.
+    scratch: Vec<u8>,
     state: State,
     commands: Vec<Command>,
     data: Vec<u32>,
 }
 
 impl Decoder<'_> {
-    fn fetch(&mut self, address: u64, dwords: u32) -> Result<usize, Reason> {
+    fn fetch(&mut self, address: u64, dwords: u32) -> Result<(usize, Vec<u32>), Reason> {
         if dwords == 0 {
             return Err(Reason::EmptyBuffer);
         }
@@ -431,9 +442,13 @@ impl Decoder<'_> {
         if let Some(address) = self.written.overlap(range) {
             return Err(Reason::GpuProducedCommands { address });
         }
-        let mut bytes = vec![0; dwords as usize * 4];
+        if self.shader_work {
+            return Err(Reason::FetchAfterShaderWork { address });
+        }
+        let bytes = &mut self.scratch;
+        bytes.resize(dwords as usize * 4, 0);
         self.memory
-            .read_exact(range.start(), &mut bytes)
+            .read_exact(range.start(), bytes)
             .map_err(|error| Reason::Memory { address, error })?;
         let words = bytes
             .as_chunks::<4>()
@@ -443,8 +458,19 @@ impl Decoder<'_> {
             .collect();
         self.fetched_dwords = total;
         self.fetched.insert(range);
-        self.buffers.push(Buffer { range, words });
-        Ok(self.buffers.len() - 1)
+        self.buffers.push(range);
+        Ok((self.buffers.len() - 1, words))
+    }
+
+    /// Records a write by a packet, rejecting writes to fetched commands.
+    fn record(&mut self, range: ByteRange) -> Result<(), Reason> {
+        match self.fetched.overlap(range) {
+            Some(address) => Err(Reason::WritesCommands { address }),
+            None => {
+                self.written.insert(range);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -495,8 +521,21 @@ fn aligned(address: u64, bytes: u64, align: u64) -> Result<ByteRange, Reason> {
     range(address, bytes)
 }
 
-fn address(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | u64::from(hi & 0xFFFF) << 32
+/// A 48-bit packet address; its high dword's upper 16 bits are reserved.
+fn address(lo: u32, hi: u32) -> Result<u64, Reason> {
+    if hi > 0xFFFF {
+        return Err(Reason::AddressOverflow);
+    }
+    Ok(u64::from(lo) | u64::from(hi) << 32)
+}
+
+/// `COMPUTE_DISPATCH_INITIATOR` bits the subset accepts.
+mod initiator {
+    pub const COMPUTE_SHADER_EN: u32 = 1;
+    pub const FORCE_START_AT_000: u32 = 1 << 2;
+    pub const ORDER_MODE: u32 = 1 << 6;
+    pub const CS_W32_EN: u32 = 1 << 15;
+    pub const SUPPORTED: u32 = COMPUTE_SHADER_EN | FORCE_START_AT_000 | ORDER_MODE | CS_W32_EN;
 }
 
 #[derive(Default)]
@@ -518,17 +557,21 @@ impl State {
             .ok_or(Reason::MissingState { what })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn packet(
-        &mut self,
-        queue: Queue,
-        packet: &Packet<'_>,
-        commands: &mut Vec<Command>,
-        data: &mut Vec<u32>,
-        written: &mut Intervals,
-        fetched: &Intervals,
-        at: Location,
-    ) -> Result<Next, Reason> {
+    /// One `COMPUTE_NUM_THREAD_*` value: a full group size of 1 to 65,535
+    /// threads, with no partial group.
+    fn threads(&self, offset: u32, what: &'static str, opcode: u32) -> Result<u32, Reason> {
+        let value = self.register(offset, what)?;
+        let field = match value {
+            0 => "zero threads",
+            0x1_0000.. => "partial thread group",
+            _ => return Ok(value),
+        };
+        Err(Reason::UnsupportedField { opcode, field })
+    }
+}
+
+impl Decoder<'_> {
+    fn packet(&mut self, packet: &Packet<'_>, at: Location) -> Result<Next, Reason> {
         if pm4::packet_type(packet.header) == 2 {
             return Ok(Next::Continue);
         }
@@ -536,22 +579,25 @@ impl State {
         let p = packet.payload;
         let malformed = Reason::Malformed { opcode };
         let exact = |n: usize| if p.len() == n { Ok(()) } else { Err(malformed) };
+        let queue = self.queue;
         let graphics_only = || match queue {
             Queue::Graphics => Ok(()),
             Queue::Compute => Err(Reason::WrongQueue { opcode }),
         };
-        let mut record = |range: ByteRange| match fetched.overlap(range) {
-            Some(address) => Err(Reason::WritesCommands { address }),
-            None => {
-                written.insert(range);
-                Ok(())
-            }
-        };
+        let unsupported = |field| Reason::UnsupportedField { opcode, field };
+        let shader_type = (packet.header >> 1 & 1) as usize;
+        let state = &mut self.state;
         let op = match opcode {
-            op::NOP | op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {
-                if opcode == op::CONTEXT_CONTROL {
-                    graphics_only()?;
-                }
+            op::NOP => return Ok(Next::Continue),
+            op::CONTEXT_CONTROL => {
+                graphics_only()?;
+                exact(2)?;
+                return Ok(Next::Continue);
+            }
+            op::PFP_SYNC_ME => {
+                // The compute queue has no prefetch parser to synchronize.
+                graphics_only()?;
+                exact(1)?;
                 return Ok(Next::Continue);
             }
             op::SET_CONFIG_REG | op::SET_SH_REG | op::SET_CONTEXT_REG | op::SET_UCONFIG_REG => {
@@ -564,11 +610,13 @@ impl State {
                     }
                     _ => RegSpace::Uconfig,
                 };
-                let (&first, values) = p.split_first().ok_or(malformed)?;
+                let (&offset, values) = p.split_first().ok_or(malformed)?;
                 if values.is_empty() {
                     return Err(malformed);
                 }
-                let offset = first & 0xFFFF;
+                if offset >> 16 != 0 {
+                    return Err(unsupported("register index"));
+                }
                 let (_, size) = space.bounds();
                 if offset as usize + values.len() > size as usize {
                     return Err(Reason::RegisterRange { opcode });
@@ -577,31 +625,33 @@ impl State {
                     for (i, &value) in values.iter().enumerate() {
                         let register = offset + i as u32;
                         if COMPUTE_REGISTERS.contains(&register) {
-                            self.compute[(register - COMPUTE_REGISTERS.start) as usize] =
+                            state.compute[(register - COMPUTE_REGISTERS.start) as usize] =
                                 Some(value);
                         }
                     }
                 }
-                let start = data.len();
-                data.extend_from_slice(values);
+                let start = self.data.len();
+                self.data.extend_from_slice(values);
                 Op::SetRegisters {
                     space,
                     offset,
-                    values: start..data.len(),
+                    values: start..self.data.len(),
                 }
             }
             op::CLEAR_STATE => {
                 graphics_only()?;
+                exact(1)?;
                 Op::ClearState
             }
             op::INDIRECT_BUFFER => {
                 exact(3)?;
-                if p[0] & 3 != 0 {
-                    return Err(Reason::Misaligned {
-                        address: address(p[0], p[1]),
-                    });
+                let address = address(p[0], p[1])?;
+                if !address.is_multiple_of(4) {
+                    return Err(Reason::Misaligned { address });
                 }
-                let address = address(p[0], p[1]);
+                if p[2] >> 23 & 1 == 0 {
+                    return Err(unsupported("buffer not valid"));
+                }
                 let dwords = p[2] & 0xF_FFFF;
                 return Ok(if p[2] >> 20 & 1 != 0 {
                     Next::Chain { address, dwords }
@@ -610,57 +660,71 @@ impl State {
                 });
             }
             op::SET_BASE => {
+                // The compute queue's indirect dispatch carries its address.
+                graphics_only()?;
                 exact(3)?;
                 if p[0] & 0xF != 1 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "base index",
-                    });
+                    return Err(unsupported("base index"));
                 }
-                let base = address(p[1], p[2]);
+                let base = address(p[1], p[2])?;
                 aligned(base, 4, 4)?;
-                self.indirect_base[(packet.header >> 1 & 1) as usize] = Some(base);
+                state.indirect_base[shader_type] = Some(base);
                 return Ok(Next::Continue);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
-                let (groups, initiator) = if opcode == op::DISPATCH_DIRECT {
-                    exact(4)?;
-                    (Groups::Direct([p[0], p[1], p[2]]), p[3])
-                } else {
-                    exact(2)?;
-                    let base = self.indirect_base[(packet.header >> 1 & 1) as usize]
-                        .ok_or(Reason::MissingState { what: "SET_BASE" })?;
-                    let args = base
-                        .checked_add(u64::from(p[0]))
-                        .ok_or(Reason::AddressOverflow)?;
-                    (Groups::Indirect(aligned(args, 12, 4)?), p[1])
+                let (groups, initiator) = match (opcode, queue) {
+                    (op::DISPATCH_DIRECT, _) => {
+                        exact(4)?;
+                        (Groups::Direct([p[0], p[1], p[2]]), p[3])
+                    }
+                    // Compute queue form: the argument address, then the
+                    // initiator.
+                    (_, Queue::Compute) => {
+                        exact(3)?;
+                        let args = aligned(address(p[0], p[1])?, 12, 4)?;
+                        (Groups::Indirect(args), p[2])
+                    }
+                    // Graphics queue form: an offset from SET_BASE.
+                    (_, Queue::Graphics) => {
+                        exact(2)?;
+                        let base = state.indirect_base[shader_type]
+                            .ok_or(Reason::MissingState { what: "SET_BASE" })?;
+                        let args = base
+                            .checked_add(u64::from(p[0]))
+                            .ok_or(Reason::AddressOverflow)?;
+                        (Groups::Indirect(aligned(args, 12, 4)?), p[1])
+                    }
                 };
-                if initiator & 1 == 0 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "compute shader disabled",
-                    });
+                if initiator & initiator::COMPUTE_SHADER_EN == 0 {
+                    return Err(unsupported("compute shader disabled"));
                 }
-                let lo = self.register(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
-                let hi = self.register(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
-                let mut threads = [0; 3];
-                for (t, (r, what)) in threads.iter_mut().zip([
-                    (reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X"),
-                    (reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y"),
-                    (reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z"),
-                ]) {
-                    *t = self.register(r, what)? & 0x3FF;
+                // Without FORCE_START_AT_000 the groups start at the
+                // COMPUTE_START_* registers, which the subset doesn't model.
+                if initiator & initiator::FORCE_START_AT_000 == 0 {
+                    return Err(unsupported("start offset"));
                 }
+                if initiator & !initiator::SUPPORTED != 0 {
+                    return Err(unsupported("dispatch initiator"));
+                }
+                let lo = state.register(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
+                let hi = state.register(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
+                let threads = [
+                    state.threads(reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X", opcode)?,
+                    state.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
+                    state.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
+                ];
+                self.shader_work = true;
                 Op::Dispatch {
                     groups,
                     shader: GuestVa(u64::from(hi & 0xFF) << 40 | u64::from(lo) << 8),
                     threads,
+                    wave32: initiator & initiator::CS_W32_EN != 0,
                 }
             }
             op::INDEX_TYPE => {
                 graphics_only()?;
                 exact(1)?;
-                self.index_type = Some(match p[0] & 3 {
+                state.index_type = Some(match p[0] & 3 {
                     0 => IndexType::U16,
                     1 => IndexType::U32,
                     2 => IndexType::U8,
@@ -671,19 +735,19 @@ impl State {
             op::INDEX_BASE => {
                 graphics_only()?;
                 exact(2)?;
-                self.index_base = Some(address(p[0], p[1]));
+                state.index_base = Some(address(p[0], p[1])?);
                 return Ok(Next::Continue);
             }
             op::INDEX_BUFFER_SIZE => {
                 graphics_only()?;
                 exact(1)?;
-                self.index_count = Some(p[0]);
+                state.index_count = Some(p[0]);
                 return Ok(Next::Continue);
             }
             op::NUM_INSTANCES => {
                 graphics_only()?;
                 exact(1)?;
-                self.instances = Some(p[0]);
+                state.instances = Some(p[0]);
                 return Ok(Next::Continue);
             }
             op::DRAW_INDEX_AUTO
@@ -694,7 +758,7 @@ impl State {
                 let (draw, initiator, source) = match opcode {
                     op::DRAW_INDEX_AUTO => {
                         exact(2)?;
-                        let instances = self.instances.ok_or(Reason::MissingState {
+                        let instances = state.instances.ok_or(Reason::MissingState {
                             what: "NUM_INSTANCES",
                         })?;
                         (
@@ -708,17 +772,14 @@ impl State {
                     }
                     op::DRAW_INDEX_2 => {
                         exact(5)?;
-                        let (capacity, base, count) = (p[0], address(p[1], p[2]), p[3]);
+                        let (capacity, base, count) = (p[0], address(p[1], p[2])?, p[3]);
                         if count > capacity {
-                            return Err(Reason::UnsupportedField {
-                                opcode,
-                                field: "index count beyond buffer size",
-                            });
+                            return Err(unsupported("index count beyond buffer size"));
                         }
-                        let index = self
+                        let index = state
                             .index_type
                             .ok_or(Reason::MissingState { what: "INDEX_TYPE" })?;
-                        let instances = self.instances.ok_or(Reason::MissingState {
+                        let instances = state.instances.ok_or(Reason::MissingState {
                             what: "NUM_INSTANCES",
                         })?;
                         let indices = match count {
@@ -742,7 +803,7 @@ impl State {
                     }
                     _ => {
                         exact(4)?;
-                        let base = self.indirect_base[0]
+                        let base = state.indirect_base[0]
                             .ok_or(Reason::MissingState { what: "SET_BASE" })?;
                         let args = base
                             .checked_add(u64::from(p[0]))
@@ -756,13 +817,13 @@ impl State {
                                 2,
                             )
                         } else {
-                            let index = self
+                            let index = state
                                 .index_type
                                 .ok_or(Reason::MissingState { what: "INDEX_TYPE" })?;
-                            let base = self
+                            let base = state
                                 .index_base
                                 .ok_or(Reason::MissingState { what: "INDEX_BASE" })?;
-                            let count = self.index_count.ok_or(Reason::MissingState {
+                            let count = state.index_count.ok_or(Reason::MissingState {
                                 what: "INDEX_BUFFER_SIZE",
                             })?;
                             let indices =
@@ -789,17 +850,12 @@ impl State {
                     }
                 };
                 if initiator & 3 != source {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "draw source select",
-                    });
+                    return Err(unsupported("draw source select"));
                 }
                 if initiator >> 6 & 1 != 0 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "opaque draw",
-                    });
+                    return Err(unsupported("opaque draw"));
                 }
+                self.shader_work = true;
                 Op::Draw(draw)
             }
             op::WRITE_DATA => {
@@ -807,28 +863,29 @@ impl State {
                     return Err(malformed);
                 }
                 if p[0] >> 8 & 0xF != 5 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "destination",
-                    });
+                    return Err(unsupported("destination"));
+                }
+                // WR_ONE_ADDR writes every value to the same address.
+                if p[0] >> 16 & 1 != 0 {
+                    return Err(unsupported("one address"));
                 }
                 let values = &p[3..];
-                let dst = aligned(address(p[1], p[2]), values.len() as u64 * 4, 4)?;
-                record(dst)?;
-                let start = data.len();
-                data.extend_from_slice(values);
+                let dst = aligned(address(p[1], p[2])?, values.len() as u64 * 4, 4)?;
+                self.record(dst)?;
+                let start = self.data.len();
+                self.data.extend_from_slice(values);
                 Op::WriteData {
                     dst,
-                    values: start..data.len(),
+                    values: start..self.data.len(),
                 }
             }
             op::WAIT_REG_MEM => {
                 exact(6)?;
                 if p[0] >> 4 & 1 == 0 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "register wait",
-                    });
+                    return Err(unsupported("register wait"));
+                }
+                if p[0] >> 6 & 3 != 0 {
+                    return Err(unsupported("operation"));
                 }
                 let compare = match p[0] & 7 {
                     0 => Compare::Always,
@@ -841,7 +898,7 @@ impl State {
                     _ => return Err(malformed),
                 };
                 Op::Wait {
-                    address: aligned(address(p[1], p[2]), 4, 4)?,
+                    address: aligned(address(p[1], p[2])?, 4, 4)?,
                     compare,
                     reference: p[3],
                     mask: p[4],
@@ -851,12 +908,16 @@ impl State {
                 exact(7)?;
                 let data_select = p[1] >> 29;
                 if data_select != 0 && p[1] >> 16 & 3 != 0 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "destination",
-                    });
+                    return Err(unsupported("destination"));
                 }
-                let target = address(p[2], p[3]);
+                // 0: none, 1: interrupt, 2: interrupt once the write is
+                // confirmed. Higher values interrupt conditionally.
+                let interrupt = match p[1] >> 24 & 7 {
+                    0 => false,
+                    1 | 2 => true,
+                    _ => return Err(unsupported("interrupt select")),
+                };
+                let target = address(p[2], p[3])?;
                 let write = match data_select {
                     0 => None,
                     1 => Some((aligned(target, 4, 4)?, u64::from(p[4]))),
@@ -864,84 +925,71 @@ impl State {
                         aligned(target, 8, 8)?,
                         u64::from(p[4]) | u64::from(p[5]) << 32,
                     )),
-                    _ => {
-                        return Err(Reason::UnsupportedField {
-                            opcode,
-                            field: "data select",
-                        });
-                    }
+                    _ => return Err(unsupported("data select")),
                 };
                 if let Some((dst, _)) = write {
-                    record(dst)?;
+                    self.record(dst)?;
                 }
                 Op::Release {
                     event: p[0] & 0x3F,
                     write,
-                    interrupt: p[1] >> 24 & 7 != 0,
+                    interrupt,
                 }
             }
             op::EVENT_WRITE => {
                 if p.len() != 1 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "event with address",
-                    });
+                    return Err(unsupported("event with address"));
                 }
                 Op::Event { event: p[0] & 0x3F }
             }
             op::ACQUIRE_MEM => {
-                if p.is_empty() {
-                    return Err(malformed);
-                }
+                // The RDNA form: coherence control, size (2), base (2), poll
+                // interval and GCR_CNTL.
+                exact(7)?;
                 Op::Acquire
             }
             op::DMA_DATA => {
                 exact(6)?;
                 let (control, command) = (p[0], p[5]);
                 if command >> 26 & 3 != 0 {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "register address space",
-                    });
+                    return Err(unsupported("register address space"));
+                }
+                // SAIC and DAIC keep the source or destination address fixed.
+                if command >> 28 & 3 != 0 {
+                    return Err(unsupported("no address increment"));
                 }
                 if !matches!(control >> 20 & 3, 0 | 3) {
-                    return Err(Reason::UnsupportedField {
-                        opcode,
-                        field: "destination",
-                    });
+                    return Err(unsupported("destination"));
+                }
+                let source = control >> 29 & 3;
+                if source == 1 {
+                    return Err(unsupported("source"));
                 }
                 let bytes = u64::from(command & 0x3FF_FFFF);
                 if bytes == 0 {
-                    return Ok(Next::Continue);
+                    return Err(unsupported("zero bytes"));
                 }
-                let dst = range(address(p[3], p[4]), bytes)?;
-                let op = match control >> 29 & 3 {
-                    0 | 3 => Op::Copy {
-                        src: range(address(p[1], p[2]), bytes)?,
-                        dst,
-                    },
-                    2 => {
-                        if !bytes.is_multiple_of(4) {
-                            return Err(malformed);
-                        }
-                        Op::Fill {
-                            dst: aligned(dst.start().0, bytes, 4)?,
-                            value: p[1],
-                        }
+                let dst = range(address(p[3], p[4])?, bytes)?;
+                let op = if source == 2 {
+                    if !bytes.is_multiple_of(4) {
+                        return Err(malformed);
                     }
-                    _ => {
-                        return Err(Reason::UnsupportedField {
-                            opcode,
-                            field: "source",
-                        });
+                    Op::Fill {
+                        dst: aligned(dst.start().0, bytes, 4)?,
+                        value: p[1],
+                    }
+                } else {
+                    Op::Copy {
+                        src: range(address(p[1], p[2])?, bytes)?,
+                        dst,
                     }
                 };
-                record(dst)?;
+                self.record(dst)?;
                 op
             }
             _ => return Err(Reason::UnsupportedOpcode(opcode)),
         };
-        commands.push(Command { at, op });
+        self.commands.push(Command { at, op });
         Ok(Next::Continue)
     }
 }

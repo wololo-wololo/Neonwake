@@ -10,8 +10,9 @@ C++ runtime. The CLI reports status, replays CPU-only synthetic fixtures through
 `nw-replay`, runs host-authored Vulkan checks, and inspects or compiles raw shader
 and PM4 snapshots. `nw-memory` implements the [memory contract](MEMORY_CONTRACT.md)
 on OS mappings from `nw-host`, and `nw-kernel` provides
-[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
-through `nw-memory`; replay doesn't use it yet. Live guest execution and guest
+[synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation and the
+[PM4 command decoder](GPU_COMMANDS.md) read guest memory through `nw-memory`;
+replay doesn't use it yet. Live guest execution and guest
 graphics remain planned.
 
 ## Build the bootstrap
