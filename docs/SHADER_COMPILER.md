@@ -118,10 +118,11 @@ so it adds no dependency and no imported code.
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
 compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; and scalar loads that
-the host performs or that read a planned buffer. Everything
+writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; scalar loads that
+the host performs or that read a planned buffer; and the f32 operations that Vulkan
+computes exactly (see Floats). Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
-floats (float controls are not validated on a device yet), vector arithmetic (the
+the other float operations, f16 and f64, vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
 formatted buffer accesses, scalar loads from device addresses, LDS atomics and
 appends, GDS, images and buffer atomics.
@@ -183,6 +184,30 @@ an address only the device knows (`ResourceBinding::DeviceAddress`) returns
 `Error::Unplanned`, until modules bind the device-address table. Because the
 address computation is still lowered, a program with `s_load` needs `shaderInt64`.
 
+**Floats.** The IR's float operations are exact IEEE: round to nearest even,
+denormals kept, and `interp` computes them with Rust's f32 operations. The
+translator already turns the guest's MODE (denormal flushing, DX10 clamp, NaN
+quieting) into explicit operations. A module that uses f32 declares the
+`DenormPreserve`, `RoundingModeRTE` and `SignedZeroInfNanPreserve` execution modes
+for 32 bits, reported as `Interface::float32`. The runner returns
+`UnsupportedDevice` for a device without `shaderDenormPreserveFloat32`,
+`shaderRoundingModeRTEFloat32` or `shaderSignedZeroInfNanPreserveFloat32`; the
+NVIDIA device tested so far lacks denormal preservation. Lowered are addition,
+subtraction and multiplication, decorated `NoContraction` so that a device neither
+fuses nor rearranges them; negation and absolute value on the sign bit, so a
+NaN keeps its payload; minimum and maximum with `interp`'s rule (a NaN operand
+yields the other, and -0 < +0); floor, ceiling, truncation and round-to-even (Vulkan's `DenormPreserve` doesn't
+cover these, so a denormal input gets the result its sign gives, such as -1 for
+floor of a negative one, without the device rounding it);
+every comparison (`Ord` and `Uno` through `IsNan`, since Vulkan allows `OpOrdered`
+only in kernels); conversions from 32-bit integers with round to nearest even;
+and conversions to 32-bit integers, where NaN or a truncated value outside the
+integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
+reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
+within some ULPs; `fma`, which Vulkan may not fuse; `ldexp`, whose overflow Vulkan
+leaves undefined; round-toward-zero conversions, since Vulkan allows the
+`FPRoundingMode` decoration only on 16-bit results; and width conversions.
+
 **LDS.** The dispatch's LDS allocation (`lds_bytes`, at most `spirv::MAX_LDS_BYTES`)
 is a zero-initialized workgroup array of `lds_bytes / 4` words
 (`shaderZeroInitializeWorkgroupMemory`), declared only if the program uses LDS and
@@ -208,6 +233,12 @@ it and its later reads must. The runner rejects allocations above the device's
   a barrier can hang the dispatch instead of reporting its status.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
+- An arithmetic NaN's payload is not defined by the IR. The translator quiets NaN
+  results explicitly, so translated programs match `interp` bit for bit, but SSA
+  that skips that, such as the add of `v_mad_f32`, may differ in a payload.
+- No test catches a missing `NoContraction` or rounding denormal rule on the
+  device: the AMD device tested neither contracts nor flushes. The SPIR-V test
+  checks the decorations.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between
   invocations through buffers during one dispatch is not claimed.
 - A loop header that holds a store and ends in a conditional branch is rejected
@@ -220,7 +251,7 @@ it and its later reads must. The runner rejects allocations above the device's
 
 **Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
 constant number of instructions per buffer, scalar or LDS dword, lane read, loop
-header and return. A register
+header, float rounding, minimum or maximum, float-to-integer conversion and return. A register
 window costs O(w) selects for w registers. In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
 in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
@@ -229,7 +260,9 @@ checks the word counts.
 
 **Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
 types without the interpreter's meaning) and growth. Its
-ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
+ignored tests run `spirv-val --target-env vulkan1.3` on every fixture, and on
+every float program, after checking that it declares the float controls and
+decorates its arithmetic `NoContraction`.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
 - Eleven integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
@@ -247,6 +280,20 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
   past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
   stride's records only because they span more than 2^32 bytes, and unaligned
   where those records would cover it.
+- `testing::float_programs`: 29 single-instruction programs (add, subtract,
+  multiply, minimum, maximum, the four roundings, four conversions, 14
+  comparisons, and an add with negated absolute operands and a clamped multiply),
+  over 64 lanes: 32 edge cases (signed zeros, a denormal and its negation, ties,
+  integers that round to even, the integer limits, infinities, quiet, signaling
+  and payload NaNs), each met by its neighbour both ways round and by another
+  edge, at wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp)
+  and in IEEE mode with denormals, compared bit for bit with the interpreter,
+  NaN payloads included.
+- Negation and absolute value, which the translator folds into integer operations,
+  through an SSA edit, against the sign bit flipped or cleared.
+- Each edge case converted alone to a signed and an unsigned integer through an SSA
+  edit that skips the translator's clamp: `UNDEFINED` exactly for NaN and for
+  values out of range.
 - Every lane stores a different byte to one LDS byte; the result must be one lane's.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
@@ -264,8 +311,10 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip. `neonwake
-vulkan-info` reports each device's `required_size_stage_bits`.
+reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+`neonwake vulkan-info` reports each device's `required_size_stage_bits` and float
+controls. The float tests also skip a device without the float controls
+(`Error::UnsupportedDevice`), silently for the negation and conversion tests.
 
 ## Tests and limits
 

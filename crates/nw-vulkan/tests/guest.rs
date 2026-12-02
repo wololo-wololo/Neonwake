@@ -7,10 +7,10 @@ use nw_shader::{
     memory::{self, Snapshot},
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Module, status},
-    ssa::{Function, Op},
+    ssa::{Function, Op, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
-        int_programs,
+        float_programs, int_programs,
     },
 };
 use nw_vulkan::{
@@ -136,6 +136,21 @@ fn devices() -> usize {
 
 /// Runs, or reports an explicit skip when the device cannot run the wave.
 fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
+    run_skipping(device, lowered, buffers, false)
+}
+
+/// [`run`] for a module computing with f32, which a device without the float
+/// controls (`UnsupportedDevice`) can't make exact: skipped too.
+fn run_float(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
+    run_skipping(device, lowered, buffers, true)
+}
+
+fn run_skipping(
+    device: usize,
+    lowered: &Lowered,
+    buffers: &[GuestBuffer],
+    float: bool,
+) -> Option<GuestRun> {
     match run_compute(
         device,
         &lowered.module,
@@ -149,6 +164,7 @@ fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<Gues
             Some(run)
         }
         Err(Error::UnsupportedWave) => None,
+        Err(Error::UnsupportedDevice) if float => None,
         Err(error) => panic!("device {device}: {error:?}"),
     }
 }
@@ -502,4 +518,172 @@ fn sub_dword_lds_stores_to_one_byte_leave_one_lanes_value() {
         }
     }
     assert!(ran > 0, "no device ran the program");
+}
+
+/// Each float instruction over the edge-case pairs, compared word for word
+/// with the interpreter, NaN payloads included: the translator quiets NaN
+/// results explicitly.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn float_programs_match_the_interpreter() {
+    let input = float_programs::inputs();
+    let mut ran = 0;
+    for device in 0..devices() {
+        for (name, code) in float_programs::all() {
+            let cases = [32, 64]
+                .into_iter()
+                .flat_map(|wave| float_programs::modes().map(|mode| (wave, mode)));
+            for (wave, (mode_name, mode)) in cases {
+                let name = format!("{name}-{mode_name}");
+                let test = IoTest::with_wave(
+                    &code,
+                    wave,
+                    float_programs::LANES as u32,
+                    float_programs::WORDS,
+                )
+                .with_float_mode(mode);
+                let expected = test.run(&input).unwrap();
+                let lowered = lower_run(
+                    &test.run,
+                    &[],
+                    [float_programs::LANES as u32, 1, 1],
+                    0,
+                    |_| {},
+                );
+                let bound = buffers(&lowered, &input, float_programs::WORDS);
+                let Some(run) = run_float(device, &lowered, &bound) else {
+                    eprintln!("device {device}: {name} wave{wave} skipped");
+                    continue;
+                };
+                assert_eq!(run.status, 0, "device {device}: {name} wave{wave}");
+                let out = output(&lowered, &run);
+                for (t, (&got, &want)) in out.iter().zip(&expected).enumerate() {
+                    assert!(
+                        got == want,
+                        "device {device}: {name} wave{wave} lane {t}: \
+                         ({:#010x}, {:#010x}) gave {got:#010x}, expected {want:#010x}",
+                        input[2 * t],
+                        input[2 * t + 1],
+                    );
+                }
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the float programs");
+}
+
+/// `FNeg` and `FAbs` flip and clear the sign bit, keeping NaN payloads.
+/// The translator folds its negations and absolutes into integer
+/// operations, so the IEEE-mode `v_trunc_f32` has its `FTrunc` replaced;
+/// the program then quiets a NaN input, as it would have the truncation's.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn sign_operations_change_only_the_sign_bit() {
+    let input = float_programs::inputs();
+    let (_, code) = float_programs::all()
+        .into_iter()
+        .find(|(name, _)| *name == "v_trunc_f32")
+        .unwrap();
+    let mode = float_programs::modes()[1].1;
+    let test = IoTest::with_wave(
+        &code,
+        32,
+        float_programs::LANES as u32,
+        float_programs::WORDS,
+    )
+    .with_float_mode(mode);
+    let mut ran = 0;
+    for device in 0..devices() {
+        for (op, flip, clear) in [(Op::FNeg, 0x8000_0000, 0), (Op::FAbs, 0, 0x8000_0000)] {
+            let lowered = lower_run(
+                &test.run,
+                &[],
+                [float_programs::LANES as u32, 1, 1],
+                0,
+                |f| {
+                    let trunc = f
+                        .values
+                        .iter_mut()
+                        .find(|d| d.block.is_some() && d.op == Op::FTrunc);
+                    trunc.expect("v_trunc_f32 truncates").op = op;
+                },
+            );
+            let bound = buffers(&lowered, &input, float_programs::WORDS);
+            let Some(run) = run_float(device, &lowered, &bound) else {
+                continue;
+            };
+            assert_eq!(run.status, 0, "device {device}: {op:?}");
+            let out = output(&lowered, &run);
+            for (t, &got) in out.iter().take(float_programs::LANES).enumerate() {
+                let a = input[2 * t];
+                let want = if f32::from_bits(a).is_nan() {
+                    a | 0x0040_0000
+                } else {
+                    (a ^ flip) & !clear
+                };
+                assert_eq!(got, want, "device {device}: {op:?} of {a:#010x}");
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran the sign operations");
+}
+
+/// Float-to-integer conversions of NaN or of values outside 32 bits, as no
+/// translated program has (the translator clamps first), set `UNDEFINED`;
+/// those of every other value don't. Made by pointing the conversion at the
+/// raw input, each edge case runs alone, in every lane, so that the status
+/// is its own.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn out_of_range_float_conversions_set_undefined() {
+    let mut ran = 0;
+    for device in 0..devices() {
+        for (name, code) in float_programs::all() {
+            let (convert, lo, hi) = match name {
+                "v_cvt_i32_f32" => (Op::FToS, -(2f64.powi(31)), 2f64.powi(31)),
+                "v_cvt_u32_f32" => (Op::FToU, 0.0, 2f64.powi(32)),
+                _ => continue,
+            };
+            let test = IoTest::with_wave(
+                &code,
+                32,
+                float_programs::LANES as u32,
+                float_programs::WORDS,
+            );
+            let lowered = lower_run(
+                &test.run,
+                &[],
+                [float_programs::LANES as u32, 1, 1],
+                0,
+                |f| {
+                    let raw = f
+                        .values
+                        .iter()
+                        .position(|d| d.block.is_some() && d.op == Op::Bitcast && d.ty == Type::F32)
+                        .expect("the input is bitcast to f32");
+                    let conversion = f
+                        .values
+                        .iter_mut()
+                        .find(|d| d.block.is_some() && d.op == convert)
+                        .expect("the program converts");
+                    conversion.args[0] = Value(raw as u32);
+                },
+            );
+            for edge in float_programs::EDGES {
+                let input = vec![edge; float_programs::WORDS];
+                let bound = buffers(&lowered, &input, float_programs::WORDS);
+                let Some(run) = run_float(device, &lowered, &bound) else {
+                    break;
+                };
+                let x = f64::from(f32::from_bits(edge)).trunc();
+                let fits = x >= lo && x < hi;
+                let want = if fits { 0 } else { status::UNDEFINED };
+                assert_eq!(run.status, want, "device {device}: {name} of {edge:#010x}");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the conversions");
 }

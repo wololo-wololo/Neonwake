@@ -12,6 +12,7 @@ use nw_shader::{
     testing::{
         INPUT_BASE, IoTest, OUTPUT_BASE,
         asm::*,
+        float_programs,
         int_programs::{self, IntProgram},
     },
 };
@@ -100,15 +101,19 @@ fn modules_have_a_valid_header_and_interface() {
 }
 
 #[test]
-fn floats_and_other_stages_are_rejected() {
-    let mut code = int_programs::prologue();
-    code.push(vop2(0x03, 3, F_ONE, 2)); // v_add_f32 v3, 1.0, v2
-    code.extend(int_programs::store(3));
-    code.push(S_ENDPGM);
-    assert!(matches!(
-        lower(&code, 32, 0),
-        Err(Error::Unsupported { .. })
-    ));
+fn inexact_floats_and_other_stages_are_rejected() {
+    // Vulkan rounds these within some ULPs, not exactly as `interp` does.
+    for op in [0x25, 0x2A, 0x33] {
+        // v_exp_f32, v_rcp_f32, v_sqrt_f32 v3, v2
+        let mut code = int_programs::prologue();
+        code.push(vop1(op, 3, vgpr(2)));
+        code.extend(int_programs::store(3));
+        code.push(S_ENDPGM);
+        assert!(matches!(
+            lower(&code, 32, 0),
+            Err(Error::Unsupported { .. })
+        ));
+    }
 
     let program = int_programs::if_else();
     let (mut function, plan) = compile(&program.code, 32);
@@ -295,4 +300,54 @@ fn scalar_loads_from_device_addresses_are_rejected() {
     code.extend(int_programs::store(3));
     code.push(S_ENDPGM);
     assert!(matches!(lower(&code, 32, 0), Err(Error::Unplanned { .. })));
+}
+
+/// Float programs declare the float controls that make f32 exact, and
+/// validate. The interpreter runs each on the edge-case inputs.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn float_programs_declare_their_controls_and_validate() {
+    let input = float_programs::inputs();
+    let lanes = float_programs::LANES as u32;
+    for (name, code) in float_programs::all() {
+        let cases = [32, 64]
+            .into_iter()
+            .flat_map(|wave| float_programs::modes().map(|mode| (wave, mode)));
+        for (wave, (mode_name, mode)) in cases {
+            let name = format!("{name}-{mode_name}");
+            let test =
+                IoTest::with_wave(&code, wave, lanes, float_programs::WORDS).with_float_mode(mode);
+            test.run(&input).unwrap();
+            let (function, plan) = compile_test(&test);
+            let module = spirv::emit_compute(&function, &plan, [lanes, 1, 1], 0).unwrap();
+            assert!(module.interface().float32, "{name}");
+            let words = module.words();
+            for mode in [4459, 4461, 4462] {
+                // OpExecutionMode %main <mode> 32
+                assert!(
+                    words
+                        .windows(4)
+                        .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32),
+                    "{name}: mode {mode}"
+                );
+            }
+            // Every OpFAdd, OpFSub and OpFMul is decorated NoContraction.
+            let mut at = 5;
+            let (mut arithmetic, mut exact) = (Vec::new(), Vec::new());
+            while at < words.len() {
+                let w = &words[at..at + (words[at] >> 16) as usize];
+                match w[0] & 0xFFFF {
+                    129 | 131 | 133 => arithmetic.push(w[2]),
+                    71 if w[2] == 42 => exact.push(w[1]),
+                    _ => {}
+                }
+                at += w.len();
+            }
+            assert!(
+                arithmetic.iter().all(|id| exact.contains(id)),
+                "{name}: {arithmetic:?} not all in {exact:?}"
+            );
+            validate(&format!("{name}-wave{wave}"), &module);
+        }
+    }
 }

@@ -179,6 +179,14 @@ fn check_support(
         && subgroups <= u64::from(details.max_workgroup_subgroups)
         && interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
+        && (!interface.float32
+            || [
+                "shaderDenormPreserveFloat32",
+                "shaderRoundingModeRTEFloat32",
+                "shaderSignedZeroInfNanPreserveFloat32",
+            ]
+            .into_iter()
+            .all(feature))
         && [x, y, z]
             .iter()
             .zip(limits.max_compute_work_group_size)

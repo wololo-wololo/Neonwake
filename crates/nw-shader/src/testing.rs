@@ -1524,3 +1524,181 @@ pub mod float_rows {
         out
     }
 }
+
+/// Single float instructions over pairs of edge-case f32 inputs, in the
+/// [`IoTest`] layout with [`LANES`](float_programs::LANES) invocations: lane t
+/// reads a = input[2t] into v2 and b = input[2t + 1] into v4, and stores v3.
+/// Shared by the SPIR-V and device tests, which compare with the
+/// interpreter. Added for Neonwake on 2026-12-02.
+pub mod float_programs {
+    use super::FloatMode;
+    use super::asm::*;
+    use super::int_programs::store;
+
+    /// Input words: two per lane.
+    pub const WORDS: usize = 2 * LANES;
+
+    /// Invocations: two per edge case.
+    pub const LANES: usize = 2 * EDGES.len();
+
+    /// Edge cases, in neighbouring pairs that meet each other in
+    /// [`inputs`]: signed zeros, denormals (with a negation, and one that
+    /// floors to -1), the smallest normals, halves and other rounding ties,
+    /// integers that round to even as floats, values at and past the 32-bit
+    /// integer limits, infinities and NaNs (quiet, signaling, with a payload,
+    /// negative).
+    pub const EDGES: [u32; 32] = [
+        0x0000_0000, // +0
+        0x8000_0000, // -0
+        0x0000_0001, // smallest denormal
+        0x8000_0001, // its negation
+        0x007F_FFFF, // largest denormal
+        0x8040_0000, // -denormal
+        0x0080_0000, // smallest normal
+        0x0100_0000, // 2^-125
+        0x3F80_0000, // 1
+        0xBF80_0000, // -1
+        0x3F00_0000, // 0.5
+        0xBF00_0000, // -0.5
+        0x3FC0_0000, // 1.5
+        0x4020_0000, // 2.5
+        0xC020_0000, // -2.5
+        0x3EAA_AAAB, // 1/3
+        0x0100_0001, // as an integer, 2^24 + 1: a tie that rounds down
+        0x0100_0003, // as an integer, 2^24 + 3: a tie that rounds up
+        0x4EFF_FFFF, // largest below 2^31
+        0x4F00_0000, // 2^31
+        0xCF00_0000, // -2^31
+        0xCF00_0001, // below -2^31
+        0x4F7F_FFFF, // largest below 2^32
+        0x4F80_0000, // 2^32
+        0x7F7F_FFFF, // largest finite
+        0xFF7F_FFFF, // most negative finite
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // quiet NaN
+        0x7FA0_0000, // signaling NaN
+        0x7FC0_1234, // NaN with a payload
+        0xFFC0_0000, // negative NaN
+    ];
+
+    /// The inputs: lane t takes edge t mod 32 as `a`, paired in the first 32
+    /// lanes with its neighbour (so each pair meets both ways round) and in
+    /// the others with an edge 7t + 3 on.
+    pub fn inputs() -> Vec<u32> {
+        let n = EDGES.len();
+        (0..LANES)
+            .flat_map(|t| {
+                let b = if t < n { t ^ 1 } else { t * 7 + 3 };
+                [EDGES[t % n], EDGES[b % n]]
+            })
+            .collect()
+    }
+
+    /// The float modes each program runs in: the default (f32 denormals
+    /// flushed by the translator, DX10 clamp) and denormals kept with IEEE
+    /// mode, where the module's denormal preservation decides results.
+    pub fn modes() -> [(&'static str, FloatMode); 2] {
+        [
+            ("default", FloatMode::default()),
+            (
+                "ieee",
+                FloatMode {
+                    mode: 0xF0,
+                    dx10_clamp: false,
+                    ieee: true,
+                    fp16_overflow: false,
+                },
+            ),
+        ]
+    }
+
+    /// Loads a and b, runs `body`, stores v3 and ends.
+    fn program(body: &[u32]) -> Vec<u32> {
+        let mut code = vec![vop2(0x1A, 5, inline_u32(1), 0)]; // v_lshlrev_b32 v5, 1, v0
+        for (reg, offset) in [(2, 0), (4, 4)] {
+            code.extend(mubuf(
+                OP_BUFFER_LOAD_DWORD,
+                reg,
+                5,
+                0,
+                inline_u32(0),
+                offset,
+                true,
+                false,
+                false,
+            ));
+        }
+        code.extend(body);
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// One program per instruction, named after it.
+    pub fn all() -> Vec<(&'static str, Vec<u32>)> {
+        let mut out = Vec::new();
+        for (name, op) in [
+            ("v_add_f32", 0x03),
+            ("v_sub_f32", 0x04),
+            ("v_mul_f32", 0x08),
+            ("v_min_f32", 0x0F),
+            ("v_max_f32", 0x10),
+        ] {
+            out.push((name, program(&[vop2(op, 3, vgpr(2), 4)])));
+        }
+        // VOP3 modifiers: -|a| + -b, and a * b clamped to [0, 1].
+        out.push((
+            "v_add_f32 neg abs",
+            program(&[
+                vop3_w0(0x103, 3, 1, 0, false),
+                vop3_w1(vgpr(2), vgpr(4), 0, 0, 3),
+            ]),
+        ));
+        out.push((
+            "v_mul_f32 clamp",
+            program(&[
+                vop3_w0(0x108, 3, 0, 0, true),
+                vop3_w1(vgpr(2), vgpr(4), 0, 0, 0),
+            ]),
+        ));
+        for (name, op) in [
+            ("v_cvt_f32_i32", 0x05),
+            ("v_cvt_f32_u32", 0x06),
+            ("v_cvt_u32_f32", 0x07),
+            ("v_cvt_i32_f32", 0x08),
+            ("v_trunc_f32", 0x21),
+            ("v_ceil_f32", 0x22),
+            ("v_rndne_f32", 0x23),
+            ("v_floor_f32", 0x24),
+        ] {
+            out.push((name, program(&[vop1(op, 3, vgpr(2))])));
+        }
+        for (name, op) in [
+            ("v_cmp_lt_f32", 0x01),
+            ("v_cmp_eq_f32", 0x02),
+            ("v_cmp_le_f32", 0x03),
+            ("v_cmp_gt_f32", 0x04),
+            ("v_cmp_lg_f32", 0x05),
+            ("v_cmp_ge_f32", 0x06),
+            ("v_cmp_o_f32", 0x07),
+            ("v_cmp_u_f32", 0x08),
+            ("v_cmp_nge_f32", 0x09),
+            ("v_cmp_nlg_f32", 0x0A),
+            ("v_cmp_ngt_f32", 0x0B),
+            ("v_cmp_nle_f32", 0x0C),
+            ("v_cmp_neq_f32", 0x0D),
+            ("v_cmp_nlt_f32", 0x0E),
+        ] {
+            out.push((
+                name,
+                program(&[
+                    vopc(op, vgpr(2), 4),
+                    vop1(OP_V_MOV_B32, 6, inline_u32(1)),
+                    vop2(0x01, 3, inline_u32(0), 6), // v_cndmask_b32 v3, 0, v6, vcc
+                ]),
+            ));
+        }
+        out
+    }
+}
