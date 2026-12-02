@@ -1,5 +1,8 @@
 # Checked linkage preflight for #16
 
+Implementation and acceptance are recorded in [LINKAGE_PREFLIGHT.md](LINKAGE_PREFLIGHT.md).
+The dated research and scope decisions below remain the planning baseline.
+
 Research and implementation plan, 2 December 2026. **Planning only; no runtime
 code changed.** Baseline: #58 `019e43fccc0d07caec3d948c1006862b4ee9b0f5`, containing
 #56 `5b6b0b73`, #55 `e29d7e48` and #49 `ebaf148a`; main remains `d03380da`.
