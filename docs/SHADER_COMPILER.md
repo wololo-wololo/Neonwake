@@ -118,12 +118,13 @@ so it adds no dependency and no imported code.
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
 compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; and `s_barrier`. Everything
+writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; and scalar loads that
+the host performs or that read a planned buffer. Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
 floats (float controls are not validated on a device yet), vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads, LDS atomics and appends, GDS, images and
-buffer atomics.
+formatted buffer accesses, scalar loads from device addresses, LDS atomics and
+appends, GDS, images and buffer atomics.
 Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
 only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
 
@@ -159,7 +160,7 @@ in a conditional branch, which the translator never builds, are rejected with
 
 | Binding | Contents |
 | --- | --- |
-| 0 | Status word, then the user-data words, then the base (low, high) the host bound for each buffer |
+| 0 | Status word, the user-data words, the base (low, high) the host bound for each buffer, then the flattened resource table words the module reads |
 | 1 + i | Plan buffer `i`, word `k` being bytes `4k..4k+4` after its V# base |
 
 Each buffer access uses the dense binding that the resource plan gives its pc;
@@ -170,6 +171,21 @@ The shader also checks that the bound base equals the V# base, and that each
 in-range access is inside the bound buffer. Instead of skipping such an access, it
 sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
 program, and its results must not be used.
+
+**Scalar loads.** A scalar load that the resource plan gives a flattened-table slot
+(`ResourceBinding::FlattenedSlot`) was performed by the host when it materialized
+the dispatch's resources, so the shader reads the word from
+`ResourceSnapshot::flattened_resource_table`, which the control binding holds
+(`Interface::table_words`, `run_compute`'s `table`). An `s_buffer_load` the host
+doesn't perform reads its planned buffer binding with `interp`'s rule: the dword at
+`(base & !3) + offset` if the offset is aligned and `offset + 4` is within
+`records` bytes, or `records * stride` with a stride (checked in 32 bits as
+`offset / stride + ceil((offset % stride + 4) / stride) <= records`), else 0. The
+bound base must equal the V# base and be dword aligned, or the shader sets
+`BINDING_BASE`. Loads are wave-uniform, so they ignore EXEC. A scalar load from
+an address only the device knows (`ResourceBinding::DeviceAddress`) returns
+`Error::Unplanned`, until modules bind the device-address table. Because the
+address computation is still lowered, a program with `s_load` needs `shaderInt64`.
 
 `emit_compute` first runs `ssa::verify` and checks each operation's operand types,
 including buffer accesses, so a function built or edited outside the translator is
@@ -221,7 +237,7 @@ it and its later reads must. The runner rejects allocations above the device's
   scheduler is later work.
 
 **Cost.** Emission takes O(v + b) time and memory for v values and b blocks, plus a
-constant number of instructions per buffer or LDS dword, lane read, loop header and
+constant number of instructions per buffer, scalar or LDS dword, lane read, loop header and
 return. Verification also constructs dominators, and barrier validation costs
 O(e log b + k*x) time for e edges, k barriers and x exit sites, including loop
 headers, with O(v + b + e) memory. A register
@@ -236,8 +252,8 @@ types without the interpreter's meaning) and growth. Its
 ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Ten integer fixtures (`testing::int_programs`), compared with expected values
-  computed per wave without the compiler. The eight without LDS run 64 invocations:
+- Eleven integer fixtures (`testing::int_programs`), compared with expected values
+  computed per wave without the compiler. The nine without LDS run 64 invocations:
   one full wave64, or two wave32 waves; the two LDS fixtures run one wave32's lanes.
   The interpreter checks the same expectations, running two wave32 waves as a
   workgroup that shares memory. `int-ops` covers most
@@ -249,6 +265,11 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
   `lds-forms` covers zero-initialized LDS, a 64-bit store, a half-word store with
   lanes masked off by EXEC, unsigned half-word and signed byte reads, and a
   two-dword read whose address wraps.
+  `scalar-loads` reads an `s_load` the host performed, and `s_buffer_load`s from
+  their buffer: at a constant offset, and with offsets from a VGPR past the end,
+  past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
+  stride's records only because they span more than 2^32 bytes, and unaligned
+  where those records would cover it.
 - Every lane stores a different byte to one LDS byte; the result must be one lane's.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
@@ -257,7 +278,8 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
   over one full wave of each size, compared word for word with the interpreter.
 - Aliased bindings: the load and store V#s name one guest buffer; both bindings
   read back the interpreter's result. Partially overlapping bindings are rejected.
-- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`
+- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
+  loads, with a moved and an unaligned base), `ABSENT_LANE`
   (a lane outside the launched lanes, and a lane past a full wave),
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
@@ -295,6 +317,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: scalar buffer loads, LDS atomics, float operations with float controls validated on
+Next: scalar loads through the device-address table, LDS atomics, float operations with float controls validated on
 each supported device profile, a guest vertex and fragment pair, and binding guest
 memory through the scheduler.

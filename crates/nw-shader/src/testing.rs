@@ -574,10 +574,14 @@ pub struct IoTest {
     pub dwords: usize,
     /// The LDS allocation the interpreter runs with.
     pub lds_bytes: usize,
+    /// Words at [`CONST_BASE`], for scalar loads.
+    pub constants: Vec<u32>,
 }
 
 pub const INPUT_BASE: u64 = 0x1_0000_0000;
 pub const OUTPUT_BASE: u64 = 0x2_0000_0000;
+/// Where [`IoTest::with_constants`] places its constant words.
+pub const CONST_BASE: u64 = 0x1000;
 
 impl IoTest {
     pub fn new(code: &[u32], threads: u32, dwords: usize) -> Self {
@@ -596,7 +600,23 @@ impl IoTest {
             output_base: OUTPUT_BASE,
             dwords,
             lds_bytes: 65536,
+            constants: Vec::new(),
         }
+    }
+
+    /// Places `words` at [`CONST_BASE`] and appends to the user data, from
+    /// word 8: a V# of them (stride 0) at s[8:11], their address at s[12:13], a
+    /// V# with an 11-byte stride and 5 records at s[14:17], and a V# with a
+    /// 2-byte stride and 2^31 + 2 records (2^32 + 4 bytes) at s[18:21].
+    pub fn with_constants(mut self, words: &[u32]) -> Self {
+        let bytes = 4 * words.len() as u32;
+        let user = &mut self.run.user_data;
+        user.extend(buffer_descriptor(CONST_BASE, 0, bytes, 0x1101_6FAC));
+        user.extend([CONST_BASE as u32, (CONST_BASE >> 32) as u32]);
+        user.extend(buffer_descriptor(CONST_BASE, 11, 5, 0x1101_6FAC));
+        user.extend(buffer_descriptor(CONST_BASE, 2, 0x8000_0002, 0x1101_6FAC));
+        self.constants = words.to_vec();
+        self
     }
 
     /// The rows were measured with these float controls.
@@ -608,15 +628,32 @@ impl IoTest {
     /// Run with `input`; returns the output words (prefilled 0xdeadbeef),
     /// after checking the optimized and unoptimized runs agree.
     pub fn run(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        let ob = self.output_base;
+        let m = self
+            .run
+            .run_checked(&self.setup(input), &[(ob, self.dwords)])?;
+        Ok(m.memory.read_words(ob, self.dwords))
+    }
+
+    /// [`Self::run`] for a workgroup of one or more waves: more than one runs
+    /// through [`ComputeRun::run_group`], sharing memory and LDS.
+    pub fn run_workgroup(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        if self.run.threads <= self.run.wave_size {
+            return self.run(input);
+        }
+        let function = self.run.compile(true)?;
+        let shared = self.run.run_group(&function, &self.setup(input))?;
+        Ok(shared.memory.read_words(self.output_base, self.dwords))
+    }
+
+    fn setup<'a>(&'a self, input: &'a [u32]) -> impl Fn(&mut Machine) + 'a {
         let (ib, ob, n) = (self.input_base, self.output_base, self.dwords);
-        let lds = self.lds_bytes;
-        let setup = move |m: &mut Machine| {
-            m.lds.resize(lds, 0);
+        move |m: &mut Machine| {
+            m.lds.resize(self.lds_bytes, 0);
+            m.memory.write_words(CONST_BASE, &self.constants);
             m.memory.write_words(ib, input);
             m.memory.write_words(ob, &vec![0xDEAD_BEEF; n]);
-        };
-        let m = self.run.run_checked(&setup, &[(ob, n)])?;
-        Ok(m.memory.read_words(ob, n))
+        }
     }
 }
 
@@ -624,6 +661,7 @@ impl IoTest {
 /// expected output computed here without the compiler. Shared by the
 /// interpreter, SPIR-V and device tests. Added for Neonwake on 2026-12-02.
 pub mod int_programs {
+    use super::IoTest;
     use super::asm::*;
 
     /// Input and output words of every program, and the invocations a device
@@ -644,12 +682,110 @@ pub mod int_programs {
         pub name: &'static str,
         /// The dispatch's LDS allocation; 0 for programs without LDS.
         pub lds_bytes: u32,
+        /// Words at [`CONST_BASE`](super::CONST_BASE); empty for programs
+        /// without scalar loads.
+        pub constants: Vec<u32>,
         /// Invocations a device runs the program with, and the words of its
         /// input and expected output.
         pub lanes: usize,
         pub code: Vec<u32>,
         pub input: Vec<u32>,
         pub expected: Vec<u32>,
+    }
+
+    impl IntProgram {
+        /// The harness for this program at `wave`: its lanes, with its LDS
+        /// allocation and constants. Run it with [`IoTest::run_workgroup`].
+        pub fn io_test(&self, wave: u32) -> IoTest {
+            let lanes = self.lanes;
+            let mut test = IoTest::with_wave(&self.code, wave, lanes as u32, lanes);
+            test.lds_bytes = self.lds_bytes as usize;
+            if !self.constants.is_empty() {
+                test = test.with_constants(&self.constants);
+            }
+            test
+        }
+    }
+
+    /// Scalar loads, with the words of [`IoTest::with_constants`]: C[i] is
+    /// constant word i (16 of them), and d = 60, the input of each wave's first
+    /// lane, is read with `v_readfirstlane_b32`, so the host cannot evaluate
+    /// offsets built from it. Each lane computes, from its input x:
+    /// - s[40:41] = (C[2], C[3]) by `s_load_dwordx2` from the constants'
+    ///   address (a load the host performs into the flattened table);
+    /// - s42 = C[1] by `s_buffer_load_dword` at offset 4, which the plan
+    ///   leaves to the buffer binding;
+    /// - s[46:47] = (C[15], 0) by `s_buffer_load_dwordx2` at offset d, whose
+    ///   second dword is past the 64 bytes;
+    /// - s49 = 0 by `s_buffer_load_dword` at d - 64 plus 8, whose sum passes
+    ///   2^32;
+    /// - s[50:51] = (C[12], 0) through the V# of 11-byte records (5 of them,
+    ///   55 bytes) at offset d - 12 = 48: the first dword ends at byte 52,
+    ///   inside record 4, and the second at byte 60, past it, though it
+    ///   starts inside it (offset 52 is record 4, byte 8);
+    /// - s53 = 0 through the V# of 2-byte records at d - 64 plus 8 again: its
+    ///   2^32 + 4 bytes cover the unaligned offset that marks the overflow,
+    ///   which reads 0 only because it is unaligned;
+    /// - s54 = C[1] through the same V# at offset 4, which only its size
+    ///   beyond 2^32 bytes covers.
+    ///
+    /// v3 = ((x + C2) ^ C3) + C1 ^ C15 + C12 ^ C1, the other loads adding 0.
+    pub fn scalar_loads(_wave: u32) -> IntProgram {
+        const LITERAL: u32 = 255;
+        let constants: Vec<u32> = (1..=16u32)
+            .map(|i| i.wrapping_mul(0x0101_0101) ^ (i << 28))
+            .collect();
+        let mut code = prologue();
+        code.extend(smem(0x01, 40, 6, 8, NULL)); // s_load_dwordx2 s[40:41], s[12:13], 0x8
+        code.extend(smem(0x08, 42, 4, 4, NULL)); // s_buffer_load_dword s42, s[8:11], 0x4
+        code.push(vop1(0x02, 44, 256 + 2)); // v_readfirstlane_b32 s44, v2
+        code.extend(smem(0x09, 46, 4, 0, 44)); // s_buffer_load_dwordx2 s[46:47], s[8:11], s44
+        code.push(sop2(0x00, 45, 44, LITERAL)); // s_add_u32 s45, s44, -64
+        code.push((-64i32) as u32);
+        code.extend(smem(0x08, 49, 4, 8, 45)); // s_buffer_load_dword s49, s[8:11], s45 offset:8
+        code.push(sop2(0x00, 52, 44, LITERAL)); // s_add_u32 s52, s44, -12
+        code.push((-12i32) as u32);
+        code.extend(smem(0x09, 50, 7, 0, 52)); // s_buffer_load_dwordx2 s[50:51], s[14:17], s52
+        code.extend(smem(0x08, 53, 9, 8, 45)); // s_buffer_load_dword s53, s[18:21], s45 offset:8
+        code.extend(smem(0x08, 54, 9, 4, NULL)); // s_buffer_load_dword s54, s[18:21], 0x4
+        code.push(vop2(0x25, 3, 40, 2)); // v_add_nc_u32 v3, s40, v2
+        for (op, s) in [
+            (0x1D, 41),
+            (0x25, 42),
+            (0x1D, 46),
+            (0x25, 47),
+            (0x1D, 49),
+            (0x25, 50),
+            (0x1D, 51),
+            (0x25, 53),
+            (0x1D, 54),
+        ] {
+            code.push(vop2(op, 3, s, 3));
+        }
+        let mut input: Vec<u32> = (0..LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+        // d is read from the wave's first lane, so every wave starts with it.
+        for x in input.iter_mut().step_by(32) {
+            *x = 60;
+        }
+        let c = &constants;
+        let expected = input
+            .iter()
+            .map(|&x| {
+                ((x.wrapping_add(c[2]) ^ c[3]).wrapping_add(c[1]) ^ c[15]).wrapping_add(c[12])
+                    ^ c[1]
+            })
+            .collect();
+        IntProgram {
+            name: "scalar-loads",
+            lds_bytes: 0,
+            constants,
+            lanes: LANES,
+            code: finish(code, 3),
+            input,
+            expected,
+        }
     }
 
     /// v1 = tid * 4 (byte offset); v2 = input[tid] (s[0:3], idxen).
@@ -707,6 +843,7 @@ pub mod int_programs {
         IntProgram {
             name: "if-else",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             input,
@@ -735,6 +872,7 @@ pub mod int_programs {
         IntProgram {
             name: "store-in-arms",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code,
             input,
@@ -770,6 +908,7 @@ pub mod int_programs {
         IntProgram {
             name: "uniform-branch",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             input,
@@ -793,6 +932,7 @@ pub mod int_programs {
         IntProgram {
             name: "divergent-loop",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             expected: input.clone(),
@@ -830,6 +970,7 @@ pub mod int_programs {
         IntProgram {
             name: "two-exit-loop",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             input,
@@ -869,6 +1010,7 @@ pub mod int_programs {
         IntProgram {
             name: "nested-break",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             input,
@@ -897,6 +1039,7 @@ pub mod int_programs {
         IntProgram {
             name: "lane-mask",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             expected,
@@ -1008,6 +1151,7 @@ pub mod int_programs {
         IntProgram {
             name: "int-ops",
             lds_bytes: 0,
+            constants: Vec::new(),
             lanes: LANES,
             code: finish(code, 3),
             input,
@@ -1120,6 +1264,7 @@ pub mod int_programs {
         IntProgram {
             name: "lds-exchange",
             lds_bytes: LDS,
+            constants: Vec::new(),
             lanes: ONE_WAVE,
             code: finish(code, 3),
             input,
@@ -1184,6 +1329,7 @@ pub mod int_programs {
         IntProgram {
             name: "lds-forms",
             lds_bytes: LDS,
+            constants: Vec::new(),
             lanes: ONE_WAVE,
             code: finish(code, 3),
             input,
@@ -1223,6 +1369,7 @@ pub mod int_programs {
         IntProgram {
             name: "lds-across-waves",
             lds_bytes: 256,
+            constants: Vec::new(),
             lanes: GROUP_LANES,
             code: finish(code, 3),
             input,
@@ -1243,6 +1390,7 @@ pub mod int_programs {
             int_ops(wave),
             lds_exchange(wave),
             lds_forms(wave),
+            scalar_loads(wave),
         ]
     }
 }
