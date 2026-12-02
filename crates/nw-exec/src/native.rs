@@ -16,7 +16,11 @@ use windows_sys::Win32::System::{
     Threading::{GetCurrentProcess, TerminateProcess},
 };
 
+/// An owned read-execute copy of a byte string. Safe code can create, query
+/// and free one, but only the unsafe [`invoke`] and [`sentinels`] enter it.
 pub(crate) struct Code {
+    // Safety invariant: unless `closed`, `pointer` is the base of a live
+    // `VirtualAlloc` allocation that only this value owns.
     pointer: NonNull<u8>,
     closed: bool,
 }
@@ -33,42 +37,56 @@ fn count(delta: isize) {
     tests::LIVE.with(|v| v.set(v.get() + delta));
     let _ = delta;
 }
-// SAFETY: the owned allocation is immutable RX, is never exposed to safe code,
-// and is freed only after all borrowed calls have returned.
+// SAFETY: `Send` needs every use of the moved value to be valid from another
+// thread. `Code` owns a private allocation with no thread affinity: any
+// thread of the process may release it, and no Rust reference into it exists.
 unsafe impl Send for Code {}
-// SAFETY: concurrent execution only reads RX bytes; no mutable references exist.
+// SAFETY: `Sync` needs `&Code` to be usable from several threads at once.
+// Through `&Code`, safe code only reads the immutable `pointer` as an integer;
+// the only writes (`close`, `Drop`) need ownership.
 unsafe impl Sync for Code {}
 impl Code {
+    /// # Safety-usable invariant
+    ///
+    /// If this returns `Ok`, [`Self::address`] is the start of a live,
+    /// read-execute-only copy of exactly `bytes`, with the instruction cache
+    /// flushed. It stays live and unchanged until the value is closed or dropped.
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.is_empty() || bytes.len() > crate::MAX_FUNCTION_BYTES * 8 {
             return Err(Error::Limit);
         }
         failure("allocate")?;
-        // SAFETY: OS selects a fresh private address; bounded nonzero byte count.
-        let pointer = NonNull::new(
-            unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    bytes.len(),
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
-            }
-            .cast::<u8>(),
-        )
-        .ok_or(Error::Host)?;
+        // SAFETY: `VirtualAlloc` has no memory-safety preconditions with a null
+        // address: the OS picks fresh pages and changes no existing memory.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                bytes.len(),
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        let pointer = NonNull::new(base.cast::<u8>()).ok_or(Error::Host)?;
+        // Established the field invariant: a fresh allocation owned only here.
         let code = Self {
             pointer,
             closed: false,
         };
         count(1);
         failure("after-allocate")?;
-        // SAFETY: fresh RW allocation covers bytes.len(), cannot alias input.
+        // SAFETY: `copy_nonoverlapping` needs a source valid for reads and a
+        // destination valid for writes of `bytes.len()` bytes, not overlapping.
+        // `bytes` is a live slice. The destination is the start of the committed
+        // read-write allocation of `bytes.len()` bytes made above, which no other
+        // pointer or reference can reach, so it cannot overlap `bytes`. `u8`
+        // needs no alignment.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
         let mut old = 0;
         failure("protect")?;
-        // SAFETY: live owned allocation and initialized output pointer. No calls
-        // or other accesses exist yet. Failure drops the private allocation.
+        // SAFETY: `VirtualProtect` needs committed pages of one allocation and a
+        // writable `old`. The range is that whole allocation, and `old` is a
+        // local. Nothing else can access the pages, so removing write access
+        // cannot break another access. On failure `code` is dropped and freed.
         if unsafe {
             VirtualProtect(
                 pointer.as_ptr().cast(),
@@ -81,8 +99,9 @@ impl Code {
             return Err(Error::Host);
         }
         failure("flush")?;
-        // SAFETY: the code range is live and initialized; current-process pseudo
-        // handle is valid and does not require closing.
+        // SAFETY: `FlushInstructionCache` reads no memory; it needs a valid
+        // process handle, and `GetCurrentProcess` returns a pseudo handle that
+        // is always valid and is not closed.
         if unsafe {
             FlushInstructionCache(GetCurrentProcess(), pointer.as_ptr().cast(), bytes.len())
         } == 0
@@ -97,7 +116,11 @@ impl Code {
     pub fn close(mut self) -> Result<(), Error> {
         self.closed = true;
         count(-1);
-        // SAFETY: consumes the unique allocation owner after all calls ended.
+        // SAFETY: `VirtualFree` with `MEM_RELEASE` and size 0 needs the base of
+        // a live allocation that nothing uses afterwards. `close` consumes the
+        // only owner, so no `&Code` (and no call through `invoke`, whose contract
+        // requires one to outlive the call) remains. Setting `closed` first stops
+        // `Drop` from releasing it again, even if this fails.
         if unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
             return Err(Error::Host);
         }
@@ -108,26 +131,49 @@ impl Drop for Code {
     fn drop(&mut self) {
         if !self.closed {
             count(-1);
-            // SAFETY: last owner, no outstanding calls, one release only.
+            // SAFETY: as in `close`: `closed` is false, so by the field
+            // invariant this owns the live allocation, and `self` is being
+            // dropped, so nothing uses it afterwards.
             let _ = unsafe { VirtualFree(self.pointer.as_ptr().cast(), 0, MEM_RELEASE) };
         }
     }
 }
 
 pub(crate) type Entry = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64) -> u64;
+/// Calls the function at `address` with the six-u64 SysV signature.
+///
 /// # Safety
-/// Address names a live audited RX function with the documented six-u64 SysV
-/// signature. Its code owner and canonical source leases outlive the call.
+///
+/// The caller must ensure that `address` is [`Code::address`] of a `Code`
+/// whose bytes are a patched translation as described on
+/// [`crate::audit::Translation`], and that this `Code` is neither closed nor
+/// dropped before the call returns.
 pub(crate) unsafe fn invoke(address: usize, args: [u64; 6]) -> u64 {
-    // SAFETY: caller provides a validated function entry with this exact ABI.
+    // SAFETY: `transmute` needs equal sizes, which the compiler checks, and a
+    // valid result: a function pointer must be non-null. By the precondition,
+    // `address` came from `Code::address`, the integer of a `NonNull` pointer.
     let entry: Entry = unsafe { std::mem::transmute(address) };
-    // SAFETY: same contract; code audit excludes arbitrary branches/memory access.
+    // SAFETY: calling a function pointer needs the callee to have this exact
+    // ABI and signature and to be live, with no UB in its body. By the
+    // precondition and `Code::new`'s invariant, `entry` is the first byte of
+    // live read-execute memory holding a patched translation, which by the
+    // `Translation` invariant has the `Entry` ABI, touches only its own stack
+    // frame and calls only `nw_exec_service` and `nw_exec_tls_load`.
     unsafe { entry(args[0], args[1], args[2], args[3], args[4], args[5]) }
 }
 
+/// The host-ABI wrapper that the mode-0 sentinel harness calls.
+///
+/// # Safety
+///
+/// The caller must meet the [`invoke`] contract for `address`.
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_invoke` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. The harness in this file calls it with this signature.
 #[unsafe(no_mangle)]
-extern "C" fn nw_exec_invoke(address: usize) -> u64 {
-    // SAFETY: only called from the sentinel harness with a live audited entry.
+unsafe extern "C" fn nw_exec_invoke(address: usize) -> u64 {
+    // SAFETY: `invoke`'s precondition is this function's precondition.
     unsafe { invoke(address, [1, 2, 3, 4, 5, 6]) }
 }
 
@@ -285,18 +331,24 @@ unsafe extern "C" {
 pub(crate) fn tls_address() -> usize {
     nw_exec_tls_load as *const () as usize
 }
-/// Returns 0 if `address` returned 42 and the checked registers survived, else
-/// 1. RBX, RBP and R12-R15 are always checked. Mode 0 calls it through
-/// `nw_exec_invoke` and also checks RDI, RSI and XMM6-XMM15 (Windows). Mode 1
-/// calls it directly with SysV arguments (2, 25, `callback`). Mode 2 calls it
-/// directly and also checks RDI, RSI and all 16 XMM registers.
+/// Returns 0 if `address` returned 42 and the checked registers survived, and
+/// 1 otherwise. RBX, RBP and R12-R15 are always checked. Mode 0 calls it
+/// through `nw_exec_invoke` and also checks RDI, RSI and XMM6-XMM15 (Windows).
+/// Mode 1 calls it directly with SysV arguments (2, 25, `callback`). Mode 2
+/// calls it directly and also checks RDI, RSI and all 16 XMM registers.
 ///
 /// # Safety
-/// Same live-entry contract as invoke; callback is an audited guest token in
-/// the active thread context. The harness directly tests SysV nonvolatiles.
+///
+/// The caller must meet the [`invoke`] contract for `address`. `callback` and
+/// `mode` may be any value: `callback` only reaches guest code as an integer.
 pub(crate) unsafe fn sentinels(address: usize, callback: u64, mode: u64) -> u64 {
-    // SAFETY: caller provides the entry/context; harness preserves Windows state
-    // while directly entering the SysV import/callback round trip.
+    // SAFETY: `nw_exec_sentinels` is the assembly above. It follows the Windows
+    // x64 ABI: it saves and restores every Windows nonvolatile it changes,
+    // keeps RSP 16-byte aligned with 32 bytes of shadow space at each call and
+    // touches only its own frame. It then either calls `nw_exec_invoke(address)`
+    // (mode 0), whose precondition is `invoke`'s, or calls `address` as an
+    // `Entry` with integer arguments, which is what `invoke` does. Both are
+    // covered by this function's precondition.
     unsafe { nw_exec_sentinels(address, callback, mode) }
 }
 

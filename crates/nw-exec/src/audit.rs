@@ -107,6 +107,15 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 
 // Translated import calls contain a reserved eight-byte patch slot. It is filled
 // only by the native backend with our own service bridge's address.
+/// # Safety-usable invariant
+///
+/// A `Translation` is only built by `translate`. Its `bytes` are a function
+/// made only of the encodings `translate` accepts, ending in one RET at stack
+/// depth zero. Patch every `imports` slot with the address of an `Entry`-ABI
+/// function and every `tls` slot with the address of `nw_exec_tls_load`, and
+/// the bytes, entered at their first byte with the six-u64 SysV `Entry` ABI,
+/// access only registers and a fixed-size stack frame below the entry RSP,
+/// call only those patched targets, and return with RSP restored.
 pub(crate) struct Translation {
     pub bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]

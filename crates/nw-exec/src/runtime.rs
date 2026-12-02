@@ -10,6 +10,9 @@ use std::{
 };
 
 pub struct Runtime {
+    // Safety invariant: each `Code` holds a `Translation` from `audit` with
+    // every import slot patched to `nw_exec_service` and every TLS slot to
+    // `native::tls_address()`, as the `Translation` invariant requires.
     code: BTreeMap<GuestVa, native::Code>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
@@ -19,6 +22,8 @@ pub struct Runtime {
 struct State {
     memory: Memory,
     tls: GuestVa,
+    // Safety invariant: every value is `Code::address` of a `Runtime::code`
+    // entry, and that `Runtime` is borrowed for as long as this `State` is set.
     callbacks: BTreeMap<GuestVa, usize>,
     cancel: Arc<AtomicBool>,
     depth: usize,
@@ -39,6 +44,7 @@ impl Runtime {
                 translation.bytes[offset..offset + 8]
                     .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
             }
+            // Establishes the `code` invariant: the translation is now patched.
             code.insert(address, native::Code::new(&translation.bytes)?);
         }
         Ok(Self {
@@ -161,8 +167,12 @@ impl Runtime {
                                 error: None,
                                 calls: self.calls.clone(),
                             });
-                            // SAFETY: immutable audited entry, pinned source bytes,
-                            // exact SysV signature, live code owner, initialized TLS.
+                            // SAFETY: `invoke` and `sentinels` need `code.address()`
+                            // to be a `Code` holding a patched translation that stays
+                            // live until the call returns. `code` is a `self.code`
+                            // entry, so the `code` invariant gives the first part.
+                            // `self` is borrowed until this scoped thread is joined,
+                            // and closing a `Code` needs the `Runtime` by value.
                             let value = unsafe {
                                 match sentinels {
                                     Some(mode) => native::sentinels(code.address(), args[2], mode),
@@ -222,8 +232,12 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
             state.depth = 1;
             Ok(address)
         })?;
-        // SAFETY: callback token resolved only against this runtime's audited,
-        // pinned live functions; same signature, synchronous depth bounded at one.
+        // SAFETY: `invoke` needs `address` to be a `Code` holding a patched
+        // translation that stays live until the call returns. `address` came
+        // from `State::callbacks`, so by its invariant it is a `Runtime::code`
+        // entry of a `Runtime` borrowed while `State` is set. `State` is set
+        // here: it was read above and only the outer `run_checked` call, which
+        // is still waiting for this call, clears it.
         let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0]) };
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
@@ -276,6 +290,10 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
     })
 }
 
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_service` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. `nw_exec_tls_load` calls it with this SysV signature.
 #[unsafe(no_mangle)]
 extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u64, _: u64) -> u64 {
     let result = std::panic::catch_unwind(|| {
