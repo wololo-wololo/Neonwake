@@ -56,6 +56,8 @@ historical research and regression ideas; it is not linked into the new runtime.
 - [Shader compiler integration](docs/SHADER_COMPILER.md): memory boundaries, tests and next gates.
 - [Guest loading research and tests](docs/GUEST_LOADING.md): checked ELF fixtures,
   unified-memory integration and the remaining Windows execution gates.
+- [Module container inspection](docs/MODULE_CONTAINERS.md): bounded non-executing
+  inspection, plaintext provenance and explicitly unsupported payload profiles.
 - [Live implementation plan](https://github.com/wololo-wololo/Neonwake/issues/1).
 
 ```powershell

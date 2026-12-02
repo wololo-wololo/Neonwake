@@ -296,3 +296,8 @@ guest addresses, not native pointers; the executor must bind them to real audite
 services. External and guest symbols share the aggregate symbol cap. The process
 Memory retains the supplied capped budget so runtime/TLS allocations can use the
 same canonical address space after loading; initialized storage counts are unchanged.
+
+The later [module-container reader](MODULE_CONTAINERS.md) adds non-executing
+structural inspection and a bounded plaintext provenance profile before these
+ELF APIs. Its redacted `inspect-module` command keeps payload availability separate
+from ABI/linking support and never invokes the executor.
