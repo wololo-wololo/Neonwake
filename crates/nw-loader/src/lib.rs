@@ -6,6 +6,9 @@ use std::{fmt, ops::Range};
 
 use nw_memory::{Backend, BackingId, ByteRange, GuestVa, Mapping, Memory, Protection};
 
+mod link;
+pub use link::{LoadedModule, LoadedProgram, MAX_MODULES, load_program};
+
 /// Synthetic-profile limits; these are not proposed target-title limits.
 pub const MAX_FILE_BYTES: usize = 64 << 20;
 pub const MAX_MEMORY_BYTES: usize = 64 << 20;
@@ -34,6 +37,15 @@ pub enum Error {
     UnsupportedPermissions,
     OverlappingOrUnorderedLoads,
     InvalidEntry,
+    InvalidDynamic,
+    UnsupportedDynamic,
+    InvalidSymbol,
+    MissingSymbol,
+    AmbiguousSymbol,
+    SymbolTypeMismatch,
+    InvalidRelocation,
+    UnsupportedRelocation,
+    OverlappingModules,
     Memory(nw_memory::Error),
 }
 
@@ -56,6 +68,15 @@ impl Error {
             Self::UnsupportedPermissions => "unsupported-permissions",
             Self::OverlappingOrUnorderedLoads => "overlapping-or-unordered-loads",
             Self::InvalidEntry => "invalid-entry",
+            Self::InvalidDynamic => "invalid-dynamic-table",
+            Self::UnsupportedDynamic => "unsupported-dynamic-tag",
+            Self::InvalidSymbol => "invalid-symbol",
+            Self::MissingSymbol => "missing-symbol",
+            Self::AmbiguousSymbol => "ambiguous-symbol",
+            Self::SymbolTypeMismatch => "symbol-type-mismatch",
+            Self::InvalidRelocation => "invalid-relocation",
+            Self::UnsupportedRelocation => "unsupported-relocation",
+            Self::OverlappingModules => "overlapping-modules",
             Self::Memory(_) => "memory-error",
         }
     }
@@ -124,6 +145,7 @@ pub struct Image<'a> {
     entry: GuestVa,
     memory_bytes: usize,
     program_headers: usize,
+    link: link::Link<'a>,
 }
 
 // In particular, do not derive Debug: that would print the borrowed file bytes.
@@ -141,6 +163,20 @@ impl<'a> Image<'a> {
     /// Validate the sectionless static fixture profile. O(h) time/metadata for
     /// h program records; no recursion, payload copies or VA-span allocation.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_profile(bytes, None)
+    }
+
+    /// Explicit, bounded ET_DYN fixture profile. Bias is a guest address offset,
+    /// never a host pointer. No dependencies are discovered or executed.
+    pub fn parse_relocatable(bytes: &'a [u8], bias: u64) -> Result<Self, Error> {
+        Self::parse_profile(bytes, Some(bias))
+    }
+
+    fn parse_profile(bytes: &'a [u8], relocation_bias: Option<u64>) -> Result<Self, Error> {
+        let bias = relocation_bias.unwrap_or(0);
+        if !bias.is_multiple_of(PAGE_BYTES) {
+            return Err(Error::InvalidAlignment);
+        }
         if bytes.len() > MAX_FILE_BYTES {
             return Err(Error::LimitExceeded);
         }
@@ -154,7 +190,7 @@ impl<'a> Image<'a> {
         if header[7..9] != [0, 0] {
             return Err(Error::UnsupportedAbi);
         }
-        if u16_at(header, 16)? != 2 {
+        if u16_at(header, 16)? != if relocation_bias.is_some() { 3 } else { 2 } {
             return Err(Error::UnsupportedType);
         }
         if u16_at(header, 18)? != 62 {
@@ -191,19 +227,31 @@ impl<'a> Image<'a> {
         let mut image = Self {
             bytes,
             segments: Vec::new(),
-            entry: GuestVa(u64_at(header, 24)?),
+            entry: GuestVa(
+                u64_at(header, 24)?
+                    .checked_add(bias)
+                    .ok_or(Error::Overflow)?,
+            ),
             memory_bytes: 0,
             program_headers: count,
+            link: link::Link::empty(bias),
         };
         image
             .segments
             .try_reserve_exact(count)
             .map_err(|_| Error::LimitExceeded)?;
         let mut previous_end = 0;
+        let mut dynamic = None;
         for program in bytes[table].as_chunks::<PROGRAM_BYTES>().0 {
             match u32_at(program, 0)? {
                 0 => continue, // PT_NULL's other fields are undefined.
                 1 => {}
+                2 if relocation_bias.is_some() => {
+                    if dynamic.replace(program).is_some() {
+                        return Err(Error::InvalidDynamic);
+                    }
+                    continue;
+                }
                 _ => return Err(Error::UnsupportedProgram),
             }
             let flags = u32_at(program, 4)?;
@@ -212,7 +260,9 @@ impl<'a> Image<'a> {
                 return Err(Error::UnsupportedPermissions);
             }
             let offset = u64_at(program, 8)?;
-            let address = u64_at(program, 16)?;
+            let address = u64_at(program, 16)?
+                .checked_add(bias)
+                .ok_or(Error::Overflow)?;
             let file_bytes = u64_at(program, 32)?;
             let memory_bytes = u64_at(program, 40)?;
             let alignment = u64_at(program, 48)?;
@@ -221,7 +271,9 @@ impl<'a> Image<'a> {
             }
             let file = file_range(bytes, offset, file_bytes)?;
             if (alignment > 1
-                && (!alignment.is_power_of_two() || address % alignment != offset % alignment))
+                && (!alignment.is_power_of_two()
+                    || !bias.is_multiple_of(alignment)
+                    || address % alignment != offset % alignment))
                 || address % PAGE_BYTES != offset % PAGE_BYTES
             {
                 return Err(Error::InvalidAlignment);
@@ -257,6 +309,9 @@ impl<'a> Image<'a> {
         }) {
             return Err(Error::InvalidEntry);
         }
+        if let Some(dynamic) = dynamic {
+            image.link = link::parse(&image, dynamic, bias)?;
+        }
         Ok(image)
     }
 
@@ -275,34 +330,15 @@ impl<'a> Image<'a> {
     /// The budget is logical bytes; host page rounding adds at most one page per
     /// backing/view. Nothing is mapped at a fixed host VA or made executable.
     pub fn load(self, backend: Backend, budget: usize) -> Result<LoadedImage, Error> {
-        if self.memory_bytes > budget {
-            return Err(Error::LimitExceeded);
-        }
-        let memory = Memory::with_backend(self.memory_bytes, backend);
-        let mut segments = Vec::new();
-        segments
-            .try_reserve_exact(self.segments.len())
-            .map_err(|_| Error::LimitExceeded)?;
-        for segment in self.segments {
-            // Allocation is zero-filled by both nw-memory storage backends.
-            let backing = memory.allocate(segment.range.len() as usize)?;
-            let mapping = memory.map(segment.range, backing, 0, Protection::ReadWrite)?;
-            if !segment.file.is_empty() {
-                memory.write_exact(segment.range.start(), &self.bytes[segment.file.clone()])?;
-            }
-            if !segment.writable() {
-                memory.protect(mapping, Protection::Read)?;
-            }
-            segments.push(LoadedSegment {
-                segment,
-                backing,
-                mapping,
-            });
-        }
+        let LoadedProgram {
+            memory,
+            mut modules,
+        } = load_program(vec![self], backend, budget)?;
+        let module = modules.remove(0); // load_program preserves the nonempty input order.
         Ok(LoadedImage {
             memory,
-            segments,
-            entry: self.entry,
+            segments: module.segments,
+            entry: module.entry,
         })
     }
 }
