@@ -30,7 +30,11 @@ but not SPIR-V. A [PM4 decoder](docs/GPU_COMMANDS.md) follows a submission's ind
 buffers through guest memory and turns a bounded packet subset into ordered commands,
 without running them. It
 can also list Vulkan device capabilities and run validated copy, compute and offscreen
-triangle checks. It cannot load or execute a guest program or render a guest frame. Rust graphics,
+triangle checks. A [checked fixture loader](docs/GUEST_LOADING.md) materializes a narrow,
+self-authored ELF64 profile into canonical memory, including bounded relocations and
+imports between explicitly supplied modules. An [audited Windows x64 executor](docs/EXECUTION_BOUNDARY.md)
+runs self-authored fixtures with ABI, callback, TLS and fault checks. It cannot load
+the target title or render a guest frame. Rust graphics,
 title boot, fidelity, performance and hardware requirements remain unverified.
 
 The previous C++ import is preserved in Git history at
@@ -49,6 +53,8 @@ historical research and regression ideas; it is not linked into the new runtime.
 - [RPS5E review and reuse](docs/RPS5E_REUSE.md): imported shader compiler and PM4 components,
   provenance, limitations and the next reusable subsystems.
 - [Shader compiler integration](docs/SHADER_COMPILER.md): memory boundaries, tests and next gates.
+- [Guest loading research and tests](docs/GUEST_LOADING.md): checked ELF fixtures,
+  unified-memory integration and the remaining Windows execution gates.
 - [Live implementation plan](https://github.com/wololo-wololo/Neonwake/issues/1).
 
 ```powershell

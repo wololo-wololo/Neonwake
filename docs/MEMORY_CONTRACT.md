@@ -1,5 +1,30 @@
 # Memory contract (#18)
 
+## NW-03 mapping-table epochs
+
+`snapshot_mappings(limit)` returns a bounded sorted immutable mapping table with
+canonical identities, offsets, permissions and generations. It holds no metadata
+lock across calls. Map/unmap/protect fail Busy until the last snapshot drops;
+shutdown closes admission and returns Busy while a table is still pinned.
+byte access still needs separate leases or publications. Pending map/protection
+edits reject snapshot construction. See [first-access backing](FIRST_ACCESS.md)
+for GPU ownership, table lifetime, limits and acceptance evidence.
+
+## NW-21 publication extension
+
+`try_lease_read` acquires shared ownership without waiting. A lease also exposes
+its mapping's canonical backing offset, pinned by that ownership.
+`begin_publication_ranges` reserves 1-64 disjoint ranges through aliases of one
+backing, sorted by backing offset. Every mapping, range, permission and expected
+version is checked before ownership changes. `Completion::publish_ranges` checks
+all lengths before copying, preserves holes and increments the backing version
+once. Exclusion lasts through all copies. A host failure during copying leaves
+the operation pending; callers must stop the affected session rather than claim
+rollback or publish partial success. Existing single-range methods delegate to
+this protocol. Preparation/commit cost is O(r log m + b) for r ranges, m mappings
+and b copied bytes, with r <= 64, and O(r) metadata. These tokens still do not
+prove actual GPU completion.
+
 `nw-memory` is the canonical CPU memory service. Memory::new uses actual shared OS
 storage through nw-host; with_backend(Model) uses Vec storage with the same ownership
 implementation. Both run the same tests. Neither consumer nor Vulkan is a
@@ -117,13 +142,18 @@ locks all aliases for the callback. A returned pointer must not be used afterwar
 native workers must stop before callback return. The future loader needs its own
 validated mapping/pinning adapter before exposing native guest execution.
 
-The preallocated single-slot fault mailbox uses only target-supported atomics. It
+Native faults are currently fatal. On Windows, `nw-host::fault::FaultHandler` is the
+only installed OS handler, for disposable worker processes: it ends the process with a
+fixed exit code per fault kind and never allocates, formats, locks, waits or resumes.
+
+The preallocated single-slot fault mailbox (`nw-host::fault::Mailbox`) stays as the
+transport for a future recovering handler. It uses only target-supported atomics and
 never allocates, formats, locks, waits or calls the kernel in record(). Nested/full
-recording sets a sticky overflow flag; overflow invalidates recovery. The ordinary
+recording sets a sticky overflow flag; overflow invalidates recovery. A recovering
 runtime drains the record and uses validate_fault to recheck address and generation.
-Old records cannot select a replacement mapping. This is transport, not an installed
-handler or permission to resume an unchanged faulting instruction. Context parking,
-resume/retry rules and live OS handlers belong to #17.
+Old records cannot select a replacement mapping. Context parking and resume/retry
+rules are still unimplemented; resuming an unchanged faulting instruction stays
+forbidden.
 
 Fatal process OOM during Rust bookkeeping is not represented as a recoverable host
 allocation error. Explicit backing allocation failures are recoverable and tested.

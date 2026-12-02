@@ -7,6 +7,9 @@ mod gpu;
 mod messages;
 #[cfg(windows)]
 mod present;
+pub mod residency;
+pub mod schedule;
+mod schedule_driver;
 
 use std::ffi::CStr;
 use std::fmt;
@@ -45,6 +48,11 @@ pub enum Error {
     InvalidShader,
     /// No usable memory type has the required properties.
     NoMemoryType,
+    InvalidMemoryRange,
+    /// A batch with this id is already retained; nothing was moved into it.
+    DuplicateBatch,
+    /// A submission's outcome is unknown, so the device is never destroyed.
+    CompletionUnknown,
     /// The presentation check's window could not be created or resized.
     Window,
     /// The presentation check's window had no size when it should be visible.

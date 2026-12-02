@@ -6,8 +6,7 @@ commands in the order the command processor would see them. It is written from
 public AMD PM4 packet layouts; no further RPS5E code was imported for it.
 
 Decoding is not execution. A `Decoded` value is neither submitted nor
-GPU-complete; those states belong to the scheduler (NW-21,
-[#22](https://github.com/wololo-wololo/Neonwake/issues/22)).
+GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 
 ## Supported subset
 

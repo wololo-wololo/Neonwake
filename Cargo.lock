@@ -45,6 +45,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-exec"
+version = "0.1.0"
+dependencies = [
+ "nw-host",
+ "nw-loader",
+ "nw-memory",
+]
+
+[[package]]
 name = "nw-gpu"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +76,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-loader"
+version = "0.1.0"
+dependencies = [
+ "nw-memory",
+]
+
+[[package]]
 name = "nw-memory"
 version = "0.1.0"
 dependencies = [
@@ -76,6 +92,10 @@ dependencies = [
 [[package]]
 name = "nw-replay"
 version = "0.1.0"
+dependencies = [
+ "nw-memory",
+ "nw-vulkan",
+]
 
 [[package]]
 name = "nw-shader"
@@ -90,6 +110,7 @@ name = "nw-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nw-memory",
  "windows-sys",
 ]
 

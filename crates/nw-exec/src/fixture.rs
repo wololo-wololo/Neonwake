@@ -1,0 +1,170 @@
+//! Self-authored public fixture builder, not a game/container reader.
+#![forbid(unsafe_code)]
+use crate::{Error, Function, SERVICE};
+use nw_loader::{Image, Import, LoadedProgram, load_program_with_imports};
+use nw_memory::{Backend, GuestVa};
+
+pub const TEXT: u64 = 0x10000;
+pub const GOT: u64 = 0x200000;
+pub const DATA: u64 = 0x300000;
+fn p16(b: &mut [u8], p: usize, v: u16) {
+    b[p..p + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn p32(b: &mut [u8], p: usize, v: u32) {
+    b[p..p + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn p64(b: &mut [u8], p: usize, v: u64) {
+    b[p..p + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// A checked fixture builder with one real named import and separate data/GOT
+/// backings. It never accepts a path or reads private inputs.
+pub fn load(functions: &[Vec<u8>]) -> Result<(LoadedProgram, Vec<Function>), Error> {
+    if functions.is_empty()
+        || functions.len() > crate::MAX_FUNCTIONS
+        || functions.iter().any(|f| f.is_empty() || f.len() > 4096)
+    {
+        return Err(Error::Limit);
+    }
+    let text_len = (functions.len() - 1) * 4096 + functions.last().ok_or(Error::Limit)?.len();
+    let datafile = (4096 + text_len).next_multiple_of(4096);
+    let writable = datafile + 4096;
+    let mut b = vec![0; writable + 8];
+    b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    p16(&mut b, 16, 3);
+    p16(&mut b, 18, 62);
+    p32(&mut b, 20, 1);
+    p64(&mut b, 24, TEXT);
+    p64(&mut b, 32, 64);
+    p16(&mut b, 52, 64);
+    p16(&mut b, 54, 56);
+    p16(&mut b, 56, 4);
+    for (i, (flags, file, va, size, mem)) in [
+        (5, 4096, TEXT, text_len, text_len),
+        (6, datafile, GOT, 0x400, 0x400),
+        (6, writable, DATA, 8, 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = 64 + i * 56;
+        p32(&mut b, p, 1);
+        p32(&mut b, p + 4, flags);
+        p64(&mut b, p + 8, file as u64);
+        p64(&mut b, p + 16, va);
+        p64(&mut b, p + 32, size as u64);
+        p64(&mut b, p + 40, mem as u64);
+        p64(&mut b, p + 48, 4096);
+    }
+    let p = 64 + 3 * 56;
+    p32(&mut b, p, 2);
+    p64(&mut b, p + 8, (datafile + 0x100) as u64);
+    p64(&mut b, p + 16, GOT + 0x100);
+    p64(&mut b, p + 32, 144);
+    p64(&mut b, p + 40, 144);
+    for (i, (key, value)) in [
+        (4, GOT + 0x200),
+        (5, GOT + 0x240),
+        (6, GOT + 0x280),
+        (10, 9),
+        (11, 24),
+        (7, GOT + 0x300),
+        (8, 24),
+        (9, 24),
+        (0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p64(&mut b, datafile + 0x100 + i * 16, key);
+        p64(&mut b, datafile + 0x108 + i * 16, value);
+    }
+    p32(&mut b, datafile + 0x200, 1);
+    p32(&mut b, datafile + 0x204, 2);
+    b[datafile + 0x240..datafile + 0x249].copy_from_slice(b"\0service\0");
+    p32(&mut b, datafile + 0x298, 1);
+    b[datafile + 0x29c] = 0x12;
+    p64(&mut b, datafile + 0x300, GOT);
+    p64(&mut b, datafile + 0x308, (1u64 << 32) | 6);
+    let mut declarations = Vec::new();
+    for (i, code) in functions.iter().enumerate() {
+        let offset = 4096 + i * 4096;
+        b[offset..offset + code.len()].copy_from_slice(code);
+        declarations.push(Function {
+            address: GuestVa(TEXT + i as u64 * 4096),
+            bytes: code.len(),
+        });
+    }
+    let image = Image::parse_relocatable(&b, 0).map_err(|_| Error::Range)?;
+    let program = load_program_with_imports(
+        vec![image],
+        &[Import {
+            name: b"service",
+            address: SERVICE,
+        }],
+        Backend::Host,
+        4 << 20,
+    )
+    .map_err(|_| Error::Range)?;
+    Ok((program, declarations))
+}
+
+pub fn service_function(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8, 0xff, 0x15];
+    code.extend_from_slice(&((GOT as i64 - address as i64 - 10) as i32).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
+}
+pub fn callback() -> Vec<u8> {
+    vec![0x48, 0x89, 0xf8, 0x48, 0x83, 0xc0, 7, 0xc3]
+}
+pub fn sum_arguments() -> Vec<u8> {
+    vec![
+        0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0x48, 0x01, 0xd0, 0x48, 0x01, 0xc8, 0x4c, 0x01, 0xc0,
+        0x4c, 0x01, 0xc8, 0xc3,
+    ]
+}
+pub fn clobber() -> Vec<u8> {
+    let mut code = vec![0xbf, 0, 0, 0, 0, 0xbe, 0, 0, 0, 0];
+    for reg in 6..16 {
+        if reg < 8 {
+            code.extend_from_slice(&[0x66, 0x0f, 0xef, 0xc0 + reg * 9]);
+        } else {
+            code.extend_from_slice(&[0x66, 0x45, 0x0f, 0xef, 0xc0 + (reg - 8) * 9]);
+        }
+    }
+    code.extend_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+    code
+}
+pub fn redzone() -> Vec<u8> {
+    vec![
+        0xb8, 42, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 0x80, 0xb8, 0, 0, 0, 0, 0x48, 0x8b, 0x44, 0x24,
+        0x80, 0xc3,
+    ]
+}
+
+/// Static TLS load at TP-64; the virtual thread pointer follows a 64-byte block.
+pub fn tls_load() -> Vec<u8> {
+    vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0xc3]
+}
+pub fn tls_after_service(address: u64) -> Vec<u8> {
+    let mut code = service_function(address);
+    code.pop();
+    code.extend(tls_load());
+    code
+}
+pub fn tls_preserves_arguments() -> Vec<u8> {
+    let mut code = tls_load();
+    code.pop();
+    code.extend_from_slice(&[0x48, 0x01, 0xf8]);
+    code.extend_from_slice(&sum_arguments()[3..]);
+    code
+}
+pub fn tls_preserves_flags() -> Vec<u8> {
+    let mut code = vec![0xb8, 0xff, 0xff, 0xff, 0xff, 0x05, 1, 0, 0, 0];
+    let mut tls = tls_load();
+    tls.pop();
+    code.extend(tls);
+    code.extend_from_slice(&[0x48, 0x83, 0xd0, 0, 0xc3]);
+    code
+}

@@ -9,3 +9,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+nw-memory = { path = "../nw-memory" }
+nw-vulkan = { path = "../nw-vulkan" }

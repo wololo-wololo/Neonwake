@@ -7,8 +7,10 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
         System::{
+            Diagnostics::Debug::FlushInstructionCache,
             Memory::*,
             SystemInformation::{GetSystemInfo, SYSTEM_INFO},
+            Threading::GetCurrentProcess,
         },
     };
     pub type Handle = HANDLE;
@@ -85,11 +87,77 @@ mod imp {
             Protection::Read => PAGE_READONLY,
             Protection::ReadWrite => PAGE_READWRITE,
         };
+        // SAFETY: `set_protection` has this function's preconditions, and a
+        // mapping from `map` is one of the regions it accepts.
+        unsafe { set_protection(p, size, flags) }
+    }
+    /// # Safety
+    ///
+    /// The caller must ensure that `p` and `size` are exactly those of a live
+    /// mapping from [`map`] or allocation from [`allocate`], and that nothing
+    /// accesses it during the call. Afterwards the [`protect`] rules apply.
+    unsafe fn set_protection(
+        p: NonNull<u8>,
+        size: usize,
+        flags: PAGE_PROTECTION_FLAGS,
+    ) -> io::Result<()> {
         let mut old = 0;
         // SAFETY: VirtualProtect needs committed pages in one allocation and a
-        // writable `old`. The preconditions give a whole live view, and pages of a
-        // page-file section are committed. The caller excludes other access.
+        // writable `old`. The preconditions give a whole live view or
+        // allocation; pages of a page-file section, and pages that `allocate`
+        // commits, are committed. The caller excludes other access.
         if unsafe { VirtualProtect(p.as_ptr().cast(), size, flags, &mut old) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    /// Commits `size` fresh private pages as readable and writable. If this
+    /// succeeds, the caller owns the allocation until [`free`].
+    pub fn allocate(size: usize) -> io::Result<NonNull<u8>> {
+        // SAFETY: with a null address, VirtualAlloc picks pages that no other
+        // memory uses, so it cannot change any existing memory.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        NonNull::new(p.cast()).ok_or_else(io::Error::last_os_error)
+    }
+    /// Makes an allocation read-execute only, then flushes the instruction
+    /// cache for it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `p` and `size` are exactly those of a live
+    /// allocation from [`allocate`], and that nothing accesses it during the
+    /// call. If this succeeds, nothing may write it. If it fails, the access
+    /// to every page is unknown, so nothing may access it until it is freed.
+    pub unsafe fn protect_executable(p: NonNull<u8>, size: usize) -> io::Result<()> {
+        // SAFETY: the preconditions are `set_protection`'s, for an allocation.
+        unsafe { set_protection(p, size, PAGE_EXECUTE_READ) }?;
+        // SAFETY: FlushInstructionCache reads no memory. It needs a valid
+        // process handle, and GetCurrentProcess returns a pseudo handle that is
+        // always valid and is never closed.
+        if unsafe { FlushInstructionCache(GetCurrentProcess(), p.as_ptr().cast(), size) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    /// # Safety
+    ///
+    /// The caller must own the live allocation that [`allocate`] returned as
+    /// `p`. Nothing may use it during or after the call, and it must not be
+    /// freed again, even if this fails.
+    pub unsafe fn free(p: NonNull<u8>) -> io::Result<()> {
+        // SAFETY: VirtualFree with MEM_RELEASE and size 0 needs the base
+        // address of a live allocation that nothing still uses, which the
+        // preconditions give.
+        if unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
