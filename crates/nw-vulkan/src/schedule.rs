@@ -627,7 +627,7 @@ impl<D: Driver> Core<D> {
     ) -> Result<Token, Error> {
         self.submit_with_snapshot(bindings, operations, None)
     }
-    pub(crate) fn submit_with_snapshot(
+    fn submit_with_snapshot(
         &mut self,
         bindings: &[Binding],
         operations: &[Operation],

@@ -40,6 +40,7 @@ pub(crate) struct Vulkan {
     owner: Arc<()>,
     closed: bool,
     last_submitted: u64,
+    observed_complete: u64,
     next_batch: u64,
     messages: Messages,
     max_difference: u64,
@@ -101,6 +102,7 @@ impl Vulkan {
             owner: Arc::new(()),
             closed: false,
             last_submitted: 0,
+            observed_complete: 0,
             next_batch: 1,
             messages,
             max_difference: timeline.max_timeline_semaphore_value_difference,
@@ -122,11 +124,11 @@ impl Vulkan {
         }
         Ok(())
     }
-    fn complete_batch(&mut self, batch: &Batch, allow_prepared: bool) -> Result<(), Error> {
+    fn complete_batch(&self, batch: &Batch, allow_prepared: bool) -> Result<(), Error> {
         self.check_batch(batch)?;
         match batch.phase {
             Phase::Prepared if allow_prepared => Ok(()),
-            Phase::Submitted(value) if self.gpu.completed()? >= value => Ok(()),
+            Phase::Submitted(value) if self.observed_complete >= value => Ok(()),
             _ => Err(Error::CompletionUnknown),
         }
     }
@@ -471,11 +473,9 @@ impl Driver for Vulkan {
         if batch.phase != Phase::Prepared || value <= self.last_submitted {
             return Err(SubmitError::Rejected(Error::Invalid));
         }
-        let completed = self
-            .gpu
-            .completed()
-            .map_err(|e| SubmitError::Unknown(e.into()))?;
-        if value.saturating_sub(completed) > self.max_difference {
+        // A cached observed signal is a monotonic completion proof. This check
+        // never queries the driver or misclassifies unsubmitted work as accepted.
+        if value.saturating_sub(self.observed_complete) > self.max_difference {
             return Err(SubmitError::Rejected(Error::Capacity));
         }
         // SAFETY: record validated the bounded operations and complete barriers;
@@ -504,7 +504,9 @@ impl Driver for Vulkan {
     }
     fn completed(&mut self) -> Result<u64, Error> {
         self.check()?;
-        Ok(self.gpu.completed()?)
+        let completed = self.gpu.completed()?;
+        self.observed_complete = self.observed_complete.max(completed);
+        Ok(self.observed_complete)
     }
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
         self.complete_batch(batch, false)?;
@@ -752,6 +754,67 @@ fn compute_shader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn mapping_failure_unmaps_before_upload_and_readback_retry() {
+        let mut d = Vulkan::new(0).unwrap();
+        // SAFETY: bounded nonzero buffer size and supported transfer usage.
+        let buffer =
+            unsafe { d.gpu.buffer(64, Usage::TRANSFER_SRC, Memory::HOST_VISIBLE) }.unwrap();
+        FAULT.set((1, 0));
+        // SAFETY: same still-live buffer, unchanged metadata, unmapped, no work;
+        // this exact 64-byte Rust input does not alias its host mapping.
+        assert!(unsafe { d.gpu.upload(buffer, &[3; 64]) }.is_err());
+        FAULT.set((0, 0));
+        // SAFETY: failed upload's mapping guard unmapped before returning.
+        unsafe { d.gpu.upload(buffer, &[3; 64]) }.unwrap();
+        let mut batch = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(d.submit(&mut batch, 1).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        FAULT.set((1, 0));
+        assert!(d.readback(&mut batch).is_err());
+        FAULT.set((0, 0));
+        let data = d.readback(&mut batch).unwrap();
+        let expected: Vec<_> = (0..16u32)
+            .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+            .collect();
+        assert_eq!(data, vec![expected]);
+        d.retire(batch).unwrap();
+        d.finish().unwrap();
+        assert!(d.messages().is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn submission_uses_cached_completion_until_explicit_poll() {
+        let mut d = Vulkan::new(0).unwrap();
+        d.max_difference = 1;
+        let mut first = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(d.submit(&mut first, 1).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Bypass only the driver cache to prove the GPU really is complete.
+        while d.gpu.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut second = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            d.submit(&mut second, 2),
+            Err(SubmitError::Rejected(Error::Capacity))
+        ));
+        assert_eq!(d.completed().unwrap(), 1);
+        assert!(d.submit(&mut second, 2).is_ok());
+        while d.completed().unwrap() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        d.retire(first).unwrap();
+        d.retire(second).unwrap();
+        d.finish().unwrap();
+    }
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn closed_driver_and_gpu_reject_safe_use_without_native_access() {

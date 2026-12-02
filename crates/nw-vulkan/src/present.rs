@@ -384,6 +384,9 @@ impl Presenter {
     }
 
     fn finalize(&mut self) -> Result<(), Error> {
+        if self.surface != vk::SurfaceKHR::null() {
+            self.gpu.ensure_open()?;
+        }
         self.wait_present()?;
         self.destroy_surface();
         self.gpu.finish()?;
@@ -491,6 +494,7 @@ impl Presenter {
         if self.surface == vk::SurfaceKHR::null() {
             return Err(Error::InvalidState);
         }
+        self.gpu.ensure_open()?;
         for _ in 0..ATTEMPTS {
             self.window.pump();
             // SAFETY: `physical` belongs to this instance, and the surface is
@@ -827,6 +831,34 @@ pub fn check_presentation() -> CheckRun {
 mod tests {
     use super::*;
 
+    fn test_presenter() -> Presenter {
+        let context = Context::new(true, true).unwrap();
+        let physical = context.devices().unwrap()[0];
+        // SAFETY: physical was enumerated from this live context.
+        let profile = unsafe { context.profile(physical) };
+        assert!(profile.is_supported());
+        // SAFETY: same enumerated device; profile checks required features.
+        let family = unsafe { context.graphics_compute_family(physical) }.unwrap();
+        // SAFETY: context enabled all surface/maintenance dependencies; supported
+        // profile and queried family meet Gpu::new, window is live and uniquely owned.
+        unsafe { Presenter::new(context, physical, family, Window::new().unwrap()) }.unwrap()
+    }
+    #[test]
+    #[ignore = "needs Vulkan validation and a desktop; process exit releases quarantine"]
+    fn unknown_acquire_or_render_state_blocks_retry_and_finalization() {
+        let mut p = test_presenter();
+        crate::gpu::LEAKED.set(false);
+        crate::gpu::FAULT.set(Some((Call::Submit, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+        assert_eq!(
+            p.frame(0),
+            Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+        );
+        assert_eq!(p.frame(1), Err(Error::CompletionUnknown));
+        assert_eq!(p.finalize(), Err(Error::CompletionUnknown));
+        p.check_messages().unwrap();
+        drop(p);
+        assert!(crate::gpu::LEAKED.get());
+    }
     #[test]
     #[ignore = "needs Vulkan validation and a desktop"]
     fn exhausted_out_of_date_retries_wait_and_release_resources() {
@@ -845,17 +877,7 @@ mod tests {
     #[test]
     #[ignore = "needs Vulkan validation and a desktop"]
     fn presentation_finalization_is_idempotent_and_rejects_later_frames() {
-        let context = Context::new(true, true).unwrap();
-        let physical = context.devices().unwrap()[0];
-        // SAFETY: physical was enumerated from this live context.
-        let profile = unsafe { context.profile(physical) };
-        assert!(profile.is_supported());
-        // SAFETY: same enumerated device; profile checks required features.
-        let family = unsafe { context.graphics_compute_family(physical) }.unwrap();
-        // SAFETY: context enabled all surface/maintenance dependencies; supported
-        // profile and queried family meet Gpu::new, window is live and uniquely owned.
-        let mut p =
-            unsafe { Presenter::new(context, physical, family, Window::new().unwrap()) }.unwrap();
+        let mut p = test_presenter();
         assert_eq!(p.frame(0).unwrap(), Some(true));
         p.finalize().unwrap();
         p.finalize().unwrap();

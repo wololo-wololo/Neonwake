@@ -180,7 +180,7 @@ pub(crate) fn single(
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 and only
 /// uses capabilities that every Vulkan device supports.
 ///
-/// If this succeeds, the module is live until `gpu` is dropped.
+/// If this succeeds, the module is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(|_| Error::InvalidShader)?;
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -198,7 +198,7 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 /// The caller must ensure that each set layout is a live child of this device
 /// that `gpu` owns.
 ///
-/// If this succeeds, the layout is live until `gpu` is dropped.
+/// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 unsafe fn pipeline_layout(
     gpu: &mut Gpu,
     sets: &[vk::DescriptorSetLayout],
@@ -326,7 +326,7 @@ unsafe fn record_compute(
 /// The caller must only use the pipeline with dynamic rendering to one
 /// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
 ///
-/// If this succeeds, the pipeline is live until `gpu` is dropped.
+/// If this succeeds, the pipeline is live until its batch retires or `gpu` finishes/drops.
 unsafe fn triangle_pipeline(gpu: &mut Gpu, fetched: bool) -> Result<vk::Pipeline, Error> {
     // SAFETY: no set layouts are passed.
     let layout = unsafe { pipeline_layout(gpu, &[]) }?;
@@ -430,7 +430,7 @@ fn area() -> vk::Rect2D {
 ///
 /// The image is a new single-sampled `FORMAT` image of `EXTENT` by `EXTENT`
 /// pixels, with color-attachment and transfer-source usage, bound memory and
-/// the `UNDEFINED` layout. Both handles are live until `gpu` is dropped.
+/// the `UNDEFINED` layout. Both handles are live until its batch retires or `gpu` finishes/drops.
 fn target(gpu: &mut Gpu) -> Result<(vk::Image, vk::ImageView), Error> {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)

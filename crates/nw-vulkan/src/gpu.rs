@@ -49,6 +49,21 @@ pub(crate) fn injected(call: Call) -> Result<(), Error> {
     Ok(())
 }
 
+/// A successful map, uniquely retained until unmap on every return path.
+struct MappedMemory<'a> {
+    device: &'a Device,
+    memory: vk::DeviceMemory,
+    pointer: *mut u8,
+}
+impl Drop for MappedMemory<'_> {
+    fn drop(&mut self) {
+        // SAFETY: map constructs this only after a successful map of the owned
+        // allocation. Its borrow prevents Gpu finalization/retirement while it
+        // exists. No other path unmaps, and the pointer is not used after drop.
+        unsafe { self.device.unmap_memory(self.memory) };
+    }
+}
+
 /// Finds a memory type with every `required` flag. Types with any flag outside
 /// the basic set are skipped, because some need a feature that is not enabled.
 fn memory_type(
@@ -373,6 +388,7 @@ impl Gpu {
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
+        self.ensure_open()?;
         crate::schedule_driver::checkpoint()?;
         if self.usage.allocations >= self.max_allocations
             || self.usage.allocated_bytes.checked_add(needs.size).is_none()
@@ -414,6 +430,7 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
         required: vk::MemoryPropertyFlags,
     ) -> Result<Buffer, Error> {
+        self.ensure_open()?;
         let info = vk::BufferCreateInfo::default()
             .size(size as u64)
             .usage(usage)
@@ -499,13 +516,16 @@ impl Gpu {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `buffer` was returned by [`Self::buffer`] on
-    /// `self` with `HOST_VISIBLE` memory, and that it is not already mapped.
+    /// The caller must provide the same unmodified Buffer returned by
+    /// Self::buffer on this still-live owner with HOST_VISIBLE memory. Its
+    /// allocation must remain live and unmapped; no device work may access it
+    /// during the guard's lifetime. Size and allocation metadata must be intact.
     ///
     /// If this succeeds, the pointer is non-null and valid for reads and writes
     /// of `buffer.size` bytes until the memory is unmapped or freed. The caller
     /// must not access those bytes while the device may be using them.
-    unsafe fn map(&mut self, buffer: Buffer) -> Result<*mut u8, Error> {
+    unsafe fn map(&mut self, buffer: Buffer) -> Result<MappedMemory<'_>, Error> {
+        self.ensure_open()?;
         // SAFETY: `vkMapMemory` needs live, host-visible, unmapped memory,
         // exclusive access to it, and a range inside it. The preconditions
         // give the first three and `&mut self` the fourth. Offset 0 with
@@ -518,7 +538,11 @@ impl Gpu {
                 vk::MemoryMapFlags::empty(),
             )
         }?;
-        Ok(pointer.cast())
+        Ok(MappedMemory {
+            device: &self.device,
+            memory: buffer.memory,
+            pointer: pointer.cast(),
+        })
     }
 
     /// # Safety
@@ -526,6 +550,7 @@ impl Gpu {
     /// As for [`Self::map`]. The caller must also ensure that `input` is exactly
     /// `buffer.size` bytes long, and that no pending work uses `buffer`.
     pub unsafe fn upload(&mut self, buffer: Buffer, input: &[u8]) -> Result<(), Error> {
+        let atom = self.atom_size;
         // SAFETY: this function's preconditions include those of `map`.
         let target = unsafe { self.map(buffer) }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
@@ -534,19 +559,18 @@ impl Gpu {
         // for `buffer.size == input.len()` bytes by `map`'s postcondition. The
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target.pointer, input.len()) };
         crate::schedule_driver::checkpoint()?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
         // range inside the mapping. The whole allocation is mapped; mapped_range
         // checks atom alignment and the allocation-tail exception against its size.
         // Flushing coherent memory is allowed.
         unsafe {
-            self.device
-                .flush_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
+            target
+                .device
+                .flush_mapped_memory_ranges(&[mapped_range(buffer, atom)?])
         }?;
-        // SAFETY: `vkUnmapMemory` needs mapped memory. It was mapped above, and
-        // `target` is not used again.
-        unsafe { self.device.unmap_memory(buffer.memory) };
+        drop(target);
         self.usage.uploaded_bytes = self.usage.uploaded_bytes.saturating_add(input.len() as u64);
         Ok(())
     }
@@ -557,6 +581,7 @@ impl Gpu {
     /// work initialized all `buffer.size` bytes and made them available to the
     /// host, and that no pending work uses `buffer`.
     pub unsafe fn download(&mut self, buffer: Buffer) -> Result<Vec<u8>, Error> {
+        let atom = self.atom_size;
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
@@ -565,17 +590,17 @@ impl Gpu {
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
         unsafe {
-            self.device
-                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
+            source
+                .device
+                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, atom)?])
         }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
         // a target valid for writes of `buffer.size` bytes, with no overlap. `u8`
         // needs no alignment. `map`'s postcondition covers the source, whose
         // bytes are initialized and visible, with no pending work using them.
         // `output` is a separate live allocation of that length.
-        unsafe { ptr::copy_nonoverlapping(source, output.as_mut_ptr(), buffer.size) };
-        // SAFETY: the memory was mapped above, and `source` is not used again.
-        unsafe { self.device.unmap_memory(buffer.memory) };
+        unsafe { ptr::copy_nonoverlapping(source.pointer, output.as_mut_ptr(), buffer.size) };
+        drop(source);
         Ok(output)
     }
 
