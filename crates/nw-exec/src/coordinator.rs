@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     marker::PhantomData,
     sync::{
-        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -102,8 +102,9 @@ pub trait MemoryPort: Send {
 pub struct ImportId(pub u32);
 
 /// A guest import call: its callee, the six integer argument registers and
-/// the guest stack pointer at the call. Stack arguments (the seventh and
-/// later at `rsp + 8 + 8 * i`) are read through checked service access.
+/// the guest RSP at import entry: `[rsp]` is the return address and the
+/// seventh argument is at `[rsp + 8]` (the next at `[rsp + 16]`, and so on).
+/// Stack arguments are read through checked service access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
     pub import: ImportId,
@@ -111,15 +112,29 @@ pub struct Request {
     pub rsp: GuestVa,
 }
 
-/// The guest-visible answer to an import call. `Error` is a guest-visible
-/// failure: the participant receives it and goes on. A terminal host failure
-/// is instead the `Err` of [`Participant::call`]. A blocking answer is
+/// The guest-visible answer to an import call: the RAX and RDX the guest
+/// sees on return. Guest error codes are ordinary return values chosen by
+/// the service; no host [`Error`] ever reaches the guest. A host failure
+/// ends the session with [`Coordinator::abort`]. A blocking answer is
 /// [`Coordinator::block`], which hands the driver a [`WaitToken`]. Spawn and
 /// callback answers are future work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
-    Value(u64),
-    Error(Error),
+    Return { rax: u64, rdx: u64 },
+}
+
+/// The part of a session a [`WaitToken`] can end, without its port type.
+trait Session: Send + Sync {
+    /// Ends a live, uncancelled session with [`Error::ParticipantLost`].
+    fn lose(&self);
+}
+impl<P: Send> Session for Inner<P> {
+    fn lose(&self) {
+        let mut state = self.lock();
+        if state.live().is_ok() {
+            self.fail(&mut state, Error::ParticipantLost);
+        }
+    }
 }
 
 /// The driver's capability to finish one blocked import wait, issued by
@@ -131,19 +146,40 @@ pub enum Reply {
 /// ```compile_fail,E0382
 /// use nw_exec::coordinator::{Coordinator, ModelPort, Reply, Sealed, WaitToken};
 /// fn twice(c: &Coordinator<ModelPort>, sealed: &mut Sealed, token: WaitToken) {
-///     let _ = c.complete(sealed, token, Reply::Value(1));
-///     let _ = c.complete(sealed, token, Reply::Value(2));
+///     let _ = c.complete(sealed, token, Reply::Return { rax: 1, rdx: 0 });
+///     let _ = c.complete(sealed, token, Reply::Return { rax: 2, rdx: 0 });
 /// }
 /// ```
-#[must_use = "a blocked participant waits until its token is completed or the session ends"]
-#[derive(Debug)]
+///
+/// Dropping a token that was not completed leaves its participant unable to
+/// ever resume, an unproved stop: it ends a live session with
+/// [`Error::ParticipantLost`], which wakes the blocked participant with
+/// [`Error::Closed`]. After cancellation, close or failure it does nothing.
+#[must_use = "dropping an uncompleted wait token ends the session"]
 pub struct WaitToken {
     coordinator: u64,
     participant: ParticipantId,
+    /// Disarmed (`None`) by a successful `complete`.
+    session: Option<Weak<dyn Session>>,
 }
 impl WaitToken {
     pub fn participant(&self) -> ParticipantId {
         self.participant
+    }
+}
+impl std::fmt::Debug for WaitToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitToken")
+            .field("coordinator", &self.coordinator)
+            .field("participant", &self.participant)
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for WaitToken {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take().and_then(|s| s.upgrade()) {
+            session.lose();
+        }
     }
 }
 
@@ -511,6 +547,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: &self.inner,
             epoch: sealed.epoch,
             done: false,
+            wrote: false,
         };
         let result = f(&mut access);
         access.done = true;
@@ -543,16 +580,17 @@ impl<P: MemoryPort> Coordinator<P> {
     /// the roster (blocked, no memory access, not waited for by quiescence)
     /// while the others are readmitted. The returned token finishes the wait
     /// with [`Coordinator::complete`] in a later sealed epoch. O(R).
-    pub fn block(
-        &self,
-        sealed: &mut Sealed,
-        participant: ParticipantId,
-    ) -> Result<WaitToken, Error> {
+    pub fn block(&self, sealed: &mut Sealed, participant: ParticipantId) -> Result<WaitToken, Error>
+    where
+        P: 'static,
+    {
         let state = self.inner.lock();
         *self.unanswered(&state, sealed, participant)? = Some(Answer::Block);
+        let session: Weak<dyn Session> = Arc::downgrade(&self.inner) as Weak<Inner<P>>;
         Ok(WaitToken {
             coordinator: self.inner.id,
             participant,
+            session: Some(session),
         })
     }
 
@@ -582,7 +620,7 @@ impl<P: MemoryPort> Coordinator<P> {
     pub fn complete(
         &self,
         sealed: &mut Sealed,
-        token: WaitToken,
+        mut token: WaitToken,
         reply: Reply,
     ) -> Result<(), (WaitToken, Error)> {
         let mut state = self.inner.lock();
@@ -599,6 +637,7 @@ impl<P: MemoryPort> Coordinator<P> {
         match &mut state.slots[token.participant.0] {
             Slot::Blocked { reply: slot @ None } => {
                 *slot = Some(reply);
+                token.session = None;
                 Ok(())
             }
             _ if sealed
@@ -695,6 +734,19 @@ impl<P: MemoryPort> Coordinator<P> {
         Ok(())
     }
 
+    /// Ends the session with a host failure found while serving a sealed
+    /// epoch (the guest never sees it). Consumes the seal; parked and blocked
+    /// participants wake with [`Error::Closed`], and the port keeps its
+    /// ownership (quarantine). A rejected capability is returned. O(1).
+    pub fn abort(&self, sealed: Sealed, error: Error) -> Result<(), (Sealed, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(rejected) = self.inner.check(&state, sealed.coordinator, sealed.epoch) {
+            return Err((sealed, rejected));
+        }
+        self.inner.fail(&mut state, error);
+        Ok(())
+    }
+
     /// Cooperative cancellation: running participants stop at their next
     /// safepoint, and parked and blocked ones wake, all with
     /// [`Error::Cancelled`]. Pending wait tokens are then rejected. Guest
@@ -740,21 +792,45 @@ pub struct ServiceAccess<'a, P: MemoryPort> {
     inner: &'a Inner<P>,
     epoch: u64,
     done: bool,
+    /// A write of this service call landed; any later copy failure is a
+    /// partial result and ends the session.
+    wrote: bool,
 }
+/// A copy that fails before any write of the call is an ordinary `Err` the
+/// service may handle; once a write has landed, a failed copy would leave a
+/// partial result, so it ends the session with [`Error::Host`] (the copy's
+/// own error is still returned to the service).
 impl<P: MemoryPort> ServiceAccess<'_, P> {
     pub fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         let mut state = self.inner.lock();
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        state.port.read(self.epoch, address, out)
+        let result = state.port.read(self.epoch, address, out);
+        self.copied(&mut state, result, false)
     }
     pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         let mut state = self.inner.lock();
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        state.port.write(self.epoch, address, bytes)
+        let result = state.port.write(self.epoch, address, bytes);
+        self.copied(&mut state, result, true)
+    }
+    fn copied(
+        &mut self,
+        state: &mut State<P>,
+        result: Result<(), Error>,
+        write: bool,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(()) => self.wrote |= write,
+            Err(_) if self.wrote => {
+                self.inner.fail(state, Error::Host);
+            }
+            Err(_) => {}
+        }
+        result
     }
     /// Validates an access without copying ([`MemoryPort::check`]). Check
     /// every output first, then write, so a service writes all or nothing.
