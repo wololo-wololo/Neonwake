@@ -267,13 +267,29 @@ pub fn service_twice(address: u64) -> Vec<u8> {
     code
 }
 /// One polled loop iteration (a safepoint where a participant can be held),
-/// then a TLS load, then a service write of 2 to [DATA]. If the TLS load
-/// fails, the write must have no effect.
-pub fn tls_then_write(address: u64) -> Vec<u8> {
+/// then a TLS load, then a service call: a write of 2 to [DATA], or, with
+/// `callback`, a request to call that function. If the TLS load fails, the
+/// call must have no effect.
+pub fn tls_then_write(address: u64, callback: Option<u64>) -> Vec<u8> {
     let mut code = vec![0xbf, 1, 0, 0, 0, 0x48, 0xff, 0xcf];
     back_edge(&mut code, 5, false);
     code.extend_from_slice(&tls_load()[..9]);
-    code.extend_from_slice(&[0x48, 0x83, 0xec, 8, 0xbf, 3, 0, 0, 0, 0xbe]);
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
+    let (operation, x, y) = match callback {
+        Some(callback) => (2, 0, callback as u32),
+        None => (3, DATA as u32, 2),
+    };
+    code.extend_from_slice(&[0xbf, operation, 0, 0, 0, 0xbe]);
+    code.extend_from_slice(&x.to_le_bytes());
+    code.push(0xba);
+    code.extend_from_slice(&y.to_le_bytes());
+    call_service(&mut code, address);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
+}
+/// A callback that writes 2 to [DATA] through the service.
+pub fn write_data(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8, 0xbf, 3, 0, 0, 0, 0xbe];
     code.extend_from_slice(&(DATA as u32).to_le_bytes());
     code.extend_from_slice(&[0xba, 2, 0, 0, 0]);
     call_service(&mut code, address);

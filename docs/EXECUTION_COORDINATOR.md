@@ -352,7 +352,7 @@ round runs every case below):
 | Cancel while running; close while parked | `Cancelled`; `Closed` |
 | An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
 | A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
-| A TLS load fails (its block is made inaccessible while the guest is held at a safepoint), then the guest imports a write | The write has no effect; the run returns the TLS error (`Permission`) |
+| A TLS load fails (its block is made inaccessible while the guest is held at a safepoint), then the guest requests a write, or a callback that would write | No effect (the callback never runs); the run returns the TLS error (`Permission`) |
 | A loop in a callback is parked, then cancelled | Both frames leave: `Cancelled`, the outer frame's second import never runs, exactly two slow polls |
 | Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 102/1,257/9,881 at depth 8) | `cargo test -p nw-exec --test audit` |
 
