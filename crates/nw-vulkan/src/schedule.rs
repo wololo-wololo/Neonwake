@@ -133,13 +133,33 @@ pub(crate) struct Slice {
     pub len: usize,
     pub write: bool,
 }
+/// Validated recording description. Only this module constructs or mutates it;
+/// drivers receive read-only views after admission and dependency validation.
 pub(crate) struct Plan {
-    pub table: Option<crate::residency::AddressTable>,
-    pub inputs: Vec<Vec<u8>>,
-    pub slices: Vec<Slice>,
-    pub operations: Vec<Operation>,
-    pub barriers: Vec<Vec<Dependency>>,
+    table: Option<crate::residency::AddressTable>,
+    inputs: Vec<Vec<u8>>,
+    slices: Vec<Slice>,
+    operations: Vec<Operation>,
+    barriers: Vec<Vec<Dependency>>,
 }
+impl Plan {
+    pub(crate) fn table(&self) -> Option<&crate::residency::AddressTable> {
+        self.table.as_ref()
+    }
+    pub(crate) fn inputs(&self) -> &[Vec<u8>] {
+        &self.inputs
+    }
+    pub(crate) fn slices(&self) -> &[Slice] {
+        &self.slices
+    }
+    pub(crate) fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+    pub(crate) fn barriers(&self) -> &[Vec<Dependency>] {
+        &self.barriers
+    }
+}
+
 struct Part {
     group: usize,
     offset: usize,
@@ -425,10 +445,24 @@ fn prepare(
         if ranges.is_empty() {
             ownership._leases.extend(entries.into_iter().map(|e| e.1));
         } else {
+            let required: Vec<_> = entries
+                .iter()
+                .map(|(i, _, _, _)| {
+                    let binding = bindings[*i];
+                    (
+                        binding.mapping,
+                        if binding.write {
+                            nw_memory::Protection::ReadWrite
+                        } else {
+                            nw_memory::Protection::Read
+                        },
+                    )
+                })
+                .collect();
             drop(entries);
             ownership
                 .publications
-                .push(memory.begin_publication_ranges(&ranges, version)?);
+                .push(memory.begin_publication_ranges_checked(&ranges, version, &required)?);
             ownership.parts.push(parts);
         }
         plan.inputs.push(input);
@@ -599,6 +633,13 @@ impl<D: Driver> Core<D> {
         operations: &[Operation],
         snapshot: Option<nw_memory::MappingSnapshot>,
     ) -> Result<Token, Error> {
+        if bindings.is_empty()
+            || bindings.len() > MAX_BINDINGS
+            || operations.is_empty()
+            || operations.len() > MAX_OPERATIONS
+        {
+            return Err(Error::Capacity);
+        }
         let walks = operations
             .iter()
             .filter(|o| matches!(o, Operation::Walk { .. }))

@@ -810,3 +810,78 @@ fn alias_union_growth_is_bounded_and_covers_each_byte_once() {
         }
     }
 }
+
+impl Plan {
+    pub(crate) fn test_transform() -> Self {
+        Plan {
+            table: None,
+            inputs: vec![vec![0; 64]],
+            slices: vec![Slice {
+                group: 0,
+                offset: 0,
+                len: 64,
+                write: true,
+            }],
+            operations: vec![Operation::Transform { words: 0 }],
+            barriers: vec![vec![Dependency {
+                group: 0,
+                before: Access::CopyWrite,
+                after: Access::ComputeReadWrite,
+            }]],
+        }
+    }
+    pub(crate) fn test_walk() -> Self {
+        Plan {
+            table: Some(crate::residency::AddressTable {
+                words: vec![0, 0, 64, 0, 0, 1, 1, 0],
+                arena_bytes: 64,
+            }),
+            inputs: vec![vec![0; 64]],
+            slices: vec![
+                Slice {
+                    group: 0,
+                    offset: 0,
+                    len: 64,
+                    write: false,
+                },
+                Slice {
+                    group: 0,
+                    offset: 48,
+                    len: 8,
+                    write: true,
+                },
+            ],
+            operations: vec![Operation::Walk {
+                root: 0,
+                selector: 0,
+                max_steps: 1,
+                output: 1,
+            }],
+            barriers: vec![vec![]],
+        }
+    }
+}
+
+#[test]
+fn fully_covered_write_view_cannot_borrow_another_alias_permission() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, mut b, alias) = fixture(backend);
+        b.range = b.mapping.range();
+        m.protect(alias, Protection::Read).unwrap();
+        let covered = Binding {
+            mapping: alias,
+            range: ByteRange::new(GuestVa(136), 8).unwrap(),
+            write: true,
+        };
+        let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+        assert_eq!(
+            c.submit(&[b, covered], &[Operation::Transform { words: 1 }]),
+            Err(Error::Memory(nw_memory::Error::Permission))
+        );
+        assert_eq!(c.driver.calls, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut bytes = [0; 64];
+        m.read_exact(GuestVa(0), &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55; 64]);
+    }
+}

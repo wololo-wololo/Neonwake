@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
-use std::mem::ManuallyDrop;
 use std::ptr;
 
 use ash::{Device, vk};
@@ -155,8 +154,10 @@ pub struct Gpu {
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
     closed: bool,
-    // Safety invariant: initialized until `Drop::drop` runs.
-    context: ManuallyDrop<Context>,
+    unknown: bool,
+    // Some while live; taken after device destruction or deliberately forgotten
+    // when native work remains unproven. No dropped Rust value stays accessible.
+    context: Option<Context>,
 }
 
 impl Drop for Gpu {
@@ -168,6 +169,9 @@ impl Drop for Gpu {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
             self.objects.clear();
+            if let Some(context) = self.context.take() {
+                std::mem::forget(context);
+            }
             #[cfg(test)]
             LEAKED.set(true);
             return;
@@ -177,7 +181,7 @@ impl Drop for Gpu {
 }
 impl Gpu {
     fn destroy_idle(&mut self) {
-        debug_assert!(!self.in_flight && !self.closed);
+        assert!(!self.in_flight && !self.unknown && !self.closed);
         for (_, objects) in std::mem::take(&mut self.batches) {
             for object in objects.into_iter().rev() {
                 // SAFETY: no work is pending and these uniquely owned children
@@ -197,11 +201,10 @@ impl Gpu {
         // pending work. All children were just destroyed, `!in_flight` covers
         // the work, and `&mut self` gives exclusive access.
         unsafe { self.device.destroy_device(None) };
-        // SAFETY: `ManuallyDrop::drop` needs an initialized value that is not
-        // used again. The field invariant proves the first; this is its last
-        // use. Its only child, the device, was just destroyed.
-        unsafe { ManuallyDrop::drop(&mut self.context) };
         self.closed = true;
+        // Taking before drop makes repeated finalization and unwinding unable
+        // to expose or drop a consumed Context. Its device child is already gone.
+        drop(self.context.take());
     }
 }
 
@@ -276,8 +279,9 @@ impl Gpu {
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
-        // only one queue and the two listed features are requested. Requested
-        // extensions are valid C strings whose instance dependencies are enabled,
+        // one queue, synchronization2, dynamicRendering and timelineSemaphore
+        // are requested. The optional maintenance1 feature was queried above.
+        // Requested extensions are valid C strings whose instance dependencies are enabled,
         // by the preconditions. `info` borrows locals that outlive the call.
         let device = unsafe { context.instance.create_device(physical, &info, None) }?;
         // SAFETY: `vkGetDeviceQueue` needs a queue created with the device.
@@ -300,7 +304,8 @@ impl Gpu {
             max_allocations: limits.max_memory_allocation_count,
             in_flight: false,
             closed: false,
-            context: ManuallyDrop::new(context),
+            unknown: false,
+            context: Some(context),
         };
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
         // SAFETY: `vkCreateCommandPool` needs a live device and one of its
@@ -330,10 +335,11 @@ impl Gpu {
     /// The returned device is live while `self` is borrowed, and has
     /// `synchronization2` and `dynamicRendering` enabled.
     pub fn device(&self) -> &Device {
+        assert!(!self.closed, "device owner is closed");
         &self.device
     }
 
-    /// Takes ownership of `object`, which stays live until `self` is dropped.
+    /// Takes ownership of `object`, which stays live until its batch retires or this owner finishes/drops.
     ///
     /// # Safety
     ///
@@ -361,7 +367,7 @@ impl Gpu {
     /// The caller must ensure that `needs` came from a resource of this device.
     ///
     /// If this succeeds, the memory has `needs.size` bytes, its type is allowed
-    /// by `needs`, and it stays live until `self` is dropped.
+    /// by `needs`, and it stays live until its batch retires or this owner finishes/drops.
     pub unsafe fn allocate(
         &mut self,
         needs: vk::MemoryRequirements,
@@ -400,7 +406,7 @@ impl Gpu {
     /// The caller must ensure that `size` is not zero, and that `usage` is a
     /// non-empty combination of transfer, vertex, indirect and storage-buffer flags.
     ///
-    /// If this succeeds, the buffer is live until `self` is dropped, and its
+    /// If this succeeds, the buffer is live until batch retirement or owner finalization, and its
     /// memory has every `required` flag and at least `size` bytes.
     pub unsafe fn buffer(
         &mut self,
@@ -439,9 +445,10 @@ impl Gpu {
     /// # Safety-usable invariant
     ///
     /// The result came from `self`, is recording, and stays allocated until
-    /// `self` is dropped. Its queue family supports graphics, compute and
+    /// its batch retires or this owner finishes/drops. Its queue family supports graphics, compute and
     /// transfer commands.
     pub fn begin(&mut self) -> Result<vk::CommandBuffer, Error> {
+        self.ensure_open()?;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -580,7 +587,10 @@ impl Gpu {
     ///
     /// The caller must ensure that `commands` is executable, came from `self`,
     /// has never been submitted and has correct synchronization, and that all
-    /// its resources and the semaphores are owned by `self`. Each semaphore to
+    /// its resources and the semaphores are owned by `self`, or an external
+    /// owner retains them through the successful fence wait and all dependent
+    /// operations. On error the external owner must quarantine them until it
+    /// independently proves completion. Each semaphore to
     /// wait for must have a pending signal, and each one to signal must be
     /// unsignaled with no pending wait. Every earlier call on `self` must have
     /// succeeded, so no work is pending.
@@ -592,6 +602,7 @@ impl Gpu {
         waits: &[vk::SemaphoreSubmitInfo],
         signals: &[vk::SemaphoreSubmitInfo],
     ) -> Result<(), Error> {
+        self.mark_unknown();
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
         let submit = [vk::SubmitInfo2::default()
             .command_buffer_infos(&commands)
@@ -618,6 +629,7 @@ impl Gpu {
         // The fence was signaled, so the submission has completed and the field
         // invariant holds. A timeout is an error and does not reach here.
         self.in_flight = false;
+        self.unknown = false;
         Ok(())
     }
 }
@@ -652,9 +664,14 @@ impl Gpu {
     pub fn checkpoint(&self) -> usize {
         self.objects.len()
     }
-    /// Move the newly recorded resources into a retained batch. The caller must
-    /// use a fresh id; objects before the checkpoint are persistent parents.
-    pub fn seal(&mut self, checkpoint: usize, id: u64) {
+    /// Move newly recorded resources into a retained batch.
+    /// # Safety
+    /// The caller must pass the exact checkpoint taken from this live owner
+    /// immediately before isolated recording, and a fresh batch id. No object
+    /// after the checkpoint may parent an object outside this batch. Dependencies
+    /// must remain among earlier objects in the batch or persistent objects
+    /// before the checkpoint, and no work using this batch may be pending.
+    pub unsafe fn seal(&mut self, checkpoint: usize, id: u64) {
         assert!(!self.batches.contains_key(&id));
         self.batches.insert(id, self.objects.split_off(checkpoint));
     }
@@ -728,10 +745,25 @@ impl Gpu {
                 self.in_flight = was_pending;
                 Err(e.into())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                self.mark_unknown();
+                Err(e.into())
+            }
+        }
+    }
+    pub fn ensure_open(&self) -> Result<(), Error> {
+        if self.closed {
+            Err(Error::InvalidState)
+        } else if self.unknown {
+            Err(Error::CompletionUnknown)
+        } else {
+            Ok(())
         }
     }
     pub fn completed(&mut self) -> Result<u64, Error> {
+        if self.unknown {
+            return Err(Error::CompletionUnknown);
+        }
         if self.closed {
             return Ok(self.latest);
         }
@@ -746,6 +778,9 @@ impl Gpu {
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
+        }
+        if self.unknown {
+            return Err(Error::CompletionUnknown);
         }
         injected(Call::Finish)?;
         // SAFETY: exclusive access to this device and its only queue. Errors
@@ -762,6 +797,7 @@ impl Gpu {
 impl Gpu {
     /// Creates a binary semaphore owned by `self`.
     pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
+        self.ensure_open()?;
         // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the
         // default is a binary semaphore.
         let semaphore = unsafe {
@@ -775,11 +811,13 @@ impl Gpu {
 
     /// The instance and loader this device was created from.
     pub fn context(&self) -> &Context {
-        &self.context
+        assert!(!self.closed, "context owner is closed");
+        self.context.as_ref().expect("live context owner")
     }
 
     /// The device's only queue. Using it needs `&mut self` for exclusive access.
     pub fn queue(&mut self) -> vk::Queue {
+        assert!(!self.closed, "queue owner is closed");
         self.queue
     }
 
@@ -792,6 +830,7 @@ impl Gpu {
     /// dropped. Use it when work outside [`Self::submit`], such as presentation,
     /// fails in a way that leaves its state unknown.
     pub fn mark_unknown(&mut self) {
+        self.unknown = true;
         self.in_flight = true;
     }
 }

@@ -49,6 +49,10 @@ pub enum Error {
     /// No usable memory type has the required properties.
     NoMemoryType,
     InvalidMemoryRange,
+    /// A closed owner or invalid resource lifecycle was used.
+    InvalidState,
+    /// Completion is unproven; resources remain quarantined.
+    CompletionUnknown,
     /// The presentation check's window could not be created or resized.
     Window,
     /// The presentation check's window had no size when it should be visible.

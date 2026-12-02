@@ -7,6 +7,7 @@ use crate::{
     messages::Messages,
 };
 use ash::vk;
+use std::sync::Arc;
 use vk::{
     AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
     PipelineStageFlags2 as Stage,
@@ -36,11 +37,22 @@ pub(crate) fn checkpoint() -> Result<(), crate::Error> {
 
 pub(crate) struct Vulkan {
     gpu: Gpu,
+    owner: Arc<()>,
+    closed: bool,
+    last_submitted: u64,
     next_batch: u64,
     messages: Messages,
     max_difference: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prepared,
+    Submitted(u64),
+    Unknown,
+}
 pub(crate) struct Batch {
+    owner: Arc<()>,
+    phase: Phase,
     id: u64,
     commands: Vec<vk::CommandBuffer>,
     readbacks: Vec<Buffer>,
@@ -86,6 +98,9 @@ impl Vulkan {
         let gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
         Ok(Self {
             gpu,
+            owner: Arc::new(()),
+            closed: false,
+            last_submitted: 0,
             next_batch: 1,
             messages,
             max_difference: timeline.max_timeline_semaphore_value_difference,
@@ -98,13 +113,30 @@ impl Vulkan {
             Err(crate::Error::Validation.into())
         }
     }
+    fn check_batch(&self, batch: &Batch) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Shutdown);
+        }
+        if !Arc::ptr_eq(&self.owner, &batch.owner) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn complete_batch(&mut self, batch: &Batch, allow_prepared: bool) -> Result<(), Error> {
+        self.check_batch(batch)?;
+        match batch.phase {
+            Phase::Prepared if allow_prepared => Ok(()),
+            Phase::Submitted(value) if self.gpu.completed()? >= value => Ok(()),
+            _ => Err(Error::CompletionUnknown),
+        }
+    }
     fn record(&mut self, plan: &Plan, id: u64) -> Result<Batch, Error> {
         let mut buffers = Vec::new();
         let mut uploads = Vec::new();
         let mut readbacks = Vec::new();
         let mut commands = Vec::new();
         let upload = self.gpu.begin()?;
-        for bytes in &plan.inputs {
+        for bytes in plan.inputs() {
             let usage = Usage::TRANSFER_DST
                 | Usage::TRANSFER_SRC
                 | Usage::STORAGE_BUFFER
@@ -131,9 +163,9 @@ impl Vulkan {
         end(&mut self.gpu, upload)?;
         commands.push(upload);
         let mut guards = Vec::new();
-        for (i, &op) in plan.operations.iter().enumerate() {
+        for (i, &op) in plan.operations().iter().enumerate() {
             let cmd = self.gpu.begin()?;
-            for d in &plan.barriers[i] {
+            for d in &plan.barriers()[i] {
                 // SAFETY: recording outside rendering; fixed supported scopes.
                 unsafe { self.gpu.barrier(cmd, scope(d.before), scope(d.after)) };
             }
@@ -144,7 +176,7 @@ impl Vulkan {
                     max_steps,
                     output,
                 } => {
-                    let table = plan.table.as_ref().ok_or(Error::Invalid)?;
+                    let table = plan.table().ok_or(Error::Invalid)?;
                     let encoded = table.encoded();
                     // SAFETY: admission bounds nonempty aligned atlas/table sizes;
                     // all four storage bindings fit mandatory Vulkan 1.3 limits.
@@ -180,7 +212,7 @@ impl Vulkan {
                         )
                     };
                     let mut offset = 0;
-                    for (&buffer, bytes) in buffers.iter().zip(&plan.inputs) {
+                    for (&buffer, bytes) in buffers.iter().zip(plan.inputs()) {
                         copy(&mut self.gpu, cmd, buffer, 0, arena, offset, bytes.len());
                         offset += bytes.len();
                     }
@@ -195,7 +227,7 @@ impl Vulkan {
                             ),
                         )
                     };
-                    let out = plan.slices[output];
+                    let out = plan.slices()[output];
                     compute_shader(
                         &mut self.gpu,
                         cmd,
@@ -224,7 +256,7 @@ impl Vulkan {
                     guards.push((error_readback, true));
                 }
                 Operation::Fill { target, value } => {
-                    let t = plan.slices[target];
+                    let t = plan.slices()[target];
                     // SAFETY: checked nonempty four-byte aligned range in an
                     // owned TRANSFER_DST buffer; hazard scopes precede this.
                     unsafe {
@@ -238,7 +270,7 @@ impl Vulkan {
                     };
                 }
                 Operation::Word { words, op } => {
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     let (kind, operand) = match op {
                         WordOp::Add(v) => (1, v),
                         WordOp::Xor(v) => (2, v),
@@ -255,7 +287,7 @@ impl Vulkan {
                     )?;
                 }
                 Operation::Transform { words } => {
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     compute(
                         &mut self.gpu,
                         cmd,
@@ -267,7 +299,7 @@ impl Vulkan {
                     )?;
                 }
                 Operation::Copy { source, target } => {
-                    let (s, t) = (plan.slices[source], plan.slices[target]);
+                    let (s, t) = (plan.slices()[source], plan.slices()[target]);
                     copy(
                         &mut self.gpu,
                         cmd,
@@ -283,7 +315,7 @@ impl Vulkan {
                     target,
                     arguments,
                 } => {
-                    let (v, t) = (plan.slices[vertices], plan.slices[target]);
+                    let (v, t) = (plan.slices()[vertices], plan.slices()[target]);
                     let args = if let Some(a) = arguments {
                         Some(self.guard(plan, &buffers, a, cmd, (true, 3), &mut guards)?)
                     } else {
@@ -304,7 +336,7 @@ impl Vulkan {
                     }?;
                 }
                 Operation::DispatchIndirect { words, arguments } => {
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     let args = self.guard(
                         plan,
                         &buffers,
@@ -355,6 +387,8 @@ impl Vulkan {
         commands.push(cmd);
         self.check()?;
         Ok(Batch {
+            owner: self.owner.clone(),
+            phase: Phase::Prepared,
             id,
             commands,
             readbacks,
@@ -371,7 +405,7 @@ impl Vulkan {
         guards: &mut Vec<(Buffer, bool)>,
     ) -> Result<Buffer, Error> {
         let (draw, limit) = mode;
-        let s = plan.slices[binding];
+        let s = plan.slices()[binding];
         // SAFETY: new bounded mandatory-usage buffers, five u32 words each.
         let (checked, readback) = unsafe {
             (
@@ -414,11 +448,15 @@ impl Vulkan {
 impl Driver for Vulkan {
     type Batch = Batch;
     fn prepare(&mut self, plan: &Plan) -> Result<Batch, Error> {
+        self.gpu.ensure_open()?;
         let id = self.next_batch;
         self.next_batch = id.checked_add(1).ok_or(Error::Capacity)?;
         let start = self.gpu.checkpoint();
         let result = self.record(plan, id);
-        self.gpu.seal(start, id);
+        // SAFETY: start was captured from this owner immediately before isolated
+        // record; new objects depend only on the persistent pool or earlier
+        // objects in this batch. No submit has occurred and id is fresh.
+        unsafe { self.gpu.seal(start, id) };
         if result.is_err() {
             // SAFETY: recording failure happened before any submission.
             unsafe { self.gpu.retire(id) };
@@ -426,20 +464,42 @@ impl Driver for Vulkan {
         result
     }
     fn submit(&mut self, batch: &mut Batch, value: u64) -> Result<(), SubmitError> {
+        self.check_batch(batch).map_err(SubmitError::Rejected)?;
+        self.gpu
+            .ensure_open()
+            .map_err(|e| SubmitError::Rejected(e.into()))?;
+        if batch.phase != Phase::Prepared || value <= self.last_submitted {
+            return Err(SubmitError::Rejected(Error::Invalid));
+        }
+        let completed = self
+            .gpu
+            .completed()
+            .map_err(|e| SubmitError::Unknown(e.into()))?;
+        if value.saturating_sub(completed) > self.max_difference {
+            return Err(SubmitError::Rejected(Error::Capacity));
+        }
         // SAFETY: record validated the bounded operations and complete barriers;
         // all commands are executable and uniquely owned by the sealed batch.
         // Core assigns strictly increasing values within max_difference.
         match unsafe { self.gpu.enqueue(&batch.commands, value) } {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                batch.phase = Phase::Submitted(value);
+                self.last_submitted = value;
+                Ok(())
+            }
             Err(
                 e @ crate::Error::Vulkan(
                     vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
                 ),
             ) => Err(SubmitError::Rejected(e.into())),
             Err(crate::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => {
+                batch.phase = Phase::Unknown;
                 Err(SubmitError::Unknown(Error::DeviceLost))
             }
-            Err(e) => Err(SubmitError::Unknown(e.into())),
+            Err(e) => {
+                batch.phase = Phase::Unknown;
+                Err(SubmitError::Unknown(e.into()))
+            }
         }
     }
     fn completed(&mut self) -> Result<u64, Error> {
@@ -447,6 +507,7 @@ impl Driver for Vulkan {
         Ok(self.gpu.completed()?)
     }
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
+        self.complete_batch(batch, false)?;
         self.check()?;
         for &(guard, residency) in &batch.guards {
             // SAFETY: Core observed the batch's final ALL_COMMANDS signal; all
@@ -478,12 +539,14 @@ impl Driver for Vulkan {
             .collect()
     }
     fn retire(&mut self, batch: Batch) -> Result<(), Error> {
+        self.complete_batch(&batch, true)?;
         // SAFETY: Core calls only before submission or after proven completion.
         unsafe { self.gpu.retire(batch.id) };
         self.check()
     }
     fn finish(&mut self) -> Result<(), Error> {
         self.gpu.finish()?;
+        self.closed = true;
         self.check()
     }
     fn max_difference(&self) -> u64 {
@@ -691,6 +754,102 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
+    fn closed_driver_and_gpu_reject_safe_use_without_native_access() {
+        let mut d = Vulkan::new(0).unwrap();
+        d.finish().unwrap();
+        d.finish().unwrap();
+        assert!(matches!(
+            d.prepare(&Plan::test_transform()),
+            Err(Error::Vulkan(crate::Error::InvalidState))
+        ));
+        assert_eq!(d.gpu.begin(), Err(crate::Error::InvalidState));
+        assert_eq!(d.gpu.semaphore(), Err(crate::Error::InvalidState));
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.context();
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.device();
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.queue();
+            }))
+            .is_err()
+        );
+        assert!(d.messages().is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn unknown_work_cannot_be_cleared_by_an_unrelated_timeline() {
+        let mut d = Vulkan::new(0).unwrap();
+        crate::gpu::LEAKED.set(false);
+        d.gpu.mark_unknown();
+        assert_eq!(d.gpu.completed(), Err(crate::Error::CompletionUnknown));
+        assert_eq!(d.gpu.finish(), Err(crate::Error::CompletionUnknown));
+        assert_eq!(d.gpu.begin(), Err(crate::Error::CompletionUnknown));
+        assert!(!d.gpu.is_idle());
+        let messages = d.messages.clone();
+        drop(d);
+        assert!(crate::gpu::LEAKED.get());
+        assert!(messages.is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn batches_require_their_owner_and_observed_completion() {
+        let mut a = Vulkan::new(0).unwrap();
+        let mut b = Vulkan::new(0).unwrap();
+        let mut batch = a.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            b.submit(&mut batch, 1),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        assert_eq!(b.readback(&mut batch), Err(Error::Invalid));
+        assert_eq!(a.readback(&mut batch), Err(Error::CompletionUnknown));
+        let before = a.retained_objects();
+        assert_eq!(b.retire(batch), Err(Error::Invalid));
+        assert_eq!(a.retained_objects(), before);
+        // A future completion proof must be observed, not inferred from a batch
+        // merely carrying Submitted. No work exists at this future timeline value.
+        let mut future = a.prepare(&Plan::test_transform()).unwrap();
+        future.phase = Phase::Submitted(1);
+        assert_eq!(a.readback(&mut future), Err(Error::CompletionUnknown));
+        let retained = a.retained_objects();
+        assert_eq!(a.retire(future), Err(Error::CompletionUnknown));
+        assert_eq!(a.retained_objects(), retained);
+        let mut valid = b.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            b.submit(&mut valid, 0),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        assert!(b.submit(&mut valid, 1).is_ok());
+        assert!(matches!(
+            b.submit(&mut valid, 2),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while b.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let data = b.readback(&mut valid).unwrap();
+        let expected: Vec<_> = (0..16u32)
+            .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+            .collect();
+        assert_eq!(data, vec![expected]);
+        b.retire(valid).unwrap();
+        assert_eq!(b.retained_objects(), 0);
+        a.finish().unwrap();
+        b.finish().unwrap();
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
     fn invalidate_failure_after_gpu_completion_closes_memory_and_retires() {
         use crate::schedule::{Binding, Core};
         use nw_memory::{ByteRange, GuestVa, Memory, Protection};
@@ -732,23 +891,7 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn every_prepare_failure_destroys_partial_resources_before_success() {
-        use crate::schedule::{Dependency, Slice};
-        let plan = Plan {
-            table: None,
-            inputs: vec![vec![0; 64]],
-            slices: vec![Slice {
-                group: 0,
-                offset: 0,
-                len: 64,
-                write: true,
-            }],
-            operations: vec![Operation::Transform { words: 0 }],
-            barriers: vec![vec![Dependency {
-                group: 0,
-                before: Access::CopyWrite,
-                after: Access::ComputeReadWrite,
-            }]],
-        };
+        let plan = Plan::test_transform();
         let mut driver = Vulkan::new(0).unwrap();
         FAULT.set((0, 0));
         let batch = driver.prepare(&plan).unwrap();
@@ -769,35 +912,7 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn first_access_prepare_failures_retire_atlas_table_and_allocations() {
-        use crate::schedule::Slice;
-        let plan = Plan {
-            table: Some(crate::residency::AddressTable {
-                words: vec![0, 0, 64, 0, 0, 1, 1, 0],
-                arena_bytes: 64,
-            }),
-            inputs: vec![vec![0; 64]],
-            slices: vec![
-                Slice {
-                    group: 0,
-                    offset: 0,
-                    len: 64,
-                    write: false,
-                },
-                Slice {
-                    group: 0,
-                    offset: 48,
-                    len: 8,
-                    write: true,
-                },
-            ],
-            operations: vec![Operation::Walk {
-                root: 0,
-                selector: 0,
-                max_steps: 1,
-                output: 1,
-            }],
-            barriers: vec![vec![]],
-        };
+        let plan = Plan::test_walk();
         let mut driver = Vulkan::new(0).unwrap();
         FAULT.set((0, 0));
         let batch = driver.prepare(&plan).unwrap();

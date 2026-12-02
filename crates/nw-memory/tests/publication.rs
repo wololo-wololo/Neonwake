@@ -181,3 +181,60 @@ fn deterministic_alias_sequence_matches_independent_byte_oracle() {
         }
     }
 }
+
+#[test]
+fn publication_revalidates_omitted_alias_permissions_generations_and_backings() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(256, backend);
+        let id = m.allocate(64).unwrap();
+        let a = m.map(range(0, 64), id, 0, Protection::ReadWrite).unwrap();
+        let alias = m.map(range(128, 64), id, 0, Protection::Read).unwrap();
+        let outputs = [(a, a.range())];
+        assert!(matches!(
+            m.begin_publication_ranges_checked(&outputs, 0, &[(alias, Protection::ReadWrite)]),
+            Err(Error::Permission)
+        ));
+        let p = m
+            .begin_publication_ranges_checked(&outputs, 0, &[(alias, Protection::Read)])
+            .unwrap();
+        assert_eq!(m.unmap(alias), Err(Error::Busy));
+        drop(p);
+        m.protect(alias, Protection::ReadWrite).unwrap();
+        let p = m
+            .begin_publication_ranges_checked(&outputs, 0, &[(alias, Protection::ReadWrite)])
+            .unwrap();
+        drop(p);
+        m.unmap(alias).unwrap();
+        let replacement = m.map(alias.range(), id, 0, Protection::ReadWrite).unwrap();
+        assert!(matches!(
+            m.begin_publication_ranges_checked(&outputs, 0, &[(alias, Protection::ReadWrite)]),
+            Err(Error::StaleMapping)
+        ));
+        m.protect(replacement, Protection::None).unwrap();
+        assert!(matches!(
+            m.begin_publication_ranges_checked(&outputs, 0, &[(replacement, Protection::Read)]),
+            Err(Error::Permission)
+        ));
+        let other = m.allocate(64).unwrap();
+        let foreign = m
+            .map(range(256, 64), other, 0, Protection::ReadWrite)
+            .unwrap();
+        assert!(matches!(
+            m.begin_publication_ranges_checked(&outputs, 0, &[(foreign, Protection::Read)]),
+            Err(Error::Overlap)
+        ));
+        assert_eq!(m.pending_operations(), Ok(0));
+        assert!(m.try_lease(a).is_ok());
+        for n in [1, 8, 64] {
+            let required = vec![(a, Protection::ReadWrite); n];
+            drop(
+                m.begin_publication_ranges_checked(&outputs, 0, &required)
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            m.begin_publication_ranges_checked(&outputs, 0, &[(a, Protection::Read); 65]),
+            Err(Error::Capacity)
+        ));
+    }
+}

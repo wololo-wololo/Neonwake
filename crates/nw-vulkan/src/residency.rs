@@ -104,7 +104,7 @@ impl AddressTable {
     pub fn build(snapshot: &MappingSnapshot, plan: &Plan) -> Result<Self, Error> {
         let mut bases = Vec::new();
         let mut size = 0;
-        for bytes in &plan.inputs {
+        for bytes in plan.inputs() {
             bases.push(size);
             size += bytes.len();
         }
@@ -115,7 +115,7 @@ impl AddressTable {
             let start = range.start().0;
             let end = start + range.len();
             let offset = if e.protection != Protection::None {
-                let s = plan.slices.get(readable).ok_or(Error::Invalid)?;
+                let s = plan.slices().get(readable).ok_or(Error::Invalid)?;
                 readable += 1;
                 bases[s.group] + s.offset
             } else {
