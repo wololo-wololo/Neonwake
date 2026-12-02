@@ -329,6 +329,9 @@ fn symbol_hash_strings_and_tls_bounds() {
     f.set(0x6100003d, 12);
     assert_eq!(f.inspect().unwrap_err(), Error::Symbols);
     let mut f = Fixture::new(4, 1);
+    f.set(0x6100003f, 5 * 24); // Hash size/count stay valid; only explicit count disagrees.
+    assert_eq!(f.inspect().unwrap_err(), Error::Symbols);
+    let mut f = Fixture::new(4, 1);
     let len = super::get64(&f.bytes, f.tag_at(10) + 8) as usize;
     f.bytes[STR + len - 1] = 1;
     assert_eq!(f.inspect().unwrap_err(), Error::Strings);
