@@ -160,6 +160,15 @@ impl CheckResult {
     pub fn passed(&self) -> bool {
         self.result == Ok(true) && self.messages.is_empty()
     }
+
+    /// Whether this result counts as a test of the device. A device outside the
+    /// base profile is untested. So is one that cleanly lacks the explicit
+    /// presentation-fence capability, which is checked before any object is
+    /// created. Validation messages make it a failure again.
+    pub fn tested(&self) -> bool {
+        self.profile.is_supported()
+            && !(self.result == Err(Error::UnsupportedPresentation) && self.messages.is_empty())
+    }
 }
 
 /// Returns the only pipeline from a creation call that requested one.
@@ -1002,14 +1011,15 @@ pub struct CheckRun {
 }
 
 impl CheckRun {
-    /// `Some(false)` if any supported device failed, even if the run stopped
+    /// `Some(false)` if any tested device failed, even if the run stopped
     /// early. `None` if it is untested: it stopped early without a failure, or
-    /// no device is supported. `Some(true)` only if every check passed.
+    /// no device was tested (see [`CheckResult::tested`]). `Some(true)` only if
+    /// every tested check passed.
     pub fn passed(&self) -> Option<bool> {
         let mut supported = self
             .results
             .iter()
-            .filter(|result| result.profile.is_supported())
+            .filter(|result| result.tested())
             .peekable();
         let untested = self.error.is_some() || supported.peek().is_none();
         if supported.any(|result| !result.passed()) {
@@ -1097,6 +1107,30 @@ mod tests {
         let error = probe.verify_all(vec![undetected()], &mut results).err();
         assert_eq!(error, Some(Error::ValidationUnavailable));
         assert_eq!(CheckRun { results, error }.passed(), None);
+    }
+
+    #[test]
+    fn missing_presentation_capability_is_untested_not_failed() {
+        let unsupported = || result(Err(Error::UnsupportedPresentation), &[]);
+        assert!(!unsupported().tested());
+        let noisy = result(Err(Error::UnsupportedPresentation), &["VUID-x"]);
+        assert!(noisy.tested(), "validation messages still fail the device");
+        assert!(result(Err(Error::UnsupportedSurface), &[]).tested());
+
+        let run = |results| {
+            CheckRun {
+                results,
+                error: None,
+            }
+            .passed()
+        };
+        assert_eq!(run(vec![unsupported()]), None);
+        assert_eq!(run(vec![result(Ok(true), &[]), unsupported()]), Some(true));
+        assert_eq!(
+            run(vec![result(Ok(false), &[]), unsupported()]),
+            Some(false)
+        );
+        assert_eq!(run(vec![result(Ok(true), &[]), noisy]), Some(false));
     }
 
     #[test]
