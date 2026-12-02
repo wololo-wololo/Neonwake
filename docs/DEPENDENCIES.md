@@ -55,6 +55,15 @@ NW-20 adds a workspace-only dependency from `nw-vulkan` to `nw-shader`, so the G
 checks can run lowered guest modules. No third-party Rust dependency was added; the
 SPIR-V encoder uses no library.
 
+The ignored SPIR-V validation tests run `spirv-val` from SPIRV-Tools, a test-only
+tool that is not built or linked. Two exact build labels are accepted:
+Vulkan SDK 1.4.363.0, `SPIRV-Tools v2026.4 v2026.4.rc2-0-gef96ed76`, and
+Vulkan SDK 1.4.363.1, `SPIRV-Tools v2026.4 v2026.4-0-gef96ed76`. Both identify
+source revision `ef96ed76`; the full validation suite was also run on the latter
+build during review. `nw-shader/tests/spirv.rs`, `SPIRV_TOOLS`, rejects every other
+label and unsuccessful version commands. Moving either pin requires running every
+validation test with that build and updating both files.
+
 `ash` uses only its `loaded` and `std` features, not the default `debug` feature.
 `loaded` finds Vulkan at run time, so building does not need the Vulkan SDK. The
 bindings target Vulkan 1.3.281, so newer extensions need another review. No GPU memory

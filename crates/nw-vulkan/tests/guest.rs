@@ -1072,3 +1072,316 @@ fn ordered_lds_appends_keep_each_waves_result() {
     }
     assert!(ran > 0, "no device ran the workgroup");
 }
+
+/// The guest vertex and pixel pair draws a triangle on the device, and each
+/// pixel it writes matches the interpreter run with the barycentrics and
+/// fragment coordinate the device gave that pixel: the perspective and linear
+/// interpolations, raw attribute parameters, barycentrics and coordinate,
+/// bit for bit. Coverage and kills are checked against the triangle and the
+/// kill boundary, computed on the CPU, with a margin around both edges.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn guest_triangles_match_the_interpreter() {
+    use nw_shader::spirv::status;
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::graphics_programs as g;
+    use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
+
+    let clear = [0xDEAD_BEEF; 4];
+    let extent = TARGET_EXTENT as usize;
+    // Window coordinates and 1/w of each vertex: the viewport maps NDC
+    // [-1, 1] onto [0, extent] on both axes.
+    let window = g::POSITIONS.map(|[x, y, _, w]| {
+        let half = extent as f64 / 2.0;
+        let (x, y, w) = (f64::from(x), f64::from(y), f64::from(w));
+        ((x / w + 1.0) * half, (y / w + 1.0) * half, 1.0 / w)
+    });
+    // Screen-space barycentrics of a point, and the perspective i and j.
+    let barycentrics = |px: f64, py: f64| {
+        let [(x0, y0, _), (x1, y1, _), (x2, y2, _)] = window;
+        let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        let b1 = ((px - x0) * (y2 - y0) - (x2 - x0) * (py - y0)) / area;
+        let b2 = ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)) / area;
+        let b = [1.0 - b1 - b2, b1, b2];
+        let weighted: Vec<f64> = (0..3).map(|k| b[k] * window[k].2).collect();
+        let sum: f64 = weighted.iter().sum();
+        (b, [weighted[1] / sum, weighted[2] / sum])
+    };
+    let margin = 0.03;
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let vertex = g::module(wave, Stage::Vertex).unwrap();
+            let pixel = g::module(wave, Stage::Pixel).unwrap();
+            let run = match run_graphics(device, &vertex, &pixel, clear) {
+                Ok(run) => run,
+                Err(Error::UnsupportedWave | Error::UnsupportedDevice) => {
+                    eprintln!("device {device}: wave{wave} skipped");
+                    continue;
+                }
+                Err(error) => panic!("device {device}: {error:?}"),
+            };
+            assert!(run.messages.is_empty(), "{:?}", run.messages);
+            // The driver picks graphics subgroup sizes: a larger one than the
+            // wave is an explicit skip, never a pass.
+            if run.status.iter().any(|&s| s & status::WAVE_LAYOUT != 0) {
+                eprintln!("device {device}: wave{wave} subgroups larger than the wave, skipped");
+                assert!(run.status.iter().all(|&s| s & !status::WAVE_LAYOUT == 0));
+                continue;
+            }
+            assert_eq!(run.status, [0, 0], "device {device} wave{wave}");
+            let f = g::compile(wave, Stage::Vertex).unwrap();
+            let params = g::run_vertex(&f).unwrap()[1]
+                .lanes
+                .iter()
+                .map(|&(words, _)| words)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let [colors, coordinates, rest] = &run.targets[..] else {
+                panic!("three targets");
+            };
+            let mut written = Vec::new();
+            let (mut inside, mut killed) = (0, 0);
+            for y in 0..extent {
+                for x in 0..extent {
+                    let at = y * extent + x;
+                    let wrote = rest[at] != clear;
+                    let (b, [i, j]) = barycentrics(x as f64 + 0.5, y as f64 + 0.5);
+                    let min = b.iter().copied().fold(f64::INFINITY, f64::min);
+                    let clearly_in = min > margin && i < f64::from(g::KILL_I) - margin;
+                    let clearly_out = min < -margin || i > f64::from(g::KILL_I) + margin;
+                    assert!(
+                        !(clearly_in && !wrote),
+                        "device {device} wave{wave}: ({x}, {y}) not written"
+                    );
+                    assert!(
+                        !(clearly_out && wrote),
+                        "device {device} wave{wave}: ({x}, {y}) written"
+                    );
+                    inside += usize::from(min > margin);
+                    killed += usize::from(min > margin && !wrote);
+                    if !wrote {
+                        assert_eq!([colors[at], coordinates[at]], [clear; 2], "({x}, {y})");
+                    } else {
+                        // The device's perspective and linear i and j are that
+                        // pixel's.
+                        let cpu = [i, j, b[1], b[2]];
+                        for (k, &expected) in cpu.iter().enumerate() {
+                            let got = f64::from(f32::from_bits(coordinates[at][k]));
+                            assert!(
+                                (got - expected).abs() < 0.01,
+                                "({x}, {y}): barycentric {k} {got} vs {expected}"
+                            );
+                        }
+                        assert_eq!(
+                            rest[at][..2],
+                            [x as f32 + 0.5, y as f32 + 0.5].map(f32::to_bits),
+                            "({x}, {y}): fragment coordinate"
+                        );
+                        written.push(at);
+                    }
+                }
+            }
+            assert!(!written.is_empty() && killed > 0 && killed < inside);
+            let f = g::compile(wave, Stage::Pixel).unwrap();
+            for lanes in written.chunks(wave as usize) {
+                let launch: Vec<g::PixelLaunch> = lanes
+                    .iter()
+                    .map(|&at| {
+                        let [i, j, li, lj] = coordinates[at];
+                        [i, j, li, lj, rest[at][0], rest[at][1]]
+                    })
+                    .collect();
+                let exports = g::run_pixel(&f, params, &launch).unwrap();
+                for (lane, &at) in lanes.iter().enumerate() {
+                    let got = [colors[at], coordinates[at], rest[at]];
+                    let expected = g::written(&exports, lane);
+                    for (k, (got, expected)) in got.into_iter().zip(expected).enumerate() {
+                        assert_eq!(
+                            Some(got),
+                            expected,
+                            "device {device} wave{wave} pixel {at} mrt{k}"
+                        );
+                    }
+                }
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device drew the guest triangle");
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
+    use nw_shader::{
+        ssa::{ExportAttr, ICmp, Merge, Stage, SystemValue, Terminator},
+        testing::{compile_planned, graphics_programs},
+        translate::TranslateOptions,
+    };
+    use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Path {
+        MissingVm,
+        MissingDone,
+        EarlyDone,
+    }
+
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let vertex = graphics_programs::module(wave, Stage::Vertex).unwrap();
+        let address = graphics_programs::CODE_ADDRESS;
+        let options = TranslateOptions::with_user_data(wave, Stage::Pixel, 0);
+        let (_, plan) = compile_planned(&[S_ENDPGM], address, &options).unwrap();
+        for path in [Path::MissingVm, Path::MissingDone, Path::EarlyDone] {
+            let mut f = Function::new(wave, Stage::Pixel, address);
+            let entry = f.new_block();
+            let send = f.new_block();
+            let finish = f.new_block();
+            f.order = vec![entry, send, finish];
+            let color = f.const_u32(1);
+            let exec = f.const_bool(true);
+            let export = |f: &mut Function, block, target, done, valid_mask| {
+                f.append(
+                    block,
+                    Op::Export(ExportAttr {
+                        target,
+                        enable: if target == 0 { 0xF } else { 0 },
+                        compressed: false,
+                        done,
+                        valid_mask,
+                    }),
+                    Type::VOID,
+                    vec![color, color, color, color, exec],
+                );
+            };
+            export(
+                &mut f,
+                entry,
+                0,
+                path == Path::EarlyDone,
+                path != Path::MissingVm,
+            );
+
+            // FragCoord.x is positive here, so comparing its f32 encoding
+            // splits the triangle at the viewport midpoint.
+            let x = f.append(
+                entry,
+                Op::SystemValue(SystemValue::FragCoord(0)),
+                Type::U32,
+                vec![],
+            );
+            let midpoint = f.const_u32((TARGET_EXTENT as f32 * 0.5).to_bits());
+            let send_export = f.append(entry, Op::ICmp(ICmp::ULt), Type::BOOL, vec![x, midpoint]);
+            f.block_mut(entry).merge = Merge::Selection { merge: finish };
+            f.block_mut(entry).term = Terminator::CondBranch {
+                cond: send_export,
+                then_block: send,
+                else_block: finish,
+            };
+
+            export(
+                &mut f,
+                send,
+                9,
+                path == Path::MissingDone,
+                path == Path::MissingVm,
+            );
+            f.block_mut(send).term = Terminator::Branch(finish);
+            if path == Path::MissingVm {
+                export(&mut f, finish, 9, true, false);
+            }
+            f.block_mut(finish).term = Terminator::Return;
+            let preds = f.compute_preds();
+            for (block, preds) in f.blocks.iter_mut().zip(preds) {
+                block.preds = preds;
+            }
+            let pixel = spirv::emit_pixel(&f, &plan).unwrap();
+            for device in 0..devices() {
+                let run = match run_graphics(device, &vertex, &pixel, [0; 4]) {
+                    Ok(run) => run,
+                    Err(Error::UnsupportedWave | Error::UnsupportedDevice) => continue,
+                    Err(error) => panic!("device {device}: {error:?}"),
+                };
+                assert!(run.messages.is_empty(), "{:?}", run.messages);
+                if run.status.iter().any(|&s| s & status::WAVE_LAYOUT != 0) {
+                    continue;
+                }
+                assert_eq!(
+                    run.status,
+                    [0, status::UNDEFINED],
+                    "device {device} wave{wave}: {path:?}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device drew the guest triangle");
+}
+
+/// `v_fma_f32` over `float_programs::fma_inputs` in IEEE mode, against the
+/// interpreter bit for bit, NaN payloads included (the translator's guest NaN
+/// rules), and against the CPU's correctly rounded `f32::mul_add` wherever no
+/// operand is a NaN. `UnsupportedDevice` fails; only an unsupported wave skips.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn fused_multiply_add_matches_native_oracle() {
+    const N: usize = 1024;
+    let triples = float_programs::fma_inputs();
+    let mode = float_programs::mode("ieee");
+    let test = |wave| {
+        IoTest::with_wave(&float_programs::fma_program(), wave, N as u32, 3 * N)
+            .with_float_mode(mode)
+    };
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = test(wave);
+            let lowered = lower_run(&test.run, &[], [N as u32, 1, 1], 0, |_| {});
+            let mut checked = 0;
+            for batch in triples.chunks(3 * N) {
+                let mut input = batch.to_vec();
+                input.resize(3 * N, 0);
+                let bound = buffers(&lowered, &input, 3 * N);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    eprintln!("device {device}: v_fma_f32 wave{wave} unsupported wave");
+                    break;
+                };
+                assert_eq!(run.status, 0, "wave{wave}");
+                let out = output(&lowered, &run);
+                let expected = test.run_workgroup(&input).unwrap();
+                for (lane, &[a, b, c]) in batch.as_chunks::<3>().0.iter().enumerate() {
+                    let [af, bf, cf] = [a, b, c].map(f32::from_bits);
+                    let native = af.mul_add(bf, cf);
+                    let want = expected[lane];
+                    if !(af.is_nan() || bf.is_nan() || cf.is_nan()) {
+                        let interp = f32::from_bits(want);
+                        assert!(
+                            if native.is_nan() {
+                                interp.is_nan()
+                            } else {
+                                want == native.to_bits()
+                            },
+                            "interpreter ({a:#010x}, {b:#010x}, {c:#010x}): {want:#010x}"
+                        );
+                    }
+                    assert_eq!(
+                        out[lane],
+                        want,
+                        "device {device} wave{wave} triple {} ({a:#010x}, {b:#010x}, {c:#010x})",
+                        checked + lane
+                    );
+                }
+                checked += batch.len() / 3;
+            }
+            if checked != 0 {
+                assert_eq!(checked, triples.len() / 3);
+                eprintln!("device {device}: v_fma_f32 wave{wave} checked {checked} triples");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the fma oracle");
+}

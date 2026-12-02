@@ -125,7 +125,7 @@ impl FloatMode {
 }
 
 /// Translation parameters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslateOptions {
     pub wave_size: u32,
     pub stage: Stage,

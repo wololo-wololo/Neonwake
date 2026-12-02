@@ -19,6 +19,7 @@ pub mod interp;
 pub mod ir;
 mod ir_types;
 pub mod memory;
+pub mod module_cache;
 pub mod opcode;
 pub mod opt;
 pub mod program;
