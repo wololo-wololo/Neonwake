@@ -308,6 +308,37 @@ fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
     }
 }
 
+#[test]
+fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
+    use crate::residency::{Walk, admit};
+    let (m, mut b, alias) = fixture(Backend::Model);
+    b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+    let walk = Walk {
+        root: b.range.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    c.driver.read_error = Some(Error::NoHit);
+    let mut tokens = Vec::new();
+    for done in 1..=super::MAX_WALK_OUTCOMES as u64 + 1 {
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        tokens.push(
+            c.submit_with_snapshot(&bindings, &[op], Some(snapshot))
+                .unwrap(),
+        );
+        c.driver.done = done;
+        c.poll().unwrap();
+    }
+    assert_eq!(c.rejected.len(), super::MAX_WALK_OUTCOMES);
+    assert_eq!(c.status(tokens[0]), Err(Error::StaleToken));
+    assert_eq!(c.status(tokens[1]), Err(Error::NoHit));
+    assert_eq!(c.status(*tokens.last().unwrap()), Err(Error::NoHit));
+    assert_eq!(c.stats.published, 0);
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 #[derive(Default)]
 struct Fake {
     done: u64,

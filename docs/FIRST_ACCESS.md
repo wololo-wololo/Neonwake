@@ -136,8 +136,10 @@ token's status reports `NoHit`, `TraversalLimit` (step cap) or `TraversalDepth`
 unpublished, and the scheduler and guest memory stay usable. Invalid address,
 permission and alignment results are unbacked guest accesses, which invalidate
 the run, so they still shut the scheduler and memory down, as does a malformed
-node. No fallback leaf value is published. The scheduler keeps one map entry per
-such walk outcome, so `status` costs O(log k) for k of them. Invalid
+node. No fallback leaf value is published. The scheduler keeps the latest 1,024
+(`MAX_WALK_OUTCOMES`) such outcomes, so memory stays bounded and `status` costs
+O(log k), k <= 1,024. A token whose outcome was evicted reports `StaleToken`
+rather than a guessed status. Invalid
 addresses and denied access cannot be hidden by Vulkan robust-access values.
 This operation is admitted only through the first-access path and is the sole
 operation in that epoch. The immutable arena is a read snapshot; generic pointer

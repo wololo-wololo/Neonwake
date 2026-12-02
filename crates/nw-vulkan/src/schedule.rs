@@ -12,6 +12,8 @@ mod tests;
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Walk outcomes kept for `status`; older ones are forgotten (`StaleToken`).
+pub const MAX_WALK_OUTCOMES: usize = 1024;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,8 +550,10 @@ pub(crate) struct Core<D: Driver> {
     closing: bool,
     failure: Option<Error>,
     // Walks that ended without a leaf, by token value. Their output was
-    // cancelled, not published, and the scheduler stayed usable.
+    // cancelled, not published, and the scheduler stayed usable. At most
+    // MAX_WALK_OUTCOMES; tokens at or below `forgotten` report StaleToken.
     rejected: BTreeMap<u64, Error>,
+    forgotten: u64,
 }
 impl<D: Driver> Core<D> {
     fn fail(&mut self, error: Error) -> Error {
@@ -589,6 +593,7 @@ impl<D: Driver> Core<D> {
             closing: false,
             failure: None,
             rejected: BTreeMap::new(),
+            forgotten: 0,
         })
     }
     pub fn submit(
@@ -755,6 +760,13 @@ impl<D: Driver> Core<D> {
             match rejected {
                 Some(e) => {
                     self.rejected.insert(p.value, e);
+                    // Token values only grow, so the oldest outcome goes first:
+                    // O(log k) and bounded memory however many walks miss.
+                    if self.rejected.len() > MAX_WALK_OUTCOMES
+                        && let Some((value, _)) = self.rejected.pop_first()
+                    {
+                        self.forgotten = value;
+                    }
                 }
                 None => self.stats.published = p.value,
             }
@@ -768,6 +780,10 @@ impl<D: Driver> Core<D> {
         }
         if let Some(&e) = self.rejected.get(&token.value) {
             return Err(e);
+        }
+        if token.value <= self.forgotten {
+            // Its outcome may have been evicted; don't claim it was published.
+            return Err(Error::StaleToken);
         }
         if token.value <= self.stats.published {
             return Ok(Status::CpuVisible);
