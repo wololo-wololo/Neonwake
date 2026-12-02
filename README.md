@@ -59,11 +59,10 @@ building does not require a Vulkan SDK; later GPU stages will add their own prer
 
 ## Contributing
 
-Make focused changes with a linked issue, tested revision, commands and evidence.
-Keep unsupported behavior explicit. Skipped draws, placeholder memory, disabled
-required RT, and missing writes cannot count as success. Document workarounds and
-their removal conditions. AI-assisted contributions are welcome; contributors remain
-responsible for understanding, reviewing and testing their work.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start. In short: never name a
+real game or add game or console files, keep licences and credits, get an
+independent Big O review, prove that refactors still work, and run the CI checks.
+AI-assisted contributions are welcome, and the same rules apply.
 
 ## License and credits
 
