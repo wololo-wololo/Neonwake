@@ -205,3 +205,40 @@ fn module_and_header_growth_counts_are_linear_and_aggregate_limits_do_not_reset(
         }
     }
 }
+#[test]
+fn independent_inspector_retains_capacity_and_refunds_late_failure() {
+    use dynamic::budget::{Budget, Reservation};
+    let mut budget = Budget::new(dynamic::InspectionLimits {
+        workspace: 8192,
+        ..Default::default()
+    });
+    let b = input(&basic(), Role::Main, 0x8000);
+    let c = Container::parse(&b).unwrap();
+    let source = c.program_payloads().unwrap();
+    let metadata = dynamic::inspect_budgeted(&source, &mut budget).unwrap();
+    let retained = 32 * size_of::<Reservation>()
+        + size_of::<dynamic::NamedRecord>()
+        + size_of::<dynamic::Attribute>()
+        + size_of::<dynamic::Tls>()
+        + 5 * size_of::<dynamic::Initialization>();
+    assert!(budget.reserve(8192 - retained + 1).is_err());
+    let remaining = budget.reserve(8192 - retained).unwrap();
+    drop(remaining);
+    drop(metadata);
+    drop(budget.reserve(8192).unwrap());
+    let previous_reads = budget.usage.reads;
+    let mut p = basic();
+    p[1].size = 32;
+    p[1].mem = 32;
+    let mut b = input(&p, Role::Main, 0x8000);
+    file_write(&mut b, &p, 0x4100, &3u64.to_le_bytes());
+    file_write(&mut b, &p, 0x4108, &0xdead0000u64.to_le_bytes());
+    let c = Container::parse(&b).unwrap();
+    let source = c.program_payloads().unwrap();
+    assert_eq!(
+        dynamic::inspect_budgeted(&source, &mut budget).unwrap_err(),
+        dynamic::Error::Address
+    );
+    drop(budget.reserve(8192).unwrap());
+    assert!(budget.usage.reads > previous_reads);
+}

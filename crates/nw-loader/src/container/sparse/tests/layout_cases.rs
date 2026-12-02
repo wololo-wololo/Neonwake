@@ -351,3 +351,35 @@ fn malformed_metadata_blocks_materialization_but_keeps_layout_diagnostic() {
         Error::Dynamic(dynamic::Error::UnsupportedTag)
     );
 }
+
+#[test]
+fn console_source_owners_do_not_become_loads_and_parameters_remain_unresolved() {
+    for kind in [0x61000000, 0x61000010, 0x6fffff00] {
+        let mut p = basic();
+        p[2].kind = kind;
+        p.push(P {
+            kind: 0x61000001,
+            flags: 4,
+            file: 0x4000,
+            va: 0x8000,
+            size: 8,
+            mem: 8,
+            align: 8,
+        });
+        let b = input(&p, Role::Main, 0x8000);
+        let checked = plan(&b, Backend::Model, Limits::default()).unwrap();
+        let l = checked.modules()[0].layout();
+        assert_eq!(l.segments().len(), 1);
+        assert!(l.obligations().contains(&Obligation::MemoryOutsideLoads(2)));
+        assert!(l.obligations().contains(&Obligation::ProgramSemantics(3)));
+        let image = checked.materialize().unwrap();
+        assert_eq!(image.memory().stats().unwrap().backings, 1);
+        assert!(
+            image
+                .memory()
+                .read_exact(GuestVa(0x18000), &mut [0])
+                .is_err()
+        );
+        image.close().unwrap();
+    }
+}

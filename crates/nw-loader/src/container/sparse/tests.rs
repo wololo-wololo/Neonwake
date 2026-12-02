@@ -61,7 +61,7 @@ fn input(programs: &[P], role: Role, entry: u64) -> Vec<u8> {
     let loads: Vec<_> = programs
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.kind == 1)
+        .filter(|(_, p)| matches!(p.kind, 1 | 0x6100_0000 | 0x6100_0010 | 0x6fff_ff00))
         .collect();
     let records = loads.len() * 2;
     let base = 32 + records * 32;
