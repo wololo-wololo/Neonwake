@@ -760,8 +760,15 @@ fn a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch() {
     assert_eq!(error, Error::OutOfOrder);
     while written.try_recv().is_ok() {}
     coordinator.resume(sealed).map_err(|e| e.1).unwrap();
-    // The writer runs while the waiter is blocked.
+    // The writer runs while the waiter is blocked, across epochs that do not
+    // complete the wait: the waiter stays blocked through their resumes.
     written.recv_timeout(LONG).unwrap();
+    for _ in 0..2 {
+        let sealed = seal_now(&coordinator);
+        while written.try_recv().is_ok() {}
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        written.recv_timeout(LONG).unwrap();
+    }
     // Quiescence waits for the writer only.
     let quiesced = coordinator.quiesce(LONG).unwrap();
     assert_eq!(quiesced.roster(), 1 << writer_id.index());
