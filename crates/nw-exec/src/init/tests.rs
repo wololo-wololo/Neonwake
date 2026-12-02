@@ -446,16 +446,26 @@ fn failure_records_the_phase_and_fini_runs_only_for_completed_modules() {
     lc.run_fini(&mut model).unwrap();
     assert_eq!(model.calls[7..], fini_sequence()[2..]);
 
-    // A preinit failure completes nothing.
-    let mut lc = plan_with(&g, &m, InitCaps::MAX).unwrap();
-    let mut model = Model {
-        fail_at: Some(0),
-        ..Model::default()
-    };
-    assert!(lc.run_init(&mut model).is_err());
-    assert!(lc.completed().is_empty());
-    assert_eq!(lc.begin_fini(), Ok(None));
-    assert_eq!(lc.state(), State::Finalized);
+    // Boundaries: failing main's first call (5) leaves lib completed; lib's
+    // last call (4) and the first preinit call (0) complete nothing.
+    for (fail, completed) in [(5, &[1][..]), (4, &[]), (0, &[])] {
+        let mut lc = plan_with(&g, &m, InitCaps::MAX).unwrap();
+        let mut model = Model {
+            fail_at: Some(fail),
+            ..Model::default()
+        };
+        assert!(lc.run_init(&mut model).is_err());
+        assert_eq!(lc.completed(), completed);
+        model.fail_at = None;
+        lc.run_fini(&mut model).unwrap();
+        let fini = if completed.is_empty() {
+            &[][..]
+        } else {
+            &fini_sequence()[2..]
+        };
+        assert_eq!(model.calls[fail + 1..], *fini);
+        assert_eq!(lc.state(), State::Finalized);
+    }
 }
 
 #[test]
