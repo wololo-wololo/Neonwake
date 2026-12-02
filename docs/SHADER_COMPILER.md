@@ -118,15 +118,15 @@ so it adds no dependency and no imported code.
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
 compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; 32-bit integer LDS atomics,
-`ds_append` and `ds_consume`; `s_barrier`; scalar loads that
+writes of bytes, half-words and 1 to 4 dwords; 32-bit LDS atomics, `ds_append`
+and `ds_consume`; `s_barrier`; scalar loads that
 the host performs or that read a planned buffer; and exact f32 operations, including
 integer software arithmetic (see Floats). Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
 the other float operations, f16 and f64, vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads from device addresses, float and 64-bit LDS
-atomics, GDS, images and buffer atomics.
+formatted buffer accesses, scalar loads from device addresses, 64-bit LDS atomics,
+GDS, images and buffer atomics.
 Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
 only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
 
@@ -254,9 +254,10 @@ it and its later reads must. The runner rejects allocations above the device's
 `maxComputeSharedMemorySize`, or devices without
 `shaderZeroInitializeWorkgroupMemory`, with `UnsupportedDevice`.
 
-**LDS atomics.** An `LdsAtomic` with a 32-bit integer operation (swap,
-compare-swap, add, subtract, reverse subtract, signed and unsigned min and max,
-and, or, xor, inc, dec, mask-or, clamped subtract and wrap) follows `interp`:
+**LDS atomics.** An `LdsAtomic` with a 32-bit operation (swap, compare-swap,
+add, subtract, reverse subtract, signed and unsigned min and max, and, or, xor,
+inc, dec, mask-or, clamped subtract, wrap, and the float `ds_cmpst_f32`,
+`ds_add_f32` and `ds_min_f32`/`ds_max_f32`) follows `interp`:
 active lanes whose dword lies inside the allocation apply it in lane order, each
 getting the value it replaced, and other lanes get 0. A wave's entire instruction
 has one order across addresses, matching the wavefront-wide global LDS order
@@ -277,8 +278,17 @@ accesses. In a multiwave workgroup, atomic and append sites need the same
 all-invocation reachability proof as a workgroup barrier, including loop-limit
 exits; optional sites, sites following or inside loops, and sites bypassed by
 an exit fail with `Error::SkippableAtomic`. Singlewave sites keep the existing
-lowering without these workgroup barriers or restrictions. Float atomics, with their own rounding and NaN rules, and 64-bit ones,
-which need `shaderSharedInt64Atomics`, are rejected.
+lowering without these workgroup barriers or restrictions. The float operations
+keep `interp`'s rules on the bits alone, so they need no float controls:
+`ds_cmpst_f32` compares as floats (+0 equals -0, a NaN equals nothing, denormals
+as themselves); `ds_add_f32` flushes denormal operands and sums to zeros of their
+sign as the float mode says, adds with the software f32 add (an invalid sum is
+0xFFC00000) and returns a NaN operand quieted, the data's first; `ds_min_f32` and
+`ds_max_f32` order denormals as zeros of their sign, with positive ones just above
++0, keep the data on a tie for min, yield the other operand for a NaN one and
+return a signaling NaN quieted. 64-bit atomics, which would need LDS aliased as
+64-bit words (`VK_KHR_workgroup_memory_explicit_layout`) and
+`shaderSharedInt64Atomics`, are rejected.
 
 **Limits.**
 
@@ -341,8 +351,9 @@ These are emitted-code costs, not GPU timing or throughput measurements.
 **Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
 types without the interpreter's meaning) and growth. Its
 ignored tests run `spirv-val --target-env vulkan1.3` on every fixture, and on
-every float program, after checking that it declares the float controls and
-has no native float arithmetic or denormal capability.
+every float program, after checking that it declares the float controls (the
+float LDS atomics, on the bits alone, declare none) and has no native float
+arithmetic or denormal capability.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
 - Twelve integer fixtures (`testing::int_programs`), compared with expected values
@@ -368,15 +379,20 @@ has no native float arithmetic or denormal capability.
   past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
   stride's records only because they span more than 2^32 bytes, and unaligned
   where those records would cover it.
-- `testing::float_programs`: 29 single-instruction programs (add, subtract,
-  multiply, minimum, maximum, the four roundings, four conversions, 14
-  comparisons, and an add with negated absolute operands and a clamped multiply),
-  over 64 lanes: 32 edge cases (signed zeros, a denormal and its negation, ties,
-  integers that round to even, the integer limits, infinities, quiet, signaling
-  and payload NaNs), each met by its neighbour both ways round and by another
-  edge, at wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp)
-  and in IEEE mode with denormals, compared bit for bit with the interpreter,
-  NaN payloads included.
+- `testing::float_programs`: 33 programs (add, subtract, multiply, minimum,
+  maximum, the four roundings, four conversions, 14 comparisons, an add with
+  negated absolute operands, a clamped multiply, and `ds_add_rtn_f32`,
+  `ds_min_rtn_f32`, `ds_max_rtn_f32` and `ds_cmpst_rtn_f32` applied to a dword
+  per lane) over 64 lanes: 32 edge cases (signed zeros, a denormal and its
+  negation, ties, integers that round to even, the integer limits, infinities,
+  quiet, signaling and payload NaNs), each met by its neighbour both ways round,
+  and 32 designed pairs (denormal and zero ties, a quiet or signaling NaN with a
+  number both ways round, two signaling NaNs, infinities with numbers, an
+  invalid product, sums that are denormal, zero or overflow, addition ties), at
+  wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp), with
+  input denormals kept but results flushed, and in IEEE mode with denormals,
+  compared bit for bit with the interpreter, NaN payloads included. The LDS
+  programs check the returned old value too.
 - `portable_float_arithmetic_matches_native_oracle`: 45,494 pairs per add/subtract/
   multiply (136,482 exact results for one supported wave), using every edge pair,
   every finite exponent near cancellation/rounding distances, explicit multiplication
@@ -458,6 +474,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: scalar loads through the device-address table, float and 64-bit LDS atomics,
-GDS, the float operations Vulkan doesn't compute exactly, a guest vertex and
-fragment pair, and binding guest memory through the scheduler.
+Next: scalar loads through the device-address table, 64-bit LDS atomics, GDS, the
+float operations Vulkan doesn't compute exactly, a guest vertex and fragment pair,
+and binding guest memory through the scheduler.
