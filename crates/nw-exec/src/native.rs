@@ -285,19 +285,16 @@ unsafe extern "C" {
 pub(crate) fn tls_address() -> usize {
     nw_exec_tls_load as *const () as usize
 }
-pub(crate) fn sentinels(code: &Code) -> Result<(), Error> {
-    // SAFETY: the harness saves/restores Windows nonvolatiles, reserves shadow
-    // space and calls the explicit ABI wrapper with live audited RX storage.
-    if unsafe { nw_exec_sentinels(code.address(), 0, 0) } != 0 {
-        return Err(Error::Host);
-    }
-    Ok(())
-}
-
+/// Returns 0 if `address` returned 42 and the checked registers survived, else
+/// 1. RBX, RBP and R12-R15 are always checked. Mode 0 calls it through
+/// `nw_exec_invoke` and also checks RDI, RSI and XMM6-XMM15 (Windows). Mode 1
+/// calls it directly with SysV arguments (2, 25, `callback`). Mode 2 calls it
+/// directly and also checks RDI, RSI and all 16 XMM registers.
+///
 /// # Safety
 /// Same live-entry contract as invoke; callback is an audited guest token in
 /// the active thread context. The harness directly tests SysV nonvolatiles.
-pub(crate) unsafe fn guest_sentinels(address: usize, callback: u64, mode: u64) -> u64 {
+pub(crate) unsafe fn sentinels(address: usize, callback: u64, mode: u64) -> u64 {
     // SAFETY: caller provides the entry/context; harness preserves Windows state
     // while directly entering the SysV import/callback round trip.
     unsafe { nw_exec_sentinels(address, callback, mode) }

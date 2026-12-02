@@ -51,8 +51,10 @@ impl Runtime {
     pub fn import_calls(&self) -> u64 {
         self.calls.load(Ordering::Acquire)
     }
+    /// Checks Windows nonvolatiles around the host call wrapper. Runs on a worker
+    /// with the same TLS, import and cancellation context as [`Self::run`].
     pub fn check_host_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        native::sentinels(self.code.get(&entry).ok_or(Error::MissingFunction)?)
+        self.check(entry, [0; 6], &[], 0)
     }
     /// Dedicated OS thread/guarded stack, canonical per-thread TLS, finite audited
     /// guest code and cooperative cancellation. A parent process must still enforce
@@ -64,43 +66,37 @@ impl Runtime {
         template: &[u8],
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, Error> {
-        self.run_checked(entry, args, template, cancel, 0)
+        self.run_checked(entry, args, template, cancel, None)
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
-        let result = self.run_checked(
-            entry,
-            [2, 25, callback.0, 0, 0, 0],
-            &[],
-            Arc::new(AtomicBool::new(false)),
-            1,
-        )?;
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Error::Host)
-        }
+        self.check(entry, [2, 25, callback.0, 0, 0, 0], &[], 1)
     }
     pub fn check_tls_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        let result = self.run_checked(
-            entry,
-            [0; 6],
-            &42u64.to_le_bytes(),
-            Arc::new(AtomicBool::new(false)),
-            2,
-        )?;
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Error::Host)
+        self.check(entry, [0; 6], &42u64.to_le_bytes(), 2)
+    }
+    /// Runs the sentinel harness in `mode` (see `native::sentinels`). Any
+    /// service error or cancellation is reported before the sentinel result.
+    fn check(
+        &self,
+        entry: GuestVa,
+        args: [u64; 6],
+        template: &[u8],
+        mode: u64,
+    ) -> Result<(), Error> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        match self.run_checked(entry, args, template, cancel, Some(mode))? {
+            0 => Ok(()),
+            _ => Err(Error::Host),
         }
     }
+    /// `sentinels` is `None` for a plain call, or the sentinel harness mode.
     fn run_checked(
         &self,
         entry: GuestVa,
         args: [u64; 6],
         template: &[u8],
         cancel: Arc<AtomicBool>,
-        sentinels: u64,
+        sentinels: Option<u64>,
     ) -> Result<u64, Error> {
         if template.len() > 64 {
             return Err(Error::Limit);
@@ -168,10 +164,9 @@ impl Runtime {
                             // SAFETY: immutable audited entry, pinned source bytes,
                             // exact SysV signature, live code owner, initialized TLS.
                             let value = unsafe {
-                                if sentinels != 0 {
-                                    native::guest_sentinels(code.address(), args[2], sentinels)
-                                } else {
-                                    native::invoke(code.address(), args)
+                                match sentinels {
+                                    Some(mode) => native::sentinels(code.address(), args[2], mode),
+                                    None => native::invoke(code.address(), args),
                                 }
                             };
                             let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;

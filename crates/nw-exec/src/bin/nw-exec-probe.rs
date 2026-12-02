@@ -71,6 +71,13 @@ fn worker() -> Result<(), nw_exec::Error> {
             0x48, 0x83, 0xec, 8, 0x64, 0x48, 0x8b, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0x48, 0x83,
             0xc4, 8, 0xc3,
         ],
+        // mov edi, 99 (no such service); call service; mov eax, 42; ret
+        [
+            &[0xbf, 99, 0, 0, 0][..],
+            &f::service_function(f::TEXT + 12 * 4096 + 5)[..14],
+            &[0xb8, 42, 0, 0, 0, 0xc3],
+        ]
+        .concat(),
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
@@ -99,6 +106,10 @@ fn worker() -> Result<(), nw_exec::Error> {
         }
     };
     runtime.check_host_preservation(declarations[3].address)?;
+    // A failed service is reported even though the guest still returns 42.
+    if runtime.check_host_preservation(declarations[12].address) != Err(Error::MissingImport) {
+        return Err(Error::Host);
+    }
     runtime.check_guest_preservation(declarations[0].address, declarations[1].address)?;
     runtime.check_tls_preservation(declarations[6].address)?;
     check(run(6, [0; 6], 42)?, 42)?;
