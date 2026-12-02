@@ -197,7 +197,7 @@ pub fn emit_compute(
         if !types_supported(data.op, data.ty, &args) {
             return Err(Error::Unsupported {
                 value: index as u32,
-                op: data.op.name().into(),
+                op: data.op.name(),
             });
         }
     }
