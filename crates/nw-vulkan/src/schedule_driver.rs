@@ -1,9 +1,10 @@
 //! Vulkan-only boundary for the safe scheduler. All child resources are retained
 //! by Gpu, including during partial construction and unknown completion.
-use crate::schedule::{Access, Driver, Error, Operation, Plan, SubmitError, WordOp};
+use crate::schedule::{Access, Driver, Error, Operation, Plan, Slice, SubmitError, WordOp};
 use crate::{
     Context,
-    gpu::{Buffer, Gpu, Object},
+    check::{ComputePipeline, compute_pipeline, record_dispatch, triangle_pipeline},
+    gpu::{Buffer, Gpu},
     messages::Messages,
 };
 use ash::vk;
@@ -34,8 +35,16 @@ pub(crate) fn checkpoint() -> Result<(), crate::Error> {
     Ok(())
 }
 
+/// Pipelines are created once per device and owned by `gpu` until it is
+/// destroyed; batches only add descriptor pools and per-draw images.
 pub(crate) struct Vulkan {
     gpu: Gpu,
+    // `schedule.comp`: one storage buffer and 16 bytes of push constants.
+    schedule: ComputePipeline,
+    // `guard.comp`: two storage buffers and 12 bytes of push constants.
+    guard: ComputePipeline,
+    // The triangle pipeline with fetched vertices.
+    draw: vk::Pipeline,
     next_batch: u64,
     messages: Messages,
     max_difference: u64,
@@ -80,9 +89,32 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: profile checks every enabled feature; family supports graphics
         // and compute and belongs to the physical device from this context.
-        let gpu = unsafe { Gpu::new(context, physical, family) }?;
+        let mut gpu = unsafe { Gpu::new(context, physical, family) }?;
+        // SAFETY: both authored compute shaders were built for Vulkan 1.3 and
+        // validated with `spirv-val`, use only the `Shader` capability, and
+        // declare `main` with a literal workgroup of 64 or 1 invocations. The
+        // binding and push sizes match their sources: `schedule.comp` has one
+        // storage buffer and four `uint` push constants, `guard.comp` two
+        // storage buffers and three.
+        let (schedule, guard) = unsafe {
+            (
+                compute_pipeline(
+                    &mut gpu,
+                    include_bytes!("../shaders/schedule.comp.spv"),
+                    1,
+                    16,
+                )?,
+                compute_pipeline(&mut gpu, include_bytes!("../shaders/guard.comp.spv"), 2, 12)?,
+            )
+        };
+        // SAFETY: `record_draw` is its only user, and renders to the single
+        // attachment it requires.
+        let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
         Ok(Self {
             gpu,
+            schedule,
+            guard,
+            draw,
             next_batch: 1,
             messages,
             max_difference: timeline.max_timeline_semaphore_value_difference,
@@ -150,33 +182,21 @@ impl Vulkan {
                     };
                 }
                 Operation::Word { words, op } => {
-                    let s = plan.slices[words];
                     let (kind, operand) = match op {
                         WordOp::Add(v) => (1, v),
                         WordOp::Xor(v) => (2, v),
                         WordOp::Mul(v) => (3, v),
                     };
-                    compute(
-                        &mut self.gpu,
-                        cmd,
-                        &[buffers[s.group]],
-                        &[s.offset as u32 / 4, s.len as u32 / 4, kind, operand],
-                        None,
-                        s.len.div_ceil(256) as u32,
-                        false,
-                    )?;
+                    let s = plan.slices[words];
+                    // SAFETY: `cmd` came from `begin` and records outside
+                    // rendering; `buffers` holds this plan's local buffers.
+                    // Barriers above order earlier accesses to this backing.
+                    unsafe { self.words(cmd, buffers[s.group], s, (kind, operand), None) }?;
                 }
                 Operation::Transform { words } => {
                     let s = plan.slices[words];
-                    compute(
-                        &mut self.gpu,
-                        cmd,
-                        &[buffers[s.group]],
-                        &[s.offset as u32 / 4, s.len as u32 / 4, 0, 0],
-                        None,
-                        s.len.div_ceil(256) as u32,
-                        false,
-                    )?;
+                    // SAFETY: as for `Word`.
+                    unsafe { self.words(cmd, buffers[s.group], s, (0, 0), None) }?;
                 }
                 Operation::Copy { source, target } => {
                     let (s, t) = (plan.slices[source], plan.slices[target]);
@@ -204,10 +224,12 @@ impl Vulkan {
                     // SAFETY: checked slices contain six f32 vertices and one
                     // 64x64 image. The GPU guard bounds indirect vertex fetches;
                     // dependencies make vertex data and arguments visible.
+                    // `self.draw` fetches vertices, which are always bound here.
                     unsafe {
                         crate::check::record_draw(
                             &mut self.gpu,
                             cmd,
+                            self.draw,
                             buffers[t.group],
                             t.offset as u64,
                             Some((buffers[v.group], v.offset as u64)),
@@ -225,15 +247,9 @@ impl Vulkan {
                         (false, s.len.div_ceil(256) as u32),
                         &mut guards,
                     )?;
-                    compute(
-                        &mut self.gpu,
-                        cmd,
-                        &[buffers[s.group]],
-                        &[s.offset as u32 / 4, s.len as u32 / 4, 0, 0],
-                        Some(args),
-                        0,
-                        false,
-                    )?;
+                    // SAFETY: as for `Word`. `guard` returned the INDIRECT_BUFFER
+                    // checked for this slice, and made it visible to indirect reads.
+                    unsafe { self.words(cmd, buffers[s.group], s, (0, 0), Some(args)) }?;
                 }
             }
             end(&mut self.gpu, cmd)?;
@@ -296,15 +312,24 @@ impl Vulkan {
                     .buffer(20, Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
             )
         };
-        compute(
-            &mut self.gpu,
-            cmd,
-            &[buffers[s.group], checked],
-            &[s.offset as u32 / 4, limit, u32::from(draw)],
-            None,
-            1,
-            true,
-        )?;
+        // SAFETY: `cmd` came from `begin` and records outside rendering.
+        // `self.guard` has two bindings and 12 push bytes, matching two buffers
+        // and three words. Both are STORAGE_BUFFERs of `self.gpu`, of at most
+        // 8 MiB. Admission checked that the argument slice holds 12 or 16 bytes
+        // from `offset`, and the shader reads only those words and writes the
+        // five words of `checked`, with one group. Barriers above order earlier
+        // writes to the arguments; `checked` is new.
+        unsafe {
+            record_dispatch(
+                &mut self.gpu,
+                cmd,
+                self.guard,
+                &[buffers[s.group], checked],
+                &[s.offset as u32 / 4, limit, u32::from(draw)],
+                None,
+                1,
+            )
+        }?;
         // SAFETY: guard initialized all five words; consumers are indirect
         // fetch and the error readback. Invalid arguments produce zero work.
         unsafe {
@@ -320,6 +345,52 @@ impl Vulkan {
         copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20);
         guards.push(readback);
         Ok(checked)
+    }
+    /// Records `schedule.comp` on the words of slice `s` of `buffer`, with the
+    /// operation `kind` and `operand` that its push constants select.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `cmd` came from `self.gpu.begin()` and is
+    /// recording outside rendering, that `buffer` is the local buffer of the
+    /// slice's group in this plan, and that earlier commands accessing it are
+    /// synchronized with compute storage reads and writes. If `indirect` is
+    /// present, it must be the buffer [`Self::guard`] returned for this slice
+    /// in the same commands.
+    unsafe fn words(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        buffer: Buffer,
+        s: Slice,
+        (kind, operand): (u32, u32),
+        indirect: Option<Buffer>,
+    ) -> Result<(), Error> {
+        let groups = s.len.div_ceil(256) as u32;
+        // SAFETY: `record_dispatch` needs:
+        // - `cmd` recording outside rendering, and synchronized earlier
+        //   commands: this function's preconditions.
+        // - a pipeline from `self.gpu` matching the buffers and push words:
+        //   `self.schedule` has one binding and 16 push bytes.
+        // - storage buffers of at most 2^27 bytes: local buffers are
+        //   STORAGE_BUFFERs of at most 8 MiB, the admission limit.
+        // - group limits and in-bounds accesses: admission checked a nonempty
+        //   word-aligned slice inside the buffer of at most 8 MiB, so `groups`
+        //   is 1-32768. The shader skips words past `count`, so `groups` groups
+        //   of 64 words cover the slice and stay inside it. An indirect buffer
+        //   from `guard` holds at most `groups` groups or zero work, has
+        //   INDIRECT_BUFFER usage, and its barrier makes it visible.
+        unsafe {
+            record_dispatch(
+                &mut self.gpu,
+                cmd,
+                self.schedule,
+                &[buffer],
+                &[s.offset as u32 / 4, s.len as u32 / 4, kind, operand],
+                indirect,
+                groups,
+            )
+        }?;
+        Ok(())
     }
 }
 
@@ -438,143 +509,6 @@ fn copy(
     };
 }
 
-fn compute(
-    gpu: &mut Gpu,
-    cmd: vk::CommandBuffer,
-    buffers: &[Buffer],
-    push: &[u32],
-    indirect: Option<Buffer>,
-    groups: u32,
-    guard: bool,
-) -> Result<(), Error> {
-    let bindings: Vec<_> = buffers
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        })
-        .collect();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-    // SAFETY: one or two mandatory storage-buffer bindings, live device.
-    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }
-        .map_err(crate::Error::from)?;
-    // SAFETY: new uniquely owned child.
-    unsafe { gpu.own(Object::SetLayout(set_layout)) };
-    checkpoint()?;
-    let layouts = [set_layout];
-    let ranges = [vk::PushConstantRange::default()
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .size((push.len() * 4) as u32)];
-    let info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(&layouts)
-        .push_constant_ranges(&ranges);
-    // SAFETY: owned live layout, nonempty <=12-byte aligned push range.
-    let layout =
-        unsafe { gpu.device().create_pipeline_layout(&info, None) }.map_err(crate::Error::from)?;
-    // SAFETY: new child, all parents are owned.
-    unsafe { gpu.own(Object::PipelineLayout(layout)) };
-    checkpoint()?;
-    let sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::STORAGE_BUFFER)
-        .descriptor_count(buffers.len() as u32)];
-    let info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
-        .pool_sizes(&sizes);
-    // SAFETY: nonzero counts, live device and unique pool.
-    let pool =
-        unsafe { gpu.device().create_descriptor_pool(&info, None) }.map_err(crate::Error::from)?;
-    // SAFETY: new uniquely owned child.
-    unsafe { gpu.own(Object::DescriptorPool(pool)) };
-    checkpoint()?;
-    let info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&layouts);
-    // SAFETY: new pool has capacity for exactly this compatible set.
-    let set =
-        unsafe { gpu.device().allocate_descriptor_sets(&info) }.map_err(crate::Error::from)?[0];
-    let infos: Vec<_> = buffers
-        .iter()
-        .map(|b| {
-            vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(b.size as u64)
-        })
-        .collect();
-    let writes: Vec<_> = infos
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(b))
-        })
-        .collect();
-    // SAFETY: new unused descriptors, valid owned bound storage buffers, offset
-    // zero and <=8MiB ranges within mandatory storage-buffer limits.
-    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
-    checkpoint()?;
-    // SAFETY: authored SPIR-V built for Vulkan 1.3 with basic Shader capability;
-    // the two known layouts and push ranges above match the chosen shader.
-    let shader = unsafe {
-        crate::check::shader(
-            gpu,
-            if guard {
-                include_bytes!("../shaders/guard.comp.spv")
-            } else {
-                include_bytes!("../shaders/schedule.comp.spv")
-            },
-        )
-    }?;
-    let infos = [vk::ComputePipelineCreateInfo::default()
-        .layout(layout)
-        .stage(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader)
-                .name(c"main"),
-        )];
-    // SAFETY: matching owned shader/layout and supported workgroup size.
-    let pipeline = crate::check::single(unsafe {
-        gpu.device()
-            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
-    // SAFETY: new pipeline with owned parents.
-    unsafe { gpu.own(Object::Pipeline(pipeline)) };
-    checkpoint()?;
-    let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
-    // SAFETY: command is recording outside rendering; all bound objects match.
-    // Authored shader checks the element count. Direct counts <=32768; indirect
-    // counts passed through the guard, which writes zero work on invalid input.
-    // Push ranges match exact aligned byte lengths, and dependencies are emitted
-    // before callers enter this helper. All objects stay owned until retirement.
-    unsafe {
-        gpu.device()
-            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-        gpu.device().cmd_bind_descriptor_sets(
-            cmd,
-            vk::PipelineBindPoint::COMPUTE,
-            layout,
-            0,
-            &[set],
-            &[],
-        );
-        gpu.device()
-            .cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-        if let Some(args) = indirect {
-            gpu.device().cmd_dispatch_indirect(cmd, args.handle, 0);
-        } else {
-            gpu.device().cmd_dispatch(cmd, groups, 1, 1);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,24 +552,64 @@ mod tests {
             Err(nw_memory::Error::Shutdown)
         ));
     }
+    /// A plan with zeroed output groups of these sizes, using real hazards.
+    fn plan(groups: &[usize], slices: Vec<Slice>, operations: Vec<Operation>) -> Plan {
+        let barriers = crate::schedule::dependencies(&slices, &operations, groups.len()).unwrap();
+        Plan {
+            inputs: groups.iter().map(|&n| vec![0; n]).collect(),
+            slices,
+            operations,
+            barriers,
+        }
+    }
+    fn slice(group: usize, len: usize) -> Slice {
+        Slice {
+            group,
+            offset: 0,
+            len,
+            write: true,
+        }
+    }
     /// One in-place transform of a 64-byte output group.
     fn transform_plan() -> Plan {
-        use crate::schedule::{Dependency, Slice};
-        Plan {
-            inputs: vec![vec![0; 64]],
-            slices: vec![Slice {
-                group: 0,
-                offset: 0,
-                len: 64,
-                write: true,
-            }],
-            operations: vec![Operation::Transform { words: 0 }],
-            barriers: vec![vec![Dependency {
-                group: 0,
-                before: Access::CopyWrite,
-                after: Access::ComputeReadWrite,
-            }]],
-        }
+        plan(
+            &[64],
+            vec![slice(0, 64)],
+            vec![Operation::Transform { words: 0 }],
+        )
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn pipelines_are_created_once_per_device_not_per_operation() {
+        let mut driver = Vulkan::new(0).unwrap();
+        let retained = |driver: &mut Vulkan, count| {
+            let mut operations = vec![Operation::Transform { words: 0 }; count];
+            operations.extend(vec![
+                Operation::Draw {
+                    vertices: 1,
+                    target: 2,
+                    arguments: None,
+                };
+                count
+            ]);
+            let p = plan(
+                &[64, 16384],
+                vec![slice(0, 64), slice(0, 24), slice(1, 16384)],
+                operations,
+            );
+            let batch = driver.prepare(&p).unwrap();
+            let objects = driver.retained_objects();
+            driver.retire(batch).unwrap();
+            objects
+        };
+        let one = retained(&mut driver, 1);
+        let two = retained(&mut driver, 2);
+        // A transform adds a command buffer and a descriptor pool; a draw adds a
+        // command buffer and an image with its memory and view. No layouts,
+        // shaders or pipelines.
+        assert_eq!(two - one, 2 + 4);
+        driver.finish().unwrap();
+        assert!(driver.messages().is_empty(), "{:?}", driver.messages());
     }
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
@@ -669,7 +643,7 @@ mod tests {
         let batch = driver.prepare(&plan).unwrap();
         let count = FAULT.get().1;
         driver.retire(batch).unwrap();
-        assert!(count >= 9);
+        assert!(count >= 6);
         for at in 1..=count {
             FAULT.set((at, 0));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");

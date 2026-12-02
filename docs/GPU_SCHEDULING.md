@@ -59,20 +59,23 @@ or successful command recording cannot advance GPU completion. Caller-visible
 success requires all required outputs to have been published and retirement checks
 to have succeeded.
 
-The persistent command pool and timeline outlive every batch. Each sealed batch
-owns command buffers, buffers/memory, staging, descriptor pools/sets, shaders,
-pipelines and image/view resources. Resources are destroyed only after completion,
-or when submission definitely never happened. Descriptor storage cannot be reused
+The persistent command pool, timeline, and the two compute pipelines and fetched
+draw pipeline (with their layouts and shaders) are created once per device and
+outlive every batch. Each sealed batch owns command buffers, buffers/memory,
+staging, descriptor pools/sets and image/view resources. Resources are destroyed
+only after completion, or when submission definitely never happened. Descriptor storage cannot be reused
 while live. In-flight count and byte credits return after retirement, and a
 diagnostic accessor counts retained batch objects independently of scheduler credits.
 
 The initial implementation uses separate staging allocations and per-dispatch
-descriptor pools, not a shared staging ring or a descriptor cache. The persistent
-command pool can recycle freed command-buffer storage. This conservative variant
-of plan step 4 eliminates shared-atom staging races and gives explicit ownership
-for every descriptor allocation. Pooling, caching and resident chains are measured
-optimizations under #13/#15, not prerequisites for correctness of this lifetime
-contract. It is not a claim that repeated pipeline creation meets title frame times.
+descriptor pools, not a shared staging ring or a descriptor cache. No pipeline,
+layout or shader is created per batch: a dispatch adds one command buffer and
+one descriptor pool, and a draw adds one command buffer and its image, memory and
+view. The persistent command pool can recycle freed command-buffer storage. This
+conservative variant of plan step 4 eliminates shared-atom staging races and gives
+explicit ownership for every descriptor allocation. Pooling, caching and resident
+chains are measured optimizations under #13/#15, not prerequisites for correctness
+of this lifetime contract, nor a claim about title frame times.
 
 All staging allocations are mapped in full. Flush/invalidate ranges use checked
 allocation-relative atom alignment and the allocation-tail exception, based on the
@@ -202,8 +205,9 @@ Hardware tests cover compute-to-compute across command/submission batches,
 compute-generated vertices and indirect draw arguments, indirect dispatch, image
 publication, guard bytes, unmap while pending, independent backings in flight,
 100 reuse epochs on one device, and invalid indirect arguments without publication.
-Nine injected preparation failures exercise real Vulkan resources, including a
-mapped upload failure. An injected invalidate failure after actual completion
+A hardware test checks that extra dispatches and draws add only their per-batch
+objects. Six injected preparation failures exercise real Vulkan resources,
+including a mapped upload failure. An injected invalidate failure after actual completion
 closes guest memory and retires completed resources. Model tests additionally
 cover unknown submission, device/query loss, truncated output, stale tokens,
 capacity, reversed/contended backing acquisition, teardown failure and shutdown.

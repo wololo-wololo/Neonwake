@@ -235,7 +235,7 @@ fn accesses(op: Operation) -> Vec<(usize, Access)> {
 
 /// Conservative per-backing hazards; remember every read since the last write.
 /// A single last-read record is insufficient when different consumers read it.
-fn dependencies(
+pub(crate) fn dependencies(
     slices: &[Slice],
     operations: &[Operation],
     groups: usize,
