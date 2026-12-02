@@ -34,9 +34,21 @@ pub struct Memory {
     pub backings: Vec<Backing>,
     /// Non-overlapping mappings, keyed by guest address.
     mappings: BTreeMap<u64, Mapping>,
+    /// Backing of each span published since `take_published` last ran.
+    published: Vec<usize>,
 }
 
 impl Memory {
+    /// Returns each backing published to since the last call, once, in backing
+    /// order, with its current generation. O(k log k) for k published spans.
+    pub fn take_published(&mut self) -> Vec<(usize, u64)> {
+        let mut published = std::mem::take(&mut self.published);
+        published.sort_unstable();
+        published.dedup();
+        let generation = |backing: usize| (backing, self.backings[backing].generation);
+        published.into_iter().map(generation).collect()
+    }
+
     /// Checks a non-empty backing range in O(1).
     pub fn span(&self, backing: usize, offset: usize, len: usize) -> Result<Span, Reason> {
         let target = self.backings.get(backing).ok_or(Reason::UnknownReference)?;
@@ -132,6 +144,7 @@ impl Memory {
             let backing = &mut self.backings[span.backing];
             backing.bytes[span.offset..span.offset + span.len].copy_from_slice(part);
             backing.generation += 1;
+            self.published.push(span.backing);
             rest = tail;
         }
         Ok(())

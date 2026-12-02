@@ -26,9 +26,6 @@ fn run_steps(
 ) -> Result<(), Diagnostic> {
     let memory = &mut fixture.memory;
     let mut budget = synthetic::WORK_BUDGET;
-    // Reused for every submission. Comparing all backings is O(backings) per
-    // submission, and both counts are limited to 256 by the fixture format.
-    let mut before = Vec::with_capacity(memory.backings.len());
     for step in &fixture.steps {
         match *step {
             Step::Write(ref region) => external_write(memory, region)?,
@@ -39,8 +36,8 @@ fn run_steps(
             } => {
                 let id = submissions.len();
                 let mut executed = 0;
-                before.clear();
-                before.extend(memory.backings.iter().map(|backing| backing.generation));
+                // Drops what earlier steps published.
+                memory.take_published();
                 let result = synthetic::execute(
                     &fixture.payloads[payload].bytes,
                     &fixture.payloads,
@@ -51,10 +48,7 @@ fn run_steps(
                 );
                 // Recorded even if the submission failed, as its earlier
                 // packets may already have published.
-                let generations = (memory.backings.iter().zip(&before).enumerate())
-                    .filter(|(_, (backing, old))| backing.generation != **old)
-                    .map(|(index, (backing, _))| (index, backing.generation))
-                    .collect();
+                let generations = memory.take_published();
                 submissions.push(Submission {
                     queue,
                     required: work,
@@ -229,13 +223,17 @@ mod tests {
 
     #[test]
     fn injected_faults_fail_through_the_real_checks() {
-        for (injection, reason) in [
-            (Injection::MissingBacking, Reason::MissingBacking),
-            (Injection::SkippedWork, Reason::SkippedWork),
-        ] {
+        // Without mappings nothing is published. Skipping the dispatch leaves
+        // only the copy's single span.
+        let cases: [(_, _, &[_]); 2] = [
+            (Injection::MissingBacking, Reason::MissingBacking, &[]),
+            (Injection::SkippedWork, Reason::SkippedWork, &[(1, 2)]),
+        ];
+        for (injection, reason, generations) in cases {
             let report = run(FIXTURE, Some(injection));
             assert_eq!(report.verdict, Verdict::Fail);
             assert_eq!(report.diagnostics[0].reason, reason);
+            assert_eq!(report.submissions[0].generations, generations);
         }
     }
 
