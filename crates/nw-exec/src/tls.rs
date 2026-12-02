@@ -9,6 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nw_loader::container::dynamic::Tls;
 
+mod pool;
+pub use pool::{
+    DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, ThreadBlock, ThreadPool,
+};
+
 /// Hard upper bounds. A caller's [`TlsCaps`] may be lower, never higher.
 pub const MAX_TLS_MODULES: usize = 256;
 pub const MAX_STATIC_TLS_BYTES: u64 = 1 << 20;
@@ -40,6 +45,28 @@ pub enum Error {
     Layout,
     /// A module identity from another plan or outside this plan.
     StaleModule,
+    /// Supplied template bytes do not match the plan's descriptors.
+    Template,
+    /// Invalid thread pool placement or size.
+    Config,
+    /// Every thread slot is in use.
+    Exhausted,
+    /// Threads are still running.
+    Busy,
+    /// A thread block from another pool or an earlier start.
+    StaleThread,
+    Memory(nw_memory::Error),
+    /// The operation failed with `cause`, and releasing its partial work also
+    /// failed with `cleanup`. Some memory stays allocated until retried/shutdown.
+    Rollback {
+        cause: nw_memory::Error,
+        cleanup: nw_memory::Error,
+    },
+}
+impl From<nw_memory::Error> for Error {
+    fn from(value: nw_memory::Error) -> Self {
+        Self::Memory(value)
+    }
 }
 impl Error {
     pub fn code(self) -> &'static str {
@@ -51,6 +78,13 @@ impl Error {
             Self::TemplateSize => "tls-template-size",
             Self::Layout => "tls-layout",
             Self::StaleModule => "tls-stale-module",
+            Self::Template => "tls-template-bytes",
+            Self::Config => "thread-pool-config",
+            Self::Exhausted => "thread-pool-exhausted",
+            Self::Busy => "thread-pool-busy",
+            Self::StaleThread => "stale-thread-block",
+            Self::Memory(_) => "guest-memory-error",
+            Self::Rollback { .. } => "thread-pool-rollback-failed",
         }
     }
 }

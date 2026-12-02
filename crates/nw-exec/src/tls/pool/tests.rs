@@ -1,0 +1,586 @@
+use std::{
+    cell::Cell,
+    sync::{Arc, Barrier},
+};
+
+use nw_loader::container::dynamic::Tls;
+use nw_memory::{Backend, MemoryStats};
+
+use super::*;
+use crate::tls::{
+    TlsCaps, TlsLayout,
+    tests::{LAYOUT, tls},
+};
+
+const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
+const BASE: GuestVa = GuestVa(0x4000_0000);
+const STACK: u64 = LAYOUT_PAGE;
+const MODULES: [(u64, u64, u64); 4] = [(5, 13, 8), (0, 0, 1), (24, 40, 32), (3, 3, 1)];
+// Offsets: 16, 16, 64, 67; tp alignment 32, so static_bytes = 96.
+
+fn modules() -> Vec<Tls> {
+    MODULES
+        .iter()
+        .map(|&(init, memory, align)| tls(0, init, memory, align))
+        .collect()
+}
+fn templates() -> Vec<Vec<u8>> {
+    MODULES
+        .iter()
+        .enumerate()
+        .map(|(m, &(init, _, _))| (0..init as u8).map(|b| 0x10 * (m as u8 + 1) + b).collect())
+        .collect()
+}
+fn plan() -> StaticTlsPlan {
+    let m = modules();
+    let refs: Vec<&Tls> = m.iter().collect();
+    StaticTlsPlan::new(&refs, LAYOUT, TlsCaps::MAX).unwrap()
+}
+fn config(slots: usize) -> PoolConfig {
+    PoolConfig {
+        base: BASE,
+        slots,
+        stack_bytes: STACK,
+        guard_bytes: LAYOUT_PAGE,
+    }
+}
+fn pool(memory: &Memory, slots: usize) -> Result<ThreadPool, Error> {
+    let t = templates();
+    let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    ThreadPool::new(memory, plan(), &refs, config(slots))
+}
+fn read(memory: &Memory, range: ByteRange) -> Vec<u8> {
+    let mut out = vec![0; range.len() as usize];
+    memory.read_exact(range.start(), &mut out).unwrap();
+    out
+}
+fn word(bytes: &[u8], at: u64) -> u64 {
+    u64::from_le_bytes(bytes[at as usize..at as usize + 8].try_into().unwrap())
+}
+
+/// Checks a block from the descriptors alone, not from the pool's image.
+fn assert_exact_block(memory: &Memory, pool: &ThreadPool, block: &ThreadBlock) {
+    let p = pool.plan();
+    let bytes = read(memory, block.block());
+    let base = block.block().start().0;
+    let tp = block.tp().0;
+    assert_eq!(tp - base, p.static_bytes());
+    assert!(tp.is_multiple_of(p.alignment()));
+    let mut covered = vec![false; bytes.len()];
+    let t = templates();
+    for (m, template) in t.iter().enumerate() {
+        let id = p.module_id(m).unwrap();
+        let (init, size) = p.template_bytes(id).unwrap();
+        let at = (tp - p.tp_offset(id).unwrap() - base) as usize;
+        assert!((base + at as u64).is_multiple_of(MODULES[m].2));
+        assert_eq!(&bytes[at..at + init as usize], template.as_slice());
+        covered[at..at + init as usize].fill(true);
+        let _ = size;
+    }
+    let tcb = p.static_bytes();
+    assert_eq!(word(&bytes, tcb), tp, "self-pointer");
+    let dtv = word(&bytes, tcb + 8) - base;
+    assert_eq!(Some(dtv), p.dtv_offset());
+    assert_eq!(word(&bytes, dtv), p.generation());
+    for at in [tcb, tcb + 8, dtv] {
+        covered[at as usize..at as usize + 8].fill(true);
+    }
+    for m in 0..p.len() {
+        let id = p.module_id(m).unwrap();
+        let at = dtv + 8 * u64::from(id.index());
+        assert_eq!(word(&bytes, at), tp - p.tp_offset(id).unwrap());
+        covered[at as usize..at as usize + 8].fill(true);
+    }
+    // Zero tails, padding and the rest of the TCB.
+    for (i, byte) in bytes.iter().enumerate() {
+        if !covered[i] {
+            assert_eq!(*byte, 0, "byte {i} not zero");
+        }
+    }
+}
+
+#[test]
+fn started_blocks_hold_exact_templates_zero_tails_and_tp_words() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut pool = pool(&memory, 3).unwrap();
+        assert_eq!(pool.plan().static_bytes(), 96);
+        let blocks: Vec<_> = (0..3).map(|_| pool.start().unwrap()).collect();
+        for block in &blocks {
+            assert_exact_block(&memory, &pool, block);
+        }
+        assert_ne!(blocks[0].tp(), blocks[1].tp());
+        for block in blocks {
+            pool.exit(block).unwrap();
+        }
+        pool.close().unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn threads_are_isolated_from_2_to_64() {
+    for backend in BACKENDS {
+        for count in [2, 3, 17, 64] {
+            let memory = Memory::with_backend(64 << 20, backend);
+            let mut pool = pool(&memory, count).unwrap();
+            let blocks: Vec<_> = (0..count).map(|_| pool.start().unwrap()).collect();
+            let barrier = Arc::new(Barrier::new(count));
+            std::thread::scope(|scope| {
+                for (i, block) in blocks.iter().enumerate() {
+                    let memory = memory.clone();
+                    let barrier = barrier.clone();
+                    let tls =
+                        ByteRange::new(block.block().start(), pool.plan().static_bytes()).unwrap();
+                    let stack = block.stack();
+                    scope.spawn(move || {
+                        let mark = i as u8 + 1;
+                        barrier.wait();
+                        for _ in 0..4 {
+                            memory
+                                .write_exact(tls.start(), &vec![mark; tls.len() as usize])
+                                .unwrap();
+                            memory
+                                .write_exact(stack.start(), &vec![mark; stack.len() as usize])
+                                .unwrap();
+                            assert!(read(&memory, tls).iter().all(|&b| b == mark));
+                        }
+                    });
+                }
+            });
+            for (i, block) in blocks.iter().enumerate() {
+                let mark = i as u8 + 1;
+                let tls =
+                    ByteRange::new(block.block().start(), pool.plan().static_bytes()).unwrap();
+                assert!(read(&memory, tls).iter().all(|&b| b == mark));
+                assert!(read(&memory, block.stack()).iter().all(|&b| b == mark));
+                // The TCB above tp was not touched by any thread.
+                let tcb = ByteRange::new(block.tp(), 8).unwrap();
+                assert_eq!(word(&read(&memory, tcb), 0), block.tp().0);
+            }
+            for block in blocks {
+                pool.exit(block).unwrap();
+            }
+            pool.close().unwrap();
+            assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+        }
+    }
+}
+
+#[test]
+fn guard_gaps_around_every_stack_are_unmapped() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut pool = pool(&memory, 4).unwrap();
+        let blocks: Vec<_> = (0..4).map(|_| pool.start().unwrap()).collect();
+        for block in &blocks {
+            let stack = block.stack();
+            let below = GuestVa(stack.start().0 - LAYOUT_PAGE);
+            let above = GuestVa(stack.start().0 + stack.len());
+            for gap in [below, above] {
+                let range = ByteRange::new(gap, LAYOUT_PAGE).unwrap();
+                assert_eq!(memory.resolve(range), Err(MemoryError::OutOfBounds));
+                for at in [gap.0, gap.0 + LAYOUT_PAGE / 2, gap.0 + LAYOUT_PAGE - 1] {
+                    assert_eq!(
+                        memory.write_exact(GuestVa(at), &[1]),
+                        Err(MemoryError::OutOfBounds)
+                    );
+                    assert_eq!(
+                        memory.read_exact(GuestVa(at), &mut [0]),
+                        Err(MemoryError::OutOfBounds)
+                    );
+                }
+            }
+            // Accesses that run off either end of the stack fail without writing.
+            assert_eq!(
+                memory.write_exact(GuestVa(above.0 - 4), &[7; 8]),
+                Err(MemoryError::OutOfBounds)
+            );
+            assert_eq!(
+                memory.write_exact(GuestVa(stack.start().0 - 4), &[7; 8]),
+                Err(MemoryError::OutOfBounds)
+            );
+            assert!(read(&memory, stack).iter().all(|&b| b == 0));
+        }
+        for block in blocks {
+            pool.exit(block).unwrap();
+        }
+        pool.close().unwrap();
+    }
+}
+
+#[test]
+fn foreign_mapping_in_a_guard_gap_rejects_and_rolls_back() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let foreign = memory.allocate(16).unwrap();
+        // Inside slot 1's lower guard gap.
+        let stride = {
+            let mut probe = pool(&memory, 2).unwrap();
+            let a = probe.start().unwrap();
+            let b = probe.start().unwrap();
+            let stride = b.stack().start().0 - a.stack().start().0;
+            probe.exit(a).unwrap();
+            probe.exit(b).unwrap();
+            probe.close().unwrap();
+            stride
+        };
+        let gap = GuestVa(BASE.0 + stride + 8);
+        let mapping = memory
+            .map(
+                ByteRange::new(gap, 16).unwrap(),
+                foreign,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+        let baseline = memory.stats().unwrap();
+        assert!(matches!(
+            pool(&memory, 2),
+            Err(Error::Memory(MemoryError::Overlap))
+        ));
+        assert_eq!(memory.stats().unwrap(), baseline);
+        memory.unmap(mapping).unwrap();
+        // A mapping that collides with a stack fails in map itself.
+        let stack = ByteRange::new(GuestVa(BASE.0 + LAYOUT_PAGE), 16).unwrap();
+        let mapping = memory
+            .map(stack, foreign, 0, Protection::ReadWrite)
+            .unwrap();
+        let baseline = memory.stats().unwrap();
+        assert!(matches!(
+            pool(&memory, 2),
+            Err(Error::Memory(MemoryError::Overlap))
+        ));
+        assert_eq!(memory.stats().unwrap(), baseline);
+        memory.unmap(mapping).unwrap();
+        memory.free(foreign).unwrap();
+        let mut ok = pool(&memory, 2).unwrap();
+        ok.close().unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn slot_and_budget_exhaustion_start_no_thread() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut pool = pool(&memory, 2).unwrap();
+        let a = pool.start().unwrap();
+        let b = pool.start().unwrap();
+        assert_eq!(pool.start().err(), Some(Error::Exhausted));
+        assert_eq!(pool.running(), 2);
+        let freed = a.tp();
+        pool.exit(a).unwrap();
+        let c = pool.start().unwrap();
+        assert_eq!(c.tp(), freed);
+        pool.exit(b).unwrap();
+        pool.exit(c).unwrap();
+        pool.close().unwrap();
+
+        // The memory budget runs out part way through creation.
+        let per_slot = STACK + plan().block_bytes();
+        let small = Memory::with_backend((3 * per_slot) as usize, backend);
+        assert!(matches!(
+            self::pool(&small, 4),
+            Err(Error::Memory(MemoryError::Capacity))
+        ));
+        assert_eq!(small.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn invalid_configs_and_templates_reject_before_allocation() {
+    let memory = Memory::with_backend(16 << 20, Backend::Model);
+    let t = templates();
+    let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    for bad in [
+        PoolConfig {
+            slots: 0,
+            ..config(1)
+        },
+        PoolConfig {
+            slots: MAX_THREAD_SLOTS + 1,
+            ..config(1)
+        },
+        PoolConfig {
+            stack_bytes: 0,
+            ..config(1)
+        },
+        PoolConfig {
+            stack_bytes: MAX_STACK_BYTES + LAYOUT_PAGE,
+            ..config(1)
+        },
+        PoolConfig {
+            stack_bytes: STACK + 8,
+            ..config(1)
+        },
+        PoolConfig {
+            guard_bytes: 0,
+            ..config(1)
+        },
+        PoolConfig {
+            guard_bytes: 4096,
+            ..config(1)
+        },
+        PoolConfig {
+            base: GuestVa(BASE.0 + 4096),
+            ..config(1)
+        },
+    ] {
+        assert_eq!(
+            ThreadPool::new(&memory, plan(), &refs, bad).err(),
+            Some(Error::Config),
+            "{bad:?}"
+        );
+    }
+    let end = PoolConfig {
+        base: GuestVa(u64::MAX - LAYOUT_PAGE * 4 + 1),
+        ..config(1)
+    };
+    assert_eq!(
+        ThreadPool::new(&memory, plan(), &refs, end).err(),
+        Some(Error::Overflow)
+    );
+    // Missing, extra and wrongly sized templates never substitute zeroes.
+    let short: Vec<&[u8]> = refs[..3].to_vec();
+    let mut wrong = refs.clone();
+    wrong[2] = &refs[2][..23];
+    let mut extra = refs.clone();
+    extra.push(&[]);
+    for templates in [short, wrong, extra] {
+        assert_eq!(
+            ThreadPool::new(&memory, plan(), &templates, config(1)).err(),
+            Some(Error::Template)
+        );
+    }
+    assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+}
+
+/// Fails operation number `fail_at` (and every later one if `sticky`).
+struct Faulty<'a> {
+    memory: &'a Memory,
+    fail_at: usize,
+    sticky: bool,
+    calls: Cell<usize>,
+    writes: Cell<usize>,
+    written: Cell<usize>,
+}
+impl<'a> Faulty<'a> {
+    fn new(memory: &'a Memory, fail_at: usize, sticky: bool) -> Self {
+        Self {
+            memory,
+            fail_at,
+            sticky,
+            calls: Cell::new(0),
+            writes: Cell::new(0),
+            written: Cell::new(0),
+        }
+    }
+    fn step(&self) -> Result<(), MemoryError> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        if n == self.fail_at || (self.sticky && n > self.fail_at) {
+            Err(MemoryError::Host(-7))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Port for Faulty<'_> {
+    fn allocate(&self, size: usize) -> Result<BackingId, MemoryError> {
+        self.step()?;
+        Port::allocate(self.memory, size)
+    }
+    fn map(&self, range: ByteRange, backing: BackingId) -> Result<Mapping, MemoryError> {
+        self.step()?;
+        Port::map(self.memory, range, backing)
+    }
+    fn write(&self, address: GuestVa, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.step()?;
+        self.writes.set(self.writes.get() + 1);
+        self.written.set(self.written.get() + bytes.len());
+        Port::write(self.memory, address, bytes)
+    }
+    fn unmap(&self, mapping: Mapping) -> Result<(), MemoryError> {
+        self.step()?;
+        Port::unmap(self.memory, mapping)
+    }
+    fn free(&self, backing: BackingId) -> Result<(), MemoryError> {
+        self.step()?;
+        Port::free(self.memory, backing)
+    }
+}
+fn pool_with(port: &Faulty, slots: usize) -> Result<ThreadPool, Error> {
+    let t = templates();
+    let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    ThreadPool::new_with(port, port.memory, plan(), &refs, config(slots))
+}
+
+#[test]
+fn every_injected_creation_failure_rolls_back_to_baseline() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let slots = 3;
+        // 2 allocate + 2 map per slot.
+        let steps = 4 * slots;
+        for fail_at in 0..steps {
+            let port = Faulty::new(&memory, fail_at, false);
+            assert_eq!(
+                pool_with(&port, slots).err(),
+                Some(Error::Memory(MemoryError::Host(-7))),
+                "{fail_at}"
+            );
+            assert_eq!(memory.stats().unwrap(), MemoryStats::default(), "{fail_at}");
+        }
+        let port = Faulty::new(&memory, steps, false);
+        let mut pool = pool_with(&port, slots).unwrap();
+        assert_eq!(port.calls.get(), steps);
+        pool.close().unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+
+        // When cleanup fails too, both errors are reported and close() of the
+        // leftovers is the caller's job (here: Memory shutdown).
+        let leaky = Memory::with_backend(16 << 20, backend);
+        let port = Faulty::new(&leaky, 5, true);
+        assert_eq!(
+            pool_with(&port, slots).err(),
+            Some(Error::Rollback {
+                cause: MemoryError::Host(-7),
+                cleanup: MemoryError::Host(-7),
+            })
+        );
+        assert_ne!(leaky.stats().unwrap(), MemoryStats::default());
+        leaky.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn injected_write_failure_publishes_nothing_and_close_failures_retry() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut pool = pool(&memory, 2).unwrap();
+        let port = Faulty::new(&memory, 0, false);
+        assert_eq!(
+            pool.start_with(&port).err(),
+            Some(Error::Memory(MemoryError::Host(-7)))
+        );
+        assert_eq!(pool.running(), 0);
+        let block = pool.start().unwrap();
+        assert_exact_block(&memory, &pool, &block);
+        assert_eq!(pool.close(), Err(Error::Busy));
+        pool.exit(block).unwrap();
+
+        // The third release step fails; the next close finishes the rest.
+        let port = Faulty::new(&memory, 2, false);
+        assert_eq!(
+            pool.close_with(&port),
+            Err(Error::Memory(MemoryError::Host(-7)))
+        );
+        assert_eq!(pool.start().err(), Some(Error::Exhausted));
+        assert_ne!(memory.stats().unwrap(), MemoryStats::default());
+        pool.close().unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn reused_block_is_fully_rewritten_and_stale_blocks_reject() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let mut pool = pool(&memory, 1).unwrap();
+        let first = pool.start().unwrap();
+        let range = first.block();
+        memory
+            .write_exact(range.start(), &vec![0xaa; range.len() as usize])
+            .unwrap();
+        pool.exit(first).unwrap();
+        let second = pool.start().unwrap();
+        assert_eq!(second.block(), range);
+        assert_exact_block(&memory, &pool, &second);
+
+        let mut other = self::pool(&Memory::with_backend(16 << 20, backend), 1).unwrap();
+        let foreign = other.start().unwrap();
+        // Same slot index in both pools, different start tokens.
+        assert_eq!(pool.exit(foreign), Err(Error::StaleThread));
+        pool.exit(second).unwrap();
+        pool.close().unwrap();
+    }
+}
+
+#[test]
+fn tls_layout_parameter_moves_words_without_changing_the_pool() {
+    let memory = Memory::with_backend(16 << 20, Backend::Model);
+    let layout = TlsLayout {
+        tcb_bytes: 32,
+        tcb_align: 64,
+        self_pointer: Some(24),
+        dtv_pointer: None,
+    };
+    let m = modules();
+    let refs: Vec<&Tls> = m.iter().collect();
+    let plan = StaticTlsPlan::new(&refs, layout, TlsCaps::MAX).unwrap();
+    let t = templates();
+    let t: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    let mut pool = ThreadPool::new(&memory, plan, &t, config(1)).unwrap();
+    let block = pool.start().unwrap();
+    assert!(block.tp().0.is_multiple_of(64));
+    let tcb = read(&memory, ByteRange::new(block.tp(), 32).unwrap());
+    assert_eq!(word(&tcb, 24), block.tp().0);
+    assert!(tcb[..24].iter().all(|&b| b == 0));
+    assert_eq!(block.block().len(), pool.plan().static_bytes() + 32);
+    pool.exit(block).unwrap();
+    pool.close().unwrap();
+}
+
+/// Counts, not timings: backings, mappings and bytes for 1, 8 and 64 threads
+/// with 1, 16 and 256 modules.
+#[test]
+fn costs_scale_linearly_in_threads_and_template_bytes() {
+    for backend in BACKENDS {
+        for modules in [1usize, 16, 256] {
+            let descriptor = tls(0, 48, 64, 16);
+            let refs = vec![&descriptor; modules];
+            let template = [0x5a; 48];
+            let templates = vec![&template[..]; modules];
+            for threads in [1usize, 8, 64] {
+                let memory = Memory::with_backend(64 << 20, backend);
+                let plan = StaticTlsPlan::new(&refs, LAYOUT, TlsCaps::MAX).unwrap();
+                let block = plan.block_bytes();
+                assert_eq!(block, 64 * modules as u64 + 64 + 8 * (modules as u64 + 1));
+                let port = Faulty::new(&memory, usize::MAX, false);
+                let mut pool =
+                    ThreadPool::new_with(&port, &memory, plan, &templates, config(threads))
+                        .unwrap();
+                assert_eq!(port.calls.get(), 4 * threads);
+                let stats = memory.stats().unwrap();
+                assert_eq!(stats.backings, 2 * threads);
+                assert_eq!(stats.mappings, 2 * threads);
+                assert_eq!(stats.logical_bytes as u64, threads as u64 * (STACK + block));
+                let started: Vec<_> = (0..threads)
+                    .map(|_| pool.start_with(&port).unwrap())
+                    .collect();
+                assert_eq!(port.writes.get(), threads);
+                assert_eq!(port.written.get() as u64, threads as u64 * block);
+                if backend == Backend::Host {
+                    eprintln!(
+                        "tls-cost modules={modules} threads={threads} block={block} \
+                         backings={} mappings={} logical={} rounded={} mapped={} \
+                         start_writes={} start_bytes={}",
+                        stats.backings,
+                        stats.mappings,
+                        stats.logical_bytes,
+                        stats.rounded_backing_bytes,
+                        stats.mapped_view_bytes,
+                        port.writes.get(),
+                        port.written.get(),
+                    );
+                }
+                for block in started {
+                    pool.exit(block).unwrap();
+                }
+                pool.close().unwrap();
+                assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+            }
+        }
+    }
+}

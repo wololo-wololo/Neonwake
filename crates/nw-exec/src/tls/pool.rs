@@ -1,0 +1,352 @@
+//! Bounded pool of per-thread TLS blocks and guest stacks on `nw-memory`.
+//!
+//! Every slot is mapped when the pool is created, before an address-space freeze
+//! (design G7). Starting a thread rewrites its whole block, then publishes it.
+//! The thread pointer is a guest address; no host FS/GS register is involved.
+
+use nw_loader::container::sparse::LAYOUT_PAGE;
+use nw_memory::{BackingId, ByteRange, Error as MemoryError, GuestVa, Mapping, Memory, Protection};
+
+use super::{Error, StaticTlsPlan, WORD, fresh, round_up};
+
+/// Slot bound: one bit per slot in the busy mask, and the coordinator's
+/// participant limit.
+pub const MAX_THREAD_SLOTS: usize = 64;
+pub const DEFAULT_STACK_BYTES: u64 = 1 << 20;
+pub const MAX_STACK_BYTES: u64 = 16 << 20;
+/// Bound on the mapping table read to check the guard gaps.
+const MAX_TABLE: usize = 1 << 16;
+
+/// The memory operations the pool performs. `Memory` is the only production
+/// implementation; tests wrap it to fail any single step.
+trait Port {
+    fn allocate(&self, size: usize) -> Result<BackingId, MemoryError>;
+    fn map(&self, range: ByteRange, backing: BackingId) -> Result<Mapping, MemoryError>;
+    fn write(&self, address: GuestVa, bytes: &[u8]) -> Result<(), MemoryError>;
+    fn unmap(&self, mapping: Mapping) -> Result<(), MemoryError>;
+    fn free(&self, backing: BackingId) -> Result<(), MemoryError>;
+}
+impl Port for Memory {
+    fn allocate(&self, size: usize) -> Result<BackingId, MemoryError> {
+        Memory::allocate(self, size)
+    }
+    fn map(&self, range: ByteRange, backing: BackingId) -> Result<Mapping, MemoryError> {
+        Memory::map(self, range, backing, 0, Protection::ReadWrite)
+    }
+    fn write(&self, address: GuestVa, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.write_exact(address, bytes)
+    }
+    fn unmap(&self, mapping: Mapping) -> Result<(), MemoryError> {
+        Memory::unmap(self, mapping)
+    }
+    fn free(&self, backing: BackingId) -> Result<(), MemoryError> {
+        Memory::free(self, backing)
+    }
+}
+
+/// Placement of the pool's guest window. Slot i occupies
+/// `[base + i * stride, base + (i + 1) * stride)`, laid out as
+/// `guard | stack | guard | TLS block`, so every stack has an unmapped gap on
+/// both sides. All sizes are multiples of `LAYOUT_PAGE`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolConfig {
+    pub base: GuestVa,
+    pub slots: usize,
+    pub stack_bytes: u64,
+    pub guard_bytes: u64,
+}
+
+/// One owned backing and, once mapped, its mapping.
+struct Region {
+    backing: BackingId,
+    mapping: Option<Mapping>,
+}
+fn release(port: &impl Port, region: &mut Region) -> Result<(), MemoryError> {
+    if let Some(mapping) = region.mapping {
+        port.unmap(mapping)?;
+        region.mapping = None;
+    }
+    port.free(region.backing)
+}
+fn add_region(
+    port: &impl Port,
+    regions: &mut Vec<Region>,
+    start: u64,
+    size: u64,
+) -> Result<(), MemoryError> {
+    let range = ByteRange::new(GuestVa(start), size)?;
+    let bytes = usize::try_from(size).map_err(|_| MemoryError::Overflow)?;
+    let backing = port.allocate(bytes)?;
+    regions.push(Region {
+        backing,
+        mapping: None,
+    });
+    let mapping = port.map(range, backing)?;
+    if let Some(region) = regions.last_mut() {
+        region.mapping = Some(mapping);
+    }
+    Ok(())
+}
+
+struct Slot {
+    block: GuestVa,
+    tp: GuestVa,
+    stack: ByteRange,
+    /// Token of the running thread; meaningful while the busy bit is set.
+    token: u64,
+}
+
+/// A published thread: its TLS block is fully written. Not `Clone`; give it back
+/// with [`ThreadPool::exit`].
+#[derive(Debug)]
+pub struct ThreadBlock {
+    slot: usize,
+    token: u64,
+    tp: GuestVa,
+    block: ByteRange,
+    stack: ByteRange,
+}
+impl ThreadBlock {
+    /// Guest thread pointer: the TCB start, above the static TLS area.
+    pub fn tp(&self) -> GuestVa {
+        self.tp
+    }
+    /// The whole thread block: static TLS, TCB and DTV.
+    pub fn block(&self) -> ByteRange {
+        self.block
+    }
+    /// The mapped guest stack, excluding its guard gaps.
+    pub fn stack(&self) -> ByteRange {
+        self.stack
+    }
+}
+
+pub struct ThreadPool {
+    memory: Memory,
+    plan: StaticTlsPlan,
+    /// Block contents shared by every thread: templates, explicit zero fill and
+    /// the DTV generation. tp-dependent words are patched per start.
+    image: Box<[u8]>,
+    slots: Vec<Slot>,
+    regions: Vec<Region>,
+    busy: u64,
+}
+
+impl ThreadPool {
+    /// Maps every slot's stack and TLS block, then checks that the guard gaps
+    /// hold no other mapping. `templates[i]` is module i's initialized bytes.
+    /// On failure everything already created is unmapped and freed.
+    /// O(S + K) to build the image, plus O(T) backings/mappings and one O(M)
+    /// mapping-table read for T slots and M existing mappings.
+    pub fn new(
+        memory: &Memory,
+        plan: StaticTlsPlan,
+        templates: &[&[u8]],
+        config: PoolConfig,
+    ) -> Result<Self, Error> {
+        Self::new_with(memory, memory, plan, templates, config)
+    }
+    fn new_with(
+        port: &impl Port,
+        memory: &Memory,
+        plan: StaticTlsPlan,
+        templates: &[&[u8]],
+        config: PoolConfig,
+    ) -> Result<Self, Error> {
+        let unit = LAYOUT_PAGE.max(plan.alignment());
+        if config.slots == 0
+            || config.slots > MAX_THREAD_SLOTS
+            || config.stack_bytes == 0
+            || config.stack_bytes > MAX_STACK_BYTES
+            || !config.stack_bytes.is_multiple_of(LAYOUT_PAGE)
+            || config.guard_bytes == 0
+            || config.guard_bytes > MAX_STACK_BYTES
+            || !config.guard_bytes.is_multiple_of(LAYOUT_PAGE)
+            || !config.base.0.is_multiple_of(unit)
+        {
+            return Err(Error::Config);
+        }
+        // Bounded by the caps above and in the plan.
+        let block_offset = round_up(2 * config.guard_bytes + config.stack_bytes, unit)?;
+        let stride = round_up(block_offset + plan.block_bytes(), unit)?;
+        let end = (config.slots as u64)
+            .checked_mul(stride)
+            .and_then(|size| config.base.0.checked_add(size))
+            .ok_or(Error::Overflow)?;
+        let image = image(&plan, templates)?;
+
+        let mut regions = Vec::with_capacity(2 * config.slots);
+        let mut slots = Vec::with_capacity(config.slots);
+        let created = (|| {
+            for i in 0..config.slots as u64 {
+                let start = config.base.0 + i * stride;
+                let stack = start + config.guard_bytes;
+                let block = start + block_offset;
+                add_region(port, &mut regions, stack, config.stack_bytes)?;
+                add_region(port, &mut regions, block, plan.block_bytes())?;
+                slots.push(Slot {
+                    block: GuestVa(block),
+                    tp: GuestVa(block + plan.static_bytes()),
+                    stack: ByteRange::new(GuestVa(stack), config.stack_bytes)?,
+                    token: 0,
+                });
+            }
+            only_owned(memory, config.base.0, end, regions.len())
+        })();
+        if let Err(cause) = created {
+            let mut cleanup = None;
+            for region in regions.iter_mut().rev() {
+                if let Err(error) = release(port, region) {
+                    cleanup.get_or_insert(error);
+                }
+            }
+            return Err(match cleanup {
+                Some(cleanup) => Error::Rollback { cause, cleanup },
+                None => Error::Memory(cause),
+            });
+        }
+        Ok(Self {
+            memory: memory.clone(),
+            plan,
+            image,
+            slots,
+            regions,
+            busy: 0,
+        })
+    }
+
+    /// Takes the lowest free slot, writes the complete block (templates, zero
+    /// tail and padding, self-pointer, DTV) in one checked copy, and only then
+    /// publishes it. O(S + K) bytes copied, one write. A failed write leaves the
+    /// slot free and publishes nothing.
+    pub fn start(&mut self) -> Result<ThreadBlock, Error> {
+        let memory = self.memory.clone();
+        self.start_with(&memory)
+    }
+    fn start_with(&mut self, port: &impl Port) -> Result<ThreadBlock, Error> {
+        let index = (!self.busy).trailing_zeros() as usize;
+        let slot = self.slots.get(index).ok_or(Error::Exhausted)?;
+        let token = fresh()?;
+        let mut bytes = self.image.to_vec();
+        let put = |bytes: &mut [u8], at: u64, value: u64| {
+            let at = at as usize;
+            bytes[at..at + WORD as usize].copy_from_slice(&value.to_le_bytes());
+        };
+        let tp = slot.tp.0;
+        let at_tp = self.plan.static_bytes();
+        let layout = self.plan.layout();
+        if let Some(at) = layout.self_pointer {
+            put(&mut bytes, at_tp + at, tp);
+        }
+        if let (Some(at), Some(dtv)) = (layout.dtv_pointer, self.plan.dtv_offset()) {
+            put(&mut bytes, at_tp + at, slot.block.0 + dtv);
+            for (i, module) in self.plan.slots.iter().enumerate() {
+                put(
+                    &mut bytes,
+                    dtv + WORD * (i as u64 + 1),
+                    tp - module.tp_offset,
+                );
+            }
+        }
+        port.write(slot.block, &bytes)?;
+        let block = ThreadBlock {
+            slot: index,
+            token,
+            tp: slot.tp,
+            block: ByteRange::new(slot.block, self.plan.block_bytes())?,
+            stack: slot.stack,
+        };
+        self.slots[index].token = token;
+        self.busy |= 1 << index;
+        Ok(block)
+    }
+
+    /// Returns a slot. The next start rewrites the whole block. O(1).
+    pub fn exit(&mut self, block: ThreadBlock) -> Result<(), Error> {
+        match self.slots.get(block.slot) {
+            Some(slot) if self.busy & (1 << block.slot) != 0 && slot.token == block.token => {
+                self.busy &= !(1 << block.slot);
+                Ok(())
+            }
+            _ => Err(Error::StaleThread),
+        }
+    }
+
+    /// Unmaps and frees every slot. Busy while a thread is running. After the
+    /// first call no thread can start; a failed release is kept and retried by
+    /// the next call. O(T).
+    pub fn close(&mut self) -> Result<(), Error> {
+        let memory = self.memory.clone();
+        self.close_with(&memory)
+    }
+    fn close_with(&mut self, port: &impl Port) -> Result<(), Error> {
+        if self.busy != 0 {
+            return Err(Error::Busy);
+        }
+        self.slots.clear();
+        let mut first = None;
+        self.regions
+            .retain_mut(|region| match release(port, region) {
+                Ok(()) => false,
+                Err(error) => {
+                    first.get_or_insert(error);
+                    true
+                }
+            });
+        first.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    pub fn plan(&self) -> &StaticTlsPlan {
+        &self.plan
+    }
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+    pub fn running(&self) -> usize {
+        self.busy.count_ones() as usize
+    }
+}
+
+/// The shared block image: each module's template at `static_bytes - offset`,
+/// every other byte explicitly zero, and DTV word 0 = plan generation. O(S + K).
+fn image(plan: &StaticTlsPlan, templates: &[&[u8]]) -> Result<Box<[u8]>, Error> {
+    if templates.len() != plan.len() {
+        return Err(Error::Template);
+    }
+    let mut image = vec![0; plan.block_bytes() as usize];
+    for (module, template) in plan.slots.iter().zip(templates) {
+        if template.len() as u64 != module.init {
+            return Err(Error::Template);
+        }
+        let start = (plan.static_bytes() - module.tp_offset) as usize;
+        image[start..start + template.len()].copy_from_slice(template);
+    }
+    if let Some(dtv) = plan.dtv_offset() {
+        let at = dtv as usize;
+        image[at..at + WORD as usize].copy_from_slice(&plan.generation().to_le_bytes());
+    }
+    Ok(image.into_boxed_slice())
+}
+
+/// The window must hold exactly the pool's own mappings, so every guard gap is
+/// a hole. O(M) to read the sorted table, O(log M + T) to count.
+fn only_owned(memory: &Memory, start: u64, end: u64, owned: usize) -> Result<(), MemoryError> {
+    let table = memory.snapshot_mappings(MAX_TABLE)?;
+    let entries = table.entries();
+    let first = entries.partition_point(|e| {
+        let range = e.mapping.range();
+        range.start().0 + range.len() <= start
+    });
+    let inside = entries[first..]
+        .iter()
+        .take_while(|e| e.mapping.range().start().0 < end)
+        .count();
+    if inside == owned {
+        Ok(())
+    } else {
+        Err(MemoryError::Overlap)
+    }
+}
+
+#[cfg(test)]
+mod tests;
