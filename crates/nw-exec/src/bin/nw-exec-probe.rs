@@ -130,6 +130,52 @@ fn worker() -> Result<(), nw_exec::Error> {
         return Err(Error::Host);
     }
     for _ in 0..rounds {
+        // Hold every worker inside a real import so peak TLS ownership is
+        // observable, rather than relying on scheduler timing for overlap.
+        for count in [1, 8, 64] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let before = runtime.import_calls();
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut workers = Vec::new();
+                for _ in 0..count {
+                    let cancel = cancel.clone();
+                    let runtime = &runtime;
+                    let entry = declarations[0].address;
+                    workers.push(
+                        scope.spawn(move || runtime.run(entry, [6, 0, 0, 0, 0, 0], &[], cancel)),
+                    );
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while runtime.import_calls() < before + count as u64 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let entered = runtime.import_calls() == before + count as u64;
+                let peak = memory.stats();
+                let capped = count != 64
+                    || runtime.run(declarations[0].address, [0; 6], &[], cancel.clone())
+                        == Err(Error::Limit);
+                // Release workers on every outcome before inspecting assertions.
+                cancel.store(true, Ordering::Release);
+                for worker in workers {
+                    if worker.join().map_err(|_| Error::Thread)? != Err(Error::Cancelled) {
+                        return Err(Error::Host);
+                    }
+                }
+                let peak = peak?;
+                if !entered
+                    || !capped
+                    || peak.logical_bytes != baseline.logical_bytes + count * 64
+                    || peak.backings != baseline.backings + count
+                    || peak.mappings != baseline.mappings + count
+                {
+                    return Err(Error::Host);
+                }
+                Ok(())
+            })?;
+            if memory.stats()? != baseline {
+                return Err(Error::Host);
+            }
+        }
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| -> Result<(), Error> {
             let mut workers = Vec::new();
