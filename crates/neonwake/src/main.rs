@@ -3,7 +3,10 @@
 use std::{env, ffi::OsStr, fs::File, io::Read, process::ExitCode};
 
 use nw_replay::json::{list, optional, quote};
-use nw_replay::{Fixture, Injection, MAX_FILE_BYTES, Report, Verdict, replay};
+use nw_replay::{
+    Fixture, Injection, MAX_FILE_BYTES, MAX_RESULTS_BYTES, Report, Results, Verdict, matrix_json,
+    replay,
+};
 use nw_vulkan::{Details, Profile};
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
@@ -23,11 +26,26 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
         Err(_) => Report::unavailable(),
     };
     println!("{}", report.to_json());
-    match report.verdict {
+    exit_code(report.verdict)
+}
+
+fn exit_code(verdict: Verdict) -> ExitCode {
+    match verdict {
         Verdict::Pass => ExitCode::SUCCESS,
         Verdict::Fail => ExitCode::from(1),
         Verdict::Untested => ExitCode::from(3),
     }
+}
+
+fn run_matrix(path: &OsStr) -> ExitCode {
+    // As for replay, I/O errors are reduced to a reason code.
+    let unavailable = (None, nw_replay::Reason::InputUnavailable);
+    let (json, verdict) = match read_input(path, MAX_RESULTS_BYTES) {
+        Ok(input) => matrix_json(Results::parse(&input).as_ref().map_err(|&error| error)),
+        Err(_) => matrix_json(Err(unavailable)),
+    };
+    println!("{json}");
+    exit_code(verdict)
 }
 
 fn details_json(details: &Details) -> String {
@@ -223,6 +241,7 @@ fn main() -> ExitCode {
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
+             neonwake matrix <results>\n       \
              neonwake vulkan-info | vulkan-check | vulkan-present\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
@@ -244,6 +263,7 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
         ["replay", _] => return run_replay(&args[1], None),
+        ["matrix", _] => return run_matrix(&args[1]),
         ["replay", _, "--inject", fault] => {
             return match Injection::parse(fault) {
                 Some(injection) => run_replay(&args[1], Some(injection)),
