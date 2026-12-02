@@ -1,6 +1,7 @@
 //! Audited, bounded Windows x64 fixture execution. Not a general native sandbox.
 //! See docs/EXECUTION_BOUNDARY.md for the supported instruction and ABI contract.
 mod audit;
+mod decode;
 pub mod fixture;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
