@@ -24,6 +24,9 @@ thread_local! {
     /// running, as if Vulkan had returned it.
     pub static FAULT: std::cell::Cell<Option<(Call, vk::Result)>> =
         const { std::cell::Cell::new(None) };
+    /// Set when a `Gpu` on this thread is dropped with completion unknown, so
+    /// its objects are leaked rather than destroyed.
+    pub static LEAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Returns the injected result for `call`, once. Always `Ok` outside tests.
@@ -142,6 +145,8 @@ impl Drop for Gpu {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
             self.objects.clear();
+            #[cfg(test)]
+            LEAKED.set(true);
             return;
         }
         for object in self.objects.drain(..).rev() {
