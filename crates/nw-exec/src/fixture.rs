@@ -195,9 +195,8 @@ pub fn spin(address: u64, stack: bool, entered: bool) -> Vec<u8> {
         code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
     }
     if entered {
-        code.extend_from_slice(&[0xbf, 0, 0, 0, 0, 0xff, 0x15]);
-        let next = address as i64 + code.len() as i64 + 4;
-        code.extend_from_slice(&((GOT as i64 - next) as i32).to_le_bytes());
+        code.extend_from_slice(&[0xbf, 0, 0, 0, 0]);
+        call_service(&mut code, address);
         code.extend_from_slice(&[0xbf, 0, 0, 0, 0]);
     }
     if entered && !stack {
@@ -236,4 +235,32 @@ fn back_edge(code: &mut Vec<u8>, target: usize, near: bool) {
         let displacement = target as i64 - (code.len() + 2) as i64;
         code.extend_from_slice(&[0x75, displacement as i8 as u8]);
     }
+}
+/// Appends `call [rip+GOT slot]` for a function loaded at `address`.
+fn call_service(code: &mut Vec<u8>, address: u64) {
+    code.extend_from_slice(&[0xff, 0x15]);
+    let next = address as i64 + code.len() as i64 + 4;
+    code.extend_from_slice(&((GOT as i64 - next) as i32).to_le_bytes());
+}
+/// Calls the service with the caller's arguments, then spins at depth 8 like
+/// [`spin`]: only a stop or the poll after the call can end it.
+pub fn service_then_spin(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8];
+    call_service(&mut code, address);
+    code.extend_from_slice(&[0xbf, 0, 0, 0, 0, 0x48, 0xff, 0xcf]);
+    let target = code.len() - 3;
+    back_edge(&mut code, target, false);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
+}
+/// Calls the service with the caller's arguments (for example a callback),
+/// then calls it again with RDI = 0 (a TLS read): the second call shows
+/// whether guest code ran after the first one returned.
+pub fn service_twice(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8];
+    call_service(&mut code, address);
+    code.extend_from_slice(&[0xbf, 0, 0, 0, 0]);
+    call_service(&mut code, address);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
 }

@@ -45,6 +45,10 @@ fn worker() -> Result<(), nw_exec::Error> {
                 std::thread::park();
             }
         }
+        Some("bench") => {
+            bench()?;
+            return handler.close().map_err(|_| Error::Host);
+        }
         Some("suite" | "loops") => {}
         _ => return Err(Error::UnsupportedInstruction),
     }
@@ -141,7 +145,8 @@ fn worker() -> Result<(), nw_exec::Error> {
     })?;
     second.close()?;
     runtime.check_host_preservation(declarations[3].address)?;
-    // A failed service is reported even though the guest still returns 42.
+    // A failed service is reported, and the poll after the import leaves the
+    // guest frame before it reaches its MOV EAX, 42.
     if runtime.check_host_preservation(declarations[12].address) != Err(Error::MissingImport) {
         return Err(Error::Host);
     }
@@ -351,6 +356,8 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
         f::spin(at(7), true, true),
         f::poll_preserves_flags(),
         f::poll_preserves_arguments(),
+        f::service_then_spin(at(10)),
+        f::service_twice(at(11)),
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
@@ -457,11 +464,146 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
                 ensure(coordinator.failure().is_none())
             })?;
         }
+        // A sticky import error (or import panic) leaves the frame at the poll
+        // after the import, before the spin that follows it.
+        for (operation, error) in [(99, Error::MissingImport), (5, Error::ImportPanic)] {
+            let (calls, polls) = (runtime.import_calls(), runtime.safepoint_polls());
+            let result = runtime.run(
+                declarations[10].address,
+                [operation, 0, 0, 0, 0, 0],
+                &[],
+                idle(),
+            );
+            ensure(result == Err(error))?;
+            ensure(runtime.import_calls() == calls + 1 && runtime.safepoint_polls() == polls + 1)?;
+        }
+        let port = ModelPort::new(model.clone());
+        let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
+        // A participant whose run returns, or fails before entering guest
+        // code, exits: the next quiescence succeeds with an empty roster.
+        let counted = declarations[0].address;
+        let value =
+            runtime.run_participant(counted, [1000, 0, 0, 0, 0, 0], &[], coordinator.enter()?);
+        ensure(value == Ok(3000))?;
+        let failed = runtime.run_participant(counted, [0; 6], &[0; 65], coordinator.enter()?);
+        ensure(failed == Err(Error::Limit))?;
+        let missing = runtime.run_participant(GuestVa(1), [0; 6], &[], coordinator.enter()?);
+        ensure(missing == Err(Error::MissingFunction))?;
+        let sealed = coordinator
+            .seal(coordinator.quiesce(LONG)?)
+            .map_err(|e| e.1)?;
+        coordinator.close(sealed).map_err(|e| e.1)?;
+        ensure(coordinator.failure().is_none())?;
+        // A loop in a callback is stopped while parked and cancelled: the
+        // callback frame leaves, and so does the outer frame, at the poll after
+        // its import, so its second import never runs.
+        let port = ModelPort::new(model.clone());
+        let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
+        let participant = coordinator.enter()?;
+        let (calls, polls) = (runtime.import_calls(), runtime.safepoint_polls());
+        let callback = declarations[4].address.0;
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let runtime = &runtime;
+            let outer = declarations[11].address;
+            let worker = scope.spawn(move || {
+                runtime.run_participant(outer, [2, 0, callback, 0, 0, 0], &[], participant)
+            });
+            let sealed = coordinator
+                .quiesce(LONG)
+                .and_then(|q| coordinator.seal(q).map_err(|e| e.1));
+            let parked = runtime.safepoint_polls() == polls + 1;
+            coordinator.cancel();
+            let result = worker.join().map_err(|_| Error::Thread)?;
+            coordinator.close(sealed?).map_err(|e| e.1)?;
+            ensure(parked && result == Err(Error::Cancelled))?;
+            ensure(runtime.import_calls() == calls + 1 && runtime.safepoint_polls() == polls + 2)
+        })?;
         ensure(memory.stats()? == baseline)?;
     }
     runtime.close()?;
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
-    println!("loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3");
+    println!(
+        "loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1"
+    );
     Ok(())
+}
+
+/// Per-iteration cost of the translated polled loop (`add rax, 3; dec rdi;
+/// jnz` with its inserted poll, flag clear) against the same three
+/// instructions without a poll, and of a loop that also makes a translated
+/// TLS load. Translated runs include worker setup, so their cost per
+/// iteration is `(t(n) - t(1)) / (n - 1)`, each time the best of several runs.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn bench() -> Result<(), nw_exec::Error> {
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Instant,
+    };
+    let tls_loop = [&f::tls_load()[..9], &[0x48, 0xff, 0xcf, 0x75, 0xf2, 0xc3]].concat();
+    let (program, declarations) = f::load(&[f::counted_loop(false, false), tls_loop])?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let best = |reps: usize, run: &dyn Fn() -> Result<(), Error>| -> Result<f64, Error> {
+        let mut best = f64::MAX;
+        for _ in 0..reps {
+            let start = Instant::now();
+            run()?;
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        Ok(best)
+    };
+    let translated = |index: usize, n: u64, reps: usize| -> Result<f64, Error> {
+        let entry = declarations[index].address;
+        let time = |n: u64| {
+            best(reps, &|| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let value = runtime.run(entry, [n, 0, 0, 0, 0, 0], &[], cancel)?;
+                if index == 0 && value != 3 * n {
+                    return Err(Error::Host);
+                }
+                Ok(())
+            })
+        };
+        Ok((time(n)? - time(1)?) * 1e9 / (n - 1) as f64)
+    };
+    for (n, reps) in [(1_000u64, 300), (1_000_000, 20), (100_000_000, 3)] {
+        let none = best(reps, &|| {
+            if baseline(n) == 3 * n {
+                Ok(())
+            } else {
+                Err(Error::Host)
+            }
+        })? * 1e9
+            / n as f64;
+        let polled = translated(0, n, reps)?;
+        println!("n={n} no-poll={none:.3} ns/iter polled={polled:.3} ns/iter");
+    }
+    for (n, reps) in [(1_000u64, 100), (100_000, 10), (1_000_000, 3)] {
+        let tls = translated(1, n, reps)?;
+        println!("n={n} polled+tls-load={tls:.3} ns/iter");
+    }
+    runtime.close()
+}
+
+/// `add rax, 3; dec rdi; jnz` for `n` >= 1 iterations, with no poll.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn baseline(n: u64) -> u64 {
+    let mut value = 0u64;
+    // SAFETY: `asm!` needs the code to obey its options and operands. It
+    // writes only the two registers it declares as inout, reads and writes no
+    // memory (`nomem`) and does not touch the stack (`nostack`). It always
+    // terminates: callers pass `n` >= 1, which `dec` counts down to zero.
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "add {value}, 3",
+            "dec {n}",
+            "jnz 2b",
+            value = inout(reg) value,
+            n = inout(reg) std::hint::black_box(n) => _,
+            options(nomem, nostack),
+        );
+    }
+    value
 }

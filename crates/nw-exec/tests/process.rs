@@ -99,6 +99,21 @@ fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
     );
     assert!(
         String::from_utf8_lossy(&output.stdout)
-            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3")
+            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1")
     );
+}
+
+/// Prints the poll benchmark (see docs/EXECUTION_COORDINATOR.md). Timing
+/// only, so it never fails on a slow machine: run with `--ignored
+/// --nocapture`, preferably in release.
+#[test]
+#[ignore = "benchmark; timing, not a correctness check"]
+fn poll_benchmark() {
+    let output = run("bench", "1");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&output.stdout));
 }

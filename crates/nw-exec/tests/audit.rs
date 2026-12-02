@@ -246,7 +246,7 @@ fn only_polled_backward_conditional_branches_to_same_depth_starts_are_admitted()
 #[test]
 fn polled_loops_have_exact_bounded_translation_growth() {
     // Each `dec edi; jnz` (4 bytes) becomes 2 + 65 bytes at depth 0, and
-    // 2 + 55 at depth 8; code without loops is unchanged (see above).
+    // 2 + 75 at depth 8; code without loops is unchanged (see above).
     for (count, expected) in [(1, 84), (16, 1089), (128, 8593)] {
         let mut code = Vec::new();
         for _ in 0..count {
@@ -255,7 +255,7 @@ fn polled_loops_have_exact_bounded_translation_growth() {
         code.push(0xc3);
         assert_eq!(audited(code), Ok(expected));
     }
-    for (count, expected) in [(1, 82), (16, 937), (128, 7321)] {
+    for (count, expected) in [(1, 102), (16, 1257), (128, 9881)] {
         let mut code = vec![0x48, 0x83, 0xec, 8];
         for _ in 0..count {
             code.extend_from_slice(&[0xff, 0xcf, 0x75, 0xfc]);
