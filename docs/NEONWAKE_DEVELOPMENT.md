@@ -73,6 +73,19 @@ any layer overrides before acceptance runs.
 | 1 | A check failed, or a probe failed as described above, on a supported device, even if the run stopped early |
 | 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device is supported |
 
+**Failure paths.** After proving that validation is on, the GPU tests make the first
+memory allocation, the submission or the fence wait of the copy check fail with an
+injected result, on each supported device. Each test checks that the error is reported.
+
+- After an allocation failure, the objects are destroyed, and validation reports
+  nothing, including at teardown.
+- After a failed submission or wait, including device loss and a timeout, the objects
+  are leaked (see below), and the tests check that directly.
+
+The tests do not cover later allocations, the compute and triangle checks, or real
+allocation failure, timeouts and device loss, so the driver's own behavior in those
+cases is untested.
+
 The device list is saved at the start. Every probe and check confirms the number of
 devices and the identity of the one it uses, including its UUID. The UUID is never
 reported or shown in debug output, because it can identify a machine. A device can still change after it was
@@ -82,6 +95,40 @@ The JSON always includes completed check results and probe failures, and `setup_
 If validation reports anything before the commands are submitted, they never are. If
 completion can't be confirmed, the GPU objects are deliberately leaked rather than
 destroyed while possibly in use.
+
+### Presentation
+
+`neonwake vulkan-present` checks windowed presentation on Windows. After proving that
+validation works, as `vulkan-check` does, it opens a window for each supported device and:
+
+1. shows the window, then presents three frames;
+2. resizes the window and presents three more, which must replace the swapchain;
+3. minimizes it and tries three frames, which must be skipped rather than presented;
+4. restores it and presents three more.
+
+Each presented frame clears the swapchain image to its own color, in a 32-bit UNORM
+format, and copies it back. Every pixel must match. Any validation message fails the
+check, and work is never submitted after one. Clipping is disabled so obscured
+pixels remain defined for the full-image comparison. Presentation requires
+`VK_EXT_swapchain_maintenance1` and its instance dependencies. Each presentation
+has a fence, waited with a ten-second timeout before reuse or swapchain retirement;
+queue completion alone is not presentation retirement. Finalization propagates
+errors before reporting success, then destroys the swapchain, surface and window.
+If completion is unknown, they are leaked
+with everything else, and the window stays on screen, not responding, until the process
+exits. The exit codes and JSON are the same as for `vulkan-check`. On
+other platforms it prints a message and exits 3, untested, with no JSON.
+
+The window ignores the close button, so it stays alive while its surface exists. A
+device that passes `vulkan-check` but can't present to the window fails the check.
+Unsupported surface support is rejected before querying its formats. Injected
+presentation timeout and finalization device loss must fail and retain resources.
+The bounded scenario has O(p) time and memory per image for p pixels, and O(1)
+additional retirement state. It still does not measure display timing or pacing.
+
+The window appears on the desktop while the check runs. FIFO presentation is used, so
+frames wait for the display. This tests the swapchain lifecycle with host-authored
+clears, not guest rendering or frame pacing.
 
 The GPU tests are ignored by default, so a normal `cargo test` run, including in CI,
 does not cover them. They run the full command logic and each probe. To run them:
