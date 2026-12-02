@@ -61,6 +61,12 @@ ownership, actual timeline completion, exact publication, deferred retirement an
 Vulkan replay. See the contract for hardware evidence and integration limits;
 synthetic completion does not establish title playability.
 
+NW-03 (#4) adds [bounded first-access backing](FIRST_ACCESS.md): frozen mapping
+epochs, complete readable mapped-byte materialization, checked GPU pointer loads,
+and actual cold BVH/alias/remap/atomic checks. This remains a bounded authored
+consumer; guest command/shader integration and title residency/performance gates
+are explicitly separate.
+
 ### M0 - Rust foundation and replay
 
 - [ ] [NW-01 #2](https://github.com/wololo-wololo/Neonwake/issues/2) — Establish the fresh Rust workspace and reproducible baseline
