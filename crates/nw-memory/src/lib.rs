@@ -769,10 +769,10 @@ impl Memory {
                 return Err(Error::Permission);
             }
             let start = e.offset as u64 + range.start.0 - mapping.range.start.0;
-            if let Some(id) = backing {
-                if id != e.backing.id || start < previous_end {
-                    return Err(Error::Overlap);
-                }
+            if let Some(id) = backing
+                && (id != e.backing.id || start < previous_end)
+            {
+                return Err(Error::Overlap);
             }
             backing = Some(e.backing.id);
             previous_end = start + range.len();

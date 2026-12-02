@@ -5,6 +5,8 @@
 mod check;
 mod gpu;
 mod messages;
+pub mod schedule;
+mod schedule_driver;
 
 use std::ffi::CStr;
 use std::fmt;

@@ -163,7 +163,7 @@ impl CheckResult {
 }
 
 /// Returns the only pipeline from a creation call that requested one.
-fn single(
+pub(crate) fn single(
     result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
 ) -> Result<vk::Pipeline, Error> {
     // With one pipeline requested, a failure creates none, so nothing leaks.
@@ -176,7 +176,7 @@ fn single(
 /// uses capabilities that every Vulkan device supports.
 ///
 /// If this succeeds, the module is live until `gpu` is dropped.
-unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
+pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(|_| Error::InvalidShader)?;
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
     // SAFETY: `vkCreateShaderModule` needs a live device and valid, supported,
@@ -322,14 +322,21 @@ unsafe fn record_compute(
 /// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
 ///
 /// If this succeeds, the pipeline is live until `gpu` is dropped.
-unsafe fn triangle_pipeline(gpu: &mut Gpu) -> Result<vk::Pipeline, Error> {
+unsafe fn triangle_pipeline(gpu: &mut Gpu, fetched: bool) -> Result<vk::Pipeline, Error> {
     // SAFETY: no set layouts are passed.
     let layout = unsafe { pipeline_layout(gpu, &[]) }?;
     // SAFETY: both shaders were compiled for Vulkan 1.3, passed `spirv-val` and
     // only use the basic `Shader` capability.
     let (vertex, fragment) = unsafe {
         (
-            shader(gpu, include_bytes!("../shaders/triangle.vert.spv"))?,
+            shader(
+                gpu,
+                if fetched {
+                    include_bytes!("../shaders/schedule.vert.spv")
+                } else {
+                    include_bytes!("../shaders/triangle.vert.spv")
+                },
+            )?,
             shader(gpu, include_bytes!("../shaders/triangle.frag.spv"))?,
         )
     };
@@ -343,7 +350,17 @@ unsafe fn triangle_pipeline(gpu: &mut Gpu) -> Result<vk::Pipeline, Error> {
         stage(vk::ShaderStageFlags::VERTEX, vertex),
         stage(vk::ShaderStageFlags::FRAGMENT, fragment),
     ];
+    let bindings = [vk::VertexInputBindingDescription::default().stride(8)];
+    let attributes =
+        [vk::VertexInputAttributeDescription::default().format(vk::Format::R32G32_SFLOAT)];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let vertex_input = if fetched {
+        vertex_input
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes)
+    } else {
+        vertex_input
+    };
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewports = [vk::Viewport {
@@ -472,10 +489,28 @@ unsafe fn record_triangle(
     commands: vk::CommandBuffer,
     readback: Buffer,
 ) -> Result<(), Error> {
+    // SAFETY: exactly the same preconditions with no fetched vertices or args.
+    unsafe { record_draw(gpu, commands, readback, 0, None, None) }
+}
+
+/// # Safety
+/// As for record_triangle; output_offset addresses 64*64*4 valid output bytes.
+/// Optional vertices are a bound VERTEX_BUFFER with six initialized f32 values
+/// at offset; optional arguments are a validated INDIRECT_BUFFER containing one
+/// draw with at most three vertices, one instance, and in-range first vertex.
+/// All producer writes must be made visible to their consuming stages.
+pub(crate) unsafe fn record_draw(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    readback: Buffer,
+    output_offset: u64,
+    vertices: Option<(Buffer, u64)>,
+    arguments: Option<Buffer>,
+) -> Result<(), Error> {
     use vk::ImageLayout as Layout;
 
     // SAFETY: the pipeline is only used below, with the attachment it requires.
-    let pipeline = unsafe { triangle_pipeline(gpu) }?;
+    let pipeline = unsafe { triangle_pipeline(gpu, vertices.is_some()) }?;
     let (image, view) = target(gpu)?;
     let transition = |source: Access, target: Access, old, new| {
         [vk::ImageMemoryBarrier2::default()
@@ -519,6 +554,7 @@ unsafe fn record_triangle(
         .layer_count(1)
         .color_attachments(&attachments);
     let regions = [vk::BufferImageCopy::default()
+        .buffer_offset(output_offset)
         .image_subresource(
             vk::ImageSubresourceLayers::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -552,7 +588,14 @@ unsafe fn record_triangle(
         device.cmd_pipeline_barrier2(commands, &to_color);
         device.cmd_begin_rendering(commands, &rendering);
         device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-        device.cmd_draw(commands, 3, 1, 0, 0);
+        if let Some((buffer, offset)) = vertices {
+            device.cmd_bind_vertex_buffers(commands, 0, &[buffer.handle], &[offset]);
+        }
+        if let Some(buffer) = arguments {
+            device.cmd_draw_indirect(commands, buffer.handle, 0, 1, 16);
+        } else {
+            device.cmd_draw(commands, 3, 1, 0, 0);
+        }
         device.cmd_end_rendering(commands);
         device.cmd_pipeline_barrier2(commands, &to_copy);
         device.cmd_copy_image_to_buffer(

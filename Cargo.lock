@@ -87,6 +87,7 @@ name = "nw-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nw-memory",
 ]
 
 [[package]]

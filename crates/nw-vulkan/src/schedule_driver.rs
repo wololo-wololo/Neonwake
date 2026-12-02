@@ -1,0 +1,509 @@
+//! Vulkan-only boundary for the safe scheduler. All child resources are retained
+//! by Gpu, including during partial construction and unknown completion.
+use crate::schedule::{Access, Driver, Error, Operation, Plan, SubmitError};
+use crate::{
+    Context,
+    gpu::{Buffer, Gpu, Object},
+    messages::Messages,
+};
+use ash::vk;
+use vk::{
+    AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
+    PipelineStageFlags2 as Stage,
+};
+
+pub(crate) struct Vulkan {
+    gpu: Gpu,
+    next_batch: u64,
+    messages: Messages,
+    max_difference: u64,
+}
+pub(crate) struct Batch {
+    id: u64,
+    commands: Vec<vk::CommandBuffer>,
+    readbacks: Vec<Buffer>,
+    guards: Vec<Buffer>,
+}
+
+impl Vulkan {
+    pub fn messages(&self) -> Vec<String> {
+        self.messages.snapshot()
+    }
+    pub fn new(index: usize) -> Result<Self, Error> {
+        let context = Context::new(true)?;
+        let devices = context.devices()?;
+        let &physical = devices.get(index).ok_or(Error::Invalid)?;
+        // SAFETY: physical was enumerated from this live instance.
+        let profile = unsafe { context.profile(physical) };
+        if !profile.is_supported() {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: same enumerated device; query structures remain live.
+        let family =
+            unsafe { context.graphics_compute_family(physical) }.ok_or(Error::Unsupported)?;
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut timeline);
+        // SAFETY: device supports Vulkan 1.3, which includes this property query.
+        unsafe {
+            context
+                .instance
+                .get_physical_device_properties2(physical, &mut properties)
+        };
+        let messages = context.messages();
+        // SAFETY: profile checks every enabled feature; family supports graphics
+        // and compute and belongs to the physical device from this context.
+        let gpu = unsafe { Gpu::new(context, physical, family) }?;
+        Ok(Self {
+            gpu,
+            next_batch: 1,
+            messages,
+            max_difference: timeline.max_timeline_semaphore_value_difference,
+        })
+    }
+    fn check(&self) -> Result<(), Error> {
+        if self.messages.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::Error::Validation.into())
+        }
+    }
+    fn record(&mut self, plan: &Plan, id: u64) -> Result<Batch, Error> {
+        let mut buffers = Vec::new();
+        let mut uploads = Vec::new();
+        let mut readbacks = Vec::new();
+        let mut commands = Vec::new();
+        let upload = self.gpu.begin()?;
+        for bytes in &plan.inputs {
+            let usage = Usage::TRANSFER_DST
+                | Usage::TRANSFER_SRC
+                | Usage::STORAGE_BUFFER
+                | Usage::VERTEX_BUFFER
+                | Usage::INDIRECT_BUFFER;
+            // SAFETY: bounded nonempty word-aligned sizes, mandatory usages.
+            let (source, local, readback) = unsafe {
+                (
+                    self.gpu
+                        .buffer(bytes.len(), Usage::TRANSFER_SRC, Memory::HOST_VISIBLE)?,
+                    self.gpu.buffer(bytes.len(), usage, Memory::DEVICE_LOCAL)?,
+                    self.gpu
+                        .buffer(bytes.len(), Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
+                )
+            };
+            // SAFETY: new unmapped host-visible source; exact input length and no
+            // pending use. Flush occurs before queue submission.
+            unsafe { self.gpu.upload(source, bytes) }?;
+            copy(&mut self.gpu, upload, source, 0, local, 0, bytes.len());
+            uploads.push(source);
+            buffers.push(local);
+            readbacks.push(readback);
+        }
+        end(&mut self.gpu, upload)?;
+        commands.push(upload);
+        let mut guards = Vec::new();
+        for (i, &op) in plan.operations.iter().enumerate() {
+            let cmd = self.gpu.begin()?;
+            for d in &plan.barriers[i] {
+                // SAFETY: recording outside rendering; fixed supported scopes.
+                unsafe { self.gpu.barrier(cmd, scope(d.before), scope(d.after)) };
+            }
+            match op {
+                Operation::Transform { words } => {
+                    let s = plan.slices[words];
+                    compute(
+                        &mut self.gpu,
+                        cmd,
+                        &[buffers[s.group]],
+                        &[s.offset as u32 / 4, s.len as u32 / 4],
+                        None,
+                        s.len.div_ceil(256) as u32,
+                        false,
+                    )?;
+                }
+                Operation::Copy { source, target } => {
+                    let (s, t) = (plan.slices[source], plan.slices[target]);
+                    copy(
+                        &mut self.gpu,
+                        cmd,
+                        buffers[s.group],
+                        s.offset,
+                        buffers[t.group],
+                        t.offset,
+                        s.len,
+                    );
+                }
+                Operation::Draw {
+                    vertices,
+                    target,
+                    arguments,
+                } => {
+                    let (v, t) = (plan.slices[vertices], plan.slices[target]);
+                    let args = if let Some(a) = arguments {
+                        Some(self.guard(plan, &buffers, a, cmd, (true, 3), &mut guards)?)
+                    } else {
+                        None
+                    };
+                    // SAFETY: checked slices contain six f32 vertices and one
+                    // 64x64 image. The GPU guard bounds indirect vertex fetches;
+                    // dependencies make vertex data and arguments visible.
+                    unsafe {
+                        crate::check::record_draw(
+                            &mut self.gpu,
+                            cmd,
+                            buffers[t.group],
+                            t.offset as u64,
+                            Some((buffers[v.group], v.offset as u64)),
+                            args,
+                        )
+                    }?;
+                }
+                Operation::DispatchIndirect { words, arguments } => {
+                    let s = plan.slices[words];
+                    let args = self.guard(
+                        plan,
+                        &buffers,
+                        arguments,
+                        cmd,
+                        (false, s.len.div_ceil(256) as u32),
+                        &mut guards,
+                    )?;
+                    compute(
+                        &mut self.gpu,
+                        cmd,
+                        &[buffers[s.group]],
+                        &[s.offset as u32 / 4, s.len as u32 / 4],
+                        Some(args),
+                        0,
+                        false,
+                    )?;
+                }
+            }
+            end(&mut self.gpu, cmd)?;
+            commands.push(cmd);
+        }
+        let cmd = self.gpu.begin()?;
+        // SAFETY: conservative scopes include every supported prior producer,
+        // across the preceding submission batches on this same ordered queue.
+        unsafe {
+            self.gpu.barrier(
+                cmd,
+                (
+                    Stage::ALL_COMMANDS,
+                    Flags::MEMORY_WRITE | Flags::MEMORY_READ,
+                ),
+                (Stage::COPY, Flags::TRANSFER_READ),
+            )
+        };
+        for (&source, &target) in buffers.iter().zip(&readbacks) {
+            copy(&mut self.gpu, cmd, source, 0, target, 0, source.size);
+        }
+        // SAFETY: every readback was written by a transfer or the guard's copy.
+        unsafe {
+            self.gpu.barrier(
+                cmd,
+                (Stage::COPY, Flags::TRANSFER_WRITE),
+                (Stage::HOST, Flags::HOST_READ),
+            )
+        };
+        end(&mut self.gpu, cmd)?;
+        commands.push(cmd);
+        self.check()?;
+        Ok(Batch {
+            id,
+            commands,
+            readbacks,
+            guards,
+        })
+    }
+    fn guard(
+        &mut self,
+        plan: &Plan,
+        buffers: &[Buffer],
+        binding: usize,
+        cmd: vk::CommandBuffer,
+        mode: (bool, u32),
+        guards: &mut Vec<Buffer>,
+    ) -> Result<Buffer, Error> {
+        let (draw, limit) = mode;
+        let s = plan.slices[binding];
+        // SAFETY: new bounded mandatory-usage buffers, five u32 words each.
+        let (checked, readback) = unsafe {
+            (
+                self.gpu.buffer(
+                    20,
+                    Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER | Usage::TRANSFER_SRC,
+                    Memory::DEVICE_LOCAL,
+                )?,
+                self.gpu
+                    .buffer(20, Usage::TRANSFER_DST, Memory::HOST_VISIBLE)?,
+            )
+        };
+        compute(
+            &mut self.gpu,
+            cmd,
+            &[buffers[s.group], checked],
+            &[s.offset as u32 / 4, limit, u32::from(draw)],
+            None,
+            1,
+            true,
+        )?;
+        // SAFETY: guard initialized all five words; consumers are indirect
+        // fetch and the error readback. Invalid arguments produce zero work.
+        unsafe {
+            self.gpu.barrier(
+                cmd,
+                (Stage::COMPUTE_SHADER, Flags::SHADER_STORAGE_WRITE),
+                (
+                    Stage::DRAW_INDIRECT | Stage::COPY,
+                    Flags::INDIRECT_COMMAND_READ | Flags::TRANSFER_READ,
+                ),
+            )
+        };
+        copy(&mut self.gpu, cmd, checked, 0, readback, 0, 20);
+        guards.push(readback);
+        Ok(checked)
+    }
+}
+
+impl Driver for Vulkan {
+    type Batch = Batch;
+    fn prepare(&mut self, plan: &Plan) -> Result<Batch, Error> {
+        let id = self.next_batch;
+        self.next_batch = id.checked_add(1).ok_or(Error::Capacity)?;
+        let start = self.gpu.checkpoint();
+        let result = self.record(plan, id);
+        self.gpu.seal(start, id);
+        if result.is_err() {
+            // SAFETY: recording failure happened before any submission.
+            unsafe { self.gpu.retire(id) };
+        }
+        result
+    }
+    fn submit(&mut self, batch: &mut Batch, value: u64) -> Result<(), SubmitError> {
+        // SAFETY: record validated the bounded operations and complete barriers;
+        // all commands are executable and uniquely owned by the sealed batch.
+        // Core assigns strictly increasing values within max_difference.
+        match unsafe { self.gpu.enqueue(&batch.commands, value) } {
+            Ok(()) => Ok(()),
+            Err(
+                e @ crate::Error::Vulkan(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ),
+            ) => Err(SubmitError::Rejected(e.into())),
+            Err(crate::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => {
+                Err(SubmitError::Unknown(Error::DeviceLost))
+            }
+            Err(e) => Err(SubmitError::Unknown(e.into())),
+        }
+    }
+    fn completed(&mut self) -> Result<u64, Error> {
+        self.check()?;
+        Ok(self.gpu.completed()?)
+    }
+    fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
+        self.check()?;
+        for &guard in &batch.guards {
+            // SAFETY: Core observed the batch's final ALL_COMMANDS signal; all
+            // 20 bytes were initialized, copied and made available to HOST.
+            let bytes = unsafe { self.gpu.download(guard) }?;
+            if bytes[16..20] != [0; 4] {
+                return Err(Error::Invalid);
+            }
+        }
+        batch
+            .readbacks
+            .iter()
+            .map(|&buffer| {
+                // SAFETY: same completion proof; full initialized buffer copy and
+                // host barrier precede that signal. No later batch uses this buffer.
+                unsafe { self.gpu.download(buffer) }.map_err(Error::from)
+            })
+            .collect()
+    }
+    fn retire(&mut self, batch: Batch) -> Result<(), Error> {
+        // SAFETY: Core calls only before submission or after proven completion.
+        unsafe { self.gpu.retire(batch.id) };
+        self.check()
+    }
+    fn finish(&mut self) -> Result<(), Error> {
+        self.gpu.finish()?;
+        self.check()
+    }
+    fn max_difference(&self) -> u64 {
+        self.max_difference
+    }
+}
+
+fn scope(access: Access) -> (Stage, Flags) {
+    match access {
+        Access::CopyRead => (Stage::COPY, Flags::TRANSFER_READ),
+        Access::CopyWrite | Access::ImageCopyWrite => (Stage::COPY, Flags::TRANSFER_WRITE),
+        Access::ComputeReadWrite => (
+            Stage::COMPUTE_SHADER,
+            Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
+        ),
+        Access::VertexRead => (Stage::VERTEX_ATTRIBUTE_INPUT, Flags::VERTEX_ATTRIBUTE_READ),
+        Access::IndirectRead => (
+            Stage::COMPUTE_SHADER | Stage::DRAW_INDIRECT,
+            Flags::SHADER_STORAGE_READ | Flags::INDIRECT_COMMAND_READ,
+        ),
+    }
+}
+fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
+    // SAFETY: this module only calls end on its own recording commands outside
+    // rendering, with exclusive access to their owned pool.
+    unsafe { gpu.device().end_command_buffer(commands) }.map_err(crate::Error::from)?;
+    Ok(())
+}
+fn copy(
+    gpu: &mut Gpu,
+    cmd: vk::CommandBuffer,
+    source: Buffer,
+    source_offset: usize,
+    target: Buffer,
+    target_offset: usize,
+    len: usize,
+) {
+    let regions = [vk::BufferCopy::default()
+        .src_offset(source_offset as u64)
+        .dst_offset(target_offset as u64)
+        .size(len as u64)];
+    // SAFETY: callers provide owned buffers with transfer usages and validated
+    // aligned, non-overlapping extents; command is recording outside rendering.
+    // Admission/recording supplies producer and consumer dependencies.
+    unsafe {
+        gpu.device()
+            .cmd_copy_buffer(cmd, source.handle, target.handle, &regions)
+    };
+}
+
+fn compute(
+    gpu: &mut Gpu,
+    cmd: vk::CommandBuffer,
+    buffers: &[Buffer],
+    push: &[u32],
+    indirect: Option<Buffer>,
+    groups: u32,
+    guard: bool,
+) -> Result<(), Error> {
+    let bindings: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: one or two mandatory storage-buffer bindings, live device.
+    let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }
+        .map_err(crate::Error::from)?;
+    // SAFETY: new uniquely owned child.
+    unsafe { gpu.own(Object::SetLayout(set_layout)) };
+    let layouts = [set_layout];
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size((push.len() * 4) as u32)];
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&layouts)
+        .push_constant_ranges(&ranges);
+    // SAFETY: owned live layout, nonempty <=12-byte aligned push range.
+    let layout =
+        unsafe { gpu.device().create_pipeline_layout(&info, None) }.map_err(crate::Error::from)?;
+    // SAFETY: new child, all parents are owned.
+    unsafe { gpu.own(Object::PipelineLayout(layout)) };
+    let sizes = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(buffers.len() as u32)];
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&sizes);
+    // SAFETY: nonzero counts, live device and unique pool.
+    let pool =
+        unsafe { gpu.device().create_descriptor_pool(&info, None) }.map_err(crate::Error::from)?;
+    // SAFETY: new uniquely owned child.
+    unsafe { gpu.own(Object::DescriptorPool(pool)) };
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
+    // SAFETY: new pool has capacity for exactly this compatible set.
+    let set =
+        unsafe { gpu.device().allocate_descriptor_sets(&info) }.map_err(crate::Error::from)?[0];
+    let infos: Vec<_> = buffers
+        .iter()
+        .map(|b| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.size as u64)
+        })
+        .collect();
+    let writes: Vec<_> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(b))
+        })
+        .collect();
+    // SAFETY: new unused descriptors, valid owned bound storage buffers, offset
+    // zero and <=8MiB ranges within mandatory storage-buffer limits.
+    unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
+    // SAFETY: authored SPIR-V built for Vulkan 1.3 with basic Shader capability;
+    // the two known layouts and push ranges above match the chosen shader.
+    let shader = unsafe {
+        crate::check::shader(
+            gpu,
+            if guard {
+                include_bytes!("../shaders/guard.comp.spv")
+            } else {
+                include_bytes!("../shaders/schedule.comp.spv")
+            },
+        )
+    }?;
+    let infos = [vk::ComputePipelineCreateInfo::default()
+        .layout(layout)
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader)
+                .name(c"main"),
+        )];
+    // SAFETY: matching owned shader/layout and supported workgroup size.
+    let pipeline = crate::check::single(unsafe {
+        gpu.device()
+            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
+    })?;
+    // SAFETY: new pipeline with owned parents.
+    unsafe { gpu.own(Object::Pipeline(pipeline)) };
+    let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    // SAFETY: command is recording outside rendering; all bound objects match.
+    // Authored shader checks the element count. Direct counts <=32768; indirect
+    // counts passed through the guard, which writes zero work on invalid input.
+    // Push ranges match exact aligned byte lengths, and dependencies are emitted
+    // before callers enter this helper. All objects stay owned until retirement.
+    unsafe {
+        gpu.device()
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        gpu.device().cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::COMPUTE,
+            layout,
+            0,
+            &[set],
+            &[],
+        );
+        gpu.device()
+            .cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+        if let Some(args) = indirect {
+            gpu.device().cmd_dispatch_indirect(cmd, args.handle, 0);
+        } else {
+            gpu.device().cmd_dispatch(cmd, groups, 1, 1);
+        }
+    }
+    Ok(())
+}

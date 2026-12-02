@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nw-memory = { path = "../nw-memory" }
 # Used under MIT; see docs/DEPENDENCIES.md. `loaded` finds Vulkan at run time,
 # so building does not need the Vulkan SDK.
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
