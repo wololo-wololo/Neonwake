@@ -54,11 +54,19 @@ impl<'a> SparseProcessPlan<'a> {
         let memory = Memory::with_backend(self.cost.logical_bytes, self.backend);
         let result = (|| {
             phase("reserve")?;
+            // One reusable buffer no larger than a chunk or the largest initialized
+            // prefix; pure BSS needs none.
+            let chunk = self
+                .modules
+                .iter()
+                .flat_map(|m| &m.layout.segments)
+                .map(|s| s.file.end - s.file.start)
+                .max()
+                .unwrap_or(0)
+                .min(COPY_CHUNK as u64) as usize;
             let mut scratch = Vec::new();
-            scratch
-                .try_reserve_exact(COPY_CHUNK)
-                .map_err(|_| Error::Limit)?;
-            scratch.resize(COPY_CHUNK, 0);
+            scratch.try_reserve_exact(chunk).map_err(|_| Error::Limit)?;
+            scratch.resize(chunk, 0);
             let mut segments = Vec::new();
             segments
                 .try_reserve_exact(self.cost.mappings)

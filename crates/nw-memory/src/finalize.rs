@@ -76,8 +76,7 @@ pub fn initial_storage_cost(backend: Backend, size: usize) -> Result<(usize, usi
     match backend {
         Backend::Model => Ok((size, 0)),
         Backend::Host => {
-            let page = nw_host::page_size();
-            let rounded = size.checked_add(page - 1).ok_or(Error::Overflow)? / page * page;
+            let rounded = nw_host::page_rounded(size);
             Ok((rounded, rounded))
         }
     }

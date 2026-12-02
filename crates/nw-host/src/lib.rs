@@ -47,6 +47,12 @@ pub enum Protection {
 pub fn page_size() -> usize {
     platform::page_size()
 }
+/// Whole host pages covering `bytes`. Backings and windows are at most
+/// `isize::MAX` bytes, so rounding them cannot overflow; callers sizing a future
+/// backing must apply the same bound first.
+pub fn page_rounded(bytes: usize) -> usize {
+    bytes.next_multiple_of(page_size())
+}
 
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
@@ -154,7 +160,7 @@ impl Backing {
         unsafe { platform::close(inner.handle) }
     }
     pub fn rounded_bytes(&self) -> usize {
-        self.0.size.div_ceil(page_size()) * page_size()
+        page_rounded(self.0.size)
     }
 }
 
@@ -184,7 +190,7 @@ unsafe impl Sync for View {}
 impl View {
     /// Size of the mapped window in host memory, in whole pages.
     pub fn mapped_bytes(&self) -> usize {
-        self.window.next_multiple_of(page_size())
+        page_rounded(self.window)
     }
 
     /// Points to `offset` in the view's range, without accessing it.
