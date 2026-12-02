@@ -4,8 +4,8 @@
 // Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Generic graph analyses over adjacency lists: reverse post-order,
-//! dominators (Cooper, Harvey and Kennedy), post-dominators, dominance
-//! frontiers, back edges and reducibility.
+//! dominators (Lengauer and Tarjan), dominance frontiers, innermost loops,
+//! back edges and reducibility.
 
 /// Sentinel for "no node".
 pub const NONE: usize = usize::MAX;
@@ -50,96 +50,106 @@ pub fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
 }
 
 /// Immediate dominators; `idom[entry] == entry`, unreachable nodes `NONE`.
+///
+/// Lengauer and Tarjan, "A Fast Algorithm for Finding Dominators in a
+/// Flowgraph" (1979), with their simple linking: O(m log n) time for n nodes
+/// and m edges. Nodes are handled by their number in a depth-first walk.
 pub fn dominators(succs: &[Vec<usize>], entry: usize) -> Vec<usize> {
-    let rpo = reverse_post_order(succs, entry);
+    let mut number = vec![NONE; succs.len()];
+    let (mut nodes, mut parent) = (vec![entry], vec![0]);
+    number[entry] = 0;
+    let mut stack = vec![(entry, 0)];
+    while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+        if let Some(&s) = succs[node].get(*next) {
+            *next += 1;
+            if number[s] == NONE {
+                number[s] = nodes.len();
+                nodes.push(s);
+                parent.push(number[node]);
+                stack.push((s, 0));
+            }
+        } else {
+            stack.pop();
+        }
+    }
+
+    let count = nodes.len();
     let preds = predecessors(succs);
-    idoms_from(&rpo, &preds, succs.len())
+    let mut forest = Forest {
+        ancestor: vec![NONE; count],
+        best: (0..count).collect(),
+        semi: (0..count).collect(),
+        path: Vec::new(),
+    };
+    let mut idom = vec![0; count];
+    // Nodes by semidominator, until their immediate dominator can be found.
+    let mut pending: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for w in (1..count).rev() {
+        for &p in &preds[nodes[w]] {
+            if number[p] != NONE {
+                let u = forest.eval(number[p]);
+                forest.semi[w] = forest.semi[w].min(forest.semi[u]);
+            }
+        }
+        pending[forest.semi[w]].push(w);
+        forest.ancestor[w] = parent[w];
+        for v in std::mem::take(&mut pending[parent[w]]) {
+            let u = forest.eval(v);
+            // If `u` is another node, `v` has the same immediate dominator
+            // as `u`, which is filled in below.
+            idom[v] = if forest.semi[u] < forest.semi[v] {
+                u
+            } else {
+                parent[w]
+            };
+        }
+    }
+    for w in 1..count {
+        if idom[w] != forest.semi[w] {
+            idom[w] = idom[idom[w]];
+        }
+    }
+
+    let mut result = vec![NONE; succs.len()];
+    for (w, &node) in nodes.iter().enumerate() {
+        result[node] = nodes[idom[w]];
+    }
+    result
 }
 
-fn idoms_from(rpo: &[usize], preds: &[Vec<usize>], n: usize) -> Vec<usize> {
-    let mut order = vec![NONE; n];
-    for (i, &b) in rpo.iter().enumerate() {
-        order[b] = i;
-    }
-    let mut idom = vec![NONE; n];
-    let Some(&entry) = rpo.first() else {
-        return idom;
-    };
-    idom[entry] = entry;
-    let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
-        while a != b {
-            while order[a] > order[b] {
-                a = idom[a];
-            }
-            while order[b] > order[a] {
-                b = idom[b];
-            }
-        }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &rpo[1..] {
-            let mut new = NONE;
-            for &p in &preds[b] {
-                if order[p] == NONE || idom[p] == NONE {
-                    continue;
-                }
-                new = if new == NONE {
-                    p
-                } else {
-                    intersect(&idom, p, new)
-                };
-            }
-            if new != NONE && idom[b] != new {
-                idom[b] = new;
-                changed = true;
-            }
-        }
-    }
-    idom
+/// The part of the depth-first tree that [`dominators`] has linked so far.
+struct Forest {
+    /// The parent, or a higher ancestor after compression. `NONE` at a root.
+    ancestor: Vec<usize>,
+    /// The node with the lowest semidominator from this node up to, but not
+    /// including, `ancestor`.
+    best: Vec<usize>,
+    semi: Vec<usize>,
+    /// Scratch space.
+    path: Vec<usize>,
 }
 
-/// Immediate post-dominators. Every node without successors (and, to keep
-/// infinite loops well defined, every node that cannot reach one) is joined
-/// to a virtual exit, returned as index `succs.len()`; `ipdom[node]` is that
-/// index when the node is only post-dominated by the exit.
-pub fn post_dominators(succs: &[Vec<usize>], entry: usize) -> Vec<usize> {
-    let n = succs.len();
-    let exit = n;
-    // Reverse graph with the virtual exit as entry.
-    let mut rsuccs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-    for (b, ss) in succs.iter().enumerate() {
-        if ss.is_empty() {
-            rsuccs[exit].push(b);
+impl Forest {
+    /// The node with the lowest semidominator from `v` up to, but not
+    /// including, the root. A root gives itself. Compresses the path.
+    fn eval(&mut self, v: usize) -> usize {
+        if self.ancestor[v] == NONE {
+            return v;
         }
-        for &s in ss {
-            rsuccs[s].push(b);
+        let mut node = v;
+        while self.ancestor[self.ancestor[node]] != NONE {
+            self.path.push(node);
+            node = self.ancestor[node];
         }
-    }
-    // Nodes that cannot reach an exit (infinite loops): connect the loop
-    // nodes reachable from entry to the exit so every node has a post
-    // dominator.
-    let reach = reverse_post_order(&rsuccs, exit);
-    let mut reaches = vec![false; n + 1];
-    for &b in &reach {
-        reaches[b] = true;
-    }
-    let forward = reverse_post_order(succs, entry);
-    for &b in forward.iter().rev() {
-        if !reaches[b] {
-            rsuccs[exit].push(b);
-            for &r in &reverse_post_order(&rsuccs, b) {
-                reaches[r] = true;
+        while let Some(node) = self.path.pop() {
+            let above = self.ancestor[node];
+            if self.semi[self.best[above]] < self.semi[self.best[node]] {
+                self.best[node] = self.best[above];
             }
+            self.ancestor[node] = self.ancestor[above];
         }
+        self.best[v]
     }
-    let rpo = reverse_post_order(&rsuccs, exit);
-    let rpreds = predecessors(&rsuccs);
-    let mut ipdom = idoms_from(&rpo, &rpreds, n + 1);
-    ipdom.truncate(n);
-    ipdom
 }
 
 /// Answers dominance queries in O(1), after numbering the tree in O(n).
@@ -212,9 +222,11 @@ pub fn dominance_frontiers(succs: &[Vec<usize>], idom: &[usize]) -> Vec<Vec<usiz
         for p in reachable_preds {
             let mut runner = p;
             while runner != idom[b] {
-                if !df[runner].contains(&b) {
-                    df[runner].push(b);
+                // The rest of this path already has `b` too.
+                if df[runner].last() == Some(&b) {
+                    break;
                 }
+                df[runner].push(b);
                 if idom[runner] == runner {
                     break;
                 }
@@ -289,6 +301,172 @@ pub fn irreducible_edge(succs: &[Vec<usize>], entry: usize) -> Option<(usize, us
 mod tests {
     use super::*;
 
+    /// The iterative algorithm that `dominators` used before.
+    fn idoms_from(rpo: &[usize], preds: &[Vec<usize>], n: usize) -> Vec<usize> {
+        let mut order = vec![NONE; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let mut idom = vec![NONE; n];
+        let Some(&entry) = rpo.first() else {
+            return idom;
+        };
+        idom[entry] = entry;
+        let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+            while a != b {
+                while order[a] > order[b] {
+                    a = idom[a];
+                }
+                while order[b] > order[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rpo[1..] {
+                let mut new = NONE;
+                for &p in &preds[b] {
+                    if order[p] == NONE || idom[p] == NONE {
+                        continue;
+                    }
+                    new = if new == NONE {
+                        p
+                    } else {
+                        intersect(&idom, p, new)
+                    };
+                }
+                if new != NONE && idom[b] != new {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        idom
+    }
+
+    fn iterative_dominators(succs: &[Vec<usize>], entry: usize) -> Vec<usize> {
+        let rpo = reverse_post_order(succs, entry);
+        idoms_from(&rpo, &predecessors(succs), succs.len())
+    }
+
+    /// `dominance_frontiers` as it was before.
+    fn searching_frontiers(succs: &[Vec<usize>], idom: &[usize]) -> Vec<Vec<usize>> {
+        let preds = predecessors(succs);
+        let mut df = vec![Vec::new(); succs.len()];
+        for b in 0..succs.len() {
+            if idom[b] == NONE {
+                continue;
+            }
+            let reachable_preds: Vec<usize> = preds[b]
+                .iter()
+                .copied()
+                .filter(|&p| idom[p] != NONE)
+                .collect();
+            if reachable_preds.len() < 2 {
+                continue;
+            }
+            for p in reachable_preds {
+                let mut runner = p;
+                while runner != idom[b] {
+                    if !df[runner].contains(&b) {
+                        df[runner].push(b);
+                    }
+                    if idom[runner] == runner {
+                        break;
+                    }
+                    runner = idom[runner];
+                }
+            }
+        }
+        df
+    }
+
+    /// Frontiers from their definition: `b` is in the frontier of `a` if `a`
+    /// dominates a predecessor of `b`, but doesn't strictly dominate `b`.
+    /// `dominance_frontiers` leaves out blocks with fewer than two reachable
+    /// predecessors, and never puts the entry in its own frontier.
+    fn require_frontiers(succs: &[Vec<usize>], entry: usize) {
+        let idom = dominators(succs, entry);
+        let dominance = Dominance::new(&idom, entry);
+        let preds = predecessors(succs);
+        let frontiers = dominance_frontiers(succs, &idom);
+        assert_eq!(frontiers, searching_frontiers(succs, &idom), "{succs:?}");
+        for (a, frontier) in frontiers.iter().enumerate() {
+            let expected: Vec<usize> = (0..succs.len())
+                .filter(|&b| {
+                    let reachable = preds[b].iter().filter(|&&p| idom[p] != NONE);
+                    !(a == entry && b == entry)
+                        && reachable.clone().count() >= 2
+                        && reachable.clone().any(|&p| dominance.dominates(a, p))
+                        && (a == b || !dominance.dominates(a, b))
+                })
+                .collect();
+            assert_eq!(
+                *frontier, expected,
+                "frontier of {a} from {entry} in {succs:?}"
+            );
+        }
+    }
+
+    /// Any graph: cycles, irreducible regions, self-loops, repeated edges and
+    /// unreachable nodes.
+    fn random_graph(state: &mut u64, nodes: usize) -> Vec<Vec<usize>> {
+        let mut random = |limit: usize| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 16) as usize % limit
+        };
+        (0..nodes)
+            .map(|_| (0..random(4)).map(|_| random(nodes)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn dominators_match_both_other_algorithms_on_any_graph() {
+        let mut state = 0x2545_f491_4f6c_dd1d;
+        for round in 0..20_000 {
+            let nodes = 1 + round % 14;
+            let graph = random_graph(&mut state, nodes);
+            let reversed = reversed_with_exit(&graph);
+            for (g, entry) in [(&graph, round % nodes), (&reversed, nodes)] {
+                let idom = dominators(g, entry);
+                assert_eq!(idom, set_idoms(g, entry), "{g:?} from {entry}");
+                assert_eq!(idom, iterative_dominators(g, entry), "{g:?} from {entry}");
+            }
+            require_frontiers(&graph, round % nodes);
+        }
+        for round in 0..300 {
+            let nodes = 50 + round * 2;
+            let graph = random_graph(&mut state, nodes);
+            let idom = dominators(&graph, round);
+            assert_eq!(idom, iterative_dominators(&graph, round), "{graph:?}");
+        }
+    }
+
+    /// `depth` loops, each inside the last: headers, then latches.
+    fn loop_nest(depth: usize) -> Vec<Vec<usize>> {
+        let headers = (0..depth).map(|i| vec![i + 1]);
+        let latches = (0..depth).map(|i| vec![depth - 1 - i, depth + i + 1]);
+        headers.chain(latches).chain([vec![]]).collect()
+    }
+
+    #[test]
+    fn dominators_handle_very_deep_loop_nests() {
+        let graph = loop_nest(500);
+        assert_eq!(dominators(&graph, 0), iterative_dominators(&graph, 0));
+        // This is a chain, so each node's immediate dominator is the one
+        // before it. The old algorithm would take billions of steps here.
+        let graph = loop_nest(100_000);
+        let expected: Vec<usize> = (0..graph.len())
+            .map(|i: usize| i.saturating_sub(1))
+            .collect();
+        assert_eq!(dominators(&graph, 0), expected);
+    }
+
     #[test]
     fn dominance_matches_the_immediate_dominator_chains() {
         // A nested loop with an early exit, plus unreachable node 7.
@@ -326,8 +504,6 @@ mod tests {
         let g = vec![vec![1, 2], vec![3], vec![3], vec![]];
         let idom = dominators(&g, 0);
         assert_eq!(idom, vec![0, 0, 0, 0]);
-        let ipdom = post_dominators(&g, 0);
-        assert_eq!(ipdom, vec![3, 3, 3, 4]);
         let df = dominance_frontiers(&g, &idom);
         assert_eq!(df[1], vec![3]);
         assert_eq!(df[2], vec![3]);
@@ -401,9 +577,8 @@ mod tests {
             .collect()
     }
 
-    /// The reversed graph with a virtual exit (index `n`) joined from every
-    /// node without successors, as [`post_dominators`] sees it when every
-    /// node reaches an exit.
+    /// The reversed graph, entered through a new node that leads to every
+    /// node without successors.
     fn reversed_with_exit(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
         let n = succs.len();
         let mut r = vec![Vec::new(); n + 1];
@@ -419,22 +594,13 @@ mod tests {
     }
 
     fn require_set_dominance(succs: &[Vec<usize>], entry: usize, what: &str) {
-        assert_eq!(
-            dominators(succs, entry),
-            set_idoms(succs, entry),
-            "{what}: dominators"
-        );
-        let n = succs.len();
-        let mut ipdom = set_idoms(&reversed_with_exit(succs), n);
-        ipdom.truncate(n);
-        assert_eq!(
-            post_dominators(succs, entry),
-            ipdom,
-            "{what}: post-dominators"
-        );
+        let reversed = reversed_with_exit(succs);
+        for (g, entry) in [(succs, entry), (&reversed[..], succs.len())] {
+            assert_eq!(dominators(g, entry), set_idoms(g, entry), "{what}: {g:?}");
+        }
     }
 
-    /// The dominator and post-dominator trees agree with the set-based
+    /// The dominator trees of each graph and its reverse agree with the set-based
     /// definition on the shapes where a set intersection comes out empty
     /// and on random DAGs with permuted block ids and a nonzero entry.
     #[test]
@@ -500,13 +666,5 @@ mod tests {
             }
             require_set_dominance(&succs, ids[0], &format!("deterministic DAG {trial}"));
         }
-    }
-
-    #[test]
-    fn infinite_loop_post_dominators() {
-        // 0 -> 1 -> 1 (no exit)
-        let g = vec![vec![1], vec![1]];
-        let ipdom = post_dominators(&g, 0);
-        assert_eq!(ipdom[0], 1);
     }
 }
