@@ -37,7 +37,7 @@ fn run_steps(
                 let id = submissions.len();
                 let mut executed = 0;
                 // Drops what earlier steps published.
-                memory.take_published();
+                memory.clear_published();
                 let result = synthetic::execute(
                     &fixture.payloads[payload].bytes,
                     &fixture.payloads,
