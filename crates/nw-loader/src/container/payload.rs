@@ -44,18 +44,24 @@ impl Payloads<'_> {
     }
 }
 
+/// O(log U) containment in a sorted union of merged (disjoint, nonadjacent) ranges.
+/// Empty ranges are contained and prove no byte.
+pub(super) fn covers<T: Ord>(union: &[Range<T>], range: &Range<T>) -> bool {
+    if range.is_empty() {
+        return true;
+    }
+    let i = union.partition_point(|r| r.end <= range.start);
+    union
+        .get(i)
+        .is_some_and(|r| r.start <= range.start && range.end <= r.end)
+}
+
 impl SourceMap<'_> {
     pub(super) fn span_count(&self) -> usize {
         self.spans.len()
     }
     pub(super) fn covers(&self, range: Range<usize>) -> bool {
-        if range.is_empty() {
-            return true;
-        }
-        let i = self.coverage.partition_point(|r| r.end <= range.start);
-        self.coverage
-            .get(i)
-            .is_some_and(|r| r.start <= range.start && r.end >= range.end)
+        covers(&self.coverage, &range)
     }
     pub(super) fn read_exact(&self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
         let end = offset

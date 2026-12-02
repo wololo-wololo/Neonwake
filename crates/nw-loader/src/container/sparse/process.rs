@@ -81,11 +81,10 @@ pub(super) fn plan<'a>(
             add(&mut cost.mapped_view_bytes, mapped, limits.mapped_views)?;
             add(&mut cost.initialized_bytes, initialized, limits.logical)?;
             add(&mut cost.zero_bytes, size - initialized, limits.logical)?;
-            add(
-                &mut cost.copy_chunks,
-                initialized.div_ceil(COPY_CHUNK),
-                usize::MAX,
-            )?;
+            cost.copy_chunks = cost
+                .copy_chunks
+                .checked_add(initialized.div_ceil(COPY_CHUNK))
+                .ok_or(Error::Overflow)?;
         }
         layouts.push(layout);
     }

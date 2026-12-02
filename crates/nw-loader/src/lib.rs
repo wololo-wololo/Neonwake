@@ -120,6 +120,29 @@ fn file_range(bytes: &[u8], offset: u64, size: u64) -> Result<Range<usize>, Erro
     Ok(offset as usize..end as usize)
 }
 
+/// LOAD alignment shared by the dense and sparse loaders: a power-of-two
+/// alignment that `bias` preserves, with `address` congruent to `offset` modulo
+/// it and modulo `page`. `address` may be biased or not, because every caller's
+/// `bias` is a multiple of `page` and, when checked, of `alignment`. Callers keep
+/// their own permission sets, check order and error variants.
+pub(crate) fn load_aligned(
+    offset: u64,
+    address: u64,
+    alignment: u64,
+    bias: u64,
+    page: u64,
+) -> bool {
+    (alignment <= 1
+        || (alignment.is_power_of_two()
+            && bias.is_multiple_of(alignment)
+            && address % alignment == offset % alignment))
+        && address % page == offset % page
+}
+/// Biased LOAD extent above the null page and below the 47-bit user limit.
+pub(crate) fn in_user_space(start: u64, end: u64, page: u64) -> bool {
+    start >= page && end <= USER_END
+}
+
 /// One validated, nonempty PT_LOAD. Execute is declared metadata only.
 #[derive(Clone, Debug)]
 pub struct Segment {
@@ -275,16 +298,11 @@ impl<'a> Image<'a> {
                 return Err(Error::InvalidSegment);
             }
             let file = file_range(bytes, offset, file_bytes)?;
-            if (alignment > 1
-                && (!alignment.is_power_of_two()
-                    || !bias.is_multiple_of(alignment)
-                    || address % alignment != offset % alignment))
-                || address % PAGE_BYTES != offset % PAGE_BYTES
-            {
+            if !load_aligned(offset, address, alignment, bias, PAGE_BYTES) {
                 return Err(Error::InvalidAlignment);
             }
             let end = address.checked_add(memory_bytes).ok_or(Error::Overflow)?;
-            if address < PAGE_BYTES || end > USER_END {
+            if !in_user_space(address, end, PAGE_BYTES) {
                 return Err(Error::InvalidSegment);
             }
             // Ascending order and disjoint extents permit a single-pass check.

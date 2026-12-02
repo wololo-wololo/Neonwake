@@ -69,7 +69,11 @@ impl Budget {
         })
     }
 }
-pub(super) fn charge(used: &mut usize, amount: usize, limit: usize) -> Result<(), Error> {
+pub(in crate::container) fn charge(
+    used: &mut usize,
+    amount: usize,
+    limit: usize,
+) -> Result<(), Error> {
     let total = used.checked_add(amount).ok_or(Error::Limit)?;
     if total > limit {
         return Err(Error::Limit);

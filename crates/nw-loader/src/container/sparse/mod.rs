@@ -2,7 +2,7 @@
 //! Sources stay borrowed and immutable. No file/VA holes are allocated, and no
 //! executable host pointer or conversion to the authored fixture loader exists.
 use super::{Container, ProgramPayloads, dynamic};
-use dynamic::budget::{Budget, Reservation};
+use dynamic::budget::{self, Budget, Reservation};
 use nw_memory::{Backend, ByteRange};
 use std::{fmt, ops::Range};
 
@@ -233,11 +233,9 @@ redacted!(
     SparseProcessPlan<'_>
 );
 
+/// Process caps reuse the inspector's checked charge. Each amount is a slice
+/// length, header count or sub-2^47 extent and each total stays within its cap,
+/// so its overflow case is unreachable and both outcomes are `Limit`.
 fn add(value: &mut usize, amount: usize, limit: usize) -> Result<(), Error> {
-    let total = value.checked_add(amount).ok_or(Error::Overflow)?;
-    if total > limit {
-        return Err(Error::Limit);
-    }
-    *value = total;
-    Ok(())
+    budget::charge(value, amount, limit).map_err(|_| Error::Limit)
 }

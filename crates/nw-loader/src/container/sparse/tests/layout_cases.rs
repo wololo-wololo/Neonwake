@@ -50,8 +50,9 @@ fn load_alignment_flags_overflow_order_and_empty_ownership() {
             Error::Layout
         );
     }
-    for change in 0..7 {
+    for change in 0..9 {
         let mut p = basic();
+        let mut bias = 0;
         match change {
             0 => p[2].align = 3,
             1 => p[2].align = 0x20000,
@@ -59,9 +60,23 @@ fn load_alignment_flags_overflow_order_and_empty_ownership() {
             3 => p[2].mem = 12,
             4 => p[2].va = 0x8000,
             5 => p[2].va = u64::MAX - 0x3fff,
+            6 => {
+                // Congruent, but not a power of two.
+                p[2].align = 0xc000;
+                p[2].va = 0x14000;
+            }
+            7 => {
+                // Congruent, but the page-aligned bias breaks the alignment.
+                p[2].align = 0x8000;
+                bias = 0x4000;
+            }
             _ => p[0].va = 0,
         }
-        assert!(layout(&input(&p, Role::Main, 0x8000), Role::Main, 0).is_err());
+        assert_eq!(
+            layout(&input(&p, Role::Main, 0x8000), Role::Main, bias).unwrap_err(),
+            Error::Layout,
+            "{change}"
+        );
     }
     for address in [0, 0x8000, 0xc000, 0x18000] {
         let mut p = basic();
@@ -230,6 +245,14 @@ fn tls_relro_notes_sections_and_phdr_are_declarations_not_owners() {
         layout(&input(&p, Role::Main, 0x8000), Role::Main, 0).unwrap_err(),
         Error::Descriptor
     );
+    // Ending inside the page union does not admit a start in its hole.
+    p[4].va = 0x14000;
+    p[4].mem = 0x5000;
+    assert_eq!(
+        layout(&input(&p, Role::Main, 0x8000), Role::Main, 0).unwrap_err(),
+        Error::Descriptor
+    );
+    p[4].va = 0x18000;
     p[4].mem = 0x4000;
     // An unconsumed NOTE keeps its unavailable source as an explicit fact.
     p[5].file = 0xc000;
