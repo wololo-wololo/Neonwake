@@ -35,6 +35,9 @@ pub struct Submission {
     pub queue: u32,
     pub required: u32,
     pub executed: u32,
+    /// Each backing this submission published to, with its generation after
+    /// the submission, in backing order.
+    pub generations: Vec<(usize, u64)>,
 }
 
 #[derive(Debug)]
@@ -137,8 +140,11 @@ impl Report {
         let public = self.origin == Some(Origin::Synthetic);
         let number = |value: usize| value.to_string();
         let submissions = list(self.submissions.iter().enumerate(), |(id, submission)| {
+            let generations = list(&submission.generations, |(backing, generation)| {
+                format!(r#"{{"backing":{backing},"generation":{generation}}}"#)
+            });
             format!(
-                r#"{{"id":{id},"queue":{},"required_work":{},"executed_work":{}}}"#,
+                r#"{{"id":{id},"queue":{},"required_work":{},"executed_work":{},"generations":{generations}}}"#,
                 submission.queue, submission.required, submission.executed
             )
         });
@@ -173,7 +179,7 @@ impl Report {
         let capabilities =
             |set: &BTreeSet<Capability>| list(set, |capability| quote(capability.name()));
         let fields = [
-            ("report_version", "1".to_owned()),
+            ("report_version", "2".to_owned()),
             ("fixture_version", FORMAT_VERSION.to_owned()),
             ("strict", "true".to_owned()),
             ("verdict", quote(self.verdict.name())),

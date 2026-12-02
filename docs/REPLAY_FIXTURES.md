@@ -73,6 +73,10 @@ The JSON report on standard output contains:
 - the commit, whether build inputs were modified, and the toolchain;
 - the executor, GPU, cache state and ray-tracing path counts;
 - required and executed work per submission, and final backing generations;
+- for each submission, the backings it published to and their generations after it,
+  including a submission that failed partway (added in report version 2). This is
+  included for every origin. It shows backing numbers, though comparisons of a capture
+  do not, so it reveals which backings each submission wrote;
 - output comparisons, showing at most 32 bytes each;
 - up to 16 diagnostics, plus a count of any others.
 
