@@ -106,7 +106,7 @@ pub enum Error {
     LdsSize(u32),
     /// A workgroup barrier (`value`) that an invocation could skip by leaving
     /// first: through a return or unreachable block it does not dominate, or
-    /// through the loop bound of a loop that runs before it. Vulkan leaves a
+    /// through a loop bound on any path bypassing it. Vulkan leaves a
     /// barrier that not every invocation reaches undefined (a hang or device
     /// loss), while the guest releases it once the other waves have ended.
     SkippableBarrier {
@@ -190,9 +190,10 @@ impl Module {
 /// module with workgroups of `local_size` and `lds_bytes` of LDS (the
 /// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
-/// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer, scalar or LDS access dword, lane read, loop
-/// header and return.
+/// Emission is O(v + b) time and memory for v values and b blocks, plus a
+/// constant number of instructions per buffer, scalar or LDS access dword, lane read,
+/// loop header and return. Verification includes dominator analysis; barrier
+/// validation adds O(e log b + k*x) time for e edges, k barriers and x exit sites.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -207,6 +208,32 @@ pub fn emit_compute(
     }
     // The emitter assumes well-formed SSA and operand types, so a function
     // built or edited outside the translator is checked before lowering.
+    // Check supported operand shapes first: the SSA type verifier assumes
+    // the required operands exist when it inspects them.
+    for (index, data) in function.values.iter().enumerate() {
+        if data.block.is_none() {
+            continue;
+        }
+        let args = data
+            .args
+            .iter()
+            .map(|a| {
+                function
+                    .values
+                    .get(a.index())
+                    .map(|value| value.ty)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("value {index} has an out-of-range operand"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !types_supported(data.op, data.ty, &args) {
+            return Err(Error::Unsupported {
+                value: index as u32,
+                op: data.op.name(),
+            });
+        }
+    }
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     check_barriers(function)?;
     if !matches!(function.wave_size, 32 | 64) {
@@ -1262,19 +1289,11 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[bit]);
             }
             Op::ReadLane | Op::Shuffle => {
-                let (opcode, capability) = if data.op == Op::ReadLane {
-                    (
-                        op::GROUP_NON_UNIFORM_BROADCAST,
-                        capability::GROUP_NON_UNIFORM_BALLOT,
-                    )
-                } else {
-                    (
-                        op::GROUP_NON_UNIFORM_SHUFFLE,
-                        capability::GROUP_NON_UNIFORM_SHUFFLE,
-                    )
-                };
-                self.capabilities.insert(capability);
-                self.interface.shuffle |= data.op == Op::Shuffle;
+                // The checked lane is a runtime value. Broadcast would need
+                // subgroupBroadcastDynamicId, which the runner does not enable.
+                self.capabilities
+                    .insert(capability::GROUP_NON_UNIFORM_SHUFFLE);
+                self.interface.shuffle = true;
                 // `mask_bit` reads bit `lane & 31` of a word, so a lane at or
                 // past the wave would alias a launched one: check it first,
                 // as the interpreter stops there too.
@@ -1289,7 +1308,12 @@ impl<'f> Emitter<'f> {
                 let zero = self.u32(0)?;
                 let lane = self.select(Type::U32, in_wave, args[1], zero)?;
                 let scope = self.u32(words::SCOPE_SUBGROUP)?;
-                self.emit_to(opcode, type_id, id, &[scope, args[0], lane]);
+                self.emit_to(
+                    op::GROUP_NON_UNIFORM_SHUFFLE,
+                    type_id,
+                    id,
+                    &[scope, args[0], lane],
+                );
             }
             Op::UserData(i) if t == Type::U32 => {
                 let word = self.interface.user_data_word(i);
@@ -1820,8 +1844,10 @@ impl<'f> Emitter<'f> {
 
 /// Fails with [`Error::SkippableBarrier`] unless every invocation reaches each
 /// workgroup barrier: its block must dominate every exit an invocation can
-/// reach (a guest return, an unreachable block), and no loop may reach it,
-/// since a loop's iteration bound is an exit of its own. O(v + b + e) for v values, b blocks and e edges.
+/// reach (a guest return, an unreachable block, or a loop header's injected
+/// iteration-limit return), and no loop may reach it. O(v + e log b + k*x)
+/// time and O(v + b + e) memory for v values, b blocks, e edges, k barriers
+/// and x exit sites (including loop headers).
 fn check_barriers(f: &Function) -> Result<(), Error> {
     let barriers: Vec<(usize, Value)> = f
         .order
@@ -1857,10 +1883,11 @@ fn check_barriers(f: &Function) -> Result<(), Error> {
         .order
         .iter()
         .filter(|&&b| {
-            matches!(
-                f.block(b).term,
-                Terminator::Return | Terminator::Unreachable
-            )
+            matches!(f.block(b).merge, Merge::Loop { .. })
+                || matches!(
+                    f.block(b).term,
+                    Terminator::Return | Terminator::Unreachable
+                )
         })
         .map(|b| b.index())
         .filter(|&b| reachable[b])
@@ -1919,15 +1946,15 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         | Op::IMul
         | Op::UDiv
         | Op::UMod
-        | Op::INeg
         | Op::SMin
         | Op::SMax
         | Op::UMin
         | Op::UMax
         | Op::UMulHi
-        | Op::SMulHi
-        | Op::BitReverse => scalar_int(t) && all_t(a),
-        Op::And | Op::Or | Op::Xor | Op::Not => (scalar_int(t) || t.is_bool()) && all_t(a),
+        | Op::SMulHi => a.len() == 2 && scalar_int(t) && all_t(a),
+        Op::INeg | Op::BitReverse => a.len() == 1 && scalar_int(t) && all_t(a),
+        Op::And | Op::Or | Op::Xor => a.len() == 2 && (scalar_int(t) || t.is_bool()) && all_t(a),
+        Op::Not => a.len() == 1 && (scalar_int(t) || t.is_bool()) && all_t(a),
         Op::Shl | Op::LShr | Op::AShr => {
             matches!(a, [x, amount] if *x == t && scalar_int(*amount)) && scalar_int(t)
         }
@@ -1957,6 +1984,7 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::BitFieldUExtract | Op::BitFieldSExtract => t == Type::U32 && a == [Type::U32; 3],
         Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
+        Op::LaneId => t == Type::U32 && a.is_empty(),
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],

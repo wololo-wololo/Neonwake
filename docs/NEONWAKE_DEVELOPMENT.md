@@ -99,9 +99,16 @@ any layer overrides before acceptance runs.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | The probes passed, and every check on every supported device returned the exact bytes with no validation warnings or errors, including during teardown |
-| 1 | A check failed, or a probe failed as described above, on a supported device, even if the run stopped early |
-| 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device is supported |
+| 0 | The probes passed, and every check on every tested device returned the exact bytes with no validation warnings or errors, including during teardown |
+| 1 | A check failed, or a probe failed as described above, on a tested device, even if the run stopped early |
+| 3 | Untested: there were no such failures, but validation was not proven, setup failed, the device list changed or no device was tested |
+
+A device is tested if it meets the base profile. For `vulkan-present`, it must also
+support `VK_EXT_swapchain_maintenance1` with its feature enabled. That capability is
+checked before any object is created, so a device without it is reported as `untested`
+with `UnsupportedPresentation`, unless validation reported a message. It is never a
+pass. On a hybrid laptop, for example, the integrated GPU may lack it while the
+discrete GPU presents.
 
 **Failure paths.** After proving that validation is on, the GPU tests make the first
 memory allocation, the submission or the fence wait of the copy check fail with an

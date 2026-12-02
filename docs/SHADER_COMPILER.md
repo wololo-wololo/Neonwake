@@ -136,7 +136,11 @@ the guest layout set a status bit, as does a lane read from a lane the host didn
 launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
-whole wave.
+whole wave. Lane reads use subgroup shuffles, including when a guest register
+selects the lane, and declare the shuffle capability. This avoids requiring
+`subgroupBroadcastDynamicId`, which the runner does not enable. The checked
+lane-id builtin is always a scalar u32; other result types are rejected before
+creating a module.
 
 **Undefined results and loops.** A lane that computes a division by zero (the
 divisor is replaced by one), a shift by at least the width or a bit field past 32
@@ -213,10 +217,13 @@ it and its later reads must. The runner rejects allocations above the device's
 - Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
   interpreter instead releases a barrier when the other waves have ended. So
   `emit_compute` lowers a barrier only if every invocation reaches it: its block
-  must dominate every reachable exit (a guest return or an unreachable block), and
+  must dominate every reachable exit (a guest return, an unreachable block, or
+  a loop header's injected iteration-limit return), and
   no loop may run before it or around it, since the `LOOP_LIMIT` bound returns.
   Anything else fails with `Error::SkippableBarrier` rather than risking a hang or
-  device loss. This rejects valid guest programs with loops before a barrier.
+  device loss. This also rejects a barrier in one branch when another branch
+  loops forever and eventually returns at the loop limit. This rejects valid
+  guest programs with loops before a barrier.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between
@@ -229,9 +236,11 @@ it and its later reads must. The runner rejects allocations above the device's
   copies buffers from host vectors. Binding canonical guest memory through the
   scheduler is later work.
 
-**Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
-constant number of instructions per buffer, scalar or LDS dword, lane read, loop
-header and return. A register
+**Cost.** Emission takes O(v + b) time and memory for v values and b blocks, plus a
+constant number of instructions per buffer, scalar or LDS dword, lane read, loop header and
+return. Verification also constructs dominators, and barrier validation costs
+O(e log b + k*x) time for e edges, k barriers and x exit sites, including loop
+headers, with O(v + b + e) memory. A register
 window costs O(w) selects for w registers. In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
 in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
