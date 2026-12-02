@@ -232,7 +232,7 @@ pub(crate) struct ComputePipeline {
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 that only
 /// uses capabilities that every Vulkan device supports, with a compute entry
 /// point `main` whose workgroup is within the minimum limits. Its resources
-/// must be exactly `bindings` (1 or 2) storage buffers at set 0, bindings
+/// must be exactly `bindings` (1 to 4) storage buffers at set 0, bindings
 /// `0..bindings`, and push constants of at most `push` bytes, a multiple of 4
 /// no larger than 128, or none if `push` is 0.
 ///
@@ -255,8 +255,8 @@ pub(crate) unsafe fn compute_pipeline(
         .collect();
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
-    // bindings. At most two storage buffers with distinct numbers are always
-    // within limits.
+    // bindings. At most four storage buffers with distinct numbers are always
+    // within limits: `maxPerStageDescriptorStorageBuffers` is at least 4.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };

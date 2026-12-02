@@ -1,5 +1,15 @@
 # Memory contract (#18)
 
+## NW-03 mapping-table epochs
+
+`snapshot_mappings(limit)` returns a bounded sorted immutable mapping table with
+canonical identities, offsets, permissions and generations. It holds no metadata
+lock across calls. Map/unmap/protect fail Busy until the last snapshot drops;
+shutdown closes admission and returns Busy while a table is still pinned.
+byte access still needs separate leases or publications. Pending map/protection
+edits reject snapshot construction. See [first-access backing](FIRST_ACCESS.md)
+for GPU ownership, table lifetime, limits and acceptance evidence.
+
 ## NW-21 publication extension
 
 `try_lease_read` acquires shared ownership without waiting. A lease also exposes

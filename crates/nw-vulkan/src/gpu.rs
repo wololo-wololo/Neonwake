@@ -113,7 +113,12 @@ pub enum Object {
     DescriptorPool(vk::DescriptorPool),
     Fence(vk::Fence),
     Image(vk::Image),
-    Memory(vk::DeviceMemory),
+    Memory {
+        handle: vk::DeviceMemory,
+        // The allocation size, as accounted in `AllocationUsage`.
+        bytes: u64,
+        device_local: bool,
+    },
     Pipeline(vk::Pipeline),
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
@@ -143,7 +148,7 @@ impl Object {
                 Self::DescriptorPool(handle) => device.destroy_descriptor_pool(handle, None),
                 Self::Fence(handle) => device.destroy_fence(handle, None),
                 Self::Image(handle) => device.destroy_image(handle, None),
-                Self::Memory(handle) => device.free_memory(handle, None),
+                Self::Memory { handle, .. } => device.free_memory(handle, None),
                 Self::Pipeline(handle) => device.destroy_pipeline(handle, None),
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
@@ -177,6 +182,13 @@ pub struct Gpu {
     // Safety invariant: the memory properties of the device's physical device.
     memory: vk::PhysicalDeviceMemoryProperties,
     atom_size: u64,
+    usage: crate::residency::AllocationUsage,
+    // `maxMemoryAllocationCount`, checked against this `Gpu`'s own count. The
+    // limit belongs to the physical device, and a driver may count every
+    // logical device in the process against it, so other `Gpu`s' allocations
+    // are not seen here: passing this check does not guarantee that
+    // `vkAllocateMemory` succeeds, and its failure is returned as an error.
+    max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
     // Safety invariant: if true, `in_flight` is true. Set when a submission's
@@ -211,16 +223,16 @@ impl Gpu {
             for object in objects.into_iter().rev() {
                 // SAFETY: no work is pending and these uniquely owned children
                 // are destroyed in reverse construction order before parents.
-                unsafe { object.destroy(&self.device) };
+                unsafe { self.destroy_object(object) };
             }
         }
-        for object in self.objects.drain(..).rev() {
+        while let Some(object) = self.objects.pop() {
             // SAFETY: `Object::destroy` needs a live, unused, unshared child
             // whose dependents are gone. The list invariant, reverse order,
             // `!in_flight` and `&mut self` prove that, and draining prevents
             // reuse. Memory is listed after the resource bound to it, so that
             // resource still exists but is only destroyed, as allowed.
-            unsafe { object.destroy(&self.device) };
+            unsafe { self.destroy_object(object) };
         }
         // SAFETY: `vkDestroyDevice` needs a live device with no children or
         // pending work. All children were just destroyed, `!in_flight` covers
@@ -301,9 +313,8 @@ impl Gpu {
                 .get_physical_device_memory_properties(physical)
         };
         // SAFETY: physical belongs to this live context.
-        let atom_size = unsafe { context.instance.get_physical_device_properties(physical) }
-            .limits
-            .non_coherent_atom_size;
+        let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+        let atom_size = limits.non_coherent_atom_size;
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
@@ -327,6 +338,8 @@ impl Gpu {
             queue,
             memory,
             atom_size,
+            usage: crate::residency::AllocationUsage::default(),
+            max_allocations: limits.max_memory_allocation_count,
             in_flight: false,
             uncertain: false,
             closed: false,
@@ -371,6 +384,20 @@ impl Gpu {
     /// created without a custom allocator, that nothing else owns or destroys
     /// it, and that `self` already owns every object it was created from.
     pub unsafe fn own(&mut self, object: Object) {
+        if let Object::Memory {
+            bytes,
+            device_local,
+            ..
+        } = object
+        {
+            self.usage.allocated_bytes += bytes;
+            self.usage.device_local_bytes += if device_local { bytes } else { 0 };
+            self.usage.allocations += 1;
+            self.usage.peak_allocated_bytes = self
+                .usage
+                .peak_allocated_bytes
+                .max(self.usage.allocated_bytes);
+        }
         // The preconditions are exactly the list's invariant for a new entry.
         self.objects.push(object);
     }
@@ -388,6 +415,9 @@ impl Gpu {
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
+        if self.usage.allocations >= self.max_allocations {
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+        }
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
             .ok_or(Error::NoMemoryType)?;
         let info = vk::MemoryAllocateInfo::default()
@@ -400,7 +430,17 @@ impl Gpu {
         // by the field invariant, and `memory_type` only accepts basic flags.
         let memory = unsafe { self.device.allocate_memory(&info, None) }?;
         // SAFETY: `own` needs a new, unowned child, which `memory` is.
-        unsafe { self.own(Object::Memory(memory)) };
+        let device_local = self.memory.memory_types[kind as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        // SAFETY: new uniquely owned allocation with its exact size/type metadata.
+        unsafe {
+            self.own(Object::Memory {
+                handle: memory,
+                bytes: needs.size,
+                device_local,
+            })
+        };
         Ok(memory)
     }
 
@@ -551,6 +591,7 @@ impl Gpu {
         // SAFETY: `vkUnmapMemory` needs mapped memory. It was mapped above, and
         // `target` is not used again.
         unsafe { self.device.unmap_memory(buffer.memory) };
+        self.usage.uploaded_bytes = self.usage.uploaded_bytes.saturating_add(input.len() as u64);
         Ok(())
     }
 
@@ -694,6 +735,30 @@ impl Gpu {
 }
 
 impl Gpu {
+    pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
+        self.usage
+    }
+    /// Destroys an object that `self` owns and removes it from the allocation
+    /// accounting. Every path that destroys an owned object, including
+    /// `Drop`, must come through here rather than call [`Object::destroy`]
+    /// directly, or `AllocationUsage` keeps counting freed memory.
+    ///
+    /// # Safety
+    /// Same requirements as Object::destroy; object must be owned/accounted here.
+    unsafe fn destroy_object(&mut self, object: Object) {
+        if let Object::Memory {
+            bytes,
+            device_local,
+            ..
+        } = object
+        {
+            self.usage.allocated_bytes -= bytes;
+            self.usage.device_local_bytes -= if device_local { bytes } else { 0 };
+            self.usage.allocations -= 1;
+        }
+        // SAFETY: caller provides the destruction proof for this owned object.
+        unsafe { object.destroy(&self.device) };
+    }
     pub fn retained_objects(&self) -> usize {
         self.batches.values().map(Vec::len).sum()
     }
@@ -728,7 +793,7 @@ impl Gpu {
             for object in objects.into_iter().rev() {
                 // SAFETY: caller proved completion; batch owns each object and
                 // reverse order destroys dependent children first.
-                unsafe { object.destroy(&self.device) };
+                unsafe { self.destroy_object(object) };
             }
         }
     }

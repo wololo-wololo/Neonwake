@@ -7,6 +7,7 @@ mod gpu;
 mod messages;
 #[cfg(windows)]
 mod present;
+pub mod residency;
 pub mod schedule;
 mod schedule_driver;
 

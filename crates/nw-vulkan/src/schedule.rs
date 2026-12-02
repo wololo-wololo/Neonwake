@@ -12,10 +12,19 @@ mod tests;
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Walk outcomes kept for `status`; older ones are forgotten (`StaleToken`).
+pub const MAX_WALK_OUTCOMES: usize = 1024;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    InvalidGuestAddress,
+    GuestPermission,
+    GuestAlignment,
+    TraversalLimit,
+    /// A walk needed more than its 32-entry stack.
+    TraversalDepth,
+    NoHit,
     Memory(nw_memory::Error),
     Vulkan(crate::Error),
     Capacity,
@@ -27,6 +36,18 @@ pub enum Error {
     DeviceLost,
     CompletionUnknown,
     Publication,
+}
+impl Error {
+    /// Whether this is a walk's own result rather than a failure of the run:
+    /// no leaf matched, or the walk reached its step or stack cap. Invalid
+    /// addresses, permissions and alignment stay fatal, because they are
+    /// unbacked guest accesses.
+    fn is_walk_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::NoHit | Self::TraversalLimit | Self::TraversalDepth
+        )
+    }
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -55,6 +76,13 @@ pub struct Binding {
 /// not accepted by this API. Every index names a binding in the same submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    /// Authored first-access consumer; only admitted by submit_first_access.
+    Walk {
+        root: u64,
+        selector: u32,
+        max_steps: u32,
+        output: usize,
+    },
     Fill {
         target: usize,
         value: u32,
@@ -122,6 +150,7 @@ pub(crate) struct Slice {
     pub write: bool,
 }
 pub(crate) struct Plan {
+    pub table: Option<crate::residency::AddressTable>,
     pub inputs: Vec<Vec<u8>>,
     /// Whether each group publishes output, and so needs to be read back.
     pub outputs: Vec<bool>,
@@ -135,11 +164,13 @@ struct Part {
     len: usize,
 }
 struct Ownership {
+    table_lease: Option<nw_memory::MappingSnapshot>,
     publications: Vec<Publication>,
     parts: Vec<Vec<Part>>,
     _leases: Vec<CpuLease>,
 }
 struct Submitted {
+    _table_lease: Option<nw_memory::MappingSnapshot>,
     completions: Vec<Completion>,
     settled: usize,
     parts: Vec<Vec<Part>>,
@@ -161,6 +192,7 @@ impl Ownership {
             }
         }
         Ok(Submitted {
+            _table_lease: self.table_lease,
             completions,
             settled: 0,
             parts: self.parts,
@@ -208,6 +240,7 @@ impl Submitted {
 
 fn accesses(op: Operation) -> Vec<(usize, Access)> {
     match op {
+        Operation::Walk { output, .. } => vec![(output, Access::ComputeReadWrite)],
         Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
         Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
         Operation::Transform { words } => vec![(words, Access::ComputeReadWrite)],
@@ -329,6 +362,7 @@ fn prepare(
             .push((i, lease, offset, version));
     }
     let mut plan = Plan {
+        table: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
         slices: vec![
@@ -344,6 +378,7 @@ fn prepare(
         barriers: Vec::new(),
     };
     let mut ownership = Ownership {
+        table_lease: None,
         publications: Vec::new(),
         parts: Vec::new(),
         _leases: Vec::new(),
@@ -410,6 +445,13 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
     for &op in &plan.operations {
         let slice = |i| plan.slices.get(i).copied().ok_or(Error::Invalid);
         match op {
+            Operation::Walk {
+                max_steps, output, ..
+            } => {
+                if max_steps == 0 || max_steps > 1024 || slice(output)?.len != 8 {
+                    return Err(Error::Invalid);
+                }
+            }
             Operation::Fill { target, .. } => {
                 slice(target)?;
             }
@@ -507,6 +549,11 @@ pub(crate) struct Core<D: Driver> {
     budget: usize,
     closing: bool,
     failure: Option<Error>,
+    // Walks that ended without a leaf, by token value. Their output was
+    // cancelled, not published, and the scheduler stayed usable. At most
+    // MAX_WALK_OUTCOMES; tokens at or below `forgotten` report StaleToken.
+    rejected: BTreeMap<u64, Error>,
+    forgotten: u64,
 }
 impl<D: Driver> Core<D> {
     fn fail(&mut self, error: Error) -> Error {
@@ -545,6 +592,8 @@ impl<D: Driver> Core<D> {
             budget,
             closing: false,
             failure: None,
+            rejected: BTreeMap::new(),
+            forgotten: 0,
         })
     }
     pub fn submit(
@@ -552,6 +601,23 @@ impl<D: Driver> Core<D> {
         bindings: &[Binding],
         operations: &[Operation],
     ) -> Result<Token, Error> {
+        self.submit_with_snapshot(bindings, operations, None)
+    }
+    pub(crate) fn submit_with_snapshot(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+        snapshot: Option<nw_memory::MappingSnapshot>,
+    ) -> Result<Token, Error> {
+        let walks = operations
+            .iter()
+            .filter(|o| matches!(o, Operation::Walk { .. }))
+            .count();
+        if (snapshot.is_some() && (walks != 1 || operations.len() != 1))
+            || (snapshot.is_none() && walks != 0)
+        {
+            return Err(Error::Invalid);
+        }
         if let Some(e) = self.failure {
             return Err(e);
         }
@@ -566,7 +632,14 @@ impl<D: Driver> Core<D> {
             return Err(Error::Capacity);
         }
         let available = self.budget.saturating_sub(self.stats.live_bytes);
-        let (plan, ownership, bytes) = prepare(&self.memory, bindings, operations, available / 3)?;
+        let (mut plan, mut ownership, bytes) =
+            prepare(&self.memory, bindings, operations, available / 3)?;
+        if let Some(snapshot) = snapshot {
+            plan.table = Some(crate::residency::AddressTable::build(
+                &snapshot, &plan, bindings,
+            )?);
+            ownership.table_lease = Some(snapshot);
+        }
         // Upload and device representations plus the CPU snapshot of every
         // group, and a device and CPU readback of each output group. This is
         // logical accounting, not an assertion of measured OS/VRAM residency.
@@ -584,6 +657,11 @@ impl<D: Driver> Core<D> {
                     64 * 64 * 4 + if arguments.is_some() { 40 } else { 0 }
                 }
                 Operation::DispatchIndirect { .. } => 40,
+                Operation::Walk { .. } => {
+                    // Atlas, table words/encoding/device copy, and guard/device/
+                    // CPU readback. Metadata and allocation padding are separate.
+                    bytes + plan.table.as_ref().map_or(0, |t| t.words.len() * 4 * 3) + 60
+                }
                 _ => 0,
             })
             .sum();
@@ -661,25 +739,50 @@ impl<D: Driver> Core<D> {
             if p.value > done {
                 break;
             }
-            let result = self
-                .driver
-                .readback(&mut p.batch)
-                .and_then(|bytes| p.ownership.publish(&bytes));
-            if let Err(e) = result {
-                return Err(self.fail(e));
-            }
+            let result = match self.driver.readback(&mut p.batch) {
+                // A walk that found no leaf, or stopped at a traversal cap, is
+                // the answer to its query, not a broken run: its output is
+                // cancelled unpublished and the scheduler and memory stay usable.
+                Err(e) if e.is_walk_outcome() => p.ownership.cancel().map(|()| Some(e)),
+                result => result
+                    .and_then(|bytes| p.ownership.publish(&bytes))
+                    .map(|()| None),
+            };
+            let rejected = match result {
+                Ok(rejected) => rejected,
+                Err(e) => return Err(self.fail(e)),
+            };
             let p = self.pending.pop_front().ok_or(Error::Invalid)?;
             let retired = self.driver.retire(p.batch);
             self.stats.live_bytes -= p.bytes;
             self.stats.live_batches = self.pending.len();
             retired.map_err(|e| self.fail(e))?;
-            self.stats.published = p.value;
+            match rejected {
+                Some(e) => {
+                    self.rejected.insert(p.value, e);
+                    // Token values only grow, so the oldest outcome goes first:
+                    // O(log k) and bounded memory however many walks miss.
+                    if self.rejected.len() > MAX_WALK_OUTCOMES
+                        && let Some((value, _)) = self.rejected.pop_first()
+                    {
+                        self.forgotten = value;
+                    }
+                }
+                None => self.stats.published = p.value,
+            }
         }
         self.stats.live_batches = self.pending.len();
         Ok(self.stats)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         if token.epoch != self.epoch || token.value == 0 || token.value > self.stats.submitted {
+            return Err(Error::StaleToken);
+        }
+        if let Some(&e) = self.rejected.get(&token.value) {
+            return Err(e);
+        }
+        if token.value <= self.forgotten {
+            // Its outcome may have been evicted; don't claim it was published.
             return Err(Error::StaleToken);
         }
         if token.value <= self.stats.published {
@@ -741,6 +844,21 @@ pub struct Scheduler {
     core: Core<crate::schedule_driver::Vulkan>,
 }
 impl Scheduler {
+    pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
+        self.core.driver.allocation_usage()
+    }
+    /// Conservatively materializes all readable mapped bytes for GPU pointer loads.
+    pub fn submit_first_access(
+        &mut self,
+        required: &[ByteRange],
+        walk: crate::residency::Walk,
+        output: Binding,
+    ) -> Result<Token, Error> {
+        let (snapshot, bindings, operation) =
+            crate::residency::admit(&self.core.memory, required, walk, output)?;
+        self.core
+            .submit_with_snapshot(&bindings, &[operation], Some(snapshot))
+    }
     /// Batched Vulkan objects, excluding the persistent device/pool/timeline.
     pub fn retained_device_objects(&self) -> usize {
         self.core.driver.retained_objects()

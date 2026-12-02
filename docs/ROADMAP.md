@@ -61,6 +61,12 @@ ownership, actual timeline completion, exact publication, deferred retirement an
 Vulkan replay. See the contract for hardware evidence and integration limits;
 synthetic completion does not establish title playability.
 
+NW-03 (#4) adds [bounded first-access backing](FIRST_ACCESS.md): frozen mapping
+epochs, complete readable mapped-byte materialization, checked GPU pointer loads,
+and actual cold BVH/alias/remap/atomic checks. This remains a bounded authored
+consumer; guest command/shader integration and title residency/performance gates
+are explicitly separate.
+
 NW-16 (#17) now has a [checked synthetic ELF64 loader](GUEST_LOADING.md) using the
 canonical memory service, with alias/publication tests, bounded ELF64 relocations
 and named imports between explicit modules in one process image. It establishes

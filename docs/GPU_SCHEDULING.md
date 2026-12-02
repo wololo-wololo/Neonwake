@@ -5,6 +5,11 @@ canonical-memory integration of the existing backend, not a guest command decode
 guest shader compiler or target-title playability claim. The original
 [research plan](ISSUE_22_IMPLEMENTATION_PLAN.md) records the source-backed choices.
 
+NW-03 extends this contract with [first-access backing](FIRST_ACCESS.md): frozen
+mapping-table epochs, full bounded mapped-byte materialization and checked GPU
+pointer traversal. Its hardware evidence, limits and allocation accounting are
+reported separately below that contract; the NW-21 results here remain historical.
+
 ## Interface and ownership
 
 `nw_vulkan::schedule::Scheduler` takes the same `nw_memory::Memory` used by its
