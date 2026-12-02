@@ -589,22 +589,15 @@ pub fn compile_code(
     translate_code(code, address, options).map(|(function, _)| function)
 }
 
-/// [`compile_code`], and the resource plan of the program for its stage,
-/// with no user data.
+/// [`compile_code`], and the program's resource plan
+/// ([`crate::module_cache::plan`]).
 pub fn compile_planned(
     code: &[u32],
     address: u64,
     options: &TranslateOptions,
 ) -> Result<(Function, crate::resources::ShaderResourcePlan), String> {
-    use crate::resources::{ShaderResourcePlan, ShaderStage};
     let (function, program) = translate_code(code, address, options)?;
-    let stage = match options.stage {
-        Stage::Vertex => ShaderStage::Vertex,
-        Stage::Pixel => ShaderStage::Pixel,
-        _ => ShaderStage::Compute,
-    };
-    let plan = ShaderResourcePlan::extract(program, stage, 0, 0, 0, None, options.wave_size)
-        .map_err(|e| format!("plan: {e:?}"))?;
+    let plan = crate::module_cache::plan(program, options).map_err(|e| format!("plan: {e:?}"))?;
     Ok((function, plan))
 }
 

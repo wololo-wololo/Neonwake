@@ -107,6 +107,25 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+**Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
+resource plans) by code address. A module is a pure function of the code bytes,
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+address holds one code `Snapshot` and the variants compiled from it, reused while
+the snapshot is current and the caller's mapping is its own. After a code write,
+an alias write to the backing or a remap, the code is captured again: unchanged
+bytes revalidate every variant without compiling, and changed bytes, or another
+range at the address, evict them all. A failed compilation caches nothing, and
+options whose user data is not in s0 onwards (`module_cache::plan`, which resource
+planning assumes) are rejected. A module holds no descriptor words: buffer bases,
+user data and table words come from the run's control binding, and each V# base
+is checked against the bound one, so new descriptors keep the module and are
+resolved by `memory::materialize` or the resource materialization cache, which
+misses on any changed word. A lookup takes O(k) time for k variants at the address
+while current, else O(n + k) for n code bytes (one capture and comparison), plus a
+compilation on a miss. Entries live until their code changes; the cache is in
+memory only, and a persistent one would also need the compiler version and device
+capabilities in its key.
+
 ## SPIR-V lowering
 
 `spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
