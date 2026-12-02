@@ -199,8 +199,18 @@ and operation-count measurements, not timing or frame-rate claims.
 Source revision and test totals are recorded with the implementation PR. Toolchain:
 Rust 1.98.1, Windows x64, Vulkan SDK/validation 1.4.363.1. GPU tests explicitly enable
 the same core/synchronization validation and negative controls as NW-21. The new
-shader uses only Shader capability and literal LocalSize 1,1,1; glslang 16.7.0 targets
-Vulkan 1.3, independently checked with SPIRV-Tools v2026.4.
+shader uses only Shader capability and literal LocalSize 1,1,1. Like the others, it
+is built with the [development guide](NEONWAKE_DEVELOPMENT.md)'s command, run in
+`crates/nw-vulkan/shaders` with Vulkan SDK 1.4.363.0 (shaderc v2026.4), then
+validated with SPIRV-Tools v2026.4:
+
+```powershell
+glslc --target-env=vulkan1.3 -O -o residency.comp.spv residency.comp
+spirv-val --target-env vulkan1.3 residency.comp.spv
+```
+
+The binary first committed here was built without `-O`; it is rebuilt with it, and
+the same command reproduces the committed binary byte for byte.
 
 Final source revision `bca5b405af80f2e377223a670b2571712049621a` passes:
 
