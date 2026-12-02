@@ -55,6 +55,11 @@ Neither issue is complete: queue semantics, SPIR-V and GPU execution remain.
 Its adoption table also maps later loader, wave, texture and RT candidates to the
 existing issues; these candidates do not change their acceptance gates.
 
+NW-21 (#22) has a [researched scheduling implementation plan](ISSUE_22_IMPLEMENTATION_PLAN.md)
+covering canonical-memory ownership, Vulkan completion, publication and deferred
+retirement, coordinated with the open backend/replay work. It is a plan, not
+implementation or GPU acceptance evidence.
+
 ### M0 - Rust foundation and replay
 
 - [ ] [NW-01 #2](https://github.com/wololo-wololo/Neonwake/issues/2) — Establish the fresh Rust workspace and reproducible baseline
