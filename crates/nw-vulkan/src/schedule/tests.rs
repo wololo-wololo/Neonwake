@@ -182,13 +182,83 @@ fn first_access_capacity_and_unknown_submit_have_no_replay() {
     assert_eq!(m.unmap(b.mapping), Err(nw_memory::Error::Busy));
 }
 
+#[test]
+fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
+    use crate::residency::{Walk, admit};
+    for outcome in [
+        Error::NoHit,
+        Error::TraversalLimit,
+        Error::InvalidGuestAddress,
+        Error::GuestPermission,
+        Error::GuestAlignment,
+    ] {
+        let (m, mut b, alias) = fixture(Backend::Model);
+        b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+        let walk = Walk {
+            root: b.range.start(),
+            selector: 0,
+            max_steps: 1,
+        };
+        let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        let t = c
+            .submit_with_snapshot(&bindings, &[op], Some(snapshot))
+            .unwrap();
+        c.driver.done = 1;
+        c.driver.read_error = Some(outcome);
+        let fatal = !matches!(outcome, Error::NoHit | Error::TraversalLimit);
+        assert_eq!(
+            c.poll().map(|_| ()),
+            if fatal { Err(outcome) } else { Ok(()) }
+        );
+        // Either way the token reports the outcome, nothing was published and
+        // the batch, its leases and its table were released.
+        assert_eq!(c.status(t), Err(outcome));
+        assert_eq!(c.stats.published, 0);
+        assert_eq!(c.driver.retired, 1);
+        assert_eq!(c.stats.live_bytes, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut bytes = [0; 8];
+        if fatal {
+            assert!(matches!(
+                m.try_lease_read(alias),
+                Err(nw_memory::Error::Shutdown)
+            ));
+            continue;
+        }
+        m.read_exact(b.range.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55; 8]);
+        // Memory and the scheduler stay usable: a later walk and a later
+        // ordinary submission both publish.
+        c.driver.read_error = None;
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        let walked = c
+            .submit_with_snapshot(&bindings, &[op], Some(snapshot))
+            .unwrap();
+        c.driver.done = 2;
+        c.poll().unwrap();
+        assert_eq!(c.status(walked), Ok(Status::CpuVisible));
+        let transformed = c
+            .submit(&[b], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        c.driver.done = 3;
+        c.poll().unwrap();
+        assert_eq!(c.status(transformed), Ok(Status::CpuVisible));
+        assert_eq!(c.status(t), Err(outcome));
+        m.read_exact(b.range.start(), &mut bytes).unwrap();
+        assert_ne!(bytes, [0x55; 8]);
+        m.unmap(alias).unwrap();
+        c.finish().unwrap();
+    }
+}
+
 #[derive(Default)]
 struct Fake {
     done: u64,
     retired: usize,
     calls: usize,
     submit_error: Option<bool>,
-    read_error: bool,
+    read_error: Option<Error>,
     finish_error: bool,
     prepare_error: bool,
     query_error: bool,
@@ -241,8 +311,8 @@ impl Driver for Fake {
         Ok(self.done)
     }
     fn readback(&mut self, b: &mut Self::Batch) -> Result<Vec<Vec<u8>>, Error> {
-        if self.read_error {
-            Err(Error::Publication)
+        if let Some(e) = self.read_error {
+            Err(e)
         } else {
             let mut out = b.clone();
             if self.truncate {
@@ -359,7 +429,7 @@ fn publication_and_finalization_errors_cannot_pass() {
         .submit(&[b], &[Operation::Transform { words: 0 }])
         .unwrap();
     c.driver.done = 1;
-    c.driver.read_error = true;
+    c.driver.read_error = Some(Error::Publication);
     assert_eq!(c.poll(), Err(Error::Publication));
     assert_eq!(c.status(token), Err(Error::Publication));
     assert_eq!(c.driver.retired, 1);

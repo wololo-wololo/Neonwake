@@ -33,6 +33,15 @@ pub enum Error {
     CompletionUnknown,
     Publication,
 }
+impl Error {
+    /// Whether this is a walk's own result rather than a failure of the run:
+    /// no leaf matched, or the walk reached its step or stack cap. Invalid
+    /// addresses, permissions and alignment stay fatal, because they are
+    /// unbacked guest accesses.
+    fn is_walk_outcome(self) -> bool {
+        matches!(self, Self::NoHit | Self::TraversalLimit)
+    }
+}
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
         Self::Memory(value)
@@ -533,6 +542,9 @@ pub(crate) struct Core<D: Driver> {
     budget: usize,
     closing: bool,
     failure: Option<Error>,
+    // Walks that ended without a leaf, by token value. Their output was
+    // cancelled, not published, and the scheduler stayed usable.
+    rejected: BTreeMap<u64, Error>,
 }
 impl<D: Driver> Core<D> {
     fn fail(&mut self, error: Error) -> Error {
@@ -571,6 +583,7 @@ impl<D: Driver> Core<D> {
             budget,
             closing: false,
             failure: None,
+            rejected: BTreeMap::new(),
         })
     }
     pub fn submit(
@@ -714,19 +727,30 @@ impl<D: Driver> Core<D> {
             if p.value > done {
                 break;
             }
-            let result = self
-                .driver
-                .readback(&mut p.batch)
-                .and_then(|bytes| p.ownership.publish(&bytes));
-            if let Err(e) = result {
-                return Err(self.fail(e));
-            }
+            let result = match self.driver.readback(&mut p.batch) {
+                // A walk that found no leaf, or stopped at a traversal cap, is
+                // the answer to its query, not a broken run: its output is
+                // cancelled unpublished and the scheduler and memory stay usable.
+                Err(e) if e.is_walk_outcome() => p.ownership.cancel().map(|()| Some(e)),
+                result => result
+                    .and_then(|bytes| p.ownership.publish(&bytes))
+                    .map(|()| None),
+            };
+            let rejected = match result {
+                Ok(rejected) => rejected,
+                Err(e) => return Err(self.fail(e)),
+            };
             let p = self.pending.pop_front().ok_or(Error::Invalid)?;
             let retired = self.driver.retire(p.batch);
             self.stats.live_bytes -= p.bytes;
             self.stats.live_batches = self.pending.len();
             retired.map_err(|e| self.fail(e))?;
-            self.stats.published = p.value;
+            match rejected {
+                Some(e) => {
+                    self.rejected.insert(p.value, e);
+                }
+                None => self.stats.published = p.value,
+            }
         }
         self.stats.live_batches = self.pending.len();
         Ok(self.stats)
@@ -734,6 +758,9 @@ impl<D: Driver> Core<D> {
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         if token.epoch != self.epoch || token.value == 0 || token.value > self.stats.submitted {
             return Err(Error::StaleToken);
+        }
+        if let Some(&e) = self.rejected.get(&token.value) {
+            return Err(e);
         }
         if token.value <= self.stats.published {
             return Ok(Status::CpuVisible);

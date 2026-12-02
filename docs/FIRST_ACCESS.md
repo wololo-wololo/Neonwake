@@ -113,8 +113,13 @@ valid when mapped. Carry, range end, permissions and alignment are checked befor
 every load. There is no shaderInt64, BDA or descriptor-indexing requirement.
 
 The first matching leaf writes its exact payload and performs one `atomicAdd` on
-the counter. The authored check requires a hit: no-hit, malformed-node and traversal
-limit results fail explicitly; no fallback leaf value is published. Invalid
+the counter. No-hit and traversal-limit results are that query's answer: the
+token's status reports `NoHit` or `TraversalLimit`, its output is cancelled
+unpublished, and the scheduler and guest memory stay usable. Invalid address,
+permission and alignment results are unbacked guest accesses, which invalidate
+the run, so they still shut the scheduler and memory down, as does a malformed
+node. No fallback leaf value is published. The scheduler keeps one map entry per
+such walk outcome, so `status` costs O(log k) for k of them. Invalid
 addresses and denied access cannot be hidden by Vulkan robust-access values.
 This operation is admitted only through the first-access path and is the sole
 operation in that epoch. The immutable arena is a read snapshot; generic pointer

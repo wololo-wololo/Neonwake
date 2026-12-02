@@ -136,20 +136,38 @@ fn cold_gpu_pointer_tree_eviction_remap_and_exactly_once_atomic() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
-    for (root, permission, cycle, expected) in [
+    #[derive(Clone, Copy)]
+    enum Tree {
+        Leaf,
+        Cycle,
+        // A leaf whose box excludes the query point.
+        Miss,
+    }
+    for (root, permission, tree, expected) in [
         (
             0x4000,
             Protection::ReadWrite,
-            false,
+            Tree::Leaf,
             Error::InvalidGuestAddress,
         ),
-        (0x2000, Protection::None, false, Error::GuestPermission),
-        (0x2001, Protection::ReadWrite, false, Error::GuestAlignment),
-        (0x2000, Protection::ReadWrite, true, Error::TraversalLimit),
+        (0x2000, Protection::None, Tree::Leaf, Error::GuestPermission),
+        (
+            0x2001,
+            Protection::ReadWrite,
+            Tree::Leaf,
+            Error::GuestAlignment,
+        ),
+        (
+            0x2000,
+            Protection::ReadWrite,
+            Tree::Cycle,
+            Error::TraversalLimit,
+        ),
+        (0x2000, Protection::ReadWrite, Tree::Miss, Error::NoHit),
         (
             u64::MAX - 3,
             Protection::ReadWrite,
-            false,
+            Tree::Leaf,
             Error::InvalidGuestAddress,
         ),
     ] {
@@ -159,37 +177,45 @@ fn invalid_gpu_addresses_permissions_alignment_and_cycles_never_publish() {
         let map = m
             .map(range(0x2000, 64), b, 0, Protection::ReadWrite)
             .unwrap();
-        node(&m, 0x2000, 0x2000, 0x2000, 1, !cycle);
+        node(&m, 0x2000, 0x2000, 0x2000, 1, !matches!(tree, Tree::Cycle));
+        if matches!(tree, Tree::Miss) {
+            m.write_exact(GuestVa(0x2000 + 16), &[1; 4]).unwrap();
+        }
         m.protect(map, permission).unwrap();
         let mut s = Scheduler::new(m.clone(), 0, 1, 8192).unwrap();
-        let t = s
-            .submit_first_access(
-                &[],
-                Walk {
-                    root: GuestVa(root),
-                    selector: 0,
-                    max_steps: 3,
-                },
-                out,
-            )
-            .unwrap();
+        let walk = Walk {
+            root: GuestVa(root),
+            selector: 0,
+            max_steps: 3,
+        };
+        let t = s.submit_first_access(&[], walk, out).unwrap();
         assert_eq!(wait(&mut s, t), Err(expected));
         assert_eq!(s.stats().submitted, 1);
         assert_eq!(s.stats().published, 0);
         assert_eq!(s.retained_device_objects(), 0);
         assert_eq!(m.pending_operations().unwrap(), 0);
-        assert_eq!(
-            s.submit_first_access(
-                &[],
-                Walk {
-                    root: GuestVa(root),
-                    selector: 0,
-                    max_steps: 3
-                },
-                out
-            ),
-            Err(Error::Memory(nw_memory::Error::Shutdown))
-        );
+        if !matches!(expected, Error::TraversalLimit | Error::NoHit) {
+            // An unbacked or denied guest access invalidates the run.
+            assert_eq!(
+                s.submit_first_access(&[], walk, out),
+                Err(Error::Memory(nw_memory::Error::Shutdown))
+            );
+            continue;
+        }
+        // A walk without a leaf is that query's answer: nothing was published,
+        // and memory and the scheduler stay usable for the next walk.
+        let mut bytes = [0xff; 8];
+        m.read_exact(out.range.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 8]);
+        node(&m, 0x2000, 0, 0, 0x600d_1eaf, true);
+        let next = s.submit_first_access(&[], walk, out).unwrap();
+        wait(&mut s, next).unwrap();
+        assert_eq!(s.status(t), Err(expected));
+        m.read_exact(out.range.start(), &mut bytes).unwrap();
+        assert_eq!(&bytes[..4], &0x600d_1eafu32.to_le_bytes());
+        assert_eq!(&bytes[4..], &1u32.to_le_bytes());
+        s.finish().unwrap();
+        assert!(s.validation_messages().is_empty());
     }
 }
 
