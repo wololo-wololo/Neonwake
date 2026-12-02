@@ -354,6 +354,13 @@ fn symbol_hash_strings_and_tls_bounds() {
 
 #[test]
 fn relocation_indexes_types_destinations_and_overlap() {
+    let mut f = Fixture::new(4, 1);
+    put32(&mut f.bytes, ph(0) + 4, 5); // RX symbols remain valid; relocation writes do not.
+    assert_eq!(f.inspect().unwrap_err(), Error::Relocations);
+    let mut f = Fixture::new(4, 1);
+    let at = f.rela + 8;
+    put64(&mut f.bytes, at, 1u64 << 32 | 6); // Otherwise valid, but not a RELATIVE prefix.
+    assert_eq!(f.inspect().unwrap_err(), Error::Relocations);
     for (slot, info, error) in [
         (0, 1u64 << 32 | 8, Error::Relocations),
         (1, 99u64 << 32 | 6, Error::Relocations),
@@ -381,6 +388,31 @@ fn relocation_indexes_types_destinations_and_overlap() {
     let mut f = Fixture::new(4, 1);
     f.set(8, MAX_RELOCATIONS as u64 * 24);
     assert_eq!(f.inspect().unwrap_err(), Error::Limit); // PLT charged in same budget.
+}
+
+#[test]
+fn alternate_symbol_counts_and_relocation_forms_remain_checked() {
+    for remove in [&[4, 0x6100003d][..], &[0x6100003f, 0x6100003d][..]] {
+        let mut f = Fixture::new(4, 1);
+        for &tag in remove {
+            let at = f.tag_at(tag);
+            put64(&mut f.bytes, at, 1);
+            put64(&mut f.bytes, at + 8, 1);
+        }
+        assert_eq!(f.inspect().unwrap().symbols().len(), 4);
+    }
+    let mut f = Fixture::new(4, 1);
+    let at = f.rela + 24;
+    put64(&mut f.bytes, at + 8, 1u64 << 32 | 1);
+    put64(&mut f.bytes, at + 16, u64::MAX);
+    let m = f.inspect().unwrap();
+    assert_eq!(m.relocations()[1].kind, 1);
+    assert_eq!(m.relocations()[1].addend, -1);
+    let at = f.plt;
+    f.bytes[at..at + 24].fill(0);
+    assert_eq!(f.inspect().unwrap().relocations()[3].kind, 0);
+    put64(&mut f.bytes, at + 16, 1);
+    assert_eq!(f.inspect().unwrap_err(), Error::Relocations);
 }
 
 #[test]
