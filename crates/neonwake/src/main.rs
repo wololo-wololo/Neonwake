@@ -26,7 +26,11 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
         Err(_) => Report::unavailable(),
     };
     println!("{}", report.to_json());
-    match report.verdict {
+    exit_code(report.verdict)
+}
+
+fn exit_code(verdict: Verdict) -> ExitCode {
+    match verdict {
         Verdict::Pass => ExitCode::SUCCESS,
         Verdict::Fail => ExitCode::from(1),
         Verdict::Untested => ExitCode::from(3),
@@ -35,21 +39,13 @@ fn run_replay(path: &OsStr, injection: Option<Injection>) -> ExitCode {
 
 fn run_matrix(path: &OsStr) -> ExitCode {
     // As for replay, I/O errors are reduced to a reason code.
-    let (json, verdict) =
-        match read_input(path, MAX_RESULTS_BYTES).map(|input| Results::parse(&input)) {
-            Ok(Ok(results)) => (matrix_json(Ok(&results), true), results.verdict()),
-            Ok(Err(error)) => (matrix_json(Err(error), true), Verdict::Fail),
-            Err(_) => {
-                let error = (None, nw_replay::Reason::InputUnavailable);
-                (matrix_json(Err(error), false), Verdict::Untested)
-            }
-        };
+    let unavailable = (None, nw_replay::Reason::InputUnavailable);
+    let (json, verdict) = match read_input(path, MAX_RESULTS_BYTES) {
+        Ok(input) => matrix_json(Results::parse(&input).as_ref().map_err(|&error| error)),
+        Err(_) => matrix_json(Err(unavailable)),
+    };
     println!("{json}");
-    match verdict {
-        Verdict::Pass => ExitCode::SUCCESS,
-        Verdict::Fail => ExitCode::from(1),
-        Verdict::Untested => ExitCode::from(3),
-    }
+    exit_code(verdict)
 }
 
 fn details_json(details: &Details) -> String {
@@ -246,6 +242,7 @@ fn main() -> ExitCode {
             "Neonwake Rust bootstrap\n\
              Usage: neonwake [--status | --version | --help]\n       \
              neonwake replay <fixture> [--inject missing-backing | skipped-work]\n       \
+             neonwake matrix <results>\n       \
              neonwake vulkan-info | vulkan-check\n       \
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"

@@ -12,7 +12,7 @@ cargo run --locked -p neonwake -- matrix <results>
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Pass: the profile is complete, and every gate of every scenario passed or is not required |
+| 0 | Pass: the profile is complete, and every gate of every scenario passed |
 | 1 | Fail: a gate failed, or the file is malformed |
 | 2 | Usage error |
 | 3 | Untested: nothing failed, but something is missing, or the file could not be read |
@@ -21,15 +21,15 @@ cargo run --locked -p neonwake -- matrix <results>
 
 UTF-8 text with one record per line, like replay fixtures. Blank lines and lines
 starting with `#` are ignored. Unknown, repeated or missing fields are errors. The first
-line is `neonwake-results 1` and the last is `end`. Times are positive whole
+record is `neonwake-results 1` and the last is `end`. Times are positive whole
 microseconds, separated by commas.
 
 | Record | Meaning |
 | --- | --- |
 | `profile <key>=<value>` | One per key: `commit`, `os`, `cpu`, `gpu`, `driver`, `ram`, `vram`, `resolution`, `settings` and `feature-profile`. All are required for a pass |
 | `scenario id=` | A neutral scenario ID, declared before it is used |
-| `check scenario= gate= status=` | A declared gate: `pass`, `fail` or `not-required` |
-| `frames scenario= cache= method= us=` | Presented frame intervals of one active-gameplay segment, with `cold` or `warm` caches |
+| `check scenario= gate= status=` | A declared gate: `pass` or `fail` |
+| `frames scenario= cache= driver-cache= method= us=` | Presented frame intervals of one active-gameplay segment. `cache` is Neonwake's shader and pipeline caches, `cold` or `warm`. `driver-cache` is the driver's own cache, `cold`, `warm` or `unknown` |
 | `latency scenario= action= method= us=` | Input-to-visible-response samples for one action |
 
 IDs, methods and actions use only lowercase letters, digits and hyphens, with at most
@@ -39,7 +39,8 @@ records in all, and 16 Mi samples in all.
 
 ## Gates
 
-Every scenario is checked against every gate. A gate with no record is untested.
+Every scenario is checked against every gate, and no gate can be waived: the contract
+says no required gameplay gate can be waived. A gate with no record is untested.
 
 | Gate | How it is decided |
 | --- | --- |
@@ -50,19 +51,31 @@ Every scenario is checked against every gate. A gate with no record is untested.
 
 Percentiles use the nearest rank: p95 of n samples is the `ceil(0.95 n)`-th smallest.
 The average is exact: a segment passes it when 30 times its total time is at most its
-frame count in seconds. The measured gates can't be declared with `check`, and
-`not-required` can only be declared, so a measured gate can't be waived.
+frame count in seconds. The measured gates can't be declared with `check`.
 
-What this tool cannot check: that the samples were measured as `docs/PLAYABILITY.md`
-requires, for example presented frames rather than duplicates, or display response
-rather than host timestamps; that each declared gate has its evidence; or that every
-scenario in the private manifest is included. Name the method used in `method`.
+What this tool cannot check:
+
+- that the samples were measured as `docs/PLAYABILITY.md` requires, for example
+  presented frames rather than duplicates, or display response rather than host
+  timestamps. Name the method used in `method`;
+- that each segment covers its whole predefined active-gameplay segment. A segment of
+  any length is accepted, so check `duration_us` against the private manifest;
+- that each declared gate has its evidence, or that every scenario in the private
+  manifest is included.
+
+Not yet recorded, so keep them with the run until they are added: loading-screen and
+menu durations and completion, per-profile memory budgets, links to blocker issues and
+other coverage limits.
 
 ## Reports and privacy
 
 The JSON report has the tool's commit, the verdict, the profile and any missing keys,
 and for each scenario the status of every gate, with the statistics and status of each
-segment and action. If the file was rejected, it has the reason and line number.
+segment and action. Statistics are the sample count, total duration, p50, p95, p99 and
+worst value. Frame segments also count intervals over 66.7 ms and over 250 ms, the
+contract's p99 and worst-interval limits; the contract asks for stall counts but does
+not define a stall. If the file was rejected, the report has the reason and line number,
+and `profile_missing` is `null`.
 
 Reports contain IDs, methods and profile values exactly as written, and no other input
 text. Use neutral IDs only, never names from the target title, and keep the mapping to

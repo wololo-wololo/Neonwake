@@ -14,8 +14,8 @@ profile feature-profile=base
 
 scenario id=s1
 check scenario=s1 gate=startup status=pass
-check scenario=s1 gate=save-resume status=not-required
+check scenario=s1 gate=save-resume status=pass
 # Frame intervals and input latency in whole microseconds.
-frames scenario=s1 cache=cold method=m1 us=16667,16667,16666,33333,16667
+frames scenario=s1 cache=cold driver-cache=unknown method=m1 us=16667,16667,16666,33333,16667
 latency scenario=s1 action=a1 method=m2 us=90000,95000,110000
 end

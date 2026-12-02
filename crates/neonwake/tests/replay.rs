@@ -94,12 +94,12 @@ fn incomplete_matrix_is_untested_and_bad_input_fails() {
     assert!(report.contains(r#""verdict": "untested""#));
     // Five intervals totalling 100 ms are 50 FPS, and p95 and p99 are both
     // the 33.333 ms interval. There is no warm segment, three latency samples
-    // are too few, and four declared gates are missing.
+    // are too few, and five declared gates are missing.
     for (gate, status) in [
         ("frame-delivery", "pass"),
         ("cold-warm", "untested"),
         ("responsiveness", "untested"),
-        ("save-resume", "not-required"),
+        ("save-resume", "pass"),
         ("memory", "untested"),
     ] {
         assert!(

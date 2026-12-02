@@ -69,7 +69,6 @@ named_enum! {
         Pass => "pass",
         Fail => "fail",
         Untested => "untested",
-        NotRequired => "not-required",
     }
 }
 
@@ -77,6 +76,15 @@ named_enum! {
     Cache {
         Cold => "cold",
         Warm => "warm",
+    }
+}
+
+named_enum! {
+    /// The driver's own shader cache, reported separately from Neonwake's.
+    DriverCache {
+        Cold => "cold",
+        Warm => "warm",
+        Unknown => "unknown",
     }
 }
 
@@ -115,11 +123,14 @@ impl ProfileKey {
 #[derive(Debug, Eq, PartialEq)]
 struct Stats {
     samples: usize,
-    total_us: u64,
+    duration_us: u64,
     p50: u32,
     p95: u32,
     p99: u32,
     worst: u32,
+    /// Samples over the p99 frame limit and over the worst-interval limit.
+    over_p99_limit: usize,
+    over_worst_limit: usize,
 }
 
 impl Stats {
@@ -129,13 +140,16 @@ impl Stats {
             *samples.select_nth_unstable(index).1
         };
         let (p50, p95, p99) = (rank(50), rank(95), rank(99));
+        let over = |limit| samples.iter().filter(|&&us| us > limit).count();
         Self {
             samples: samples.len(),
-            total_us: samples.iter().map(|&us| u64::from(us)).sum(),
+            duration_us: samples.iter().map(|&us| u64::from(us)).sum(),
             p50,
             p95,
             p99,
             worst: samples.iter().copied().max().unwrap_or(0),
+            over_p99_limit: over(MAX_P99_FRAME_US),
+            over_worst_limit: over(MAX_FRAME_US),
         }
     }
 }
@@ -143,6 +157,7 @@ impl Stats {
 #[derive(Debug)]
 struct Frames {
     cache: Cache,
+    driver_cache: DriverCache,
     method: String,
     stats: Stats,
 }
@@ -151,14 +166,14 @@ impl Frames {
     fn status(&self) -> Status {
         let Stats {
             samples,
-            total_us,
+            duration_us,
             p95,
             p99,
             worst,
             ..
         } = self.stats;
         // Average FPS >= 30 means total <= samples / 30 seconds, kept exact.
-        let fast_enough = MIN_FPS * total_us <= samples as u64 * 1_000_000;
+        let fast_enough = MIN_FPS * duration_us <= samples as u64 * 1_000_000;
         let pass = fast_enough
             && p95 <= MAX_P95_FRAME_US
             && p99 <= MAX_P99_FRAME_US
@@ -200,7 +215,7 @@ fn combine(statuses: impl IntoIterator<Item = Status>) -> Status {
         match status {
             Status::Fail => return Status::Fail,
             Status::Untested => combined = Status::Untested,
-            Status::Pass | Status::NotRequired => {}
+            Status::Pass => {}
         }
     }
     combined
@@ -246,16 +261,17 @@ fn value(text: &str) -> Result<String, Reason> {
     Ok(text.to_owned())
 }
 
-/// Comma-separated positive whole microseconds.
+/// Comma-separated positive whole microseconds. The budget is checked before
+/// each sample is stored, so memory never exceeds it.
 fn samples(text: &str, budget: &mut usize) -> Result<Vec<u32>, Reason> {
-    let parse = |part: &str| match part.parse::<u32>() {
-        Ok(us) if us > 0 && part.bytes().all(|c| c.is_ascii_digit()) => Ok(us),
-        _ => Err(Reason::MalformedFixture),
-    };
-    let samples = text.split(',').map(parse).collect::<Result<Vec<_>, _>>()?;
-    *budget = budget
-        .checked_sub(samples.len())
-        .ok_or(Reason::LimitExceeded)?;
+    let mut samples = Vec::new();
+    for part in text.split(',') {
+        *budget = budget.checked_sub(1).ok_or(Reason::LimitExceeded)?;
+        match part.parse::<u32>() {
+            Ok(us) if us > 0 && part.bytes().all(|c| c.is_ascii_digit()) => samples.push(us),
+            _ => return Err(Reason::MalformedFixture),
+        }
+    }
     Ok(samples)
 }
 
@@ -300,6 +316,12 @@ impl Results {
 
     fn record(&mut self, line: &str, series: &mut usize, budget: &mut usize) -> Result<(), Reason> {
         let (record, rest) = line.split_once(' ').ok_or(Reason::MalformedFixture)?;
+        if !matches!(
+            record,
+            "profile" | "scenario" | "check" | "frames" | "latency"
+        ) {
+            return Err(Reason::MalformedFixture);
+        }
         let mut fields = Fields::parse(rest.split_ascii_whitespace())?;
         if record == "profile" {
             let key = rest.split_once('=').ok_or(Reason::MalformedFixture)?.0;
@@ -347,9 +369,12 @@ impl Results {
                 if record == "frames" {
                     let cache =
                         Cache::parse(fields.text("cache")?).ok_or(Reason::MalformedFixture)?;
+                    let driver_cache = DriverCache::parse(fields.text("driver-cache")?)
+                        .ok_or(Reason::MalformedFixture)?;
                     let stats = Stats::new(samples(fields.text("us")?, budget)?);
                     scenario.frames.push(Frames {
                         cache,
+                        driver_cache,
                         method,
                         stats,
                     });
@@ -369,8 +394,7 @@ impl Results {
     }
 
     /// Fail if any gate fails. Pass only if every gate of every scenario
-    /// passes or is not required, the profile is complete, and there is at
-    /// least one scenario.
+    /// passes, the profile is complete, and there is at least one scenario.
     pub fn verdict(&self) -> Verdict {
         let complete = self.profile.len() == ProfileKey::ALL.len() && !self.scenarios.is_empty();
         let cells = self
@@ -379,7 +403,7 @@ impl Results {
             .flat_map(|scenario| Gate::ALL.map(|gate| scenario.status(gate)));
         match combine(cells.chain((!complete).then_some(Status::Untested))) {
             Status::Fail => Verdict::Fail,
-            Status::Pass | Status::NotRequired => Verdict::Pass,
+            Status::Pass => Verdict::Pass,
             Status::Untested => Verdict::Untested,
         }
     }
@@ -387,8 +411,8 @@ impl Results {
 
 fn stats_json(stats: &Stats) -> String {
     format!(
-        r#""samples":{},"total_us":{},"p50_us":{},"p95_us":{},"p99_us":{},"worst_us":{}"#,
-        stats.samples, stats.total_us, stats.p50, stats.p95, stats.p99, stats.worst
+        r#""samples":{},"duration_us":{},"p50_us":{},"p95_us":{},"p99_us":{},"worst_us":{}"#,
+        stats.samples, stats.duration_us, stats.p50, stats.p95, stats.p99, stats.worst
     )
 }
 
@@ -399,10 +423,13 @@ fn scenario_json((name, scenario): (&String, &Scenario)) -> String {
     });
     let frames = list(&scenario.frames, |frames| {
         format!(
-            r#"{{"cache":{},"method":{},{},"status":{}}}"#,
+            r#"{{"cache":{},"driver_cache":{},"method":{},{},"over_66700_us":{},"over_250000_us":{},"status":{}}}"#,
             quote(frames.cache.name()),
+            quote(frames.driver_cache.name()),
             quote(&frames.method),
             stats_json(&frames.stats),
+            frames.stats.over_p99_limit,
+            frames.stats.over_worst_limit,
             quote(frames.status().name())
         )
     });
@@ -422,13 +449,14 @@ fn scenario_json((name, scenario): (&String, &Scenario)) -> String {
     )
 }
 
-/// The shareable report. Input text other than neutral identifiers and the
-/// restricted profile values is never included.
-pub fn matrix_json(results: Result<&Results, (Option<usize>, Reason)>, readable: bool) -> String {
+/// The shareable report and its verdict. Input text other than neutral
+/// identifiers and the restricted profile values is never included.
+/// Unreadable input is untested, and rejected input fails.
+pub fn matrix_json(results: Result<&Results, (Option<usize>, Reason)>) -> (String, Verdict) {
     let verdict = match results {
         Ok(results) => results.verdict(),
-        Err(_) if readable => Verdict::Fail,
-        Err(_) => Verdict::Untested,
+        Err((_, Reason::InputUnavailable)) => Verdict::Untested,
+        Err(_) => Verdict::Fail,
     };
     let error = |(line, reason): (Option<usize>, Reason)| {
         let reason = match reason {
@@ -454,7 +482,7 @@ pub fn matrix_json(results: Result<&Results, (Option<usize>, Reason)>, readable:
                 list(&results.scenarios, scenario_json),
             )
         }
-        Err(_) => ("{}".to_owned(), "[]".to_owned(), "[]".to_owned()),
+        Err(_) => ("{}".to_owned(), "null".to_owned(), "[]".to_owned()),
     };
     let fields = [
         ("matrix_version", "1".to_owned()),
@@ -467,7 +495,7 @@ pub fn matrix_json(results: Result<&Results, (Option<usize>, Reason)>, readable:
         ("error", optional(results.err(), error)),
     ];
     let fields = fields.map(|(key, value)| format!("  \"{key}\": {value}"));
-    format!("{{\n{}\n}}", fields.join(",\n"))
+    (format!("{{\n{}\n}}", fields.join(",\n")), verdict)
 }
 
 #[cfg(test)]
@@ -492,8 +520,8 @@ mod tests {
         format!(
             "neonwake-results 1\n# A comment that must never be echoed.\n{PROFILE}\
              scenario id=s1\n{declared}\
-             frames scenario=s1 cache=cold method=m1 us={frames}\n\
-             frames scenario=s1 cache=warm method=m1 us={frames}\n\
+             frames scenario=s1 cache=cold driver-cache=cold method=m1 us={frames}\n\
+             frames scenario=s1 cache=warm driver-cache=warm method=m1 us={frames}\n\
              latency scenario=s1 action=a1 method=m2 us={latency}\n{extra}end\n",
             frames = series(16_667, 600),
             latency = series(80_000, 100),
@@ -514,27 +542,35 @@ mod tests {
         let stats = Stats::new((1..=20).rev().map(|ms| ms * 1000).collect());
         let expected = Stats {
             samples: 20,
-            total_us: 210_000,
+            duration_us: 210_000,
             p50: 10_000,
             p95: 19_000,
             p99: 20_000,
             worst: 20_000,
+            over_p99_limit: 0,
+            over_worst_limit: 0,
         };
         assert_eq!(stats, expected);
         assert_eq!(Stats::new(vec![7]).p99, 7);
+        // Limits are exclusive: equal values are not counted.
+        let stalls = Stats::new(vec![66_700, 66_701, 250_000, 250_001]);
+        assert_eq!((stalls.over_p99_limit, stalls.over_worst_limit), (3, 1));
     }
 
     #[test]
     fn a_complete_passing_run_passes_and_echoes_no_input_text() {
         let results = parse(&passing("")).unwrap();
         assert_eq!(results.verdict(), Verdict::Pass);
-        let json = matrix_json(Ok(&results), true);
+        let (json, verdict) = matrix_json(Ok(&results));
+        assert_eq!(verdict, Verdict::Pass);
         assert!(json.contains(r#""cold-warm":"pass""#), "{json}");
+        assert!(json.contains(r#""driver_cache":"warm""#), "{json}");
+        assert!(json.contains(r#""duration_us":10000200"#), "{json}");
         assert!(!json.contains("comment"));
     }
 
     fn frames(us: &str) -> String {
-        format!("frames scenario=s1 cache=warm method=m1 us={us}\n")
+        format!("frames scenario=s1 cache=warm driver-cache=unknown method=m1 us={us}\n")
     }
 
     #[test]
@@ -616,11 +652,6 @@ mod tests {
             "gate=progression status=fail",
         );
         assert_eq!(verdict(&failing), Verdict::Fail);
-        let not_required = full.replace(
-            "gate=save-resume status=pass",
-            "gate=save-resume status=not-required",
-        );
-        assert_eq!(verdict(&not_required), Verdict::Pass);
         assert_eq!(verdict("neonwake-results 1\nend\n"), Verdict::Untested);
         // A complete profile with no scenarios is still untested.
         let empty = format!("neonwake-results 1\n{PROFILE}end\n");
@@ -634,6 +665,20 @@ mod tests {
         let malformed = Reason::MalformedFixture;
         let cases = [
             ("gate=memory", "gate=frame-delivery", malformed),
+            // No gate can be waived.
+            (
+                "gate=memory status=pass",
+                "gate=memory status=not-required",
+                malformed,
+            ),
+            // Unknown records are malformed, even with an unknown scenario.
+            (
+                "check scenario=s1 gate=memory",
+                "bogus scenario=s9 gate=memory",
+                malformed,
+            ),
+            ("driver-cache=cold", "driver-cache=hot", malformed),
+            ("driver-cache=cold ", "", malformed),
             (
                 "gate=memory status=pass",
                 "gate=memory status=untested",
@@ -647,16 +692,8 @@ mod tests {
                 "profile os=windows-11 extra=1",
                 malformed,
             ),
-            (
-                "cache=cold method=m1 us=",
-                "cache=cold method=m1 us=0,",
-                malformed,
-            ),
-            (
-                "cache=cold method=m1 us=",
-                "cache=cold method=m1 us=+",
-                malformed,
-            ),
+            ("method=m1 us=", "method=m1 us=0,", malformed),
+            ("method=m1 us=", "method=m1 us=+", malformed),
             (
                 "latency scenario=s1",
                 "latency scenario=s2",
@@ -702,14 +739,20 @@ mod tests {
 
         let mut budget = 2;
         assert_eq!(samples("1,2,3", &mut budget), Err(Reason::LimitExceeded));
+        let mut budget = 3;
+        assert_eq!(samples("1,2,3", &mut budget), Ok(vec![1, 2, 3]));
+        assert_eq!(budget, 0);
     }
 
     #[test]
     fn unreadable_input_is_untested_and_bad_input_fails() {
-        let error = (Some(3), Reason::MalformedFixture);
-        assert!(matrix_json(Err(error), true).contains(r#""verdict": "fail""#));
-        let json = matrix_json(Err((None, Reason::InputUnavailable)), false);
+        let (json, verdict) = matrix_json(Err((Some(3), Reason::MalformedFixture)));
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(json.contains(r#""reason":"malformed-results","line":3"#));
+        // Nothing was checked, so nothing is reported as present or missing.
+        assert!(json.contains(r#""profile_missing": null"#));
+        let (json, verdict) = matrix_json(Err((None, Reason::InputUnavailable)));
+        assert_eq!(verdict, Verdict::Untested);
         assert!(json.contains(r#""verdict": "untested""#));
-        assert!(matrix_json(Err(error), true).contains(r#""reason":"malformed-results","line":3"#));
     }
 }
