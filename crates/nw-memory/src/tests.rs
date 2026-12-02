@@ -8,6 +8,87 @@ fn range() -> ByteRange {
 }
 
 #[test]
+fn ranged_publication_preserves_holes_and_excludes_all_aliases() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(32, backend);
+        let b = m.allocate(32).unwrap();
+        let r = |start, len| ByteRange::new(GuestVa(start), len).unwrap();
+        let a = m.map(r(0, 32), b, 0, Protection::ReadWrite).unwrap();
+        let alias = m.map(r(128, 16), b, 8, Protection::ReadWrite).unwrap();
+        m.write_exact(GuestVa(0), &[0x55; 32]).unwrap();
+        let lease = m.try_lease_read(a).unwrap();
+        assert_eq!(lease.backing_offset(), 0);
+        let (_, version) = lease.backing_version().unwrap();
+        assert!(matches!(
+            m.begin_publication(a, r(0, 4), version),
+            Err(Error::Busy)
+        ));
+        drop(lease);
+        assert!(matches!(
+            m.begin_publication_ranges(&[(a, r(4, 8)), (alias, r(128, 4))], version),
+            Err(Error::Overlap)
+        ));
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut token = m
+            .begin_publication_ranges(&[(a, r(0, 4)), (alias, r(132, 4))], version)
+            .unwrap()
+            .submit()
+            .unwrap();
+        assert_eq!(m.unmap(alias), Err(Error::Busy));
+        assert!(matches!(m.try_lease_read(a), Err(Error::Busy)));
+        assert_eq!(
+            token.publish_ranges(&[&[1; 4], &[2; 3]]),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(m.pending_operations(), Ok(1));
+        token.publish_ranges(&[&[1; 4], &[2; 4]]).unwrap();
+        assert_eq!(
+            token.publish_ranges(&[&[1; 4], &[2; 4]]),
+            Err(Error::InvalidOperation)
+        );
+        let lease = m.try_lease_read(a).unwrap();
+        assert_eq!(lease.backing_version().unwrap().1, version + 1);
+        let mut bytes = [0; 32];
+        lease.read(GuestVa(0), &mut bytes).unwrap();
+        let mut expected = [0x55; 32];
+        expected[..4].fill(1);
+        expected[12..16].fill(2);
+        assert_eq!(bytes, expected);
+    }
+}
+
+#[test]
+fn ranged_publication_rejects_stale_permission_capacity_and_version() {
+    let m = Memory::new(16);
+    let b = m.allocate(16).unwrap();
+    let a = m.map(range(), b, 0, Protection::ReadWrite).unwrap();
+    assert!(matches!(
+        m.begin_publication_ranges(&[], 0),
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        m.begin_publication_ranges(&[(a, range()); 65], 0),
+        Err(Error::Capacity)
+    ));
+    m.lease(a).unwrap().write(GuestVa(0), &[7]).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 0),
+        Err(Error::Conflict)
+    ));
+    m.protect(a, Protection::Read).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 1),
+        Err(Error::Permission)
+    ));
+    m.unmap(a).unwrap();
+    assert!(matches!(
+        m.begin_publication(a, range(), 1),
+        Err(Error::StaleMapping)
+    ));
+    assert_eq!(m.pending_operations(), Ok(0));
+}
+
+#[test]
 fn host_failures_restore_capacity_mapping_reservations_and_permissions() {
     for backend in [Backend::Model, Backend::Host] {
         let m = Memory::with_backend(8, backend);
