@@ -278,6 +278,8 @@ mod tests {
         s.sleep_until(deadline, None).unwrap();
         assert_eq!(c.read(Domain::Monotonic), Ok(1_000_000_000));
         assert_eq!(c.read(Domain::Wall), Ok(1_000_000_007));
+        // A passed wall time is the current instant, never an earlier one.
+        assert_eq!(c.wall_deadline(0), Ok(SECOND));
     }
 
     #[test]
