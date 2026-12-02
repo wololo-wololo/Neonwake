@@ -1,0 +1,17 @@
+[package]
+name = "nw-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nw-loader = { path = "../nw-loader" }
+nw-memory = { path = "../nw-memory" }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+nw-host = { path = "../nw-host" }
+
+[lints]
+workspace = true
