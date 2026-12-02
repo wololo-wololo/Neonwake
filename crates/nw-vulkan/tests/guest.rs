@@ -398,7 +398,7 @@ fn buffer_modes_match_the_interpreter() {
                     let mut user = load.to_vec();
                     user.extend(store);
                     user.extend([4, 8]); // s8: load soffset, s9: store soffset
-                    // One full wave: the interpreter models a single wave.
+                    // One full wave: `run_with` runs a single wave.
                     let guest = ComputeRun::new(matrix_program(), wave, wave, user);
                     let reference = guest
                         .run_with(true, &|m| {

@@ -34,19 +34,26 @@ fn lower(code: &[u32], wave: u32, lds_bytes: u32) -> Result<Module, Error> {
 
 #[test]
 fn fixtures_match_their_independent_expectations_in_the_interpreter() {
-    // The interpreter models one wave, so it runs at most one full wave.
+    // A device runs each program's lanes as one workgroup: one wave, or two
+    // wave32 waves, which the interpreter runs as a group sharing memory.
     for wave in [32, 64] {
         for program in int_programs::all(wave) {
-            let lanes = program.lanes.min(wave as usize);
-            let mut test =
-                IoTest::with_wave(&program.code, wave, lanes as u32, int_programs::LANES);
+            let lanes = program.lanes;
+            let mut test = IoTest::with_wave(&program.code, wave, lanes as u32, lanes);
             test.lds_bytes = program.lds_bytes as usize;
-            assert_eq!(
-                test.run(&program.input).unwrap()[..lanes],
-                program.expected[..lanes],
-                "{} wave{wave}",
-                program.name
-            );
+            let output = if lanes <= wave as usize {
+                test.run(&program.input).unwrap()
+            } else {
+                let function = test.run.compile(true).unwrap();
+                let setup = |m: &mut Machine| {
+                    m.lds.resize(program.lds_bytes as usize, 0);
+                    m.memory.write_words(INPUT_BASE, &program.input);
+                    m.memory.write_words(OUTPUT_BASE, &vec![0xDEAD_BEEF; lanes]);
+                };
+                let shared = test.run.run_group(&function, &setup).unwrap();
+                shared.memory.read_words(OUTPUT_BASE, lanes)
+            };
+            assert_eq!(output, program.expected, "{} wave{wave}", program.name);
         }
     }
 }

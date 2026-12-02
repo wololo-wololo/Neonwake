@@ -230,8 +230,8 @@ ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 - Ten integer fixtures (`testing::int_programs`), compared with expected values
   computed per wave without the compiler. The eight without LDS run 64 invocations:
   one full wave64, or two wave32 waves; the two LDS fixtures run one wave32's lanes.
-  The interpreter, which models one wave, checks the same expectations for at most
-  one full wave of each size. `int-ops` covers most
+  The interpreter checks the same expectations, running two wave32 waves as a
+  workgroup that shares memory. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
   merge with a phi, and `nested-break` breaks from an arm of an inner loop.

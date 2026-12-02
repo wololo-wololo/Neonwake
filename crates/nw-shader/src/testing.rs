@@ -627,8 +627,8 @@ pub mod int_programs {
     use super::asm::*;
 
     /// Input and output words of every program, and the invocations a device
-    /// runs it with: one full wave64, or two wave32 waves. The interpreter
-    /// models one wave, so it runs the first `wave` lanes.
+    /// runs it with: one full wave64, or two wave32 waves, which the
+    /// interpreter runs as a workgroup (`ComputeRun::run_group`).
     pub const LANES: usize = 64;
 
     /// Lanes of the LDS fixtures: one wave32, or part of a wave64. LDS is
