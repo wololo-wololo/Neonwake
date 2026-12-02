@@ -266,10 +266,13 @@ which need `shaderSharedInt64Atomics`, are rejected.
 - Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
   interpreter instead releases a barrier when the other waves have ended. So
   `emit_compute` lowers a barrier only if every invocation reaches it: its block
-  must dominate every reachable exit (a guest return or an unreachable block), and
+  must dominate every reachable exit (a guest return, an unreachable block, or
+  a loop header's injected iteration-limit return), and
   no loop may run before it or around it, since the `LOOP_LIMIT` bound returns.
   Anything else fails with `Error::SkippableBarrier` rather than risking a hang or
-  device loss. This rejects valid guest programs with loops before a barrier.
+  device loss. This also rejects a barrier in one branch when another branch
+  loops forever and eventually returns at the loop limit. This rejects valid
+  guest programs with loops before a barrier.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
 - An arithmetic NaN's payload is not defined by the IR. The translator quiets NaN
@@ -288,10 +291,12 @@ which need `shaderSharedInt64Atomics`, are rejected.
   copies buffers from host vectors. Binding canonical guest memory through the
   scheduler is later work.
 
-**Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
+**Cost.** Emission takes O(v + b) time and memory for v values and b blocks, plus a
 constant number of instructions per buffer, scalar or LDS dword, lane read, loop
 header, float rounding, minimum or maximum, float-to-integer conversion, LDS atomic
-and return. A register window costs O(w) selects for w registers. At run time, an
+and return. Verification also constructs dominators, and barrier validation costs
+O(e log b + k*x) time for e edges, k barriers and x exit sites, including loop
+headers, with O(v + b + e) memory. A register window costs O(w) selects for w registers. At run time, an
 LDS atomic costs O(a) broadcasts and folds for a active lanes per attempt, and one
 compare-exchange per dword updated and attempt. In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words

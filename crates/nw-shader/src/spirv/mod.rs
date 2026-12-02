@@ -106,7 +106,7 @@ pub enum Error {
     LdsSize(u32),
     /// A workgroup barrier (`value`) that an invocation could skip by leaving
     /// first: through a return or unreachable block it does not dominate, or
-    /// through the loop bound of a loop that runs before it. Vulkan leaves a
+    /// through a loop bound on any path bypassing it. Vulkan leaves a
     /// barrier that not every invocation reaches undefined (a hang or device
     /// loss), while the guest releases it once the other waves have ended.
     SkippableBarrier {
@@ -198,9 +198,10 @@ impl Module {
 /// module with workgroups of `local_size` and `lds_bytes` of LDS (the
 /// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
-/// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer, scalar or LDS access dword, LDS atomic, lane
-/// read, loop header and return.
+/// Emission is O(v + b) time and memory for v values and b blocks, plus a
+/// constant number of instructions per buffer, scalar or LDS access dword,
+/// LDS atomic, lane read, loop header and return. Verification includes dominator analysis; barrier
+/// validation adds O(e log b + k*x) time for e edges, k barriers and x exit sites.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -2366,8 +2367,10 @@ const INTEGER_ATOMICS: [AtomicOp; 17] = [
 
 /// Fails with [`Error::SkippableBarrier`] unless every invocation reaches each
 /// workgroup barrier: its block must dominate every exit an invocation can
-/// reach (a guest return, an unreachable block), and no loop may reach it,
-/// since a loop's iteration bound is an exit of its own. O(v + b + e) for v values, b blocks and e edges.
+/// reach (a guest return, an unreachable block, or a loop header's injected
+/// iteration-limit return), and no loop may reach it. O(v + e log b + k*x)
+/// time and O(v + b + e) memory for v values, b blocks, e edges, k barriers
+/// and x exit sites (including loop headers).
 fn check_barriers(f: &Function) -> Result<(), Error> {
     let barriers: Vec<(usize, Value)> = f
         .order
@@ -2403,10 +2406,11 @@ fn check_barriers(f: &Function) -> Result<(), Error> {
         .order
         .iter()
         .filter(|&&b| {
-            matches!(
-                f.block(b).term,
-                Terminator::Return | Terminator::Unreachable
-            )
+            matches!(f.block(b).merge, Merge::Loop { .. })
+                || matches!(
+                    f.block(b).term,
+                    Terminator::Return | Terminator::Unreachable
+                )
         })
         .map(|b| b.index())
         .filter(|&b| reachable[b])
