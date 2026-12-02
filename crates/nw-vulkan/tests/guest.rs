@@ -547,7 +547,7 @@ fn float_programs_match_the_interpreter() {
                     &test.run,
                     &[],
                     [float_programs::LANES as u32, 1, 1],
-                    0,
+                    float_programs::LDS_BYTES,
                     |_| {},
                 );
                 let bound = buffers(&lowered, &input, float_programs::WORDS);
@@ -585,7 +585,10 @@ fn sign_operations_change_only_the_sign_bit() {
         .into_iter()
         .find(|(name, _)| *name == "v_trunc_f32")
         .unwrap();
-    let mode = float_programs::modes()[1].1;
+    let (_, mode) = float_programs::modes()
+        .into_iter()
+        .find(|(name, _)| *name == "ieee")
+        .unwrap();
     let test = IoTest::with_wave(
         &code,
         32,
