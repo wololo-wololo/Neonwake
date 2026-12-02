@@ -148,7 +148,8 @@ Limits are synthetic safety bounds, not asserted target-title requirements:
   additional image/indirect-guard storage. Driver padding, metadata, resident and
   committed memory are not inferred from these logical counters.
 - At most 64 publication intervals per backing; overlapping output declarations
-  are rejected. The existing memory service's 1,024-publication cap also applies.
+  are normalized to their disjoint canonical byte union. Original operation views
+  are retained, so overlapping writes execute in order and holes stay unchanged. The existing memory service's 1,024-publication cap also applies.
 - Timeline values cannot wrap or exceed the device's maximum outstanding value
   difference. No unbounded retries, command recording or queue inbox exists.
 - Replay retains its 16 MiB file/backing and 256-record bounds and shared byte-work
@@ -252,17 +253,15 @@ native CPU interception and all title gameplay/performance gates remain #4-#6,
 
 ## Integration with concurrent work
 
-The inspected heads of Joao's #38-#41 are recorded in the research plan. None was
-merged or overwritten here. The GPU report adds its own canonical execution evidence
-without changing the existing CPU submission schema; reconcile with #38's final
-report format on integration. #39's failure work and this scheduler's fault tests
-must both remain. `Gpu::enqueue` is separate from the existing synchronous submit
-helper, and draw recording shares the existing image/pipeline helpers.
+The integration branch combines Joao's #38-#41 and #42-#44 with merge commits,
+preserving their authors and failure coverage. CPU and GPU replay use #38's v2
+changed-backing generation schema; GPU entries exclude external CPU writes and
+retain completed writes on partial failure. #40 matrix and #41 presentation CLI
+commands coexist with GPU replay and authored guest execution.
 
-#41's presentation lifetime and fallible-finalization findings remain with that
-PR. Rendering completion is not presentation completion. #40/#41 CLI changes need
-normal merge review. #42's identical nonblocking read-lease API is already included
-here as the small prerequisite; its loader/executor changes remain on that PR.
-Independent review of costs, unsafe ownership and integration is required before
-merge. Required missing evidence must remain visible rather than closing #22 by
-claiming title playability.
+Presentation now uses explicit retirement fences and fallible finalization.
+Rendering completion alone is not presentation retirement. The identical #42
+read-lease API is shared with the loader and executor. See
+[integration and coherent aliases](INTEGRATION_COHERENCE.md) for combined evidence,
+limits and remaining integration gates. Independent cost/ownership review is
+required before main merge; title playability remains unverified.
