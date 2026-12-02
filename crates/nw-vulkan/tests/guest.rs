@@ -924,3 +924,151 @@ fn out_of_range_float_conversions_set_undefined() {
     }
     assert!(ran > 0, "no device ran the conversions");
 }
+
+/// Eight wave32 waves (or four wave64 ones) of a workgroup add 1 with
+/// `ds_add_rtn_u32` to LDS dword 0 (lanes whose bit 5 is clear) or 1, then
+/// read it after `s_barrier`. A wave's update of a dword is one atomic step,
+/// as on the device and in the interpreter: each run of 32 lanes gets a
+/// contiguous run of old values, in lane order, the runs of a dword in some
+/// order, and nothing is lost. A wave64 updates both dwords, the second for
+/// a group led by lane 32. Repeated, since a lost or interleaved update would
+/// show only as a race.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn lds_atomics_are_one_step_per_wave() {
+    const GROUP: usize = 256;
+    let mut code = vec![
+        vop2(0x16, 4, inline_u32(3), 0), // v_lshrrev_b32 v4, 3, v0
+        vop2(0x1B, 4, inline_u32(4), 4), // v_and_b32 v4, 4, v4
+        vop1(OP_V_MOV_B32, 5, inline_u32(1)),
+    ];
+    code.extend(ds(0x20, 3, 4, 5, 0, 0, 0)); // ds_add_rtn_u32 v3, v4, v5
+    code.push(sopp(0x0A, 0)); // s_barrier
+    code.extend(ds(0x36, 6, 4, 0, 0, 0, 0)); // ds_read_b32 v6, v4
+    code.push(vop2(0x1A, 6, inline_u32(16), 6)); // v_lshlrev_b32 v6, 16, v6
+    code.push(vop2(0x1C, 3, vgpr(3), 6)); // v_or_b32 v3, v3, v6
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = IoTest::with_wave(&code, wave, GROUP as u32, GROUP);
+            let lowered = lower_run(&test.run, &[], [GROUP as u32, 1, 1], 8, |_| {});
+            for _ in 0..20 {
+                let bound = buffers(&lowered, &[], GROUP);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    println!("device {device}: wave{wave} skipped");
+                    break;
+                };
+                assert_eq!(run.status, 0, "device {device} wave{wave}");
+                let out = &output(&lowered, &run)[..GROUP];
+                let half = GROUP as u32 / 2;
+                assert!(out.iter().all(|&w| w >> 16 == half), "{out:x?}");
+                let mut bases = [Vec::new(), Vec::new()];
+                for (k, lanes) in out.chunks(32).enumerate() {
+                    let base = lanes[0] & 0xFFFF;
+                    for (t, &w) in lanes.iter().enumerate() {
+                        assert_eq!(w & 0xFFFF, base + t as u32, "device {device} wave{wave}");
+                    }
+                    bases[k % 2].push(base);
+                }
+                for mut dword in bases {
+                    dword.sort_unstable();
+                    let runs: Vec<u32> = (0..half).step_by(32).collect();
+                    assert_eq!(dword, runs, "device {device} wave{wave}");
+                }
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the workgroup");
+}
+
+/// A DS instruction is a wavefront-wide LDS operation in one global order.
+/// Every wave adds the same amount to each of two dwords, so the number of
+/// preceding waves must agree at both, even when their lane-address orders
+/// differ. Independent per-dword atomicity alone does not preserve this.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn lds_atomic_address_groups_preserve_one_wave_order() {
+    const GROUP: usize = 256;
+    let mut code = int_programs::prologue();
+    code.push(vop1(OP_V_MOV_B32, 5, inline_u32(1)));
+    code.extend(ds(0x20, 3, 2, 5, 0, 0, 0)); // ds_add_rtn_u32 v3, v2, v5
+    code.push(sopp(0x0A, 0)); // s_barrier
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    let check = |out: &[u32], wave: usize| {
+        for (i, lanes) in out[..GROUP].chunks(wave).enumerate() {
+            let half = wave / 2;
+            assert_eq!(
+                lanes[0], lanes[half],
+                "wave {i}: different predecessor counts across addresses: {lanes:?}"
+            );
+            for group in lanes.chunks(half) {
+                for (lane, &old) in group.iter().enumerate() {
+                    assert_eq!(old, group[0] + lane as u32);
+                }
+            }
+        }
+    };
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let input: Vec<u32> = (0..GROUP)
+            .map(|t| 4 * (((t % wave >= wave / 2) as u32) ^ ((t / wave % 2) as u32)))
+            .collect();
+        let test = IoTest::with_wave(&code, wave as u32, GROUP as u32, GROUP);
+        check(&test.run_workgroup(&input).unwrap(), wave);
+        let lowered = lower_run(&test.run, &[], [GROUP as u32, 1, 1], 8, |_| {});
+        for device in 0..devices() {
+            for _ in 0..20 {
+                let bound = buffers(&lowered, &input, GROUP);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    println!("device {device}: wave{wave} skipped");
+                    break;
+                };
+                assert_eq!(run.status, 0, "device {device} wave{wave}");
+                check(&output(&lowered, &run), wave);
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the workgroup");
+}
+
+/// Each ordered phase retains the result of its own wave's turn: append
+/// consumes one wave's active-lane count, then consume returns that space.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn ordered_lds_appends_keep_each_waves_result() {
+    const GROUP: usize = 256;
+    let mut code = vec![];
+    code.extend(ds(0x3E, 3, 0, 0, 0, 0, 0)); // ds_append v3, counter0
+    code.extend(ds(0x3D, 4, 0, 0, 0, 0, 0)); // ds_consume v4, counter0
+    code.push(vop2(0x1A, 4, inline_u32(16), 4));
+    code.push(vop2(0x1C, 3, vgpr(3), 4));
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let test = IoTest::with_wave(&code, wave, GROUP as u32, GROUP);
+        let lowered = lower_run(&test.run, &[], [GROUP as u32, 1, 1], 4, |_| {});
+        let expected: Vec<u32> = (0..GROUP as u32)
+            .map(|t| {
+                let earlier = t / wave * wave;
+                earlier | ((GROUP as u32 - earlier) << 16)
+            })
+            .collect();
+        for device in 0..devices() {
+            let bound = buffers(&lowered, &[], GROUP);
+            let Some(run) = run(device, &lowered, &bound) else {
+                println!("device {device}: wave{wave} skipped");
+                continue;
+            };
+            assert_eq!(run.status, 0, "device {device} wave{wave}");
+            assert_eq!(output(&lowered, &run), expected);
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran the workgroup");
+}
