@@ -458,7 +458,7 @@ mod tests {
         for (a, b) in cpu.outputs.iter().zip(&gpu.outputs) {
             assert_eq!(a.actual, b.actual);
         }
-        let evidence = gpu.gpu.unwrap();
+        let evidence = gpu.gpu.as_ref().unwrap();
         assert_eq!(
             (
                 evidence.stats.submitted,
@@ -468,9 +468,18 @@ mod tests {
             (4, 4, 4)
         );
         assert_eq!(evidence.generations, vec![vec![2, 3], vec![3, 5]]);
-        // Per submission, the backings whose version changed, as in CPU replay.
+        // Per submission, the backings it published to, as in CPU replay. The
+        // host write before each submission is not part of it. Generation
+        // numbers are canonical versions, which CPU replay counts separately.
         let changed: Vec<_> = gpu.submissions.iter().map(|s| &s.generations).collect();
-        assert_eq!(changed, [&vec![(0, 2), (1, 3)], &vec![(0, 3), (1, 5)]]);
+        assert_eq!(changed, [&vec![(1, 3)], &vec![(1, 5)]]);
+        let backings = |r: &crate::Report| -> Vec<Vec<usize>> {
+            r.submissions
+                .iter()
+                .map(|s| s.generations.iter().map(|g| g.0).collect())
+                .collect()
+        };
+        assert_eq!(backings(&gpu), backings(&cpu));
         let text = std::str::from_utf8(FIXTURE)
             .unwrap()
             .replacen("work=2", "work=3", 1);
