@@ -245,18 +245,26 @@ it and its later reads must. The runner rejects allocations above the device's
 compare-swap, add, subtract, reverse subtract, signed and unsigned min and max,
 and, or, xor, inc, dec, mask-or, clamped subtract and wrap) follows `interp`:
 active lanes whose dword lies inside the allocation apply it in lane order, each
-getting the value it replaced, and other lanes get 0. A wave's update of a dword
-is one atomic step, as a wave's DS instruction is on the device and in the
-interpreter, so another wave never sees or interleaves with part of it: the lanes
+getting the value it replaced, and other lanes get 0. A wave's entire instruction
+has one order across addresses, matching the wavefront-wide global LDS order
+described by the [AMDGPU GFX10-GFX11 memory model](https://llvm.org/docs/AMDGPUUsage.html#memory-model-gfx10-gfx11).
+For a multiwave workgroup, a finite loop gives each subgroup one turn in subgroup-id
+order; every invocation meets a workgroup barrier before the phase and after each
+turn, outside the selected subgroup's branch. No subgroup spins waiting for another.
+Other LDS observers therefore cannot see a partly completed instruction. The lanes
 of the dword (grouped by the lowest pending lane, one group per dword) fold their
 operations, broadcast lane by lane, from the dword's value, and the lowest lane
-stores the result with a compare-exchange. If another wave changed the dword in
-between, the group folds again from the value seen. `LdsAppend` (`ds_append`,
+stores the result with a compare-exchange. Its retained retry is conservative:
+the ordered phase prevents other waves from contending with it. `LdsAppend` (`ds_append`,
 `ds_consume`) is one atomic add or subtract by the wave's lowest launched lane
 (EXEC doesn't matter, as in `interp`), whose
 old value every lane gets; a counter past the allocation is untouched and reads 0.
 Subgroup barriers before and after each order it with the wave's other LDS
-accesses. Float atomics, with their own rounding and NaN rules, and 64-bit ones,
+accesses. In a multiwave workgroup, atomic and append sites need the same
+all-invocation reachability proof as a workgroup barrier, including loop-limit
+exits; optional sites, sites following or inside loops, and sites bypassed by
+an exit fail with `Error::SkippableAtomic`. Singlewave sites keep the existing
+lowering without these workgroup barriers or restrictions. Float atomics, with their own rounding and NaN rules, and 64-bit ones,
 which need `shaderSharedInt64Atomics`, are rejected.
 
 **Limits.**
@@ -295,10 +303,14 @@ which need `shaderSharedInt64Atomics`, are rejected.
 constant number of instructions per buffer, scalar or LDS dword, lane read, loop
 header, float rounding, minimum or maximum, float-to-integer conversion, LDS atomic
 and return. Verification also constructs dominators, and barrier validation costs
-O(e log b + k*x) time for e edges, k barriers and x exit sites, including loop
+O(e log b + k*x) time for e edges, k synchronization sites and x exit sites, including loop
 headers, with O(v + b + e) memory. A register window costs O(w) selects for w registers. At run time, an
 LDS atomic costs O(a) broadcasts and folds for a active lanes per attempt, and one
-compare-exchange per dword updated and attempt. In a release build, chains of 1,000,
+compare-exchange per dword updated and attempt. Multiwave ordering adds O(s) turn
+and barrier steps per invocation for s subgroups; s is at most 32, checked by the
+1024-invocation workgroup limit before emission. Its emitted loop has constant size
+across increasing workgroup sizes (`multiwave_atomic_synchronization_is_bounded`).
+In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
 in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
 (`Error::TooLarge`). `module_size_grows_linearly_with_the_program`
@@ -353,6 +365,13 @@ decorates its arithmetic `NoContraction`.
   dwords (by lane bit 5, so a wave64 updates both, one group led by lane 32), 20
   times per device; each 32 lanes must get a contiguous run of old values and each
   sum must be 128.
+- `lds_atomic_address_groups_preserve_one_wave_order`: 256 invocations, with
+  alternating waves visiting two counters in opposite lane-address order. Each
+  wave contributes equally to both, so its returned predecessor count must agree
+  across addresses. The unchanged emitter failed this oracle on actual GPU before
+  adding ordered phases; the interpreter passes it.
+- `ordered_lds_appends_keep_each_waves_result`: multiwave append and consume
+  phases retain each wave's own returned counter value.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
   `ComputeRun::run_group` runs the same program as an interpreter wave group.

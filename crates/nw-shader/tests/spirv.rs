@@ -214,6 +214,115 @@ fn barrier_bypassed_by_an_endless_loop_is_rejected() {
     assert!(matches!(result, Err(Error::SkippableBarrier { .. })));
 }
 
+/// Ordered multiwave atomics have workgroup barriers, so they require the
+/// same convergence proof. A single wave needs no additional restriction.
+#[test]
+fn skippable_multiwave_atomic_sites_are_rejected() {
+    for (name, site) in [
+        ("add", ds(0x20, 3, 2, 2, 0, 0, 0)),
+        ("append", ds(0x3E, 3, 0, 0, 0, 0, 0)),
+        ("consume", ds(0x3D, 3, 0, 0, 0, 0, 0)),
+    ] {
+        let finish = |mut code: Vec<u32>| {
+            code.extend(int_programs::store(3));
+            code.push(S_ENDPGM);
+            code
+        };
+        let mut optional = int_programs::prologue();
+        optional.push(vop1(0x02, 20, vgpr(0))); // first invocation of this wave
+        optional.push(sopc(0x06, 20, inline_u32(0)));
+        optional.push(branch(SOPP_CBRANCH_SCC0, site.len() as i32));
+        optional.extend(&site);
+        let mut early = int_programs::prologue();
+        early.push(sopc(0x06, 0, inline_u32(0)));
+        early.push(branch(SOPP_CBRANCH_SCC0, 1));
+        early.push(S_ENDPGM);
+        early.extend(&site);
+        let mut before = int_programs::prologue();
+        counted_loop(&mut before);
+        before.extend(&site);
+        let mut inside = int_programs::prologue();
+        inside.extend(&site);
+        inside.push(branch(SOPP_BRANCH, -(site.len() as i32 + 1)));
+        let mut alternate_loop = int_programs::prologue();
+        alternate_loop.push(vop1(0x02, 20, vgpr(0)));
+        alternate_loop.push(sopc(0x06, 20, inline_u32(0)));
+        alternate_loop.push(branch(SOPP_CBRANCH_SCC0, 1));
+        alternate_loop.push(branch(SOPP_BRANCH, -1));
+        alternate_loop.extend(&site);
+        for (case, code) in [
+            ("optional", optional),
+            ("early return", early),
+            ("earlier loop", before),
+            ("inside loop", inside),
+            ("alternate loop", alternate_loop),
+        ] {
+            let (function, plan) = compile(&finish(code), 32);
+            let result = spirv::emit_compute(&function, &plan, [64, 1, 1], 8);
+            assert!(
+                matches!(result, Err(Error::SkippableAtomic { .. })),
+                "{name} {case}: {result:?}"
+            );
+            spirv::emit_compute(&function, &plan, [32, 1, 1], 8).unwrap();
+        }
+    }
+}
+
+/// The ordering loop has constant source size across increasing workgroup
+/// sizes and two workgroup barriers: before the phase and after each turn.
+#[test]
+fn multiwave_atomic_synchronization_is_bounded() {
+    for site in [ds(0x20, 3, 2, 2, 0, 0, 0), ds(0x3E, 3, 0, 0, 0, 0, 0)] {
+        let mut code = int_programs::prologue();
+        code.extend(site);
+        code.extend(int_programs::store(3));
+        code.push(S_ENDPGM);
+        for wave in [32, 64] {
+            let (function, plan) = compile(&code, wave);
+            let mut sizes = Vec::new();
+            for waves in [1, 2, 4, 8] {
+                let module =
+                    spirv::emit_compute(&function, &plan, [wave * waves, 1, 1], 8).unwrap();
+                let mut constants = std::collections::BTreeMap::new();
+                let mut barriers = 0;
+                let mut at = 5;
+                while at < module.words().len() {
+                    let words = &module.words()[at..];
+                    match words[0] & 0xFFFF {
+                        43 if words[0] >> 16 == 4 => {
+                            constants.insert(words[2], words[3]);
+                        }
+                        224 if constants.get(&words[1]) == Some(&2) => barriers += 1,
+                        _ => {}
+                    }
+                    at += (words[0] >> 16) as usize;
+                }
+                assert_eq!(barriers, if waves == 1 { 0 } else { 2 });
+                if waves > 1 {
+                    eprintln!(
+                        "wave{wave}, {waves} subgroups: {} words, {barriers} workgroup barrier sites",
+                        module.words().len()
+                    );
+                    sizes.push(module.words().len());
+                }
+            }
+            // Only literal constants can be shared differently at these sizes.
+            assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 8);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn ordered_multiwave_atomics_validate_for_vulkan_1_3() {
+    for wave in [32, 64] {
+        let program = int_programs::lds_atomics(wave);
+        let (function, plan) = compile_test(&program.io_test(wave));
+        let module = spirv::emit_compute(&function, &plan, [256, 1, 1], program.lds_bytes).unwrap();
+        validate(&format!("ordered-atomics-wave{wave}"), &module);
+    }
+}
+
 /// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory.
 fn spirv_val() -> PathBuf {
     let name = if cfg!(windows) {

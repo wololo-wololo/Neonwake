@@ -112,6 +112,12 @@ pub enum Error {
     SkippableBarrier {
         value: u32,
     },
+    /// A multiwave LDS atomic/append site that some invocation could skip.
+    /// Its ordered lowering needs workgroup barriers, so the same reachability
+    /// proof as a guest workgroup barrier is required.
+    SkippableAtomic {
+        value: u32,
+    },
     /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
     /// operand type is invalid, so no valid SPIR-V could be emitted for it.
     Invalid(String),
@@ -200,8 +206,9 @@ impl Module {
 ///
 /// Emission is O(v + b) time and memory for v values and b blocks, plus a
 /// constant number of instructions per buffer, scalar or LDS access dword,
-/// LDS atomic, lane read, loop header and return. Verification includes dominator analysis; barrier
-/// validation adds O(e log b + k*x) time for e edges, k barriers and x exit sites.
+/// LDS atomic, lane read, loop header and return. Verification includes dominator
+/// analysis; synchronization validation adds O(e log b + k*x) time for e edges,
+/// k workgroup synchronization sites and x exit sites.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -217,7 +224,6 @@ pub fn emit_compute(
     // The emitter assumes well-formed SSA and operand types, so a function
     // built or edited outside the translator is checked before lowering.
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
-    check_barriers(function)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
     }
@@ -227,6 +233,10 @@ pub fn emit_compute(
     if !invocations.is_some_and(|n| n <= MAX_WORKGROUP_INVOCATIONS) {
         return Err(Error::LocalSize);
     }
+    check_workgroup_sites(
+        function,
+        invocations.is_some_and(|n| n > function.wave_size),
+    )?;
     let buffers = plan.info.buffers.len() as u32;
     let mut bindings = HashMap::default();
     let mut slots = HashMap::default();
@@ -291,6 +301,7 @@ struct Builtins {
     global_id: u32,
     local_index: u32,
     lane: u32,
+    wave: u32,
     /// The lanes the host launched in this subgroup, as a `u32x2` mask.
     present: u32,
 }
@@ -759,6 +770,7 @@ impl<'f> Emitter<'f> {
             global_id,
             local_index,
             lane,
+            wave,
             present,
         });
         let wave_size = self.u32(self.interface.wave_size)?;
@@ -1454,8 +1466,14 @@ impl<'f> Emitter<'f> {
             }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
-            Op::LdsAtomic { op } => self.lds_atomic(v, op, &args)?,
-            Op::LdsAppend { consume } => self.lds_append(v, consume, &args)?,
+            Op::LdsAtomic { op } => {
+                let result = self.ordered_lds(|e| e.lds_atomic(v, op, &args))?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+            }
+            Op::LdsAppend { consume } => {
+                let result = self.ordered_lds(|e| e.lds_append(consume, &args))?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+            }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
@@ -1972,25 +1990,23 @@ impl<'f> Emitter<'f> {
 
     /// `LdsAtomic` on a dword, as the interpreter's: active lanes whose dword
     /// lies inside the allocation apply the operation in lane order, each
-    /// getting the value it replaced; other lanes get 0. The wave's update
-    /// of each dword is one atomic step, as a wave's DS instruction is on the
-    /// device and in the interpreter: the lanes of a dword, lowest first, fold
+    /// getting the value it replaced; other lanes get 0. `ordered_lds` keeps
+    /// the whole instruction in one wavefront-wide order across addresses.
+    /// Within the selected wave, the lanes of a dword, lowest first, fold
     /// their operations from its value, and the lowest of them stores the
-    /// result with a compare-exchange, the group retrying from the value seen
-    /// if another wave changed the dword in between. Subgroup barriers order
-    /// it with the wave's other LDS accesses.
-    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<(), Error> {
+    /// result with a compare-exchange. The retained retry is conservative:
+    /// ordered phases prevent other waves from changing the dword during it.
+    /// Subgroup barriers order it with the wave's other LDS accesses.
+    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<u32, Error> {
         let (addr, data) = (args[0], args[1]);
         let (cmp, exec) = match args {
             [_, _, cmp, exec] => (Some(*cmp), *exec),
             [_, _, exec] => (None, *exec),
             _ => return Err(self.unsupported(v)),
         };
-        let u32_type = self.ty(Type::U32)?;
         let zero = self.u32(0)?;
         if self.lds_words == 0 {
-            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
-            return Ok(());
+            return Ok(zero);
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
         let (inside, pointer, index) = self.lds_word(addr)?;
@@ -2072,8 +2088,41 @@ impl<'f> Emitter<'f> {
             },
         )?;
         self.control_barrier(words::SCOPE_SUBGROUP)?;
-        self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[groups[1]]);
-        Ok(())
+        Ok(groups[1])
+    }
+
+    /// Performs one whole wave's LDS instruction at a time, in subgroup-id
+    /// order, when several waves share this workgroup. All invocations must
+    /// reach this site in the same dynamic order (`check_workgroup_sites` proves
+    /// that before emission). Barriers outside the subgroup selection keep
+    /// ordinary LDS observers from seeing a partially completed instruction.
+    /// The finite turn loop has at most MAX_WORKGROUP_INVOCATIONS / 32 turns;
+    /// no subgroup spins waiting for another subgroup to make progress.
+    fn ordered_lds(
+        &mut self,
+        mut body: impl FnMut(&mut Self) -> Result<u32, Error>,
+    ) -> Result<u32, Error> {
+        let invocations: u32 = self.interface.local_size.iter().product();
+        let waves = invocations.div_ceil(self.interface.wave_size);
+        if waves == 1 {
+            return body(self);
+        }
+        let zero = self.u32(0)?;
+        let limit = self.u32(waves)?;
+        let wave = self.builtins().wave;
+        self.control_barrier(words::SCOPE_WORKGROUP)?;
+        let state = self.while_loop(
+            &[(Type::U32, zero), (Type::U32, zero)],
+            |e, s| e.icmp(op::U_LESS_THAN, s[0], limit),
+            |e, s| {
+                let mine = e.icmp(op::I_EQUAL, wave, s[0])?;
+                let result = e.guarded_value(mine, s[1], |e| body(e))?;
+                e.control_barrier(words::SCOPE_WORKGROUP)?;
+                let next = e.iop_imm(op::I_ADD, s[0], 1)?;
+                Ok(vec![next, result])
+            },
+        )?;
+        Ok(state[1])
     }
 
     /// Emits `while condition(state) { state = body(state) }` as a structured
@@ -2233,13 +2282,12 @@ impl<'f> Emitter<'f> {
     /// whose old value every lane gets; past the allocation the counter is
     /// untouched and 0 returned. Subgroup barriers order it with the wave's
     /// other LDS accesses.
-    fn lds_append(&mut self, v: Value, consume: bool, args: &[u32]) -> Result<(), Error> {
+    fn lds_append(&mut self, consume: bool, args: &[u32]) -> Result<u32, Error> {
         let (addr, count) = (args[0], args[1]);
         let u32_type = self.ty(Type::U32)?;
         let zero = self.u32(0)?;
         if self.lds_words == 0 {
-            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
-            return Ok(());
+            return Ok(zero);
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
         let (inside, pointer, _) = self.lds_word(addr)?;
@@ -2258,13 +2306,15 @@ impl<'f> Emitter<'f> {
         })?;
         self.capabilities
             .insert(capability::GROUP_NON_UNIFORM_BALLOT);
+        let result = self.fresh();
         self.emit_to(
             op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
             u32_type,
-            1 + v.0,
+            result,
             &[scope, old],
         );
-        self.control_barrier(words::SCOPE_SUBGROUP)
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        Ok(result)
     }
 
     /// GLSL `FindILsb` of a 32-bit word.
@@ -2365,25 +2415,30 @@ const INTEGER_ATOMICS: [AtomicOp; 17] = [
     AtomicOp::Wrap,
 ];
 
-/// Fails with [`Error::SkippableBarrier`] unless every invocation reaches each
-/// workgroup barrier: its block must dominate every exit an invocation can
-/// reach (a guest return, an unreachable block, or a loop header's injected
+/// Fails with [`Error::SkippableBarrier`] or [`Error::SkippableAtomic`] unless
+/// every invocation reaches each workgroup synchronization site: a barrier,
+/// or a multiwave LDS atomic/append. Its block must dominate every exit an
+/// invocation can reach (a guest return, an unreachable block, or a loop header's injected
 /// iteration-limit return), and no loop may reach it. O(v + e log b + k*x)
-/// time and O(v + b + e) memory for v values, b blocks, e edges, k barriers
+/// time and O(v + b + e) memory for v values, b blocks, e edges, k sites
 /// and x exit sites (including loop headers).
-fn check_barriers(f: &Function) -> Result<(), Error> {
-    let barriers: Vec<(usize, Value)> = f
+fn check_workgroup_sites(f: &Function, multiwave: bool) -> Result<(), Error> {
+    let sites: Vec<(usize, Value)> = f
         .order
         .iter()
         .flat_map(|&b| {
             f.block(b)
                 .insts
                 .iter()
-                .filter(|&&v| f.op(v) == Op::Barrier)
+                .filter(|&&v| {
+                    f.op(v) == Op::Barrier
+                        || multiwave
+                            && matches!(f.op(v), Op::LdsAtomic { .. } | Op::LdsAppend { .. })
+                })
                 .map(move |&v| (b.index(), v))
         })
         .collect();
-    if barriers.is_empty() {
+    if sites.is_empty() {
         return Ok(());
     }
     let succs = crate::ssa::build::block_successors(f);
@@ -2434,9 +2489,13 @@ fn check_barriers(f: &Function) -> Result<(), Error> {
             }
         }
     }
-    for (block, value) in barriers {
+    for (block, value) in sites {
         if after_loop[block] || !exits.iter().all(|&e| dominance.dominates(block, e)) {
-            return Err(Error::SkippableBarrier { value: value.0 });
+            return Err(if f.op(value) == Op::Barrier {
+                Error::SkippableBarrier { value: value.0 }
+            } else {
+                Error::SkippableAtomic { value: value.0 }
+            });
         }
     }
     Ok(())
