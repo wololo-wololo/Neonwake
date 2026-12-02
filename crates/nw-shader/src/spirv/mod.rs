@@ -7,8 +7,8 @@
 //! be the guest wave (see [`Interface`]). The supported subset is integer and
 //! boolean arithmetic, the f32 operations Vulkan computes exactly, lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
-//! stores, LDS, barriers and scalar loads. Anything else is rejected with
-//! [`Error::Unsupported`].
+//! stores, LDS and its integer atomics, barriers and scalar loads. Anything
+//! else is rejected with [`Error::Unsupported`].
 //!
 //! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
 //! a divergent selection's merge as in the interpreter. Undefined arithmetic
@@ -38,8 +38,8 @@ mod words;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
-    Access, BufferAttr, BufferData, FCmp, Function, ICmp, Merge, Op, Rounding, Scalar, Stage,
-    SystemValue, Terminator, Type, Value,
+    Access, AtomicOp, BufferAttr, BufferData, FCmp, Function, ICmp, Merge, Op, Rounding, Scalar,
+    Stage, SystemValue, Terminator, Type, Value,
 };
 use std::collections::BTreeSet;
 use words::{builtin, capability, decoration, glsl, inst, op, storage};
@@ -183,8 +183,8 @@ impl Module {
 /// dispatch's allocation; accesses past it read 0 and stores are dropped).
 ///
 /// O(v + b) time and memory for v values and b blocks, plus a constant number
-/// of instructions per buffer, scalar or LDS access dword, lane read, loop
-/// header and return.
+/// of instructions per buffer, scalar or LDS access dword, LDS atomic, lane
+/// read, loop header and return.
 pub fn emit_compute(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -1378,26 +1378,16 @@ impl<'f> Emitter<'f> {
                 let bit = self.mask_bit(mask, lane)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[bit]);
             }
+            // A lane read's lane is a guest value, not a constant, so it is a
+            // shuffle too: `OpGroupNonUniformBroadcast` takes a non-constant
+            // lane only with `subgroupBroadcastDynamicId`.
             Op::ReadLane | Op::Shuffle => {
-                let (opcode, capability) = if data.op == Op::ReadLane {
-                    (
-                        op::GROUP_NON_UNIFORM_BROADCAST,
-                        capability::GROUP_NON_UNIFORM_BALLOT,
-                    )
-                } else {
-                    (
-                        op::GROUP_NON_UNIFORM_SHUFFLE,
-                        capability::GROUP_NON_UNIFORM_SHUFFLE,
-                    )
-                };
-                self.capabilities.insert(capability);
-                self.interface.shuffle |= data.op == Op::Shuffle;
                 let present = self.builtins().present;
                 let launched = self.mask_bit(present, args[1])?;
                 let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[launched])?;
                 self.flag(absent, status::ABSENT_LANE)?;
-                let scope = self.u32(words::SCOPE_SUBGROUP)?;
-                self.emit_to(opcode, type_id, id, &[scope, args[0], args[1]]);
+                let value = self.broadcast(args[0], args[1])?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
             Op::UserData(i) if t == Type::U32 => {
                 let word = self.interface.user_data_word(i);
@@ -1450,6 +1440,8 @@ impl<'f> Emitter<'f> {
             }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
+            Op::LdsAtomic { op } => self.lds_atomic(v, op, &args)?,
+            Op::LdsAppend { consume } => self.lds_append(v, consume, &args)?,
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
@@ -1771,10 +1763,10 @@ impl<'f> Emitter<'f> {
         Ok(id)
     }
 
-    /// Whether the dword holding byte `addr` lies inside the allocation, and
-    /// a pointer to it (to word 0 when it does not). The allocation must not
-    /// be empty.
-    fn lds_word(&mut self, addr: u32) -> Result<(u32, u32), Error> {
+    /// Whether the dword holding byte `addr` lies inside the allocation, a
+    /// pointer to it (to word 0 when it does not) and its index. The
+    /// allocation must not be empty.
+    fn lds_word(&mut self, addr: u32) -> Result<(u32, u32, u32), Error> {
         let variable = self.lds_variable()?;
         let index = self.iop_imm(op::SHIFT_RIGHT_LOGICAL, addr, 2)?;
         let words = self.u32(self.lds_words)?;
@@ -1785,7 +1777,7 @@ impl<'f> Emitter<'f> {
         let pointer_type = self.pointer(storage::WORKGROUP, u32_type)?;
         let pointer = self.fresh();
         self.emit_to(op::ACCESS_CHAIN, pointer_type, pointer, &[variable, safe]);
-        Ok((inside, pointer))
+        Ok((inside, pointer, index))
     }
 
     /// The dword holding byte `addr`, or 0 past the allocation.
@@ -1794,7 +1786,7 @@ impl<'f> Emitter<'f> {
         if self.lds_words == 0 {
             return Ok(zero);
         }
-        let (inside, pointer) = self.lds_word(addr)?;
+        let (inside, pointer, _) = self.lds_word(addr)?;
         let u32_type = self.ty(Type::U32)?;
         let word = self.fresh();
         self.emit_to(op::LOAD, u32_type, word, &[pointer]);
@@ -1863,7 +1855,7 @@ impl<'f> Emitter<'f> {
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
         if n == 0 {
-            let (inside, pointer) = self.lds_word(addr)?;
+            let (inside, pointer, _) = self.lds_word(addr)?;
             let write = self.and(inside, exec)?;
             let bits = 8 * access.bytes();
             self.guarded(write, |e| {
@@ -1884,7 +1876,7 @@ impl<'f> Emitter<'f> {
                 self.extract(Type::U32, data, k)?
             };
             let at = self.iop_imm(op::I_ADD, addr, 4 * k)?;
-            let (inside, pointer) = self.lds_word(at)?;
+            let (inside, pointer, _) = self.lds_word(at)?;
             let write = self.and(inside, exec)?;
             self.guarded(write, |e| {
                 inst(&mut e.body, op::STORE, &[pointer, word]);
@@ -1894,50 +1886,362 @@ impl<'f> Emitter<'f> {
         self.control_barrier(words::SCOPE_SUBGROUP)
     }
 
+    /// `LdsAtomic` on a dword, as the interpreter's: active lanes whose dword
+    /// lies inside the allocation apply the operation in lane order, each
+    /// getting the value it replaced; other lanes get 0. The wave's update
+    /// of each dword is one atomic step, as a wave's DS instruction is on the
+    /// device and in the interpreter: the lanes of a dword, lowest first, fold
+    /// their operations from its value, and the lowest of them stores the
+    /// result with a compare-exchange, the group retrying from the value seen
+    /// if another wave changed the dword in between. Subgroup barriers order
+    /// it with the wave's other LDS accesses.
+    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<(), Error> {
+        let (addr, data) = (args[0], args[1]);
+        let (cmp, exec) = match args {
+            [_, _, cmp, exec] => (Some(*cmp), *exec),
+            [_, _, exec] => (None, *exec),
+            _ => return Err(self.unsupported(v)),
+        };
+        let u32_type = self.ty(Type::U32)?;
+        let zero = self.u32(0)?;
+        if self.lds_words == 0 {
+            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
+            return Ok(());
+        }
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        let (inside, pointer, index) = self.lds_word(addr)?;
+        let write = self.and(inside, exec)?;
+        let lane = self.builtins().lane;
+        let false_id = self.constant(Type::BOOL, 0)?;
+        let (b, u) = (Type::BOOL, Type::U32);
+        // One iteration per dword that pending lanes update.
+        let groups = self.while_loop(
+            &[(b, write), (u, zero)],
+            |e, s| e.any(s[0]),
+            |e, s| {
+                let (pending, result) = (s[0], s[1]);
+                let mask = e.ballot(pending)?;
+                let leader = e.lowest_lane(mask)?;
+                let word = e.broadcast(index, leader)?;
+                let same = e.icmp(op::I_EQUAL, index, word)?;
+                let mine = e.and(pending, same)?;
+                let group = e.ballot(mine)?;
+                let leads = e.icmp(op::I_EQUAL, lane, leader)?;
+                let loaded = e.guarded_value(leads, zero, |e| {
+                    let scope = e.u32(words::SCOPE_WORKGROUP)?;
+                    let relaxed = e.u32(words::SEMANTICS_RELAXED)?;
+                    e.emit(op::ATOMIC_LOAD, Type::U32, &[pointer, scope, relaxed])
+                })?;
+                let first = e.broadcast(loaded, leader)?;
+                // Until the leader's compare-exchange sees the folded value.
+                let attempts = e.while_loop(
+                    &[(u, first), (b, false_id), (u, zero)],
+                    |e, s| e.emit(op::LOGICAL_NOT, Type::BOOL, &[s[1]]),
+                    |e, s| {
+                        let expected = s[0];
+                        let lo = e.extract(Type::U32, group, 0)?;
+                        let hi = e.extract(Type::U32, group, 1)?;
+                        // The group's lanes in order, each folding its data.
+                        let folded = e.while_loop(
+                            &[(u, lo), (u, hi), (u, expected), (u, zero)],
+                            |e, s| e.any_bits(s[0], s[1]),
+                            |e, s| {
+                                let (lo, hi, value, before) = (s[0], s[1], s[2], s[3]);
+                                let pair =
+                                    e.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[lo, hi])?;
+                                let next = e.lowest_lane(pair)?;
+                                let d = e.broadcast(data, next)?;
+                                let c = cmp.map(|c| e.broadcast(c, next)).transpose()?;
+                                let turn = e.icmp(op::I_EQUAL, lane, next)?;
+                                let before = e.select(Type::U32, turn, value, before)?;
+                                let value = e.atomic_value(op_, value, d, c)?;
+                                // Clears the lowest bit of (lo, hi).
+                                let in_lo = e.icmp(op::I_NOT_EQUAL, lo, zero)?;
+                                let lo_less = e.iop_imm(op::I_SUB, lo, 1)?;
+                                let lo_less = e.iop(op::BITWISE_AND, lo, lo_less)?;
+                                let hi_less = e.iop_imm(op::I_SUB, hi, 1)?;
+                                let hi_less = e.iop(op::BITWISE_AND, hi, hi_less)?;
+                                let lo = e.select(Type::U32, in_lo, lo_less, lo)?;
+                                let hi = e.select(Type::U32, in_lo, hi, hi_less)?;
+                                Ok(vec![lo, hi, value, before])
+                            },
+                        )?;
+                        let (value, before) = (folded[2], folded[3]);
+                        let seen = e.guarded_value(leads, zero, |e| {
+                            let scope = e.u32(words::SCOPE_WORKGROUP)?;
+                            let relaxed = e.u32(words::SEMANTICS_RELAXED)?;
+                            e.emit(
+                                op::ATOMIC_COMPARE_EXCHANGE,
+                                Type::U32,
+                                &[pointer, scope, relaxed, relaxed, value, expected],
+                            )
+                        })?;
+                        let seen = e.broadcast(seen, leader)?;
+                        let done = e.icmp(op::I_EQUAL, seen, expected)?;
+                        Ok(vec![seen, done, before])
+                    },
+                )?;
+                let result = e.select(Type::U32, mine, attempts[2], result)?;
+                let others = e.emit(op::LOGICAL_NOT, Type::BOOL, &[mine])?;
+                let pending = e.and(pending, others)?;
+                Ok(vec![pending, result])
+            },
+        )?;
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[groups[1]]);
+        Ok(())
+    }
+
+    /// Emits `while condition(state) { state = body(state) }` as a structured
+    /// loop over values of the given types, starting from their initial
+    /// ids, and returns the final state. The condition must be uniform in
+    /// the subgroup when the body holds subgroup operations.
+    fn while_loop(
+        &mut self,
+        initial: &[(Type, u32)],
+        mut condition: impl FnMut(&mut Self, &[u32]) -> Result<u32, Error>,
+        mut body: impl FnMut(&mut Self, &[u32]) -> Result<Vec<u32>, Error>,
+    ) -> Result<Vec<u32>, Error> {
+        let entry = self.current;
+        let [header, block, continue_block, merge] = [(); 4].map(|_| self.fresh());
+        let next: Vec<u32> = initial.iter().map(|_| self.fresh()).collect();
+        inst(&mut self.body, op::BRANCH, &[header]);
+        self.start_block(header);
+        let mut state = Vec::with_capacity(initial.len());
+        for (&(t, first), &later) in initial.iter().zip(&next) {
+            let type_id = self.ty(t)?;
+            let id = self.fresh();
+            inst(
+                &mut self.body,
+                op::PHI,
+                &[type_id, id, first, entry, later, continue_block],
+            );
+            state.push(id);
+        }
+        let go = condition(self, &state)?;
+        inst(
+            &mut self.body,
+            op::LOOP_MERGE,
+            &[merge, continue_block, words::CONTROL_NONE],
+        );
+        inst(&mut self.body, op::BRANCH_CONDITIONAL, &[go, block, merge]);
+        self.start_block(block);
+        let values = body(self, &state)?;
+        inst(&mut self.body, op::BRANCH, &[continue_block]);
+        self.start_block(continue_block);
+        for ((&(t, _), &later), value) in initial.iter().zip(&next).zip(values) {
+            let type_id = self.ty(t)?;
+            self.emit_to(op::COPY_OBJECT, type_id, later, &[value]);
+        }
+        inst(&mut self.body, op::BRANCH, &[header]);
+        self.start_block(merge);
+        Ok(state)
+    }
+
+    /// Whether any lane of the subgroup holds `condition`.
+    fn any(&mut self, condition: u32) -> Result<u32, Error> {
+        let mask = self.ballot(condition)?;
+        let lo = self.extract(Type::U32, mask, 0)?;
+        let hi = self.extract(Type::U32, mask, 1)?;
+        self.any_bits(lo, hi)
+    }
+
+    /// Whether the lane mask `(lo, hi)` is not empty.
+    fn any_bits(&mut self, lo: u32, hi: u32) -> Result<u32, Error> {
+        let either = self.iop(op::BITWISE_OR, lo, hi)?;
+        let zero = self.u32(0)?;
+        self.icmp(op::I_NOT_EQUAL, either, zero)
+    }
+
+    /// The lowest lane of a non-empty lane mask (a `u32x2`).
+    fn lowest_lane(&mut self, mask: u32) -> Result<u32, Error> {
+        let lo = self.extract(Type::U32, mask, 0)?;
+        let hi = self.extract(Type::U32, mask, 1)?;
+        let low = self.find_lsb(lo)?;
+        let high = self.find_lsb(hi)?;
+        let high = self.iop_imm(op::I_ADD, high, 32)?;
+        let zero = self.u32(0)?;
+        let in_lo = self.icmp(op::I_NOT_EQUAL, lo, zero)?;
+        self.select(Type::U32, in_lo, low, high)
+    }
+
+    /// The 32-bit `value` of subgroup lane `lane`, a shuffle, since the
+    /// lane is not a constant.
+    fn broadcast(&mut self, value: u32, lane: u32) -> Result<u32, Error> {
+        self.capabilities
+            .insert(capability::GROUP_NON_UNIFORM_SHUFFLE);
+        self.interface.shuffle = true;
+        let scope = self.u32(words::SCOPE_SUBGROUP)?;
+        self.emit(
+            op::GROUP_NON_UNIFORM_SHUFFLE,
+            Type::U32,
+            &[scope, value, lane],
+        )
+    }
+
+    /// `interp::atomic`'s new value for one of [`INTEGER_ATOMICS`].
+    fn atomic_value(
+        &mut self,
+        op_: AtomicOp,
+        old: u32,
+        data: u32,
+        cmp: Option<u32>,
+    ) -> Result<u32, Error> {
+        let u = Type::U32;
+        let extra = || cmp.expect("the operation has a second data operand");
+        Ok(match op_ {
+            AtomicOp::Swap => data,
+            AtomicOp::CmpSwap => {
+                let equal = self.icmp(op::I_EQUAL, old, extra())?;
+                self.select(u, equal, data, old)?
+            }
+            AtomicOp::Add => self.iop(op::I_ADD, old, data)?,
+            AtomicOp::Sub => self.iop(op::I_SUB, old, data)?,
+            AtomicOp::RSub => self.iop(op::I_SUB, data, old)?,
+            AtomicOp::SMin | AtomicOp::SMax | AtomicOp::UMin | AtomicOp::UMax => {
+                let instruction = match op_ {
+                    AtomicOp::SMin => glsl::S_MIN,
+                    AtomicOp::SMax => glsl::S_MAX,
+                    AtomicOp::UMin => glsl::U_MIN,
+                    _ => glsl::U_MAX,
+                };
+                self.emit(op::EXT_INST, u, &[self.glsl, instruction, old, data])?
+            }
+            AtomicOp::And => self.iop(op::BITWISE_AND, old, data)?,
+            AtomicOp::Or => self.iop(op::BITWISE_OR, old, data)?,
+            AtomicOp::Xor => self.iop(op::BITWISE_XOR, old, data)?,
+            AtomicOp::Inc => {
+                let wraps = self.icmp(op::U_GREATER_THAN_EQUAL, old, data)?;
+                let next = self.iop_imm(op::I_ADD, old, 1)?;
+                let zero = self.u32(0)?;
+                self.select(u, wraps, zero, next)?
+            }
+            AtomicOp::Dec => {
+                let zero = self.u32(0)?;
+                let empty = self.icmp(op::I_EQUAL, old, zero)?;
+                let above = self.icmp(op::U_GREATER_THAN, old, data)?;
+                let wraps = self.emit(op::LOGICAL_OR, Type::BOOL, &[empty, above])?;
+                let next = self.iop_imm(op::I_SUB, old, 1)?;
+                self.select(u, wraps, data, next)?
+            }
+            AtomicOp::MaskOr => {
+                let keep = self.emit(op::NOT, u, &[data])?;
+                let kept = self.iop(op::BITWISE_AND, old, keep)?;
+                self.iop(op::BITWISE_OR, kept, extra())?
+            }
+            AtomicOp::CSub | AtomicOp::Wrap => {
+                let fits = self.icmp(op::U_GREATER_THAN_EQUAL, old, data)?;
+                let less = self.iop(op::I_SUB, old, data)?;
+                let otherwise = if op_ == AtomicOp::Wrap {
+                    self.iop(op::I_ADD, old, extra())?
+                } else {
+                    self.u32(0)?
+                };
+                self.select(u, fits, less, otherwise)?
+            }
+            _ => unreachable!("types_supported admits integer operations only"),
+        })
+    }
+
+    /// `LdsAppend`, as the interpreter's: one atomic add (or subtract) of
+    /// `count` to the counter dword for the wave, by its lowest launched lane
+    /// (EXEC doesn't matter, as in `interp`),
+    /// whose old value every lane gets; past the allocation the counter is
+    /// untouched and 0 returned. Subgroup barriers order it with the wave's
+    /// other LDS accesses.
+    fn lds_append(&mut self, v: Value, consume: bool, args: &[u32]) -> Result<(), Error> {
+        let (addr, count) = (args[0], args[1]);
+        let u32_type = self.ty(Type::U32)?;
+        let zero = self.u32(0)?;
+        if self.lds_words == 0 {
+            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[zero]);
+            return Ok(());
+        }
+        self.control_barrier(words::SCOPE_SUBGROUP)?;
+        let (inside, pointer, _) = self.lds_word(addr)?;
+        let scope = self.u32(words::SCOPE_SUBGROUP)?;
+        let elected = self.emit(op::GROUP_NON_UNIFORM_ELECT, Type::BOOL, &[scope])?;
+        let add = self.and(elected, inside)?;
+        let old = self.guarded_value(add, zero, |e| {
+            let opcode = if consume {
+                op::ATOMIC_I_SUB
+            } else {
+                op::ATOMIC_I_ADD
+            };
+            let scope = e.u32(words::SCOPE_WORKGROUP)?;
+            let relaxed = e.u32(words::SEMANTICS_RELAXED)?;
+            e.emit(opcode, Type::U32, &[pointer, scope, relaxed, count])
+        })?;
+        self.capabilities
+            .insert(capability::GROUP_NON_UNIFORM_BALLOT);
+        self.emit_to(
+            op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
+            u32_type,
+            1 + v.0,
+            &[scope, old],
+        );
+        self.control_barrier(words::SCOPE_SUBGROUP)
+    }
+
+    /// GLSL `FindILsb` of a 32-bit word.
+    fn find_lsb(&mut self, word: u32) -> Result<u32, Error> {
+        self.emit(
+            op::EXT_INST,
+            Type::U32,
+            &[self.glsl, glsl::FIND_I_LSB, word],
+        )
+    }
+
+    /// Runs `body` where `condition` holds, and returns its value there and
+    /// `otherwise` elsewhere.
+    fn guarded_value(
+        &mut self,
+        condition: u32,
+        otherwise: u32,
+        body: impl FnOnce(&mut Self) -> Result<u32, Error>,
+    ) -> Result<u32, Error> {
+        let entry = self.current;
+        let (mut value, mut end) = (0, 0);
+        self.guarded(condition, |e| {
+            value = body(e)?;
+            end = e.current;
+            Ok(())
+        })?;
+        let u32_type = self.ty(Type::U32)?;
+        let id = self.fresh();
+        inst(
+            &mut self.body,
+            op::PHI,
+            &[u32_type, id, value, end, otherwise, entry],
+        );
+        Ok(id)
+    }
+
     /// Atomically sets the workgroup word at `pointer` to
     /// `(old & keep) | value`, retrying until no other invocation changed it
     /// in between. Each retry follows another invocation's success, so the
     /// loop ends.
     fn replace_bits(&mut self, pointer: u32, keep: u32, value: u32) -> Result<(), Error> {
-        let u32_type = self.ty(Type::U32)?;
         let scope = self.u32(words::SCOPE_WORKGROUP)?;
         let relaxed = self.u32(words::SEMANTICS_RELAXED)?;
-        let first = self.fresh();
-        self.emit_to(op::ATOMIC_LOAD, u32_type, first, &[pointer, scope, relaxed]);
-        let entry = self.current;
-        let [header, body, retry, merge] = [(); 4].map(|_| self.fresh());
-        inst(&mut self.body, op::BRANCH, &[header]);
-        self.start_block(header);
-        let (expected, seen) = (self.fresh(), self.fresh());
-        inst(
-            &mut self.body,
-            op::PHI,
-            &[u32_type, expected, first, entry, seen, retry],
-        );
-        inst(
-            &mut self.body,
-            op::LOOP_MERGE,
-            &[merge, retry, words::CONTROL_NONE],
-        );
-        inst(&mut self.body, op::BRANCH, &[body]);
-        self.start_block(body);
-        let kept = self.iop(op::BITWISE_AND, expected, keep)?;
-        let new = self.iop(op::BITWISE_OR, kept, value)?;
-        self.emit_to(
-            op::ATOMIC_COMPARE_EXCHANGE,
-            u32_type,
-            seen,
-            &[pointer, scope, relaxed, relaxed, new, expected],
-        );
-        let done = self.icmp(op::I_EQUAL, seen, expected)?;
-        inst(
-            &mut self.body,
-            op::BRANCH_CONDITIONAL,
-            &[done, merge, retry],
-        );
-        self.start_block(retry);
-        inst(&mut self.body, op::BRANCH, &[header]);
-        self.start_block(merge);
+        let first = self.emit(op::ATOMIC_LOAD, Type::U32, &[pointer, scope, relaxed])?;
+        let false_id = self.constant(Type::BOOL, 0)?;
+        self.while_loop(
+            &[(Type::U32, first), (Type::BOOL, false_id)],
+            |e, s| e.emit(op::LOGICAL_NOT, Type::BOOL, &[s[1]]),
+            |e, s| {
+                let expected = s[0];
+                let kept = e.iop(op::BITWISE_AND, expected, keep)?;
+                let new = e.iop(op::BITWISE_OR, kept, value)?;
+                let seen = e.emit(
+                    op::ATOMIC_COMPARE_EXCHANGE,
+                    Type::U32,
+                    &[pointer, scope, relaxed, relaxed, new, expected],
+                )?;
+                let done = e.icmp(op::I_EQUAL, seen, expected)?;
+                Ok(vec![seen, done])
+            },
+        )?;
         Ok(())
     }
 
@@ -1954,6 +2258,28 @@ impl<'f> Emitter<'f> {
         Ok(())
     }
 }
+
+/// The 32-bit LDS atomic operations lowered; the float ones have their own
+/// rounding and NaN rules.
+const INTEGER_ATOMICS: [AtomicOp; 17] = [
+    AtomicOp::Swap,
+    AtomicOp::CmpSwap,
+    AtomicOp::Add,
+    AtomicOp::Sub,
+    AtomicOp::RSub,
+    AtomicOp::SMin,
+    AtomicOp::SMax,
+    AtomicOp::UMin,
+    AtomicOp::UMax,
+    AtomicOp::And,
+    AtomicOp::Or,
+    AtomicOp::Xor,
+    AtomicOp::Inc,
+    AtomicOp::Dec,
+    AtomicOp::MaskOr,
+    AtomicOp::CSub,
+    AtomicOp::Wrap,
+];
 
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
 /// handles with the interpreter's meaning. Vector arithmetic is rejected: the
@@ -2012,6 +2338,19 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
+        // 32-bit integer operations; the float ones have their own rounding
+        // and NaN rules, and 64-bit ones need shaderSharedInt64Atomics.
+        Op::LdsAtomic { op } => {
+            let integer = INTEGER_ATOMICS.contains(&op);
+            let second = matches!(op, AtomicOp::CmpSwap | AtomicOp::MaskOr | AtomicOp::Wrap);
+            let data = if second { 2 } else { 1 };
+            integer
+                && t == Type::U32
+                && a.len() == 2 + data
+                && a[..1 + data].iter().all(|&x| x == Type::U32)
+                && a[1 + data] == Type::BOOL
+        }
+        Op::LdsAppend { .. } => t == Type::U32 && a == [Type::U32; 2],
         Op::FAdd | Op::FSub | Op::FMul | Op::FMin | Op::FMax => {
             t == Type::F32 && a == [Type::F32; 2]
         }

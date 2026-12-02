@@ -109,6 +109,8 @@ pub mod op {
     pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_LOAD: u16 = 227;
     pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const ATOMIC_I_ADD: u16 = 234;
+    pub const ATOMIC_I_SUB: u16 = 235;
     pub const ATOMIC_OR: u16 = 241;
     pub const PHI: u16 = 245;
     pub const LOOP_MERGE: u16 = 246;
@@ -117,7 +119,8 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN: u16 = 253;
-    pub const GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
+    pub const GROUP_NON_UNIFORM_ELECT: u16 = 333;
+    pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 }

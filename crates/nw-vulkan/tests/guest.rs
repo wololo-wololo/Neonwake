@@ -687,3 +687,62 @@ fn out_of_range_float_conversions_set_undefined() {
     }
     assert!(ran > 0, "no device ran the conversions");
 }
+
+/// Eight wave32 waves (or four wave64 ones) of a workgroup add 1 with
+/// `ds_add_rtn_u32` to LDS dword 0 (lanes whose bit 5 is clear) or 1, then
+/// read it after `s_barrier`. A wave's update of a dword is one atomic step,
+/// as on the device and in the interpreter: each run of 32 lanes gets a
+/// contiguous run of old values, in lane order, the runs of a dword in some
+/// order, and nothing is lost. A wave64 updates both dwords, the second for
+/// a group led by lane 32. Repeated, since a lost or interleaved update would
+/// show only as a race.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn lds_atomics_are_one_step_per_wave() {
+    const GROUP: usize = 256;
+    let mut code = vec![
+        vop2(0x16, 4, inline_u32(3), 0), // v_lshrrev_b32 v4, 3, v0
+        vop2(0x1B, 4, inline_u32(4), 4), // v_and_b32 v4, 4, v4
+        vop1(OP_V_MOV_B32, 5, inline_u32(1)),
+    ];
+    code.extend(ds(0x20, 3, 4, 5, 0, 0, 0)); // ds_add_rtn_u32 v3, v4, v5
+    code.push(sopp(0x0A, 0)); // s_barrier
+    code.extend(ds(0x36, 6, 4, 0, 0, 0, 0)); // ds_read_b32 v6, v4
+    code.push(vop2(0x1A, 6, inline_u32(16), 6)); // v_lshlrev_b32 v6, 16, v6
+    code.push(vop2(0x1C, 3, vgpr(3), 6)); // v_or_b32 v3, v3, v6
+    code.extend(int_programs::store(3));
+    code.push(S_ENDPGM);
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let test = IoTest::with_wave(&code, wave, GROUP as u32, GROUP);
+            let lowered = lower_run(&test.run, &[], [GROUP as u32, 1, 1], 8, |_| {});
+            for _ in 0..20 {
+                let bound = buffers(&lowered, &[], GROUP);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    println!("device {device}: wave{wave} skipped");
+                    break;
+                };
+                assert_eq!(run.status, 0, "device {device} wave{wave}");
+                let out = &output(&lowered, &run)[..GROUP];
+                let half = GROUP as u32 / 2;
+                assert!(out.iter().all(|&w| w >> 16 == half), "{out:x?}");
+                let mut bases = [Vec::new(), Vec::new()];
+                for (k, lanes) in out.chunks(32).enumerate() {
+                    let base = lanes[0] & 0xFFFF;
+                    for (t, &w) in lanes.iter().enumerate() {
+                        assert_eq!(w & 0xFFFF, base + t as u32, "device {device} wave{wave}");
+                    }
+                    bases[k % 2].push(base);
+                }
+                for mut dword in bases {
+                    dword.sort_unstable();
+                    let runs: Vec<u32> = (0..half).step_by(32).collect();
+                    assert_eq!(dword, runs, "device {device} wave{wave}");
+                }
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the workgroup");
+}

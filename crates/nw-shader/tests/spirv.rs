@@ -351,3 +351,22 @@ fn float_programs_declare_their_controls_and_validate() {
         }
     }
 }
+
+/// Float LDS atomics, with their own rounding and NaN rules, and 64-bit ones
+/// are rejected rather than lowered as integer ones.
+#[test]
+fn float_and_wide_lds_atomics_are_rejected() {
+    // ds_add_f32, ds_cmpst_rtn_f32, ds_min_rtn_f32, ds_add_rtn_f32,
+    // ds_add_rtn_u64
+    for op in [0x15, 0x31, 0x32, 0x55, 0x60] {
+        let mut code = int_programs::prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.extend(ds(op, 4, 1, 2, 3, 0, 0));
+        code.extend(int_programs::store(4));
+        code.push(S_ENDPGM);
+        assert!(
+            matches!(lower(&code, 32, 256), Err(Error::Unsupported { .. })),
+            "opcode {op:#x}"
+        );
+    }
+}

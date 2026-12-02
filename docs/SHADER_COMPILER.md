@@ -118,14 +118,15 @@ so it adds no dependency and no imported code.
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
 compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; `s_barrier`; scalar loads that
+writes of bytes, half-words and 1 to 4 dwords; 32-bit integer LDS atomics,
+`ds_append` and `ds_consume`; `s_barrier`; scalar loads that
 the host performs or that read a planned buffer; and the f32 operations that Vulkan
 computes exactly (see Floats). Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
 the other float operations, f16 and f64, vector arithmetic (the
 interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads from device addresses, LDS atomics and
-appends, GDS, images and buffer atomics.
+formatted buffer accesses, scalar loads from device addresses, float and 64-bit LDS
+atomics, GDS, images and buffer atomics.
 Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
 only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
 
@@ -137,7 +138,11 @@ the guest layout set a status bit, as does a lane read from a lane the host didn
 launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
-whole wave.
+whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
+to a subgroup shuffle like a shuffle, since `OpGroupNonUniformBroadcast` takes a
+non-constant lane only with `subgroupBroadcastDynamicId`; so do the LDS atomics'
+broadcasts. Modules that use them need the device's subgroup shuffle support
+(`Interface::shuffle`).
 
 **Undefined results and loops.** A lane that computes a division by zero (the
 divisor is replaced by one), a shift by at least the width or a bit field past 32
@@ -222,6 +227,24 @@ it and its later reads must. The runner rejects allocations above the device's
 `maxComputeSharedMemorySize`, or devices without
 `shaderZeroInitializeWorkgroupMemory`, with `UnsupportedDevice`.
 
+**LDS atomics.** An `LdsAtomic` with a 32-bit integer operation (swap,
+compare-swap, add, subtract, reverse subtract, signed and unsigned min and max,
+and, or, xor, inc, dec, mask-or, clamped subtract and wrap) follows `interp`:
+active lanes whose dword lies inside the allocation apply it in lane order, each
+getting the value it replaced, and other lanes get 0. A wave's update of a dword
+is one atomic step, as a wave's DS instruction is on the device and in the
+interpreter, so another wave never sees or interleaves with part of it: the lanes
+of the dword (grouped by the lowest pending lane, one group per dword) fold their
+operations, broadcast lane by lane, from the dword's value, and the lowest lane
+stores the result with a compare-exchange. If another wave changed the dword in
+between, the group folds again from the value seen. `LdsAppend` (`ds_append`,
+`ds_consume`) is one atomic add or subtract by the wave's lowest launched lane
+(EXEC doesn't matter, as in `interp`), whose
+old value every lane gets; a counter past the allocation is untouched and reads 0.
+Subgroup barriers before and after each order it with the wave's other LDS
+accesses. Float atomics, with their own rounding and NaN rules, and 64-bit ones,
+which need `shaderSharedInt64Atomics`, are rejected.
+
 **Limits.**
 
 - Within one instruction, SPIR-V doesn't define the order of different lanes'
@@ -251,8 +274,10 @@ it and its later reads must. The runner rejects allocations above the device's
 
 **Cost.** Lowering takes O(v + b) time and memory for v values and b blocks, plus a
 constant number of instructions per buffer, scalar or LDS dword, lane read, loop
-header, float rounding, minimum or maximum, float-to-integer conversion and return. A register
-window costs O(w) selects for w registers. In a release build, chains of 1,000,
+header, float rounding, minimum or maximum, float-to-integer conversion, LDS atomic
+and return. A register window costs O(w) selects for w registers. At run time, an
+LDS atomic costs O(a) broadcasts and folds for a active lanes per attempt, and one
+compare-exchange per dword updated and attempt. In a release build, chains of 1,000,
 2,000, 4,000 and 8,000 instructions emitted 6,504, 11,504, 21,504 and 41,504 words
 in 0.16, 0.25, 0.49 and 1.0 ms. Ids are checked against SPIR-V's universal bound
 (`Error::TooLarge`). `module_size_grows_linearly_with_the_program`
@@ -265,7 +290,7 @@ every float program, after checking that it declares the float controls and
 decorates its arithmetic `NoContraction`.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Eleven integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
+- Twelve integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
   with expected values computed without the compiler. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
@@ -275,6 +300,11 @@ decorates its arithmetic `NoContraction`.
   `lds-forms` covers zero-initialized LDS, a 64-bit store, a half-word store with
   lanes masked off by EXEC, unsigned half-word and signed byte reads, and a
   two-dword read whose address wraps.
+  `lds-atomics` applies every integer atomic to dwords all lanes share, so each
+  lane's result depends on the lanes before it, adds and swaps at addresses from
+  the input that spread lanes over sixteen dwords, half of them past the
+  allocation, and also covers an address past the allocation, lanes masked off by EXEC, two appends and a consume, an append
+  past the allocation and a readback, against a sequential model.
   `scalar-loads` reads an `s_load` the host performed, and `s_buffer_load`s from
   their buffer: at a constant offset, and with offsets from a VGPR past the end,
   past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
@@ -295,6 +325,10 @@ decorates its arithmetic `NoContraction`.
   edit that skips the translator's clamp: `UNDEFINED` exactly for NaN and for
   values out of range.
 - Every lane stores a different byte to one LDS byte; the result must be one lane's.
+- `lds_atomics_are_one_step_per_wave`: 256 invocations add 1 to one of two LDS
+  dwords (by lane bit 5, so a wave64 updates both, one group led by lane 32), 20
+  times per device; each 32 lanes must get a contiguous run of old values and each
+  sum must be 128.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
   `ComputeRun::run_group` runs the same program as an interpreter wave group.
@@ -338,6 +372,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: scalar loads through the device-address table, LDS atomics, float operations with float controls validated on
-each supported device profile, a guest vertex and fragment pair, and binding guest
-memory through the scheduler.
+Next: scalar loads through the device-address table, float and 64-bit LDS atomics,
+GDS, the float operations Vulkan doesn't compute exactly, a guest vertex and
+fragment pair, and binding guest memory through the scheduler.

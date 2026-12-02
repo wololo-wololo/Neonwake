@@ -1312,6 +1312,180 @@ pub mod int_programs {
         }
     }
 
+    /// LDS atomics within one wave, with a 256-byte allocation. Every lane
+    /// applies each returning atomic to the same dword, so each lane's
+    /// result depends on the lanes before it:
+    /// - dwords 0..=9: add, inc (limit 5), compare-swap (comparator tid, new
+    ///   value tid + 1, so each lane succeeds only after the previous one),
+    ///   signed max, mask-or (mask 0xF0F0F0F0), wrap (7, tid), dec (5),
+    ///   reverse subtract, subtract and signed min, with the input x;
+    /// - dword 10: swap in x, then unsigned min with 4 tid; dword 11:
+    ///   unsigned max; dword 12: or x, xor 4 tid, and 0xF0F0F0F0;
+    /// - an add at byte 256, past the allocation, returning 0;
+    /// - `ds_append` twice and `ds_consume` on dword 13, and `ds_append` past
+    ///   the allocation;
+    /// - with EXEC holding the even lanes, an add on dword 14 and an append
+    ///   on dword 15 (the odd lanes keep their registers);
+    /// - reads dword tid % 16 after all of them;
+    /// - adds x and swaps in tid at dword 56 + (x & 15), spreading lanes over
+    ///   sixteen dwords, those from 64 past the allocation, and reads dword
+    ///   56 + tid % 8.
+    ///
+    /// v3 folds the results in order, rotating left by 3 before each XOR.
+    pub fn lds_atomics() -> IntProgram {
+        const LITERAL: u32 = 255;
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(5)));
+        code.push(vop2(0x25, 10, inline_u32(1), 0)); // v_add_nc_u32 v10, 1, v0
+        code.extend([vop1(OP_V_MOV_B32, 13, LITERAL), 0xF0F0_F0F0]);
+        code.push(vop1(OP_V_MOV_B32, 14, inline_u32(7)));
+        code.extend([vop1(OP_V_MOV_B32, 15, LITERAL), 0x100]);
+        code.extend([vop1(OP_V_MOV_B32, 41, LITERAL), 0x77]);
+        code.extend([vop1(OP_V_MOV_B32, 42, LITERAL), 0x99]);
+        // (opcode, vdst, addr, data0, data1, byte offset)
+        let atomics = [
+            (0x20, 20, 4, 2, 0, 0),     // ds_add_rtn_u32
+            (0x23, 21, 4, 8, 0, 4),     // ds_inc_rtn_u32
+            (0x30, 22, 4, 0, 10, 8),    // ds_cmpst_rtn_b32
+            (0x26, 23, 4, 2, 0, 12),    // ds_max_rtn_i32
+            (0x2C, 24, 4, 13, 2, 16),   // ds_mskor_rtn_b32
+            (0x34, 25, 4, 14, 0, 20),   // ds_wrap_rtn_b32
+            (0x24, 26, 4, 8, 0, 24),    // ds_dec_rtn_u32
+            (0x22, 27, 4, 2, 0, 28),    // ds_rsub_rtn_u32
+            (0x21, 28, 4, 2, 0, 32),    // ds_sub_rtn_u32
+            (0x25, 29, 4, 2, 0, 36),    // ds_min_rtn_i32
+            (0x2D, 30, 4, 2, 0, 40),    // ds_wrxchg_rtn_b32
+            (0x27, 31, 4, 1, 0, 40),    // ds_min_rtn_u32
+            (0x28, 32, 4, 2, 0, 44),    // ds_max_rtn_u32
+            (0x2A, 33, 4, 2, 0, 48),    // ds_or_rtn_b32
+            (0x2B, 34, 4, 1, 0, 48),    // ds_xor_rtn_b32
+            (0x29, 35, 4, 13, 0, 48),   // ds_and_rtn_b32
+            (0x20, 36, 15, 2, 0, 0),    // ds_add_rtn_u32 past the allocation
+            (0x3E, 37, 0, 0, 0, 52),    // ds_append
+            (0x3E, 38, 0, 0, 0, 52),    // ds_append
+            (0x3D, 39, 0, 0, 0, 52),    // ds_consume
+            (0x3E, 40, 0, 0, 0, 0x100), // ds_append past the allocation
+        ];
+        for (op, vdst, addr, d0, d1, offset) in atomics {
+            code.extend(ds(op, vdst, addr, d0, d1, offset & 0xFF, offset >> 8));
+        }
+        code.push(sop1(0x03, 30, EXEC_LO)); // s_mov_b32 s30, exec_lo
+        code.extend([sop1(0x03, EXEC_LO, LITERAL), 0x5555_5555]);
+        code.extend(ds(0x20, 41, 4, 2, 0, 56, 0)); // ds_add_rtn_u32
+        code.extend(ds(0x3E, 42, 0, 0, 0, 60, 0)); // ds_append
+        code.push(sop1(0x03, EXEC_LO, 30)); // s_mov_b32 exec_lo, s30
+        code.extend([vop2(0x1B, 44, LITERAL, 1), 0x3C]); // v_and_b32 v44, 0x3c, v1
+        code.extend(ds(0x36, 43, 44, 0, 0, 0, 0)); // ds_read_b32 v43, v44
+        // v48 = 224 + 4 (x & 15): dwords 56..=71, from 64 past the allocation.
+        code.push(vop2(0x1B, 48, inline_u32(15), 2)); // v_and_b32 v48, 15, v2
+        code.push(vop2(0x1A, 48, inline_u32(2), 48)); // v_lshlrev_b32 v48, 2, v48
+        code.extend([vop2(0x25, 48, LITERAL, 48), 224]); // v_add_nc_u32 v48, 224, v48
+        code.extend(ds(0x20, 45, 48, 2, 0, 0, 0)); // ds_add_rtn_u32 v45, v48, v2
+        code.extend(ds(0x2D, 46, 48, 0, 0, 0, 0)); // ds_wrxchg_rtn_b32 v46, v48, v0
+        code.push(vop2(0x1B, 49, inline_u32(28), 1)); // v_and_b32 v49, 28, v1
+        code.extend([vop2(0x25, 49, LITERAL, 49), 224]); // v_add_nc_u32 v49, 224, v49
+        code.extend(ds(0x36, 47, 49, 0, 0, 0, 0)); // ds_read_b32 v47, v49
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        for r in (20..=43).chain(45..=47) {
+            // v_alignbit_b32 v3, v3, v3, 29; v_xor_b32 v3, v<r>, v3
+            code.extend(vop3(0x14E, 3, vgpr(3), vgpr(3), inline_u32(29)));
+            code.push(vop2(0x1D, 3, vgpr(r), 3));
+        }
+        let input: Vec<u32> = (0..LANES as u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9) ^ (i << 3))
+            .collect();
+
+        // Each atomic applied lane by lane, returning the old values.
+        fn apply(
+            words: &mut [u32],
+            word: usize,
+            lanes: impl Iterator<Item = usize>,
+            f: impl Fn(u32, usize) -> u32,
+        ) -> [Option<u32>; LANES] {
+            let mut olds = [None; LANES];
+            for t in lanes {
+                olds[t] = Some(words[word]);
+                words[word] = f(words[word], t);
+            }
+            olds
+        }
+        let mut words = [0u32; 64];
+        let w = &mut words;
+        let x = |t: usize| input[t];
+        let t32 = |t: usize| t as u32;
+        let all = || 0..LANES;
+        let mut results: Vec<[Option<u32>; LANES]> = vec![
+            apply(w, 0, all(), |o, t| o.wrapping_add(x(t))),
+            apply(w, 1, all(), |o, _| if o >= 5 { 0 } else { o + 1 }),
+            apply(w, 2, all(), |o, t| if o == t32(t) { t32(t) + 1 } else { o }),
+            apply(w, 3, all(), |o, t| (o as i32).max(x(t) as i32) as u32),
+            apply(w, 4, all(), |o, t| (o & !0xF0F0_F0F0) | x(t)),
+            apply(w, 5, all(), |o, t| {
+                if o >= 7 {
+                    o - 7
+                } else {
+                    o.wrapping_add(t32(t))
+                }
+            }),
+            apply(w, 6, all(), |o, _| if o == 0 || o > 5 { 5 } else { o - 1 }),
+            apply(w, 7, all(), |o, t| x(t).wrapping_sub(o)),
+            apply(w, 8, all(), |o, t| o.wrapping_sub(x(t))),
+            apply(w, 9, all(), |o, t| (o as i32).min(x(t) as i32) as u32),
+            apply(w, 10, all(), |_, t| x(t)),
+            apply(w, 10, all(), |o, t| o.min(4 * t32(t))),
+            apply(w, 11, all(), |o, t| o.max(x(t))),
+            apply(w, 12, all(), |o, t| o | x(t)),
+            apply(w, 12, all(), |o, t| o ^ (4 * t32(t))),
+            apply(w, 12, all(), |o, _| o & 0xF0F0_F0F0),
+        ];
+        // Past the allocation, and the wave-wide counters of dword 13.
+        results.push([Some(0); LANES]);
+        for (count, consume) in [(32, false), (32, false), (32, true)] {
+            let old = w[13];
+            w[13] = if consume { old - count } else { old + count };
+            results.push([Some(old); LANES]);
+        }
+        results.push([Some(0); LANES]);
+        let masked = apply(w, 14, all().step_by(2), |o, t| o.wrapping_add(x(t)));
+        results.push(masked.map(|r| Some(r.unwrap_or(0x77))));
+        let old = w[15];
+        w[15] += 16;
+        results.push(std::array::from_fn(|t| {
+            Some(if t % 2 == 0 { old } else { 0x99 })
+        }));
+        results.push(std::array::from_fn(|t| Some(words[t % 16])));
+        // Lanes spread over dwords 56..=71 by their input; past 63 they read 0.
+        let spread = |t: usize| 56 + (input[t] & 15) as usize;
+        for f in [|o: u32, x: u32, _| o.wrapping_add(x), |_, _, t: u32| t] {
+            results.push(std::array::from_fn(|t| {
+                let word = spread(t);
+                Some(words.get_mut(word).map_or(0, |w| {
+                    let old = *w;
+                    *w = f(old, input[t], t as u32);
+                    old
+                }))
+            }));
+        }
+        results.push(std::array::from_fn(|t| Some(words[56 + t % 8])));
+
+        let expected = (0..LANES)
+            .map(|t| {
+                results
+                    .iter()
+                    .fold(0u32, |acc, r| acc.rotate_left(3) ^ r[t].unwrap())
+            })
+            .collect();
+        IntProgram {
+            name: "lds-atomics",
+            lds_bytes: 256,
+            constants: Vec::new(),
+            code: finish(code, 3),
+            input,
+            expected,
+        }
+    }
+
     pub fn all() -> Vec<IntProgram> {
         vec![
             if_else(),
@@ -1324,6 +1498,7 @@ pub mod int_programs {
             int_ops(),
             lds_exchange(),
             lds_forms(),
+            lds_atomics(),
             scalar_loads(),
         ]
     }
