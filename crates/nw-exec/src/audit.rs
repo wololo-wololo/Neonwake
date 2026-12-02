@@ -105,23 +105,95 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
     Ok(plan)
 }
 
-// Translated import calls contain a reserved eight-byte patch slot. It is filled
-// only by the native backend with our own service bridge's address.
+// Translated import calls, TLS loads and safepoint polls contain reserved
+// eight-byte patch slots. Only the native backend fills them, with our own
+// helpers' addresses.
 /// # Safety-usable invariant
 ///
 /// A `Translation` is only built by `translate`. Its `bytes` are a function
-/// made only of the encodings `translate` accepts, ending in one RET at stack
-/// depth zero. Patch every `imports` slot with the address of an `Entry`-ABI
-/// function and every `tls` slot with the address of `nw_exec_tls_load`, and
-/// the bytes, entered at their first byte with the six-u64 SysV `Entry` ABI,
-/// access only registers and a fixed-size stack frame below the entry RSP,
-/// call only those patched targets, and return with RSP restored.
+/// made only of the encodings `translate` accepts and the poll sequences it
+/// inserts. Patch every `imports` slot with the address of an `Entry`-ABI
+/// function, every `tls` slot with the address of `nw_exec_tls_load` and every
+/// `polls` slot with the address of `nw_exec_poll`. Then the bytes, entered at
+/// their first byte with the `Entry` ABI (six u64 SysV register arguments and a
+/// seventh, stack, argument that is the address of an `AtomicBool` live for
+/// the call), access only registers, a fixed-size stack frame below the entry
+/// RSP, the seventh argument's stack slot and one byte at that address (read
+/// only), call only those patched targets, and return with RSP restored. Every
+/// backward branch targets an earlier instruction start of the same function at
+/// the same stack depth and is preceded by a poll: when the flag byte is
+/// nonzero it calls `nw_exec_poll`, and a nonzero result in R11 returns from
+/// the function at once with RSP restored, so no further guest instruction of
+/// that frame runs.
 pub(crate) struct Translation {
     pub bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
     pub imports: Vec<usize>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
     pub tls: Vec<usize>,
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub polls: Vec<usize>,
+}
+
+/// The most bytes one guest instruction translates to (a poll and its branch
+/// take 65); the per-function cap check keeps this margin.
+const MAX_EXPANSION: usize = 128;
+/// Physical stack bytes between a poll's RSP and the entry RSP, before the
+/// guest's own adjustment: saved flags and R11 (16) and the red zone (128).
+const POLL_FRAME: usize = 16 + 128;
+
+/// Emits a safepoint poll, then the guest's backward conditional branch
+/// `condition` from the instruction at `at` (`length` bytes) to `target`.
+/// `starts[i]` is `(translated offset, stack depth)` for each earlier guest
+/// instruction start `i`, so the lookup is O(1).
+#[allow(clippy::too_many_arguments)]
+fn back_edge(
+    out: &mut Vec<u8>,
+    polls: &mut Vec<usize>,
+    starts: &[Option<(usize, usize)>],
+    at: usize,
+    length: usize,
+    displacement: i64,
+    condition: u8,
+    stack: usize,
+) -> Result<(), Error> {
+    let target = (at + length) as i64 + displacement;
+    // Forward and out-of-function targets stay rejected, as before loops.
+    if target < 0 || target >= at as i64 {
+        return Err(Error::UnsupportedInstruction);
+    }
+    let (to, depth) = starts[target as usize].ok_or(Error::Range)?;
+    if depth != stack {
+        return Err(Error::Stack);
+    }
+    let frame = (POLL_FRAME + stack) as i32;
+    // Fast path: pushfq; push r11; mov r11, [rsp+frame+8] (the seventh entry
+    // argument); cmp byte [r11], 0; je resume.
+    out.extend_from_slice(&[0x9c, 0x41, 0x53, 0x4c, 0x8b, 0x9c, 0x24]);
+    out.extend_from_slice(&(frame + 8).to_le_bytes());
+    out.extend_from_slice(&[0x41, 0x80, 0x3b, 0, 0x74, 0]);
+    let skip = out.len() - 1;
+    // Slow path: call the helper on a 16-byte aligned stack, as for TLS.
+    if stack == 0 {
+        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 0xf8]);
+    }
+    out.extend_from_slice(&[0x49, 0xbb]);
+    polls.push(out.len());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&[0x41, 0xff, 0xd3]);
+    if stack == 0 {
+        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 8]);
+    }
+    // test r11, r11; jz resume; else lea rsp, [rsp+frame]; xor eax, eax; ret.
+    out.extend_from_slice(&[0x4d, 0x85, 0xdb, 0x74, 11, 0x48, 0x8d, 0xa4, 0x24]);
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+    out[skip] = (out.len() - skip - 1) as u8;
+    // resume: pop r11; popfq; jcc rel32 to the target's translated start.
+    out.extend_from_slice(&[0x41, 0x5b, 0x9d, 0x0f, 0x80 | condition]);
+    let displacement = to as i64 - (out.len() + 4) as i64;
+    out.extend_from_slice(&(displacement as i32).to_le_bytes());
+    Ok(())
 }
 
 fn translate(
@@ -135,10 +207,14 @@ fn translate(
     let mut stack = 0;
     let mut imports = Vec::new();
     let mut tls = Vec::new();
+    let mut polls = Vec::new();
+    // O(B) index of instruction starts for backward-branch targets.
+    let mut starts = vec![None; bytes.len()];
     while at < bytes.len() {
-        if out.len() > MAX_FUNCTION_BYTES * 8 - 64 {
+        if out.len() > MAX_FUNCTION_BYTES * 8 - MAX_EXPANSION {
             return Err(Error::Limit);
         }
+        starts[at] = Some((out.len(), stack));
         let tail = &bytes[at..];
         let length;
         match tail {
@@ -148,6 +224,7 @@ fn translate(
                     bytes: out,
                     imports,
                     tls,
+                    polls,
                 });
             }
             [0xc3, ..] => return Err(Error::Stack),
@@ -162,6 +239,40 @@ fn translate(
             [0x48, 0x01, 0xf8 | 0xf0 | 0xd0 | 0xc8, ..] => length = 3,
             [0x4c, 0x01, 0xc0 | 0xc8, ..] => length = 3,
             [0x48, 0x83, 0xc0 | 0xd0, _, ..] => length = 4,
+            // DEC of a volatile register (eax, ecx, edx, esi, edi), 32 or 64 bit.
+            [0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 2,
+            [0x48, 0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 3,
+            // The one admitted loop form: a backward Jcc rel8/rel32, polled.
+            [opcode @ 0x70..=0x7f, displacement, ..] => {
+                let displacement = *displacement as i8 as i64;
+                back_edge(
+                    &mut out,
+                    &mut polls,
+                    &starts,
+                    at,
+                    2,
+                    displacement,
+                    opcode & 15,
+                    stack,
+                )?;
+                at += 2;
+                continue;
+            }
+            [0x0f, opcode @ 0x80..=0x8f, a, b, c, d, ..] => {
+                let displacement = i32::from_le_bytes([*a, *b, *c, *d]) as i64;
+                back_edge(
+                    &mut out,
+                    &mut polls,
+                    &starts,
+                    at,
+                    6,
+                    displacement,
+                    opcode & 15,
+                    stack,
+                )?;
+                at += 6;
+                continue;
+            }
             [0x05, _, _, _, _, ..] => length = 5,
             // Only expose alignment, not a raw host stack pointer.
             [0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, ..] => length = 6,
@@ -279,5 +390,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&out.bytes[8..16], &[0x48, 0x89, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+    #[test]
+    fn back_edges_land_on_the_target_start_after_one_poll() {
+        // mov eax, 1; L: dec edi; jnz L (rel8 and rel32); ret.
+        for jnz in [&[0x75, 0xfc][..], &[0x0f, 0x85, 0xf8, 0xff, 0xff, 0xff]] {
+            let bytes = [&[0xb8, 1, 0, 0, 0, 0xff, 0xcf][..], jnz, &[0xc3]].concat();
+            let out = translate(&bytes, GuestVa(0x10000), |_| Ok(())).unwrap();
+            // Prologue (8) and MOV (5): L starts at 13; DEC ends at 15.
+            assert_eq!(&out.bytes[13..15], &[0xff, 0xcf]);
+            assert_eq!(out.polls, [15 + 22 + 2]);
+            let end = out.bytes.len() - 9; // before the epilogue
+            assert_eq!(&out.bytes[end - 6..end - 4], &[0x0f, 0x85]);
+            let rel = i32::from_le_bytes(out.bytes[end - 4..end].try_into().unwrap());
+            assert_eq!(end as i64 + rel as i64, 13);
+        }
     }
 }
