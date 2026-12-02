@@ -133,7 +133,11 @@ the guest layout set a status bit, as does a lane read from a lane the host didn
 launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
-whole wave.
+whole wave. Lane reads use subgroup shuffles, including when a guest register
+selects the lane, and declare the shuffle capability. This avoids requiring
+`subgroupBroadcastDynamicId`, which the runner does not enable. The checked
+lane-id builtin is always a scalar u32; other result types are rejected before
+creating a module.
 
 **Undefined results and loops.** A lane that computes a division by zero (the
 divisor is replaced by one), a shift by at least the width or a bit field past 32

@@ -185,6 +185,63 @@ fn module_size_grows_linearly_with_the_program() {
     assert!(first >= 1000, "{words:?}");
 }
 
+#[test]
+fn lane_reads_require_shuffle_without_dynamic_broadcast() {
+    for wave in [32, 64] {
+        let program = int_programs::lane_mask(wave);
+        let (function, _) = compile(&program.code, wave);
+        assert!(
+            function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::ReadLane)
+        );
+        assert!(
+            !function
+                .values
+                .iter()
+                .any(|v| v.block.is_some() && v.op == Op::Shuffle)
+        );
+        let module = lower(&program.code, wave).unwrap();
+        assert!(module.interface().shuffle);
+        let mut at = 5;
+        let mut shuffles = 0;
+        while at < module.words().len() {
+            let header = module.words()[at];
+            let opcode = header & 0xFFFF;
+            assert_ne!(
+                opcode, 337,
+                "broadcast requires an unenabled device feature"
+            );
+            shuffles += usize::from(opcode == 345);
+            at += (header >> 16) as usize;
+        }
+        assert!(shuffles > 0);
+    }
+}
+
+#[test]
+fn lane_id_requires_the_builtin_u32_type() {
+    let (_, plan) = compile(&int_programs::if_else(32).code, 32);
+    for ty in [Type::U64, Type::F32, Type::U32X2, Type::BOOL, Type::U32] {
+        let mut function = Function::new(32, nw_shader::ssa::Stage::Compute, 0);
+        let block = function.new_block();
+        function.entry = block;
+        function.order.push(block);
+        function.append(block, Op::LaneId, ty, vec![]);
+        function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
+        let result = spirv::emit_compute(&function, &plan, LOCAL);
+        if ty == Type::U32 {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(Error::Unsupported { .. } | Error::Invalid(_))),
+                "{ty:?}: {result:?}"
+            );
+        }
+    }
+}
+
 /// Values the interpreter reads differently from SPIR-V, or that need device
 /// features the runner does not enable, are rejected rather than lowered.
 #[test]
