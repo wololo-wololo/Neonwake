@@ -121,7 +121,7 @@ pub(in crate::container) fn inspect_budgeted(
         if !size.is_multiple_of(8) {
             return Err(Error::Dynamic);
         }
-        if size / 8 > MAX_SYMBOLS as u64 {
+        if size / 8 > MAX_ARRAY_ENTRIES as u64 {
             return Err(Error::Limit);
         }
         let address = one(&tags, tag).ok_or(Error::Dynamic)?;

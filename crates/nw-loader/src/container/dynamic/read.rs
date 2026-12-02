@@ -220,11 +220,12 @@ impl Strings {
         if !bytes.is_empty() && (bytes.first() != Some(&0) || bytes.last() != Some(&0)) {
             return Err(Error::Strings);
         }
-        // One scan and binary searches prevent repeated unbounded suffix scans.
-        let reservation = budget.reserve(bytes.len().checked_mul(4).ok_or(Error::Limit)?)?;
+        // A terminator index and binary searches prevent repeated unbounded suffix
+        // scans. Counting first reserves and charges only terminator positions.
+        let count = bytes.iter().filter(|&&b| b == 0).count();
+        let reservation = budget.reserve(count.checked_mul(4).ok_or(Error::Limit)?)?;
         let mut ends = Vec::new();
-        ends.try_reserve_exact(bytes.len())
-            .map_err(|_| Error::Limit)?;
+        ends.try_reserve_exact(count).map_err(|_| Error::Limit)?;
         ends.extend(
             bytes
                 .iter()
@@ -248,5 +249,34 @@ impl Strings {
             return Err(Error::Limit);
         }
         Ok(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::InspectionLimits;
+    use super::*;
+
+    #[test]
+    fn string_index_reserves_one_word_per_terminator() {
+        let data = b"\0name\0longer name\0".to_vec();
+        let exact = data.len() + 3 * 4;
+        for (workspace, ok) in [(exact, true), (exact - 1, false)] {
+            let mut budget = Budget::new(InspectionLimits {
+                workspace,
+                ..Default::default()
+            });
+            let reservation = budget.reserve(data.len()).unwrap();
+            let bytes = Bytes {
+                data: data.clone(),
+                reservation,
+            };
+            let strings = Strings::new(bytes, &mut budget);
+            assert_eq!(strings.is_ok(), ok, "workspace {workspace}");
+            if let Ok(strings) = strings {
+                assert_eq!(strings.name(1).unwrap(), 1..5);
+                assert_eq!(strings.name(6).unwrap(), 6..17);
+            }
+        }
     }
 }
