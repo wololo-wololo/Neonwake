@@ -1,14 +1,27 @@
+use super::budget::{Budget, Bytes, Reservation, charge};
 use super::*;
+use crate::dynamic_checks::walk_records;
 use std::collections::BTreeMap;
 
 pub(super) struct Reader<'v, 'a> {
     view: &'v ProgramPayloads<'a>,
     loads: Vec<&'v ProgramRange>,
     pub bytes: usize,
+    pub budget: &'v mut Budget,
+    pub retained: Vec<Reservation>,
+    _loads: Reservation,
 }
 impl<'v, 'a> Reader<'v, 'a> {
-    pub fn new(view: &'v ProgramPayloads<'a>) -> Result<Self, Error> {
-        let mut loads: Vec<_> = view.programs().iter().filter(|p| p.kind == 1).collect();
+    pub fn new(view: &'v ProgramPayloads<'a>, budget: &'v mut Budget) -> Result<Self, Error> {
+        let reservation = budget.reserve(view.programs().len() * size_of::<&ProgramRange>())?;
+        let bookkeeping = budget.reserve(32 * size_of::<Reservation>())?;
+        let mut retained = Vec::with_capacity(32);
+        retained.push(bookkeeping);
+        let mut loads = Vec::new();
+        loads
+            .try_reserve_exact(view.programs().len())
+            .map_err(|_| Error::Limit)?;
+        loads.extend(view.programs().iter().filter(|p| p.kind == 1));
         loads.sort_unstable_by_key(|p| p.address);
         let mut end = 0;
         for p in &loads {
@@ -36,7 +49,19 @@ impl<'v, 'a> Reader<'v, 'a> {
             view,
             loads,
             bytes: 0,
+            budget,
+            retained,
+            _loads: reservation,
         })
+    }
+    pub fn output<T>(&mut self, count: usize) -> Result<Vec<T>, Error> {
+        let reservation = self
+            .budget
+            .reserve(count.checked_mul(size_of::<T>()).ok_or(Error::Limit)?)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(count).map_err(|_| Error::Limit)?;
+        self.retained.push(reservation);
+        Ok(output)
     }
     pub fn owner(
         &self,
@@ -67,22 +92,27 @@ impl<'v, 'a> Reader<'v, 'a> {
             .checked_add(address - p.address)
             .ok_or(Error::Overflow)
     }
-    pub fn file(&mut self, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
+    pub fn file(&mut self, offset: u64, size: u64) -> Result<Bytes, Error> {
         let size = usize::try_from(size).map_err(|_| Error::Limit)?;
         let total = self.bytes.checked_add(size).ok_or(Error::Limit)?;
         if total > MAX_READ_BYTES {
             return Err(Error::Limit);
         }
+        charge(&mut self.budget.usage.reads, size, self.budget.limits.reads)?;
+        let reservation = self.budget.reserve(size)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Error::Limit)?;
         bytes.resize(size, 0);
         self.view.read_exact(offset, &mut bytes)?;
         self.bytes = total;
-        Ok(bytes)
+        Ok(Bytes {
+            data: bytes,
+            reservation,
+        })
     }
-    pub fn va(&mut self, address: u64, size: u64) -> Result<Vec<u8>, Error> {
+    pub fn va(&mut self, address: u64, size: u64) -> Result<Bytes, Error> {
         if size == 0 {
-            return Ok(Vec::new());
+            return self.file(0, 0);
         }
         self.file(self.file_address(address, size)?, size)
     }
@@ -141,26 +171,15 @@ fn repeated(tag: u64) -> bool {
             | 0x6100_0049
     )
 }
-pub(super) fn tags(bytes: &[u8]) -> Result<(Tags, usize), Error> {
+pub(super) fn tags(bytes: &[u8], budget: &mut Budget) -> Result<(Tags, usize), Error> {
     let mut tags = Tags::new();
-    let mut terminated = false;
     let mut count = 0;
-    for r in bytes.as_chunks::<16>().0 {
-        let tag = u64_at(r, 0);
-        let value = u64_at(r, 8);
-        if terminated {
-            if tag != 0 || value != 0 {
-                return Err(Error::Dynamic);
-            }
-            continue;
-        }
+    // The terminator is a counted, charged record.
+    walk_records(bytes, Error::Dynamic, |tag, value| {
         count += 1;
+        charge(&mut budget.usage.records, 1, budget.limits.records)?;
         if tag == 0 {
-            if value != 0 {
-                return Err(Error::Dynamic);
-            }
-            terminated = true;
-            continue;
+            return Ok(());
         }
         if !named(tag)
             && !attribute(tag)
@@ -174,10 +193,8 @@ pub(super) fn tags(bytes: &[u8]) -> Result<(Tags, usize), Error> {
             return Err(Error::Dynamic);
         }
         values.push(value);
-    }
-    if !terminated {
-        return Err(Error::Dynamic);
-    }
+        Ok(())
+    })?;
     // Two encodings of one namespace group cannot silently override each other.
     for (old, new) in [
         (0x6100_0009, 0x6100_0041),
@@ -194,21 +211,32 @@ pub(super) fn tags(bytes: &[u8]) -> Result<(Tags, usize), Error> {
 }
 
 pub(super) struct Strings {
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     ends: Vec<u32>,
+    _ends: Reservation,
 }
 impl Strings {
-    pub fn new(bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn new(bytes: Bytes, budget: &mut Budget) -> Result<Self, Error> {
         if !bytes.is_empty() && (bytes.first() != Some(&0) || bytes.last() != Some(&0)) {
             return Err(Error::Strings);
         }
-        // One scan and binary searches prevent repeated unbounded suffix scans.
-        let ends = bytes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| (*b == 0).then_some(i as u32))
-            .collect();
-        Ok(Self { bytes, ends })
+        // A terminator index and binary searches prevent repeated unbounded suffix
+        // scans. Counting first reserves and charges only terminator positions.
+        let count = bytes.iter().filter(|&&b| b == 0).count();
+        let reservation = budget.reserve(count.checked_mul(4).ok_or(Error::Limit)?)?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(count).map_err(|_| Error::Limit)?;
+        ends.extend(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| (*b == 0).then_some(i as u32)),
+        );
+        Ok(Self {
+            bytes,
+            ends,
+            _ends: reservation,
+        })
     }
     pub fn name(&self, offset: u64) -> Result<Range<usize>, Error> {
         let start = usize::try_from(offset).map_err(|_| Error::Strings)?;
@@ -221,5 +249,34 @@ impl Strings {
             return Err(Error::Limit);
         }
         Ok(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::InspectionLimits;
+    use super::*;
+
+    #[test]
+    fn string_index_reserves_one_word_per_terminator() {
+        let data = b"\0name\0longer name\0".to_vec();
+        let exact = data.len() + 3 * 4;
+        for (workspace, ok) in [(exact, true), (exact - 1, false)] {
+            let mut budget = Budget::new(InspectionLimits {
+                workspace,
+                ..Default::default()
+            });
+            let reservation = budget.reserve(data.len()).unwrap();
+            let bytes = Bytes {
+                data: data.clone(),
+                reservation,
+            };
+            let strings = Strings::new(bytes, &mut budget);
+            assert_eq!(strings.is_ok(), ok, "workspace {workspace}");
+            if let Ok(strings) = strings {
+                assert_eq!(strings.name(1).unwrap(), 1..5);
+                assert_eq!(strings.name(6).unwrap(), 6..17);
+            }
+        }
     }
 }

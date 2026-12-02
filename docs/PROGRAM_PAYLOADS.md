@@ -53,6 +53,8 @@ coverage. Empty ranges are covered vacuously and prove no readable bytes.
 write; an error leaves output unchanged. Adjacent proven sources can be read in
 one operation. Physical metadata, file padding, BSS and missing descriptors never
 become initialized bytes. Debug formatting excludes payloads and coordinates.
+`source_spans()` counts spans after normalization, so a data span that contains
+a header region counts once.
 
 `reconstruction_status()` reports eligibility for the existing strict supported
 profile. Only `Container::payloads()` can obtain the dense reconstruction type.

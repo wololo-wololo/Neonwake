@@ -44,6 +44,9 @@ trailers will be explicitly unsupported in the first payload profile.
 2. Admit only an explicit public plaintext legacy profile for payload mapping.
    Reject encryption, compression, unknown flags/profiles, extent transforms,
    duplicate data owners, invalid digest references and unexplained trailers.
+   A nonzero section count is rejected during mapping. With a zero count, the
+   other section fields are not interpreted: all zero means sections are absent,
+   otherwise they are unresolved (see [program payloads](PROGRAM_PAYLOADS.md)).
    Follow-up research verified the writer's exact version-trailer rule: one
    PT_SCE_VERSION may map the bytes after the declared container extent, only if
    its file length equals the entire trailer. Its logical range participates in
@@ -65,8 +68,9 @@ trailers will be explicitly unsupported in the first payload profile.
    padding between them is not initialized data. Ignore undefined PT_NULL fields.
    Reject physical payload overlap, including with the header/metadata prefix.
 4. Provide bounded logical ELF reconstruction only after coverage is complete.
-   Gaps are file padding, never initialized guest bytes. Section tables remain
-   unsupported in this initial reconstruction profile. Feed compatible authored
+   Gaps are file padding, never initialized guest bytes. Reconstruction requires
+   absent sections; unresolved section fields fail it with the section error,
+   while the program-range view still checks them. Feed compatible authored
    images through the existing Image/load_program APIs and canonical Memory;
    preserve their ABI/type/linking restrictions rather than relax them to pass.
 5. Add `inspect-module` with redacted reason codes and separate structure,
@@ -110,6 +114,8 @@ separate from the borrowed parser's metadata costs above. Output is redacted JSO
 structure is valid, unsupported, rejected or untested; payload_mapping is mapped,
 unavailable, rejected or not-attempted. Exit 0 means the bounded payload map was
 proven, 1 means malformed/rejected input and 3 means unavailable/unsupported work.
+A valid container whose non-owning program ranges lack proven bytes reports
+`missing-file-source` as unavailable (exit 3); a LOAD without its owner is rejected.
 Unknown logical_file_bytes is null, never a fabricated zero. Authentication is
 always not-verified, loader_abi not-checked and execution not-attempted. A mapped
 result does not imply the reconstructed ELF meets the existing loader's ABI.
@@ -120,16 +126,18 @@ dynamic authored images through canonical Model/Host memory. They verify exact
 payloads, BSS tails, alias identity, a covered PT_DYNAMIC record and rejection
 when it is moved into unproven padding. No native input is executed by these tests.
 
-## Local acceptance
+## Local acceptance (initial reader milestone)
 
-Source revision `85394205` passes formatting, workspace check, Clippy with warnings
+This records the initial reader milestone; later changes carry their own
+evidence, such as [program payloads](PROGRAM_PAYLOADS.md). At that milestone,
+source revision `85394205` passed formatting, workspace check, Clippy with warnings
 denied, workspace build, debug/release tests and replay/status smoke checks on
-Windows. Debug and release each pass 473 tests, with 25 existing hardware tests
-ignored. This CPU-only change does not add GPU acceptance evidence. The 11 new
-container tests include 10,000 deterministic malformed-input mutations; the CLI
+Windows. Debug and release each passed 473 tests, with 25 existing hardware tests
+ignored. That CPU-only change added no GPU acceptance evidence. Its 11 new
+container tests included 10,000 deterministic malformed-input mutations; the CLI
 regression covers mapped, unsupported, malformed and unavailable inputs.
 
-Eleven deliberate defects are caught by tests: shortened metadata acceptance,
+Eleven deliberate defects were caught by tests: shortened metadata acceptance,
 wrong entry selector, physical overlap, missing ownership, missing coverage,
 header disagreement, trailer length, input cap, section-table acceptance, dropped
 dynamic-program support and fabricated unknown size. The mutated files were

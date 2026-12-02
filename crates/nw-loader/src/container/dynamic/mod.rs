@@ -8,14 +8,19 @@
 use super::{ProgramPayloads, ProgramRange};
 use std::{fmt, ops::Range};
 
+pub(in crate::container) mod budget;
 mod inspect;
+pub use budget::{InspectionLimits, InspectionUsage};
 mod read;
 mod tables;
 pub(super) use inspect::inspect;
+pub(in crate::container) use inspect::inspect_budgeted;
 
 pub const MAX_DYNAMIC_RECORDS: usize = 4096;
 pub const MAX_SYMBOLS: usize = 65_536;
 pub const MAX_RELOCATIONS: usize = 1_000_000;
+/// Entries per initialization/finalization array.
+pub const MAX_ARRAY_ENTRIES: usize = 65_536;
 pub const MAX_STRING_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 4096;
 /// Cumulative copied metadata bytes, charged before allocation/read.
@@ -133,6 +138,7 @@ redacted_debug!(
 
 /// Immutable result. Only selected metadata is checked; see the scope counters.
 pub struct Metadata {
+    _reservations: Vec<budget::Reservation>,
     strings: Vec<u8>,
     symbols: Vec<Symbol>,
     names: Vec<NamedRecord>,

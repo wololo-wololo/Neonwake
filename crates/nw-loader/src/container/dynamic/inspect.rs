@@ -1,8 +1,15 @@
+use super::budget::{Budget, InspectionLimits, charge};
 use super::{read::*, *};
 use std::collections::BTreeSet;
 
 pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metadata, Error> {
-    let mut r = Reader::new(view)?;
+    inspect_budgeted(view, &mut Budget::new(InspectionLimits::default()))
+}
+pub(in crate::container) fn inspect_budgeted(
+    view: &ProgramPayloads<'_>,
+    budget: &mut Budget,
+) -> Result<Metadata, Error> {
+    let mut r = Reader::new(view, budget)?;
     let mut dynamic = view.programs().iter().filter(|p| p.kind == 2);
     let p = dynamic.next().ok_or(Error::Absent)?;
     if dynamic.next().is_some() {
@@ -19,7 +26,10 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
         return Err(Error::Program);
     }
     let bytes = r.va(p.address, size)?;
-    let (tags, dynamic_records) = tags(&bytes)?;
+    // Conservative bounded BTree nodes, tag vectors and identity-set workspace.
+    // At most one node per record, including minimum Vec capacity and allocator slack.
+    let _tag_workspace = r.budget.reserve((size as usize / 16) * 512)?;
+    let (tags, dynamic_records) = tags(&bytes, r.budget)?;
     let has_strings = group(&tags, &[5, 10])?;
     let string_bytes = one(&tags, 10).unwrap_or(0);
     if string_bytes > MAX_STRING_BYTES as u64 {
@@ -28,9 +38,14 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
     if has_strings && string_bytes == 0 {
         return Err(Error::Strings);
     }
-    let strings = Strings::new(r.va(one(&tags, 5).unwrap_or(0), string_bytes)?)?;
-    let mut names = Vec::new();
-    let mut attributes = Vec::new();
+    charge(
+        &mut r.budget.usage.strings,
+        string_bytes as usize,
+        r.budget.limits.strings,
+    )?;
+    let strings = Strings::new(r.va(one(&tags, 5).unwrap_or(0), string_bytes)?, r.budget)?;
+    let mut names = r.output(dynamic_records)?;
+    let mut attributes = r.output(dynamic_records)?;
     let mut identities = BTreeSet::new();
     for (&tag, values) in &tags {
         for &raw in values {
@@ -58,7 +73,7 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
             }
         }
     }
-    let mut tls = Vec::new();
+    let mut tls = r.output(1)?;
     for p in view.programs().iter().filter(|p| p.kind == 7) {
         let size = p.file.end - p.file.start;
         if !tls.is_empty()
@@ -85,7 +100,7 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
     }
     let symbols = tables::symbols(&mut r, &tags, &strings, &tls)?;
     let relocations = tables::relocations(&mut r, &tags, &symbols)?;
-    let mut initialization = Vec::new();
+    let mut initialization = r.output(5)?;
     for tag in [12, 13] {
         if let Some(address) = one(&tags, tag) {
             if address != 0 {
@@ -106,17 +121,18 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
         if !size.is_multiple_of(8) {
             return Err(Error::Dynamic);
         }
-        if size / 8 > MAX_SYMBOLS as u64 {
+        if size / 8 > MAX_ARRAY_ENTRIES as u64 {
             return Err(Error::Limit);
         }
         let address = one(&tags, tag).ok_or(Error::Dynamic)?;
+        charge(
+            &mut r.budget.usage.arrays,
+            (size / 8) as usize,
+            r.budget.limits.arrays,
+        )?;
         let bytes = r.va(address, size)?;
-        let values = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|b| u64_at(b, 0))
-            .collect();
+        let mut values = r.output((size / 8) as usize)?;
+        values.extend(bytes.as_chunks::<8>().0.iter().map(|b| u64_at(b, 0)));
         initialization.push(Initialization {
             tag,
             address,
@@ -127,12 +143,14 @@ pub(in crate::container) fn inspect(view: &ProgramPayloads<'_>) -> Result<Metada
     if let Some(address) = got {
         r.va(address, 8)?;
     }
-    let entry = (view.entry != 0).then_some(view.entry);
+    let entry = (view.facts.entry != 0).then_some(view.facts.entry);
     if let Some(address) = entry {
         r.executable(address)?;
     }
+    r.retained.push(strings.bytes.reservation);
     Ok(Metadata {
-        strings: strings.bytes,
+        _reservations: r.retained,
+        strings: strings.bytes.data,
         symbols,
         names,
         attributes,

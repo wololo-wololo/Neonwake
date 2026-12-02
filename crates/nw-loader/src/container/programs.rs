@@ -47,7 +47,8 @@ pub struct ProgramPayloads<'a> {
     programs: Vec<ProgramRange>,
     sections_absent: bool,
     reconstruction: Result<usize, Error>,
-    pub(super) entry: u64,
+    pub(super) facts: super::HeaderFacts,
+    pub(super) input_bytes: usize,
 }
 impl fmt::Debug for ProgramPayloads<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,7 +64,8 @@ impl<'a> ProgramPayloads<'a> {
         source: SourceMap<'a>,
         programs: &[Program],
         sections_absent: bool,
-        entry: u64,
+        facts: super::HeaderFacts,
+        input_bytes: usize,
     ) -> Self {
         let programs: Vec<_> = programs
             .iter()
@@ -98,7 +100,8 @@ impl<'a> ProgramPayloads<'a> {
             programs,
             sections_absent,
             reconstruction,
-            entry,
+            facts,
+            input_bytes,
         }
     }
     /// Coverage in original program-header order. Empty ranges prove no bytes.

@@ -7,6 +7,7 @@ use std::{fmt, ops::Range};
 pub mod dynamic;
 mod payload;
 mod programs;
+pub mod sparse;
 pub use payload::Payloads;
 pub use programs::{MAX_PROGRAM_FILE_BYTES, ProgramPayloads, ProgramRange};
 
@@ -128,6 +129,18 @@ pub struct Container<'a> {
     phend: usize,
     declared: usize,
     prefix: usize,
+    facts: HeaderFacts,
+}
+#[derive(Clone, Copy)]
+struct HeaderFacts {
+    osabi: u8,
+    abi_version: u8,
+    kind: u16,
+    flags: u32,
+    padding_zero: bool,
+    entry: u64,
+    phoff: u64,
+    phbytes: u64,
 }
 impl fmt::Debug for Container<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -215,32 +228,26 @@ impl<'a> Container<'a> {
             let at = elf + phoff as usize + i * 56;
             let kind = u32_at(bytes, at)?;
             // PT_NULL's remaining fields have no defined meaning.
-            let file = if kind == 0 {
-                0..0
+            programs.push(if kind == 0 {
+                Program {
+                    kind,
+                    file: 0..0,
+                    flags: 0,
+                    address: 0,
+                    memory_bytes: 0,
+                    alignment: 0,
+                }
             } else {
                 let start = u64_at(bytes, at + 8)?;
                 let size = u64_at(bytes, at + 32)?;
-                start..start.checked_add(size).ok_or(Error::Overflow)?
-            };
-            programs.push(Program {
-                kind,
-                file,
-                flags: if kind == 0 { 0 } else { u32_at(bytes, at + 4)? },
-                address: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 16)?
-                },
-                memory_bytes: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 40)?
-                },
-                alignment: if kind == 0 {
-                    0
-                } else {
-                    u64_at(bytes, at + 48)?
-                },
+                Program {
+                    kind,
+                    file: start..start.checked_add(size).ok_or(Error::Overflow)?,
+                    flags: u32_at(bytes, at + 4)?,
+                    address: u64_at(bytes, at + 16)?,
+                    memory_bytes: u64_at(bytes, at + 40)?,
+                    alignment: u64_at(bytes, at + 48)?,
+                }
             });
         }
         Ok(Self {
@@ -253,6 +260,16 @@ impl<'a> Container<'a> {
             phend: phend as usize,
             declared: declared as usize,
             prefix,
+            facts: HeaderFacts {
+                osabi: eh[7],
+                abi_version: eh[8],
+                kind: u16_at(eh, 16)?,
+                flags: u32_at(eh, 48)?,
+                padding_zero: eh[9..16].iter().all(|&b| b == 0),
+                entry: u64_at(eh, 24)?,
+                phoff,
+                phbytes: phend - phoff,
+            },
         })
     }
     pub fn family(&self) -> Family {

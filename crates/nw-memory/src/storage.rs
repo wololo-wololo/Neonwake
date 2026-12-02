@@ -2,6 +2,8 @@ use super::{Backend, Error, Protection, exclusive, host, shared};
 use std::sync::{Arc, RwLock};
 #[cfg(test)]
 thread_local! { pub(crate) static FAIL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+#[cfg(test)]
+thread_local! { pub(crate) static ALLOCATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn failure(point: &str) -> Result<(), Error> {
     #[cfg(test)]
     if FAIL.with(|f| f.get() == point) {
@@ -24,6 +26,14 @@ pub enum View {
     },
 }
 impl Storage {
+    pub fn close(self) -> Result<(), Error> {
+        let injected = failure("close_storage");
+        let result = match self {
+            Self::Host(b) => b.close().map_err(host),
+            Self::Model(_) => Ok(()),
+        };
+        result.and(injected)
+    }
     pub fn rounded_bytes(&self, logical: usize) -> usize {
         match self {
             Self::Host(b) => b.rounded_bytes(),
@@ -31,6 +41,8 @@ impl Storage {
         }
     }
     pub fn new(size: usize, backend: Backend) -> Result<Self, Error> {
+        #[cfg(test)]
+        ALLOCATION_ATTEMPTS.with(|n| n.set(n.get() + 1));
         failure("allocate")?;
         match backend {
             Backend::Host => Ok(Self::Host(nw_host::Backing::new(size).map_err(host)?)),
@@ -56,6 +68,14 @@ impl Storage {
     }
 }
 impl View {
+    pub fn close(self) -> Result<(), Error> {
+        let injected = failure("close_view");
+        let result = match self {
+            Self::Host(v) => v.close().map_err(host),
+            Self::Model { .. } => Ok(()),
+        };
+        result.and(injected)
+    }
     /// Host address space used. Model views use none.
     pub fn mapped_bytes(&self) -> usize {
         match self {
