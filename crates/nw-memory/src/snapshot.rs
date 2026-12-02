@@ -32,14 +32,15 @@ impl Drop for MappingSnapshot {
     }
 }
 impl Memory {
-    /// O(M) time/storage, bounded before enumeration. Concurrent map construction
+    /// O(M) time/storage, bounded by the caller's `limit` before enumeration,
+    /// which is the only cap on M. Concurrent map construction
     /// or protection edits cause Busy; callers do not wait while retaining leases.
     pub fn snapshot_mappings(&self, limit: usize) -> Result<MappingSnapshot, Error> {
         let mut s = lock(&self.0.space)?;
         if s.closing {
             return Err(Error::Shutdown);
         }
-        if limit == 0 || limit > 1024 || s.views.len() > limit {
+        if limit == 0 || s.views.len() > limit {
             return Err(Error::Capacity);
         }
         let mut entries = Vec::with_capacity(s.views.len());
@@ -124,9 +125,19 @@ mod tests {
             Protection::None,
         )
         .unwrap();
+        m.map(
+            ByteRange::new(GuestVa(16), 16).unwrap(),
+            b,
+            0,
+            Protection::Read,
+        )
+        .unwrap();
+        // The caller's limit is the only cap: below the mapping count fails,
+        // anything at or above it succeeds.
         assert!(matches!(m.snapshot_mappings(0), Err(Error::Capacity)));
-        assert!(matches!(m.snapshot_mappings(1025), Err(Error::Capacity)));
-        let s = m.snapshot_mappings(1).unwrap();
+        assert!(matches!(m.snapshot_mappings(1), Err(Error::Capacity)));
+        drop(m.snapshot_mappings(usize::MAX).unwrap());
+        let s = m.snapshot_mappings(2).unwrap();
         assert_eq!(s.entries()[0].protection, Protection::None);
         drop(s);
         m.shutdown().unwrap();

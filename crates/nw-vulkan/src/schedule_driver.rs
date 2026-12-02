@@ -26,6 +26,7 @@ pub(crate) struct Vulkan {
     schedule: ComputePipeline,
     // `guard.comp`: two storage buffers and 12 bytes of push constants.
     guard: ComputePipeline,
+    // `residency.comp`: four storage buffers and 24 bytes of push constants.
     residency: ComputePipeline,
     // The triangle pipeline with fetched vertices.
     draw: vk::Pipeline,
@@ -46,6 +47,7 @@ pub(crate) struct Batch {
     commands: Vec<vk::CommandBuffer>,
     // One per group; `None` for a group without output.
     readbacks: Vec<Option<Buffer>>,
+    // Each guard's result readback, and whether it is a residency walk's.
     guards: Vec<(Buffer, bool)>,
 }
 
@@ -86,13 +88,13 @@ impl Vulkan {
         // SAFETY: profile checks every enabled feature; family supports graphics
         // and compute and belongs to the physical device from this context.
         let mut gpu = unsafe { Gpu::new(context, physical, family, &[]) }?;
-        // SAFETY: both authored compute shaders were built for Vulkan 1.3 and
-        // validated with `spirv-val`, use only the `Shader` capability, and
+        // SAFETY: the three authored compute shaders were built for Vulkan 1.3
+        // and validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
         // binding and push sizes match their sources: `schedule.comp` has one
         // storage buffer and four `uint` push constants, `guard.comp` two
-        // storage buffers and three.
-        let (schedule, guard) = unsafe {
+        // storage buffers and three, `residency.comp` four and six.
+        let (schedule, guard, residency) = unsafe {
             (
                 compute_pipeline(
                     &mut gpu,
@@ -101,18 +103,14 @@ impl Vulkan {
                     16,
                 )?,
                 compute_pipeline(&mut gpu, include_bytes!("../shaders/guard.comp.spv"), 2, 12)?,
+                compute_pipeline(
+                    &mut gpu,
+                    include_bytes!("../shaders/residency.comp.spv"),
+                    4,
+                    24,
+                )?,
             )
         };
-        // SAFETY: authored Vulkan 1.3 shader uses four storage buffers,
-        // 24 push bytes and one invocation, matching the first-access contract.
-        let residency = unsafe {
-            compute_pipeline(
-                &mut gpu,
-                include_bytes!("../shaders/residency.comp.spv"),
-                4,
-                24,
-            )
-        }?;
         // SAFETY: `record_draw` is its only user, and renders to the single
         // attachment it requires.
         let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
@@ -253,8 +251,13 @@ impl Vulkan {
                     };
                     let mut offset = 0;
                     for (&buffer, bytes) in buffers.iter().zip(plan.inputs()) {
-                        // SAFETY: distinct owned transfer buffers; the admitted atlas
-                        // contains every group at this bounded offset; barrier above.
+                        // SAFETY: `cmd` came from `begin` and records outside
+                        // rendering. Each local buffer (TRANSFER_SRC) holds
+                        // `bytes.len()` nonzero bytes, and the groups are laid
+                        // out back to back in the new arena (TRANSFER_DST) of
+                        // `table.arena_bytes`, their sum, so every region is in
+                        // bounds and the buffers are distinct. The barrier above
+                        // orders the upload copies before these reads.
                         unsafe { copy(&mut self.gpu, cmd, buffer, 0, arena, offset, bytes.len()) };
                         offset += bytes.len();
                     }
@@ -270,9 +273,20 @@ impl Vulkan {
                         )
                     };
                     let out = plan.slices()[output];
-                    // SAFETY: live recording command and retained matching pipeline;
-                    // four storage bindings and six push words match the shader.
-                    // Atlas uploads are ordered above; bounded output slice is writable.
+                    // SAFETY: `record_dispatch` needs:
+                    // - `cmd` recording outside rendering: it came from `begin`.
+                    // - a pipeline from `self.gpu` matching the buffers and push
+                    //   words: `self.residency` has four bindings and 24 bytes.
+                    // - storage buffers of at most 2^27 bytes: the arena, table
+                    //   and output group are bounded by the 8 MiB admission limit,
+                    //   and `checked` has 20 bytes; all have STORAGE_BUFFER usage.
+                    // - one group, and in-bounds accesses: the shader checks every
+                    //   arena index against the arena length, reads only `rows`
+                    //   eight-word table rows, writes the five `checked` words,
+                    //   and writes the two output words admission placed inside
+                    //   the eight-byte output slice of that group.
+                    // - synchronized earlier commands: the barrier above orders
+                    //   the arena copies and the output upload before the shader.
                     unsafe {
                         record_dispatch(
                             &mut self.gpu,
@@ -285,7 +299,7 @@ impl Vulkan {
                                 selector,
                                 max_steps,
                                 (out.offset / 4) as u32,
-                                (table.words.len() / 8) as u32,
+                                (table.words.len() / crate::residency::ROW_WORDS) as u32,
                             ],
                             None,
                             1,
@@ -299,8 +313,10 @@ impl Vulkan {
                             (Stage::COPY, Flags::TRANSFER_READ),
                         )
                     };
-                    // SAFETY: distinct owned 20-byte transfer buffers, recording
-                    // outside rendering with initialized guard writes ordered above.
+                    // SAFETY: `cmd` records outside rendering. `checked`
+                    // (TRANSFER_SRC) and `error_readback` (TRANSFER_DST) are
+                    // distinct new 20-byte buffers, and the barrier above orders
+                    // the shader's writes before this transfer read.
                     unsafe { copy(&mut self.gpu, cmd, checked, 0, error_readback, 0, 20) };
                     guards.push((error_readback, true));
                 }
@@ -651,6 +667,7 @@ impl Driver for Vulkan {
                     3 => return Err(Error::GuestAlignment),
                     4 => return Err(Error::TraversalLimit),
                     6 => return Err(Error::NoHit),
+                    7 => return Err(Error::TraversalDepth),
                     _ => return Err(Error::Invalid),
                 }
             }

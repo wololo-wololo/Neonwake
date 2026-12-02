@@ -12,6 +12,8 @@ mod tests;
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Walk outcomes kept for `status`; older ones are forgotten (`StaleToken`).
+pub const MAX_WALK_OUTCOMES: usize = 1024;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum Error {
     GuestPermission,
     GuestAlignment,
     TraversalLimit,
+    /// A walk needed more than its 32-entry stack.
+    TraversalDepth,
     NoHit,
     Memory(nw_memory::Error),
     Vulkan(crate::Error),
@@ -32,6 +36,18 @@ pub enum Error {
     DeviceLost,
     CompletionUnknown,
     Publication,
+}
+impl Error {
+    /// Whether this is a walk's own result rather than a failure of the run:
+    /// no leaf matched, or the walk reached its step or stack cap. Invalid
+    /// addresses, permissions and alignment stay fatal, because they are
+    /// unbacked guest accesses.
+    fn is_walk_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::NoHit | Self::TraversalLimit | Self::TraversalDepth
+        )
+    }
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -587,6 +603,11 @@ pub(crate) struct Core<D: Driver> {
     budget: usize,
     closing: bool,
     failure: Option<Error>,
+    // Walks that ended without a leaf, by token value. Their output was
+    // cancelled, not published, and the scheduler stayed usable. At most
+    // MAX_WALK_OUTCOMES; tokens at or below `forgotten` report StaleToken.
+    rejected: BTreeMap<u64, Error>,
+    forgotten: u64,
 }
 impl<D: Driver> Core<D> {
     fn fail(&mut self, error: Error) -> Error {
@@ -625,6 +646,8 @@ impl<D: Driver> Core<D> {
             budget,
             closing: false,
             failure: None,
+            rejected: BTreeMap::new(),
+            forgotten: 0,
         })
     }
     pub fn submit(
@@ -673,7 +696,9 @@ impl<D: Driver> Core<D> {
         let (mut plan, mut ownership, bytes) =
             prepare(&self.memory, bindings, operations, available / 3)?;
         if let Some(snapshot) = snapshot {
-            plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan)?);
+            plan.table = Some(crate::residency::AddressTable::build(
+                &snapshot, &plan, bindings,
+            )?);
             ownership.table_lease = Some(snapshot);
         }
         // Upload and device representations plus the CPU snapshot of every
@@ -775,25 +800,50 @@ impl<D: Driver> Core<D> {
             if p.value > done {
                 break;
             }
-            let result = self
-                .driver
-                .readback(&mut p.batch)
-                .and_then(|bytes| p.ownership.publish(&bytes));
-            if let Err(e) = result {
-                return Err(self.fail(e));
-            }
+            let result = match self.driver.readback(&mut p.batch) {
+                // A walk that found no leaf, or stopped at a traversal cap, is
+                // the answer to its query, not a broken run: its output is
+                // cancelled unpublished and the scheduler and memory stay usable.
+                Err(e) if e.is_walk_outcome() => p.ownership.cancel().map(|()| Some(e)),
+                result => result
+                    .and_then(|bytes| p.ownership.publish(&bytes))
+                    .map(|()| None),
+            };
+            let rejected = match result {
+                Ok(rejected) => rejected,
+                Err(e) => return Err(self.fail(e)),
+            };
             let p = self.pending.pop_front().ok_or(Error::Invalid)?;
             let retired = self.driver.retire(p.batch);
             self.stats.live_bytes -= p.bytes;
             self.stats.live_batches = self.pending.len();
             retired.map_err(|e| self.fail(e))?;
-            self.stats.published = p.value;
+            match rejected {
+                Some(e) => {
+                    self.rejected.insert(p.value, e);
+                    // Token values only grow, so the oldest outcome goes first:
+                    // O(log k) and bounded memory however many walks miss.
+                    if self.rejected.len() > MAX_WALK_OUTCOMES
+                        && let Some((value, _)) = self.rejected.pop_first()
+                    {
+                        self.forgotten = value;
+                    }
+                }
+                None => self.stats.published = p.value,
+            }
         }
         self.stats.live_batches = self.pending.len();
         Ok(self.stats)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         if token.epoch != self.epoch || token.value == 0 || token.value > self.stats.submitted {
+            return Err(Error::StaleToken);
+        }
+        if let Some(&e) = self.rejected.get(&token.value) {
+            return Err(e);
+        }
+        if token.value <= self.forgotten {
+            // Its outcome may have been evicted; don't claim it was published.
             return Err(Error::StaleToken);
         }
         if token.value <= self.stats.published {

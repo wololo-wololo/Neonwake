@@ -117,11 +117,11 @@ fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
     assert_eq!(bindings.len(), 3);
     assert_eq!(bindings[1].range, second);
     let (mut plan, _, _) = prepare(&m, &bindings, &[op], 8192).unwrap();
-    plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan).unwrap());
+    plan.table = Some(crate::residency::AddressTable::build(&snapshot, &plan, &bindings).unwrap());
     let table = plan.table.unwrap();
     assert_eq!(table.arena_bytes, 128); // adjacent aliases deduplicate the backing
     assert_eq!(table.words[4], 0);
-    assert_eq!(table.words[12], 16);
+    assert_eq!(table.words[10], 16);
     drop(snapshot);
     assert!(matches!(
         admit(
@@ -137,6 +137,58 @@ fn first_access_requires_full_declared_ranges_and_never_uses_partial_hints() {
         admit(&m, &[second], walk, output),
         Err(Error::GuestPermission)
     ));
+}
+
+#[test]
+fn table_rows_must_name_the_leased_mapping_and_its_whole_range() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(128, Backend::Model);
+    let id = m.allocate(128).unwrap();
+    let a = m
+        .map(
+            ByteRange::new(GuestVa(0x1000), 64).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    m.map(
+        ByteRange::new(GuestVa(0x2000), 64).unwrap(),
+        id,
+        64,
+        Protection::Read,
+    )
+    .unwrap();
+    let output = Binding {
+        mapping: a,
+        range: ByteRange::new(GuestVa(0x1000), 8).unwrap(),
+        write: true,
+    };
+    let walk = Walk {
+        root: GuestVa(0x1000),
+        selector: 0,
+        max_steps: 1,
+    };
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    // Rows in another order, or a row backed by only part of its mapping, would
+    // translate guest addresses to the wrong arena bytes.
+    let swapped = |b: &mut Vec<Binding>| b.swap(0, 1);
+    let partial = |b: &mut Vec<Binding>| {
+        b[1].range = ByteRange::new(GuestVa(0x2000), 32).unwrap();
+    };
+    for change in [&swapped as &dyn Fn(&mut Vec<Binding>), &partial] {
+        let (snapshot, mut bindings, op) = admit(&m, &[], walk, output).unwrap();
+        change(&mut bindings);
+        assert_eq!(
+            c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+            Err(Error::Invalid)
+        );
+        assert_eq!(c.driver.calls, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+    }
+    let (snapshot, bindings, op) = admit(&m, &[], walk, output).unwrap();
+    c.submit_with_snapshot(&bindings, &[op], Some(snapshot))
+        .unwrap();
 }
 
 #[test]
@@ -182,13 +234,118 @@ fn first_access_capacity_and_unknown_submit_have_no_replay() {
     assert_eq!(m.unmap(b.mapping), Err(nw_memory::Error::Busy));
 }
 
+#[test]
+fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
+    use crate::residency::{Walk, admit};
+    for outcome in [
+        Error::NoHit,
+        Error::TraversalLimit,
+        Error::TraversalDepth,
+        Error::InvalidGuestAddress,
+        Error::GuestPermission,
+        Error::GuestAlignment,
+    ] {
+        let (m, mut b, alias) = fixture(Backend::Model);
+        b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+        let walk = Walk {
+            root: b.range.start(),
+            selector: 0,
+            max_steps: 1,
+        };
+        let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        let t = c
+            .submit_with_snapshot(&bindings, &[op], Some(snapshot))
+            .unwrap();
+        c.driver.done = 1;
+        c.driver.read_error = Some(outcome);
+        let fatal = !matches!(
+            outcome,
+            Error::NoHit | Error::TraversalLimit | Error::TraversalDepth
+        );
+        assert_eq!(
+            c.poll().map(|_| ()),
+            if fatal { Err(outcome) } else { Ok(()) }
+        );
+        // Either way the token reports the outcome, nothing was published and
+        // the batch, its leases and its table were released.
+        assert_eq!(c.status(t), Err(outcome));
+        assert_eq!(c.stats.published, 0);
+        assert_eq!(c.driver.retired, 1);
+        assert_eq!(c.stats.live_bytes, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut bytes = [0; 8];
+        if fatal {
+            assert!(matches!(
+                m.try_lease_read(alias),
+                Err(nw_memory::Error::Shutdown)
+            ));
+            continue;
+        }
+        m.read_exact(b.range.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55; 8]);
+        // Memory and the scheduler stay usable: a later walk and a later
+        // ordinary submission both publish.
+        c.driver.read_error = None;
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        let walked = c
+            .submit_with_snapshot(&bindings, &[op], Some(snapshot))
+            .unwrap();
+        c.driver.done = 2;
+        c.poll().unwrap();
+        assert_eq!(c.status(walked), Ok(Status::CpuVisible));
+        let transformed = c
+            .submit(&[b], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        c.driver.done = 3;
+        c.poll().unwrap();
+        assert_eq!(c.status(transformed), Ok(Status::CpuVisible));
+        assert_eq!(c.status(t), Err(outcome));
+        m.read_exact(b.range.start(), &mut bytes).unwrap();
+        assert_ne!(bytes, [0x55; 8]);
+        m.unmap(alias).unwrap();
+        c.finish().unwrap();
+    }
+}
+
+#[test]
+fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
+    use crate::residency::{Walk, admit};
+    let (m, mut b, alias) = fixture(Backend::Model);
+    b.range = ByteRange::new(b.mapping.range().start(), 8).unwrap();
+    let walk = Walk {
+        root: b.range.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    c.driver.read_error = Some(Error::NoHit);
+    let mut tokens = Vec::new();
+    for done in 1..=super::MAX_WALK_OUTCOMES as u64 + 1 {
+        let (snapshot, bindings, op) = admit(&m, &[], walk, b).unwrap();
+        tokens.push(
+            c.submit_with_snapshot(&bindings, &[op], Some(snapshot))
+                .unwrap(),
+        );
+        c.driver.done = done;
+        c.poll().unwrap();
+    }
+    assert_eq!(c.rejected.len(), super::MAX_WALK_OUTCOMES);
+    assert_eq!(c.status(tokens[0]), Err(Error::StaleToken));
+    assert_eq!(c.status(tokens[1]), Err(Error::NoHit));
+    assert_eq!(c.status(*tokens.last().unwrap()), Err(Error::NoHit));
+    assert_eq!(c.stats.published, 0);
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 #[derive(Default)]
 struct Fake {
     done: u64,
     retired: usize,
     calls: usize,
     submit_error: Option<bool>,
-    read_error: bool,
+    read_error: Option<Error>,
     finish_error: bool,
     prepare_error: bool,
     query_error: bool,
@@ -241,8 +398,8 @@ impl Driver for Fake {
         Ok(self.done)
     }
     fn readback(&mut self, b: &mut Self::Batch) -> Result<Vec<Vec<u8>>, Error> {
-        if self.read_error {
-            Err(Error::Publication)
+        if let Some(e) = self.read_error {
+            Err(e)
         } else {
             let mut out = b.clone();
             if self.truncate {
@@ -359,7 +516,7 @@ fn publication_and_finalization_errors_cannot_pass() {
         .submit(&[b], &[Operation::Transform { words: 0 }])
         .unwrap();
     c.driver.done = 1;
-    c.driver.read_error = true;
+    c.driver.read_error = Some(Error::Publication);
     assert_eq!(c.poll(), Err(Error::Publication));
     assert_eq!(c.status(token), Err(Error::Publication));
     assert_eq!(c.driver.retired, 1);
@@ -892,7 +1049,7 @@ impl Plan {
     pub(crate) fn test_walk() -> Self {
         Plan {
             table: Some(crate::residency::AddressTable {
-                words: vec![0, 0, 64, 0, 0, 1, 1, 0],
+                words: vec![0, 0, 64, 0, 0, 1],
                 arena_bytes: 64,
             }),
             inputs: vec![vec![0; 64]],

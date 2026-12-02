@@ -74,6 +74,12 @@ reviews and are not merged here. #41's finalization finding remains open. Review
 and merge cannot be substituted with author self-approval. The new implementation
 must reuse existing Vulkan ownership and submission code rather than fork it.
 
+Integration note for #39/#41 (`rust/nw-19-failure-paths`, `rust/nw-19-presentation`,
+not merged here): their `Gpu::drop` destroys objects with `Object::destroy`
+directly. After this work every destroy path must go through `Gpu::destroy_object`,
+which keeps `AllocationUsage` exact; a direct call leaves freed memory counted and
+the allocation-count check too strict. Rebase or merge those branches accordingly.
+
 ## Implemented contract
 
 `Memory::snapshot_mappings(limit)` captures sorted mapping handles, canonical
@@ -94,9 +100,20 @@ The output is an exact writable eight-byte range: result then atomic counter.
 Existing scheduler bounds and version checks apply before creating Vulkan work.
 
 Readable aliases share canonical buffer windows and one immutable GPU byte arena.
-Each table row is eight little-endian u32 words: guest start low/high, exclusive
-end low/high, arena word offset, read permission, mapping generation low/high.
-Rows are sorted by guest start. No host or Vulkan address enters this table.
+Each table row is six little-endian u32 words: guest start low/high, exclusive
+end low/high, arena word offset, read permission. Rows are sorted by guest start.
+No host or Vulkan address enters this table.
+
+The table is generation-aware through the snapshot and the leases, not through
+words the GPU reads. A read lease proves its mapping, generation included, live;
+the snapshot keeps every entry, holes and protected rows included, live until
+completion; and building the table checks that each readable row has the binding
+of exactly its range, so its bytes come from that row's mapping and generation.
+Nothing in the table can go stale during the epoch, so the shader has no
+generation to compare: the rows no longer carry the two generation words, which
+nothing read. Read leases alone would not be enough: they cover only readable
+rows, so without the snapshot pin a hole or protected row could be remapped while
+the GPU still reports it as invalid.
 Protected mappings retain a non-readable row without uploading inaccessible bytes.
 Padding between canonical intervals has no guest translation; it cannot turn a
 hole into valid zero-filled guest memory. Mapping lengths, guest starts and backing
@@ -113,8 +130,16 @@ valid when mapped. Carry, range end, permissions and alignment are checked befor
 every load. There is no shaderInt64, BDA or descriptor-indexing requirement.
 
 The first matching leaf writes its exact payload and performs one `atomicAdd` on
-the counter. The authored check requires a hit: no-hit, malformed-node and traversal
-limit results fail explicitly; no fallback leaf value is published. Invalid
+the counter. No-hit and traversal-limit results are that query's answer: the
+token's status reports `NoHit`, `TraversalLimit` (step cap) or `TraversalDepth`
+(stack cap), its output is cancelled
+unpublished, and the scheduler and guest memory stay usable. Invalid address,
+permission and alignment results are unbacked guest accesses, which invalidate
+the run, so they still shut the scheduler and memory down, as does a malformed
+node. No fallback leaf value is published. The scheduler keeps the latest 1,024
+(`MAX_WALK_OUTCOMES`) such outcomes, so memory stays bounded and `status` costs
+O(log k), k <= 1,024. A token whose outcome was evicted reports `StaleToken`
+rather than a guessed status. Invalid
 addresses and denied access cannot be hidden by Vulkan robust-access values.
 This operation is admitted only through the first-access path and is the sole
 operation in that epoch. The immutable arena is a read snapshot; generic pointer
@@ -134,11 +159,14 @@ GPU work. Publication does not depend on guest workers releasing a mapping lock.
 ## Costs, limits and measurements
 
 For M mappings, R declared ranges, B canonical-window bytes and V visited nodes:
-snapshot is O(M) time/storage. Declared coverage is O(R M log M) worst case with
-bounded interval traversal, followed by O(M log M + B) grouping/snapshot work.
+snapshot is O(M) time/storage. Declared coverage is O(R log R + M) time and O(R)
+memory: the ranges are sorted once and swept with the sorted mappings in one pass,
+reporting the lowest uncovered address. It is followed by O(M log M + B)
+grouping/snapshot work.
 Each GPU word lookup is O(log M); traversal is O(V log M), with 12 word loads per
-node. The stack is fixed at 32 entries and V <= 1,024; overflow and cyclic walks
-fail. No recursion, host retry loop or per-page graph speculation exists.
+node. The stack is fixed at 32 entries, enough for 31 branch levels, and V <= 1,024.
+A deeper walk reports `TraversalDepth` and a cyclic one `TraversalLimit`; each has
+its own result code. No recursion, host retry loop or per-page graph speculation exists.
 
 Limits: M <= 63 (one of 64 scheduler bindings is reserved for output), R <= 64,
 sum of readable mapping lengths plus the output binding <= 8 MiB, and sum of
@@ -148,13 +176,18 @@ pointer reachable set. Excessive mapped memory returns Capacity before dispatch;
 raising these bounds for real workloads needs measured resource and performance
 evidence. The scheduler retains its 64-batch / 512-MiB maximum logical limits.
 
-For T table bytes and G canonical groups, logical admission charges 6B + 3T + 60
-bytes, excluding bounded metadata and driver padding. Actual Vulkan payloads use
-3G+4 allocations: three representations per canonical group, an arena, a table,
-an error buffer and its readback. `AllocationUsage` reports actual requested Vulkan
+For T table bytes, O output-group bytes, R read-only groups and W output groups,
+logical admission charges 4B + 2O + 3T + 60 bytes (#43 charges a readback only
+for groups that publish output), excluding bounded metadata and driver padding.
+Actual Vulkan payloads use 2R+3W+4 allocations: upload and device buffers per
+group, a readback per output group, an arena, a table, an error buffer and its
+readback. `AllocationUsage` reports actual requested Vulkan
 allocation sizes (including resource requirement padding), device-local allocation
 bytes, allocation count, high-water mark and cumulative uploads. Counts update in
-O(1) on allocation/destruction; maxMemoryAllocationCount is checked before allocation.
+O(1) on allocation/destruction. maxMemoryAllocationCount is checked before
+allocation against this device's own count; the limit is the physical device's,
+and drivers may count other logical devices in the process against it, so the
+check cannot promise success, and a failed allocation is returned as an error.
 They cover owned Vulkan allocations, not driver-private allocations or process RAM.
 
 `resident_bytes` is explicitly unavailable. Portable Vulkan provides no exact
@@ -163,13 +196,23 @@ is an evidence limit for title memory/performance gates, not a claim that backin
 can be skipped. Successful complete non-sparse binding/upload and exact output
 checks establish accessible bytes for these accepted workloads.
 
-Measured on RTX 5090 / driver 617.42, Vulkan 1.4.351:
+Measured on RTX 5090 / driver 617.42, Vulkan 1.4.351, before merging #43's
+fixes (every group then had a readback):
 
 | Data input | Upload bytes, including output/table | Live allocated bytes | Device-local bytes | Allocations |
 | ---: | ---: | ---: | ---: | ---: |
 | 65,536 | 65,616 | 262,336 | 131,136 | 10 |
 | 262,144 | 262,224 | 1,048,768 | 524,352 | 10 |
 | 1,048,576 | 1,048,656 | 4,194,496 | 2,097,216 | 10 |
+
+Measured on RTX 4070 Ti SUPER / driver 621.24 after merging them; the read-only
+data group no longer has a readback, and table rows have six words, not eight:
+
+| Data input | Upload bytes, including output/table | Live allocated bytes | Device-local bytes | Allocations |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 65,600 | 196,784 | 131,136 | 9 |
+| 262,144 | 262,208 | 786,608 | 524,352 | 9 |
+| 1,048,576 | 1,048,640 | 3,145,904 | 2,097,216 | 9 |
 
 Every case reads the sentinel at the end of the allocation, matches its exact
 payload and counter=1, and retires to zero live allocations/bytes. These are size
@@ -180,8 +223,18 @@ and operation-count measurements, not timing or frame-rate claims.
 Source revision and test totals are recorded with the implementation PR. Toolchain:
 Rust 1.98.1, Windows x64, Vulkan SDK/validation 1.4.363.1. GPU tests explicitly enable
 the same core/synchronization validation and negative controls as NW-21. The new
-shader uses only Shader capability and literal LocalSize 1,1,1; glslang 16.7.0 targets
-Vulkan 1.3, independently checked with SPIRV-Tools v2026.4.
+shader uses only Shader capability and literal LocalSize 1,1,1. Like the others, it
+is built with the [development guide](NEONWAKE_DEVELOPMENT.md)'s command, run in
+`crates/nw-vulkan/shaders` with Vulkan SDK 1.4.363.0 (shaderc v2026.4), then
+validated with SPIRV-Tools v2026.4:
+
+```powershell
+glslc --target-env=vulkan1.3 -O -o residency.comp.spv residency.comp
+spirv-val --target-env vulkan1.3 residency.comp.spv
+```
+
+The binary first committed here was built without `-O`; it is rebuilt with it, and
+the same command reproduces the committed binary byte for byte.
 
 Final source revision `bca5b405af80f2e377223a670b2571712049621a` passes:
 
@@ -216,8 +269,10 @@ Hardware cases prove remote GPU-loaded child pointers, 3D box selection, a leaf
 more than 2 MiB from the root, virtual aliases, eight full eviction/rebuild epochs,
 unmap/remap/backing replacement and exactly one atomic increment per successful
 dispatch. Separate cases cover adjacent mappings, address zero, 32-bit carry,
-near-u64-limit addresses, invalid addresses, protected views, misalignment and
-cycles. Fourteen real Vulkan preparation fault points release all allocations.
+near-u64-limit addresses, invalid addresses, protected views, misalignment,
+cycles, a walk with no hit, and the exact stack bound: 31 branch levels reach
+their leaf and 32 report `TraversalDepth`. Eleven real Vulkan preparation fault points release all allocations
+(pipelines are created once per device, so they are not preparation points).
 Pure state tests prove delayed completion, full descriptor coverage, snapshot
 immutability, unrelated new-map exclusion, rollback and unknown-submit quarantine.
 

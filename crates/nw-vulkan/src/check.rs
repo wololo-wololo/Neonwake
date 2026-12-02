@@ -263,7 +263,7 @@ pub(crate) unsafe fn compute_pipeline(
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
     // bindings. At most four storage buffers with distinct numbers are always
-    // within limits.
+    // within limits: `maxPerStageDescriptorStorageBuffers` is at least 4.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
