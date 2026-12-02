@@ -69,20 +69,40 @@ compiler. `memory::compile` also has these limits:
 | --- | --- | --- |
 | Nested selections and loops | 512. A loop can use two levels, and deep loops usually reach the IR limit first | Loops are checked before lowering, and all nesting before translation |
 | Control-flow blocks | 8,192, including the comparisons that jump tables expand to. Repeated targets in a table are only compared once | Before the blocks are built. Optional block copies also stop here |
+| Values the structurizer's dispatches and guards will add to the IR | 1,048,576 (`MAX_LOWERED_VALUES`). Going over it returns `CfgError::TooComplex` | While lowering, before each dispatch or guard is built. A dispatch that would be nested too deeply returns `TooDeep` before it is built |
 | IR values before optimization, plus the operands of SSA phis | 1,048,576 | After each translated instruction, and before SSA construction adds each phi. Constants for missing initial values can be added afterwards |
+| Descriptor phi splitting | 10,000 splits, and the IR value limit above | Before each split. When either is reached, the remaining reads are left unsplit. Phis in loop headers are never split: see below |
 | Plain masked-select walks | 16 steps per instruction, and at least 262,144 in each round | When this runs out, the remaining selects that need a plain walk are kept. This is always correct, but less optimized |
 
 `memory::compile`, `ShaderResourcePlan::extract` and `memory::materialize` run
-their recursive work on a separate thread with a 256 MiB stack, because long
+their recursive work on a separate thread with a 1 GiB stack, because long
 chains of values don't fit on an ordinary one. Tests use 1 MiB caller stacks and
 chains of 16,000 instructions. The other low-level functions recurse on their
 caller's stack, so use them only with trusted input.
 
-Tests check that time grows roughly in line with program size for long
-arithmetic, call, mask and FLAT sequences, nested branches and jump tables. This
-doesn't prove that every accepted program compiles in linear time. Nested loops
-grow faster because each one can add flags, and finding dominators can also take
-quadratic time. The limits above bound both.
+Resource planning and materialization have no separate size limits. Their
+walks remember their results, and repeated work is grouped by structure, so
+their cost grows roughly in line with the program. Two walks have budgets that
+give a conservative answer when they run out: the address range of a FLAT
+access (the full range) and descriptor descriptions in errors (cut at 4 KiB).
+
+Descriptor phi splitting never splits a phi in a loop header. The copy for an
+edge reads that edge's operand where the image is read, and an operand set by a
+later iteration may have changed by then: after the loop, it holds the last
+iteration's value. Earlier versions did this and read the wrong descriptor. A
+read through such a phi is left unsplit, so resource planning rejects it
+instead of binding the wrong descriptor.
+
+Tests check that time or counted work grows roughly in line with program size
+for long arithmetic, call, mask and FLAT sequences, nested branches, jump
+tables, phi chains, uniformity, descriptor splitting and resource planning.
+Each optimization that was rewritten for this is compared with its earlier
+version on many generated programs. This doesn't prove that every accepted
+program compiles in linear time. Nested loops grow faster because each one can
+add flags, but the limits above bound them. A program whose jump tables point
+past its decoded end is decoded and its control flow analysed again for each of
+up to 64 extensions. The largest such program tested took 1.2 s to compile in a
+release build.
 
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.

@@ -306,12 +306,7 @@ pub fn never_denormal(func: &Function, host: HostFloat) -> Vec<bool> {
         }
     };
     // A value that stops holding is re-checked in its users only.
-    let mut users: Vec<Vec<Value>> = vec![Vec::new(); n];
-    for &v in &placed {
-        for &a in func.args(v) {
-            users[a.index()].push(v);
-        }
-    }
+    let users = super::placed_users(func);
     let mut work: Vec<Value> = placed.clone();
     while let Some(v) = work.pop() {
         if nd[v.index()] && !holds(func, &nd, v) {

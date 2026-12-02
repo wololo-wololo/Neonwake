@@ -23,7 +23,10 @@
 //!    variable, breaks, and is re-dispatched after the loop ("junction").
 //!    Loops get a dedicated empty header and a continue block when emitted
 //!    (canonical form), so a back edge from anywhere in the body is a
-//!    `Continue`.
+//!    `Continue`. The dispatches after loops and the guard selections are
+//!    the only parts that can grow faster than the graph, so they are counted
+//!    as they are built, and stop at [`MAX_LOWERED_VALUES`] and
+//!    [`MAX_NESTING`].
 //! 4. Clean-up: goto variables never tested are dropped with their
 //!    assignments; empty selections disappear.
 //!
@@ -109,7 +112,7 @@ pub enum Node {
 impl Node {
     /// Deepest nesting of selections and loops. Takes linear time, and doesn't
     /// recurse.
-    fn nesting(&self) -> usize {
+    pub(super) fn nesting(&self) -> usize {
         let mut deepest = 0;
         let mut work = vec![(self, 0)];
         while let Some((node, depth)) = work.pop() {
@@ -176,6 +179,8 @@ pub struct StructureStats {
     pub cloned_words: u32,
     /// The graph is irreducible and runs through a dispatcher loop.
     pub dispatcher: bool,
+    /// IR values counted against [`MAX_LOWERED_VALUES`].
+    pub lowered_values: u32,
 }
 
 /// Per-clone and total clone budgets in estimated SPIR-V words.
@@ -188,6 +193,24 @@ pub const CLONE_WORD_FLOOR: u32 = 256;
 /// levels worked and 298 overflowed, so this is about half of what worked.
 pub const MAX_NESTING: usize = 512;
 
+/// Most IR values that the lowered loop dispatches and guard selections may
+/// need. Lowering counts only values that translating the cleaned-up tree is
+/// certain to create (see `Lowerer::spend`), so a tree over this budget
+/// would go over [`crate::translate::MAX_IR_VALUES`] anyway.
+pub const MAX_LOWERED_VALUES: usize = crate::translate::MAX_IR_VALUES;
+
+/// Limits of one structurizer run. Tests lower them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub(super) nesting: usize,
+    pub(super) values: usize,
+}
+
+pub(super) const LIMITS: Limits = Limits {
+    nesting: MAX_NESTING,
+    values: MAX_LOWERED_VALUES,
+};
+
 /// Structurize `cfg`: a reducible graph becomes nested structured
 /// constructs, an irreducible one a dispatcher loop.
 pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
@@ -195,7 +218,7 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
         return Ok(dispatcher(cfg));
     }
     crate::stack::with_large_stack(|| {
-        let structured = structurize_impl(cfg)?;
+        let structured = structurize_impl(cfg, LIMITS)?;
         // A rejected tree is dropped here, on this large stack.
         if structured.tree.nesting() > MAX_NESTING {
             return Err(CfgError::TooDeep);
@@ -204,47 +227,55 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
     })
 }
 
-fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {
-    let plain = run(cfg.clone())?;
-    if plain.stats.goto_variables == 0 {
-        return Ok(plain);
+pub(super) fn structurize_impl(cfg: &Cfg, limits: Limits) -> Result<Structured, CfgError> {
+    let plain = run(cfg.clone(), limits);
+    if plain.as_ref().is_ok_and(|p| p.stats.goto_variables == 0) {
+        return plain;
     }
+    // A plain run over a limit is still tried with clones, which could have
+    // replaced it.
     let (cloned, blocks, words) = clone_terminal_tails(cfg);
     if blocks == 0 {
-        return Ok(plain);
+        return plain;
     }
     // Cloning is optional, so ignore a result that is nested too deeply.
-    let Ok(mut with_clones) = run(cloned) else {
-        return Ok(plain);
+    let Ok(mut with_clones) = run(cloned, limits) else {
+        return plain;
     };
-    if with_clones.tree.nesting() > MAX_NESTING {
-        return Ok(plain);
+    if with_clones.tree.nesting() > limits.nesting {
+        return plain;
     }
     with_clones.stats.cloned_blocks = blocks;
     with_clones.stats.cloned_words = words;
-    if with_clones.stats.goto_variables < plain.stats.goto_variables {
-        Ok(with_clones)
-    } else {
-        Ok(plain)
+    match plain {
+        Ok(plain) if plain.stats.goto_variables <= with_clones.stats.goto_variables => Ok(plain),
+        // Past a limit, the plain tree would have been rejected after it was
+        // chosen: it is too deep, or too big to translate.
+        _ => Ok(with_clones),
     }
 }
 
-fn run(cfg: Cfg) -> Result<Structured, CfgError> {
+pub(super) fn run(cfg: Cfg, limits: Limits) -> Result<Structured, CfgError> {
     let analysis = Analysis::new(&cfg);
     let w = analysis.do_tree(cfg.entry);
     // Lowering and clean-up keep every loop, and can take quadratic time on
     // deep nests, so reject those first.
     let loops = w.loop_nesting();
-    if loops > MAX_NESTING {
+    if loops > limits.nesting {
         return Err(CfgError::TooDeep);
     }
     let mut lowerer = Lowerer {
         frames: Vec::new(),
+        open: HashMap::new(),
+        loops: Vec::new(),
         flags: HashMap::new(),
-        next_flag: 0,
+        exit_of: Vec::new(),
+        values: 0,
+        limits,
     };
-    let (tree, _) = lowerer.lower(&w);
-    let flag_count = lowerer.next_flag;
+    let (tree, _) = lowerer.lower(&w)?;
+    let flag_count = lowerer.exit_of.len() as u32;
+    let lowered_values = lowerer.values as u32;
     let tree = cleanup(tree);
     debug_assert!(loops <= tree.nesting());
     let mut stats = StructureStats::default();
@@ -258,6 +289,7 @@ fn run(cfg: Cfg) -> Result<Structured, CfgError> {
         _ => {}
     });
     stats.goto_variables = used.len() as u32;
+    stats.lowered_values = lowered_values;
     Ok(Structured {
         cfg,
         tree,
@@ -594,12 +626,19 @@ impl Sum {
         }
     }
 
-    fn join(&self, other: &Sum) -> Sum {
-        Sum {
-            falls_through: self.falls_through || other.falls_through,
-            exits: self.exits.union(&other.exits).copied().collect(),
-        }
+    fn join(mut self, other: Sum) -> Sum {
+        self.falls_through |= other.falls_through;
+        merge_exits(&mut self.exits, other.exits);
+        self
     }
+}
+
+/// Adds `from` to `into`, moving the smaller set into the larger one.
+fn merge_exits(into: &mut BTreeSet<usize>, mut from: BTreeSet<usize>) {
+    if into.len() < from.len() {
+        std::mem::swap(into, &mut from);
+    }
+    into.extend(from);
 }
 
 enum Frame {
@@ -610,10 +649,30 @@ enum Frame {
     },
 }
 
+impl Frame {
+    /// The branch target that ends this frame.
+    fn target(&self) -> Target {
+        match self {
+            Frame::Block(y) => Target::Exit(*y),
+            Frame::Loop { header, .. } => Target::Continue(*header),
+        }
+    }
+}
+
 struct Lowerer {
     frames: Vec<Frame>,
+    /// Index in `frames` of each open target. Each block is placed once, so
+    /// a target has at most one frame.
+    open: HashMap<Target, usize>,
+    /// Indices of the loop frames, innermost last.
+    loops: Vec<usize>,
     flags: HashMap<Target, FlagId>,
-    next_flag: FlagId,
+    /// For each goto variable, the labelled block it exits to (`None` for a
+    /// loop continue).
+    exit_of: Vec<Option<usize>>,
+    /// IR values counted so far, see [`Lowerer::spend`].
+    values: usize,
+    limits: Limits,
 }
 
 impl Lowerer {
@@ -621,34 +680,78 @@ impl Lowerer {
         if let Some(&f) = self.flags.get(&t) {
             return f;
         }
-        let f = self.next_flag;
-        self.next_flag += 1;
+        let f = self.exit_of.len() as FlagId;
+        self.exit_of.push(match t {
+            Target::Exit(y) => Some(y),
+            Target::Continue(_) => None,
+        });
         self.flags.insert(t, f);
         f
     }
 
-    fn lower(&mut self, w: &W) -> (Node, Sum) {
-        match w {
+    fn push(&mut self, frame: Frame) {
+        let at = self.frames.len();
+        if let Frame::Loop { .. } = frame {
+            self.loops.push(at);
+        }
+        let earlier = self.open.insert(frame.target(), at);
+        debug_assert!(earlier.is_none(), "{:?} placed twice", frame.target());
+        self.frames.push(frame);
+    }
+
+    fn pop(&mut self) -> Frame {
+        let frame = self.frames.pop().expect("an open frame");
+        if let Frame::Loop { .. } = frame {
+            self.loops.pop();
+        }
+        self.open.remove(&frame.target());
+        frame
+    }
+
+    /// Counts `values` IR values for the selections about to be built, and
+    /// fails once the total passes the limit. Only values that translating
+    /// the tree after clean-up is certain to create are counted:
+    ///
+    /// - A guard on `k` pending exits reads `k` goto variables, joins them
+    ///   with `k - 1` ors and negates the result: `2k` values. It guards the
+    ///   rest of a sequence, which starts with a block's code, so clean-up
+    ///   keeps it.
+    /// - Each selection of a loop's dispatch reads its goto variable: one
+    ///   value. Its arm continues, breaks, or sets that same goto variable
+    ///   (one more value). Because the selection tests the variable its arm
+    ///   sets, clean-up keeps both.
+    ///
+    /// Everything else lowering builds is a few nodes for each node of the
+    /// labelled-block tree, whose size is linear in the graph.
+    fn spend(&mut self, values: usize) -> Result<(), CfgError> {
+        self.values += values;
+        if self.values > self.limits.values {
+            return Err(CfgError::TooComplex);
+        }
+        Ok(())
+    }
+
+    fn lower(&mut self, w: &W) -> Result<(Node, Sum), CfgError> {
+        Ok(match w {
             W::Code(b) => (Node::Code(*b), Sum::normal()),
             W::Return => (Node::Return, Sum::terminal()),
-            W::Seq(items) => self.lower_seq(items),
+            W::Seq(items) => self.lower_seq(items)?,
             W::If(c, a, b) => {
-                let (na, sa) = self.lower(a);
-                let (nb, sb) = self.lower(b);
-                let sum = sa.join(&sb);
+                let (na, sa) = self.lower(a)?;
+                let (nb, sb) = self.lower(b)?;
                 (
                     Node::If {
                         cond: c.clone(),
                         then_branch: Box::new(na),
                         else_branch: Box::new(nb),
                     },
-                    sum,
+                    sa.join(sb),
                 )
             }
             W::Block(y, body) => {
-                self.frames.push(Frame::Block(*y));
-                let (n, mut sum) = self.lower(body);
-                self.frames.pop();
+                self.push(Frame::Block(*y));
+                let (n, mut sum) = self.lower(body)?;
+                self.pop();
                 if sum.exits.remove(y) {
                     sum.falls_through = true;
                 }
@@ -658,101 +761,103 @@ impl Lowerer {
                 };
                 (node, sum)
             }
-            W::Loop(h, body) => {
-                self.frames.push(Frame::Loop {
-                    header: *h,
-                    escapes: BTreeSet::new(),
-                });
-                let (n, sum) = self.lower(body);
-                let Some(Frame::Loop { escapes, .. }) = self.frames.pop() else {
-                    unreachable!()
-                };
-                debug_assert!(sum.exits.is_empty(), "loop body leaks block exits");
-                let body = match self.flags.get(&Target::Continue(*h)) {
-                    Some(&f) => Node::Seq(vec![Node::SetFlag(f, false), n]),
-                    None => n,
-                };
-                let mut out = vec![Node::Loop(Box::new(body))];
-                // Dispatch after the loop.
-                let targets: Vec<Target> = escapes.into_iter().collect();
-                let mut arms: Vec<(Target, Node, Sum)> = Vec::new();
-                for &t in &targets {
-                    let (n, s) = self.lower_branch(t);
-                    arms.push((t, n, s));
-                }
-                let mut sum = if sum.falls_through {
-                    Sum::normal()
-                } else {
-                    Sum::terminal()
-                };
-                if arms.is_empty() {
-                    return (Node::Seq(out), sum);
-                }
-                // Exhaustive chain unless the body can also fall off.
-                let mut chain: Option<(Node, Sum)> = if sum.falls_through {
-                    Some((Node::empty(), Sum::normal()))
-                } else {
-                    None
-                };
-                for (t, n, s) in arms.into_iter().rev() {
-                    chain = Some(match chain {
-                        None => (n, s),
-                        Some((rest, rs)) => {
-                            let f = self.flag(t);
-                            let joined = s.join(&rs);
-                            (
-                                Node::If {
-                                    cond: Cond::Flag(f),
-                                    then_branch: Box::new(n),
-                                    else_branch: Box::new(rest),
-                                },
-                                joined,
-                            )
-                        }
-                    });
-                }
-                let (dispatch, ds) = chain.unwrap();
-                out.push(dispatch);
-                sum = ds;
-                (Node::Seq(out), sum)
-            }
+            W::Loop(h, body) => self.lower_loop(*h, body)?,
             W::Br(t) => self.lower_branch(*t),
+        })
+    }
+
+    fn lower_loop(&mut self, h: usize, body: &W) -> Result<(Node, Sum), CfgError> {
+        self.push(Frame::Loop {
+            header: h,
+            escapes: BTreeSet::new(),
+        });
+        let (n, sum) = self.lower(body)?;
+        let Frame::Loop { escapes, .. } = self.pop() else {
+            unreachable!()
+        };
+        debug_assert!(sum.exits.is_empty(), "loop body leaks block exits");
+        let body = match self.flags.get(&Target::Continue(h)) {
+            Some(&f) => Node::Seq(vec![Node::SetFlag(f, false), n]),
+            None => n,
+        };
+        let mut out = vec![Node::Loop(Box::new(body))];
+        let sum = if sum.falls_through {
+            Sum::normal()
+        } else {
+            Sum::terminal()
+        };
+        if escapes.is_empty() {
+            return Ok((Node::Seq(out), sum));
         }
+        // Dispatch after the loop: a chain of selections, each in the
+        // previous one's else arm. It is exhaustive (the last arm needs no
+        // selection) unless the body can also fall off. Clean-up keeps every
+        // selection (see `spend`) and every enclosing loop, so check the
+        // nesting the chain is certain to reach before building it.
+        let selections = escapes.len() - usize::from(!sum.falls_through);
+        if self.loops.len() + selections > self.limits.nesting {
+            return Err(CfgError::TooDeep);
+        }
+        let arms: Vec<(Target, Node, Sum)> = escapes
+            .into_iter()
+            .map(|t| {
+                let (n, s) = self.lower_branch(t);
+                (t, n, s)
+            })
+            .collect();
+        // The chain is built from the end, so the bare arm is the last one.
+        let values = arms[..selections]
+            .iter()
+            .map(|(_, n, _)| 1 + usize::from(!matches!(n, Node::Continue)))
+            .sum();
+        self.spend(values)?;
+        let mut chain: Option<(Node, Sum)> = if sum.falls_through {
+            Some((Node::empty(), Sum::normal()))
+        } else {
+            None
+        };
+        for (t, n, s) in arms.into_iter().rev() {
+            chain = Some(match chain {
+                None => (n, s),
+                Some((rest, rs)) => {
+                    let f = self.flag(t);
+                    (
+                        Node::If {
+                            cond: Cond::Flag(f),
+                            then_branch: Box::new(n),
+                            else_branch: Box::new(rest),
+                        },
+                        s.join(rs),
+                    )
+                }
+            });
+        }
+        let (dispatch, sum) = chain.unwrap();
+        out.push(dispatch);
+        Ok((Node::Seq(out), sum))
     }
 
     fn lower_branch(&mut self, t: Target) -> (Node, Sum) {
+        let Some(&at) = self.open.get(&t) else {
+            panic!("branch target {t:?} has no enclosing frame");
+        };
         // Innermost loop between here and the target frame, if any.
-        let mut crossed_loop: Option<usize> = None;
-        for i in (0..self.frames.len()).rev() {
-            match (&self.frames[i], t) {
-                (Frame::Block(y), Target::Exit(z)) if *y == z => {
-                    return match crossed_loop {
-                        None => {
-                            let f = self.flag(t);
-                            (
-                                Node::SetFlag(f, true),
-                                Sum {
-                                    falls_through: false,
-                                    exits: [z].into_iter().collect(),
-                                },
-                            )
-                        }
-                        Some(l) => self.escape(l, t),
-                    };
+        match self.loops.last() {
+            Some(&l) if l > at => self.escape(l, t),
+            _ => match t {
+                Target::Exit(z) => {
+                    let f = self.flag(t);
+                    (
+                        Node::SetFlag(f, true),
+                        Sum {
+                            falls_through: false,
+                            exits: [z].into_iter().collect(),
+                        },
+                    )
                 }
-                (Frame::Loop { header, .. }, Target::Continue(h)) if *header == h => {
-                    return match crossed_loop {
-                        None => (Node::Continue, Sum::terminal()),
-                        Some(l) => self.escape(l, t),
-                    };
-                }
-                (Frame::Loop { .. }, _) if crossed_loop.is_none() => {
-                    crossed_loop = Some(i);
-                }
-                _ => {}
-            }
+                Target::Continue(_) => (Node::Continue, Sum::terminal()),
+            },
         }
-        panic!("branch target {t:?} has no enclosing frame");
     }
 
     fn escape(&mut self, loop_frame: usize, t: Target) -> (Node, Sum) {
@@ -766,43 +871,50 @@ impl Lowerer {
         )
     }
 
-    fn lower_seq(&mut self, items: &[W]) -> (Node, Sum) {
+    fn lower_seq(&mut self, items: &[W]) -> Result<(Node, Sum), CfgError> {
         let mut out: Vec<Node> = Vec::new();
         let mut exits: BTreeSet<usize> = BTreeSet::new();
         for (i, item) in items.iter().enumerate() {
-            let (node, sum) = self.lower(item);
+            let (node, sum) = self.lower(item)?;
             let rest = &items[i + 1..];
             if !sum.falls_through {
                 // Nothing after this point runs: every path branches away or
                 // exits to an enclosing block.
                 out.push(node);
-                exits.extend(sum.exits);
-                return (
+                merge_exits(&mut exits, sum.exits);
+                return Ok((
                     Node::Seq(out),
                     Sum {
                         falls_through: false,
                         exits,
                     },
-                );
+                ));
             }
             if sum.exits.is_empty() || rest.is_empty() {
                 out.push(node);
-                exits.extend(sum.exits);
+                merge_exits(&mut exits, sum.exits);
                 continue;
             }
             // The statement may exit to an enclosing block: the rest runs
             // only when it completed normally.
-            let (rest_node, rest_sum) = self.lower_seq(rest);
-            exits.extend(sum.exits.iter().copied());
-            let all_exits: BTreeSet<usize> = rest_sum.exits.union(&exits).copied().collect();
-            match node {
+            let (rest_node, rest_sum) = self.lower_seq(rest)?;
+            let definite = match &node {
                 Node::If {
-                    cond,
                     then_branch,
                     else_branch,
-                } if self.definite_exit_arm(&then_branch, &else_branch).is_some() => {
-                    let then_exits =
-                        self.definite_exit_arm(&then_branch, &else_branch) == Some(true);
+                    ..
+                } => self.definite_exit_arm(then_branch, else_branch),
+                _ => None,
+            };
+            match (node, definite) {
+                (
+                    Node::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                    Some(then_exits),
+                ) => {
                     let (t, e) = if then_exits {
                         (*then_branch, Node::Seq(vec![*else_branch, rest_node]))
                     } else {
@@ -814,7 +926,8 @@ impl Lowerer {
                         else_branch: Box::new(e),
                     });
                 }
-                node => {
+                (node, _) => {
+                    self.spend(2 * sum.exits.len())?;
                     out.push(node);
                     let guard = Cond::Or(
                         sum.exits
@@ -829,21 +942,23 @@ impl Lowerer {
                     });
                 }
             }
-            return (
+            merge_exits(&mut exits, sum.exits);
+            merge_exits(&mut exits, rest_sum.exits);
+            return Ok((
                 Node::Seq(out),
                 Sum {
                     falls_through: rest_sum.falls_through,
-                    exits: all_exits,
+                    exits,
                 },
-            );
+            ));
         }
-        (
+        Ok((
             Node::Seq(out),
             Sum {
                 falls_through: true,
                 exits,
             },
-        )
+        ))
     }
 
     /// For an `if` whose one arm never completes normally and whose other arm
@@ -851,8 +966,8 @@ impl Lowerer {
     /// is the exiting one.
     fn definite_exit_arm(&self, then_branch: &Node, else_branch: &Node) -> Option<bool> {
         let (t, e) = (
-            summarize(then_branch, &self.flags),
-            summarize(else_branch, &self.flags),
+            summarize(then_branch, &self.exit_of),
+            summarize(else_branch, &self.exit_of),
         );
         if !t.falls_through && e.exits.is_empty() && e.falls_through {
             Some(true)
@@ -865,60 +980,53 @@ impl Lowerer {
 }
 
 /// Summary of an already lowered node: completes normally? pending exits
-/// (goto variables of block exits set as the last action).
-fn summarize(n: &Node, flags: &HashMap<Target, FlagId>) -> Sum {
-    let exit_of: HashMap<FlagId, usize> = flags
-        .iter()
-        .filter_map(|(t, &f)| match t {
-            Target::Exit(y) => Some((f, *y)),
-            _ => None,
-        })
-        .collect();
-    fn go(n: &Node, exit_of: &HashMap<FlagId, usize>) -> Sum {
-        match n {
-            Node::Code(_) => Sum::normal(),
-            Node::SetFlag(f, true) => match exit_of.get(f) {
-                Some(&y) => Sum {
-                    falls_through: false,
-                    exits: [y].into_iter().collect(),
-                },
-                None => Sum::normal(),
+/// (goto variables of block exits set as the last action). `exit_of` is
+/// [`Lowerer::exit_of`].
+fn summarize(n: &Node, exit_of: &[Option<usize>]) -> Sum {
+    match n {
+        Node::Code(_) => Sum::normal(),
+        Node::SetFlag(f, true) => match exit_of[*f as usize] {
+            Some(y) => Sum {
+                falls_through: false,
+                exits: [y].into_iter().collect(),
             },
-            Node::SetFlag(..) | Node::SetState(_) => Sum::normal(),
-            Node::Break | Node::Continue | Node::Return => Sum::terminal(),
-            Node::Loop(_) => Sum::normal(),
-            Node::If {
-                then_branch,
-                else_branch,
-                ..
-            } => go(then_branch, exit_of).join(&go(else_branch, exit_of)),
-            Node::Seq(v) => {
-                let mut exits = BTreeSet::new();
-                for item in v {
-                    let s = go(item, exit_of);
-                    exits.extend(s.exits);
-                    if !s.falls_through {
-                        return Sum {
-                            falls_through: false,
-                            exits,
-                        };
-                    }
+            None => Sum::normal(),
+        },
+        Node::SetFlag(..) | Node::SetState(_) => Sum::normal(),
+        Node::Break | Node::Continue | Node::Return => Sum::terminal(),
+        Node::Loop(_) => Sum::normal(),
+        Node::If {
+            then_branch,
+            else_branch,
+            ..
+        } => summarize(then_branch, exit_of).join(summarize(else_branch, exit_of)),
+        Node::Seq(v) => {
+            let mut exits = BTreeSet::new();
+            for item in v {
+                let s = summarize(item, exit_of);
+                merge_exits(&mut exits, s.exits);
+                if !s.falls_through {
+                    return Sum {
+                        falls_through: false,
+                        exits,
+                    };
                 }
-                Sum {
-                    falls_through: true,
-                    exits,
-                }
+            }
+            Sum {
+                falls_through: true,
+                exits,
             }
         }
     }
-    go(n, &exit_of)
 }
 
 // ---------------------------------------------------------------------------
 // Step 4: clean-up
 // ---------------------------------------------------------------------------
 
-fn cleanup(mut tree: Node) -> Node {
+/// Simplifies until a round changes nothing. Each round is linear in the
+/// tree.
+pub(super) fn cleanup(mut tree: Node) -> Node {
     loop {
         let mut used = BTreeSet::new();
         tree.walk(&mut |n| {
@@ -926,32 +1034,45 @@ fn cleanup(mut tree: Node) -> Node {
                 cond.flags(&mut used);
             }
         });
-        let before = tree.clone();
-        tree = simplify(tree, &used);
-        if tree == before {
+        let mut changed = false;
+        tree = simplify(tree, &used, &mut changed);
+        if !changed {
             return tree;
         }
     }
 }
 
-fn simplify(n: Node, used: &BTreeSet<FlagId>) -> Node {
+/// One clean-up round. Sets `changed` when the result differs from `n`, and
+/// only then.
+fn simplify(n: Node, used: &BTreeSet<FlagId>, changed: &mut bool) -> Node {
     match n {
-        Node::SetFlag(f, _) if !used.contains(&f) => Node::empty(),
+        Node::SetFlag(f, _) if !used.contains(&f) => {
+            *changed = true;
+            Node::empty()
+        }
         Node::Seq(items) => {
+            let count = items.len();
             let mut out = Vec::new();
-            for item in items {
-                let s = simplify(item, used);
+            for (i, item) in items.into_iter().enumerate() {
+                let s = simplify(item, used, changed);
                 let terminal = matches!(s, Node::Break | Node::Continue | Node::Return);
                 match s {
-                    Node::Seq(inner) => out.extend(inner),
+                    // Flattening a sequence always changes this one.
+                    Node::Seq(inner) => {
+                        *changed = true;
+                        out.extend(inner);
+                    }
                     s => out.push(s),
                 }
                 if terminal {
+                    *changed |= i + 1 < count;
                     break;
                 }
             }
-            out.retain(|n| !n.is_empty());
+            // Only sequences are empty, and they were flattened.
+            debug_assert!(!out.iter().any(Node::is_empty));
             if out.len() == 1 {
+                *changed = true;
                 out.pop().unwrap()
             } else {
                 Node::Seq(out)
@@ -962,15 +1083,21 @@ fn simplify(n: Node, used: &BTreeSet<FlagId>) -> Node {
             then_branch,
             else_branch,
         } => {
-            let t = simplify(*then_branch, used);
-            let e = simplify(*else_branch, used);
+            let t = simplify(*then_branch, used, changed);
+            let e = simplify(*else_branch, used, changed);
             match (t.is_empty(), e.is_empty()) {
-                (true, true) => Node::empty(),
-                (true, false) => Node::If {
-                    cond: cond.negate(),
-                    then_branch: Box::new(e),
-                    else_branch: Box::new(Node::empty()),
-                },
+                (true, true) => {
+                    *changed = true;
+                    Node::empty()
+                }
+                (true, false) => {
+                    *changed = true;
+                    Node::If {
+                        cond: cond.negate(),
+                        then_branch: Box::new(e),
+                        else_branch: Box::new(Node::empty()),
+                    }
+                }
                 _ => Node::If {
                     cond,
                     then_branch: Box::new(t),
@@ -978,7 +1105,7 @@ fn simplify(n: Node, used: &BTreeSet<FlagId>) -> Node {
                 },
             }
         }
-        Node::Loop(b) => Node::Loop(Box::new(simplify(*b, used))),
+        Node::Loop(b) => Node::Loop(Box::new(simplify(*b, used, changed))),
         other => other,
     }
 }
@@ -1018,3 +1145,8 @@ impl fmt::Display for Node {
         go(self, 0, f)
     }
 }
+
+/// The lowering and clean-up from before their budget, for comparisons.
+#[cfg(test)]
+#[path = "structurize_reference.rs"]
+pub(super) mod reference;

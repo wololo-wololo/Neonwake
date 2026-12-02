@@ -4,7 +4,7 @@
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
 use nw_shader::cfg::CfgError;
 use nw_shader::cfg::graph::{BranchCond, Exit, MAX_BLOCKS};
-use nw_shader::cfg::structurize::MAX_NESTING;
+use nw_shader::cfg::structurize::{MAX_LOWERED_VALUES, MAX_NESTING};
 use nw_shader::memory::{self, CompiledShader, Error, MAX_COMPILE_INSTRUCTIONS, Snapshot};
 use nw_shader::resources::{ShaderResourcePlan, ShaderStage};
 use nw_shader::ssa::{Merge, Terminator};
@@ -178,6 +178,50 @@ fn nesting_is_limited_on_a_small_stack() {
         for depth in [MAX_NESTING + 1, 1000] {
             assert_eq!(compile_on_small_stack(build(depth)), too_deep, "{depth}");
         }
+    }
+}
+
+#[test]
+fn programs_at_the_limits_are_far_below_the_lowering_budget() {
+    let lowered = |words: &[u32]| {
+        let shader = compile(words, 32).unwrap();
+        shader.compiled.structured.stats.lowered_values as usize
+    };
+    // `count` jump tables inside `depth` nested loops.
+    let tables_in_loops = |depth: usize, count: usize, targets: usize| {
+        let end = depth + count * (12 + targets);
+        let mut tail: Vec<u32> = (0..depth)
+            .map(|i| {
+                let back = (depth - 1 - i) as i32 - (end + i) as i32 - 1;
+                S_CBRANCH_SCC1 | (back as u32 & 0xffff)
+            })
+            .collect();
+        tail.push(S_ENDPGM);
+        let mut words = vec![S_NOP; depth];
+        words.extend(jump_tables(count, targets, S_NOP, &tail));
+        words
+    };
+    // Each table's targets are blocks nested in each other, so the guards
+    // after them grow with the square of the targets. Seven of these tables
+    // go over the IR budget in translation.
+    let end = [S_NOP, S_ENDPGM];
+    let mut cases = vec![
+        ("512 branches", lowered(&nested_branches(MAX_NESTING))),
+        ("128 loops", lowered(&nested_loops(128))),
+        ("table", lowered(&jump_tables(1, 256, S_NOP, &[S_ENDPGM]))),
+        ("6 tables", lowered(&jump_tables(6, 250, S_NOP, &end))),
+        ("tables in loops", lowered(&tables_in_loops(64, 4, 64))),
+    ];
+    // 256 loops go over the IR budget in translation, after lowering.
+    let words = nested_loops(256);
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let program = nw_shader::program::decode_blob(&bytes, 0x1000).unwrap();
+    let cfg = nw_shader::cfg::Cfg::build(&program, None).unwrap();
+    let deep = nw_shader::cfg::structurize(&cfg).unwrap();
+    cases.push(("256 loops", deep.stats.lowered_values as usize));
+    for (name, values) in cases {
+        eprintln!("{name}: {values} lowered values");
+        assert!(values <= MAX_LOWERED_VALUES / 2, "{name}: {values}");
     }
 }
 

@@ -121,6 +121,10 @@ pub enum CfgError {
     /// Selections and loops are nested deeper than
     /// [`super::structurize::MAX_NESTING`].
     TooDeep,
+    /// Lowering the structured control flow would need more than
+    /// [`super::structurize::MAX_LOWERED_VALUES`] IR values for its goto
+    /// variables, so translating it would go over the IR budget.
+    TooComplex,
     /// More than [`MAX_BLOCKS`] blocks.
     TooManyBlocks,
     InvalidBranchTarget {
@@ -154,6 +158,7 @@ impl fmt::Display for CfgError {
         match self {
             CfgError::EmptyProgram => write!(f, "empty program"),
             CfgError::TooDeep => write!(f, "control flow is nested too deeply"),
+            CfgError::TooComplex => write!(f, "control flow needs too many goto variables"),
             CfgError::TooManyBlocks => write!(f, "control flow has too many blocks"),
             CfgError::InvalidBranchTarget { pc, target } => {
                 write!(f, "branch at {pc:#x} targets invalid pc {target:#x}")

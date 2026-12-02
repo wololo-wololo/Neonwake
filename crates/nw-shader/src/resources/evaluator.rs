@@ -163,11 +163,18 @@ pub struct RuntimeValueEvaluator<'a> {
     clean_flat_slots: &'a [u8],
     clean: Option<&'a RuntimeValueEvaluator<'a>>,
     /// The active mask of the first-lane read being evaluated. It can change
-    /// a value's result, so it's part of the keys below. A fresh cache for
-    /// each read would take exponential time on nested reads.
+    /// a value's result, so it's part of the keys below, for the values it
+    /// can change (see [`Self::key`]). A fresh cache for each read would
+    /// take exponential time on nested reads.
     active_mask: Cell<Option<ValueId>>,
     cache: RefCell<HashMap<(Option<ValueId>, ValueId), u64>>,
     visiting: RefCell<HashSet<(Option<ValueId>, ValueId)>>,
+    /// [`super::graph::ScalarValueGraph::depends_on_active_mask`] answers.
+    mask_dependent: RefCell<std::collections::HashMap<ValueId, bool>>,
+    /// Keys carry the active mask for every value, as before
+    /// `mask_dependent`.
+    #[cfg(test)]
+    reference: bool,
 }
 
 impl<'a> RuntimeValueEvaluator<'a> {
@@ -191,7 +198,30 @@ impl<'a> RuntimeValueEvaluator<'a> {
             active_mask: Cell::new(None),
             cache: RefCell::new(HashMap::with_capacity_and_hasher(32, Default::default())),
             visiting: RefCell::new(HashSet::default()),
+            mask_dependent: RefCell::default(),
+            #[cfg(test)]
+            reference: super::tests::reference::old(),
         }
+    }
+
+    /// The cache key of `value`: the active mask is left out when it cannot
+    /// change the value, so a value shared by many first-lane reads is
+    /// evaluated and kept once.
+    fn key(&self, value: ValueId) -> (Option<ValueId>, ValueId) {
+        let mask = self.active_mask.get();
+        #[cfg(test)]
+        if self.reference {
+            return (mask, value);
+        }
+        let mask = mask.filter(|_| {
+            let table = &self.plan.table_reads;
+            self.plan.graph.depends_on_active_mask(
+                value,
+                |slot| table.get(slot).map(|r| r.value),
+                &mut self.mask_dependent.borrow_mut(),
+            )
+        });
+        (mask, value)
     }
 
     pub fn inputs(&self) -> &ResourceRuntimeInputs<'a> {
@@ -212,7 +242,7 @@ impl<'a> RuntimeValueEvaluator<'a> {
         if node.kind == ValueKind::Select && self.active_mask.get() == Some(node.operands[0]) {
             return self.evaluate_wide(node.operands[1]);
         }
-        let key = (self.active_mask.get(), value);
+        let key = self.key(value);
         if let Some(&v) = self.cache.borrow().get(&key) {
             return Some(v);
         }
@@ -222,6 +252,8 @@ impl<'a> RuntimeValueEvaluator<'a> {
         let result = self.evaluate_node(value);
         self.visiting.borrow_mut().remove(&key);
         let result = result?;
+        #[cfg(test)]
+        super::tests::reference::count(super::tests::reference::Counter::EvaluatorEntry);
         self.cache.borrow_mut().insert(key, result);
         Some(result)
     }
@@ -374,10 +406,7 @@ impl<'a> RuntimeValueEvaluator<'a> {
     /// it on the CPU before.
     fn evaluate_table_word(&self, value: ValueId) -> Option<Result<u32, u64>> {
         if let Some(probe) = self.inputs.gpu_written
-            && !self
-                .cache
-                .borrow()
-                .contains_key(&(self.active_mask.get(), value))
+            && !self.cache.borrow().contains_key(&self.key(value))
             && let Some(address) = self.raw_read_address(value)
             && probe(address)
         {

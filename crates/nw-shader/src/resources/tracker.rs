@@ -10,15 +10,17 @@
 
 use super::ResourcePlanError;
 use super::candidates::{self, BufferCandidateTablePlan};
-use super::graph::inline_constant;
+use super::graph::{EquivalenceIndex, RestsOn, ScalarValueGraph, inline_constant};
 use super::info::*;
 use super::memory::*;
 use super::plan::{IndirectImageAccess, ShaderResourcePlan};
 use super::selector::IndirectSelectorValues;
+use super::validator::{RuntimeValueValidator, ValidationMemo};
 use super::value::{ScalarOp, ValueId, ValueKind, ValueType};
 use crate::ir::branch;
 use crate::ir_types::*;
 use crate::opcode::Opcode;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -67,44 +69,64 @@ struct Tracker<'p> {
     /// Per block, the scalar registers written on every path to its start
     /// (bit per register); made when first asked for.
     assigned_at_entry: Option<Vec<u128>>,
+    /// `sources` grouped for the search of an equivalent one.
+    source_index: EquivalenceIndex,
+    /// What validation learned so far: the graph only grows while the
+    /// track runs and the table-read count is fixed, so it holds for the
+    /// whole track.
+    validation: RefCell<ValidationMemo>,
+    /// Made when first asked for.
+    rests_on: OnceCell<RestsOn>,
+    /// Values [`Tracker::is_runtime_derivable`] accepted without meeting a
+    /// loop below them.
+    derivable: RefCell<HashSet<ValueId>>,
 }
 
 pub(super) fn track(plan: &mut ShaderResourcePlan) -> Result<TrackResult, ResourcePlanError> {
-    let mut roots = Vec::new();
-    for access in plan.accesses.iter().flatten() {
-        roots.extend(access.handle);
-        roots.extend(access.sampler_handle);
-        roots.extend(access.read);
-    }
-    roots.extend(plan.table_reads.iter().map(|r| r.value));
-    roots.extend(plan.dynamic_reads.iter().copied());
-    let uses = plan.graph.collect_uses(&roots);
-    let mut reads_by_memory: HashMap<usize, Vec<ValueId>> = HashMap::new();
-    for &value in uses.keys().chain(roots.iter()) {
-        let node = plan.graph.node(value);
-        if matches!(
-            node.kind,
-            ValueKind::ScalarAddressWord | ValueKind::ScalarBufferWord
-        ) {
-            let list = reads_by_memory.entry(node.memory_index()).or_default();
-            if !list.contains(&value) {
-                list.push(value);
+    Tracker::new(plan).run()
+}
+
+impl<'p> Tracker<'p> {
+    fn new(plan: &'p mut ShaderResourcePlan) -> Self {
+        let mut roots = Vec::new();
+        for access in plan.accesses.iter().flatten() {
+            roots.extend(access.handle);
+            roots.extend(access.sampler_handle);
+            roots.extend(access.read);
+        }
+        roots.extend(plan.table_reads.iter().map(|r| r.value));
+        roots.extend(plan.dynamic_reads.iter().copied());
+        let uses = plan.graph.collect_uses(&roots);
+        let mut reads_by_memory: HashMap<usize, Vec<ValueId>> = HashMap::new();
+        for &value in uses.keys().chain(roots.iter()) {
+            let node = plan.graph.node(value);
+            if matches!(
+                node.kind,
+                ValueKind::ScalarAddressWord | ValueKind::ScalarBufferWord
+            ) {
+                let list = reads_by_memory.entry(node.memory_index()).or_default();
+                if !list.contains(&value) {
+                    list.push(value);
+                }
             }
         }
+        Tracker {
+            plan,
+            info: ShaderResourceInfo::default(),
+            sources: Vec::new(),
+            memory_patches: Vec::new(),
+            indirect_images: Vec::new(),
+            buffer_candidate_tables: Vec::new(),
+            uses,
+            reads_by_memory,
+            runtime_read: HashMap::new(),
+            assigned_at_entry: None,
+            source_index: EquivalenceIndex::default(),
+            validation: RefCell::default(),
+            rests_on: OnceCell::new(),
+            derivable: RefCell::default(),
+        }
     }
-    Tracker {
-        plan,
-        info: ShaderResourceInfo::default(),
-        sources: Vec::new(),
-        memory_patches: Vec::new(),
-        indirect_images: Vec::new(),
-        buffer_candidate_tables: Vec::new(),
-        uses,
-        reads_by_memory,
-        runtime_read: HashMap::new(),
-        assigned_at_entry: None,
-    }
-    .run()
 }
 
 impl Tracker<'_> {
@@ -208,66 +230,11 @@ impl Tracker<'_> {
         })
     }
 
-    fn possible_bits(&self, value: ValueId) -> u32 {
-        let graph = self.graph();
-        let node = graph.node(value);
-        if node.kind == ValueKind::Phi {
-            return match graph.resolve_invariant_phi(value) {
-                None => u32::MAX,
-                Some(i) => self.possible_bits(i),
-            };
-        }
-        if node.is_constant() {
-            return if node.ty == ValueType::U32 {
-                node.payload as u32
-            } else {
-                u32::MAX
-            };
-        }
-        if node.kind != ValueKind::Operation {
-            if node.kind == ValueKind::Select {
-                return self.possible_bits(node.operands[1]) | self.possible_bits(node.operands[2]);
-            }
-            return u32::MAX;
-        }
-        match node.op {
-            ScalarOp::And32 => {
-                self.possible_bits(node.operands[0]) & self.possible_bits(node.operands[1])
-            }
-            ScalarOp::Or32 => {
-                self.possible_bits(node.operands[0]) | self.possible_bits(node.operands[1])
-            }
-            ScalarOp::ShiftLeft32 if graph.is_constant(node.operands[1]) => {
-                self.possible_bits(node.operands[0])
-                    << (graph.constant_u32(node.operands[1]).unwrap() & 31)
-            }
-            ScalarOp::BitFieldInsert
-                if graph.is_constant(node.operands[2]) && graph.is_constant(node.operands[3]) =>
-            {
-                // (src0 & !field) | ((src1 << offset) & field) for an
-                // in-range immediate field.
-                let offset = graph.constant_u32(node.operands[2]).unwrap();
-                let count = graph.constant_u32(node.operands[3]).unwrap();
-                if offset < 32 && count <= 32 - offset {
-                    let field = if count == 32 {
-                        u32::MAX
-                    } else {
-                        ((1u32 << count) - 1) << offset
-                    };
-                    (self.possible_bits(node.operands[0]) & !field)
-                        | ((self.possible_bits(node.operands[1]) << offset) & field)
-                } else {
-                    u32::MAX
-                }
-            }
-            _ => u32::MAX,
-        }
-    }
-
     fn canonicalize_sample_adjust_dword3(&mut self, mut value: ValueId) -> ValueId {
+        let mut known = HashMap::new();
         // A dword 3 whose possible bits all lie in the reserved bits (a
         // shifted field with nothing else) is dropped whole.
-        if self.possible_bits(value) & !SAMPLER_DWORD3_RESERVED_MASK == 0 {
+        if possible_bits(self.graph(), value, &mut known) & !SAMPLER_DWORD3_RESERVED_MASK == 0 {
             return self.plan.graph.constant(0);
         }
         loop {
@@ -281,8 +248,11 @@ impl Tracker<'_> {
                 return value;
             }
             let (left, right) = (node.operands[0], node.operands[1]);
-            let left_reserved = self.possible_bits(left) & !SAMPLER_DWORD3_RESERVED_MASK == 0;
-            let right_reserved = self.possible_bits(right) & !SAMPLER_DWORD3_RESERVED_MASK == 0;
+            let reserved = |v, known: &mut _| {
+                possible_bits(self.graph(), v, known) & !SAMPLER_DWORD3_RESERVED_MASK == 0
+            };
+            let left_reserved = reserved(left, &mut known);
+            let right_reserved = reserved(right, &mut known);
             if left_reserved && right_reserved {
                 return self.plan.graph.constant(0);
             }
@@ -303,7 +273,7 @@ impl Tracker<'_> {
             if self.graph().node(dword).ty != ValueType::U32 {
                 return Err((i, false));
             }
-            let (ok, control_dependent) = self.plan.validate_runtime_value_detail(dword);
+            let (ok, control_dependent) = self.validate_value(dword);
             if !ok {
                 return Err((i, control_dependent));
             }
@@ -311,24 +281,54 @@ impl Tracker<'_> {
         Ok(())
     }
 
-    fn intern_source(&mut self, source: DescriptorSource) -> u32 {
-        for (index, current) in self.sources.iter().enumerate() {
-            if current.dwords.len() != source.dwords.len()
-                || current.indirect_image != source.indirect_image
-            {
-                continue;
-            }
-            if current
-                .dwords
-                .iter()
-                .zip(&source.dwords)
-                .all(|(&a, &b)| self.plan.graph.equivalent(a, b))
-            {
-                return index as u32;
-            }
+    /// [`ShaderResourcePlan::validate_runtime_value_detail`] resuming what
+    /// validation learned so far.
+    fn validate_value(&self, value: ValueId) -> (bool, bool) {
+        RuntimeValueValidator::validate_with(
+            &self.plan.graph,
+            self.plan.table_reads.len(),
+            &mut self.validation.borrow_mut(),
+            value,
+        )
+    }
+
+    fn rests_on(&self) -> &RestsOn {
+        self.rests_on.get_or_init(|| RestsOn::new(self.graph()))
+    }
+
+    /// Some undefined leaf of `value` came from an opcode whose name starts
+    /// with `prefix`.
+    fn has_undefined_origin(&self, value: ValueId, prefix: &str) -> bool {
+        #[cfg(test)]
+        if super::tests::reference::old() {
+            return self.graph().has_undefined_origin(value, prefix);
         }
+        self.rests_on()
+            .undefined_origin(self.graph(), value, prefix)
+    }
+
+    /// The index of the source equivalent to `source`, added when there is
+    /// none.
+    fn intern_source(&mut self, source: DescriptorSource) -> u32 {
+        let graph = &self.plan.graph;
+        let sources = &self.sources;
+        let tag = source.indirect_image.is_some() as u64;
+        if let Some(index) = self.source_index.find(graph, tag, &source.dwords, |index| {
+            let current = &sources[index as usize];
+            current.dwords.len() == source.dwords.len()
+                && current.indirect_image == source.indirect_image
+                && current
+                    .dwords
+                    .iter()
+                    .zip(&source.dwords)
+                    .all(|(&a, &b)| graph.equivalent(a, b))
+        }) {
+            return index;
+        }
+        let index = self.sources.len() as u32;
+        self.source_index.insert(graph, tag, &source.dwords, index);
         self.sources.push(source);
-        (self.sources.len() - 1) as u32
+        index
     }
 
     /// Record a proven bounded SRT candidate table, reusing an equivalent
@@ -383,9 +383,10 @@ impl Tracker<'_> {
         let node = self.graph().node(handle);
         node.kind == ValueKind::BufferHandle
             && node.operands.len() == 4
-            && node.operands.iter().all(|&d| {
-                self.graph().node(d).ty == ValueType::U32 && self.plan.validate_runtime_value(d)
-            })
+            && node
+                .operands
+                .iter()
+                .all(|&d| self.graph().node(d).ty == ValueType::U32 && self.validate_value(d).0)
     }
 
     fn is_device_loaded_buffer_handle(&self, handle: Option<ValueId>) -> bool {
@@ -395,8 +396,7 @@ impl Tracker<'_> {
             && node.operands.len() == 4
             && node.operands.iter().all(|&d| {
                 self.graph().node(d).ty == ValueType::U32
-                    && (self.plan.validate_runtime_value(d)
-                        || self.depends_on_scalar_buffer_word(d))
+                    && (self.validate_value(d).0 || self.depends_on_scalar_buffer_word(d))
             })
             && node
                 .operands
@@ -405,12 +405,23 @@ impl Tracker<'_> {
     }
 
     fn depends_on_scalar_buffer_word(&self, value: ValueId) -> bool {
+        #[cfg(test)]
+        if super::tests::reference::old() {
+            return self.depends_on_scalar_buffer_word_reference(value);
+        }
+        self.rests_on().scalar_buffer_word(self.graph(), value)
+    }
+
+    /// The walk [`Self::depends_on_scalar_buffer_word`] replaced.
+    #[cfg(test)]
+    fn depends_on_scalar_buffer_word_reference(&self, value: ValueId) -> bool {
         let mut pending = vec![value];
         let mut visited = HashSet::new();
         while let Some(current) = pending.pop() {
             if !visited.insert(current) {
                 continue;
             }
+            super::tests::reference::count(super::tests::reference::Counter::WalkedNode);
             let node = self.graph().node(current);
             if node.kind == ValueKind::ScalarBufferWord {
                 return true;
@@ -468,14 +479,12 @@ impl Tracker<'_> {
             // descriptor. Buffers and other failures still fail the plan.
             let fallback = matches!(expected, ValueKind::ImageHandle | ValueKind::SamplerHandle)
                 && (control_dependent
-                    || self
-                        .graph()
-                        .has_undefined_origin(source.dwords[bad], "BufferLoadFormat")
+                    || self.has_undefined_origin(source.dwords[bad], "BufferLoadFormat")
                     || (non_contiguous_image
                         && source
                             .dwords
                             .iter()
-                            .any(|&d| self.graph().has_undefined_origin(d, "SAndB32"))));
+                            .any(|&d| self.has_undefined_origin(d, "SAndB32"))));
             if fallback {
                 let zero = self.plan.graph.constant(0);
                 source = DescriptorSource {
@@ -586,14 +595,29 @@ impl Tracker<'_> {
     /// a value whose walk finished qualified (the first that does not ends
     /// the whole walk), wherever it is met again. Walking shared operands
     /// once per path to them takes time exponential in the depth of the
-    /// sharing.
+    /// sharing. A value that qualified without meeting a loop below it
+    /// qualifies from any start, so it is kept for the whole track
+    /// ([`Tracker::derivable`]); one walk per access took time linear in
+    /// the program each.
     fn is_runtime_derivable(&self, value: ValueId, walk: &mut DerivableWalk) -> bool {
+        #[cfg(test)]
+        let reference = super::tests::reference::old();
+        #[cfg(not(test))]
+        let reference = false;
+        if !reference && self.derivable.borrow().contains(&value) {
+            return true;
+        }
         if walk.derivable.contains(&value) {
+            walk.met_loop = true;
             return true;
         }
         if !walk.visiting.insert(value) {
+            walk.met_loop = true;
             return self.node_kind(value) == ValueKind::Phi;
         }
+        #[cfg(test)]
+        super::tests::reference::count(super::tests::reference::Counter::DerivableNode);
+        let outer_met_loop = std::mem::take(&mut walk.met_loop);
         let node = self.graph().node(value);
         let result = match node.kind {
             ValueKind::Constant
@@ -613,8 +637,15 @@ impl Tracker<'_> {
         };
         walk.visiting.remove(&value);
         if result {
-            walk.derivable.insert(value);
+            if walk.met_loop {
+                walk.derivable.insert(value);
+            } else if !reference {
+                self.derivable.borrow_mut().insert(value);
+            } else {
+                walk.derivable.insert(value);
+            }
         }
+        walk.met_loop |= outer_met_loop;
         result
     }
 
@@ -873,10 +904,9 @@ impl Tracker<'_> {
                 let _ = h;
                 let source = self.make_source(access.handle.unwrap(), 4, false, false, pc)?;
                 let vector_derived = source.dwords.iter().any(|&d| {
-                    let g = self.graph();
-                    g.has_undefined_origin(d, "VAdd3U32")
-                        || g.has_undefined_origin(d, "VCvtU32F32")
-                        || g.has_undefined_origin(d, "VRcpIflagF32")
+                    self.has_undefined_origin(d, "VAdd3U32")
+                        || self.has_undefined_origin(d, "VCvtU32F32")
+                        || self.has_undefined_origin(d, "VRcpIflagF32")
                 });
                 if vector_derived {
                     self.plan.graph.memory.get_mut(index).buffer_descriptor =
@@ -1099,25 +1129,28 @@ impl Tracker<'_> {
         (first..first + 4).all(|r| assigned & (1u128 << r) != 0)
     }
 
+    /// Each buffer whose descriptor's words are equivalent to the first four
+    /// of an image's is that image's alias (the first such image).
     fn link_image_aliases(&mut self) {
-        for b in 0..self.info.buffers.len() {
-            let buffer_source = &self.sources[self.info.buffers[b].source as usize];
-            if buffer_source.dwords.len() != 4 {
+        let graph = &self.plan.graph;
+        let mut images = EquivalenceIndex::default();
+        for (i, image) in self.info.images.iter().enumerate() {
+            let source = &self.sources[image.source as usize];
+            if source.dwords.len() == 8 && source.indirect_image.is_none() {
+                images.insert(graph, 0, &source.dwords[..4], i as u32);
+            }
+        }
+        for buffer in &mut self.info.buffers {
+            let words = &self.sources[buffer.source as usize].dwords;
+            if words.len() != 4 {
                 continue;
             }
-            for i in 0..self.info.images.len() {
-                let image_source = &self.sources[self.info.images[i].source as usize];
-                if image_source.dwords.len() != 8 || image_source.indirect_image.is_some() {
-                    continue;
-                }
-                if (0..4).all(|d| {
-                    self.plan
-                        .graph
-                        .equivalent(buffer_source.dwords[d], image_source.dwords[d])
-                }) {
-                    self.info.buffers[b].image_alias = i as u32;
-                    break;
-                }
+            let found = images.find(graph, 0, words, |i| {
+                let image = &self.sources[self.info.images[i as usize].source as usize];
+                (0..4).all(|d| graph.equivalent(words[d], image.dwords[d]))
+            });
+            if let Some(i) = found {
+                buffer.image_alias = i;
             }
         }
     }
@@ -1896,10 +1929,17 @@ impl Tracker<'_> {
     /// The loaded register feeds only the image access (the resource-graph
     /// uses omit ordinary shader arithmetic, so the instructions are
     /// checked before a load is removed).
+    ///
+    /// Instructions and blocks ascend by pc: each is found by a binary
+    /// search, and a block's instructions are a slice.
     fn has_only_image_consumers(&self, memory: &MemoryAccessInfo, handle: ValueId) -> bool {
         let graph = self.graph();
         let instructions = &graph.program.instructions;
-        let Some(load) = instructions.iter().find(|i| i.pc == memory.pc) else {
+        let Some(load) = graph
+            .program
+            .index_of_pc(memory.pc)
+            .map(|i| &instructions[i])
+        else {
             return false;
         };
         let Some(&destination) = load.destinations.get(memory.component_index as usize) else {
@@ -1909,11 +1949,7 @@ impl Tracker<'_> {
             return false;
         }
         let flow = &graph.cfg;
-        let Some(initial) = flow
-            .blocks
-            .iter()
-            .position(|b| load.pc >= b.start_pc && load.pc < b.end_pc)
-        else {
+        let Some(initial) = flow.block_of(load.pc) else {
             return false;
         };
         let mut pending = VecDeque::from([(initial, load.next_pc())]);
@@ -1924,9 +1960,10 @@ impl Tracker<'_> {
             }
             let block = flow.blocks[position.0];
             let mut overwritten = false;
-            for instruction in instructions
+            let first = instructions.partition_point(|i| i.pc < position.1);
+            for instruction in instructions[first..]
                 .iter()
-                .filter(|i| i.pc >= position.1 && i.pc < block.end_pc)
+                .take_while(|i| i.pc < block.end_pc)
             {
                 let name = instruction.opcode.name();
                 if name.to_ascii_lowercase().contains("rel") || name.contains("GprIdx") {
@@ -2447,6 +2484,370 @@ fn reads_active_lane(instructions: &[Instruction], read_lane_index: usize) -> bo
 struct DerivableWalk {
     /// The values whose operands are being walked.
     visiting: HashSet<ValueId>,
-    /// Values whose walk finished: they qualified.
+    /// Values whose walk finished: they qualified (those that met a loop
+    /// below them; the others are kept in [`Tracker::derivable`]).
     derivable: HashSet<ValueId>,
+    /// The walk of the current value met a value being walked, or one
+    /// that did.
+    met_loop: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{planning_complexity, reference};
+    use super::*;
+
+    /// Values kept for the whole track answer as the fresh walks of the
+    /// replaced code did. A value accepted only through a loop it closes is
+    /// not kept: met first, the loop's phi accepts it; met first itself, it
+    /// closes the loop and is rejected. Values are walked four to a walk,
+    /// as the words of a descriptor are, then each alone.
+    #[test]
+    fn derivable_values_kept_for_the_track_answer_as_fresh_walks() {
+        let mut compared = 0;
+        for graph in planning_complexity::graphs() {
+            let Ok(mut plan) = ShaderResourcePlan::from_graph(graph, ShaderStage::Compute, 0)
+            else {
+                continue;
+            };
+            let values: Vec<ValueId> = plan.graph.values().collect();
+            let tracker = Tracker::new(&mut plan);
+            let walk = |values: &[ValueId]| {
+                let mut walk = DerivableWalk::default();
+                values
+                    .iter()
+                    .map(|&v| tracker.is_runtime_derivable(v, &mut walk))
+                    .collect::<Vec<_>>()
+            };
+            for words in values.chunks(4).chain(values.chunks(1)) {
+                assert_eq!(
+                    walk(words),
+                    reference::with_old(|| walk(words)),
+                    "{words:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
+    }
+
+    /// The scan `has_only_image_consumers` replaced: a linear search for
+    /// the load, its block and each block's instructions.
+    fn has_only_image_consumers_reference(
+        tracker: &Tracker<'_>,
+        memory: &MemoryAccessInfo,
+        handle: ValueId,
+    ) -> bool {
+        let graph = tracker.graph();
+        let instructions = &graph.program.instructions;
+        let Some(load) = instructions.iter().find(|i| i.pc == memory.pc) else {
+            return false;
+        };
+        let Some(&destination) = load.destinations.get(memory.component_index as usize) else {
+            return false;
+        };
+        if destination.kind != OperandKind::ScalarRegister || destination.value >= 106 {
+            return false;
+        }
+        let flow = &graph.cfg;
+        let Some(initial) = flow
+            .blocks
+            .iter()
+            .position(|b| load.pc >= b.start_pc && load.pc < b.end_pc)
+        else {
+            return false;
+        };
+        let mut pending = VecDeque::from([(initial, load.next_pc())]);
+        let mut visited = HashSet::new();
+        while let Some(position) = pending.pop_front() {
+            if !visited.insert(position) {
+                continue;
+            }
+            let block = flow.blocks[position.0];
+            let mut overwritten = false;
+            for instruction in instructions
+                .iter()
+                .filter(|i| i.pc >= position.1 && i.pc < block.end_pc)
+            {
+                let name = instruction.opcode.name();
+                if name.to_ascii_lowercase().contains("rel") || name.contains("GprIdx") {
+                    return false;
+                }
+                let allowed_image = matches!(instruction.control, Some(Control::Image(_)))
+                    && graph
+                        .memory
+                        .index_of(instruction.pc, 0)
+                        .and_then(|i| tracker.plan.accesses[i])
+                        .and_then(|a| a.handle)
+                        == Some(handle);
+                if !allowed_image
+                    && (reads_scalar(instruction, destination.value)
+                        || (instruction.encoding == Encoding::Sopk
+                            && matches!(instruction.opcode, Opcode::SAddkI32 | Opcode::SMulkI32)
+                            && instruction.destinations.contains(&destination)))
+                {
+                    return false;
+                }
+                let wide = name.contains("64");
+                let scalar_destination = instruction
+                    .control
+                    .as_ref()
+                    .and_then(|c| c.scalar_destination());
+                overwritten = instruction.destinations.iter().any(|t| {
+                    t.kind == OperandKind::ScalarRegister
+                        && (*t == destination || (wide && t.value + 1 == destination.value))
+                }) || scalar_destination
+                    .is_some_and(|s| destination.value >= s && destination.value - s < 2);
+                if overwritten {
+                    break;
+                }
+            }
+            if !overwritten {
+                for &successor in &flow.successors[position.0] {
+                    pending.push_back((successor, flow.blocks[successor].start_pc));
+                }
+            }
+        }
+        true
+    }
+
+    /// Every memory access of each generated program, against every image
+    /// handle of the program: the binary searches answer as the scan did.
+    #[test]
+    fn image_consumers_are_found_as_the_scan_found_them() {
+        let mut consumed = [0; 2];
+        for graph in planning_complexity::graphs() {
+            let Ok(mut plan) = ShaderResourcePlan::from_graph(graph, ShaderStage::Compute, 0)
+            else {
+                continue;
+            };
+            let memory = plan.graph.memory.entries().to_vec();
+            let mut handles: Vec<ValueId> = plan
+                .accesses
+                .iter()
+                .flatten()
+                .filter_map(|a| a.handle)
+                .collect();
+            handles.dedup();
+            let tracker = Tracker::new(&mut plan);
+            for m in &memory {
+                for &handle in &handles {
+                    let found = tracker.has_only_image_consumers(m, handle);
+                    assert_eq!(
+                        found,
+                        has_only_image_consumers_reference(&tracker, m, handle)
+                    );
+                    consumed[found as usize] += 1;
+                }
+            }
+        }
+        assert!(consumed[0] > 1000 && consumed[1] > 1000, "{consumed:?}");
+    }
+}
+
+/// The bits `value` may have set. `known` holds every value already
+/// computed, and `None` for one being computed: a phi stands for its
+/// invariant value, which may lead back to the phi, so a value met again
+/// on its own walk may have any bit set.
+fn possible_bits(
+    graph: &ScalarValueGraph,
+    value: ValueId,
+    known: &mut HashMap<ValueId, Option<u32>>,
+) -> u32 {
+    #[cfg(test)]
+    super::graph::test_support::count_step();
+    if let Some(&bits) = known.get(&value) {
+        return bits.unwrap_or(u32::MAX);
+    }
+    known.insert(value, None);
+    let mut bits = |v| possible_bits(graph, v, known);
+    let node = graph.node(value);
+    let result = if node.kind == ValueKind::Phi {
+        graph.resolve_invariant_phi(value).map_or(u32::MAX, bits)
+    } else if node.is_constant() {
+        if node.ty == ValueType::U32 {
+            node.payload as u32
+        } else {
+            u32::MAX
+        }
+    } else if node.kind == ValueKind::Select {
+        bits(node.operands[1]) | bits(node.operands[2])
+    } else if node.kind != ValueKind::Operation {
+        u32::MAX
+    } else {
+        match node.op {
+            ScalarOp::And32 => bits(node.operands[0]) & bits(node.operands[1]),
+            ScalarOp::Or32 => bits(node.operands[0]) | bits(node.operands[1]),
+            ScalarOp::ShiftLeft32 if graph.is_constant(node.operands[1]) => {
+                bits(node.operands[0]) << (graph.constant_u32(node.operands[1]).unwrap() & 31)
+            }
+            ScalarOp::BitFieldInsert
+                if graph.is_constant(node.operands[2]) && graph.is_constant(node.operands[3]) =>
+            {
+                // (src0 & !field) | ((src1 << offset) & field) for an
+                // in-range immediate field.
+                let offset = graph.constant_u32(node.operands[2]).unwrap();
+                let count = graph.constant_u32(node.operands[3]).unwrap();
+                if offset < 32 && count <= 32 - offset {
+                    let field = if count == 32 {
+                        u32::MAX
+                    } else {
+                        ((1u32 << count) - 1) << offset
+                    };
+                    (bits(node.operands[0]) & !field) | ((bits(node.operands[1]) << offset) & field)
+                } else {
+                    u32::MAX
+                }
+            }
+            _ => u32::MAX,
+        }
+    };
+    known.insert(value, Some(result));
+    result
+}
+
+#[cfg(test)]
+mod possible_bits_tests {
+    use super::super::graph::test_support::*;
+    use super::*;
+
+    /// The walk before memoization, which recursed without end on a loop
+    /// through a phi's invariant value: `None` there.
+    fn reference(
+        graph: &ScalarValueGraph,
+        value: ValueId,
+        path: &mut HashSet<ValueId>,
+    ) -> Option<u32> {
+        if !path.insert(value) {
+            return None;
+        }
+        let mut bits = |v| reference(graph, v, path);
+        let node = graph.node(value);
+        let result = if node.kind == ValueKind::Phi {
+            match graph.resolve_invariant_phi(value) {
+                None => u32::MAX,
+                Some(i) => bits(i)?,
+            }
+        } else if node.is_constant() {
+            if node.ty == ValueType::U32 {
+                node.payload as u32
+            } else {
+                u32::MAX
+            }
+        } else if node.kind != ValueKind::Operation {
+            if node.kind == ValueKind::Select {
+                bits(node.operands[1])? | bits(node.operands[2])?
+            } else {
+                u32::MAX
+            }
+        } else {
+            match node.op {
+                ScalarOp::And32 => bits(node.operands[0])? & bits(node.operands[1])?,
+                ScalarOp::Or32 => bits(node.operands[0])? | bits(node.operands[1])?,
+                ScalarOp::ShiftLeft32 if graph.is_constant(node.operands[1]) => {
+                    bits(node.operands[0])? << (graph.constant_u32(node.operands[1]).unwrap() & 31)
+                }
+                ScalarOp::BitFieldInsert
+                    if graph.is_constant(node.operands[2])
+                        && graph.is_constant(node.operands[3]) =>
+                {
+                    let offset = graph.constant_u32(node.operands[2]).unwrap();
+                    let count = graph.constant_u32(node.operands[3]).unwrap();
+                    if offset < 32 && count <= 32 - offset {
+                        let field = if count == 32 {
+                            u32::MAX
+                        } else {
+                            ((1u32 << count) - 1) << offset
+                        };
+                        (bits(node.operands[0])? & !field)
+                            | ((bits(node.operands[1])? << offset) & field)
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            }
+        };
+        path.remove(&value);
+        Some(result)
+    }
+
+    /// One memo shared by every query of a graph, as one sampler's
+    /// canonicalization shares it, answers each exactly as the old walk did
+    /// wherever that one ended.
+    #[test]
+    fn memoized_bits_match_the_old_walk() {
+        let mut rng = Rng(0x5151_7A7A_0F0F_3C3C);
+        let (mut compared, mut looped) = (0, 0);
+        for size in [0, 1, 3, 8, 16, 30] {
+            for _ in 0..80 {
+                let (graph, values) = random_graph(&mut rng, size);
+                let mut known = HashMap::new();
+                for _ in 0..2 {
+                    for &value in &values {
+                        let got = possible_bits(&graph, value, &mut known);
+                        match reference(&graph, value, &mut HashSet::new()) {
+                            Some(old) => {
+                                assert_eq!(got, old);
+                                compared += 1;
+                            }
+                            None => looped += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
+        assert!(looped > 0, "no loop through an invariant phi");
+    }
+
+    /// A phi whose invariant value uses the phi: the value meets itself and
+    /// may have any bit there, which the operation around it still narrows.
+    #[test]
+    fn a_loop_through_an_invariant_phi_ends() {
+        let mut graph = empty_graph();
+        let field = graph.constant(0x00F0);
+        let phi = graph.phi(1, ValueType::U32);
+        let masked = graph.operation(ScalarOp::And32, ValueType::U32, &[phi, field]);
+        graph.set_phi_operands(phi, vec![0, 1], vec![masked, masked]);
+        assert_eq!(graph.resolve_invariant_phi(phi), Some(masked));
+        assert_eq!(reference(&graph, phi, &mut HashSet::new()), None);
+        assert_eq!(possible_bits(&graph, phi, &mut HashMap::new()), 0x00F0);
+        let other = graph.phi(1, ValueType::U32);
+        let ored = graph.operation(ScalarOp::Or32, ValueType::U32, &[other, field]);
+        graph.set_phi_operands(other, vec![0, 1], vec![ored, ored]);
+        assert_eq!(possible_bits(&graph, other, &mut HashMap::new()), u32::MAX);
+    }
+
+    /// The `sampor 200` program: 200 `s_or_b32 s11, s11, s11` on a
+    /// sampler's dword 3, then an `image_sample` that canonicalizes it.
+    #[test]
+    fn a_sampler_behind_an_or_chain_plans() {
+        use crate::testing::asm::*;
+        let mut words = vec![sop2(0x10, 11, 11, 11); 200];
+        // image_sample_* v3, v0, s[0:7], s[8:11], dmask 1.
+        words.extend([0xF080_0109, 0x0040_0300]);
+        let plan = extract(&words).unwrap();
+        assert_eq!(plan.descriptor_sources.len(), 2);
+    }
+
+    /// `n × s_or_b32 s11, s11, s11`: the old walk took 2^n calls.
+    #[test]
+    fn a_shared_or_chain_is_walked_once() {
+        for n in [16, 200, 1000] {
+            let mut graph = empty_graph();
+            let [c0, _] = conditions(&mut graph);
+            let (a, b) = (graph.constant(0x1000), graph.constant(0x2_0000));
+            let mut value = graph.select(c0, a, b);
+            for _ in 0..n {
+                value = graph.operation(ScalarOp::Or32, ValueType::U32, &[value, value]);
+            }
+            take_steps();
+            let bits = possible_bits(&graph, value, &mut HashMap::new());
+            assert_eq!(bits, 0x2_1000);
+            assert_eq!(bits & !SAMPLER_DWORD3_RESERVED_MASK, 0);
+            // Each OR: itself and one cached operand; then the select.
+            assert_eq!(take_steps(), 2 * n as u64 + 3);
+        }
+    }
 }

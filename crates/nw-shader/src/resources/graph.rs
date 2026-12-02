@@ -75,6 +75,8 @@ pub struct ScalarValueGraph {
     pub(super) builder_instruction: Option<(u32, Opcode)>,
     /// Phi → its invariant value (`None`: it merges different values).
     invariant_phis: Mutex<HashMap<ValueId, Option<ValueId>>>,
+    /// The active mask of every first-lane read.
+    first_lane_masks: HashSet<ValueId>,
 }
 
 impl Clone for ScalarValueGraph {
@@ -94,9 +96,15 @@ impl Clone for ScalarValueGraph {
             bit_scan_instructions: self.bit_scan_instructions.clone(),
             builder_instruction: self.builder_instruction,
             invariant_phis: Mutex::new(self.invariant_phis.lock().unwrap().clone()),
+            first_lane_masks: self.first_lane_masks.clone(),
         }
     }
 }
+
+/// The longest [`ScalarValueGraph::describe`] output kept whole, in bytes.
+pub const DESCRIPTION_LIMIT: usize = 4096;
+/// The end of a description cut at [`DESCRIPTION_LIMIT`].
+pub const DESCRIPTION_TRUNCATED: &str = "...(truncated)";
 
 /// Per-query state of a structural-equivalence walk: the phis whose
 /// invariant value is being resolved further up the stack.
@@ -136,6 +144,7 @@ impl ScalarValueGraph {
             bit_scan_instructions: HashMap::new(),
             builder_instruction: None,
             invariant_phis: Mutex::new(HashMap::new()),
+            first_lane_masks: HashSet::new(),
         };
         super::builder::run(&mut graph)?;
         Ok(graph)
@@ -377,6 +386,7 @@ impl ScalarValueGraph {
     }
 
     pub(super) fn first_lane(&mut self, value: ValueId, active_mask: ValueId, pc: u32) -> ValueId {
+        self.first_lane_masks.insert(active_mask);
         self.intern(
             ValueKind::FirstLane,
             ValueType::U32,
@@ -640,6 +650,8 @@ impl ScalarValueGraph {
         ctx: &mut EquivalenceContext,
         visited: &mut HashSet<(ValueId, ValueId)>,
     ) -> bool {
+        #[cfg(test)]
+        super::tests::reference::count(super::tests::reference::Counter::Equivalent);
         if self.is_undefined(left) || self.is_undefined(right) {
             return false;
         }
@@ -765,6 +777,66 @@ impl ScalarValueGraph {
         invariant
     }
 
+    /// Whether `value` can evaluate differently under the active mask of a
+    /// first-lane read: some value it rests on is a select on the active
+    /// mask of a first-lane read. The walk stops at a first-lane read (it
+    /// sets its own mask), takes a phi to its invariant value and a
+    /// flattened-table word to `table_value` of its slot. Answers are kept
+    /// in `memo`; a value met again while it is walked counts as dependent.
+    pub(super) fn depends_on_active_mask(
+        &self,
+        value: ValueId,
+        table_value: impl Fn(usize) -> Option<ValueId>,
+        memo: &mut HashMap<ValueId, bool>,
+    ) -> bool {
+        // The values the evaluation of `value` walks; `None` when `value`
+        // is itself a select on an active mask.
+        let next = |v: ValueId| -> Option<Vec<ValueId>> {
+            let node = &self.nodes[v.index()];
+            Some(match node.kind {
+                ValueKind::FirstLane => Vec::new(),
+                ValueKind::Select if self.first_lane_masks.contains(&node.operands[0]) => {
+                    return None;
+                }
+                ValueKind::Phi => self.resolve_invariant_phi(v).into_iter().collect(),
+                ValueKind::ResourceTableWord => {
+                    table_value(node.payload as usize).into_iter().collect()
+                }
+                _ => node.operands.to_vec(),
+            })
+        };
+        let mut pending = vec![(value, false)];
+        let mut walking = HashSet::new();
+        while let Some((current, expanded)) = pending.pop() {
+            if expanded {
+                walking.remove(&current);
+                let dependent =
+                    next(current).is_none_or(|n| n.iter().any(|o| memo.get(o) != Some(&false)));
+                memo.insert(current, dependent);
+                continue;
+            }
+            if memo.contains_key(&current) || !walking.insert(current) {
+                continue;
+            }
+            match next(current) {
+                None => {
+                    walking.remove(&current);
+                    memo.insert(current, true);
+                }
+                Some(operands) => {
+                    pending.push((current, true));
+                    pending.extend(
+                        operands
+                            .into_iter()
+                            .filter(|o| !memo.contains_key(o))
+                            .map(|o| (o, false)),
+                    );
+                }
+            }
+        }
+        memo[&value]
+    }
+
     // ---- bit scans ----
 
     /// The S_FF1 behind `selector` only runs on a non-zero input: it is the
@@ -824,14 +896,28 @@ impl ScalarValueGraph {
 
     // ---- diagnostics ----
 
-    /// A short structural description of a value, `depth` levels deep.
+    /// A short structural description of a value, `depth` levels deep. One
+    /// longer than [`DESCRIPTION_LIMIT`] bytes is cut there and ends in
+    /// [`DESCRIPTION_TRUNCATED`].
     pub fn describe(&self, value: ValueId, depth: usize) -> String {
         let mut out = String::new();
         self.describe_into(&mut out, value, depth);
+        if out.len() > DESCRIPTION_LIMIT {
+            let mut end = DESCRIPTION_LIMIT;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            out.push_str(DESCRIPTION_TRUNCATED);
+        }
         out
     }
 
+    /// Stops once `out` passes [`DESCRIPTION_LIMIT`]: every call before that
+    /// writes at least one byte, so the walk stays within the limit too.
     fn describe_into(&self, out: &mut String, value: ValueId, depth: usize) {
+        #[cfg(test)]
+        test_support::count_step();
         let n = self.node(value);
         match n.kind {
             ValueKind::Constant => match n.ty {
@@ -872,6 +958,9 @@ impl ScalarValueGraph {
                 if depth > 0 && !n.operands.is_empty() {
                     out.push('(');
                     for (i, &o) in n.operands.iter().enumerate() {
+                        if out.len() > DESCRIPTION_LIMIT {
+                            return;
+                        }
                         if i != 0 {
                             out.push(',');
                         }
@@ -914,7 +1003,9 @@ impl ScalarValueGraph {
     }
 
     /// Some undefined leaf of `value` came from an opcode whose name starts
-    /// with `prefix`.
+    /// with `prefix`: the walk [`RestsOn`] replaced, kept to check
+    /// it against.
+    #[cfg(test)]
     pub(super) fn has_undefined_origin(&self, value: ValueId, prefix: &str) -> bool {
         let mut seen = HashSet::new();
         let mut pending = vec![value];
@@ -922,6 +1013,7 @@ impl ScalarValueGraph {
             if !seen.insert(current) {
                 continue;
             }
+            super::tests::reference::count(super::tests::reference::Counter::WalkedNode);
             if self.is_undefined(current)
                 && let Some((_, op)) = self.undefined_origin(current)
                 && op.name().starts_with(prefix)
@@ -931,6 +1023,356 @@ impl ScalarValueGraph {
             pending.extend(self.operands(current).iter().copied());
         }
         false
+    }
+}
+
+/// The opcode-name prefixes [`RestsOn::undefined_origin`] answers for.
+const UNDEFINED_ORIGIN_PREFIXES: [&str; 5] = [
+    "BufferLoadFormat",
+    "SAndB32",
+    "VAdd3U32",
+    "VCvtU32F32",
+    "VRcpIflagF32",
+];
+
+/// The [`RestsOn`] bit of a scalar buffer read.
+const SCALAR_BUFFER_WORD: u8 = 1 << UNDEFINED_ORIGIN_PREFIXES.len();
+
+/// What each value rests on (itself or a value below it), for the whole
+/// graph in one pass: an undefined leaf from an opcode whose name starts
+/// with one of [`UNDEFINED_ORIGIN_PREFIXES`] (a bit each), and a scalar
+/// buffer read.
+pub(super) struct RestsOn {
+    bits: Vec<u8>,
+}
+
+impl RestsOn {
+    /// The bits of `value` itself.
+    fn own_bits(graph: &ScalarValueGraph, value: ValueId) -> u8 {
+        let mut bits = 0;
+        if graph.kind(value) == ValueKind::ScalarBufferWord {
+            bits |= SCALAR_BUFFER_WORD;
+        }
+        if graph.is_undefined(value)
+            && let Some((_, op)) = graph.undefined_origin(value)
+        {
+            let name = op.name();
+            for (bit, prefix) in UNDEFINED_ORIGIN_PREFIXES.iter().enumerate() {
+                if name.starts_with(prefix) {
+                    bits |= 1 << bit;
+                }
+            }
+        }
+        bits
+    }
+
+    pub(super) fn new(graph: &ScalarValueGraph) -> Self {
+        let nodes = &graph.nodes;
+        // The users of each value, packed: `users[start[v]..start[v + 1]]`.
+        let mut start = vec![0usize; nodes.len() + 1];
+        for node in nodes {
+            for o in node.operands.iter() {
+                start[o.index() + 1] += 1;
+            }
+        }
+        for i in 0..nodes.len() {
+            start[i + 1] += start[i];
+        }
+        let mut cursor = start.clone();
+        let mut users = vec![ValueId(0); start[nodes.len()]];
+        for (i, node) in nodes.iter().enumerate() {
+            for o in node.operands.iter() {
+                users[cursor[o.index()]] = ValueId(i as u32);
+                cursor[o.index()] += 1;
+            }
+        }
+        let bits: Vec<u8> = graph.values().map(|v| Self::own_bits(graph, v)).collect();
+        let mut pending: Vec<ValueId> = graph.values().filter(|v| bits[v.index()] != 0).collect();
+        let mut bits = bits;
+        // A value is queued again only when it gains a bit.
+        while let Some(value) = pending.pop() {
+            let b = bits[value.index()];
+            for &user in &users[start[value.index()]..start[value.index() + 1]] {
+                if bits[user.index()] | b != bits[user.index()] {
+                    bits[user.index()] |= b;
+                    pending.push(user);
+                }
+            }
+        }
+        RestsOn { bits }
+    }
+
+    /// Some undefined leaf of `value` came from an opcode whose name starts
+    /// with `prefix`, one of [`UNDEFINED_ORIGIN_PREFIXES`].
+    pub(super) fn undefined_origin(
+        &self,
+        graph: &ScalarValueGraph,
+        value: ValueId,
+        prefix: &str,
+    ) -> bool {
+        let bit = UNDEFINED_ORIGIN_PREFIXES
+            .iter()
+            .position(|&p| p == prefix)
+            .map(|b| 1u8 << b)
+            .expect("an undefined-origin prefix of the list");
+        self.has(graph, value, bit)
+    }
+
+    /// `value` is or rests on a scalar buffer read.
+    pub(super) fn scalar_buffer_word(&self, graph: &ScalarValueGraph, value: ValueId) -> bool {
+        self.has(graph, value, SCALAR_BUFFER_WORD)
+    }
+
+    /// Values made after [`Self::new`] are walked down to the ones it
+    /// covered.
+    fn has(&self, graph: &ScalarValueGraph, value: ValueId, bit: u8) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![value];
+        while let Some(current) = pending.pop() {
+            if let Some(&b) = self.bits.get(current.index()) {
+                if b & bit != 0 {
+                    return true;
+                }
+                continue;
+            }
+            if !seen.insert(current) {
+                continue;
+            }
+            #[cfg(test)]
+            super::tests::reference::count(super::tests::reference::Counter::WalkedNode);
+            if Self::own_bits(graph, current) & bit != 0 {
+                return true;
+            }
+            pending.extend(graph.operands(current).iter().copied());
+        }
+        false
+    }
+}
+
+/// What makes values of one class: two values
+/// [`ScalarValueGraph::equivalent`] accepts always have equal keys.
+#[derive(PartialEq, Eq, Hash)]
+struct ClassKey {
+    kind: ValueKind,
+    ty: ValueType,
+    op: ScalarOp,
+    /// The fields `equivalent` compares besides the operands; a value only
+    /// ever equivalent to itself has its own id here.
+    fields: Box<[u64]>,
+    /// The classes of the operands.
+    operands: Box<[u32]>,
+}
+
+/// How a value is classed: as another value (a phi as its invariant
+/// value), or by its own fields and these operands.
+enum ClassShape<'g> {
+    As(ValueId),
+    Node(ClassKey, &'g [ValueId]),
+}
+
+/// Bottom-up structural classes of values (hash-consing): two values
+/// [`ScalarValueGraph::equivalent`] accepts are always in one class, so a
+/// search for an equivalent value need only compare those of its class.
+#[derive(Default)]
+pub(super) struct EquivalenceClasses {
+    /// `None`: the value rests on a cycle that does not pass through a
+    /// phi merging different values; it may be equivalent to any value.
+    class_of: HashMap<ValueId, Option<u32>>,
+    ids: HashMap<ClassKey, u32>,
+}
+
+impl EquivalenceClasses {
+    /// `equivalent` resolves a phi to its invariant value first and
+    /// compares the rest field by field, operands last.
+    fn shape(graph: &ScalarValueGraph, value: ValueId) -> ClassShape<'_> {
+        let node = graph.node(value);
+        let key = |fields: &[u64]| ClassKey {
+            kind: node.kind,
+            ty: node.ty,
+            op: node.op,
+            fields: fields.into(),
+            operands: Box::new([]),
+        };
+        let unique = || {
+            ClassShape::Node(
+                ClassKey {
+                    kind: ValueKind::Undefined,
+                    ty: ValueType::U32,
+                    op: ScalarOp::None,
+                    fields: Box::new([value.0 as u64]),
+                    operands: Box::new([]),
+                },
+                &[],
+            )
+        };
+        match node.kind {
+            ValueKind::Undefined => unique(),
+            ValueKind::Phi => match graph.resolve_invariant_phi(value) {
+                Some(invariant) => ClassShape::As(invariant),
+                None => {
+                    let mut fields = vec![node.payload, node.operands.len() as u64];
+                    fields.extend(node.phi_predecessors.iter().map(|&p| p as u32 as u64));
+                    ClassShape::Node(key(&fields), &[])
+                }
+            },
+            ValueKind::Constant
+            | ValueKind::UserData
+            | ValueKind::ResourceTableWord
+            | ValueKind::MemoryAperture => ClassShape::Node(key(&[node.payload]), &[]),
+            ValueKind::ShaderBase => ClassShape::Node(key(&[]), &[]),
+            ValueKind::FirstLane => ClassShape::Node(key(&[node.payload]), &node.operands),
+            ValueKind::ScalarAddressWord | ValueKind::ScalarBufferWord => {
+                if node.memory_index() >= graph.memory.len() {
+                    return unique();
+                }
+                // Decoded fields `same_access` compares; never ones planning
+                // changes.
+                let m = graph.memory.get(node.memory_index());
+                let fields = [
+                    m.offset,
+                    m.dmask,
+                    m.data_dwords,
+                    m.data_bits,
+                    m.component_index,
+                    m.component_count,
+                    m.dynamic_offset as u32,
+                ];
+                ClassShape::Node(key(&fields.map(u64::from)), &node.operands)
+            }
+            _ => ClassShape::Node(key(&[]), &node.operands),
+        }
+    }
+
+    /// `value`'s class; `None` when its structure is cyclic past its
+    /// invariant phis.
+    pub(super) fn class(&mut self, graph: &ScalarValueGraph, value: ValueId) -> Option<u32> {
+        let mut pending = vec![(value, false)];
+        let mut walking = HashSet::new();
+        while let Some((current, expanded)) = pending.pop() {
+            if !expanded {
+                // Met again while it is walked: a cycle, left unclassed.
+                if self.class_of.contains_key(&current) || !walking.insert(current) {
+                    continue;
+                }
+                pending.push((current, true));
+                let operands = match Self::shape(graph, current) {
+                    ClassShape::As(other) => vec![other],
+                    ClassShape::Node(_, operands) => operands.to_vec(),
+                };
+                pending.extend(
+                    operands
+                        .into_iter()
+                        .filter(|o| !self.class_of.contains_key(o))
+                        .map(|o| (o, false)),
+                );
+                continue;
+            }
+            walking.remove(&current);
+            let class = match Self::shape(graph, current) {
+                ClassShape::As(other) => self.class_of.get(&other).copied().flatten(),
+                ClassShape::Node(mut key, operands) => operands
+                    .iter()
+                    .map(|o| self.class_of.get(o).copied().flatten())
+                    .collect::<Option<Box<[u32]>>>()
+                    .map(|classes| {
+                        key.operands = classes;
+                        let next = self.ids.len() as u32;
+                        *self.ids.entry(key).or_insert(next)
+                    }),
+            };
+            self.class_of.insert(current, class);
+        }
+        self.class_of[&value]
+    }
+}
+
+/// Entries searched for an equivalent one (descriptor sources, table
+/// reads, ranges), grouped by the classes of their values: a search
+/// compares only the entries of its group, and the unclassed ones.
+#[derive(Default)]
+pub(super) struct EquivalenceIndex {
+    classes: EquivalenceClasses,
+    groups: HashMap<(u64, Box<[u32]>), Vec<u32>>,
+    unclassed: Vec<u32>,
+    /// Every entry, ascending.
+    entries: Vec<u32>,
+}
+
+impl EquivalenceIndex {
+    fn key(
+        &mut self,
+        graph: &ScalarValueGraph,
+        tag: u64,
+        values: &[ValueId],
+    ) -> Option<(u64, Box<[u32]>)> {
+        let classes = values
+            .iter()
+            .map(|&v| self.classes.class(graph, v))
+            .collect::<Option<Box<[u32]>>>()?;
+        Some((tag, classes))
+    }
+
+    /// The first entry, in insertion order, that `matches` accepts among
+    /// those inserted with `tag` whose values can be equivalent to `values`
+    /// one by one.
+    pub(super) fn find(
+        &mut self,
+        graph: &ScalarValueGraph,
+        tag: u64,
+        values: &[ValueId],
+        mut matches: impl FnMut(u32) -> bool,
+    ) -> Option<u32> {
+        // The linear search this replaced, in reference mode.
+        #[cfg(test)]
+        if super::tests::reference::old() {
+            return self.entries.iter().copied().find(|&e| matches(e));
+        }
+        let Some(key) = self.key(graph, tag, values) else {
+            return self.entries.iter().copied().find(|&e| matches(e));
+        };
+        let group = self.groups.get(&key).map_or(&[][..], Vec::as_slice);
+        // Both lists ascend: merge them.
+        let (mut i, mut j) = (0, 0);
+        loop {
+            let next = match (group.get(i), self.unclassed.get(j)) {
+                (Some(&a), Some(&b)) if a < b => {
+                    i += 1;
+                    a
+                }
+                (_, Some(&b)) => {
+                    j += 1;
+                    b
+                }
+                (Some(&a), None) => {
+                    i += 1;
+                    a
+                }
+                (None, None) => return None,
+            };
+            if matches(next) {
+                return Some(next);
+            }
+        }
+    }
+
+    /// Add `entry`, greater than every entry so far.
+    pub(super) fn insert(
+        &mut self,
+        graph: &ScalarValueGraph,
+        tag: u64,
+        values: &[ValueId],
+        entry: u32,
+    ) {
+        debug_assert!(self.entries.last().is_none_or(|&e| e < entry));
+        self.entries.push(entry);
+        #[cfg(test)]
+        if super::tests::reference::old() {
+            return;
+        }
+        match self.key(graph, tag, values) {
+            Some(key) => self.groups.entry(key).or_default().push(entry),
+            None => self.unclassed.push(entry),
+        }
     }
 }
 
@@ -945,5 +1387,330 @@ pub(super) fn inline_constant(operand: Operand) -> Option<u32> {
         OperandKind::LiteralConstant => Some(operand.value),
         OperandKind::EncodedConstant => inline_constants::decode(operand.value),
         _ => None,
+    }
+}
+
+/// Random value graphs and a walk-step counter for the walk tests.
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Count one step of a memoized walk.
+    pub fn count_step() {
+        STEPS.with(|s| s.set(s.get() + 1));
+    }
+
+    /// The steps this thread's walks counted since the last call.
+    pub fn take_steps() -> u64 {
+        STEPS.with(|s| s.replace(0))
+    }
+
+    /// xorshift64*.
+    pub struct Rng(pub u64);
+
+    impl Rng {
+        pub fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+    }
+
+    pub fn empty_graph() -> ScalarValueGraph {
+        let end = crate::testing::asm::S_ENDPGM.to_le_bytes();
+        let program = crate::decode_blob(&end, 0x10_0000).unwrap();
+        ScalarValueGraph::build(program, 0, 16, None, 32).unwrap()
+    }
+
+    /// The wave32 compute plan of `words` (an `s_endpgm` is appended), with
+    /// 16 user-data SGPRs.
+    pub fn extract(words: &[u32]) -> Result<super::super::ShaderResourcePlan, ResourcePlanError> {
+        let bytes: Vec<u8> = words
+            .iter()
+            .chain(&[crate::testing::asm::S_ENDPGM])
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let program = crate::decode_blob(&bytes, 0x10_0000).unwrap();
+        super::super::ShaderResourcePlan::extract(
+            program,
+            super::super::ShaderStage::Compute,
+            0,
+            0,
+            16,
+            None,
+            32,
+        )
+    }
+
+    /// Two non-constant conditions, for selects and active masks.
+    pub fn conditions(graph: &mut ScalarValueGraph) -> [ValueId; 2] {
+        let (a, b, c) = (graph.user_data(0), graph.user_data(1), graph.user_data(2));
+        [
+            graph.operation(ScalarOp::IEqual32, ValueType::Bool, &[a, b]),
+            graph.operation(ScalarOp::IEqual32, ValueType::Bool, &[a, c]),
+        ]
+    }
+
+    /// `size` random nodes over what the range and bit walks follow, sharing
+    /// operands; phis take operands from anywhere, so loops (and phis whose
+    /// invariant value uses them) form. Returns every value made.
+    pub fn random_graph(rng: &mut Rng, size: usize) -> (ScalarValueGraph, Vec<ValueId>) {
+        let mut g = empty_graph();
+        let [c0, c1] = conditions(&mut g);
+        let mut values = vec![
+            g.user_data(0),
+            g.user_data(1),
+            g.constant(0x10),
+            g.constant(0xF0F0),
+            g.memory_aperture(inline_constants::SHARED_BASE),
+            g.memory_aperture(inline_constants::PRIVATE_LIMIT),
+        ];
+        let mut phis = Vec::new();
+        let ops = [
+            ScalarOp::UMin32,
+            ScalarOp::UMax32,
+            ScalarOp::And32,
+            ScalarOp::Or32,
+        ];
+        for _ in 0..size {
+            let a = values[rng.below(values.len())];
+            let b = values[rng.below(values.len())];
+            let value = match rng.below(10) {
+                0..=3 => g.operation(ops[rng.below(4)], ValueType::U32, &[a, b]),
+                4 => {
+                    let n = g.constant(rng.below(33) as u32);
+                    let op = [ScalarOp::ShiftLeft32, ScalarOp::ShiftRightLogical32][rng.below(2)];
+                    g.operation(op, ValueType::U32, &[a, n])
+                }
+                5 => {
+                    let offset = g.constant(rng.below(34) as u32);
+                    let count = g.constant(rng.below(34) as u32);
+                    g.operation(
+                        ScalarOp::BitFieldInsert,
+                        ValueType::U32,
+                        &[a, b, offset, count],
+                    )
+                }
+                6 => g.select([c0, c1][rng.below(2)], a, b),
+                7 => {
+                    let phi = g.phi(phis.len(), ValueType::U32);
+                    phis.push(phi);
+                    phi
+                }
+                8 => g.constant(rng.below(1 << 16) as u32),
+                _ => g.operation(ScalarOp::IAdd32, ValueType::U32, &[a, b]),
+            };
+            values.push(value);
+        }
+        for &phi in &phis {
+            // Half of them join one value: invariant phis.
+            let count = 1 + rng.below(6);
+            let one = values[rng.below(values.len())];
+            let operands: Vec<ValueId> = if rng.below(2) == 0 {
+                vec![one; count]
+            } else {
+                (0..count)
+                    .map(|_| values[rng.below(values.len())])
+                    .collect()
+            };
+            g.set_phi_operands(phi, vec![-1; operands.len()], operands);
+        }
+        (g, values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// [`ScalarValueGraph::describe_into`] before its output was capped.
+    fn describe_unbounded(
+        graph: &ScalarValueGraph,
+        out: &mut String,
+        value: ValueId,
+        depth: usize,
+    ) {
+        let n = graph.node(value);
+        match n.kind {
+            ValueKind::Constant => match n.ty {
+                ValueType::U64 => {
+                    let _ = write!(out, "0x{:X}ul", n.payload);
+                }
+                ValueType::Bool => out.push_str(if n.payload != 0 { "true" } else { "false" }),
+                ValueType::U32 => {
+                    let _ = write!(out, "0x{:X}", n.payload as u32);
+                }
+            },
+            ValueKind::UserData => {
+                let _ = write!(out, "UserData(s{})", n.payload);
+            }
+            ValueKind::MemoryAperture => {
+                let _ = write!(out, "Aperture({})", n.payload);
+            }
+            ValueKind::ResourceTableWord => {
+                let _ = write!(out, "Table[{}]", n.payload);
+            }
+            ValueKind::Undefined => match graph.undefined_origin(value) {
+                Some((pc, op)) => {
+                    let _ = write!(out, "Undefined{value}({}@0x{pc:X})", op.name());
+                }
+                None => {
+                    let _ = write!(out, "Undefined{value}");
+                }
+            },
+            kind => {
+                if n.kind == ValueKind::Operation {
+                    let _ = write!(out, "{:?}{value}", n.op);
+                } else {
+                    let _ = write!(out, "{kind:?}{value}");
+                }
+                if kind == ValueKind::ScalarAddressWord || kind == ValueKind::ScalarBufferWord {
+                    let _ = write!(out, "[m{}]", n.payload);
+                }
+                if depth > 0 && !n.operands.is_empty() {
+                    out.push('(');
+                    for (i, &o) in n.operands.iter().enumerate() {
+                        if i != 0 {
+                            out.push(',');
+                        }
+                        describe_unbounded(graph, out, o, depth - 1);
+                    }
+                    out.push(')');
+                }
+            }
+        }
+    }
+
+    /// The old description whole when it fits the limit, else its first
+    /// [`DESCRIPTION_LIMIT`] bytes and the marker.
+    fn expected_description(graph: &ScalarValueGraph, value: ValueId, depth: usize) -> String {
+        let mut old = String::new();
+        describe_unbounded(graph, &mut old, value, depth);
+        if old.len() > DESCRIPTION_LIMIT {
+            old.truncate(DESCRIPTION_LIMIT);
+            old.push_str(DESCRIPTION_TRUNCATED);
+        }
+        old
+    }
+
+    #[test]
+    fn descriptions_match_the_uncapped_ones_up_to_the_limit() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut whole, mut cut) = (0, 0);
+        for size in [0, 1, 5, 20, 40, 80] {
+            for _ in 0..20 {
+                let (graph, values) = random_graph(&mut rng, size);
+                for &value in &values {
+                    for depth in [0, 1, 4, 6, 8] {
+                        let got = graph.describe(value, depth);
+                        assert_eq!(got, expected_description(&graph, value, depth));
+                        if got.ends_with(DESCRIPTION_TRUNCATED) {
+                            cut += 1;
+                        } else {
+                            whole += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(whole > 1000 && cut > 10, "{whole} whole, {cut} cut");
+    }
+
+    /// A join of constants described exactly `DESCRIPTION_LIMIT + extra`
+    /// bytes long: whole at the limit, cut one byte past it.
+    #[test]
+    fn a_description_at_the_limit_is_whole() {
+        let mut graph = empty_graph();
+        let (short, long) = (graph.constant(0), graph.constant(0x10));
+        for extra in 0..=2 {
+            let phi = graph.phi(0, ValueType::U32);
+            // `Phi<id>(` + k items of 3 or 4 bytes + (k - 1) commas + `)`: the
+            // first `longer` items are the 4-byte ones.
+            let base = graph.describe(phi, 0).len() + 1;
+            let target = DESCRIPTION_LIMIT + extra;
+            let k = (target - base) / 4;
+            let longer = target - base - 4 * k;
+            let operands: Vec<ValueId> = (0..k)
+                .map(|i| if i < longer { long } else { short })
+                .collect();
+            graph.set_phi_operands(phi, vec![-1; k], operands);
+            let mut old = String::new();
+            describe_unbounded(&graph, &mut old, phi, 1);
+            assert_eq!(old.len(), target);
+            let got = graph.describe(phi, 1);
+            assert_eq!(got, expected_description(&graph, phi, 1));
+            assert_eq!(got == old, extra == 0);
+        }
+    }
+
+    /// The `describef 80 4` program: four joins in a row, each entered by
+    /// 80 forward branches, then a buffer load whose V# is not a run-time
+    /// value. The old 6-deep description of it, built and dropped, took
+    /// 1.4 GB.
+    #[test]
+    fn a_program_of_wide_joins_plans() {
+        use crate::testing::asm::*;
+        let (p, joins) = (80, 4);
+        let mut words = vec![sopc(6, 4, 5)];
+        for _ in 0..joins {
+            words.push(sopc(6, 4, 5));
+            let end = words.len() + p + 3;
+            for _ in 0..p {
+                words.push(branch(SOPP_CBRANCH_SCC1, (end - words.len() - 1) as i32));
+            }
+            words.extend([sop1(3, 8, 0), sop1(3, 0, 1), sop1(3, 1, 8)]);
+        }
+        words.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            1,
+            0,
+            0,
+            inline_u32(0),
+            0,
+            false,
+            false,
+            false,
+        ));
+        assert!(extract(&words).is_ok());
+    }
+
+    /// `describef p 4`: joins of `p` joins each, described six deep, were
+    /// `p^depth` leaves (1.4 GB at p = 80).
+    #[test]
+    fn nested_join_descriptions_stay_small() {
+        for p in [8, 80] {
+            let mut graph = empty_graph();
+            let mut level: Vec<ValueId> = (0..p).map(|r| graph.user_data(r % 16)).collect();
+            for block in 0..6 {
+                level = (0..p)
+                    .map(|_| {
+                        let phi = graph.phi(block, ValueType::U32);
+                        graph.set_phi_operands(phi, vec![-1; p as usize], level.clone());
+                        phi
+                    })
+                    .collect();
+            }
+            take_steps();
+            for depth in [4, 6] {
+                let text = graph.describe(level[0], depth);
+                assert!(text.ends_with(DESCRIPTION_TRUNCATED));
+                assert_eq!(text.len(), DESCRIPTION_LIMIT + DESCRIPTION_TRUNCATED.len());
+                // One buffer, grown by doubling.
+                assert!(
+                    text.capacity() <= 4 * DESCRIPTION_LIMIT,
+                    "{}",
+                    text.capacity()
+                );
+                let steps = take_steps();
+                assert!(steps <= DESCRIPTION_LIMIT as u64 + 1, "{steps} calls");
+            }
+        }
     }
 }

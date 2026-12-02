@@ -182,6 +182,8 @@ impl ShaderResourcePlan {
                 fixed_function_vertex_loads,
                 wave_size,
             )?;
+            #[cfg(test)]
+            super::tests::reference::check(&graph, stage, hash, options);
             Self::from_graph_with(graph, stage, hash, options)
         })
     }
@@ -425,6 +427,7 @@ impl ShaderResourcePlan {
     /// A word read as it is (user data, a table or buffer word) is the
     /// title's descriptor word; a select or join of such words is one too.
     fn computes_stride_field(&self, word: ValueId) -> bool {
+        let mut known = HashMap::new();
         let mut seen = HashSet::new();
         let mut pending = vec![word];
         while let Some(value) = pending.pop() {
@@ -436,7 +439,8 @@ impl ShaderResourcePlan {
                 ValueKind::Select => pending.extend(node.operands.iter().skip(1).copied()),
                 ValueKind::Phi => pending.extend(node.operands.iter().copied()),
                 ValueKind::Operation
-                    if self.known_bits(value, 0).0 & STRIDE_FIELD_BITS != STRIDE_FIELD_BITS =>
+                    if known_bits(&self.graph, value, 0, &mut known).0 & STRIDE_FIELD_BITS
+                        != STRIDE_FIELD_BITS =>
                 {
                     return true;
                 }
@@ -444,46 +448,6 @@ impl ShaderResourcePlan {
             }
         }
         false
-    }
-
-    /// `(mask, bits)`: the bits of a dword value the program's constants
-    /// fix, through AND, OR and constant shifts.
-    fn known_bits(&self, value: ValueId, depth: u32) -> (u32, u32) {
-        let node = self.graph.node(value);
-        if node.is_constant() {
-            return (u32::MAX, node.payload as u32);
-        }
-        if node.kind != ValueKind::Operation || node.operands.len() != 2 || depth >= 16 {
-            return (0, 0);
-        }
-        let (ma, a) = self.known_bits(node.operands[0], depth + 1);
-        let shift = self
-            .graph
-            .constant_u32(node.operands[1])
-            .filter(|&n| n < 32);
-        match (node.op, shift) {
-            (ScalarOp::ShiftLeft32, Some(n)) => (ma << n | ((1u32 << n) - 1), a << n),
-            (ScalarOp::ShiftRightLogical32, Some(n)) => (ma >> n | !(u32::MAX >> n), a >> n),
-            (ScalarOp::And32 | ScalarOp::Or32, _) => {
-                let (mb, b) = self.known_bits(node.operands[1], depth + 1);
-                // A zero fixes an AND's bit, a one an OR's.
-                let (fa, fb) = if node.op == ScalarOp::And32 {
-                    (ma & !a, mb & !b)
-                } else {
-                    (ma & a, mb & b)
-                };
-                let mask = (ma & mb) | fa | fb;
-                (
-                    mask,
-                    if node.op == ScalarOp::And32 {
-                        a & b
-                    } else {
-                        a | b
-                    } & mask,
-                )
-            }
-            _ => (0, 0),
-        }
     }
 
     /// Every flattened slot an indirect table's descriptor depends on is read
@@ -529,6 +493,151 @@ impl ShaderResourcePlan {
             {
                 slots[slot] = 1;
             }
+        }
+    }
+}
+
+/// The longest operation chain [`known_bits`] follows.
+const KNOWN_BITS_DEPTH: u32 = 16;
+
+/// `(mask, bits)`: the bits of a dword value the program's constants fix,
+/// through AND, OR and constant shifts, `depth` operations below the walk's
+/// start. `known` holds the results already computed, by value and depth:
+/// at most [`KNOWN_BITS_DEPTH`] + 1 per value.
+fn known_bits(
+    graph: &ScalarValueGraph,
+    value: ValueId,
+    depth: u32,
+    known: &mut HashMap<(ValueId, u32), (u32, u32)>,
+) -> (u32, u32) {
+    #[cfg(test)]
+    super::graph::test_support::count_step();
+    let node = graph.node(value);
+    if node.is_constant() {
+        return (u32::MAX, node.payload as u32);
+    }
+    if node.kind != ValueKind::Operation || node.operands.len() != 2 || depth >= KNOWN_BITS_DEPTH {
+        return (0, 0);
+    }
+    if let Some(&result) = known.get(&(value, depth)) {
+        return result;
+    }
+    let (ma, a) = known_bits(graph, node.operands[0], depth + 1, known);
+    let shift = graph.constant_u32(node.operands[1]).filter(|&n| n < 32);
+    let result = match (node.op, shift) {
+        (ScalarOp::ShiftLeft32, Some(n)) => (ma << n | ((1u32 << n) - 1), a << n),
+        (ScalarOp::ShiftRightLogical32, Some(n)) => (ma >> n | !(u32::MAX >> n), a >> n),
+        (ScalarOp::And32 | ScalarOp::Or32, _) => {
+            let (mb, b) = known_bits(graph, node.operands[1], depth + 1, known);
+            // A zero fixes an AND's bit, a one an OR's.
+            let (fa, fb) = if node.op == ScalarOp::And32 {
+                (ma & !a, mb & !b)
+            } else {
+                (ma & a, mb & b)
+            };
+            let mask = (ma & mb) | fa | fb;
+            (
+                mask,
+                if node.op == ScalarOp::And32 {
+                    a & b
+                } else {
+                    a | b
+                } & mask,
+            )
+        }
+        _ => (0, 0),
+    };
+    known.insert((value, depth), result);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::test_support::*;
+    use super::super::value::ValueType;
+    use super::*;
+
+    /// The walk before memoization: up to 2^16 calls.
+    fn reference(graph: &ScalarValueGraph, value: ValueId, depth: u32) -> (u32, u32) {
+        let node = graph.node(value);
+        if node.is_constant() {
+            return (u32::MAX, node.payload as u32);
+        }
+        if node.kind != ValueKind::Operation || node.operands.len() != 2 || depth >= 16 {
+            return (0, 0);
+        }
+        let (ma, a) = reference(graph, node.operands[0], depth + 1);
+        let shift = graph.constant_u32(node.operands[1]).filter(|&n| n < 32);
+        match (node.op, shift) {
+            (ScalarOp::ShiftLeft32, Some(n)) => (ma << n | ((1u32 << n) - 1), a << n),
+            (ScalarOp::ShiftRightLogical32, Some(n)) => (ma >> n | !(u32::MAX >> n), a >> n),
+            (ScalarOp::And32 | ScalarOp::Or32, _) => {
+                let (mb, b) = reference(graph, node.operands[1], depth + 1);
+                let (fa, fb) = if node.op == ScalarOp::And32 {
+                    (ma & !a, mb & !b)
+                } else {
+                    (ma & a, mb & b)
+                };
+                let mask = (ma & mb) | fa | fb;
+                (
+                    mask,
+                    if node.op == ScalarOp::And32 {
+                        a & b
+                    } else {
+                        a | b
+                    } & mask,
+                )
+            }
+            _ => (0, 0),
+        }
+    }
+
+    /// Keyed by value and depth, the memo returns what the old walk did at
+    /// every depth, the cap's included, with one memo shared by every query.
+    #[test]
+    fn memoized_known_bits_match_the_old_walk() {
+        let mut rng = Rng(0x7777_1234_ABCD_0001);
+        let mut compared = 0;
+        for size in [0, 1, 3, 8, 16, 40, 80] {
+            for _ in 0..40 {
+                let (graph, values) = random_graph(&mut rng, size);
+                let mut known = HashMap::new();
+                for depth in [0, 17, 3, 16, 15, 1, 0] {
+                    for &value in &values {
+                        assert_eq!(
+                            known_bits(&graph, value, depth, &mut known),
+                            reference(&graph, value, depth)
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
+    }
+
+    /// `n` ORs of one value with itself, then a shift: the cap still cuts
+    /// the walk at 16 operations, now one call per operand.
+    #[test]
+    fn a_shared_or_chain_is_walked_once_per_depth() {
+        for n in [10, 200, 1000] {
+            let mut graph = empty_graph();
+            let (stride, wide) = (graph.constant(0x3FFF_0000), graph.user_data(0));
+            let mut value = graph.operation(ScalarOp::Or32, ValueType::U32, &[wide, stride]);
+            for _ in 0..n {
+                value = graph.operation(ScalarOp::Or32, ValueType::U32, &[value, value]);
+            }
+            take_steps();
+            let got = known_bits(&graph, value, 0, &mut HashMap::new());
+            let steps = take_steps();
+            if n < 16 {
+                assert_eq!(got, (0x3FFF_0000, 0x3FFF_0000));
+                assert_eq!(got, reference(&graph, value, 0));
+            } else {
+                assert_eq!(got, (0, 0));
+            }
+            // Each OR below the cap: itself and one cached operand.
+            assert!(steps <= 2 * KNOWN_BITS_DEPTH as u64 + 4, "{steps} calls");
         }
     }
 }

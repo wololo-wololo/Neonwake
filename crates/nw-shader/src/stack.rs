@@ -2,13 +2,14 @@
 
 //! Runs recursive work on a large stack.
 
-/// Runs `f` on a thread with a 256 MiB stack. The compiler and the resource
+/// Runs `f` on a thread with a 1 GiB stack. That only reserves address space:
+/// the OS backs the pages that are used. The compiler and the resource
 /// planner recurse along chains of values. The instruction and block limits
 /// bound their length, but long ones don't fit on an ordinary stack.
 pub(crate) fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .stack_size(256 << 20)
+            .stack_size(1 << 30)
             .spawn_scoped(scope, f)
             .expect("spawn a thread with a large stack")
             .join()

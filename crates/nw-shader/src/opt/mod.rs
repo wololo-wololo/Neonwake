@@ -21,7 +21,21 @@ pub mod split_phis;
 pub mod uniform;
 
 use crate::program::CodeSource;
-use crate::ssa::Function;
+use crate::ssa::{Function, Value};
+
+/// The placed values that use each value as an operand, for worklists that
+/// recheck only the users of a value that changed.
+pub(crate) fn placed_users(func: &Function) -> Vec<Vec<Value>> {
+    let mut users = vec![Vec::new(); func.values.len()];
+    for &b in &func.order {
+        for &v in &func.block(b).insts {
+            for &a in func.args(v) {
+                users[a.index()].push(v);
+            }
+        }
+    }
+    users
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptStats {

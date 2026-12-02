@@ -9,6 +9,7 @@
 
 use super::graph::*;
 use super::structurize::*;
+use super::structurize::{LIMITS, Limits, cleanup, reference, run, structurize_impl};
 use std::collections::HashMap;
 
 /// Decision for the k-th evaluation of block b's condition.
@@ -532,4 +533,346 @@ fn arm_returning_through_nested_branches() {
     assert_walks_match(&cfg, 64);
     let s = structurize(&cfg).unwrap();
     assert_eq!(s.stats.goto_variables, 0, "{}", s.tree);
+}
+
+/// `depth` nested loops around a chain of `escapes` conditional branches,
+/// each to its own block after the loops, plus an early branch past the loops
+/// so that the entry dominates every target. The targets run on to the end
+/// or return, and `extra` adds random edges. Loops with many escapes give
+/// long dispatches and guards.
+fn loop_escape_cfg(state: &mut u64, depth: usize, escapes: usize, extra: usize) -> Cfg {
+    let headers = 1..1 + depth;
+    let chain = headers.end..headers.end + escapes;
+    let latches = chain.end..chain.end + depth;
+    let targets = latches.end..latches.end + escapes;
+    let end = targets.end;
+    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); end + 1];
+    successors[0] = vec![end, 1];
+    for h in headers {
+        successors[h] = vec![h + 1];
+    }
+    for (j, c) in chain.enumerate() {
+        successors[c] = vec![targets.start + j, c + 1];
+    }
+    // Innermost latch first.
+    for (i, l) in latches.enumerate() {
+        successors[l] = vec![depth - i, l + 1];
+    }
+    for t in targets {
+        if !rng(state).is_multiple_of(4) {
+            successors[t] = vec![t + 1];
+        }
+    }
+    for _ in 0..extra {
+        let from = (rng(state) % end as u64) as usize;
+        if successors[from].len() == 1 {
+            successors[from].push((rng(state) % (end + 1) as u64) as usize);
+        }
+    }
+    let successors: Vec<&[usize]> = successors.iter().map(Vec::as_slice).collect();
+    let mut cfg = cfg_of(&successors);
+    cfg.prune_unreachable();
+    cfg
+}
+
+/// Small random graphs, and loop nests with many escapes.
+fn varied_cfgs(count: usize, mut state: u64) -> impl Iterator<Item = Cfg> {
+    (0..count).map(move |round| match round % 3 {
+        0 | 1 => random_cfg(&mut state, 1 + round % 40),
+        _ => {
+            let depth = (rng(&mut state) % 6) as usize;
+            let escapes = (rng(&mut state) % 10) as usize;
+            let extra = (rng(&mut state) % 4) as usize;
+            loop_escape_cfg(&mut state, depth, escapes, extra)
+        }
+    })
+}
+
+fn same_result(new: &Result<Structured, CfgError>, old: &Result<Structured, CfgError>) -> bool {
+    match (new, old) {
+        (Ok(new), Ok(old)) => {
+            // The reference doesn't count lowered values.
+            let (mut a, mut b) = (new.stats, old.stats);
+            a.lowered_values = 0;
+            b.lowered_values = 0;
+            new.cfg == old.cfg && new.tree == old.tree && new.flag_count == old.flag_count && a == b
+        }
+        (Err(new), Err(old)) => new == old,
+        _ => false,
+    }
+}
+
+/// The budgeted lowering, and the clean-up that stops when a round changes
+/// nothing, build the same trees as before.
+#[test]
+fn trees_match_the_reference_structurizer() {
+    let (mut reducible, mut irreducible, mut gotos, mut dispatches) = (0, 0, 0, 0);
+    for (round, cfg) in varied_cfgs(12_000, 0x2545_F491_4F6C_DD1D).enumerate() {
+        let new = structurize(&cfg);
+        let old = reference::structurize(&cfg);
+        assert!(
+            same_result(&new, &old),
+            "round {round}\ncfg:\n{cfg}\nnew: {new:?}\nold: {old:?}"
+        );
+        let new = new.unwrap();
+        if new.stats.dispatcher {
+            irreducible += 1;
+            continue;
+        }
+        reducible += 1;
+        gotos += new.stats.goto_variables;
+        let mut dispatch = false;
+        new.tree.walk(&mut |n| {
+            dispatch |= matches!(
+                n,
+                Node::If {
+                    cond: Cond::Flag(_),
+                    ..
+                }
+            );
+        });
+        dispatches += u32::from(dispatch);
+        // Each plain run too, before the choice between runs.
+        let new = run(cfg.clone(), LIMITS);
+        let old = reference::run(cfg.clone());
+        assert!(same_result(&new, &old), "round {round} run\ncfg:\n{cfg}");
+    }
+    assert!(
+        reducible > 8000 && irreducible > 500,
+        "{reducible} {irreducible}"
+    );
+    eprintln!(
+        "{reducible} reducible, {irreducible} irreducible, {gotos} goto variables, {dispatches} with dispatches"
+    );
+    assert!(gotos > 4000 && dispatches > 2000, "{gotos} {dispatches}");
+}
+
+/// IR values the translator creates for `structured`, beyond those of a
+/// program that just returns.
+fn translated_values(structured: &Structured) -> usize {
+    use crate::translate::{TranslateOptions, translate_structured};
+    const S_NOP: u32 = 0xbf80_0000;
+    const S_ENDPGM: u32 = 0xbf81_0000;
+    let instructions = structured.cfg.blocks.iter().map(|b| b.end).max().unwrap();
+    let mut words = vec![S_NOP; instructions];
+    words.push(S_ENDPGM);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = crate::program::decode_blob(&bytes, 0x1000).unwrap();
+    let options = TranslateOptions::compute(32, 0);
+    let count = |tree: Node| {
+        let s = Structured {
+            tree,
+            ..structured.clone()
+        };
+        translate_structured(&program, &s, &options)
+            .unwrap()
+            .values
+            .len()
+    };
+    count(structured.tree.clone()) - count(Node::Return)
+}
+
+/// Lowering counts only IR values that translation creates, so the budget
+/// can't reject a tree that would translate within the IR budget.
+#[test]
+fn lowered_values_are_created_by_translation() {
+    let (mut counted, mut created) = (0, 0);
+    for (round, cfg) in varied_cfgs(6000, 0x9E37_79B9_7F4A_7C15).enumerate() {
+        let s = structurize(&cfg).unwrap();
+        let values = translated_values(&s);
+        assert!(
+            s.stats.lowered_values as usize <= values,
+            "round {round}: {} > {values}\ncfg:\n{cfg}\ntree:\n{}",
+            s.stats.lowered_values,
+            s.tree
+        );
+        counted += s.stats.lowered_values as usize;
+        created += values;
+    }
+    assert!(counted > 10_000, "{counted}");
+    eprintln!("counted {counted} of {created} translated values");
+}
+
+/// With low limits, a run fails only when the tree it builds without them
+/// passes them: on nesting only when that tree is nested deeper, and on the
+/// budget only when it needs more values.
+#[test]
+fn lowering_limits_reject_only_trees_past_them() {
+    let (mut deep, mut complex, mut passed) = (0, 0, 0);
+    let mut state = 0x0BAD_5EED_1234_5678u64;
+    for (round, cfg) in varied_cfgs(12_000, 0x5851_F42D_4C95_7F2D).enumerate() {
+        if cfg.check_reducible().is_err() {
+            continue;
+        }
+        let full = run(cfg.clone(), LIMITS).unwrap();
+        let limits = Limits {
+            nesting: (rng(&mut state) % 8) as usize,
+            values: (rng(&mut state) % 40) as usize,
+        };
+        let context = || {
+            format!(
+                "round {round} {limits:?}\ncfg:\n{cfg}\ntree:\n{}",
+                full.tree
+            )
+        };
+        match run(cfg.clone(), limits) {
+            Ok(s) => {
+                assert!(s.tree == full.tree, "{}", context());
+                assert!(full.stats.lowered_values as usize <= limits.values);
+                passed += 1;
+            }
+            Err(CfgError::TooDeep) => {
+                assert!(full.tree.nesting() > limits.nesting, "{}", context());
+                deep += 1;
+            }
+            Err(CfgError::TooComplex) => {
+                let values = full.stats.lowered_values as usize;
+                assert!(values > limits.values, "{}", context());
+                complex += 1;
+            }
+            Err(e) => panic!("{e:?}: {}", context()),
+        }
+    }
+    eprintln!("{deep} too deep, {complex} too complex, {passed} passed");
+    assert!(
+        deep > 500 && complex > 500 && passed > 500,
+        "{deep} {complex} {passed}"
+    );
+}
+
+/// With low limits, the structurizer still returns the tree it chooses
+/// without them whenever that tree is within them, even when the run it did
+/// not choose fails them.
+#[test]
+fn limits_keep_every_tree_within_them() {
+    let (mut kept, mut fallbacks) = (0, 0);
+    let mut state = 0x7F4A_7C15_9E37_79B9u64;
+    for (round, cfg) in varied_cfgs(20_000, 0x3C6E_F372_FE94_F82B).enumerate() {
+        if cfg.check_reducible().is_err() {
+            continue;
+        }
+        let full = structurize_impl(&cfg, LIMITS).unwrap();
+        let limits = Limits {
+            nesting: 1 + (rng(&mut state) % 8) as usize,
+            values: (rng(&mut state) % 40) as usize,
+        };
+        if full.tree.nesting() > limits.nesting
+            || full.stats.lowered_values as usize > limits.values
+        {
+            continue;
+        }
+        let limited = structurize_impl(&cfg, limits);
+        assert!(
+            same_result(&limited, &Ok(full.clone())),
+            "round {round} {limits:?}\ncfg:\n{cfg}\nfull: {:?}\n{}\nlimited: {:?}",
+            full.stats,
+            full.tree,
+            limited.as_ref().map(|s| (s.stats, s.tree.to_string()))
+        );
+        kept += 1;
+        if full.stats.cloned_blocks > 0 && run(cfg.clone(), limits).is_err() {
+            fallbacks += 1;
+        }
+    }
+    eprintln!("kept {kept} trees, {fallbacks} after the plain run failed");
+    assert!(kept > 2000 && fallbacks > 20, "{kept} {fallbacks}");
+}
+
+/// The values lowering counted, recounted from the finished tree: `2k` for a
+/// guard on `k` goto variables, and for a dispatch selection one, plus one if
+/// its arm sets the goto variable. Equal counts show that clean-up kept every
+/// counted selection, and `lowered_values_are_created_by_translation` that
+/// each counted value is created.
+#[test]
+fn lowered_values_match_the_finished_tree() {
+    let mut total = 0;
+    for (round, cfg) in varied_cfgs(12_000, 0xD1B5_4A32_D192_ED03).enumerate() {
+        let s = structurize(&cfg).unwrap();
+        let mut values = 0;
+        s.tree.walk(&mut |n| match n {
+            Node::If {
+                cond: Cond::Not(c), ..
+            } if matches!(**c, Cond::Or(_)) => {
+                let Cond::Or(terms) = &**c else {
+                    unreachable!()
+                };
+                values += 2 * terms.len();
+            }
+            Node::If {
+                cond: Cond::Flag(_),
+                then_branch,
+                ..
+            } => values += 1 + usize::from(**then_branch != Node::Continue),
+            _ => {}
+        });
+        assert_eq!(
+            values, s.stats.lowered_values as usize,
+            "round {round}\ncfg:\n{cfg}\ntree:\n{}",
+            s.tree
+        );
+        total += values;
+    }
+    assert!(total > 20_000, "{total}");
+}
+
+/// A random tree of the shapes clean-up sees: goto variables set and tested,
+/// nested sequences, empty arms and terminators.
+fn random_tree(state: &mut u64, depth: u32) -> Node {
+    let flag = |state: &mut u64| (rng(state) % 6) as FlagId;
+    let leaf = rng(state) % 8;
+    if depth == 0 || leaf < 2 {
+        return match rng(state) % 7 {
+            0 => Node::Code((rng(state) % 4) as usize),
+            1 => Node::Break,
+            2 => Node::Continue,
+            3 => Node::Return,
+            4 => Node::Seq(Vec::new()),
+            _ => Node::SetFlag(flag(state), rng(state).is_multiple_of(2)),
+        };
+    }
+    match rng(state) % 4 {
+        0 | 1 => {
+            let len = rng(state) % 4;
+            Node::Seq((0..len).map(|_| random_tree(state, depth - 1)).collect())
+        }
+        2 => {
+            let cond = match rng(state) % 3 {
+                0 => Cond::Flag(flag(state)),
+                1 => Cond::Not(Box::new(Cond::Or(vec![
+                    Cond::Flag(flag(state)),
+                    Cond::Flag(flag(state)),
+                ]))),
+                _ => Cond::Branch {
+                    block: 0,
+                    cond: BranchCond::Scc1,
+                },
+            };
+            Node::If {
+                cond,
+                then_branch: Box::new(random_tree(state, depth - 1)),
+                else_branch: Box::new(random_tree(state, depth - 1)),
+            }
+        }
+        _ => Node::Loop(Box::new(random_tree(state, depth - 1))),
+    }
+}
+
+/// Clean-up that stops when a round reports no change gives the same trees as
+/// comparing whole trees after each round. Random trees need several rounds,
+/// where a goto variable is only set inside a selection that clean-up drops.
+#[test]
+fn cleanup_matches_the_reference() {
+    let mut state = 0xA076_1D64_78BD_642Fu64;
+    let mut changed = 0;
+    for round in 0..50_000 {
+        let tree = random_tree(&mut state, 1 + round % 7);
+        let new = cleanup(tree.clone());
+        assert_eq!(
+            new,
+            reference::cleanup(tree.clone()),
+            "round {round}\n{tree}"
+        );
+        changed += u32::from(new != tree);
+    }
+    assert!(changed > 10_000, "{changed}");
 }

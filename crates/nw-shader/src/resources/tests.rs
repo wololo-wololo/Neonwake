@@ -1819,7 +1819,9 @@ fn image_binding_classes() {
     }
 }
 
+pub(super) mod planning_complexity;
 mod provenance;
+pub(super) mod reference;
 
 /// A flattened-table word that GPU work is still producing is left for the
 /// GPU to fill (no wait); a descriptor word there is still read.

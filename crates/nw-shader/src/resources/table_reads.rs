@@ -8,11 +8,11 @@
 //! draw; reads with a dynamic offset stay explicit.
 
 use super::ResourcePlanError;
-use super::graph::ScalarValueGraph;
+use super::graph::{EquivalenceIndex, ScalarValueGraph};
 use super::info::{ResourceTableRead, ShaderStage};
 use super::memory::MemoryResourceKind;
 use super::plan::PlanOptions;
-use super::validator::{RuntimeValueValidator, is_raw_read};
+use super::validator::{RuntimeValueValidator, ValidationMemo, is_raw_read};
 use super::value::{ValueId, ValueKind};
 use std::collections::{HashMap, HashSet};
 
@@ -29,10 +29,19 @@ struct Planner<'g> {
     stage: ShaderStage,
     hash: u64,
     reads: Vec<ResourceTableRead>,
+    /// `reads` grouped for the search of an equivalent one.
+    slots: EquivalenceIndex,
     dynamic_reads: Vec<ValueId>,
     patches: Vec<(ValueId, u32)>,
-    visiting: Vec<ValueId>,
+    /// The values being collected, innermost last, each with the operand
+    /// it goes on with.
+    path: Vec<(ValueId, usize)>,
+    /// The values on `path`, each with the number of phis before it.
+    on_path: HashMap<ValueId, usize>,
+    phis_on_path: usize,
     visited: HashSet<ValueId>,
+    /// What validation without table words learned so far.
+    validation: ValidationMemo,
 }
 
 /// With `options.flatten_data_reads` raw scalar reads of data at
@@ -45,16 +54,24 @@ pub(super) fn plan(
     hash: u64,
     options: PlanOptions,
 ) -> Result<TableReadPlan, ResourcePlanError> {
+    #[cfg(test)]
+    if super::tests::reference::old() {
+        return super::tests::reference::plan_table_reads(graph, stage, hash, options);
+    }
     Planner {
         graph,
         options,
         stage,
         hash,
         reads: Vec::new(),
+        slots: EquivalenceIndex::default(),
         dynamic_reads: Vec::new(),
         patches: Vec::new(),
-        visiting: Vec::new(),
+        path: Vec::new(),
+        on_path: HashMap::new(),
+        phis_on_path: 0,
         visited: HashSet::new(),
+        validation: ValidationMemo::default(),
     }
     .run()
 }
@@ -108,12 +125,19 @@ impl Planner<'_> {
 
         let validator_read_count = self.reads.len();
         let flatten = self.options.flatten_data_reads;
+        let mut validation = ValidationMemo::default();
         for access in accesses.iter().flatten().filter(|_| flatten) {
             let Some(read) = access.read else { continue };
             if self.graph.kind(read) == ValueKind::ScalarAddressWord
                 && is_raw_read(self.graph, read)
                 && self.graph.is_constant(self.graph.operand(read, 1))
-                && RuntimeValueValidator::new(self.graph, validator_read_count).validate(read)
+                && RuntimeValueValidator::validate_with(
+                    self.graph,
+                    validator_read_count,
+                    &mut validation,
+                    read,
+                )
+                .0
             {
                 let pc = self
                     .graph
@@ -151,15 +175,35 @@ impl Planner<'_> {
         })
     }
 
+    /// Collect the reads `value` rests on, operands before their users.
+    /// The walk keeps its own stack: operand chains are as long as the
+    /// program.
     fn collect(&mut self, value: ValueId, use_pc: u32) -> Result<(), ResourcePlanError> {
+        self.enter(value, use_pc)?;
+        while let Some(&mut (current, ref mut next)) = self.path.last_mut() {
+            if let Some(&operand) = self.graph.operands(current).get(*next) {
+                *next += 1;
+                self.enter(operand, use_pc)?;
+                continue;
+            }
+            self.path.pop();
+            self.on_path.remove(&current);
+            if self.graph.kind(current) == ValueKind::Phi {
+                self.phis_on_path -= 1;
+            }
+            self.finish(current);
+        }
+        Ok(())
+    }
+
+    /// Start walking `value` unless it is a constant, walked already, or
+    /// on the path (a cycle, which must pass through a phi).
+    fn enter(&mut self, value: ValueId, use_pc: u32) -> Result<(), ResourcePlanError> {
         if self.graph.is_constant(value) {
             return Ok(());
         }
-        if let Some(cycle) = self.visiting.iter().position(|&v| v == value) {
-            if self.visiting[cycle..]
-                .iter()
-                .any(|&v| self.graph.kind(v) == ValueKind::Phi)
-            {
+        if let Some(&phis_before) = self.on_path.get(&value) {
+            if self.phis_on_path > phis_before {
                 return Ok(());
             }
             return Err(self.fail(
@@ -173,38 +217,47 @@ impl Planner<'_> {
         if !self.visited.insert(value) {
             return Ok(());
         }
-        self.visiting.push(value);
-        for operand in self.graph.operands(value).to_vec() {
-            self.collect(operand, use_pc)?;
+        self.on_path.insert(value, self.phis_on_path);
+        if self.graph.kind(value) == ValueKind::Phi {
+            self.phis_on_path += 1;
         }
-        self.visiting.pop();
+        self.path.push((value, 0));
+        Ok(())
+    }
+
+    /// Give a collected read its slot, or list it as dynamic.
+    fn finish(&mut self, value: ValueId) {
         if !is_raw_read(self.graph, value) {
-            return Ok(());
+            return;
         }
         let offset = self.graph.operand(value, 1);
         if !self.graph.is_constant(offset) {
-            if !self.dynamic_reads.contains(&value) {
-                self.dynamic_reads.push(value);
-            }
-            return Ok(());
+            // Each value is finished once.
+            self.dynamic_reads.push(value);
+            return;
         }
         // A read whose address depends on values the host cannot know (a loop
         // over data the shader loaded itself) is performed on the device.
-        if !RuntimeValueValidator::new(self.graph, 0).validate(value) {
-            return Ok(());
+        let graph = &*self.graph;
+        if !RuntimeValueValidator::validate_with(graph, 0, &mut self.validation, value).0 {
+            return;
         }
-        for slot in 0..self.reads.len() {
-            if self.graph.equivalent(value, self.reads[slot].value) {
-                self.patches.push((value, slot as u32));
-                return Ok(());
-            }
-        }
-        let slot = self.reads.len() as u32;
-        self.reads.push(ResourceTableRead {
-            value,
-            flat_offset: slot,
+        let reads = &self.reads;
+        let found = self.slots.find(graph, 0, &[value], |slot| {
+            graph.equivalent(value, reads[slot as usize].value)
         });
+        let slot = match found {
+            Some(slot) => slot,
+            None => {
+                let slot = self.reads.len() as u32;
+                self.slots.insert(graph, 0, &[value], slot);
+                self.reads.push(ResourceTableRead {
+                    value,
+                    flat_offset: slot,
+                });
+                slot
+            }
+        };
         self.patches.push((value, slot));
-        Ok(())
     }
 }
