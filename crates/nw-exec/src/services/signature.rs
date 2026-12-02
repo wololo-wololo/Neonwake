@@ -8,8 +8,10 @@ pub const MAX_ARGS: usize = 16;
 pub const MAX_BUFFER: u32 = 64 << 10;
 /// Largest string a provider may declare, terminator included, in bytes.
 pub const MAX_STRING: u32 = 4 << 10;
-/// Most guest bytes one call may copy: inputs, outputs and string maxima.
+/// Most guest bytes one call may stage: inputs, outputs and string maxima.
 pub const MAX_COPY: u32 = 64 << 10;
+/// Most guest bytes one call may declare in unstaged buffers, together.
+pub const MAX_UNSTAGED: u32 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
@@ -70,6 +72,15 @@ pub enum Arg {
         max: u32,
         null: Null,
     },
+    /// Guest bytes the provider copies itself through service access, in
+    /// bounded chunks. The whole range is checked (for write permission if
+    /// `write`) but never staged, so it is capped by MAX_UNSTAGED, not
+    /// MAX_COPY.
+    Buffer {
+        len: Len,
+        null: Null,
+        write: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ret {
@@ -97,7 +108,8 @@ pub enum ArgError {
     Null,
     /// Unmapped, not permitted, or the range wraps the address space.
     Fault,
-    /// A length argument above MAX_BUFFER, or the call above MAX_COPY.
+    /// A length above MAX_BUFFER (MAX_UNSTAGED for a buffer), or the call
+    /// above MAX_COPY staged or MAX_UNSTAGED unstaged bytes.
     TooLarge,
     /// No NUL within the declared maximum, never a truncated prefix.
     Unterminated,
@@ -105,7 +117,7 @@ pub enum ArgError {
 impl Arg {
     /// Decodes one raw 64-bit register or stack slot. Integers are truncated
     /// or sign-extended to their width; pointers are never truncated.
-    pub fn decode(self, raw: u64) -> Result<Value, ArgError> {
+    pub(super) fn decode(self, raw: u64) -> Result<Value, ArgError> {
         let null = match self {
             Self::Int { width, signed } => {
                 return Ok(if signed {
@@ -114,7 +126,10 @@ impl Arg {
                     Value::Unsigned(width.truncate(raw))
                 });
             }
-            Self::In { null, .. } | Self::Out { null, .. } | Self::Str { null, .. } => null,
+            Self::In { null, .. }
+            | Self::Out { null, .. }
+            | Self::Str { null, .. }
+            | Self::Buffer { null, .. } => null,
         };
         match (raw, null) {
             (0, Null::Rejected) => Err(ArgError::Null),
@@ -125,10 +140,11 @@ impl Arg {
 }
 impl Signature {
     /// O(A) for A <= MAX_ARGS. Rejects every declaration a later adapter could
-    /// not honour within the caps, including fixed buffers and string maxima
-    /// that together exceed MAX_COPY (argument-sized buffers count at call time).
+    /// not honour within the caps, including fixed staged lengths and string
+    /// maxima above MAX_COPY together, or fixed buffers above MAX_UNSTAGED
+    /// together (argument-sized lengths count at call time).
     pub(super) fn valid(&self) -> bool {
-        let fixed = |arg: &Arg| match *arg {
+        let staged = |arg: &Arg| match *arg {
             Arg::In {
                 len: Len::Fixed(n), ..
             }
@@ -138,18 +154,27 @@ impl Signature {
             | Arg::Str { max: n, .. } => u64::from(n),
             _ => 0,
         };
+        let unstaged = |arg: &Arg| match *arg {
+            Arg::Buffer {
+                len: Len::Fixed(n), ..
+            } => u64::from(n),
+            _ => 0,
+        };
+        // Only pointers reach `Len::Arg`, so `i` never names that argument.
+        let length = |len, cap| match len {
+            Len::Fixed(n) => (1..=cap).contains(&n),
+            Len::Arg(i) => matches!(
+                self.args.get(usize::from(i)),
+                Some(Arg::Int { signed: false, .. })
+            ),
+        };
         self.args.len() <= MAX_ARGS
-            && self.args.iter().map(fixed).sum::<u64>() <= u64::from(MAX_COPY)
+            && self.args.iter().map(staged).sum::<u64>() <= u64::from(MAX_COPY)
+            && self.args.iter().map(unstaged).sum::<u64>() <= u64::from(MAX_UNSTAGED)
             && self.args.iter().all(|arg| match *arg {
                 Arg::Int { .. } => true,
-                Arg::In { len, .. } | Arg::Out { len, .. } => match len {
-                    Len::Fixed(n) => (1..=MAX_BUFFER).contains(&n),
-                    // Only pointers reach here, so `i` never names this argument.
-                    Len::Arg(i) => matches!(
-                        self.args.get(usize::from(i)),
-                        Some(Arg::Int { signed: false, .. })
-                    ),
-                },
+                Arg::In { len, .. } | Arg::Out { len, .. } => length(len, MAX_BUFFER),
+                Arg::Buffer { len, .. } => length(len, MAX_UNSTAGED),
                 Arg::Str { max, .. } => (1..=MAX_STRING).contains(&max),
             })
     }

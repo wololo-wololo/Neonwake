@@ -443,6 +443,11 @@ fn signatures_validate_lengths_strings_and_argument_counts() {
         len: Len::Arg(i),
         null: Null::Allowed,
     };
+    let buffer = |len| Arg::Buffer {
+        len,
+        null: Null::Rejected,
+        write: true,
+    };
     let string = |max| Arg::Str {
         max,
         null: Null::Rejected,
@@ -471,6 +476,22 @@ fn signatures_validate_lengths_strings_and_argument_counts() {
             false,
         ),
         (vec![fixed(MAX_BUFFER), by_arg(2), U32], true),
+        // Unstaged buffers have their own cap and do not count in MAX_COPY.
+        (
+            vec![fixed(MAX_BUFFER), buffer(Len::Fixed(MAX_UNSTAGED))],
+            true,
+        ),
+        (vec![buffer(Len::Fixed(MAX_UNSTAGED + 1))], false),
+        (vec![buffer(Len::Fixed(0))], false),
+        (
+            vec![
+                buffer(Len::Fixed(MAX_UNSTAGED / 2)),
+                buffer(Len::Fixed(MAX_UNSTAGED / 2 + 1)),
+            ],
+            false,
+        ),
+        (vec![buffer(Len::Arg(1)), U32], true),
+        (vec![buffer(Len::Arg(1)), INT32], false),
     ];
     for (i, (args, ok)) in cases.into_iter().enumerate() {
         let mut p = provider(b"nid-a------", 1, Status::Implemented);

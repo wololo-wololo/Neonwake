@@ -15,8 +15,8 @@ pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
 pub use signature::{
-    Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, Null, Ret, Signature, Value,
-    Width,
+    Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
+    Signature, Value, Width,
 };
 
 pub const MAX_PROVIDERS: usize = 4096;

@@ -5,8 +5,11 @@
 //! error code, and the outer `Error` is a host failure the driver answers
 //! with `Coordinator::abort`. A host failure is never turned into a guest
 //! code. Cost per call: O(A + B) for A <= MAX_ARGS arguments and B <=
-//! MAX_COPY bytes copied, plus O(log M) per range check over M mappings.
-use super::signature::{Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, Ret, Signature, Value};
+//! MAX_COPY bytes staged, plus O(log M + k) per range check over M mappings
+//! with k mappings crossed. Unstaged buffers are checked, not copied.
+use super::signature::{
+    Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_UNSTAGED, Ret, Signature, Value,
+};
 use crate::Error;
 use crate::coordinator::{MemoryPort, Reply, Request, ServiceAccess};
 use nw_memory::{Error as MemoryError, GuestVa};
@@ -20,7 +23,7 @@ const STRING_CHUNK: usize = 64;
 /// A guest-visible failure of one argument (its index in the signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
-    pub arg: u8,
+    pub arg: usize,
     pub error: ArgError,
 }
 /// A host result around a guest result.
@@ -33,6 +36,11 @@ enum Data {
     Input(usize, usize),
     /// Declared output length; 0 for a null output.
     Output(usize),
+    /// Declared unstaged buffer length; 0 for a null buffer.
+    Buffer {
+        len: usize,
+        write: bool,
+    },
 }
 
 /// One call's decoded arguments and its staged input bytes.
@@ -59,7 +67,8 @@ fn checked(result: Result<(), Error>) -> Result<Result<(), ArgError>, Error> {
 /// Decodes the arguments of `request` for `signature`, in three passes, each
 /// in argument order: raw values and nulls, then lengths against the caps
 /// (before any guest memory is touched), then memory: inputs and strings are
-/// copied, outputs are checked for write permission. The first failure wins.
+/// copied, outputs and unstaged buffers are checked (for write permission
+/// where written) without copying. The first failure wins.
 ///
 /// Stack slots (arguments 7 and up, at `[rsp + 8 + 8k]`) are read with one
 /// checked copy. An unreadable stack slot is a broken caller ABI, which a
@@ -90,12 +99,7 @@ pub fn decode<P: MemoryPort>(
             *slot = u64::from_le_bytes(*word);
         }
     }
-    let fault = |arg: usize, error| {
-        Ok(Err(Fault {
-            arg: arg as u8,
-            error,
-        }))
-    };
+    let fault = |arg, error| Ok(Err(Fault { arg, error }));
 
     let mut values = [Value::Unsigned(0); MAX_ARGS];
     for (i, arg) in args.iter().enumerate() {
@@ -107,32 +111,45 @@ pub fn decode<P: MemoryPort>(
 
     let mut data = [Data::None; MAX_ARGS];
     let mut lens = [0; MAX_ARGS];
-    let (mut total, mut staged) = (0, 0);
+    let (mut total, mut unstaged, mut staged) = (0, 0, 0);
+    // A declared length, or `None` when a length argument exceeds `cap`.
+    let size = |len, cap: u32| match len {
+        Len::Fixed(n) => Ok(Some(n as usize)),
+        Len::Arg(j) => match values[usize::from(j)] {
+            Value::Unsigned(n) if n > u64::from(cap) => Ok(None),
+            Value::Unsigned(n) => Ok(Some(n as usize)),
+            _ => Err(Error::Host),
+        },
+    };
     for (i, arg) in args.iter().enumerate() {
         let present = values[i] != Value::Pointer(None);
         let len = match *arg {
-            Arg::In { len, .. } | Arg::Out { len, .. } if present => match len {
-                Len::Fixed(n) => n as usize,
-                Len::Arg(j) => match values[usize::from(j)] {
-                    Value::Unsigned(n) if n > u64::from(MAX_BUFFER) => {
-                        return fault(i, ArgError::TooLarge);
-                    }
-                    Value::Unsigned(n) => n as usize,
-                    _ => return Err(Error::Host),
-                },
-            },
-            Arg::Str { max, .. } if present => max as usize,
-            _ => 0,
+            Arg::In { len, .. } | Arg::Out { len, .. } if present => size(len, MAX_BUFFER)?,
+            Arg::Buffer { len, .. } if present => size(len, MAX_UNSTAGED)?,
+            Arg::Str { max, .. } if present => Some(max as usize),
+            _ => Some(0),
         };
-        total += len;
-        if total > MAX_COPY as usize {
+        let Some(len) = len else {
             return fault(i, ArgError::TooLarge);
-        }
+        };
         lens[i] = len;
-        match arg {
-            Arg::Out { .. } => data[i] = Data::Output(len),
-            Arg::In { .. } | Arg::Str { .. } => staged += len,
+        match *arg {
+            Arg::Buffer { write, .. } => {
+                unstaged += len;
+                data[i] = Data::Buffer { len, write };
+            }
+            Arg::Out { .. } => {
+                total += len;
+                data[i] = Data::Output(len);
+            }
+            Arg::In { .. } | Arg::Str { .. } => {
+                total += len;
+                staged += len;
+            }
             Arg::Int { .. } => {}
+        }
+        if total > MAX_COPY as usize || unstaged > MAX_UNSTAGED as usize {
+            return fault(i, ArgError::TooLarge);
         }
     }
 
@@ -159,6 +176,11 @@ pub fn decode<P: MemoryPort>(
                     return fault(i, error);
                 }
             }
+            Arg::Buffer { write, .. } if len > 0 => {
+                if let Err(error) = checked(access.check(address, len, *write))? {
+                    return fault(i, error);
+                }
+            }
             Arg::Str { .. } => match string(access, address, len, &mut bytes)? {
                 Ok(range) => data[i] = Data::Input(range.0, range.1),
                 Err(error) => return fault(i, error),
@@ -179,8 +201,8 @@ pub fn decode<P: MemoryPort>(
 /// start at STRING_CHUNK bytes and double. A chunk that reaches unmapped or
 /// unreadable memory is halved until it is readable, so a string that ends
 /// just before a hole succeeds at any mapping granularity, and one that runs
-/// into it faults. O(L) bytes copied and O(log^2 max) checks for a string of
-/// L bytes.
+/// into it faults. The next chunk is twice the last one read, so a string of
+/// L bytes costs O(L) bytes copied and O(log max) checks, a hole included.
 fn string<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     address: GuestVa,
@@ -216,7 +238,7 @@ fn string<P: MemoryPort>(
             bytes.truncate(from + nul);
             return Ok(Ok((start, from + nul)));
         }
-        chunk = chunk.saturating_mul(2);
+        chunk = n.saturating_mul(2);
     }
 }
 
@@ -233,22 +255,34 @@ impl Args {
             _ => None,
         }
     }
-    /// The byte length `write` expects for output `i`: 0 for a null output,
-    /// `None` for a non-output argument.
+    /// The declared length of output `i`, the most `write` accepts for it.
+    /// `None` for a null output or a non-output argument.
     pub fn output_len(&self, i: usize) -> Option<usize> {
-        match self.data.get(i)? {
-            Data::Output(len) => Some(*len),
+        match (self.data.get(i)?, self.values[i]) {
+            (Data::Output(len), Value::Pointer(Some(_))) => Some(*len),
+            _ => None,
+        }
+    }
+    /// The checked range of unstaged buffer `i`, which the provider copies
+    /// through service access in bounded chunks. `None` for a null buffer or
+    /// another argument. Write it only after [`Args::write`] succeeded.
+    pub fn buffer(&self, i: usize) -> Option<(GuestVa, usize)> {
+        match (self.data.get(i)?, self.values[i]) {
+            (Data::Buffer { len, .. }, Value::Pointer(Some(address))) => Some((address, *len)),
             _ => None,
         }
     }
 
-    /// Writes every output, all or nothing: one slice per output argument, in
-    /// argument order, each exactly `output_len` bytes. Every destination is
-    /// rechecked for write permission before the first write, so a guest
-    /// fault leaves guest memory unchanged. A shape mismatch is a provider
-    /// bug ([`Error::Host`]). A copy failure after the checks is a host
-    /// failure; once a write has landed it also ends the session. Overlapping
-    /// outputs are written in argument order. O(A + B) and O(log M) per check.
+    /// Writes every staged output, all or nothing: one slice per output
+    /// argument, in argument order, at most its declared length (empty for a
+    /// null output). Only that prefix is written; later bytes stay
+    /// unchanged. Every destination prefix, and every writable unstaged
+    /// buffer, is rechecked for write permission before the first write, so
+    /// a guest fault leaves guest memory unchanged. A wrong slot count or an
+    /// overlong slice is a provider bug ([`Error::Host`]) found before any
+    /// write. A copy failure after the checks is a host failure; once a
+    /// write has landed it also ends the session. Overlapping outputs are
+    /// written in argument order. O(A + B), plus O(log M + k) per check.
     pub fn write<P: MemoryPort>(
         &self,
         access: &mut ServiceAccess<'_, P>,
@@ -258,13 +292,17 @@ impl Args {
         let mut count = 0;
         let mut given = outputs.iter();
         for (i, data) in self.data[..self.signature.args.len()].iter().enumerate() {
-            let Data::Output(len) = *data else {
-                continue;
+            let (len, bytes) = match *data {
+                Data::Output(len) => {
+                    let bytes = given.next().ok_or(Error::Host)?;
+                    if bytes.len() > len {
+                        return Err(Error::Host);
+                    }
+                    (bytes.len(), Some(*bytes))
+                }
+                Data::Buffer { len, write: true } => (len, None),
+                _ => continue,
             };
-            let bytes = given.next().ok_or(Error::Host)?;
-            if bytes.len() != len {
-                return Err(Error::Host);
-            }
             let Value::Pointer(Some(address)) = self.values[i] else {
                 continue;
             };
@@ -272,13 +310,12 @@ impl Args {
                 continue;
             }
             if let Err(error) = checked(access.check(address, len, true))? {
-                return Ok(Err(Fault {
-                    arg: i as u8,
-                    error,
-                }));
+                return Ok(Err(Fault { arg: i, error }));
             }
-            writes[count] = (address, bytes);
-            count += 1;
+            if let Some(bytes) = bytes {
+                writes[count] = (address, bytes);
+                count += 1;
+            }
         }
         if given.next().is_some() {
             return Err(Error::Host);
