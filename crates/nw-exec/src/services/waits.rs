@@ -473,16 +473,14 @@ impl<T> Waits<T> {
         while let Some(&(deadline, id)) = self.deadlines.first()
             && deadline <= now
         {
+            self.deadlines.pop_first();
             let sleep = self.waiters.get(&id).is_some_and(|w| w.on == Wait::Sleep);
-            self.wake(
-                id,
-                if sleep {
-                    Outcome::Slept
-                } else {
-                    Outcome::Timeout
-                },
-            );
-            expired += 1;
+            let outcome = if sleep {
+                Outcome::Slept
+            } else {
+                Outcome::Timeout
+            };
+            expired += usize::from(self.wake(id, outcome));
         }
         expired
     }
@@ -589,13 +587,14 @@ impl<T> Waits<T> {
         woken
     }
     /// Resolves one pending waiter exactly once: removes it from its queue
-    /// and the deadlines and appends it to `ready`. O(log W + log N).
-    fn wake(&mut self, id: u64, outcome: Outcome) {
+    /// and the deadlines and appends it to `ready`. Returns whether it did;
+    /// a resolved waiter is never resolved again. O(log W + log N).
+    fn wake(&mut self, id: u64, outcome: Outcome) -> bool {
         let Some(waiter) = self.waiters.get_mut(&id) else {
-            return;
+            return false;
         };
         if waiter.outcome.is_some() {
-            return;
+            return false;
         }
         waiter.outcome = Some(outcome);
         let (target, deadline, on) = (waiter.on.target(), waiter.deadline, waiter.on);
@@ -612,6 +611,7 @@ impl<T> Waits<T> {
             }
         }
         self.ready.push_back(id);
+        true
     }
 }
 
