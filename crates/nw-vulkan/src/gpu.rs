@@ -553,6 +553,11 @@ impl Gpu {
     pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
         self.usage
     }
+    /// Destroys an object that `self` owns and removes it from the allocation
+    /// accounting. Every path that destroys an owned object, including
+    /// `Drop`, must come through here rather than call [`Object::destroy`]
+    /// directly, or `AllocationUsage` keeps counting freed memory.
+    ///
     /// # Safety
     /// Same requirements as Object::destroy; object must be owned/accounted here.
     unsafe fn destroy_object(&mut self, object: Object) {

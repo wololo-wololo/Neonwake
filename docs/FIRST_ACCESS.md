@@ -74,6 +74,12 @@ reviews and are not merged here. #41's finalization finding remains open. Review
 and merge cannot be substituted with author self-approval. The new implementation
 must reuse existing Vulkan ownership and submission code rather than fork it.
 
+Integration note for #39/#41 (`rust/nw-19-failure-paths`, `rust/nw-19-presentation`,
+not merged here): their `Gpu::drop` destroys objects with `Object::destroy`
+directly. After this work every destroy path must go through `Gpu::destroy_object`,
+which keeps `AllocationUsage` exact; a direct call leaves freed memory counted and
+the allocation-count check too strict. Rebase or merge those branches accordingly.
+
 ## Implemented contract
 
 `Memory::snapshot_mappings(limit)` captures sorted mapping handles, canonical
