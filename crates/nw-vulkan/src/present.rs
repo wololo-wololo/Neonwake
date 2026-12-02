@@ -27,6 +27,9 @@ use crate::gpu::{Buffer, Call, Gpu, Object, TIMEOUT_NS, injected};
 use crate::messages::Messages;
 use crate::{Context, Error, Profile, profiles};
 
+#[cfg(test)]
+thread_local! { static FORCE_OUT_OF_DATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 /// Frames presented while the window is visible, before and after each change.
 const FRAMES: u32 = 3;
 /// Attempts per frame while the swapchain is out of date.
@@ -213,10 +216,11 @@ struct Presenter {
     // Safety invariant: created with the swapchain extension, from an instance
     // with the surface extensions.
     gpu: Gpu,
-    // Safety invariant: `surface` was created for this window.
+    // Safety invariant: initialized exactly while surface is non-null; that
+    // surface was created for this window. Closed paths never dereference it.
     window: ManuallyDrop<Window>,
     surface_fns: surface::Instance,
-    // Safety invariant: live child of the instance in `gpu`.
+    // Safety invariant: null after finalization, otherwise a live instance child.
     surface: vk::SurfaceKHR,
     swapchain_fns: swapchain::Device,
     // Safety invariant: if present, a live swapchain of `surface` and `gpu`.
@@ -226,6 +230,11 @@ struct Presenter {
     // Safety invariant: owned by `gpu`, and unsignaled between frames. If an
     // acquire signals it and no submission waits on it, `gpu` is marked unknown.
     acquired: vk::Semaphore,
+    // Safety invariant: null only during construction, then owned by gpu.
+    // When present_pending is true it belongs to the most recent enqueued
+    // presentation, or that operation is undecidable and all owners quarantine.
+    // When false, every prior request has signaled its fence. Reset occurs only
+    // in this state, before assigning the fence to the next request.
     present_fence: vk::Fence,
     present_pending: bool,
     physical: vk::PhysicalDevice,
@@ -252,16 +261,18 @@ impl Drop for Presenter {
 impl Presenter {
     /// # Safety
     ///
-    /// The caller must ensure that `context` enabled the surface extensions,
-    /// and that `physical` and `family` meet the requirements of [`Gpu::new`].
+    /// The caller must enable KHR_surface, KHR_win32_surface,
+    /// KHR_get_surface_capabilities2 and EXT_surface_maintenance1 in `context`,
+    /// and ensure `physical` and `family` meet [`Gpu::new`]'s requirements.
     unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
         family: u32,
         window: Window,
     ) -> Result<Self, Error> {
-        // SAFETY: the preconditions include those of `Gpu::new`. The swapchain
-        // extension depends only on the surface extension, which is enabled.
+        // SAFETY: the preconditions cover Gpu::new and the instance dependencies
+        // of KHR_swapchain and EXT_swapchain_maintenance1. Gpu::new checks the
+        // device extensions and queries the maintenance1 feature before enabling it.
         let gpu = unsafe {
             Gpu::new(
                 context,
@@ -356,7 +367,10 @@ impl Presenter {
     }
 
     fn destroy_surface(&mut self) {
-        debug_assert!(!self.present_pending && self.gpu.is_idle());
+        if self.surface == vk::SurfaceKHR::null() {
+            return;
+        }
+        assert!(!self.present_pending && self.gpu.is_idle());
         if let Some(swapchain) = self.swapchain.take() {
             // SAFETY: all presentations have signaled their retirement fences and rendering completed.
             unsafe { self.swapchain_fns.destroy_swapchain(swapchain.handle, None) };
@@ -433,7 +447,7 @@ impl Presenter {
             .pre_transform(caps.current_transform)
             .composite_alpha(alpha)
             .present_mode(vk::PresentModeKHR::FIFO)
-            .clipped(true)
+            .clipped(false)
             .old_swapchain(old.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.handle));
         // SAFETY: `vkCreateSwapchainKHR` needs a live surface supported by this
         // device and its queue family, and settings within its capabilities.
@@ -474,6 +488,9 @@ impl Presenter {
     /// Presents frame `index` and returns whether every pixel matched, or
     /// `None` if the window is minimized and nothing was presented.
     fn frame(&mut self, index: u32) -> Result<Option<bool>, Error> {
+        if self.surface == vk::SurfaceKHR::null() {
+            return Err(Error::InvalidState);
+        }
         for _ in 0..ATTEMPTS {
             self.window.pump();
             // SAFETY: `physical` belongs to this instance, and the surface is
@@ -551,12 +568,24 @@ impl Presenter {
             // a semaphore with a pending signal, with exclusive access to the
             // queue. `new` checked support, the submission moved the image to
             // that layout and signals `rendered`, and `&mut self` gives access.
-            match unsafe { self.swapchain_fns.queue_present(queue, &present) } {
+            // Maintenance1 is enabled; the owned fence was reset after waiting
+            // its prior request, is unsignaled and not pending elsewhere. The
+            // fence/swapchain/image arrays all have exactly one element.
+            let result = unsafe { self.swapchain_fns.queue_present(queue, &present) };
+            #[cfg(test)]
+            let result = if FORCE_OUT_OF_DATE.get() && result.is_ok() {
+                // The real request was enqueued, so its real fence must retire.
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
+            } else {
+                result
+            };
+            match result {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     // QueuePresent still enqueues the semaphore wait and fence.
                     // Recreation waits for that fence before retiring the chain.
                     self.stale = true;
+                    self.wait_present()?;
                     continue;
                 }
                 Err(error) => {
@@ -620,11 +649,13 @@ impl Presenter {
         let signals = [vk::SemaphoreSubmitInfo::default()
             .semaphore(rendered)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        // SAFETY: `commands` is executable and came from `gpu`, which owns
-        // everything it uses. `acquired` has a pending signal from the acquire.
-        // `rendered` was last waited on by a presentation of this image, which
-        // finished before the image could be acquired again, or by one that
-        // returned out of date, after which this swapchain is replaced.
+        // SAFETY: commands is executable and came from gpu, which owns buffers
+        // and semaphores. Presenter retains the externally owned swapchain image
+        // through the render fence and the subsequent present fence; on error
+        // Drop quarantines the image, surface, window and gpu together.
+        // Acquired has the pending acquire signal. Rendered is unused on first
+        // use, or its previous present fence has signaled before reuse. The
+        // barriers recorded above establish transfer and host visibility.
         unsafe { self.gpu.submit(commands, &waits, &signals) }
     }
 
@@ -795,6 +826,42 @@ pub fn check_presentation() -> CheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs Vulkan validation and a desktop"]
+    fn exhausted_out_of_date_retries_wait_and_release_resources() {
+        FORCE_OUT_OF_DATE.set(true);
+        crate::gpu::LEAKED.set(false);
+        let expected = profiles(true).unwrap();
+        let result = present_device(&expected, 0).unwrap();
+        FORCE_OUT_OF_DATE.set(false);
+        assert_eq!(
+            result.result,
+            Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DATE_KHR))
+        );
+        assert!(!crate::gpu::LEAKED.get());
+        assert!(result.messages.is_empty(), "{result:?}");
+    }
+    #[test]
+    #[ignore = "needs Vulkan validation and a desktop"]
+    fn presentation_finalization_is_idempotent_and_rejects_later_frames() {
+        let context = Context::new(true, true).unwrap();
+        let physical = context.devices().unwrap()[0];
+        // SAFETY: physical was enumerated from this live context.
+        let profile = unsafe { context.profile(physical) };
+        assert!(profile.is_supported());
+        // SAFETY: same enumerated device; profile checks required features.
+        let family = unsafe { context.graphics_compute_family(physical) }.unwrap();
+        // SAFETY: context enabled all surface/maintenance dependencies; supported
+        // profile and queried family meet Gpu::new, window is live and uniquely owned.
+        let mut p =
+            unsafe { Presenter::new(context, physical, family, Window::new().unwrap()) }.unwrap();
+        assert_eq!(p.frame(0).unwrap(), Some(true));
+        p.finalize().unwrap();
+        p.finalize().unwrap();
+        assert_eq!(p.frame(1), Err(Error::InvalidState));
+        p.check_messages().unwrap();
+    }
 
     #[test]
     fn frame_colors_differ_in_every_channel() {
