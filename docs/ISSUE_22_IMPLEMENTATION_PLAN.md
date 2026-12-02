@@ -1,6 +1,8 @@
 # Issue #22: GPU scheduling, visibility and deferred lifetime
 
-Status: **researched implementation plan; runtime changes not started**.
+Status: **implementation present; see [GPU scheduling](GPU_SCHEDULING.md) for the
+implemented contract, validation and remaining integration limits**. The design
+below preserves the original researched plan and is not itself a test report.
 Research snapshot: 2 December 2026. Issue: [NW-21 / #22][issue22].
 Base: `7023775a05be69b57e6090d82ba952889a84fba7` (`main`).
 

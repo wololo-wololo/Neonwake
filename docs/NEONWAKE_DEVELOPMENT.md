@@ -6,12 +6,13 @@ it resolves. Synthetic fixtures establish prerequisites; integrated gameplay evi
 is required for a playable claim. Keep the title unnamed in all shared artifacts.
 
 The active tree is a new Cargo workspace. It does not build or link the historical
-C++ runtime. The CLI reports status, replays CPU-only synthetic fixtures through
-`nw-replay`, runs host-authored Vulkan checks, and inspects or compiles raw shader
-and PM4 snapshots. `nw-memory` implements the [memory contract](MEMORY_CONTRACT.md)
+C++ runtime. The CLI reports status, replays synthetic fixtures through a CPU oracle
+or the [canonical-memory Vulkan scheduler](GPU_SCHEDULING.md), runs host-authored
+Vulkan checks, and inspects or compiles raw shader and PM4 snapshots. `nw-memory`
+implements the [memory contract](MEMORY_CONTRACT.md)
 on OS mappings from `nw-host`, and `nw-kernel` provides
 [synthetic kernel services](KERNEL_CONTRACT.md). Shader compilation reads code
-through `nw-memory`; replay doesn't use it yet. Live guest execution and guest
+through `nw-memory`; Vulkan replay uses the same service. Live guest execution and guest
 graphics remain planned.
 
 ## Build the bootstrap

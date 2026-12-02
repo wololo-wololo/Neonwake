@@ -55,10 +55,11 @@ Neither issue is complete: queue semantics, SPIR-V and GPU execution remain.
 Its adoption table also maps later loader, wave, texture and RT candidates to the
 existing issues; these candidates do not change their acceptance gates.
 
-NW-21 (#22) has a [researched scheduling implementation plan](ISSUE_22_IMPLEMENTATION_PLAN.md)
-covering canonical-memory ownership, Vulkan completion, publication and deferred
-retirement, coordinated with the open backend/replay work. It is a plan, not
-implementation or GPU acceptance evidence.
+NW-21 (#22) implements [bounded GPU scheduling and publication](GPU_SCHEDULING.md)
+from its [researched plan](ISSUE_22_IMPLEMENTATION_PLAN.md): canonical-memory
+ownership, actual timeline completion, exact publication, deferred retirement and
+Vulkan replay. See the contract for hardware evidence and integration limits;
+synthetic completion does not establish title playability.
 
 ### M0 - Rust foundation and replay
 
