@@ -50,6 +50,7 @@ name = "nw-exec"
 version = "0.1.0"
 dependencies = [
  "nw-host",
+ "nw-kernel",
  "nw-loader",
  "nw-memory",
 ]
