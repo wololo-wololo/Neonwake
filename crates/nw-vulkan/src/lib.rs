@@ -45,8 +45,10 @@ pub enum Error {
     InvalidShader,
     /// No usable memory type has the required properties.
     NoMemoryType,
-    /// The presentation check's window could not be created.
+    /// The presentation check's window could not be created or resized.
     Window,
+    /// The presentation check's window had no size when it should be visible.
+    NotVisible,
     /// The device cannot present to the window with the formats and usage the
     /// presentation check needs.
     UnsupportedSurface,

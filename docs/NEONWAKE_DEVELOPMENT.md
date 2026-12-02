@@ -110,7 +110,8 @@ Each presented frame clears the swapchain image to its own color, in a 32-bit UN
 format, and copies it back. Every pixel must match. Any validation message fails the
 check, and work is never submitted after one. Teardown waits for the device, then
 destroys the swapchain, surface and window. If completion is unknown, they are leaked
-with everything else. The exit codes and JSON are the same as for `vulkan-check`. On
+with everything else, and the window stays on screen, not responding, until the process
+exits. The exit codes and JSON are the same as for `vulkan-check`. On
 other platforms it prints a message and exits 3, untested, with no JSON.
 
 The window ignores the close button, so it stays alive while its surface exists. A

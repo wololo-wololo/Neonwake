@@ -253,7 +253,8 @@ impl Drop for Presenter {
             unsafe { ManuallyDrop::drop(&mut self.window) };
         } else {
             // Completion is unknown: leak the swapchain, surface and window, and
-            // make `gpu` leak everything it owns.
+            // make `gpu` leak everything it owns. The window stays on screen,
+            // not responding, until the process exits.
             self.gpu.mark_unknown();
         }
     }
@@ -478,7 +479,9 @@ impl Presenter {
             // From here, an image is acquired and `acquired` will be signaled.
             // If the frame stops before it is presented, neither can be proven
             // finished, so everything is leaked.
-            let rendered_frame = self.render(target, rendered, extent, readback, index);
+            // SAFETY: `target` was just acquired with a pending signal of
+            // `acquired`, and `rendered` is its semaphore, as `render` needs.
+            let rendered_frame = unsafe { self.render(target, rendered, extent, readback, index) };
             // Presentation is work too: never present after a validation
             // message, which the submission itself may have reported.
             if let Err(error) = rendered_frame.and_then(|()| self.check_messages()) {
@@ -536,7 +539,14 @@ impl Presenter {
     }
 
     /// Records and submits frame `index` to the acquired `target`.
-    fn render(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `target` is an image of the current
+    /// swapchain, of `extent`, that was just acquired, that the acquire left a
+    /// pending signal of `self.acquired`, and that `rendered` is that image's
+    /// semaphore, with no pending wait.
+    unsafe fn render(
         &mut self,
         target: vk::Image,
         rendered: vk::Semaphore,
@@ -576,7 +586,7 @@ impl Presenter {
                     self.stats.presented += 1;
                     self.stats.matched += u32::from(matched);
                 }
-                None if visible => return Err(Error::Window),
+                None if visible => return Err(Error::NotVisible),
                 None => self.stats.skipped += 1,
             }
         }
