@@ -1450,10 +1450,6 @@ impl<'f> Emitter<'f> {
     }
 }
 
-/// Whether `op`'s result type `t` and operand types `a` are ones its lowering
-/// handles with the interpreter's meaning. Vector arithmetic is rejected: the
-/// interpreter computes only its first component. Lane reads take 32-bit
-/// values only, since other types need `shaderSubgroupExtendedTypes`.
 /// The register type of an `n`-dword raw buffer access.
 fn dwords(n: u8) -> Type {
     match n {
@@ -1465,6 +1461,10 @@ fn dwords(n: u8) -> Type {
     }
 }
 
+/// Whether `op`'s result type `t` and operand types `a` are ones its lowering
+/// handles with the interpreter's meaning. Vector arithmetic is rejected: the
+/// interpreter computes only its first component. Lane reads take 32-bit
+/// values only, since other types need `shaderSubgroupExtendedTypes`.
 fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
     let scalar_int = |x: Type| x.is_int() && !x.is_vector();
     let all_t = |xs: &[Type]| xs.iter().all(|&x| x == t);
