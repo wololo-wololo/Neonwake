@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
 
@@ -16,8 +16,10 @@ const TLS_BASE: u64 = 0x60000000;
 const TLS_WINDOW_BYTES: u64 = 64 * 4096;
 const TLS_WINDOWS: u64 = (crate::SERVICE.0 - TLS_BASE) / TLS_WINDOW_BYTES;
 
-/// The poll flag of diagnostic runs that take every poll's slow path.
-static FORCED: AtomicBool = AtomicBool::new(true);
+/// A flag that is always set. Poll cells point at it in diagnostic runs that
+/// take every poll's slow path, and after a sticky error, so the next poll of
+/// the run leaves the guest frame.
+static SET: AtomicBool = AtomicBool::new(true);
 
 /// What the inserted safepoint polls of one run consult.
 enum Stop {
@@ -26,7 +28,19 @@ enum Stop {
     /// Every poll takes the slow path and continues (preservation checks).
     Forced,
     /// The coordinator's stop request and `Participant::safepoint`.
-    Participant(Box<dyn Safepoint>),
+    Participant(Guest),
+}
+
+/// The participant a run executes as. It exits on every path, including runs
+/// that fail before entering guest code: no guest code runs once this is
+/// dropped, so its stop is always proved and it is never left lost.
+struct Guest(Option<Box<dyn Safepoint>>);
+impl Drop for Guest {
+    fn drop(&mut self) {
+        if let Some(participant) = self.0.take() {
+            participant.exit();
+        }
+    }
 }
 
 pub struct Runtime {
@@ -57,11 +71,14 @@ struct State {
     error: Option<Error>,
     calls: Arc<AtomicU64>,
     polls: Arc<AtomicU64>,
-    participant: Option<Box<dyn Safepoint>>,
-    // Safety invariant: the address of an `AtomicBool` that stays live while
-    // this `State` is set: `FORCED`, the run's `cancel` (owned by the worker
-    // closure) or the stop flag of `participant` (behind its `Arc`).
-    poll: u64,
+    participant: Option<Guest>,
+    // The run's poll cell, passed to guest code as the seventh entry argument.
+    // Safety invariant: it always holds the address of an `AtomicBool` that
+    // stays live while this `State` is set: `SET`, the run's `cancel` (an
+    // `Arc` this `State` owns) or the stop flag of `participant` (behind the
+    // coordinator's `Arc`, which the participant owns). It is boxed, so its
+    // address is stable, and only this worker thread stores to it.
+    poll: Box<AtomicPtr<AtomicBool>>,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
@@ -123,8 +140,8 @@ impl Runtime {
     /// Runs `entry` as the guest thread of `participant`. Inserted polls read
     /// the coordinator's stop request and call [`Participant::safepoint`]; an
     /// error there (cancelled, closed) leaves the guest code and is the result.
-    /// The participant exits when the run ends, or is dropped (lost) if the
-    /// run fails before entering guest code.
+    /// The participant exits when the run ends, including when it fails before
+    /// entering guest code.
     pub fn run_participant<P: MemoryPort + 'static>(
         &self,
         entry: GuestVa,
@@ -133,7 +150,7 @@ impl Runtime {
         participant: Participant<P>,
     ) -> Result<u64, Error> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let stop = Stop::Participant(Box::new(participant));
+        let stop = Stop::Participant(Guest(Some(Box::new(participant))));
         self.run_checked(entry, args, template, cancel, None, stop)
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
@@ -248,14 +265,16 @@ impl Runtime {
                             if cell.borrow().is_some() {
                                 return Err(Error::Reentry);
                             }
-                            let (participant, poll) = match stop {
-                                Stop::Cancel => (None, Arc::as_ptr(&cancel) as u64),
-                                Stop::Forced => (None, &FORCED as *const AtomicBool as u64),
-                                Stop::Participant(participant) => {
-                                    let poll = participant.stop_flag() as *const AtomicBool;
-                                    (Some(participant), poll as u64)
+                            let (participant, flag) = match stop {
+                                Stop::Cancel => (None, Arc::as_ptr(&cancel)),
+                                Stop::Forced => (None, &SET as *const AtomicBool),
+                                Stop::Participant(guest) => {
+                                    let flag = guest.0.as_ref().map(|p| p.stop_flag() as *const _);
+                                    (Some(guest), flag.ok_or(Error::Reentry)?)
                                 }
                             };
+                            let poll = Box::new(AtomicPtr::new(flag.cast_mut()));
+                            let poll_cell = &*poll as *const AtomicPtr<AtomicBool> as u64;
                             *cell.borrow_mut() = Some(State {
                                 memory: memory.clone(),
                                 tls,
@@ -274,22 +293,20 @@ impl Runtime {
                             // entry, so the `code` invariant gives the first part.
                             // `self` is borrowed until this scoped thread is joined,
                             // and closing a `Code` needs the `Runtime` by value.
-                            // They also need `poll` to address an `AtomicBool` live
-                            // until the call returns: by the `State::poll` invariant
-                            // it is, while `State` is set, and only the `take` below,
-                            // after the call, clears it.
+                            // They also need `poll_cell` to be a poll cell live until the
+                            // call returns: it is `State::poll`, whose invariant
+                            // holds while `State` is set, and only the `take`
+                            // below, after the call, clears it.
                             let value = unsafe {
                                 match sentinels {
                                     Some(mode) => {
-                                        native::sentinels(code.address(), args[2], mode, poll)
+                                        native::sentinels(code.address(), args[2], mode, poll_cell)
                                     }
-                                    None => native::invoke(code.address(), args, poll),
+                                    None => native::invoke(code.address(), args, poll_cell),
                                 }
                             };
-                            let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
-                            if let Some(participant) = state.participant.take() {
-                                participant.exit();
-                            }
+                            // Dropping the state exits the participant.
+                            let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
                             if state.cancel.load(Ordering::Acquire) {
                                 return Err(Error::Cancelled);
                             }
@@ -340,7 +357,7 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 .get(&GuestVa(y))
                 .ok_or(Error::MissingFunction)?;
             state.depth = 1;
-            Ok((address, state.poll))
+            Ok((address, &*state.poll as *const AtomicPtr<AtomicBool> as u64))
         })?;
         // SAFETY: `invoke` needs `address` to be a `Code` holding a patched
         // translation that stays live until the call returns. `address` came
@@ -348,7 +365,7 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
         // entry of a `Runtime` borrowed while `State` is set. `State` is set
         // here: it was read above and only the outer `run_checked` call, which
         // is still waiting for this call, clears it. For the same reason
-        // `poll`, from `State::poll`, addresses a live `AtomicBool`.
+        // `poll`, the address of `State::poll`, is a live poll cell.
         let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0], poll) };
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
@@ -432,6 +449,10 @@ fn fail(error: Error) {
             && let Some(state) = state.as_mut()
         {
             state.error.get_or_insert(error);
+            // Every later poll of this run takes its slow path and leaves.
+            state
+                .poll
+                .store((&SET as *const AtomicBool).cast_mut(), Ordering::Release);
         }
     });
 }
@@ -448,7 +469,11 @@ fn poll() -> Result<(), Error> {
         if state.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        match state.participant.as_mut() {
+        match state
+            .participant
+            .as_mut()
+            .and_then(|guest| guest.0.as_mut())
+        {
             Some(participant) => participant.safepoint(),
             None => Ok(()),
         }

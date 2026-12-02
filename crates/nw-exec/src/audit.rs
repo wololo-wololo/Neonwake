@@ -114,17 +114,24 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// made only of the encodings `translate` accepts and the poll sequences it
 /// inserts. Patch every `imports` slot with the address of an `Entry`-ABI
 /// function, every `tls` slot with the address of `nw_exec_tls_load` and every
-/// `polls` slot with the address of `nw_exec_poll`. Then the bytes, entered at
-/// their first byte with the `Entry` ABI (six u64 SysV register arguments and a
-/// seventh, stack, argument that is the address of an `AtomicBool` live for
-/// the call), access only registers, a fixed-size stack frame below the entry
-/// RSP, the seventh argument's stack slot and one byte at that address (read
-/// only), call only those patched targets, and return with RSP restored. Every
-/// backward branch targets an earlier instruction start of the same function at
-/// the same stack depth and is preceded by a poll: when the flag byte is
-/// nonzero it calls `nw_exec_poll`, and a nonzero result in R11 returns from
-/// the function at once with RSP restored, so no further guest instruction of
-/// that frame runs.
+/// `polls` slot with the address of `nw_exec_poll`. Enter the bytes at their
+/// first byte with the `Entry` ABI: six u64 SysV register arguments and a
+/// seventh, stack, argument (at entry RSP + 8) that is the address of a poll
+/// cell, an aligned pointer-sized word holding the address of an `AtomicBool`,
+/// both live for the call. Then the bytes access only registers, a fixed-size
+/// stack frame below the entry RSP, the seventh argument's slot, the cell and
+/// the byte it points to (both read only), call only those patched targets,
+/// and return with RSP restored.
+///
+/// Polls. Every backward branch targets an earlier instruction start of the
+/// same function at the same stack depth and is preceded by a poll, and every
+/// import call is followed by one. A poll reads the flag byte through the cell;
+/// when it is nonzero it calls `nw_exec_poll`, and a nonzero result in R11
+/// returns from the function at once with RSP restored (`xor eax, eax; ret`),
+/// so no further guest instruction of that frame runs. A back-edge poll
+/// preserves every guest register and the flags except R11; an import poll
+/// may also change RCX and the flags, which a SysV call clobbers anyway.
+/// R11 is never a guest-visible register: no admitted encoding reads it.
 pub(crate) struct Translation {
     pub bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
@@ -135,22 +142,47 @@ pub(crate) struct Translation {
     pub polls: Vec<usize>,
 }
 
-/// The most bytes one guest instruction translates to (a poll and its branch
-/// take 65); the per-function cap check keeps this margin.
+/// The most bytes one guest instruction translates to (a depth-8 back-edge
+/// takes 75); the per-function cap check keeps this margin.
 const MAX_EXPANSION: usize = 128;
-/// Physical stack bytes between a poll's RSP and the entry RSP, before the
-/// guest's own adjustment: saved flags and R11 (16) and the red zone (128).
-const POLL_FRAME: usize = 16 + 128;
+/// Stack bytes between the physical RSP at guest stack depth zero and the
+/// entry RSP: the relocated red zone. The poll cell's address is at
+/// entry RSP + 8.
+const RED_ZONE: usize = 128;
+/// `starts` packs `translated offset << 1 | (depth == 8)` into a `u16`, with
+/// `NOT_START` for bytes that do not begin an instruction.
+const NOT_START: u16 = u16::MAX;
+const _: () = assert!((MAX_FUNCTION_BYTES * 8 - MAX_EXPANSION) * 2 + 1 < NOT_START as usize);
+
+/// The slow path shared by every poll: `mov r11, nw_exec_poll; call r11`
+/// (with RSP lowered by 8 around the call if `align`), then `test r11, r11;
+/// jz continue; lea rsp, [rsp+exit]; xor eax, eax; ret`. `exit` is the
+/// distance from RSP at the TEST to the entry RSP.
+fn slow_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>, align: bool, exit: usize) {
+    if align {
+        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 0xf8]);
+    }
+    out.extend_from_slice(&[0x49, 0xbb]);
+    polls.push(out.len());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&[0x41, 0xff, 0xd3]);
+    if align {
+        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 8]);
+    }
+    out.extend_from_slice(&[0x4d, 0x85, 0xdb, 0x74, 11, 0x48, 0x8d, 0xa4, 0x24]);
+    out.extend_from_slice(&(exit as i32).to_le_bytes());
+    out.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+}
 
 /// Emits a safepoint poll, then the guest's backward conditional branch
 /// `condition` from the instruction at `at` (`length` bytes) to `target`.
-/// `starts[i]` is `(translated offset, stack depth)` for each earlier guest
-/// instruction start `i`, so the lookup is O(1).
+/// `starts` packs each earlier guest instruction start's translated offset
+/// and stack depth (see `NOT_START`), so the lookup is O(1).
 #[allow(clippy::too_many_arguments)]
 fn back_edge(
     out: &mut Vec<u8>,
     polls: &mut Vec<usize>,
-    starts: &[Option<(usize, usize)>],
+    starts: &[u16],
     at: usize,
     length: usize,
     displacement: i64,
@@ -162,38 +194,49 @@ fn back_edge(
     if target < 0 || target >= at as i64 {
         return Err(Error::UnsupportedInstruction);
     }
-    let (to, depth) = starts[target as usize].ok_or(Error::Range)?;
-    if depth != stack {
+    let start = starts[target as usize];
+    if start == NOT_START {
+        return Err(Error::Range);
+    }
+    if usize::from(start & 1) * 8 != stack {
         return Err(Error::Stack);
     }
-    let frame = (POLL_FRAME + stack) as i32;
-    // Fast path: pushfq; push r11; mov r11, [rsp+frame+8] (the seventh entry
-    // argument); cmp byte [r11], 0; je resume.
-    out.extend_from_slice(&[0x9c, 0x41, 0x53, 0x4c, 0x8b, 0x9c, 0x24]);
-    out.extend_from_slice(&(frame + 8).to_le_bytes());
-    out.extend_from_slice(&[0x41, 0x80, 0x3b, 0, 0x74, 0]);
+    let to = usize::from(start >> 1);
+    // Physical RSP here is entry RSP - RED_ZONE - stack; entry RSP is 8 mod 16.
+    let cell = (RED_ZONE + stack + 8) as i32;
+    // Fast path, flag-free: mov r11, rcx; mov rcx, [rsp+cell]; mov rcx, [rcx];
+    // movzx ecx, byte [rcx]; jrcxz fast.
+    out.extend_from_slice(&[0x49, 0x89, 0xcb, 0x48, 0x8b, 0x8c, 0x24]);
+    out.extend_from_slice(&cell.to_le_bytes());
+    out.extend_from_slice(&[0x48, 0x8b, 0x09, 0x0f, 0xb6, 0x09, 0xe3, 0]);
     let skip = out.len() - 1;
-    // Slow path: call the helper on a 16-byte aligned stack, as for TLS.
-    if stack == 0 {
-        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 0xf8]);
-    }
-    out.extend_from_slice(&[0x49, 0xbb]);
-    polls.push(out.len());
-    out.extend_from_slice(&[0; 8]);
-    out.extend_from_slice(&[0x41, 0xff, 0xd3]);
-    if stack == 0 {
-        out.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 8]);
-    }
-    // test r11, r11; jz resume; else lea rsp, [rsp+frame]; xor eax, eax; ret.
-    out.extend_from_slice(&[0x4d, 0x85, 0xdb, 0x74, 11, 0x48, 0x8d, 0xa4, 0x24]);
-    out.extend_from_slice(&frame.to_le_bytes());
-    out.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+    // Slow path: mov rcx, r11; pushfq. RSP is now entry - 136 - stack, which
+    // is 0 mod 16 at depth 0 and needs 8 more at depth 8 for the call.
+    out.extend_from_slice(&[0x4c, 0x89, 0xd9, 0x9c]);
+    slow_poll(out, polls, stack == 8, RED_ZONE + stack + 8);
+    // continue: popfq; mov r11, rcx. fast: mov rcx, r11; jcc rel32 target.
+    out.extend_from_slice(&[0x9d, 0x49, 0x89, 0xcb]);
     out[skip] = (out.len() - skip - 1) as u8;
-    // resume: pop r11; popfq; jcc rel32 to the target's translated start.
-    out.extend_from_slice(&[0x41, 0x5b, 0x9d, 0x0f, 0x80 | condition]);
+    out.extend_from_slice(&[0x4c, 0x89, 0xd9, 0x0f, 0x80 | condition]);
     let displacement = to as i64 - (out.len() + 4) as i64;
     out.extend_from_slice(&(displacement as i32).to_le_bytes());
     Ok(())
+}
+
+/// Emits the poll that follows an import call (always at guest stack depth 8,
+/// so RSP is entry - 136, 0 mod 16). RCX, R11 and the flags are dead after a
+/// SysV call; RAX (the result) is preserved by `nw_exec_poll`. A sticky error
+/// raised by the import re-points the poll cell at a set flag, so the frame
+/// leaves here instead of running more guest code.
+fn import_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>) {
+    let cell = (RED_ZONE + 8 + 8) as i32;
+    // mov r11, [rsp+cell]; mov r11, [r11]; cmp byte [r11], 0; je continue.
+    out.extend_from_slice(&[0x4c, 0x8b, 0x9c, 0x24]);
+    out.extend_from_slice(&cell.to_le_bytes());
+    out.extend_from_slice(&[0x4d, 0x8b, 0x1b, 0x41, 0x80, 0x3b, 0, 0x74, 0]);
+    let skip = out.len() - 1;
+    slow_poll(out, polls, false, RED_ZONE + 8);
+    out[skip] = (out.len() - skip - 1) as u8;
 }
 
 fn translate(
@@ -208,13 +251,15 @@ fn translate(
     let mut imports = Vec::new();
     let mut tls = Vec::new();
     let mut polls = Vec::new();
-    // O(B) index of instruction starts for backward-branch targets.
-    let mut starts = vec![None; bytes.len()];
+    // O(B) index of instruction starts for backward-branch targets, two
+    // bytes per input byte.
+    let mut starts = vec![NOT_START; bytes.len()];
     while at < bytes.len() {
         if out.len() > MAX_FUNCTION_BYTES * 8 - MAX_EXPANSION {
             return Err(Error::Limit);
         }
-        starts[at] = Some((out.len(), stack));
+        // Fits: out.len() <= the cap minus MAX_EXPANSION (checked above).
+        starts[at] = (out.len() as u16) << 1 | u16::from(stack == 8);
         let tail = &bytes[at..];
         let length;
         match tail {
@@ -330,6 +375,7 @@ fn translate(
                 imports.push(out.len());
                 out.extend_from_slice(&[0; 8]);
                 out.extend_from_slice(&[0x41, 0xff, 0xd3]);
+                import_poll(&mut out, &mut polls);
                 at += 6;
                 continue;
             }
@@ -399,7 +445,8 @@ mod tests {
             let out = translate(&bytes, GuestVa(0x10000), |_| Ok(())).unwrap();
             // Prologue (8) and MOV (5): L starts at 13; DEC ends at 15.
             assert_eq!(&out.bytes[13..15], &[0xff, 0xcf]);
-            assert_eq!(out.polls, [15 + 22 + 2]);
+            // Fast path (19), then MOV RCX, R11 and PUSHFQ (4), then MOV R11, imm64.
+            assert_eq!(out.polls, [15 + 23 + 2]);
             let end = out.bytes.len() - 9; // before the epilogue
             assert_eq!(&out.bytes[end - 6..end - 4], &[0x0f, 0x85]);
             let rel = i32::from_le_bytes(out.bytes[end - 4..end].try_into().unwrap());

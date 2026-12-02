@@ -2,10 +2,11 @@
 //! Executable memory itself is owned by `nw_host::exec`.
 pub(crate) use nw_host::exec::Code;
 
-/// Six SysV register arguments, then the poll flag's address on the stack.
+/// Six SysV register arguments, then the poll cell's address on the stack.
 pub(crate) type Entry = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64, u64) -> u64;
 /// Calls the function at `address` with the six-u64 SysV signature, passing
-/// `poll` as the seventh (stack) argument that inserted polls read.
+/// `poll`, the address of a poll cell, as the seventh (stack) argument that
+/// inserted polls read.
 ///
 /// # Safety
 ///
@@ -13,7 +14,9 @@ pub(crate) type Entry = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64, 
 /// whose bytes are a patched translation as described on
 /// [`crate::audit::Translation`], that this `Code` is neither closed nor
 /// dropped before the call returns, and that `poll` is the address of an
-/// `AtomicBool` that stays live until the call returns.
+/// `AtomicPtr<AtomicBool>` (the poll cell) that, until the call returns,
+/// stays live, always points to a live `AtomicBool`, and is stored to only by
+/// the calling thread.
 pub(crate) unsafe fn invoke(address: usize, args: [u64; 6], poll: u64) -> u64 {
     // SAFETY: `transmute` needs equal sizes, which the compiler checks, and a
     // valid result: a function pointer must be non-null. By the precondition,
@@ -24,10 +27,13 @@ pub(crate) unsafe fn invoke(address: usize, args: [u64; 6], poll: u64) -> u64 {
     // precondition and `Code::new`'s invariant, `entry` is the first byte of
     // live read-execute memory holding a patched translation, which by the
     // `Translation` invariant has the `Entry` ABI, touches only its own stack
-    // frame and argument slot, only reads the `poll` byte (an `AtomicBool`
-    // live for the call, by the precondition; an aligned byte load is atomic
-    // on x86-64, so it races with no store) and calls only `nw_exec_service`,
-    // `nw_exec_tls_load` and `nw_exec_poll`.
+    // frame and argument slot, only reads the poll cell and the flag byte it
+    // points to, and calls only `nw_exec_service`, `nw_exec_tls_load` and
+    // `nw_exec_poll`. By the precondition both are live for the call. The
+    // cell is stored to only by this thread (in Rust code the translation
+    // calls), so its plain load cannot race; the flag may be stored to by
+    // other threads, but an aligned byte load is single-copy atomic on x86-64
+    // and acts as a relaxed atomic load, so it races with no store either.
     unsafe { entry(args[0], args[1], args[2], args[3], args[4], args[5], poll) }
 }
 
@@ -204,8 +210,8 @@ nw_exec_tls_load:
     ret
 
 // Slow path of an inserted poll. Preserves every register except R11, which
-// returns nw_exec_safepoint's result (nonzero: leave the guest frame). The
-// poll site saves R11 and the flags itself.
+// returns nw_exec_safepoint's result (nonzero: leave the guest frame), and
+// the flags. R11 is never guest-visible; back-edge polls save the flags.
 .global nw_exec_poll
 nw_exec_poll:
     nw_exec_save_volatile
