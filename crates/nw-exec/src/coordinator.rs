@@ -78,6 +78,11 @@ pub trait MemoryPort: Send {
     /// Guest access during a CPU epoch, or service access while lent.
     fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
     fn write(&mut self, epoch: u64, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
+    /// Validates an access like `read`/`write` would, in the same phases,
+    /// without copying, so a service can check every output before writing
+    /// any. It proves mapping, range and permission; contention (Busy) is
+    /// only seen by the copy.
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
     /// Ends CPU ownership. Returns the sorted version of every backing the
     /// epoch could write. On failure the port keeps ownership (quarantine).
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
@@ -596,6 +601,15 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         }
         state.port.write(self.epoch, address, bytes)
     }
+    /// Validates an access without copying ([`MemoryPort::check`]). Check
+    /// every output first, then write, so a service writes all or nothing.
+    pub fn check(&self, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.check(self.epoch, address, len, write)
+    }
 }
 impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
     /// A service that unwinds leaves access lent: end the session.
@@ -840,6 +854,28 @@ impl ModelPort {
         Ok(held)
     }
 
+    /// The index of the frozen mapping that contains `address`. O(log M).
+    fn containing(space: &MappingSnapshot, address: GuestVa) -> Result<usize, Error> {
+        let entries = space.entries();
+        let index = entries
+            .partition_point(|e| e.mapping.range().start() <= address)
+            .checked_sub(1)
+            .ok_or(Error::Memory(MemoryError::OutOfBounds))?;
+        let range = entries[index].mapping.range();
+        if address.0 - range.start().0 >= range.len() {
+            return Err(Error::Memory(MemoryError::OutOfBounds));
+        }
+        Ok(index)
+    }
+
+    fn permits(info: &MappingInfo, write: bool) -> Result<(), Error> {
+        match info.protection {
+            Protection::ReadWrite => Ok(()),
+            Protection::Read if !write => Ok(()),
+            _ => Err(Error::Memory(MemoryError::Permission)),
+        }
+    }
+
     /// Resolves a guest access in a CPU epoch to a held lease and the address
     /// inside its mapping. O(log M + log B).
     fn locate(
@@ -850,28 +886,13 @@ impl ModelPort {
         write: bool,
     ) -> Result<(usize, GuestVa), Error> {
         let len = ByteRange::new(address, len as u64)?.len();
-        let entries = space.entries();
-        let index = entries.partition_point(|e| e.mapping.range().start() <= address);
-        let info = index
-            .checked_sub(1)
-            .map(|i| &entries[i])
-            .ok_or(Error::Memory(MemoryError::OutOfBounds))?;
+        let info = &space.entries()[Self::containing(space, address)?];
         let range = info.mapping.range();
         let within = address.0 - range.start().0;
-        if within >= range.len() {
-            return Err(Error::Memory(MemoryError::OutOfBounds));
-        }
         if len > range.len() - within {
             return Err(Error::UnsupportedProfile); // cross-mapping access
         }
-        let allowed = match info.protection {
-            Protection::None => false,
-            Protection::Read => !write,
-            Protection::ReadWrite => true,
-        };
-        if !allowed {
-            return Err(Error::Memory(MemoryError::Permission));
-        }
+        Self::permits(info, write)?;
         let offset = info.offset as u64 + within;
         let h = held
             .binary_search_by_key(&info.backing, |h| h.backing)
@@ -884,15 +905,42 @@ impl ModelPort {
         Ok((h, GuestVa(window.start().0 + (offset - base))))
     }
 
-    fn access(
-        &mut self,
+    /// Checks a service copy against the frozen space as ordinary checked
+    /// copies do: every byte mapped, contiguous across mappings and
+    /// permitted. O(log M + k) for k mappings crossed.
+    fn span(
+        space: &MappingSnapshot,
+        address: GuestVa,
+        len: usize,
+        write: bool,
+    ) -> Result<(), Error> {
+        let end = address.0 + ByteRange::new(address, len as u64)?.len();
+        let entries = space.entries();
+        let mut cursor = address.0;
+        for info in &entries[Self::containing(space, address)?..] {
+            let range = info.mapping.range();
+            if range.start().0 > cursor {
+                break; // a hole
+            }
+            Self::permits(info, write)?;
+            cursor = range.start().0 + range.len();
+            if cursor >= end {
+                return Ok(());
+            }
+        }
+        Err(Error::Memory(MemoryError::OutOfBounds))
+    }
+
+    /// Validates an access in the current phase: in a CPU epoch, the held
+    /// lease index and address to use; while lent, `None` (ordinary copies).
+    fn resolve(
+        &self,
         epoch: u64,
         address: GuestVa,
         len: usize,
         write: bool,
-        copy: impl FnOnce(&Memory, Option<(&mut CpuLease, GuestVa)>) -> Result<(), MemoryError>,
-    ) -> Result<(), Error> {
-        match &mut self.state {
+    ) -> Result<Option<(usize, GuestVa)>, Error> {
+        match &self.state {
             PortState::Active {
                 space,
                 epoch: current,
@@ -901,22 +949,37 @@ impl ModelPort {
                 if *current != epoch {
                     return Err(Error::StaleCapability);
                 }
-                let (h, at) = Self::locate(space, held, address, len, write)?;
-                Ok(copy(&self.memory, Some((&mut held[h].lease, at)))?)
+                Self::locate(space, held, address, len, write).map(Some)
             }
             PortState::Sealed {
+                space,
                 epoch: current,
                 lent: true,
-                ..
             } => {
                 if *current != epoch {
                     return Err(Error::StaleCapability);
                 }
-                Ok(copy(&self.memory, None)?)
+                Self::span(space, address, len, write).map(|()| None)
             }
             PortState::Closed => Err(Error::Closed),
             _ => Err(Error::OutOfOrder),
         }
+    }
+
+    fn access(
+        &mut self,
+        epoch: u64,
+        address: GuestVa,
+        len: usize,
+        write: bool,
+        copy: impl FnOnce(&Memory, Option<(&mut CpuLease, GuestVa)>) -> Result<(), MemoryError>,
+    ) -> Result<(), Error> {
+        let target = self.resolve(epoch, address, len, write)?;
+        let lease = match (&mut self.state, target) {
+            (PortState::Active { held, .. }, Some((h, at))) => Some((&mut held[h].lease, at)),
+            _ => None,
+        };
+        Ok(copy(&self.memory, lease)?)
     }
 }
 
@@ -983,6 +1046,9 @@ impl MemoryPort for ModelPort {
                 None => memory.write_exact(address, bytes),
             },
         )
+    }
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        self.resolve(epoch, address, len, write).map(|_| ())
     }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         let result = match &self.state {
@@ -1292,5 +1358,98 @@ mod tests {
         let next = port.resume_cpu_epoch(epoch).unwrap();
         assert_ne!(next, epoch);
         assert_eq!(port.resume_cpu_epoch(epoch), Err(Error::OutOfOrder));
+    }
+
+    #[test]
+    fn check_matches_the_copy_rules_of_each_phase_without_copying() {
+        let memory = Memory::with_backend(1 << 16, Backend::Model);
+        let backing = memory.allocate(8192).unwrap();
+        let map = |start, offset, protection| {
+            let range = ByteRange::new(GuestVa(start), 4096).unwrap();
+            memory.map(range, backing, offset, protection).unwrap();
+        };
+        map(0x1000, 0, Protection::ReadWrite);
+        map(0x2000, 4096, Protection::ReadWrite); // adjacent, window not leased
+        map(0x3000, 0, Protection::Read);
+        map(0x5000, 0, Protection::ReadWrite); // after a hole
+        let mut port = ModelPort::new(memory.clone());
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        assert_eq!(
+            port.check(0, GuestVa(0x1000), 8, false),
+            Err(Error::OutOfOrder)
+        );
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        let check =
+            |port: &ModelPort, epoch, at, len, write| port.check(epoch, GuestVa(at), len, write);
+        // Epoch: the same answers as `locate`, for reads and writes.
+        assert_eq!(check(&port, epoch, 0x1ff8, 8, true), Ok(()));
+        assert_eq!(
+            check(&port, epoch + 1, 0x1000, 8, true),
+            Err(Error::StaleCapability)
+        );
+        assert_eq!(
+            check(&port, epoch, 0x1ffc, 8, false),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(
+            check(&port, epoch, 0x2000, 8, false),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(check(&port, epoch, 0x3000, 8, false), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x3000, 8, true),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        assert_eq!(
+            check(&port, epoch, 0x4000, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            check(&port, epoch, 0x1000, 0, false),
+            Err(Error::Memory(MemoryError::EmptyRange))
+        );
+        port.seal_cpu_epoch(&quiesced(epoch)).unwrap();
+        port.lend_service_access(epoch).unwrap();
+        // Lent: ordinary checked copies may cross adjacent mappings.
+        assert_eq!(check(&port, epoch, 0x1ffc, 8, true), Ok(()));
+        assert_eq!(check(&port, epoch, 0x1000, 0x2000, true), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x2ffc, 8, true),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        assert_eq!(check(&port, epoch, 0x2ffc, 8, false), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x3ffc, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds)) // runs into the hole
+        );
+        assert_eq!(
+            check(&port, epoch, 0x5ffc, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds)) // past the last mapping
+        );
+        assert_eq!(
+            check(&port, epoch + 1, 0x1000, 8, false),
+            Err(Error::StaleCapability)
+        );
+        // The copy agrees with every check above, and the check copied nothing.
+        let mut out = [0; 8];
+        assert_eq!(
+            port.read(epoch, GuestVa(0x3ffc), &mut out),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            port.write(epoch, GuestVa(0x2ffc), &[1; 8]),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        port.read(epoch, GuestVa(0x1ffc), &mut out).unwrap();
+        assert_eq!(out, [0; 8]);
+        port.release_service_access(epoch).unwrap();
+        assert_eq!(
+            check(&port, epoch, 0x1000, 8, false),
+            Err(Error::OutOfOrder)
+        );
+        port.close(epoch).unwrap();
+        assert_eq!(check(&port, epoch, 0x1000, 8, false), Err(Error::Closed));
     }
 }

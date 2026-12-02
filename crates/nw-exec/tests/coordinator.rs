@@ -554,6 +554,9 @@ impl MemoryPort for PanickingPort {
     fn write(&mut self, _: u64, _: GuestVa, _: &[u8]) -> Result<(), Error> {
         panic!("provider bug")
     }
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        self.0.check(epoch, address, len, write)
+    }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         self.0.seal_cpu_epoch(quiesced)
     }
