@@ -278,8 +278,9 @@ flag for `Runtime::run_participant`.
    `Participant::safepoint`, which acknowledges and parks until `resume`, or
    returns `Cancelled` or `Closed`. Then `popfq` and the branch.
 3. Import poll: after the call returns, `mov r11, [rsp+144]; mov r11, [r11];
-   cmp byte [r11], 0` and the same slow path without the flag save (RCX,
-   R11 and the flags are dead after a SysV call; RAX, the result, is kept).
+   cmp byte [r11], 0` and the same slow path without the flag save. It
+   changes only R11 and the flags, both dead after a SysV call; RAX, the
+   result, is kept.
    Imports are therefore also safepoints.
 4. Any sticky error (a stop error from a poll, a failed or panicking import,
    a TLS helper failure) is recorded once and re-points the run's poll cell
@@ -289,7 +290,10 @@ flag for `Runtime::run_participant`.
    of that frame runs after the poll, a callback's caller leaves at the poll
    after its import, and nothing unwinds through guest frames. A TLS helper
    failure is the one sticky error that is not followed by a poll at once:
-   that frame continues straight-line to its next poll or return.
+   that frame continues straight-line to its next import, poll or return,
+   with no service effects: once a run has a sticky error every service
+   (import, callback or TLS load) returns that error before doing anything,
+   and the poll after the import leaves the frame.
 
 The participant is the guest thread: `run_participant` takes it by value and
 it exits on every path, including a run that fails before entering guest
@@ -308,9 +312,14 @@ stack depth 0 (75 at depth 8, which aligns the stack around the call) and an
 import call to 59 bytes (13 before polls), within the existing 32 KiB
 per-function translation cap (the cap check keeps a 128-byte margin).
 
-Benchmark (`cargo test -p nw-exec --release --test process -- --ignored
---nocapture poll_benchmark`; AMD Ryzen 7 9800X3D, Windows 11, release, best of
-five runs, two runs of the benchmark agreed within 0.01 ns). Each figure runs a
+Benchmark: a polled loop costs about 2x the same loop without a poll (0.40
+against 0.20 ns/iter), against about 18x for the first version, which saved
+the flags with `PUSHFQ`/`POPFQ` at every back-edge (3.6 ns/iter, review
+measurement). Measured with `cargo test -p nw-exec --release --test process --
+--ignored --nocapture poll_benchmark` on an AMD Ryzen 7 9800X3D, Windows 11,
+release, best of five runs, with no other build or test running (two runs
+agreed within 0.01 ns). Results vary with load: a run on a loaded machine
+measured 1.6x to 3x (review measurement). Each figure runs a
 loop of n iterations (`dec rdi; jnz`) k times inside one call, n * k = 10^8,
 so worker setup is negligible; the translated loop's back-edges (inner and
 outer) are polled with the flag clear, the baseline is the same nested loop in
@@ -322,8 +331,7 @@ inline asm with no poll:
 | 1,000,000 (100) | 0.20 ns/iter | 0.40 ns/iter |
 | 100,000,000 (1) | 0.20 ns/iter | 0.40 ns/iter |
 
-The first version saved the flags with `PUSHFQ`/`POPFQ` on every back-edge
-and cost about 3.6 ns/iter on the same loop (review measurement). Reading the
+Reading the
 flag through the poll cell, rather than directly, measured no difference
 (0.392 against 0.392 ns/iter at 10^6 in a standalone harness). A loop that
 also makes a translated TLS load costs about 251 to 257 ns/iter (n = 1,000 to
@@ -344,6 +352,7 @@ round runs every case below):
 | Cancel while running; close while parked | `Cancelled`; `Closed` |
 | An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
 | A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
+| A TLS load fails (its block is made inaccessible while the guest is held at a safepoint), then the guest imports a write | The write has no effect; the run returns the TLS error (`Permission`) |
 | A loop in a callback is parked, then cancelled | Both frames leave: `Cancelled`, the outer frame's second import never runs, exactly two slow polls |
 | Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 102/1,257/9,881 at depth 8) | `cargo test -p nw-exec --test audit` |
 
@@ -373,8 +382,9 @@ Known limits of this slice, to resolve in those slices:
   identity and a typed reply (value, block, spawn, callback).
 - Native polls: one participant serves one run (its callbacks included); a
   guest thread that makes several runs needs several participants for now.
-  A TLS helper failure leaves its frame at the next poll or return, not at
-  once. The benchmark covers one machine and one loop shape.
+  A TLS helper failure leaves its frame at the next import poll, back-edge
+  or return, not at once; services after it have no effect. The benchmark
+  covers one machine and one loop shape.
 - Every import stops all participants, O(P + B) per call. Services that touch
   no guest memory (clock reads) are a candidate fast path, only with a joint
   ownership decision and after correctness is shown.
