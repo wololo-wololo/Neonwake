@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! The immutable resource analysis of one program.
 
@@ -174,14 +174,16 @@ impl ShaderResourcePlan {
         wave_size: u32,
         options: PlanOptions,
     ) -> Result<ShaderResourcePlan, ResourcePlanError> {
-        let graph = ScalarValueGraph::build(
-            program,
-            user_data_base,
-            user_data_count,
-            fixed_function_vertex_loads,
-            wave_size,
-        )?;
-        Self::from_graph_with(graph, stage, hash, options)
+        crate::stack::with_large_stack(|| {
+            let graph = ScalarValueGraph::build(
+                program,
+                user_data_base,
+                user_data_count,
+                fixed_function_vertex_loads,
+                wave_size,
+            )?;
+            Self::from_graph_with(graph, stage, hash, options)
+        })
     }
 
     /// Plan an already built graph.

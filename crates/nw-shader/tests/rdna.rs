@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; extraction, API hardening and formatting.
-// See RPS5E_PROVENANCE.json and docs/RPS5E_REUSE.md for source and changes.
+// See docs/RPS5E_REUSE.md for source and changes.
 
 //! Encodings that exist only before RDNA are not decoded: VOP2 0x15, 0x17
 //! and 0x19 (v_lshr_b32, v_ashr_i32, v_lshl_b32) and 0x22-0x24 (v_bcnt,

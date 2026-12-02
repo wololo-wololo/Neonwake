@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
 // Modified for Neonwake on 2026-12-01; extraction, API hardening and formatting.
-// See RPS5E_PROVENANCE.json and docs/RPS5E_REUSE.md for source and changes.
+// See docs/RPS5E_REUSE.md for source and changes.
 
 //! Instruction decoder: encoding detection, opcode tables, instruction
 //! lengths and operand / control extraction.
@@ -448,12 +448,12 @@ fn decode_sopk(word: u32) -> Result<Opcode, InstructionError> {
     })
 }
 
-/// SDWA (0xF9), DPP16 (0xFA), DPP8 (0xE9/0xEA) or literal (0xFF) src0.
 /// SRC0 selects DPP8, SDWA or DPP, whose control dword follows.
 fn vop_modifier(src0: u32) -> bool {
     matches!(src0, 0xE9 | 0xEA | 0xF9 | 0xFA)
 }
 
+/// SDWA (0xF9), DPP16 (0xFA), DPP8 (0xE9/0xEA) or literal (0xFF) src0.
 fn vop_src0_extra(src0: u32) -> bool {
     vop_modifier(src0) || src0 == 0xFF
 }

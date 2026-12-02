@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions correspond to AnyPS5 and KytyPS5 (both GPL-2.0-only),
-// Copyright the AnyPS5 and KytyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Per-draw materialisation: resolve a plan against one draw's inputs into
 //! concrete descriptor words ([`ResourceSnapshot`]) and the module-affecting
@@ -872,7 +870,7 @@ fn diagnose_snapshot_failure(
 ) -> String {
     let clean = RuntimeValueEvaluator::new(plan, inputs.with_reader(inputs.read_clean_memory));
     let evaluator =
-        RuntimeValueEvaluator::with(plan, *inputs, &plan.clean_flat_slots, Some(&clean), None);
+        RuntimeValueEvaluator::with(plan, *inputs, &plan.clean_flat_slots, Some(&clean));
     for &source in &plan.materialization_sources {
         let Some(s) = plan.descriptor_sources.get(source as usize) else {
             return format!("descriptor source {source} is outside the source table");

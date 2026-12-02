@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Lane-level passes:
 //!
@@ -1150,19 +1150,58 @@ pub fn project_lane_masks(func: &mut Function) -> usize {
         .collect();
     let mut projected: HashMap<Value, Value> = HashMap::default();
     let mut replace: HashMap<Value, Value> = HashMap::default();
+    // Whether a value can be projected, if it doesn't depend on a ballot.
+    let mut known: HashMap<Value, bool> = HashMap::default();
     for v in candidates {
         let mask = func.args(v)[0];
         let mut visited = HashSet::default();
         let mut grounded = false;
-        if !can_project(func, mask, &projected, &mut visited, &mut grounded) || !grounded {
+        if !can_project(
+            func,
+            mask,
+            &projected,
+            &mut known,
+            &mut visited,
+            &mut grounded,
+        ) {
+            continue;
+        }
+        if !grounded {
+            known.extend(visited.into_iter().map(|v| (v, true)));
             continue;
         }
         let p = project(func, mask, &mut projected);
         replace.insert(v, p);
     }
+    place_projected(func, &projected);
     let n = replace.len();
     func.replace_uses(&replace);
     n
+}
+
+/// Put each projected value right after its original, and phis at the start
+/// of the block.
+fn place_projected(func: &mut Function, projected: &HashMap<Value, Value>) {
+    if projected.is_empty() {
+        return;
+    }
+    for b in func.order.clone() {
+        let old = std::mem::take(&mut func.block_mut(b).insts);
+        let (mut phis, mut insts) = (Vec::new(), Vec::with_capacity(old.len()));
+        for v in old {
+            insts.push(v);
+            if let Some(&p) = projected.get(&v) {
+                func.value_mut(p).block = Some(b);
+                if func.op(p) == Op::Phi {
+                    phis.push(p);
+                } else {
+                    insts.push(p);
+                }
+            }
+        }
+        phis.append(&mut insts);
+        func.block_mut(b).insts = phis;
+    }
 }
 
 fn ballot_predicate(func: &Function, v: Value) -> Option<Value> {
@@ -1178,9 +1217,13 @@ fn can_project(
     func: &Function,
     v: Value,
     projected: &HashMap<Value, Value>,
+    known: &mut HashMap<Value, bool>,
     visited: &mut HashSet<Value>,
     grounded: &mut bool,
 ) -> bool {
+    if let Some(&ok) = known.get(&v) {
+        return ok;
+    }
     if let Some(c) = func.as_const(v) {
         let ok = c == 0 || c == 0xFFFF_FFFF;
         *grounded |= ok;
@@ -1194,34 +1237,17 @@ fn can_project(
         return true;
     }
     let d = func.value(v);
-    if d.ty != Type::U32 || !matches!(d.op, Op::And | Op::Or | Op::Not | Op::Select | Op::Phi) {
-        return false;
-    }
     let first = if d.op == Op::Select { 1 } else { 0 };
-    let args = d.args.clone();
-    !args.is_empty()
-        && args[first..]
+    let ok = d.ty == Type::U32
+        && matches!(d.op, Op::And | Op::Or | Op::Not | Op::Select | Op::Phi)
+        && !d.args.is_empty()
+        && d.args[first..]
             .iter()
-            .all(|&a| can_project(func, a, projected, visited, grounded))
-}
-
-/// Insert `op` (bool) into the block of `after`, right after it (phis at
-/// the block start).
-fn insert_after(func: &mut Function, after: Value, op: Op, args: Vec<Value>) -> Value {
-    let block = func.value(after).block.expect("placed value");
-    let v = func.new_value(op, Type::BOOL, args);
-    func.value_mut(v).block = Some(block);
-    let insts = &mut func.block_mut(block).insts;
-    let at = if op == Op::Phi {
-        0
-    } else {
-        insts
-            .iter()
-            .position(|&x| x == after)
-            .map_or(insts.len(), |i| i + 1)
-    };
-    insts.insert(at, v);
-    v
+            .all(|&a| can_project(func, a, projected, known, visited, grounded));
+    if !ok {
+        known.insert(v, false);
+    }
+    ok
 }
 
 fn project(func: &mut Function, v: Value, projected: &mut HashMap<Value, Value>) -> Value {
@@ -1237,10 +1263,8 @@ fn project(func: &mut Function, v: Value, projected: &mut HashMap<Value, Value>)
     let d = func.value(v).clone();
     let f = func.const_bool(false);
     let result = match d.op {
-        Op::Phi => insert_after(func, v, Op::Phi, vec![f; d.args.len()]),
-        Op::Select => insert_after(func, v, Op::Select, vec![d.args[0], f, f]),
-        Op::Not => insert_after(func, v, Op::Not, vec![f]),
-        op => insert_after(func, v, op, vec![f, f]),
+        Op::Select => func.new_value(d.op, Type::BOOL, vec![d.args[0], f, f]),
+        op => func.new_value(op, Type::BOOL, vec![f; d.args.len()]),
     };
     projected.insert(v, result);
     let first = if d.op == Op::Select { 1 } else { 0 };

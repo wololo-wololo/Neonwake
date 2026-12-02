@@ -109,44 +109,46 @@ count values with a non-NOP opcode and truncation at each corresponding length.
 
 ## Earlier sources
 
-RPS5E is the direct source, but some of its code corresponds to older public
-projects that it doesn't credit. Its public history starts on 26 October 2026
-with one large commit, so it doesn't show how the code was first written.
-An AI-assisted review compared the imported files with public snapshots of
-[AnyPS5](https://github.com/boykopovar/AnyPS5) and
-[KytyPS5](https://github.com/KytyPS5/KytyPS5), mostly by automated text
-comparison. About ten short sections were read side by side.
+RPS5E is the direct source. It doesn't credit earlier projects, but parts of its
+code and tests closely match [AnyPS5](https://github.com/boykopovar/AnyPS5) and
+[KytyPS5](https://github.com/KytyPS5/KytyPS5), both GPL-2.0-only. Matches are spread
+across control flow, translation, optimization, CPU interpretation and resource
+code. Some imported tests cite AnyPS5 commits. The [README](../README.md#license-and-credits)
+credits both projects. KytyPS5 is based on Kyty (MIT), whose notice is in
+[`LICENSES/Kyty-MIT.txt`](../LICENSES/Kyty-MIT.txt).
 
-| Finding | Evidence |
-| --- | --- |
-| Some control-flow, float and resource code and tests correspond to AnyPS5 (GPL-2.0-only) | Three imported tests cite AnyPS5 commits. Test data, limits and the sine/cosine series also match |
-| Parts of resource tracking, materialization and the provenance tests correspond to KytyPS5 (GPL-2.0-only) | Specific error text, function names, test values and sequences of checks match, and many aren't in AnyPS5 |
-| Some of AnyPS5's early shader code appears related to KytyPS5 | Many names and some error text match. How closely they are related is not established |
-| **The earlier source of most files is unknown** | No specific match was found. That doesn't show the code is original |
+Credits are given for each project, not for each file or function. Most of the code
+wasn't compared in full, so **other earlier sources may be unknown**. At the pinned
+revision, RPS5E's instructions say not to name other emulator projects in tracked
+files. They list reference projects and firmware dumps, hardware tests, and
+decrypted modules from game dumps as research sources, and say not to copy Sony
+code. Missing credits therefore don't show that code is original. We found no
+evidence that the imported files contain firmware, game or Sony code, but this
+review can't rule it out. It is not legal advice.
 
-Files with a high or medium confidence match have a notice at the top.
-[`RPS5E_PROVENANCE.json`](../RPS5E_PROVENANCE.json) lists every file, the matching
-parts and how confident we are. KytyPS5 is based on Kyty (MIT), whose notice is in
-[`LICENSES/Kyty-MIT.txt`](../LICENSES/Kyty-MIT.txt). No incompatible license was
-found among these projects, but code from an unknown source can't be cleared
-this way. These are technical findings, not legal advice.
+**Decision (1 December 2026, @Joaovitor404silva):** keep the imported code under
+RPS5E's GPL-2.0-only license, credit the projects in the README, and say what is
+unknown. If someone later shows that some of it can't be used, remove or replace
+that code. This covers only this import. Review the sources before importing
+more RPS5E code.
 
-Code that isn't needed, and test data from unknown sources, was removed where
-practical. This includes the private NOP-code table, the hasher, unused modules and
-passes, two test files and three test graphs. **The removed MODE-register tests
-covered code that is still used, so they need to be rewritten from public
-documentation.** Test data with no known source remains in other tests.
-Other RPS5E files contain more AnyPS5 commit IDs, so check the sources before
-importing anything else.
+Some code and test data was removed: the private NOP-code table, the console
+metadata, the hasher, unused modules and passes, three test files (one for a removed
+pass) and three test graphs. One of those graphs and the MODE-register tests
+correspond to AnyPS5 tests. **The compiler still uses MODE registers, so new tests
+need to be written from public documentation.** Some remaining test data has no
+known source. Hardware measurements mentioned in comments are unconfirmed, and we
+don't know who made them.
 
 ## License and modification record
 
-Both projects declare GPL-2.0-only. Adapted files preserve the original
+Neonwake and RPS5E both declare GPL-2.0-only. Adapted files preserve the original
 `Copyright (C) 2026 Vladislav Tislenko aka keklick1337` and SPDX notice, with a
 dated Neonwake modification notice. The original license is retained as
 [`LICENSES/RPS5E-GPL-2.0-only.txt`](../LICENSES/RPS5E-GPL-2.0-only.txt).
-[`RPS5E_PROVENANCE.json`](../RPS5E_PROVENANCE.json) records the exact source SHA,
-source paths and SHA-256 hashes, destination paths and selected tests.
+The exact source revision is at the top of this page. Most imported files keep
+their upstream names, from `crates/ps5shader` in `nw-shader`. `nw-gpu/src/pm4.rs`
+comes from `crates/ps5hle/src/agc/pm4/mod.rs`.
 
 Changes to imported files include runtime-free PM4 definitions, checked public
 boundaries, crate-private instruction construction, checked program extents and
@@ -154,8 +156,8 @@ PC arithmetic, compilation budgets across jump-table extension, Rust 2024/lint
 adaptation and formatting. Review fixes also limit nesting and IR size, make
 compile time scale with program size in the tested cases, reject SDWA and DPP
 on literal opcodes, and remove environment settings that could change results.
-Source notices and original-file hashes (LF line endings) are recorded for the
-75 imported files that remain. The other 11 were removed. New adapter, CLI and
+The 75 imported or adapted files that remain keep RPS5E's notices. Keep them when
+changing those files. The other 12 were removed. New adapter, CLI and
 boundary tests are Neonwake code. The interpreter retains its synthetic sparse
 memory for test fixtures; it is not a second guest memory service.
 

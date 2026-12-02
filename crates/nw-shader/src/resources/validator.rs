@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Which graph values the host can evaluate per draw.
 
@@ -19,12 +19,13 @@ pub struct RuntimeValueValidator<'g> {
     user_data_count: u32,
     table_read_count: usize,
     active_mask: Option<ValueId>,
-    visiting: HashSet<ValueId>,
+    /// Keyed by the active mask too, like `valid`.
+    visiting: HashSet<(Option<ValueId>, ValueId)>,
     /// Values already accepted: an accepted value never met a value being
     /// walked (that fails), so it is accepted wherever it is met again.
     /// Without it operands shared by many values are walked once per path
     /// to them, exponential in the depth of the sharing.
-    valid: HashSet<ValueId>,
+    valid: HashSet<(Option<ValueId>, ValueId)>,
     /// Set when a failure traces back to a phi that is not loop-invariant
     /// (e.g. a hash-table probe): the value genuinely has no single source,
     /// as opposed to an operation or memory shape that is not recognised.
@@ -33,28 +34,12 @@ pub struct RuntimeValueValidator<'g> {
 
 impl<'g> RuntimeValueValidator<'g> {
     pub fn new(graph: &'g ScalarValueGraph, table_read_count: usize) -> Self {
-        Self::with_mask(
-            graph,
-            graph.user_data_base,
-            graph.user_data_count,
-            table_read_count,
-            None,
-        )
-    }
-
-    fn with_mask(
-        graph: &'g ScalarValueGraph,
-        user_data_base: u32,
-        user_data_count: u32,
-        table_read_count: usize,
-        active_mask: Option<ValueId>,
-    ) -> Self {
         RuntimeValueValidator {
             graph,
-            user_data_base,
-            user_data_count,
+            user_data_base: graph.user_data_base,
+            user_data_count: graph.user_data_count,
             table_read_count,
-            active_mask,
+            active_mask: None,
             visiting: HashSet::new(),
             valid: HashSet::new(),
             control_dependent: false,
@@ -62,16 +47,17 @@ impl<'g> RuntimeValueValidator<'g> {
     }
 
     pub fn validate(&mut self, value: ValueId) -> bool {
-        if self.graph.is_constant(value) || self.valid.contains(&value) {
+        let key = (self.active_mask, value);
+        if self.graph.is_constant(value) || self.valid.contains(&key) {
             return true;
         }
-        if !self.visiting.insert(value) {
+        if !self.visiting.insert(key) {
             return false;
         }
         let result = self.validate_node(value);
-        self.visiting.remove(&value);
+        self.visiting.remove(&key);
         if result {
-            self.valid.insert(value);
+            self.valid.insert(key);
         }
         result
     }
@@ -104,17 +90,9 @@ impl<'g> RuntimeValueValidator<'g> {
                 if node.operands.len() != 2 {
                     return false;
                 }
-                let mut nested = RuntimeValueValidator::with_mask(
-                    graph,
-                    self.user_data_base,
-                    self.user_data_count,
-                    self.table_read_count,
-                    Some(node.operands[1]),
-                );
-                let ok = nested.validate(node.operands[0]);
-                if nested.control_dependent {
-                    self.control_dependent = true;
-                }
+                let outer = self.active_mask.replace(node.operands[1]);
+                let ok = self.validate(node.operands[0]);
+                self.active_mask = outer;
                 return ok;
             }
             ValueKind::ResourceTableWord => return node.payload < self.table_read_count as u64,

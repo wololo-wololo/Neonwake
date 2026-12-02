@@ -1,12 +1,13 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Program decoding: walking a code object to its last reachable
 //! instruction, S_SETPC_B64 handling and fused GS/HS shader halves.
 
 use crate::decode::{InstructionError, create_instruction, decode_opcode};
+use crate::hash::HashMap;
 use crate::ir::branch;
 use crate::ir_types::*;
 use crate::opcode::Opcode;
@@ -242,6 +243,8 @@ fn decode_segment_through(
     let mut last_word = 0u32;
     let mut furthest_forward_target = required_end.saturating_sub(4);
     let mut pc = 0u32;
+    // Each VGPR's last writer so far, by index in `instructions`.
+    let mut vgpr_writers: HashMap<u32, usize> = HashMap::default();
     while instructions.len() < MAX_INSTRUCTIONS && maximum_bytes.is_none_or(|m| pc < m) {
         if let Some(m) = maximum_bytes
             && m - pc < 4
@@ -295,7 +298,7 @@ fn decode_segment_through(
 
         let mut instruction = create_instruction(pc, encoding, opcode, words);
         if matches!(&instruction.control, Some(Control::GlobalMemory(c)) if c.uses_flat_address) {
-            instruction = resolve_flat_address_base(&instructions, instruction);
+            instruction = resolve_flat_address_base(&instructions, &vgpr_writers, instruction);
         }
         // S_CBRANCH_CDBG* only fire under an attached GPU debugger; their
         // targets are debugger stubs after S_ENDPGM and must not extend the
@@ -315,6 +318,11 @@ fn decode_segment_through(
         }
         let opcode = instruction.opcode;
         let call = crate::cfg::calls::is_call(&instruction) && opcode == Opcode::SSwappcB64;
+        for d in &instruction.destinations {
+            if d.kind == OperandKind::VectorRegister {
+                vgpr_writers.insert(d.value, instructions.len());
+            }
+        }
         instructions.push(instruction);
         if call
             && let Some(target) =
@@ -440,18 +448,13 @@ pub fn decode_fused_program(
 /// (`v_mov vN, sK; v_mov vN+1, sK+1`) gets that pair as its scalar base.
 fn resolve_flat_address_base(
     preceding: &[Instruction],
+    vgpr_writers: &HashMap<u32, usize>,
     mut instruction: Instruction,
 ) -> Instruction {
     let Some(Control::GlobalMemory(control)) = &instruction.control else {
         return instruction;
     };
-    let find = |reg: u32| {
-        preceding.iter().rev().find(|c| {
-            c.destinations
-                .iter()
-                .any(|d| d.kind == OperandKind::VectorRegister && d.value == reg)
-        })
-    };
+    let find = |reg: u32| vgpr_writers.get(&reg).map(|&i| &preceding[i]);
     let (Some(low), Some(high)) = (
         find(control.vector_address),
         find(control.vector_address + 1),

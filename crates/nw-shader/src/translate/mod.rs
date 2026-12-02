@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Instruction translation: decoded RDNA program + structured control flow
 //! → register-level IR → SSA.
@@ -492,8 +492,9 @@ pub struct CompileStats {
     pub phase_ns: [u64; PHASES.len()],
 }
 
-/// IR values translation may create. It's checked after each instruction, as
-/// one instruction can add hundreds and a block can hold the whole program.
+/// Most IR values before optimization. It's checked after each instruction, as
+/// one instruction can add hundreds and a block can hold the whole program, and
+/// before SSA construction adds each phi, where phi operands count too.
 pub const MAX_IR_VALUES: usize = 1 << 20;
 
 /// The innermost loop's branch targets.
@@ -623,7 +624,7 @@ fn compile_impl(
     };
     crate::ssa::verify::verify(&func, false).map_err(TranslateError::Verify)?;
     lap(3);
-    build_ssa(&mut func);
+    build_ssa(&mut func)?;
     lap(4);
     crate::ssa::verify::verify(&func, true).map_err(TranslateError::Verify)?;
     lap(3);
@@ -654,8 +655,17 @@ fn compile_impl(
 /// (an EXEC-masked write, a permlane/DPP read of an inactive lane) must
 /// observe that zero, and `undef` would let the optimizer replace the kept
 /// value by the newly computed one.
-pub fn build_ssa(func: &mut Function) {
-    crate::ssa::build::construct_ssa_with(func, &|f, r| f.constant(r.ty(), 0));
+pub fn build_ssa(func: &mut Function) -> Result<()> {
+    let zero = |f: &mut Function, r: Reg| f.constant(r.ty(), 0);
+    crate::ssa::build::construct_ssa_with(func, &zero, MAX_IR_VALUES)
+        .map_err(|_| ir_budget_exceeded(0))
+}
+
+fn ir_budget_exceeded(pc: u32) -> TranslateError {
+    TranslateError::Invalid {
+        pc,
+        reason: "compiler IR budget exceeded".into(),
+    }
 }
 
 /// Translate a structured program into register-level IR.
@@ -1044,10 +1054,7 @@ impl<'a> Translator<'a> {
             };
             self.translate(ins)?;
             if self.func.values.len() > MAX_IR_VALUES {
-                return Err(TranslateError::Invalid {
-                    pc: ins.pc,
-                    reason: "compiler IR budget exceeded".into(),
-                });
+                return Err(ir_budget_exceeded(ins.pc));
             }
         }
         Ok(())

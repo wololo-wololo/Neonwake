@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions may correspond to AnyPS5 (GPL-2.0-only),
-// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Scalar subroutine calls: S_CALL_B64 and S_SWAPPC_B64 with a link
 //! register, each paired with the S_SETPC_B64 that returns through the

@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Shader resource planning.
 //!
@@ -63,7 +63,6 @@ mod graph;
 mod info;
 mod materialize;
 mod memory;
-pub mod metadata;
 mod pixel_inputs;
 mod plan;
 mod replay;

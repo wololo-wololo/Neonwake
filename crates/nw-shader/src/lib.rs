@@ -1,3 +1,8 @@
+// RustPS5Emu (RPS5E)
+// Copyright (C) 2026 Vladislav Tislenko aka keklick1337
+// SPDX-License-Identifier: GPL-2.0-only
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
+
 //! RDNA decoding, control-flow analysis and translation to verified SSA.
 //!
 //! Adapted from RPS5E. The low-level compiler modules operate on trusted models;
@@ -19,6 +24,7 @@ pub mod opt;
 pub mod program;
 pub mod resources;
 pub mod ssa;
+mod stack;
 pub mod testing;
 pub mod translate;
 

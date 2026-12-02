@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions correspond to AnyPS5 (GPL-2.0-only),
-// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Basic-block control-flow graph of a decoded program.
 //!
@@ -112,6 +110,10 @@ pub struct Cfg {
     pub entry: usize,
 }
 
+/// Most blocks a graph may have, including the comparisons that jump tables
+/// expand to.
+pub const MAX_BLOCKS: usize = 8192;
+
 /// Why a graph could not be built or structured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CfgError {
@@ -119,6 +121,8 @@ pub enum CfgError {
     /// Selections and loops are nested deeper than
     /// [`super::structurize::MAX_NESTING`].
     TooDeep,
+    /// More than [`MAX_BLOCKS`] blocks.
+    TooManyBlocks,
     InvalidBranchTarget {
         pc: u32,
         target: i64,
@@ -150,6 +154,7 @@ impl fmt::Display for CfgError {
         match self {
             CfgError::EmptyProgram => write!(f, "empty program"),
             CfgError::TooDeep => write!(f, "control flow is nested too deeply"),
+            CfgError::TooManyBlocks => write!(f, "control flow has too many blocks"),
             CfgError::InvalidBranchTarget { pc, target } => {
                 write!(f, "branch at {pc:#x} targets invalid pc {target:#x}")
             }
@@ -632,6 +637,8 @@ impl Cfg {
             Table { sgpr: u8, targets: Vec<u32> },
         }
         let mut transfers: Vec<Transfer> = Vec::with_capacity(ins.len());
+        // Blocks that only hold a jump table comparison.
+        let mut comparisons = 0;
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         leaders.insert(ins[0].pc);
         for (k, i) in ins.iter().enumerate() {
@@ -701,6 +708,16 @@ impl Cfg {
                                 }
                             }
                         }
+                        // The last target is the default, so it needs no
+                        // comparison. Others need one each, even if repeated.
+                        let default = pcs.pop();
+                        let mut seen: BTreeSet<u32> = default.into_iter().collect();
+                        pcs.retain(|&pc| seen.insert(pc));
+                        pcs.extend(default);
+                        comparisons += pcs.len().saturating_sub(2);
+                        if comparisons > MAX_BLOCKS {
+                            return Err(CfgError::TooManyBlocks);
+                        }
                         Transfer::Table { sgpr, targets: pcs }
                     }
                     None => return Err(CfgError::UnsupportedSetpc { pc: i.pc }),
@@ -728,6 +745,9 @@ impl Cfg {
         // Blocks: one per leader; the leader at end_pc is the empty return
         // block reached by falling off the end or branching past it.
         let starts: Vec<u32> = leaders.into_iter().filter(|&l| l <= end_pc).collect();
+        if starts.len() + comparisons > MAX_BLOCKS {
+            return Err(CfgError::TooManyBlocks);
+        }
         let index_of_pc = |pc: u32| ins.partition_point(|i| i.pc < pc);
         let mut blocks: Vec<BasicBlock> = Vec::new();
         let mut block_of: HashMap<u32, usize> = HashMap::new();
@@ -784,7 +804,7 @@ impl Cfg {
                             Exit::Branch(block_of[&targets[0]])
                         } else {
                             let cond_for = |k: usize| {
-                                let off = ins.iter().find(|i| i.pc == targets[k]).map_or_else(
+                                let off = ins.get(index_of_pc(targets[k])).map_or_else(
                                     || {
                                         ins.last().map_or(0, |l| {
                                             l.program_offset() + l.size_bytes() as u64

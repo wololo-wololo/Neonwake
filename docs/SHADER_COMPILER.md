@@ -3,8 +3,8 @@
 `nw-shader` adapts RPS5E's pure shader library at
 `22e26be3326a3d06fe1f5dd937a0fa8fcf996196`. The
 [reuse review](RPS5E_REUSE.md) records the source inventory, alternatives and
-remaining subsystem candidates. [Provenance](../RPS5E_PROVENANCE.json) records
-original-file hashes, notices and [earlier sources](RPS5E_REUSE.md#earlier-sources). This implements part of NW-20 (#21).
+remaining subsystem candidates. It also covers
+[earlier sources](RPS5E_REUSE.md#earlier-sources). This implements part of NW-20 (#21).
 
 ## Pipeline and review entry points
 
@@ -67,13 +67,22 @@ compiler. `memory::compile` also has these limits:
 
 | Limit | Value | When it is checked |
 | --- | --- | --- |
-| Nested selections and loops | 96. A loop can use two levels | Loops are checked before lowering, and all nesting before translation. The structurizer runs on its own 256 MiB stack, and the rest works on a 1 MiB stack in tests |
-| IR values before optimization | 1,048,576 | After each translated instruction |
+| Nested selections and loops | 512. A loop can use two levels, and deep loops usually reach the IR limit first | Loops are checked before lowering, and all nesting before translation |
+| Control-flow blocks | 8,192, including the comparisons that jump tables expand to. Repeated targets in a table are only compared once | Before the blocks are built. Optional block copies also stop here |
+| IR values before optimization, plus the operands of SSA phis | 1,048,576 | After each translated instruction, and before SSA construction adds each phi. Constants for missing initial values can be added afterwards |
 | Plain masked-select walks | 16 steps per instruction, and at least 262,144 in each round | When this runs out, the remaining selects that need a plain walk are kept. This is always correct, but less optimized |
 
+`memory::compile`, `ShaderResourcePlan::extract` and `memory::materialize` run
+their recursive work on a separate thread with a 256 MiB stack, because long
+chains of values don't fit on an ordinary one. Tests use 1 MiB caller stacks and
+chains of 16,000 instructions. The other low-level functions recurse on their
+caller's stack, so use them only with trusted input.
+
 Tests check that time grows roughly in line with program size for long
-arithmetic and call sequences, and for rejecting deep loops and branches. This
-doesn't prove that every accepted program compiles in linear time.
+arithmetic, call, mask and FLAT sequences, nested branches and jump tables. This
+doesn't prove that every accepted program compiles in linear time. Nested loops
+grow faster because each one can add flags, and finding dominators can also take
+quadratic time. The limits above bound both.
 
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.

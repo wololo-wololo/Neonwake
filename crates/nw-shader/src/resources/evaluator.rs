@@ -1,16 +1,16 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Per-draw evaluation of graph values against the draw's user data, shader
 //! base and guest memory.
 
 use super::plan::ShaderResourcePlan;
 use super::value::{ValueId, ValueKind, evaluate_operation};
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::inline_constants;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Device addresses carry 48 bits; upper handle bits are ignored.
 pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -162,14 +162,17 @@ pub struct RuntimeValueEvaluator<'a> {
     inputs: ResourceRuntimeInputs<'a>,
     clean_flat_slots: &'a [u8],
     clean: Option<&'a RuntimeValueEvaluator<'a>>,
-    active_mask: Option<ValueId>,
-    cache: RefCell<HashMap<ValueId, u64>>,
-    visiting: RefCell<Vec<ValueId>>,
+    /// The active mask of the first-lane read being evaluated. It can change
+    /// a value's result, so it's part of the keys below. A fresh cache for
+    /// each read would take exponential time on nested reads.
+    active_mask: Cell<Option<ValueId>>,
+    cache: RefCell<HashMap<(Option<ValueId>, ValueId), u64>>,
+    visiting: RefCell<HashSet<(Option<ValueId>, ValueId)>>,
 }
 
 impl<'a> RuntimeValueEvaluator<'a> {
     pub fn new(plan: &'a ShaderResourcePlan, inputs: ResourceRuntimeInputs<'a>) -> Self {
-        Self::with(plan, inputs, &[], None, None)
+        Self::with(plan, inputs, &[], None)
     }
 
     /// An evaluator whose flattened slots marked in `clean_flat_slots` are
@@ -179,16 +182,15 @@ impl<'a> RuntimeValueEvaluator<'a> {
         inputs: ResourceRuntimeInputs<'a>,
         clean_flat_slots: &'a [u8],
         clean: Option<&'a RuntimeValueEvaluator<'a>>,
-        active_mask: Option<ValueId>,
     ) -> Self {
         RuntimeValueEvaluator {
             plan,
             inputs,
             clean_flat_slots,
             clean,
-            active_mask,
+            active_mask: Cell::new(None),
             cache: RefCell::new(HashMap::with_capacity_and_hasher(32, Default::default())),
-            visiting: RefCell::new(Vec::new()),
+            visiting: RefCell::new(HashSet::default()),
         }
     }
 
@@ -207,20 +209,20 @@ impl<'a> RuntimeValueEvaluator<'a> {
         if node.is_constant() {
             return Some(node.payload);
         }
-        if node.kind == ValueKind::Select && self.active_mask == Some(node.operands[0]) {
+        if node.kind == ValueKind::Select && self.active_mask.get() == Some(node.operands[0]) {
             return self.evaluate_wide(node.operands[1]);
         }
-        if let Some(&v) = self.cache.borrow().get(&value) {
+        let key = (self.active_mask.get(), value);
+        if let Some(&v) = self.cache.borrow().get(&key) {
             return Some(v);
         }
-        if self.visiting.borrow().contains(&value) {
+        if !self.visiting.borrow_mut().insert(key) {
             return None;
         }
-        self.visiting.borrow_mut().push(value);
         let result = self.evaluate_node(value);
-        self.visiting.borrow_mut().pop();
+        self.visiting.borrow_mut().remove(&key);
         let result = result?;
-        self.cache.borrow_mut().insert(value, result);
+        self.cache.borrow_mut().insert(key, result);
         Some(result)
     }
 
@@ -246,14 +248,10 @@ impl<'a> RuntimeValueEvaluator<'a> {
                 self.evaluate_wide(invariant)
             }
             ValueKind::FirstLane => {
-                let nested = RuntimeValueEvaluator::with(
-                    self.plan,
-                    self.inputs,
-                    self.clean_flat_slots,
-                    self.clean,
-                    Some(node.operands[1]),
-                );
-                nested.evaluate_wide(node.operands[0])
+                let outer = self.active_mask.replace(Some(node.operands[1]));
+                let result = self.evaluate_wide(node.operands[0]);
+                self.active_mask.set(outer);
+                result
             }
             ValueKind::ResourceTableWord => self.evaluate_table_reference(node.payload as usize),
             ValueKind::ScalarAddressWord | ValueKind::ScalarBufferWord => {
@@ -376,7 +374,10 @@ impl<'a> RuntimeValueEvaluator<'a> {
     /// it on the CPU before.
     fn evaluate_table_word(&self, value: ValueId) -> Option<Result<u32, u64>> {
         if let Some(probe) = self.inputs.gpu_written
-            && !self.cache.borrow().contains_key(&value)
+            && !self
+                .cache
+                .borrow()
+                .contains_key(&(self.active_mask.get(), value))
             && let Some(address) = self.raw_read_address(value)
             && probe(address)
         {
@@ -429,13 +430,8 @@ pub fn evaluate_sources(
     }
     let clean_inputs = inputs.with_reader(inputs.read_clean_memory);
     let clean_evaluator = RuntimeValueEvaluator::new(plan, clean_inputs);
-    let evaluator = RuntimeValueEvaluator::with(
-        plan,
-        *inputs,
-        clean_flat_slots,
-        Some(&clean_evaluator),
-        None,
-    );
+    let evaluator =
+        RuntimeValueEvaluator::with(plan, *inputs, clean_flat_slots, Some(&clean_evaluator));
     let active_sources = if evaluate_table && !plan.resource_branches.is_empty() {
         evaluate_active_sources(plan, inputs, &clean_evaluator)
     } else {

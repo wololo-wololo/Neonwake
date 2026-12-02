@@ -168,8 +168,10 @@ pub fn compile(
     if control_flow > MAX_CONTROL_FLOW_INSTRUCTIONS {
         return Err(Error::CompileBudget);
     }
-    let compiled =
-        translate::compile_checked(&program, options, Some(&source)).map_err(Error::Translate)?;
+    let compiled = crate::stack::with_large_stack(|| {
+        translate::compile_checked(&program, options, Some(&source))
+    })
+    .map_err(Error::Translate)?;
     Ok(CompiledShader {
         source,
         program,
@@ -194,6 +196,20 @@ pub fn materialize(
     if user_data.len() < plan.user_data_count() as usize || user_data.len() > 128 {
         return Err(Error::InvalidUserData);
     }
+    crate::stack::with_large_stack(|| materialize_checked(plan, user_data, snapshot))
+}
+
+fn materialize_checked(
+    plan: &resources::ShaderResourcePlan,
+    user_data: &[u32],
+    snapshot: &Snapshot,
+) -> Result<
+    (
+        resources::ResourceSnapshot,
+        resources::ResourceSpecialization,
+    ),
+    Error,
+> {
     let missing = std::cell::Cell::new(false);
     let read = |address| {
         let value = snapshot.read_u32(address);

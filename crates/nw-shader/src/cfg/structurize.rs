@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions correspond to AnyPS5 (GPL-2.0-only),
-// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Structurizer: turns a reducible [`Cfg`] into a region tree whose
 //! constructs map one-to-one onto SPIR-V structured control flow.
@@ -38,7 +36,7 @@
 //! continues the loop; a block ending the program returns.
 
 use super::dom::{self, NONE};
-use super::graph::{BasicBlock, BranchCond, Cfg, CfgError, Exit};
+use super::graph::{BasicBlock, BranchCond, Cfg, CfgError, Exit, MAX_BLOCKS};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
@@ -188,7 +186,7 @@ pub const CLONE_WORD_FLOOR: u32 = 256;
 /// are recursive on the caller's stack, so deeper trees are rejected. A loop in
 /// the program can take two levels. In debug builds with a 1 MiB stack, 198
 /// levels worked and 298 overflowed, so this is about half of what worked.
-pub const MAX_NESTING: usize = 96;
+pub const MAX_NESTING: usize = 512;
 
 /// Structurize `cfg`: a reducible graph becomes nested structured
 /// constructs, an irreducible one a dispatcher loop.
@@ -196,21 +194,13 @@ pub fn structurize(cfg: &Cfg) -> Result<Structured, CfgError> {
     if cfg.check_reducible().is_err() {
         return Ok(dispatcher(cfg));
     }
-    // Deep graphs recurse deeply; run on a thread with a large stack.
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(s, || {
-                let structured = structurize_impl(cfg)?;
-                // A rejected tree is dropped here, on this large stack.
-                if structured.tree.nesting() > MAX_NESTING {
-                    return Err(CfgError::TooDeep);
-                }
-                Ok(structured)
-            })
-            .expect("spawn structurizer thread")
-            .join()
-            .expect("structurizer panicked")
+    crate::stack::with_large_stack(|| {
+        let structured = structurize_impl(cfg)?;
+        // A rejected tree is dropped here, on this large stack.
+        if structured.tree.nesting() > MAX_NESTING {
+            return Err(CfgError::TooDeep);
+        }
+        Ok(structured)
     })
 }
 
@@ -223,7 +213,13 @@ fn structurize_impl(cfg: &Cfg) -> Result<Structured, CfgError> {
     if blocks == 0 {
         return Ok(plain);
     }
-    let mut with_clones = run(cloned)?;
+    // Cloning is optional, so ignore a result that is nested too deeply.
+    let Ok(mut with_clones) = run(cloned) else {
+        return Ok(plain);
+    };
+    if with_clones.tree.nesting() > MAX_NESTING {
+        return Ok(plain);
+    }
     with_clones.stats.cloned_blocks = blocks;
     with_clones.stats.cloned_words = words;
     if with_clones.stats.goto_variables < plain.stats.goto_variables {
@@ -334,8 +330,9 @@ fn clone_terminal_tails(cfg: &Cfg) -> (Cfg, u32, u32) {
     let mut budget = CLONE_WORD_FLOOR.max(total / 4);
     let (mut cloned_blocks, mut cloned_words) = (0, 0);
     let original = cfg.blocks.len();
+    // Kept up to date below, including for clones.
+    let mut preds = dom::predecessors(&cfg.successors());
     for m in 0..original {
-        let preds = dom::predecessors(&cfg.successors());
         if preds[m].len() < 2 || m == cfg.entry {
             continue;
         }
@@ -346,7 +343,9 @@ fn clone_terminal_tails(cfg: &Cfg) -> (Cfg, u32, u32) {
         loop {
             match cfg.blocks[at].exit {
                 Exit::Return => break,
-                Exit::Branch(t) if preds[t].len() == 1 && !chain.contains(&t) => {
+                // This can't loop: that would give a block in the chain
+                // another predecessor, and `m` already has two.
+                Exit::Branch(t) if preds[t].len() == 1 => {
                     chain.push(t);
                     at = t;
                 }
@@ -363,9 +362,10 @@ fn clone_terminal_tails(cfg: &Cfg) -> (Cfg, u32, u32) {
         if words > per_clone {
             continue;
         }
-        for &p in preds[m].iter().skip(1) {
-            if words > budget {
-                break;
+        for p in preds[m].split_off(1) {
+            if words > budget || cfg.blocks.len() + chain.len() > MAX_BLOCKS {
+                preds[m].push(p);
+                continue;
             }
             budget -= words;
             let base = cfg.blocks.len();
@@ -376,6 +376,7 @@ fn clone_terminal_tails(cfg: &Cfg) -> (Cfg, u32, u32) {
                     copy.exit = Exit::Branch(base + k + 1);
                 }
                 cfg.blocks.push(copy);
+                preds.push(vec![if k == 0 { p } else { base + k - 1 }]);
             }
             cfg.blocks[p].exit.retarget(m, base);
             cloned_blocks += chain.len() as u32;
@@ -458,35 +459,15 @@ impl<'a> Analysis<'a> {
             }
         }
         let mut merge: Vec<bool> = forward_in.iter().map(|&n| n >= 2).collect();
-        // Natural loop bodies: a header's dominator-tree children outside its
-        // body are loop exits; they are placed after the loop, like merge
-        // nodes, instead of inside it.
-        let preds = dom::predecessors(&succs);
-        let mut loop_body: HashMap<usize, Vec<bool>> = HashMap::new();
-        for &b in &rpo {
-            for &h in &succs[b] {
-                if rpo_index[h] > rpo_index[b] {
-                    continue;
-                }
-                let body = loop_body.entry(h).or_insert_with(|| {
-                    let mut v = vec![false; succs.len()];
-                    v[h] = true;
-                    v
-                });
-                let mut stack = vec![b];
-                while let Some(n) = stack.pop() {
-                    if body[n] {
-                        continue;
-                    }
-                    body[n] = true;
-                    stack.extend(preds[n].iter().copied().filter(|&p| rpo_index[p] != NONE));
-                }
-            }
-        }
+        // A header's dominator-tree children outside its loop are loop exits;
+        // they are placed after the loop, like merge nodes, instead of inside
+        // it. A child inside the loop can't be in another loop within it: that
+        // loop's header would come between the two in the dominator tree.
+        let innermost = dom::innermost_loops(&dom::predecessors(&succs), &rpo, &rpo_index);
         let mut exit_child = vec![false; succs.len()];
-        for (&h, body) in &loop_body {
+        for &h in rpo.iter().filter(|&&h| loop_header[h]) {
             for &c in &children[h] {
-                if !body[c] {
+                if innermost[c] != h {
                     exit_child[c] = true;
                     merge[c] = true;
                 }

@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions correspond to AnyPS5 (GPL-2.0-only),
-// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Generic graph analyses over adjacency lists: reverse post-order,
 //! dominators (Cooper, Harvey and Kennedy), post-dominators, dominance
@@ -42,7 +40,8 @@ pub fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds = vec![Vec::new(); succs.len()];
     for (b, ss) in succs.iter().enumerate() {
         for &s in ss {
-            if !preds[s].contains(&b) {
+            // A repeated edge from `b` can only follow its first one.
+            if preds[s].last() != Some(&b) {
                 preds[s].push(b);
             }
         }
@@ -243,6 +242,38 @@ pub fn retreating_edges(succs: &[Vec<usize>], entry: usize) -> Vec<(usize, usize
         }
     }
     edges
+}
+
+/// The header of the innermost loop that contains each node, or `NONE`. A
+/// header counts as part of the loop around its own. The graph must be
+/// reducible. `rpo` is its reverse post-order, and `order` each node's index
+/// in it (`NONE` if unreachable). Takes nearly linear time: inner loops come
+/// first, and each is merged into its header.
+pub fn innermost_loops(preds: &[Vec<usize>], rpo: &[usize], order: &[usize]) -> Vec<usize> {
+    /// The outermost header that `node` has been merged into so far.
+    fn find(merged: &mut [usize], mut node: usize) -> usize {
+        while merged[node] != node {
+            merged[node] = merged[merged[node]];
+            node = merged[node];
+        }
+        node
+    }
+    let mut innermost = vec![NONE; preds.len()];
+    let mut merged: Vec<usize> = (0..preds.len()).collect();
+    let mut work = Vec::new();
+    for &header in rpo.iter().rev() {
+        let reachable = preds[header].iter().filter(|&&p| order[p] != NONE);
+        work.extend(reachable.filter(|&&p| order[p] >= order[header]));
+        while let Some(node) = work.pop() {
+            let node = find(&mut merged, node);
+            if node != header {
+                innermost[node] = header;
+                merged[node] = header;
+                work.extend(preds[node].iter().filter(|&&p| order[p] != NONE));
+            }
+        }
+    }
+    innermost
 }
 
 /// The first retreating edge whose target does not dominate its source (the

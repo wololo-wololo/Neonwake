@@ -1,9 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
-// Portions correspond to AnyPS5 (GPL-2.0-only),
-// Copyright the AnyPS5 contributors; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! Structurizer tests: random reducible graphs are walked both directly and
 //! through the region tree with the same branch decisions; the block traces
@@ -236,6 +234,78 @@ fn random_graphs_match() {
     eprintln!(
         "tested {tested} graphs ({dispatched} dispatched), {gotos} goto variables, {clones} cloned blocks"
     );
+}
+
+/// Block 3 runs after the inner loop (block 2), but is still in the outer one.
+/// Block 4 is only reached through block 3, so it stays there too.
+#[test]
+fn inner_loop_exits_stay_in_the_outer_loop() {
+    let s = structurize(&cfg_of(&[&[1], &[2], &[2, 3], &[1, 4], &[]])).unwrap();
+    let mut loops = Vec::new();
+    s.tree.walk(&mut |node| {
+        if let Node::Loop(body) = node {
+            let mut blocks = Vec::new();
+            body.walk(&mut |n| {
+                if let Node::Code(b) = n {
+                    blocks.push(*b);
+                }
+            });
+            blocks.sort_unstable();
+            loops.push(blocks);
+        }
+    });
+    loops.sort();
+    assert_eq!(loops, [vec![1, 2, 3, 4], vec![2]], "{}", s.tree);
+}
+
+/// Compares `innermost_loops` with each natural loop's body, found by walking
+/// back from its back edges.
+#[test]
+fn innermost_loops_match_the_natural_loop_bodies() {
+    use crate::cfg::dom;
+    let mut state = 0x0F1E_2D3C_4B5A_6978u64;
+    let (mut inside, mut outside) = (0, 0);
+    for round in 0..4000 {
+        let cfg = random_cfg(&mut state, 2 + round % 24);
+        if cfg.check_reducible().is_err() {
+            continue;
+        }
+        let succs = cfg.successors();
+        let preds = dom::predecessors(&succs);
+        let rpo = dom::reverse_post_order(&succs, cfg.entry);
+        let mut order = vec![dom::NONE; succs.len()];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let children = dom::dominator_children(&dom::dominators(&succs, cfg.entry));
+        let innermost = dom::innermost_loops(&preds, &rpo, &order);
+        for &h in &rpo {
+            let mut work: Vec<usize> = preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| order[p] != dom::NONE && order[p] >= order[h])
+                .collect();
+            if work.is_empty() {
+                continue;
+            }
+            let mut body = vec![false; succs.len()];
+            body[h] = true;
+            while let Some(b) = work.pop() {
+                if !std::mem::replace(&mut body[b], true) {
+                    work.extend(preds[b].iter().filter(|&&p| order[p] != dom::NONE));
+                }
+            }
+            for &c in &children[h] {
+                assert_eq!(innermost[c] == h, body[c], "{h} -> {c}\n{cfg}");
+                if body[c] {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+    }
+    assert!(inside > 100 && outside > 100, "{inside} {outside}");
 }
 
 fn cfg_of(successors: &[&[usize]]) -> Cfg {

@@ -1,7 +1,7 @@
 // RustPS5Emu (RPS5E)
 // Copyright (C) 2026 Vladislav Tislenko aka keklick1337
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified for Neonwake on 2026-12-01; see RPS5E_PROVENANCE.json.
+// Modified for Neonwake on 2026-12-01; see docs/RPS5E_REUSE.md.
 
 //! SSA construction: turns the register-level IR (GetReg / SetReg) into SSA
 //! with phis (Cytron et al. phi placement on iterated dominance frontiers,
@@ -28,15 +28,19 @@ pub fn block_successors(func: &Function) -> Vec<Vec<usize>> {
     succs
 }
 
-/// Construct SSA form. `preds` must be up to date. Registers read before
-/// any write are `undef`.
-pub fn construct_ssa(func: &mut Function) {
-    construct_ssa_with(func, &|f, r| f.undef(r.ty()));
-}
+/// The function would go over the limit given to [`construct_ssa_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge;
 
-/// Construct SSA form; `initial` gives the value of a register read before
-/// any write.
-pub fn construct_ssa_with(func: &mut Function, initial: &dyn Fn(&mut Function, Reg) -> Value) {
+/// Construct SSA form. `preds` must be up to date; `initial` gives the value
+/// of a register read before any write. Fails, leaving `func` unusable, if
+/// its values and the operands of the new phis would add up to more than
+/// `limit`.
+pub fn construct_ssa_with(
+    func: &mut Function,
+    initial: &dyn Fn(&mut Function, Reg) -> Value,
+    limit: usize,
+) -> Result<(), TooLarge> {
     let n = func.blocks.len();
     let succs = block_successors(func);
     let entry = func.entry.index();
@@ -69,6 +73,10 @@ pub fn construct_ssa_with(func: &mut Function, initial: &dyn Fn(&mut Function, R
     // Phi placement.
     let mut phi_reg: HashMap<Value, Reg> = HashMap::default();
     let mut block_phis: Vec<Vec<Value>> = vec![Vec::new(); n];
+    let mut operands = 0;
+    if func.values.len() > limit {
+        return Err(TooLarge);
+    }
     let mut regs: Vec<Reg> = globals.iter().copied().collect();
     regs.sort();
     for r in regs {
@@ -88,6 +96,10 @@ pub fn construct_ssa_with(func: &mut Function, initial: &dyn Fn(&mut Function, R
                 }
                 has_phi[y] = true;
                 let npreds = func.blocks[y].preds.len();
+                operands += npreds;
+                if func.values.len() + operands >= limit {
+                    return Err(TooLarge);
+                }
                 let undef = func.undef(r.ty());
                 let phi = func.new_value(Op::Phi, r.ty(), vec![undef; npreds]);
                 func.values[phi.index()].block = Some(Block(y as u32));
@@ -182,6 +194,7 @@ pub fn construct_ssa_with(func: &mut Function, initial: &dyn Fn(&mut Function, R
     func.remove_values(&dead);
     func.replace_uses(&replace);
     remove_trivial_phis(func);
+    Ok(())
 }
 
 /// Replace phis whose operands (ignoring self references) are one value.
