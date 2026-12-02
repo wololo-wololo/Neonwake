@@ -10,11 +10,15 @@ use std::{
 #[cfg(windows)]
 pub mod exec;
 pub mod fault;
+#[cfg(feature = "fault-injection")]
+pub mod fault_injection;
 mod platform;
 #[cfg(test)]
 mod tests;
 
 fn failure(point: &str) -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    fault_injection::check(point)?;
     #[cfg(test)]
     if tests::FAIL.with(|f| f.get() == point) {
         return Err(io::Error::other("injected host failure"));
@@ -23,6 +27,8 @@ fn failure(point: &str) -> io::Result<()> {
     Ok(())
 }
 fn count(backings: isize, views: isize) {
+    #[cfg(feature = "fault-injection")]
+    fault_injection::count(backings, views);
     #[cfg(test)]
     tests::LIVE.with(|c| {
         let old = c.get();
@@ -142,6 +148,7 @@ impl Backing {
             Arc::try_unwrap(self.0).map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         inner.closed = true;
         count(-1, 0);
+        failure("close")?;
         // SAFETY: `try_unwrap` gave this function the only owner, so the handle
         // was live and owned. Setting `closed` stops `Drop` from using it again.
         unsafe { platform::close(inner.handle) }
@@ -273,6 +280,7 @@ impl View {
         }
         self.closed = true;
         count(0, -1);
+        failure("unmap")?;
         // SAFETY: `closed` was false, so this value owned this live mapping, and
         // `&mut self` excludes other use now. This function's precondition
         // excludes later use. Setting `closed` first means that it is unmapped

@@ -1,7 +1,9 @@
 //! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+mod finalize;
 mod snapshot;
 mod storage;
+pub use finalize::{CleanupFailure, initial_storage_cost};
 pub use snapshot::{MappingInfo, MappingSnapshot};
 #[cfg(test)]
 mod tests;

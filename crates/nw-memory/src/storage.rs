@@ -24,6 +24,14 @@ pub enum View {
     },
 }
 impl Storage {
+    pub fn close(self) -> Result<(), Error> {
+        let injected = failure("close_storage");
+        let result = match self {
+            Self::Host(b) => b.close().map_err(host),
+            Self::Model(_) => Ok(()),
+        };
+        result.and(injected)
+    }
     pub fn rounded_bytes(&self, logical: usize) -> usize {
         match self {
             Self::Host(b) => b.rounded_bytes(),
@@ -56,6 +64,14 @@ impl Storage {
     }
 }
 impl View {
+    pub fn close(self) -> Result<(), Error> {
+        let injected = failure("close_view");
+        let result = match self {
+            Self::Host(v) => v.close().map_err(host),
+            Self::Model { .. } => Ok(()),
+        };
+        result.and(injected)
+    }
     /// Host address space used. Model views use none.
     pub fn mapped_bytes(&self) -> usize {
         match self {
