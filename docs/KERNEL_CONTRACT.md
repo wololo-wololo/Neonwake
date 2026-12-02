@@ -44,7 +44,8 @@ Created, Running and Exited, and a successful join removes the handle. Self-join
 double join fail. Panics are caught and returned as ThreadPanicked. Before Exited is
 published, guest TLS values are cleared and owned mutexes are marked owner-dead.
 TLS keys are non-reused typed handles; values default to None and are scoped by
-guest worker identity. Freeing a key clears all worker values.
+guest worker identity. Freeing a key clears all its
+values, and only visits the workers that set one.
 
 Kernel and ThreadContext are !Send/!Sync owners. Services is cloneable and shareable;
 the context cannot escape into a foreign worker and impersonate a mutex owner.

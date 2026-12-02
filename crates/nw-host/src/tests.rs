@@ -23,9 +23,15 @@ fn allocation_mapping_and_protection_failures_release_owners() {
     assert_eq!(b.rounded_bytes(), page_size());
     for point in ["map", "protect"] {
         FAIL.set(point);
-        assert!(b.view(0, 16, Protection::ReadWrite).is_err());
+        assert!(b.view(0, 16, Protection::Read).is_err());
         assert_eq!(LIVE.get(), (1, 0));
     }
+    // A read-write view needs no protection change.
+    FAIL.set("protect");
+    b.view(0, 16, Protection::ReadWrite)
+        .unwrap()
+        .close()
+        .unwrap();
     FAIL.set("");
     let mut v = b.view(0, 16, Protection::ReadWrite).unwrap();
     FAIL.set("protect");
@@ -46,7 +52,7 @@ fn explicit_close_rejects_live_aliases_and_poison_is_observable() {
     let v = b.view(0, 1, Protection::ReadWrite).unwrap();
     assert_eq!(b.close().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = v.owner.lock.lock().unwrap();
+        let _guard = v.owner.lock.write().unwrap();
         panic!("injected poison");
     }));
     assert!(v.read(0, &mut [0]).is_err());
@@ -113,4 +119,46 @@ fn a_failed_protection_call_blocks_access_until_one_succeeds() {
     view.read(0, &mut out).unwrap();
     assert_eq!(out, [6]);
     assert!(view.write(0, &[7]).is_err());
+}
+
+#[test]
+fn reads_share_a_backing_but_other_access_is_exclusive() {
+    use std::{sync::mpsc, time::Duration};
+    let b = Backing::new(16).unwrap();
+    // Create every view first: creating one can take the lock.
+    let views = || b.view(0, 16, Protection::ReadWrite).unwrap();
+    let (held, reader) = (views(), views());
+    let mut others = [(); 3].map(|()| Some(views()));
+    let guard = held.owner.lock.read().unwrap();
+
+    let (done, result) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        done.send(reader.read(0, &mut [0; 16]).is_ok()).unwrap();
+    });
+    assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(true));
+    thread.join().unwrap();
+
+    type Access = fn(&mut View) -> io::Result<()>;
+    let exclusive: [Access; 3] = [
+        |view| view.write(0, &[1]),
+        |view| view.protect(Protection::Read),
+        // SAFETY: the callback doesn't use the pointer.
+        |view| unsafe { view.with_pointer(|_, _| ()) },
+    ];
+    let (done, result) = mpsc::channel();
+    let mut index = 0;
+    let threads = exclusive.map(|access| {
+        let (mut view, done) = (others[index].take().unwrap(), done.clone());
+        index += 1;
+        std::thread::spawn(move || done.send(access(&mut view).is_ok()).unwrap())
+    });
+    // Correct code can't fail here, whatever the timing.
+    assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(guard);
+    for _ in 0..threads.len() {
+        assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
 }
