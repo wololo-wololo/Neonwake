@@ -26,6 +26,9 @@ fn run_steps(
 ) -> Result<(), Diagnostic> {
     let memory = &mut fixture.memory;
     let mut budget = synthetic::WORK_BUDGET;
+    // Reused for every submission. Comparing all backings is O(backings) per
+    // submission, and both counts are limited to 256 by the fixture format.
+    let mut before = Vec::with_capacity(memory.backings.len());
     for step in &fixture.steps {
         match *step {
             Step::Write(ref region) => external_write(memory, region)?,
@@ -36,6 +39,8 @@ fn run_steps(
             } => {
                 let id = submissions.len();
                 let mut executed = 0;
+                before.clear();
+                before.extend(memory.backings.iter().map(|backing| backing.generation));
                 let result = synthetic::execute(
                     &fixture.payloads[payload].bytes,
                     &fixture.payloads,
@@ -44,10 +49,17 @@ fn run_steps(
                     injection == Some(Injection::SkippedWork),
                     &mut executed,
                 );
+                // Recorded even if the submission failed, as its earlier
+                // packets may already have published.
+                let generations = (memory.backings.iter().zip(&before).enumerate())
+                    .filter(|(_, (backing, old))| backing.generation != **old)
+                    .map(|(index, (backing, _))| (index, backing.generation))
+                    .collect();
                 submissions.push(Submission {
                     queue,
                     required: work,
                     executed,
+                    generations,
                 });
                 let complete = if executed == work {
                     Ok(())
@@ -163,6 +175,10 @@ mod tests {
         // Two external writes; one published span per packet, plus one for the
         // dispatch that crosses a mapping boundary.
         assert_eq!(report.generations, [3, 6]);
+        // Backing 0 changes only through external writes. Submission 0
+        // publishes three spans to backing 1, and submission 1 two more.
+        let after: Vec<_> = report.submissions.iter().map(|s| &s.generations).collect();
+        assert_eq!(after, [&[(1, 4)], &[(1, 6)]]);
     }
 
     #[test]
@@ -206,6 +222,8 @@ mod tests {
         assert_eq!(report.diagnostics[0].command, Some(1));
         assert_eq!(report.submissions.len(), 1);
         assert_eq!(report.submissions[0].executed, 1);
+        // The dispatch before the failure published two spans.
+        assert_eq!(report.submissions[0].generations, [(1, 3)]);
         assert!(report.outputs.is_empty());
     }
 

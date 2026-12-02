@@ -26,6 +26,7 @@ fn fresh_processes_reproduce_the_same_passing_report() {
     );
     assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
     assert!(stdout(&first).contains(r#""verdict": "pass""#));
+    assert!(stdout(&first).contains(r#""generations":[{"backing":1,"generation":6}]"#));
     assert_eq!(first.stdout, second.stdout);
 }
 
