@@ -180,6 +180,23 @@ fn barriers_an_invocation_could_skip_are_rejected() {
     lower(&finish(after), 32, 0).unwrap();
 }
 
+/// A loop on another branch cannot reach the barrier, but its injected
+/// iteration-limit return can still leave another wave waiting there.
+#[test]
+fn barrier_bypassed_by_an_endless_loop_is_rejected() {
+    let mut code = int_programs::prologue();
+    code.push(vop1(0x02, 20, vgpr(0))); // v_readfirstlane_b32 s20, v0
+    code.push(sopc(0x06, 20, inline_u32(0))); // s_cmp_eq_u32 s20, 0
+    code.push(branch(SOPP_CBRANCH_SCC0, 1));
+    code.push(branch(SOPP_BRANCH, -1)); // first wave never reaches the barrier
+    code.push(sopp(S_BARRIER, 0)); // second wave waits here
+    code.extend(int_programs::store(2));
+    code.push(S_ENDPGM);
+    let (function, plan) = compile(&code, 32);
+    let result = spirv::emit_compute(&function, &plan, [64, 1, 1], 0);
+    assert!(matches!(result, Err(Error::SkippableBarrier { .. })));
+}
+
 /// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory.
 fn spirv_val() -> PathBuf {
     let name = if cfg!(windows) {
