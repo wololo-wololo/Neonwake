@@ -1,0 +1,129 @@
+use super::*;
+
+/// Immutable translation metadata. This does not grant access to backing bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct MappingInfo {
+    pub mapping: Mapping,
+    pub backing: BackingId,
+    pub offset: usize,
+    pub protection: Protection,
+}
+
+/// Pins the complete address table, including holes and permissions. Byte access
+/// still requires leases/publications. No metadata lock is retained across calls.
+pub struct MappingSnapshot {
+    memory: Memory,
+    version: u64,
+    entries: Vec<MappingInfo>,
+}
+impl MappingSnapshot {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn entries(&self) -> &[MappingInfo] {
+        &self.entries
+    }
+}
+impl Drop for MappingSnapshot {
+    fn drop(&mut self) {
+        if let Ok(mut space) = self.memory.0.space.lock() {
+            space.table_pins -= 1;
+        }
+    }
+}
+impl Memory {
+    /// O(M) time/storage, bounded before enumeration. Concurrent map construction
+    /// or protection edits cause Busy; callers do not wait while retaining leases.
+    pub fn snapshot_mappings(&self, limit: usize) -> Result<MappingSnapshot, Error> {
+        let mut s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        if limit == 0 || limit > 1024 || s.views.len() > limit {
+            return Err(Error::Capacity);
+        }
+        let mut entries = Vec::with_capacity(s.views.len());
+        for slot in s.views.values() {
+            let Slot::Ready(e) = slot else {
+                return Err(Error::Busy);
+            };
+            let access = lock(&e.backing.access)?;
+            if access.editing {
+                return Err(Error::Busy);
+            }
+            let protection = match e.protection.load(Ordering::Acquire) {
+                0 => Protection::None,
+                1 => Protection::Read,
+                _ => Protection::ReadWrite,
+            };
+            entries.push(MappingInfo {
+                mapping: e.mapping,
+                backing: e.backing.id,
+                offset: e.offset,
+                protection,
+            });
+        }
+        let version = fresh()?;
+        s.table_pins = s.table_pins.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(MappingSnapshot {
+            memory: self.clone(),
+            version,
+            entries,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn table_is_frozen_until_last_snapshot_but_bytes_use_separate_ownership() {
+        for backend in [Backend::Model, Backend::Host] {
+            let m = Memory::with_backend(64, backend);
+            let b = m.allocate(64).unwrap();
+            let r = ByteRange::new(GuestVa(0x1000), 64).unwrap();
+            let map = m.map(r, b, 0, Protection::ReadWrite).unwrap();
+            let a = m.snapshot_mappings(2).unwrap();
+            let c = m.snapshot_mappings(2).unwrap();
+            assert_ne!(a.version(), c.version());
+            assert_eq!(a.entries()[0].backing, b);
+            assert_eq!(m.unmap(map), Err(Error::Busy));
+            assert_eq!(m.protect(map, Protection::Read), Err(Error::Busy));
+            assert_eq!(
+                m.map(
+                    ByteRange::new(GuestVa(0x2000), 64).unwrap(),
+                    b,
+                    0,
+                    Protection::Read
+                ),
+                Err(Error::Busy)
+            );
+            m.write_exact(GuestVa(0x1000), &[7]).unwrap();
+            drop(a);
+            assert_eq!(m.unmap(map), Err(Error::Busy));
+            drop(c);
+            m.unmap(map).unwrap();
+            let new = m.map(r, b, 0, Protection::Read).unwrap();
+            assert_ne!(new.generation(), map.generation());
+        }
+    }
+    #[test]
+    fn snapshot_bounds_and_protected_views_are_explicit() {
+        let m = Memory::with_backend(16, Backend::Model);
+        let b = m.allocate(16).unwrap();
+        m.map(
+            ByteRange::new(GuestVa(0), 16).unwrap(),
+            b,
+            0,
+            Protection::None,
+        )
+        .unwrap();
+        assert!(matches!(m.snapshot_mappings(0), Err(Error::Capacity)));
+        assert!(matches!(m.snapshot_mappings(1025), Err(Error::Capacity)));
+        let s = m.snapshot_mappings(1).unwrap();
+        assert_eq!(s.entries()[0].protection, Protection::None);
+        drop(s);
+        m.shutdown().unwrap();
+        assert!(matches!(m.snapshot_mappings(1), Err(Error::Shutdown)));
+    }
+}

@@ -1,6 +1,8 @@
 //! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+mod snapshot;
 mod storage;
+pub use snapshot::{MappingInfo, MappingSnapshot};
 #[cfg(test)]
 mod tests;
 use std::{
@@ -263,6 +265,7 @@ struct Pending {
     submitted: bool,
 }
 struct Space {
+    table_pins: usize,
     backings: BTreeMap<BackingId, Arc<Backing>>,
     views: BTreeMap<GuestVa, Slot>,
     operations: BTreeMap<u64, Pending>,
@@ -312,6 +315,7 @@ impl Memory {
     pub fn with_backend(limit: usize, backend: Backend) -> Self {
         Self(Arc::new(Inner {
             space: Mutex::new(Space {
+                table_pins: 0,
                 backings: BTreeMap::new(),
                 views: BTreeMap::new(),
                 operations: BTreeMap::new(),
@@ -404,6 +408,9 @@ impl Memory {
             let mut s = lock(&self.0.space)?;
             if s.closing {
                 return Err(Error::Shutdown);
+            }
+            if s.table_pins != 0 {
+                return Err(Error::Busy);
             }
             let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?.clone();
             if offset.checked_add(range.len()).ok_or(Error::Overflow)? > b.size as u64 {
@@ -615,6 +622,9 @@ impl Memory {
     }
     pub fn unmap(&self, mapping: Mapping) -> Result<(), Error> {
         let mut s = lock(&self.0.space)?;
+        if s.table_pins != 0 {
+            return Err(Error::Busy);
+        }
         let e = Self::entry(&s, mapping)?;
         let mut a = lock(&e.backing.access)?;
         if a.busy() {
@@ -633,6 +643,9 @@ impl Memory {
             let s = lock(&self.0.space)?;
             if s.closing {
                 return Err(Error::Shutdown);
+            }
+            if s.table_pins != 0 {
+                return Err(Error::Busy);
             }
             let e = Self::entry(&s, mapping)?;
             {
