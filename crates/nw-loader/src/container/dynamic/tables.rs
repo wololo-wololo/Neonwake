@@ -1,4 +1,20 @@
+use super::budget::charge;
 use super::{read::*, *};
+
+fn admit_symbols(r: &mut Reader<'_, '_>, count: u64) -> Result<u64, Error> {
+    if count == 0 {
+        return Err(Error::Symbols);
+    }
+    if count > MAX_SYMBOLS as u64 {
+        return Err(Error::Limit);
+    }
+    charge(
+        &mut r.budget.usage.symbols,
+        count as usize,
+        r.budget.limits.symbols,
+    )?;
+    Ok(count)
+}
 
 pub(super) fn symbols(
     r: &mut Reader<'_, '_>,
@@ -41,6 +57,7 @@ pub(super) fn symbols(
         if explicit.is_some_and(|n| n != count) {
             return Err(Error::Symbols);
         }
+        admit_symbols(r, count)?;
         let size = (2 + buckets + count) * 4;
         if one(tags, 0x6100_003d).is_some_and(|n| n != size) {
             return Err(Error::Symbols);
@@ -59,19 +76,13 @@ pub(super) fn symbols(
         if tags.contains_key(&0x6100_003d) {
             return Err(Error::Symbols);
         }
-        explicit.ok_or(Error::Symbols)?
+        admit_symbols(r, explicit.ok_or(Error::Symbols)?)?
     };
-    if count == 0 {
-        return Err(Error::Symbols);
-    }
-    if count > MAX_SYMBOLS as u64 {
-        return Err(Error::Limit);
-    }
     let bytes = r.va(one(tags, 6).ok_or(Error::Symbols)?, count * 24)?;
     if bytes[..24].iter().any(|&b| b != 0) {
         return Err(Error::Symbols);
     }
-    let mut result = Vec::with_capacity(count as usize);
+    let mut result = r.output(count as usize)?;
     for (i, b) in bytes.as_chunks::<24>().0.iter().enumerate() {
         let name = strings.name(u64::from(u32_at(b, 0)))?;
         let binding = b[4] >> 4;
@@ -139,8 +150,17 @@ pub(super) fn relocations(
     if prefix > size / 24 || tags.contains_key(&0x6fff_fff9) && !normal {
         return Err(Error::Relocations);
     }
-    let mut result = Vec::with_capacity(total as usize);
-    let mut targets = Vec::with_capacity(total as usize);
+    charge(
+        &mut r.budget.usage.relocations,
+        total as usize,
+        r.budget.limits.relocations,
+    )?;
+    let mut result = r.output(total as usize)?;
+    let _targets = r.budget.reserve(total as usize * size_of::<u64>())?;
+    let mut targets = Vec::new();
+    targets
+        .try_reserve_exact(total as usize)
+        .map_err(|_| Error::Limit)?;
     for (is_plt, address, length) in [
         (false, one(tags, 7).unwrap_or(0), size),
         (true, one(tags, 23).unwrap_or(0), plt_size),

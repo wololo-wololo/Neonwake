@@ -8,10 +8,13 @@
 use super::{ProgramPayloads, ProgramRange};
 use std::{fmt, ops::Range};
 
+pub(in crate::container) mod budget;
 mod inspect;
+pub use budget::{InspectionLimits, InspectionUsage};
 mod read;
 mod tables;
 pub(super) use inspect::inspect;
+pub(in crate::container) use inspect::inspect_budgeted;
 
 pub const MAX_DYNAMIC_RECORDS: usize = 4096;
 pub const MAX_SYMBOLS: usize = 65_536;
@@ -133,6 +136,7 @@ redacted_debug!(
 
 /// Immutable result. Only selected metadata is checked; see the scope counters.
 pub struct Metadata {
+    _reservations: Vec<budget::Reservation>,
     strings: Vec<u8>,
     symbols: Vec<Symbol>,
     names: Vec<NamedRecord>,
