@@ -98,6 +98,9 @@ pub enum Error {
     },
     /// An instruction or the module exceeds SPIR-V's encoding limits.
     TooLarge,
+    /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
+    /// operand type is invalid, so no valid SPIR-V could be emitted for it.
+    Invalid(String),
 }
 
 /// What the host must provide to run a module. The pipeline must request a
@@ -170,6 +173,9 @@ pub fn emit_compute(
     if function.stage != Stage::Compute {
         return Err(Error::Stage(function.stage));
     }
+    // The emitter assumes well-formed SSA and operand types, so a function
+    // built or edited outside the translator is checked before lowering.
+    crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
     }
@@ -1209,12 +1215,21 @@ impl<'f> Emitter<'f> {
                 };
                 self.capabilities.insert(capability);
                 self.interface.shuffle |= data.op == Op::Shuffle;
+                // `mask_bit` reads bit `lane & 31` of a word, so a lane at or
+                // past the wave would alias a launched one: check it first,
+                // as the interpreter stops there too.
                 let present = self.builtins().present;
+                let wave = self.u32(self.interface.wave_size)?;
+                let in_wave = self.icmp(op::U_LESS_THAN, args[1], wave)?;
                 let launched = self.mask_bit(present, args[1])?;
-                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[launched])?;
+                let readable = self.emit(op::LOGICAL_AND, Type::BOOL, &[in_wave, launched])?;
+                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[readable])?;
                 self.flag(absent, status::ABSENT_LANE)?;
+                // Never name an id past the subgroup, whose result is undefined.
+                let zero = self.u32(0)?;
+                let lane = self.select(Type::U32, in_wave, args[1], zero)?;
                 let scope = self.u32(words::SCOPE_SUBGROUP)?;
-                self.emit_to(opcode, type_id, id, &[scope, args[0], args[1]]);
+                self.emit_to(opcode, type_id, id, &[scope, args[0], lane]);
             }
             Op::UserData(i) if t == Type::U32 => {
                 let word = self.interface.user_data_word(i);
@@ -1317,7 +1332,8 @@ impl<'f> Emitter<'f> {
         let offset = if attr.offen { voffset } else { zero };
         let offset = self.iop_imm(op::I_ADD, offset, attr.offset)?;
 
-        // Swizzled: (index_msb * stride + offset_msb) * n + index_lsb * 4 + offset_lsb.
+        // Swizzled, with group = 2^(INDEX_STRIDE + 3) lanes:
+        // (index_msb * stride + offset_msb) * group + index_lsb * 4 + offset_lsb.
         let shift = self.iop_imm(op::I_ADD, index_stride, 3)?;
         let one = self.u32(1)?;
         let group = self.iop(op::SHIFT_LEFT_LOGICAL, one, shift)?;
@@ -1438,6 +1454,17 @@ impl<'f> Emitter<'f> {
 /// handles with the interpreter's meaning. Vector arithmetic is rejected: the
 /// interpreter computes only its first component. Lane reads take 32-bit
 /// values only, since other types need `shaderSubgroupExtendedTypes`.
+/// The register type of an `n`-dword raw buffer access.
+fn dwords(n: u8) -> Type {
+    match n {
+        1 => Type::U32,
+        2 => Type::U32X2,
+        3 => Type::U32X3,
+        4 => Type::U32X4,
+        _ => Type::Void,
+    }
+}
+
 fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
     let scalar_int = |x: Type| x.is_int() && !x.is_vector();
     let all_t = |xs: &[Type]| xs.iter().all(|&x| x == t);
@@ -1488,6 +1515,18 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
+        // `(desc, vindex, voffset, soffset, [data,] exec)`, as `buffer` reads them.
+        Op::BufferLoad {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => t == dwords(n) && a == [Type::U32X4, Type::U32, Type::U32, Type::U32, Type::BOOL],
+        Op::BufferStore {
+            data: BufferData::Raw(Access::Dwords(n)),
+            ..
+        } => {
+            t == Type::Void
+                && matches!(a, [Type::U32X4, Type::U32, Type::U32, Type::U32, d, Type::BOOL] if *d == dwords(n))
+        }
         // The remaining operations check their own types when lowered.
         _ => true,
     }

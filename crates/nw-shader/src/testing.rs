@@ -577,8 +577,15 @@ impl IoTest {
 pub mod int_programs {
     use super::asm::*;
 
-    /// Lanes, input words and output words of every program.
-    pub const LANES: usize = 32;
+    /// Input and output words of every program, and the invocations a device
+    /// runs it with: one full wave64, or two wave32 waves. The interpreter
+    /// models one wave, so it runs the first `wave` lanes.
+    pub const LANES: usize = 64;
+
+    /// The first lane of `lane`'s wave: cross-lane operations stay inside it.
+    fn wave_base(lane: usize, wave: u32) -> usize {
+        lane - lane % wave as usize
+    }
 
     pub struct IntProgram {
         pub name: &'static str,
@@ -626,7 +633,7 @@ pub mod int_programs {
     }
 
     /// v3 = v2 > 16 ? 2 : 1, with s_and_saveexec / s_xor / execz branches.
-    pub fn if_else() -> IntProgram {
+    pub fn if_else(_wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
         code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
@@ -649,7 +656,7 @@ pub mod int_programs {
 
     /// [`if_else`] with the store inside each arm, under a partial EXEC, so
     /// each arm's store must keep the other arm's lanes unchanged.
-    pub fn store_in_arms() -> IntProgram {
+    pub fn store_in_arms(_wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vopc(0xC1, inline_u32(16), 2)); // v_cmp_lt_u32 vcc, 16, v2
         code.push(sop1(0x24, 10, VCC_LO)); // s_and_saveexec_b64 s[10:11], vcc
@@ -676,7 +683,7 @@ pub mod int_programs {
     /// A wave-uniform SCC branch whose taken arm stores and sets s18, merged
     /// with the other arm's s18: v3 = v2 + (input[5] < 50 ? 7 : 9), stored
     /// over the arm's store.
-    pub fn uniform_branch() -> IntProgram {
+    pub fn uniform_branch(wave: u32) -> IntProgram {
         let mut code = prologue();
         code.extend(vop3(0x360, 17, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s17, v2, 5
         code.push(sopc(0x0A, 17, inline_u32(50))); // s_cmp_lt_u32 s17, 50
@@ -688,8 +695,16 @@ pub mod int_programs {
         code.push(s_mov_b32(18, inline_u32(9)));
         code.push(vop2(0x25, 3, 18, 2)); // v_add_nc_u32 v3, s18, v2
         let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
-        let add = if input[5] < 50 { 7 } else { 9 };
-        let expected = input.iter().map(|&x| x + add).collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let add = if input[wave_base(lane, wave) + 5] < 50 {
+                    7
+                } else {
+                    9
+                };
+                input[lane] + add
+            })
+            .collect();
         IntProgram {
             name: "uniform-branch",
             code: finish(code, 3),
@@ -699,7 +714,7 @@ pub mod int_programs {
     }
 
     /// Counts v3 up to v2 in a loop whose lanes leave at different times.
-    pub fn divergent_loop() -> IntProgram {
+    pub fn divergent_loop(_wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
         code.push(sop1(0x04, 12, EXEC_LO)); // s_mov_b64 s[12:13], exec
@@ -723,7 +738,7 @@ pub mod int_programs {
     /// so its merge block has a phi: s20 counts from 1, leaving with s22 = 1
     /// at 3, or with s22 = 2 once it reaches n = (input[5] & 7) + 1.
     /// v3 = v2 + s22.
-    pub fn two_exit_loop() -> IntProgram {
+    pub fn two_exit_loop(wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(s_mov_b32(20, inline_u32(0)));
         code.extend(vop3(0x360, 21, vgpr(2), inline_u32(5), 0)); // v_readlane_b32 s21, v2, 5
@@ -740,9 +755,12 @@ pub mod int_programs {
         code.push(branch(SOPP_CBRANCH_SCC1, delta));
         code.push(vop2(0x25, 3, 22, 2)); // v_add_nc_u32 v3, s22, v2
         let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
-        let n = (input[5] & 7) + 1;
-        let add = if n >= 3 { 1 } else { 2 };
-        let expected = input.iter().map(|&x| x + add).collect();
+        let expected = (0..LANES)
+            .map(|lane| {
+                let n = (input[wave_base(lane, wave) + 5] & 7) + 1;
+                input[lane] + if n >= 3 { 1 } else { 2 }
+            })
+            .collect();
         IntProgram {
             name: "two-exit-loop",
             code: finish(code, 3),
@@ -757,7 +775,7 @@ pub mod int_programs {
     /// would bypass the arm). Inner loop, s20 = 1, 2, 3: at 2 it continues at
     /// once; otherwise s22 = s20 + 5, and it breaks once s20 reaches 3. Each
     /// outer iteration adds s22 = 8 to v3, starting from v2.
-    pub fn nested_break() -> IntProgram {
+    pub fn nested_break(_wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
         code.push(s_mov_b32(23, inline_u32(0)));
@@ -789,7 +807,7 @@ pub mod int_programs {
     }
 
     /// v3 = popcount(lanes with odd input) + readlane(v2, 5).
-    pub fn lane_mask() -> IntProgram {
+    pub fn lane_mask(wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vop2(0x1B, 4, inline_u32(1), 2)); // v_and_b32 v4, 1, v2
         code.extend(vop3(0xC5, 20, inline_u32(0), vgpr(4), 0)); // v_cmp_ne_u32 s[20:21], 0, v4
@@ -798,11 +816,18 @@ pub mod int_programs {
         code.push(sop2(0x00, 16, 16, 17)); // s_add_u32 s16, s16, s17
         code.push(vop1(OP_V_MOV_B32, 3, 16));
         let input: Vec<u32> = (0..LANES as u32).map(|i| i * 3).collect();
-        let odd = input.iter().filter(|&&x| x & 1 == 1).count() as u32;
+        let expected = (0..LANES)
+            .map(|lane| {
+                let base = wave_base(lane, wave);
+                let lanes = &input[base..base + wave as usize];
+                let odd = lanes.iter().filter(|&&x| x & 1 == 1).count() as u32;
+                odd + input[base + 5]
+            })
+            .collect();
         IntProgram {
             name: "lane-mask",
             code: finish(code, 3),
-            expected: vec![odd + input[5]; LANES],
+            expected,
             input,
         }
     }
@@ -813,7 +838,7 @@ pub mod int_programs {
     /// select on it, shifts, a lane shuffle (ds_bpermute_b32), a register
     /// window (v_movrels_b32 under a run-time M0) and a 64-bit multiply-add.
     /// The expectations follow the ISA's definitions, computed here.
-    pub fn int_ops() -> IntProgram {
+    pub fn int_ops(wave: u32) -> IntProgram {
         let mut code = prologue();
         code.push(vop1(0x38, 5, vgpr(2))); // v_bfrev_b32 v5, v2
         code.extend(vop3(0x16A, 6, vgpr(2), vgpr(5), 0)); // v_mul_hi_u32 v6, v2, v5
@@ -849,9 +874,10 @@ pub mod int_programs {
                 _ => i.wrapping_mul(0x9E37_79B9) ^ (i << 3),
             })
             .collect();
-        let m0 = (input[5] & 3) as usize;
         let expected = (0..LANES)
             .map(|lane| {
+                let base = wave_base(lane, wave);
+                let m0 = (input[base + 5] & 3) as usize;
                 let x = input[lane];
                 let v5 = x.reverse_bits();
                 let v6 = ((u64::from(x) * u64::from(v5)) >> 32) as u32;
@@ -872,7 +898,9 @@ pub mod int_programs {
                 let v17 = if carry { v11 } else { v10 };
                 let v18 = ((x as i32) >> 7) as u32;
                 let v19 = x >> 3;
-                let v20 = input[(lane + 1) % LANES];
+                // ds_bpermute reaches only its own 32-lane half, also in wave64.
+                let half = lane - lane % 32;
+                let v20 = input[half + (lane + 1) % 32];
                 let v21 = [v5, v6, v7, v8][m0];
                 let wide = (u64::from(x) * u64::from(v5))
                     .wrapping_add(u64::from(v6) | (u64::from(v7) << 32));
@@ -913,16 +941,17 @@ pub mod int_programs {
         }
     }
 
-    pub fn all() -> Vec<IntProgram> {
+    /// Every program, with its expectations for waves of `wave` lanes.
+    pub fn all(wave: u32) -> Vec<IntProgram> {
         vec![
-            if_else(),
-            store_in_arms(),
-            uniform_branch(),
-            divergent_loop(),
-            two_exit_loop(),
-            nested_break(),
-            lane_mask(),
-            int_ops(),
+            if_else(wave),
+            store_in_arms(wave),
+            uniform_branch(wave),
+            divergent_loop(wave),
+            two_exit_loop(wave),
+            nested_break(wave),
+            lane_mask(wave),
+            int_ops(wave),
         ]
     }
 }

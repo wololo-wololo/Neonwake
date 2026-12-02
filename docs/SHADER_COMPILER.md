@@ -165,6 +165,15 @@ in-range access is inside the bound buffer. Instead of skipping such an access, 
 sets a `spirv::status` bit. A run whose status isn't zero didn't run the guest
 program, and its results must not be used.
 
+`emit_compute` first runs `ssa::verify` and checks each operation's operand types,
+including buffer accesses, so a function built or edited outside the translator is
+rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
+SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+
+`guest::run_compute` binds guest memory: bindings with the same base, length and
+words share one host buffer, so a store through one is seen through the other, and
+any other overlap between bindings is rejected with `Error::GuestInterface`.
+
 **Limits.**
 
 - Within one instruction, SPIR-V doesn't define the order of different lanes'
@@ -192,14 +201,19 @@ types without the interpreter's meaning) and growth. Its
 ignored test runs `spirv-val --target-env vulkan1.3` on every fixture.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
-- Eight integer fixtures (`testing::int_programs`), at wave32 and wave64, compared
-  with expected values computed without the compiler. `int-ops` covers most
+- Eight integer fixtures (`testing::int_programs`) over 64 invocations: one full
+  wave64, or two wave32 waves, compared with expected values computed per wave
+  without the compiler. The interpreter, which models one wave, checks the same
+  expectations for one full wave of each size. `int-ops` covers most
   integer operations, including high multiplies, find-bit, bit fields, carries, a
   shuffle, a register window and a 64-bit multiply-add; `two-exit-loop` has a loop
   merge with a phi, and `nested-break` breaks from an arm of an inner loop.
 - A buffer-mode matrix: eight V# variants, each on the load and the store side,
-  compared word for word with the interpreter.
-- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`,
+  over one full wave of each size, compared word for word with the interpreter.
+- Aliased bindings: the load and store V#s name one guest buffer; both bindings
+  read back the interpreter's result. Partially overlapping bindings are rejected.
+- Negative runs that must set `BINDING_RANGE`, `BINDING_BASE`, `ABSENT_LANE`
+  (a lane outside the launched lanes, and a lane past a full wave),
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
 
@@ -209,7 +223,9 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip. `neonwake
+reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
+on a device needs one whose subgroup size range includes 64. `neonwake
 vulkan-info` reports each device's `required_size_stage_bits`.
 
 ## Tests and limits
