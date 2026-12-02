@@ -22,7 +22,7 @@ const FIXTURE_TLS: std::ops::Range<u64> = 0x6000_0000..crate::SERVICE.0;
 
 /// The memory operations the pool performs. `Memory` is the only production
 /// implementation; tests wrap it to fail any single step.
-trait Port {
+pub(super) trait Port {
     fn allocate(&self, size: usize) -> Result<BackingId, MemoryError>;
     fn map(&self, range: ByteRange, backing: BackingId) -> Result<Mapping, MemoryError>;
     fn write(&self, address: GuestVa, bytes: &[u8]) -> Result<(), MemoryError>;
@@ -275,14 +275,21 @@ impl ThreadPool {
 
     /// Returns a slot. The next start rewrites the whole block. O(1).
     pub fn exit(&mut self, block: ThreadBlock) -> Result<(), Error> {
-        match self.slots.get(block.slot) {
-            // The token compare decides; the busy bit is defence in depth.
-            Some(slot) if self.busy & (1 << block.slot) != 0 && slot.token == block.token => {
-                self.busy &= !(1 << block.slot);
-                Ok(())
-            }
-            _ => Err(Error::StaleThread),
+        if !self.is_running(&block) {
+            return Err(Error::StaleThread);
         }
+        self.busy &= !(1 << block.slot);
+        Ok(())
+    }
+    /// Whether `block` is a thread this pool started and has not exited. O(1).
+    pub(super) fn is_running(&self, block: &ThreadBlock) -> bool {
+        // The token compare decides; the busy bit is defence in depth.
+        self.slots
+            .get(block.slot)
+            .is_some_and(|slot| self.busy & (1 << block.slot) != 0 && slot.token == block.token)
+    }
+    pub(super) fn memory(&self) -> &Memory {
+        &self.memory
     }
 
     /// Unmaps and frees every slot. Busy while a thread is running. After the
@@ -376,4 +383,4 @@ impl Drop for ThreadPool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
