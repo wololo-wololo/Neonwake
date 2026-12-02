@@ -243,7 +243,7 @@ fn run_tool(result: Result<(), &'static str>) -> ExitCode {
 
 fn unsupported_command() -> ExitCode {
     // Do not echo arguments: they may contain a private title name or local path.
-    eprintln!("Unsupported command. Use --help. Guest execution is not implemented.");
+    eprintln!("Unsupported command. Use --help. Target-title execution is not implemented.");
     ExitCode::from(2)
 }
 
@@ -263,7 +263,7 @@ fn main() -> ExitCode {
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
         ["--status"] => println!(
-            "Stage: Rust bootstrap\nSynthetic replay: CPU oracle and bounded canonical-memory Vulkan execution\nGuest execution: not implemented\nGraphics: Vulkan scheduling and host-authored offscreen checks\nTarget-title compatibility: unverified"
+            "Stage: Rust bootstrap\nSynthetic replay: CPU oracle and bounded canonical-memory Vulkan execution\nGuest execution: Windows x64 authored fixtures only (nw-exec-probe)\nGraphics: Vulkan scheduling and host-authored offscreen checks\nTarget-title compatibility: unverified"
         ),
         ["inspect-shader", _] => return run_tool(inspect(&args[1], true)),
         ["inspect-pm4", _] => return run_tool(inspect(&args[1], false)),

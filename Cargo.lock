@@ -45,6 +45,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-exec"
+version = "0.1.0"
+dependencies = [
+ "nw-loader",
+ "nw-memory",
+ "windows-sys",
+]
+
+[[package]]
 name = "nw-gpu"
 version = "0.1.0"
 
@@ -58,6 +67,13 @@ dependencies = [
 
 [[package]]
 name = "nw-kernel"
+version = "0.1.0"
+dependencies = [
+ "nw-memory",
+]
+
+[[package]]
+name = "nw-loader"
 version = "0.1.0"
 dependencies = [
  "nw-memory",
