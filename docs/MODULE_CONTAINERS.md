@@ -97,3 +97,53 @@ Only after that validation, apply the reader to the private read-only startup
 inventory. Preserve its actual failure categories locally. If source bytes are
 unavailable or the profile is unsupported, stop dependent import/TLS decoding at
 that demonstrated boundary. Do not invent offsets, imports or startup evidence.
+
+## Use and result contract
+
+```powershell
+cargo run --locked -p neonwake -- inspect-module <local-input>
+```
+
+The command reads at most 256 MiB plus one sentinel byte and does not reconstruct
+or execute a module. CLI I/O is O(min(input length, cap + 1)) time and storage,
+separate from the borrowed parser's metadata costs above. Output is redacted JSON:
+structure is valid, unsupported, rejected or untested; payload_mapping is mapped,
+unavailable, rejected or not-attempted. Exit 0 means the bounded payload map was
+proven, 1 means malformed/rejected input and 3 means unavailable/unsupported work.
+Unknown logical_file_bytes is null, never a fabricated zero. Authentication is
+always not-verified, loader_abi not-checked and execution not-attempted. A mapped
+result does not imply the reconstructed ELF meets the existing loader's ABI.
+
+The library's optional reconstruct() supplies independently owned, bounded file
+bytes to existing loader APIs. Tests feed both fixed-address and relocated
+dynamic authored images through canonical Model/Host memory. They verify exact
+payloads, BSS tails, alias identity, a covered PT_DYNAMIC record and rejection
+when it is moved into unproven padding. No native input is executed by these tests.
+
+## Local acceptance
+
+Source revision `85394205` passes formatting, workspace check, Clippy with warnings
+denied, workspace build, debug/release tests and replay/status smoke checks on
+Windows. Debug and release each pass 473 tests, with 25 existing hardware tests
+ignored. This CPU-only change does not add GPU acceptance evidence. The 11 new
+container tests include 10,000 deterministic malformed-input mutations; the CLI
+regression covers mapped, unsupported, malformed and unavailable inputs.
+
+Eleven deliberate defects are caught by tests: shortened metadata acceptance,
+wrong entry selector, physical overlap, missing ownership, missing coverage,
+header disagreement, trailer length, input cap, section-table acceptance, dropped
+dynamic-program support and fabricated unknown size. The mutated files were
+restored before the final clean-source acceptance run. Independent reviews cover
+provenance, input bounds, reporting and algorithm costs.
+
+| Program headers | Container entries | Proven source spans | Logical output bytes |
+| --- | --- | --- | --- |
+| 8 | 16 | 10 | 32,776 |
+| 32 | 64 | 34 | 131,080 |
+| 128 | 256 | 130 | 528,392 |
+
+Payload growth cases independently reconstruct exactly 4 KiB, 64 KiB and 1 MiB
+initialized loads. These counts establish bounded authored-fixture behavior;
+they do not establish title startup, import/TLS coverage or playability. Newer
+payload profiles, transformed bytes, section tables and additional program kinds
+remain explicit research gates. No issue is completed solely by these results.
