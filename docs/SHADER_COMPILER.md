@@ -195,10 +195,12 @@ it and its later reads must. The runner rejects allocations above the device's
 - Within one instruction, SPIR-V doesn't define the order of different lanes'
   stores to the same dword, while the interpreter stores in lane order.
 - Vulkan requires every invocation of the workgroup to reach each `s_barrier`. The
-  interpreter instead releases a barrier when the other waves have ended, so a guest
-  program whose waves end before a barrier others reach has no defined lowering. An
-  invocation that returns early with `LOOP_LIMIT` or at an unreachable block before
-  a barrier can hang the dispatch instead of reporting its status.
+  interpreter instead releases a barrier when the other waves have ended. So
+  `emit_compute` lowers a barrier only if every invocation reaches it: its block
+  must dominate every reachable exit (a guest return or an unreachable block), and
+  no loop may run before it or around it, since the `LOOP_LIMIT` bound returns.
+  Anything else fails with `Error::SkippableBarrier` rather than risking a hang or
+  device loss. This rejects valid guest programs with loops before a barrier.
 - No test catches a missing subgroup barrier around LDS stores: devices tested so
   far keep a subgroup in lockstep without them.
 - Buffers are declared `Aliased` but not `Coherent`. Communication between

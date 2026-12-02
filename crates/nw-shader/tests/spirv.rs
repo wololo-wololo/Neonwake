@@ -114,6 +114,65 @@ fn accesses_without_a_dense_buffer_binding_are_rejected() {
     ));
 }
 
+const S_BARRIER: u32 = 0x0A;
+
+/// s20 counts to 3 in a uniform loop.
+fn counted_loop(code: &mut Vec<u32>) {
+    code.push(s_mov_b32(20, inline_u32(0)));
+    let start = code.len();
+    code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+    code.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+    let delta = start as i32 - (code.len() as i32 + 1);
+    code.push(branch(SOPP_CBRANCH_SCC1, delta));
+}
+
+/// Vulkan leaves a barrier that some invocations never reach undefined, so a
+/// barrier an invocation could skip by leaving first is rejected.
+#[test]
+fn barriers_an_invocation_could_skip_are_rejected() {
+    let finish = |mut code: Vec<u32>| {
+        code.extend(int_programs::store(2));
+        code.push(S_ENDPGM);
+        code
+    };
+    // A loop before the barrier: its iteration bound can end an invocation.
+    let mut before = int_programs::prologue();
+    counted_loop(&mut before);
+    before.push(sopp(S_BARRIER, 0));
+    // A barrier inside a loop.
+    let mut inside = int_programs::prologue();
+    inside.push(s_mov_b32(20, inline_u32(0)));
+    let start = inside.len();
+    inside.push(sopp(S_BARRIER, 0));
+    inside.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+    inside.push(sopc(0x0A, 20, inline_u32(3))); // s_cmp_lt_u32 s20, 3
+    let delta = start as i32 - (inside.len() as i32 + 1);
+    inside.push(branch(SOPP_CBRANCH_SCC1, delta));
+    // A guest return in an arm before the barrier: one wave may end while
+    // another waits.
+    let mut early = int_programs::prologue();
+    early.push(sopc(0x06, 0, inline_u32(0))); // s_cmp_eq_u32 s0, 0
+    early.push(branch(SOPP_CBRANCH_SCC0, 1));
+    early.push(S_ENDPGM);
+    early.push(sopp(S_BARRIER, 0));
+    for (name, code) in [
+        ("loop before", before),
+        ("inside a loop", inside),
+        ("early return", early),
+    ] {
+        let result = lower(&finish(code), 32, 0);
+        assert!(
+            matches!(result, Err(Error::SkippableBarrier { .. })),
+            "{name}: {result:?}"
+        );
+    }
+    // A barrier every invocation passes before a loop is lowered.
+    let mut after = int_programs::prologue();
+    after.push(sopp(S_BARRIER, 0));
+    counted_loop(&mut after);
+    lower(&finish(after), 32, 0).unwrap();
+}
+
 /// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory.
 fn spirv_val() -> PathBuf {
     let name = if cfg!(windows) {

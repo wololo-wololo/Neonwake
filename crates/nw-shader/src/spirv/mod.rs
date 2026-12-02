@@ -35,6 +35,7 @@
 
 mod words;
 
+use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
@@ -102,6 +103,14 @@ pub enum Error {
     TooLarge,
     /// More LDS than a workgroup can have.
     LdsSize(u32),
+    /// A workgroup barrier (`value`) that an invocation could skip by leaving
+    /// first: through a return or unreachable block it does not dominate, or
+    /// through the loop bound of a loop that runs before it. Vulkan leaves a
+    /// barrier that not every invocation reaches undefined (a hang or device
+    /// loss), while the guest releases it once the other waves have ended.
+    SkippableBarrier {
+        value: u32,
+    },
     /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
     /// operand type is invalid, so no valid SPIR-V could be emitted for it.
     Invalid(String),
@@ -189,6 +198,7 @@ pub fn emit_compute(
     // The emitter assumes well-formed SSA and operand types, so a function
     // built or edited outside the translator is checked before lowering.
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
+    check_barriers(function)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
     }
@@ -1687,10 +1697,80 @@ impl<'f> Emitter<'f> {
     }
 }
 
-/// Whether `op`'s result type `t` and operand types `a` are ones its lowering
-/// handles with the interpreter's meaning. Vector arithmetic is rejected: the
-/// interpreter computes only its first component. Lane reads take 32-bit
-/// values only, since other types need `shaderSubgroupExtendedTypes`.
+/// Fails with [`Error::SkippableBarrier`] unless every invocation reaches each
+/// workgroup barrier: its block must dominate every exit an invocation can
+/// reach (a guest return, an unreachable block), and no loop may reach it,
+/// since a loop's iteration bound is an exit of its own. O(v + b + e) for v values, b blocks and e edges.
+fn check_barriers(f: &Function) -> Result<(), Error> {
+    let barriers: Vec<(usize, Value)> = f
+        .order
+        .iter()
+        .flat_map(|&b| {
+            f.block(b)
+                .insts
+                .iter()
+                .filter(|&&v| f.op(v) == Op::Barrier)
+                .map(move |&v| (b.index(), v))
+        })
+        .collect();
+    if barriers.is_empty() {
+        return Ok(());
+    }
+    let succs = crate::ssa::build::block_successors(f);
+    let entry = f.entry.index();
+    let dominance = dom::Dominance::new(&dom::dominators(&succs, entry), entry);
+    // A structured merge nothing branches to (an unreachable block the
+    // structurizer adds) never runs, so it is not an exit.
+    let mut reachable = vec![false; f.blocks.len()];
+    reachable[entry] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let exits: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| {
+            matches!(
+                f.block(b).term,
+                Terminator::Return | Terminator::Unreachable
+            )
+        })
+        .map(|b| b.index())
+        .filter(|&b| reachable[b])
+        .collect();
+    // Loop headers, where the bound is checked, and every block after one.
+    let mut after_loop = vec![false; f.blocks.len()];
+    let mut stack: Vec<usize> = f
+        .order
+        .iter()
+        .filter(|&&b| matches!(f.block(b).merge, Merge::Loop { .. }))
+        .map(|b| b.index())
+        .collect();
+    for &header in &stack {
+        after_loop[header] = true;
+    }
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !after_loop[s] {
+                after_loop[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    for (block, value) in barriers {
+        if after_loop[block] || !exits.iter().all(|&e| dominance.dominates(block, e)) {
+            return Err(Error::SkippableBarrier { value: value.0 });
+        }
+    }
+    Ok(())
+}
+
 /// The register type of an `n`-dword raw buffer access.
 fn dwords(n: u8) -> Type {
     match n {
@@ -1702,6 +1782,10 @@ fn dwords(n: u8) -> Type {
     }
 }
 
+/// Whether `op`'s result type `t` and operand types `a` are ones its lowering
+/// handles with the interpreter's meaning. Vector arithmetic is rejected: the
+/// interpreter computes only its first component. Lane reads take 32-bit
+/// values only, since other types need `shaderSubgroupExtendedTypes`.
 fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
     let scalar_int = |x: Type| x.is_int() && !x.is_vector();
     let all_t = |xs: &[Type]| xs.iter().all(|&x| x == t);
