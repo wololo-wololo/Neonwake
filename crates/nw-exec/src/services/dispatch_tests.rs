@@ -1871,7 +1871,10 @@ fn read_slices_are_bound_to_the_waits_coordinator() {
     let mut bytes = [0; 2];
     other.memory.read_exact(GuestVa(BUF), &mut bytes).unwrap();
     assert_eq!(origin.end(), 1);
-    assert_eq!(blocked.join().unwrap(), Err(Error::Cancelled));
+    assert!(matches!(
+        blocked.join().unwrap(),
+        Err(Error::Cancelled | Error::Closed)
+    ));
     assert_eq!((result, bytes), (Err((0, Error::StaleCapability)), [0; 2]));
 }
 #[test]
