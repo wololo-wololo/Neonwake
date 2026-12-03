@@ -202,9 +202,14 @@ wrong kind is `WrongKind`.
   own `Coordinator::service` call, where the driver revalidates and copies the
   result, and then `Coordinator::complete`. A wait is handed over to
   completion until one succeeds and never again. The move-only token makes a
-  second completion impossible. If the result destination is no longer
-  writable, the service returns a guest error code: what the wait consumed
-  (a signal, a mutex) stays consumed.
+  second completion impossible. The outcome is stored with the resolved
+  wait, so completion never invents one. If the result destination fails
+  `check`, that is a guest fault: the reply closure returns a guest error
+  code in its `Ok` reply, and what the wait consumed (a signal, a mutex)
+  stays consumed. An `Err` from the reply closure is a host failure (such as
+  a copy that fails after a passed check): completion stops, the error comes
+  back with the count completed so far, and the driver ends the session with
+  `Coordinator::abort`.
 - **Order.** Waiters of one object wake in arrival order (FIFO). Completions
   follow resolution order. nw-kernel leaves fairness unspecified; this table
   fixes FIFO so that tests can check it.
@@ -242,25 +247,28 @@ mutexes owned by an exiting thread, P participant slots and R resolved waits:
 | Operation | Time | Cap, checked first |
 | --- | --- | --- |
 | `event`, `mutex`, `thread` | O(log N) | N <= `MAX_OBJECTS` (4,096) |
-| `wait` (immediate or recorded) | O(log N + log W) | W <= `MAX_WAITERS` (64, one per participant slot); waiters per object <= 64 |
+| `wait` (immediate or recorded) | O(log N + log W) | W <= `MAX_WAITERS` (64, one per participant slot) |
 | `signal`, `close` | O(log N + k log W) | none |
 | `reset`, `unlock` | O(log N + log W) | none |
 | `exit` | O(log N + m log N + k log W) | none |
 | `expire` | O(log W) per expired waiter | none |
-| `next_deadline`, `has_ready` | O(1) | none |
-| `complete_ready` | O(P + R) plus one service call per completion; O(R) more per waiter skipped or refused | R <= W |
+| `next_deadline` | O(log W) | none |
+| `has_ready` | O(1) | none |
+| `complete_ready` | O(P + R log W) map work plus one service call per completion; ready-queue removal is bounded by the at most 64 waits skipped in the epoch | R <= W |
 | `drain` | O(N + W) | none |
 
 Memory is O(N + W): one map entry per object and per waiter, one queue entry
 per pending waiter, at most one deadline entry per waiter and one ownership
-entry per owned mutex. `Limits` makes the three caps explicit; the defaults
-are `Limits::DEFAULT`. Every cap is checked before `block` is called or
+entry per owned mutex. `Limits` makes both caps (objects, waiters) explicit;
+the defaults are `Limits::DEFAULT`. A per-object cap would add nothing: every
+waiter is a blocked participant, so the global cap of 64 already bounds each
+object. Every cap is checked before `block` is called or
 anything is recorded, so a refused wait never parks a participant.
 
 ### Evidence
 
-`cargo test -p nw-exec`: 10 pure wait-table tests (plain tokens, manual
-clock) and 10 coordinator tests with real participant threads over the model
+`cargo test -p nw-exec`: 12 pure wait-table tests (plain tokens, manual
+clock) and 11 coordinator tests with real participant threads over the model
 port (`crates/nw-exec/tests/waits.rs`). The test imports, argument layout and
 guest codes are authored for the tests; they are not a console ABI.
 
@@ -271,12 +279,14 @@ guest codes are authored for the tests; they are not a console ABI.
 | Cancel and close wake all 8 blocked waiters; draining afterwards does not fail the session | `cancel_and_close_wake_every_blocked_waiter` |
 | Draining in a live session ends it with `ParticipantLost` | `draining_before_cancel_loses_the_session` |
 | Closing an event wakes its waiters with a guest error; the closed handle is invalid | `deleting_an_event_wakes_its_waiters_with_a_guest_error`, `closing_an_event_wakes_its_waiters_and_closed_handles_stay_invalid` |
-| Zero and expired (relative and wall) timeouts answer in one epoch without a wait; an unwritable result is EFAULT; expiry is exact to the nanosecond | `zero_and_expired_timeouts_answer_without_blocking_and_expiry_is_exact`, `readiness_wins_over_an_expired_deadline_and_expiry_is_inclusive` |
+| Zero and expired (relative and wall) timeouts answer in one epoch without a wait; a result destination that fails `check` is EFAULT (a write failing after a passed check aborts the session); expiry is exact to the nanosecond | `zero_and_expired_timeouts_answer_without_blocking_and_expiry_is_exact`, `readiness_wins_over_an_expired_deadline_and_expiry_is_inclusive` |
 | Wall-clock changes (to 0, `u64::MAX` and later) move neither an absolute-wall nor a relative deadline | `wall_clock_changes_do_not_move_monotonic_deadlines`, `deadlines_convert_wall_time_once_and_reject_overflow` |
 | 1, 8 and 64 waiters: a manual signal wakes all, an auto signal wakes exactly one, in FIFO order, each waiter completed once | `one_eight_and_sixty_four_waiters_wake_by_reset_mode`, `auto_events_wake_one_in_fifo_order_and_coalesce_manual_events_wake_all` |
 | Mutex handoff: 8 threads x 25 locked read-yield-write increments lose none; FIFO handoff, one owner, `NotOwner`, `Deadlock`, `Busy` | `mutex_handoff_keeps_exactly_one_owner`, `mutex_hands_off_to_exactly_one_owner_in_fifo_order` |
 | An exiting owner abandons its mutex for its contender and later lockers and hands its value to the joiner | `an_exiting_owner_abandons_its_mutex_and_hands_its_value_to_the_joiner`, `exit_abandons_owned_mutexes_and_hands_the_value_to_the_joiner` |
+| A mutex received by handoff is owned by its new owner: that owner's exit abandons it for the next waiter and later lockers | `a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits` (unit and coordinator) |
 | Caps refuse before `block` is called | `caps_are_checked_before_anything_blocks` |
+| A refused completion keeps the handed-off mutex and the resolved wait | `a_refused_completion_keeps_what_the_wait_consumed` |
 | A resolved wait is handed over exactly once; refusals and skipped waits keep their place | `a_resolved_wait_is_handed_over_exactly_once` |
 | A failed `block` records nothing and loses no signal | `a_failed_block_records_nothing` |
 | `drain` returns every token and leaves objects usable | `drain_returns_every_token_and_clears_waits` |
@@ -287,8 +297,10 @@ under a 120 s timeout: 100/100 passed in all four, with no timeouts. Every
 coordinator test also bounds its own driver loop (20 s), so a lost wakeup
 fails instead of hanging.
 
-Nineteen targeted mutations of `waits.rs` were each caught by at least one
-test, and the file was restored byte for byte afterwards:
+Twenty-nine targeted mutations of `waits.rs` were each caught by at least one
+test, and the file was restored byte for byte afterwards. Only the one that
+makes the table spin is caught by the per-run timeout; every other one fails
+an assertion:
 
 - lost wakeup: an auto signal with a waiter does not wake it
 - lost wakeup: a stored signal is ignored by a later wait
@@ -296,22 +308,108 @@ test, and the file was restored byte for byte afterwards:
   kept for the next epoch
 - double resolution: `wake` neither guards a resolved waiter nor removes its
   deadline, so expiry resolves a signalled waiter a second time
-- a resolved waiter left in its object queue (caught by a hang under the
-  per-run timeout)
+- a resolved waiter left in its object queue (fails, does not spin, because
+  `wake_all` stops at an entry it cannot resolve)
+- `wake_all` ignoring a failed wake on such a stale entry (spins: timeout)
 - wrong wake count: a manual signal wakes one
 - wrong wake count: an auto signal wakes all
 - deadline off by one: expiry only after the deadline
 - deadline off by one: a zero timeout blocks
 - LIFO instead of FIFO wake order
 - unlock does not hand ownership to the woken waiter (two owners)
+- a handoff does not record the new owner's ownership, so its exit does not
+  abandon the mutex
 - exit does not abandon owned mutexes
 - close does not wake event waiters
 - waiter cap off by one
 - an expired deadline wins over readiness
+- completion reports `Timeout` instead of the recorded outcome
 - `complete_ready` completes waits blocked in the current epoch
 - `drain` leaves threads marked waiting
 - completion leaves the caller marked waiting
 - a timed-out join keeps the join slot
+- relocking an owned mutex blocks instead of `Deadlock`
+- unlock by a non-owner is accepted
+- abandonment is not permanent (a later lock acquires)
+- a second concurrent joiner is accepted
+- closing a running thread detaches it
+- an unrepresentable relative deadline becomes infinite
+- a refused completion drops the resolved wait
+
+### Decisions
+
+Each decision is enforced in `waits.rs`, proved by the tests named in it and
+guarded by a mutation that those tests catch (see Evidence).
+
+- **Decision: the driver-side table supersedes the participant-side kernel
+  waits of the #66/#67 design note** (step 3 of section 2.5, the `admit_wait`
+  rejoin, and the join/mutex/event/sleep rows of section 2.6) — because
+  nw-kernel waits block the calling host thread on a condition variable, a
+  blocked participant is already parked inside `Participant::call` on the
+  coordinator and cannot also wait in the kernel, and the driver must never
+  block. The coordinator's `block`/`complete` rejoin already replaced
+  `admit_wait`, so a participant never readmits itself. Consequence for #66:
+  the guest thread lifecycle calls `Waits::exit` for every guest thread and
+  uses its `Waits::thread` handle as the caller identity, so mutex ownership
+  and abandonment are tracked once, in this table. Proved by every
+  coordinator test in `tests/waits.rs` (waits complete on the driver while the
+  participant stays parked) and by
+  `a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits`;
+  mutations: handoff not recorded as ownership, exit not abandoning.
+- **Decision: FIFO wake order per object; completions in resolution order**
+  — because it is deterministic and testable, it never starves a waiter,
+  and it is the order of FreeBSD's umtx sleep queues among waiters of equal
+  priority. Guest thread priorities are not modelled yet. Proved by
+  `auto_events_wake_one_in_fifo_order_and_coalesce_manual_events_wake_all`,
+  `mutex_hands_off_to_exactly_one_owner_in_fifo_order` and
+  `one_eight_and_sixty_four_waiters_wake_by_reset_mode`; mutation: LIFO.
+- **Decision: guest mutexes are error-checking, and an owner's exit
+  abandons the mutex permanently** — because error-checking is FreeBSD's
+  default `pthread_mutex` type (relock is `EDEADLK`, unlock by a non-owner is
+  `EPERM`), and nw-kernel already defines owner death as permanent
+  `OwnerDied`. A non-robust POSIX mutex would leave its waiters blocked
+  forever; an explicit abandoned result is strictly more diagnosable. Relock
+  is `WaitError::Deadlock`, a non-owner unlock `WaitError::NotOwner`, and an
+  abandoned mutex answers `Outcome::Abandoned` to every later lock: the
+  recursive and robust (`EOWNERDEAD` recovery) kinds are unsupported and have
+  no constructor. Proved by `mutex_hands_off_to_exactly_one_owner_in_fifo_order`,
+  `exit_abandons_owned_mutexes_and_hands_the_value_to_the_joiner` and
+  `an_exiting_owner_abandons_its_mutex_and_hands_its_value_to_the_joiner`;
+  mutations: relock blocks, non-owner unlock accepted, abandonment not
+  permanent.
+- **Decision: one joiner per thread at a time, a successful join releases
+  the handle, and detach is unsupported** — because POSIX leaves concurrent
+  joins undefined and FreeBSD refuses a second joiner (`EINVAL`), and a
+  joined thread's identity must not be reusable. A second joiner is
+  `WaitError::Busy`, a self-join `WaitError::Deadlock`, and closing a running
+  thread is `WaitError::Busy` rather than an implied detach. Proved by
+  `exit_abandons_owned_mutexes_and_hands_the_value_to_the_joiner`; mutations:
+  second joiner accepted, closing a running thread detaches it, a timed-out
+  join keeps the join slot.
+- **Decision: a relative timeout whose deadline does not fit is `Overflow`,
+  a guest error, not an infinite wait** — because nw-kernel's
+  `deadline_after` and `GuestClock` reject overflow rather than saturate, so
+  one rule holds for every deadline, and an unrepresentable value never
+  silently becomes a different wait. Proved by
+  `deadlines_convert_wall_time_once_and_reject_overflow`; mutation: an
+  unrepresentable deadline becomes infinite.
+- **Decision: completion never rolls back what a wait consumed** — because a
+  handed-off mutex or a consumed auto signal may already be observed by other
+  threads, so undoing it would lie to them. This matches FreeBSD, where a
+  failed copy-out reports `EFAULT` without undoing the operation that
+  produced the result. A refused completion keeps the wait resolved, with its
+  outcome and any handed-off ownership, until a later completion succeeds. A
+  result destination that fails `check` gets a guest error code in the
+  reply; a copy that fails after a passed check is a host failure and aborts
+  the session. Proved by `a_refused_completion_keeps_what_the_wait_consumed`,
+  `a_resolved_wait_is_handed_over_exactly_once` and
+  `zero_and_expired_timeouts_answer_without_blocking_and_expiry_is_exact`;
+  mutation: a refused completion drops the resolved wait.
+
+Unsupported objects (semaphores, event flags, condition variables, recursive
+and robust mutexes, detach, priority inheritance) are not in the `Wait` enum
+or the constructors, so no call can reach a fake implementation; the provider
+registry keeps their imports `Unsupported`.
 
 ### Limits
 
@@ -325,8 +423,8 @@ test, and the file was restored byte for byte afterwards:
 - Only the listed objects. Priority inheritance, robust-mutex recovery,
   recursive mutexes, detach, semaphores, event flags and condition variables
   are unsupported.
-- Remaining-time write-back is possible (`Completion::deadline`) but no
-  service uses it yet.
+- No remaining-time write-back. A service that needs it adds the deadline
+  to `Completion` with its first user.
 - Benchmarks (trap path versus direct bridge at 1/8/64 waiters) are a later
   slice.
 
@@ -420,19 +518,3 @@ They are caught now. CI and contributor review are still required.
   `tsc_hz`. The `TSC_AUX` value is still open.
 - **[WOLOLO/#65]** Undefined `STT_NOTYPE` imports are treated as functions for
   provider binding. Object, TLS and other kinds still block.
-- **[WOLOLO]** Waits wake in FIFO order per object, and completions follow
-  resolution order. nw-kernel leaves fairness unspecified. Priority order
-  would need the guest's scheduling contract.
-- **[WOLOLO]** Guest mutexes are error-checking: relocking is `Deadlock` and
-  there is no recursive kind. An owner's exit abandons the mutex permanently
-  (nw-kernel `OwnerDied`); robust-mutex recovery, where the next locker gets
-  ownership with an owner-died code, is unsupported until required.
-- **[WOLOLO]** One joiner per thread at a time, a successful join releases the
-  handle, and detach is unsupported (closing a running thread is `Busy`).
-- **[WOLOLO]** A relative timeout whose deadline does not fit is `Overflow`, a
-  guest error, not an infinite wait. The coordinator's own host-side timeouts
-  instead treat an unrepresentable deadline as none.
-- **[WOLOLO/#66]** A wait whose result destination became unwritable by
-  completion returns a guest error code, but what it consumed (a signal, a
-  mutex) stays consumed. The per-service guest behaviour is part of the
-  private requirement matrix.
