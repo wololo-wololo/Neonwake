@@ -14,8 +14,8 @@ no import that stops at an inserted safepoint poll (see
 calls that are coordinator requests (see
 [Native participant imports](#native-participant-imports)). What it does not prove:
 native placement, native guest memory access under an epoch, version sealing
-of in-place native writes, GPU handoff or target-title fit. Those gates stay open until #64's provider and
-the joint decisions below are accepted.
+of in-place native writes, GPU handoff or target-title fit. Those gates stay open until #64's provider
+implements the port below and passes its tests.
 
 ## Decisions
 
@@ -90,8 +90,13 @@ host FS/GS changes and guest unwinding.
   profile only; the OS worker stack is not canonical guest stack storage.
 - **TLS.** The thread pointer is a guest address held in the participant's
   context, and FS-relative operands become checked accesses at
-  `tp + displacement`. No host FS/GS register is read or changed. The
-  TCB/DTV/static block layout waits for the joint #63/#64/#66 decision.
+  `tp + displacement`. No host FS/GS register is read or changed.
+  Decision: the coordinator treats `tp` as an opaque guest address and does
+  not depend on the TCB/DTV/static block layout — because a checked
+  `tp + displacement` access is correct for any layout; #66 owns the layout
+  (`TlsLayout`) and hands the coordinator only `tp`. Implemented: no
+  coordinator type stores a TCB/DTV offset; the participant API has no
+  layout parameter.
 
 ## Interface
 
@@ -255,7 +260,12 @@ real `nw-memory` ownership:
   With backing-wide ownership, code and data sharing a backing therefore
   block each other until the pins are released.
 - `Coordinator::start` consumes the port, including on Busy; a retry builds
-  a new port. Whether #64's `start` should hand the port back is open.
+  a new port. Decision: #64's native port follows the same rule — because
+  a failed `begin` is all or nothing, so the port holds no ownership worth
+  keeping, and handing it back would add a second, half-started port state
+  to every port method's phase check. Implemented: `Coordinator::start(port,
+  mode)` takes the port by value; `code_pins_block_epochs_and_writers_of_their_backing_until_released`
+  gets `Busy` from `start` and builds a new port for the retry.
 
 A model result is never native evidence, never a successful target fallback
 and never a GPU completion.
@@ -350,6 +360,40 @@ service closure runs or while a participant waits. A panic while the coordinator
 drop, ends the session with `Host` and wakes every waiter. Guest memory access in the model is serialized by the
 coordinator mutex; the native provider does not route guest accesses through
 it.
+
+## Driver notify hook (#67 addition)
+
+The #67 read services added one coordinator API so that host threads other
+than participants can wake the driver. Signatures are in
+`crates/nw-exec/src/coordinator.rs`.
+
+| Rust | Contract |
+| --- | --- |
+| `Coordinator::wait_for_request(timeout) -> Result<Wakeup, Error>` | Blocks until a participant requests a stop (`Wakeup::Request`), a notifier fires (`Wakeup::Notified`) or the timeout passes (`Wakeup::Timeout`). `Err` when the session is cancelled, closed or failed |
+| `Coordinator::notifier() -> Notifier` | A cloneable, `Send + Sync` handle, type-erased over the port, that holds only a weak reference to the coordinator |
+| `Notifier::notify()` | Sets a `notified` flag under the coordinator lock and wakes the waiter. After the coordinator is dropped it does nothing |
+
+`wait_for_request` used to return `bool`. Callers now ask
+`Wakeup::is_request()`. A request and a notification are both read under
+the coordinator mutex that sets them, so a notification sent before the
+driver waits is not lost: the next wait returns `Notified` at once. A
+pending request wins over a pending notification. The notification stays
+set and is returned by the next wait. Each notification is taken by exactly
+one wait, and repeated notifications coalesce. That is enough, because the
+driver looks for all ready work after every wakeup.
+
+Decision: the hook lives in the coordinator, not in a service-side wake
+object with a thread that watches for requests. Because the driver already
+blocks in `wait_for_request`, one flag under the same mutex gives one wait
+with no lost wakeup, no extra host thread and no polling. The previous
+`RequestWatch` design needed a thread that relayed every request and polled
+its own stop flag every 10 ms. Proved by
+`a_notification_wakes_the_driver_and_is_not_lost_before_the_wait`,
+`a_request_wins_over_a_pending_notification_which_stays` and
+`a_notifier_outliving_its_coordinator_does_nothing` (`tests/coordinator.rs`).
+These mutations are each caught by those tests or by the #67 read tests:
+the flag is never set, the flag is never checked, and the flag is consumed
+without being reported.
 
 ## Native safepoint polls
 
@@ -579,23 +623,30 @@ unchanged: its imports are still served on the guest thread.
   slot) is not copied. Enforced by the one-way case of `imports` (a service
   overwrites the copied seventh argument; the guest still reads its own
   value; mutation: the stub writes RAX back into the guest slot).
-- **Decision: the stack is checked and claimed before entry**, because an
-  unusable or shared copy target would otherwise fail only at the first
-  import, after guest code ran, or mix two runs' frames. `stack` must be
-  8 mod 16 (`Stack`), writable for 16 bytes (one O(1) `Participant::write`
-  before entry: `Memory(OutOfBounds)` or `Memory(Permission)` even for a
-  function with no import), and not used by another live participant run of
-  the same runtime and coordinator (`Stack`; an O(log R) set of claimed
-  (coordinator id, stack) pairs, R <= 64). Enforced by the stack cases of
-  `imports` (misaligned, unmapped with and without an import, read-only,
-  two concurrent runs on one stack; mutations: no pre-entry write, no
-  claim).
-- **Decision: a stack claim is per address space**, because a coordinator
-  drives one guest address space, and the same stack address in two spaces
-  is two different stacks: the claim is keyed by the coordinator's id.
-  Enforced by the two-space case of `imports` (runs of two coordinators on
-  one stack address, both requests posted before either reply, neither
-  `Stack`; mutation: claim keyed by the stack alone).
+  #66 guest threads (`Runtime::run_entry`,
+  [TLS lifecycle](TLS_LIFECYCLE.md#guest-threads-nw_execthreadguestthread-slice-6))
+  keep this copy, because the native frame still cannot live in guest
+  memory before #64's native placement, but its target is the thread's own
+  canonical stack: `stack` is the entry RSP, so `[rsp + 16]` is the entry's
+  sentinel there, and their TLS loads read `tp + displacement` through the
+  participant, once per displacement and CPU epoch (then from a per-run
+  cache cleared after every import and slow poll).
+- **Decision: claim canonical frame bytes before entry.** `stack` must be
+  8 mod 16 and its 16-byte frame must be writable in the active port epoch.
+  The port resolves the frozen mapping to its process-unique backing identity
+  and backing offset before any write. The claim rejects both exact aliases
+  and partially overlapping canonical intervals, across runtime instances and
+  coordinators. A frame crossing mappings remains unsupported. Ports without
+  canonical claims reject participant execution explicitly.
+- **Decision: share one canonical interval registry.** Separate memories may
+  reuse guest addresses; distinct aliases of one backing may not reuse live
+  frame bytes. Lookup/insertion/removal cost O(log R), total storage O(R), for
+  R live frames across the process (at most 64 per runtime). A lookup compares
+  at most two neighboring intervals; no temporary allocation. Tests exercise
+  1, 8 and 64 live intervals, both overlap directions and exact adjacency.
+  `canonical_stack` checks two runtimes, canonical aliases, separate memories,
+  permission/range failures, and retry after failed entry. Existing `imports`
+  checks retain the native ABI and request-frame assertions.
 - **Decision: the claim is released before the participant exits**, because
   a driver that observes the exit (the participant leaves the roster) must
   be able to start the next run on that stack at once. The claim lives in
@@ -751,16 +802,23 @@ or cancelled session also fails the `call` that follows).
 4. #66 entry/stack/TLS contexts and #67 typed services on `Request`,
    `Reply`, `block`/`complete` and `check`. Native participant imports are
    done (above): a participant run's imports are typed requests, so #67's
-   services can be driven against native guest code. Next on this path:
-   canonical guest stacks from #66 (removing the frame copy), linker import
-   ids from #65, and a `Reply::Callback` continuation for #66 callbacks.
+   services can be driven against native guest code. #66 guest threads run
+   as participants on canonical stacks and TLS blocks (the frame copy now
+   targets the thread's stack). Next on this path: native stack placement
+   (#64, removing the frame copy), linker import ids from #65, and a
+   `Reply::Callback` continuation for #66 callbacks.
 
 Known limits of this slice, to resolve in those slices:
 
 - The frozen space blocks `Memory::map` for the whole session, so thread
-  stacks, TLS blocks and heap cannot be mapped after start. Either a bounded
-  thread-slot pool is mapped before freezing, or #64 adds a quiesce, unfreeze,
-  edit and refreeze transition with stale-capability rejection.
+  stacks, TLS blocks and heap cannot be mapped after start. Decision: a
+  bounded thread-slot pool mapped before freezing is the first gate (#66's
+  `ThreadPool`) — because it needs no new `nw-memory` API and its 64 slots
+  match the participant limit. A quiesce, unfreeze, edit and refreeze
+  transition is #64's later extension for heap/VM growth; it must require a
+  `Sealed` epoch and reject every capability of the old space as stale.
+  Implemented by #66's `ThreadPool` (#70), which maps every slot before the
+  freeze; this coordinator's `prepare` freezes with a `MappingSnapshot`.
 - A blocked participant waits on the coordinator's condition variable. The
   driver must learn of the guest event itself and call `complete`; there is
   no kernel wait or per-wait cancel handle yet (#67's `nw-kernel` waits).
@@ -793,17 +851,75 @@ Known limits of this slice, to resolve in those slices:
 - Coordinator waits wake every waiter (`notify_all`), and each waiter spins
   up to 256 polls before sleeping. With many participants a per-slot wakeup
   (one condition variable or generation per slot) is the scaling fix.
-- Every import stops all participants, O(P + B) per call. Services that touch
-  no guest memory (clock reads) are a candidate fast path, only with a joint
-  ownership decision and after correctness is shown.
+- Every import stops all participants, O(P + B) per call. Decision: no fast
+  path in this profile, clock reads included — because one stop rule keeps
+  every service ordered against guest memory, and no measurement yet shows
+  the stop cost matters. A later fast path is a #63 change for services
+  declared memory-free, taken only when a benchmark shows the need; it lends
+  no memory, so #64's port is unaffected. Implemented: `Participant::call`
+  always parks and posts a request
+  (`import_is_a_phase_transfer_with_a_blocking_wait_outside_access`,
+  `a_pending_import_closes_admission_before_quiescence`).
 
-## Decisions to agree with #64
+## Decisions at the #64 boundary
 
-- [ ] Port trait shape and identities as above; who implements the native port
-  (in `nw-exec` over `nw-memory` APIs, or in `nw-memory`).
-- [ ] CheckedTranslated first; ExactNative only after the representability
-  planner.
-- [ ] Single driver owns phase changes; imports are parked requests.
-- [ ] Busy on resume keeps the seal; timeout and lost participants are terminal
-  and retain ownership.
-- [ ] Writable aliases of pinned code block epoch start until the frames retire.
+- **Port shape.** Decision: the `MemoryPort` trait, identities and phase
+  errors above are the interface, and #64's native port implements it in
+  `nw-exec` as an adapter over `nw-memory` APIs — because the trait lives in
+  `nw-exec`, which depends on `nw-memory`, so an implementation in
+  `nw-memory` would create a dependency cycle; `ModelPort` already sits
+  there. #64 owns the `nw-memory` primitives the adapter calls (placement
+  planner, native views, sealing). Implemented: `MemoryPort` in
+  `crates/nw-exec/src/coordinator.rs`, with `ModelPort` beside it
+  (`port_rejects_out_of_order_stale_and_duplicate_operations`).
+- **Address mode.** Decision: CheckedTranslated first; ExactNative only
+  after #64's representability planner proves identity placement — because
+  CheckedTranslated works for every layout, and a failed proof must never
+  widen guest access. #64's planner must report a proof or a reason, never
+  a host bias. Implemented: `Coordinator::start` rejects ExactNative on a
+  model port with `UnsupportedProfile`
+  (`model_port_is_never_native_and_logs_the_full_cycle`).
+- **Phase ownership.** Decision: a single driver owns every phase change,
+  and imports are parked requests — because it gives one total order of
+  epochs for sealing and no reentrant host call holds guest memory.
+  Implemented: `quiesce`/`seal`/`resume` take the driver's capabilities and
+  `resume` refuses unanswered requests
+  (`import_is_a_phase_transfer_with_a_blocking_wait_outside_access`,
+  `every_participant_acknowledges_and_a_late_writer_is_sealed`).
+- **Busy and terminal failures.** Decision: Busy on resume hands the seal
+  back; a quiescence timeout and a lost participant are terminal and retain
+  ownership — because a participant that did not stop may still write, so
+  releasing its backings could publish torn bytes. #64's port must keep
+  ownership on these paths until `Memory::shutdown`. Implemented:
+  `begin_is_all_or_nothing_and_resume_busy_keeps_the_seal`,
+  `resume_busy_keeps_the_seal_for_a_later_attempt`,
+  `unacknowledged_helper_times_out_and_closes_the_session`,
+  `lost_participant_is_not_an_acknowledgment`.
+- **Code pins.** Decision: writable aliases of pinned code block epoch start
+  until the frames retire — because a guest write to live translated code
+  is self-modifying code, which stays rejected. #64's `begin` must return
+  `Memory(Busy)` for a writable alias of a pinned backing. Implemented:
+  `code_pins_block_epochs_and_writers_of_their_backing_until_released`.
+- **Import request and reply.** Decision: `Request { import, args, rsp }`
+  and `Reply::Return { rax, rdx }` are the import interface, and stack
+  arguments are read through checked service access — because the SysV
+  psABI puts the seventh and later integer arguments at `[rsp + 8]`, so
+  carrying `rsp` avoids copying an unbounded argument block. Spawn, callback
+  and floating-point values are added as new `Reply`/`Request` fields, not
+  new paths. Implemented: `Request`/`Reply` in `coordinator.rs`
+  (`import_id_and_rsp_reach_the_service_and_stack_arguments_are_checked`,
+  `a_guest_error_is_a_return_value_and_a_host_failure_aborts`).
+- **`MemoryPort::check`.** Decision: #64's port implements `check` with the
+  same resolver as its copies, copying nothing — because a multi-output
+  service must validate every destination before writing any. `check` does
+  not see contention, so a copy that fails after a landed write is terminal.
+  Implemented: `MemoryPort::check`, `ServiceAccess::check`
+  (`check_matches_the_copy_rules_of_each_phase_without_copying`,
+  `check_makes_multi_output_services_all_or_nothing`,
+  `a_copy_that_fails_after_a_write_ends_the_session`).
+- **Wait rejoin.** Decision: driver-side `complete`, rejoining at the next
+  `resume`, replaces the design note's `admit_wait` — because a participant
+  never readmits itself, so rejoining cannot bypass quiescence. Implemented:
+  `Coordinator::block`/`complete`
+  (`a_completed_wait_rejoins_only_at_resume_and_close_wakes_it`,
+  `a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch`).

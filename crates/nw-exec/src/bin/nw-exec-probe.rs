@@ -56,7 +56,11 @@ fn worker() -> Result<(), nw_exec::Error> {
             bench()?;
             return handler.close().map_err(|_| Error::Host);
         }
-        Some("suite" | "loops" | "imports") => {}
+        Some("threads-bench") => {
+            threads_bench()?;
+            return handler.close().map_err(|_| Error::Host);
+        }
+        Some("suite" | "loops" | "imports" | "threads") => {}
         _ => return Err(Error::UnsupportedInstruction),
     }
     let rounds = args
@@ -73,6 +77,10 @@ fn worker() -> Result<(), nw_exec::Error> {
     }
     if args[0] == "imports" {
         imports(rounds)?;
+        return handler.close().map_err(|_| Error::Host);
+    }
+    if args[0] == "threads" {
+        threads(rounds)?;
         return handler.close().map_err(|_| Error::Host);
     }
     let functions = vec![
@@ -555,7 +563,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
             std::thread::scope(|scope| -> Result<(), Error> {
                 // Request the stop first, so the guest parks at its first poll.
                 let quiesced = scope.spawn(|| coordinator.quiesce(LONG));
-                while !coordinator.wait_for_request(LONG)? {}
+                while !coordinator.wait_for_request(LONG)?.is_request() {}
                 let runtime = &runtime;
                 let entry = declarations[index].address;
                 let worker = scope
@@ -1167,6 +1175,608 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         "imports passed rounds={rounds} exact=2 loop={LOOP}x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 reuse={REUSE} spaces=2 one-way=1 fixture-rdx=0"
     );
     eprintln!("loop epochs: {loop_epochs}");
+    Ok(())
+}
+
+/// Guest threads as coordinator participants (#66 slice 6): 1, 8 and 64
+/// concurrent guest threads, each a participant with its own pool slot, run
+/// an import loop and return the TLS word below their thread pointer, which
+/// the driver set to a distinct value through checked service access; each
+/// import's frame copy lies in its own slot's stack, under the entry's
+/// sentinel; join values arrive through the exit hook after the slot is
+/// free. Also: cancelling all 64, a thread whose TLS load faults (only that
+/// thread ends), a slot reused 1,000 times, a dropped and an exhausted
+/// start, and a process entry.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
+    use driver::{LONG, epoch, word};
+    use nw_exec::coordinator::{AddressMode, Coordinator, ModelPort, Reply};
+    use nw_exec::thread::{Exit, GuestThread};
+    use nw_exec::tls::{
+        Arg, ArgBlock, EntryKind, EntryRequest, PoolConfig, RETURN_SENTINEL, StaticTlsPlan,
+        ThreadPool, TlsCaps, TlsLayout,
+    };
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_loader::container::dynamic::Tls;
+    use nw_memory::{Backend, ByteRange, GuestVa, Memory, MemoryStats};
+    use std::sync::{Arc, Mutex, mpsc};
+    let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    let at = |index: u64| f::TEXT + index * 4096;
+    let functions = vec![
+        f::tls_import_loop(at(0)),
+        f::tls_load(),
+        f::tls_echo_loop(at(2)),
+        f::tls_spin(),
+        f::tls_pair(),
+    ];
+    let (program, declarations) = f::load(&functions)?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let (looping, faulting) = (declarations[0].address, declarations[1].address);
+    let (echo, spin) = (declarations[2].address, declarations[3].address);
+    let pair = declarations[4].address;
+    // One module: 8 initialized bytes and an 8-byte zero tail, so the
+    // guest's `fs:[-8]` is the zero tail and `fs:[-64]` lies below the block.
+    const TEMPLATE: u64 = 0x7715_cafe_0000_0001;
+    let module = Tls {
+        address: 0,
+        initialized_bytes: 8,
+        memory_bytes: 16,
+        alignment: 16,
+    };
+    let call = |target: GuestVa| EntryRequest {
+        target,
+        kind: EntryKind::Call,
+        args: [
+            Arg::Value(1),
+            Arg::Value(1),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+        ],
+        block: None,
+    };
+    let value = |tag: u64| 0x5eed_0000_0000_0000 | tag;
+    struct Space {
+        memory: Memory,
+        pool: Arc<Mutex<ThreadPool>>,
+        coordinator: Coordinator<ModelPort>,
+        baseline: MemoryStats,
+    }
+    let space = |slots: usize| -> Result<Space, Error> {
+        let memory = Memory::with_backend(64 << 20, Backend::Model);
+        let baseline = memory.stats()?;
+        let plan = StaticTlsPlan::new(&[&module], TlsLayout::FREEBSD_AMD64, TlsCaps::MAX)?;
+        let config = PoolConfig {
+            base: GuestVa(0x1000_0000),
+            slots,
+            stack_bytes: 16 << 10,
+            guard_bytes: 16 << 10,
+        };
+        // Failure aborts this private Memory; no caller retries its addresses.
+        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)
+            .map_err(|error| error.error())?;
+        let coordinator = Coordinator::start(
+            ModelPort::new(memory.clone()),
+            AddressMode::CheckedTranslated,
+        )?;
+        Ok(Space {
+            memory,
+            pool: Arc::new(Mutex::new(pool)),
+            coordinator,
+            baseline,
+        })
+    };
+    let running = |space: &Space| space.pool.lock().map(|p| p.running()).unwrap_or(usize::MAX);
+    // Closes the session, then the pool; the space must be back at baseline.
+    let finish = |space: Space| -> Result<(), Error> {
+        let coordinator = &space.coordinator;
+        coordinator.close(epoch(coordinator)?).map_err(|e| e.1)?;
+        ensure(coordinator.failure().is_none())?;
+        ensure(running(&space) == 0)?;
+        space.pool.lock().map_err(|_| Error::Thread)?.close()?;
+        ensure(space.memory.stats()? == space.baseline)
+    };
+    // One started thread as the driver sees it.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        tag: u64,
+        tp: GuestVa,
+        rsp: GuestVa,
+        stack: ByteRange,
+        imports: u64,
+    }
+    /// Started threads by participant index.
+    type Table = [Option<Seen>; 64];
+    let seen = |thread: &GuestThread<ModelPort>| -> Result<(usize, Seen), Error> {
+        let entry = thread.entry();
+        ensure(thread.tp() == entry.tp)?;
+        Ok((
+            thread.id().index(),
+            Seen {
+                tag: thread.tag(),
+                tp: entry.tp,
+                rsp: entry.rsp,
+                stack: thread.stack(),
+                imports: 0,
+            },
+        ))
+    };
+    // Starts every thread on the driver's thread, runs each on its own host
+    // thread (sending its `Exit` through the hook), and drives epochs until
+    // `drive` says stop. A driver error cancels first, so every run ends.
+    // Returns the exits sorted by tag.
+    let run_all = |space: &Space,
+                   targets: &[GuestVa],
+                   drive: &mut dyn FnMut(&mut Table) -> Result<(), Error>|
+     -> Result<Vec<Exit>, Error> {
+        let mut table = [None; 64];
+        let mut started = Vec::new();
+        for (tag, &target) in targets.iter().enumerate() {
+            let thread =
+                GuestThread::start(&space.coordinator, &space.pool, &call(target), tag as u64)?;
+            let (index, view) = seen(&thread)?;
+            table[index] = Some(view);
+            started.push(thread);
+        }
+        // Stack isolation: every slot's stack is its own.
+        let stacks: Vec<_> = table.iter().flatten().map(|s| s.stack).collect();
+        for (i, a) in stacks.iter().enumerate() {
+            for b in &stacks[i + 1..] {
+                let (a0, b0) = (a.start().0, b.start().0);
+                ensure(a0 + a.len() <= b0 || b0 + b.len() <= a0)?;
+            }
+        }
+        let (exits, received) = mpsc::channel();
+        let driven = std::thread::scope(|scope| {
+            for thread in started {
+                let exits = exits.clone();
+                let runtime = &runtime;
+                scope.spawn(move || {
+                    let _ = exits.send(thread.run(runtime));
+                });
+            }
+            let driven = drive(&mut table);
+            if driven.is_err() {
+                space.coordinator.cancel();
+            }
+            driven
+        });
+        drop(exits);
+        driven?;
+        let mut all: Vec<Exit> = received.iter().collect();
+        all.sort_by_key(|exit| exit.tag);
+        ensure(all.len() == targets.len())?;
+        // Every exit is delivered after its slot is free.
+        ensure(running(space) == 0)?;
+        Ok(all)
+    };
+    // Serves import loops: each thread's `imports`-th import gets u64::MAX
+    // after its TLS word is set to `value(tag)`; earlier ones get 0. Checks
+    // every request's frame copy and TLS block. Ends when `loops` threads
+    // got their last reply.
+    let serve = |space: &Space, imports: u64, loops: usize, table: &mut Table| {
+        let coordinator = &space.coordinator;
+        {
+            let mut done = 0;
+            while done < loops {
+                let mut sealed = epoch(coordinator)?;
+                // A thread holds its slot until it has exited: every thread
+                // not yet answered for the last time is still running.
+                ensure(running(space) >= loops - done)?;
+                let requests: Vec<_> = sealed.requests().collect();
+                for (id, request) in requests {
+                    let thread = table[id.index()].as_mut().ok_or(Error::Host)?;
+                    // The frame copy is in this thread's own stack, right
+                    // under the entry's return target.
+                    ensure(request.rsp.0 == thread.rsp.0 - 16)?;
+                    let (start, len) = (thread.stack.start().0, thread.stack.len());
+                    ensure(request.rsp.0 >= start && thread.rsp.0 + 8 <= start + len)?;
+                    thread.imports += 1;
+                    let last = thread.imports == imports;
+                    let (tp, tag, first) = (thread.tp, thread.tag, thread.imports == 1);
+                    coordinator.service(&mut sealed, |access| {
+                        ensure(word(access, GuestVa(request.rsp.0 + 16))? == RETURN_SENTINEL.0)?;
+                        ensure(word(access, GuestVa(tp.0 - 16))? == TEMPLATE)?;
+                        // A fresh start's zero tail is explicit, even on a
+                        // reused slot whose previous thread had a value here.
+                        if first {
+                            ensure(word(access, GuestVa(tp.0 - 8))? == 0)?;
+                        }
+                        // FreeBSD amd64 TCB: the self word holds tp.
+                        ensure(word(access, tp)? == tp.0)?;
+                        if last {
+                            access.write(GuestVa(tp.0 - 8), &value(tag).to_le_bytes())?;
+                        }
+                        Ok(())
+                    })?;
+                    let rax = if last { u64::MAX } else { 0 };
+                    coordinator.respond(&mut sealed, id, Reply::Return { rax, rdx: 0 })?;
+                    done += usize::from(last);
+                }
+                coordinator.resume(sealed).map_err(|e| e.1)?;
+            }
+            Ok::<(), Error>(())
+        }
+    };
+    const IMPORTS: u64 = 4;
+    const ECHOES: u64 = 6;
+    // The first round reuses one slot 1,000 times, later rounds 20 times:
+    // each reuse spawns two host threads, and 1,000 in every round would
+    // take the 100-round probe to a fifth of the process deadline.
+    const REUSE: u64 = 1000;
+    const REUSE_LATER: u64 = 20;
+    let mut exits = 0usize;
+    for round in 0..rounds {
+        let reuse = if round == 0 { REUSE } else { REUSE_LATER };
+        // 1, 8 and 64 concurrent guest threads with distinct TLS values.
+        for count in [1, 8, 64] {
+            let space = space(64)?;
+            let targets = vec![looping; count];
+            let all = run_all(&space, &targets, &mut |table| {
+                serve(&space, IMPORTS, count, table)
+            })?;
+            for exit in &all {
+                ensure(
+                    exit.result == Ok(value(exit.tag)) && exit.value() == Some(value(exit.tag)),
+                )?;
+            }
+            exits += all.len();
+            finish(space)?;
+        }
+        // Cancel all: 64 threads loop until the coordinator is cancelled.
+        {
+            let space = space(64)?;
+            let targets = vec![looping; 64];
+            let coordinator = &space.coordinator;
+            let mut cancel = |_: &mut Table| -> Result<(), Error> {
+                for _ in 0..3 {
+                    let mut sealed = epoch(coordinator)?;
+                    let requests: Vec<_> = sealed.requests().collect();
+                    for (id, _) in requests {
+                        coordinator.respond(&mut sealed, id, Reply::Return { rax: 0, rdx: 0 })?;
+                    }
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                }
+                coordinator.cancel();
+                Ok(())
+            };
+            let all = run_all(&space, &targets, &mut cancel)?;
+            ensure(
+                all.iter()
+                    .all(|e| e.result == Err(Error::Cancelled) && e.value().is_none()),
+            )?;
+            // Cancelled is not a session failure; nothing is readmitted.
+            ensure(coordinator.failure().is_none())?;
+            let late = GuestThread::start(coordinator, &space.pool, &call(looping), 99);
+            ensure(matches!(late, Err(Error::Cancelled)) && running(&space) == 0)?;
+            finish(space)?;
+        }
+        // A checked fault (a TLS load below the block, in the guard gap)
+        // ends only that thread; the other seven finish normally and the
+        // session goes on.
+        {
+            let space = space(64)?;
+            let mut targets = vec![looping; 8];
+            targets[3] = faulting;
+            let all = run_all(&space, &targets, &mut |table| {
+                serve(&space, IMPORTS, 7, table)
+            })?;
+            for exit in &all {
+                if exit.tag == 3 {
+                    ensure(matches!(exit.result, Err(Error::Memory(_))) && exit.value().is_none())?;
+                } else {
+                    ensure(exit.result == Ok(value(exit.tag)))?;
+                }
+            }
+            ensure(space.coordinator.failure().is_none())?;
+            finish(space)?;
+        }
+        // The per-epoch TLS cache: a service write to a thread's TLS in a
+        // sealed epoch is seen after resume, both by the thread whose import
+        // it served (the cache is cleared after the import) and by another
+        // thread that was held at a back-edge poll (cleared after the poll).
+        {
+            let space = space(64)?;
+            let coordinator = &space.coordinator;
+            // Echo: each import's RDI is the TLS word read just before it,
+            // which the previous import's service set.
+            let all = run_all(&space, &[echo], &mut |table| {
+                let thread = table.iter_mut().flatten().next().ok_or(Error::Host)?;
+                let mut expected = 0;
+                for k in 1..=ECHOES {
+                    // An epoch may find the thread at its back-edge poll
+                    // instead of its import: resume until it posts.
+                    let (mut sealed, id, request) = loop {
+                        // Quiesce only once the thread posts: until then no
+                        // stop is requested, so the poll after its previous
+                        // import takes the fast path and only the import's
+                        // own cache clear can show the new word.
+                        ensure(coordinator.wait_for_request(LONG)?.is_request())?;
+                        let sealed = epoch(coordinator)?;
+                        let first = sealed.requests().next();
+                        match first {
+                            Some((id, request)) => break (sealed, id, request),
+                            None => coordinator.resume(sealed).map_err(|e| e.1)?,
+                        }
+                    };
+                    ensure(request.args[0] == expected)?;
+                    expected = 0x11 * k;
+                    let tp = thread.tp;
+                    coordinator.service(&mut sealed, |access| {
+                        access.write(GuestVa(tp.0 - 8), &expected.to_le_bytes())
+                    })?;
+                    let rax = if k == ECHOES { u64::MAX } else { 0 };
+                    coordinator.respond(&mut sealed, id, Reply::Return { rax, rdx: 0 })?;
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 1 && all[0].result == Ok(0))?;
+            // Spin (tag 0) waits for a nonzero TLS word; loop (tag 1)
+            // makes one import, whose service sets spin's word. Spin is
+            // running from its start, so it parks at a back-edge poll
+            // (after at least one load) before the epoch is sealed.
+            let all = run_all(&space, &[spin, looping], &mut |table| {
+                let spinner = table
+                    .iter()
+                    .flatten()
+                    .find(|s| s.tag == 0)
+                    .map(|s| s.tp)
+                    .ok_or(Error::Host)?;
+                let quiesced = coordinator.quiesce(LONG)?;
+                let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1)?;
+                let requests: Vec<_> = sealed.requests().collect();
+                ensure(requests.len() == 1)?;
+                coordinator.service(&mut sealed, |access| {
+                    access.write(GuestVa(spinner.0 - 8), &7u64.to_le_bytes())
+                })?;
+                let reply = Reply::Return {
+                    rax: u64::MAX,
+                    rdx: 0,
+                };
+                coordinator.respond(&mut sealed, requests[0].0, reply)?;
+                coordinator.resume(sealed).map_err(|e| e.1)?;
+                // Both end on their own; a stale cache would spin forever.
+                let deadline = std::time::Instant::now() + LONG;
+                while running(&space) != 0 {
+                    ensure(std::time::Instant::now() < deadline)?;
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 2 && all[0].result == Ok(7) && all[1].result == Ok(0))?;
+            // Two displacements in one epoch are two cache entries: the
+            // template at tp - 16 plus the zero tail at tp - 8.
+            let all = run_all(&space, &[pair], &mut |_| {
+                let deadline = std::time::Instant::now() + LONG;
+                while running(&space) != 0 {
+                    ensure(std::time::Instant::now() < deadline)?;
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 1 && all[0].result == Ok(TEMPLATE))?;
+            finish(space)?;
+        }
+        // One slot reused 1,000 times in one session: same tp each time,
+        // freed by every exit, the block rewritten by every start.
+        {
+            let space = space(1)?;
+            let mut tp = None;
+            for _ in 0..reuse {
+                let all = run_all(&space, &[looping], &mut |table| {
+                    let now = table.iter().flatten().next().map(|s| s.tp);
+                    ensure(tp.is_none() || tp == now)?;
+                    tp = now;
+                    serve(&space, 1, 1, table)
+                })?;
+                // Tags restart at 0 for each run_all.
+                ensure(all.len() == 1 && all[0].result == Ok(value(0)))?;
+            }
+            // A service that overwrites the entry's return slot on the
+            // canonical stack: the native return is not the guest's return.
+            let coordinator = &space.coordinator;
+            let all = run_all(&space, &[looping], &mut |_| {
+                let mut sealed = epoch(coordinator)?;
+                let requests: Vec<_> = sealed.requests().collect();
+                ensure(requests.len() == 1)?;
+                for (id, request) in requests {
+                    let slot = GuestVa(request.rsp.0 + 16);
+                    coordinator.service(&mut sealed, |access| access.write(slot, &[0; 8]))?;
+                    let reply = Reply::Return {
+                        rax: u64::MAX,
+                        rdx: 0,
+                    };
+                    coordinator.respond(&mut sealed, id, reply)?;
+                }
+                coordinator.resume(sealed).map_err(|e| e.1)
+            })?;
+            ensure(all.len() == 1 && all[0].result == Err(Error::Stack))?;
+            // A started thread dropped without running exits its
+            // participant (no ParticipantLost) and frees its slot.
+            let dropped = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 9)?;
+            ensure(running(&space) == 1)?;
+            drop(dropped);
+            ensure(running(&space) == 0)?;
+            // With the only slot taken, a second start is Exhausted, and
+            // its participant exits too.
+            let held = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 1)?;
+            let second = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 2);
+            ensure(matches!(
+                second,
+                Err(Error::Tls(nw_exec::tls::Error::Exhausted))
+            ))?;
+            drop(held);
+            // A request rejected after the slot was taken (its argument
+            // block does not fit the 16 KiB stack): the slot is free again,
+            // the participant has exited, and the same slot starts next.
+            let long = vec![b'x'; 9000];
+            let strings: [&[u8]; 2] = [&long, &long];
+            let oversized = EntryRequest {
+                block: Some(ArgBlock {
+                    argv: &strings,
+                    envp: &[],
+                    auxv: &[],
+                }),
+                ..call(looping)
+            };
+            let rejected = GuestThread::start(&space.coordinator, &space.pool, &oversized, 4);
+            ensure(matches!(
+                rejected,
+                Err(Error::Tls(nw_exec::tls::Error::Stack))
+            ))?;
+            ensure(running(&space) == 0)?;
+            let next = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 5)?;
+            ensure(Some(next.tp()) == tp && running(&space) == 1)?;
+            drop(next);
+            // A process entry is not admitted by the native runtime; the
+            // participant exits and the slot is freed.
+            let strings: [&[u8]; 1] = [b"a"];
+            let request = EntryRequest {
+                target: looping,
+                kind: EntryKind::Process,
+                args: [
+                    Arg::Block,
+                    Arg::Value(0),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                ],
+                block: Some(ArgBlock {
+                    argv: &strings,
+                    envp: &[],
+                    auxv: &[],
+                }),
+            };
+            let process = GuestThread::start(&space.coordinator, &space.pool, &request, 3)?;
+            ensure(process.run(&runtime).result == Err(Error::UnsupportedProfile))?;
+            ensure(running(&space) == 0)?;
+            // No participant was lost by any of these.
+            let sealed = space
+                .coordinator
+                .seal(space.coordinator.quiesce(LONG)?)
+                .map_err(|e| e.1)?;
+            space.coordinator.resume(sealed).map_err(|e| e.1)?;
+            finish(space)?;
+            exits += reuse as usize;
+        }
+    }
+    runtime.close()?;
+    println!(
+        "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo{ECHOES}+poll reuse={REUSE}+{REUSE_LATER}x return-slot=1 dropped=1 exhausted=1 late-reject=1 process=rejected exits={exits}"
+    );
+    Ok(())
+}
+
+/// Guest-thread costs (see docs/TLS_LIFECYCLE.md, guest threads): the start,
+/// run and exit of a thread with one TLS load and no import, and TLS-heavy
+/// loops on 1, 16 and 64 concurrent threads. Best of five; timing only.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn threads_bench() -> Result<(), nw_exec::Error> {
+    use nw_exec::coordinator::{AddressMode, Coordinator, ModelPort};
+    use nw_exec::thread::GuestThread;
+    use nw_exec::tls::{
+        Arg, EntryKind, EntryRequest, PoolConfig, StaticTlsPlan, ThreadPool, TlsCaps, TlsLayout,
+    };
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_loader::container::dynamic::Tls;
+    use nw_memory::{Backend, GuestVa, Memory};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    let (program, declarations) = f::load(&[f::tls_word(), f::tls_loop()])?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let module = Tls {
+        address: 0,
+        initialized_bytes: 8,
+        memory_bytes: 16,
+        alignment: 16,
+    };
+    let memory = Memory::with_backend(64 << 20, Backend::Model);
+    let plan = StaticTlsPlan::new(&[&module], TlsLayout::FREEBSD_AMD64, TlsCaps::MAX)?;
+    let config = PoolConfig {
+        base: GuestVa(0x1000_0000),
+        slots: 64,
+        stack_bytes: 16 << 10,
+        guard_bytes: 16 << 10,
+    };
+    // Failure aborts this private Memory; no caller retries its addresses.
+    let pool = Arc::new(Mutex::new(
+        ThreadPool::new(&memory, plan, &[&7u64.to_le_bytes()], config)
+            .map_err(|error| error.error())?,
+    ));
+    let coordinator = Coordinator::start(
+        ModelPort::new(memory.clone()),
+        AddressMode::CheckedTranslated,
+    )?;
+    let request = |target: GuestVa, n: u64| EntryRequest {
+        target,
+        kind: EntryKind::Call,
+        args: [
+            Arg::Value(n),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+        ],
+        block: None,
+    };
+    let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    // Start, run (one TLS load) and exit, one thread at a time.
+    const STARTS: u32 = 2000;
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let at = Instant::now();
+        for _ in 0..STARTS {
+            let thread =
+                GuestThread::start(&coordinator, &pool, &request(declarations[0].address, 0), 0)?;
+            ensure(thread.run(&runtime).result == Ok(0))?;
+        }
+        best = best.min(at.elapsed().as_nanos() as f64 / f64::from(STARTS));
+    }
+    println!("start+run+exit, one TLS load: {best:.0} ns per thread");
+    // TLS-heavy loops: T threads, N loads each, all concurrent.
+    const N: u64 = 200_000;
+    for threads in [1usize, 16, 64] {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let started: Vec<_> = (0..threads)
+                .map(|tag| {
+                    GuestThread::start(
+                        &coordinator,
+                        &pool,
+                        &request(declarations[1].address, N),
+                        tag as u64,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            let at = Instant::now();
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let runs: Vec<_> = started
+                    .into_iter()
+                    .map(|thread| scope.spawn(|| thread.run(&runtime)))
+                    .collect();
+                runs.into_iter().map(|run| run.join()).collect()
+            });
+            let wall = at.elapsed().as_nanos() as f64;
+            for result in results {
+                ensure(result.map_err(|_| Error::Thread)?.result == Ok(0))?;
+            }
+            best = best.min(wall);
+        }
+        println!(
+            "TLS loop, {threads} threads x {N} loads: {:.1} ns per load per thread (wall / N), {:.2} ns per load aggregate (wall / (T N))",
+            best / N as f64,
+            best / (N as f64 * threads as f64)
+        );
+    }
+    let sealed = coordinator
+        .seal(coordinator.quiesce(driver::LONG)?)
+        .map_err(|e| e.1)?;
+    coordinator.close(sealed).map_err(|e| e.1)?;
+    runtime.close()?;
     Ok(())
 }
 

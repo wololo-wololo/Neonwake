@@ -105,6 +105,11 @@ impl Services {
             }
         }
     }
+    /// Open file handles (from `open_file`, not yet closed), for leak
+    /// checks by adapters that own handles. O(1).
+    pub fn open_files(&self) -> Result<usize, Error> {
+        Ok(lock(&self.0.state)?.files.len())
+    }
     pub fn close_file(&self, id: FileHandle) -> Result<(), Error> {
         let file = lock(&self.0.state)?
             .files
