@@ -157,12 +157,15 @@ keeps two kinds of check apart:
   Slice 1 of the lowering also refuses, by register field, what it has no
   lowering and fixture for yet: the window-space transform
   (`PA_CL_VTE_CNTL` 0x300), pos0 other than 4COMP, pos1-pos4, clip and cull
-  distances, point size, the kill flag, and the misc and clip/cull vectors.
+  distances, point size, the kill flag, and the misc and clip/cull vectors, and
+  point lists (`PA_SU_POINT_SIZE`, value 0: the register a point's size comes
+  from is not decoded).
 
 The policy lives here, and not in the register decoder, because it widens as the
 lowering grows while the decoder stays true to the hardware. Then
 `check_mesh_lowering` accepts only `Native` with the stage's wave size
-(`Error::MeshLowering` names `Paired` and the graphics lowerings) and 1..=256/W
+(`Error::MeshLowering` names `Paired` and the graphics lowerings; `select_mesh`
+does not offer them) and 1..=256/W
 waves (`Error::MeshWaves`). A refused request caches nothing. See
 [GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers) and
 [NGG_CONTRACT.md](NGG_CONTRACT.md).
@@ -619,7 +622,10 @@ register-major so a wave's lanes read consecutive words:
 | 2 + waves + k * T_max + t | v_k of thread t, k < 9 |
 
 The draw path writes the subgroup former's values verbatim; a VGPR of an absent
-lane reads 0. s0-s1 and s4-s7 are not modelled (the contract leaves them to the
+lane reads 0. The module computes record words in 32 bits, so
+`LaunchLayout::max_workgroups_per_dispatch` = `floor((2^32 - 1) / words())`
+bounds one dispatch: the draw path splits dispatches against it, as it must
+against `maxMeshWorkGroupCount`. s0-s1 and s4-s7 are not modelled (the contract leaves them to the
 driver) and read as uninitialised registers do.
 
 **Module shape.** The guest program becomes a SPIR-V function `guest`, every exit
@@ -627,10 +633,14 @@ of which returns, called once from `main`:
 
 1. `OpSetMeshOutputsEXT(n, n)` with `n = min(T, T_max)`, in uniform control flow
    before anything is written, so every export writes its slot in place (§9.5).
+   Thread 0 stores zeros to the four allocation words, then an entry workgroup
+   barrier (`AcquireRelease | WorkgroupMemory`) publishes them before any wave
+   runs (§9.3).
 2. `guest()`. `s_sendmsg GS_ALLOC_REQ` is recorded by lane 0 of the sending wave
    (the message is scalar and control flow is wave-uniform): an atomic count of
-   requests and atomic stores of `M0[10:0]` and `M0[22:12]` in three zero-initialised
-   workgroup words. `exp pos0` writes `Position[t]` and records whether pos0 was
+   requests and atomic stores of `M0[10:0]` and `M0[22:12]`, and, if the wave has
+   already executed an export instruction (a private flag every export sets,
+   whatever EXEC holds), the order word. `exp pos0` writes `Position[t]` and records whether pos0 was
    exported without a NaN component; `exp paramN` writes `u32x4` location N at slot
    t; `exp prim` keeps its value in a private variable (§9.4, §9.7, §9.8). Any
    other message or export target is refused (`Error::Unsupported`).
@@ -647,24 +657,32 @@ of which returns, called once from `main`:
 
 **Diagnostics.** Status bits name what the guest did wrong, and the workgroup's
 primitives are culled instead of drawing garbage: `MESH_ALLOCATION` (a second
-request, no request without `PRIMGEN_PASSTHRU_NO_MSG`, counts above T, or
-primitives without vertices), `MESH_INDEX` (a live primitive naming a vertex at or
+request, no request without `PRIMGEN_PASSTHRU_NO_MSG`, counts above T,
+primitives without vertices, or a request after an export of the same wave),
+`MESH_INDEX` (a live primitive naming a vertex at or
 past V), `MESH_LAUNCH` (a record whose T does not need exactly the module's
 waves), `UNDEFINED` (an allocated vertex without its pos0 or parameter export),
-and the compute bits such as `ABSENT_ACCESS`. An export before the request is
-diagnosed only as a missing request: a cross-wave order check would race.
+and the compute bits such as `ABSENT_ACCESS`.
+
+Recorded deviation from contract §9.4: an export by one wave before another
+wave's request is not detected. The waves' relative order is not observable
+without a barrier between them, and adding one would change the guest's
+synchronisation; only the same wave's order is checked, which needs none.
 
 **Requirements.** `Interface::mesh_requirements` gives `mesh::MeshRequirements`,
 the fields of `nw_vulkan::mesh::Requirements` (#92): local size, T_max output
 vertices and primitives, 4 components per parameter, 16 bytes per vertex output
-(pos0 and each parameter) and 4 per primitive, shared memory `LDS + 4 * (3 +
+(pos0 and each parameter) and 4 per primitive, shared memory `LDS + 4 * (4 +
 T_max)`, a required subgroup size of W with full subgroups, BASIC and BALLOT (and
-SHUFFLE when used), and maximal reconvergence. `wave::select_mesh` picks the
-lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else a
-rejection naming each candidate's constraints; `Paired` always fails with
-`NotImplemented`. On a 32-lane-only device (RTX 5090) a wave64 program is
-therefore refused with `SubgroupSize(64)`, never emitted for a size the device
-cannot run.
+SHUFFLE when used), and maximal reconvergence. `mesh::select_mesh` picks the
+lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else
+a rejection naming the constraints `Native` fails. `Paired` is not a candidate
+(the emitter refuses it as `Error::MeshLowering(Paired)`), so on a 32-lane-only
+device (RTX 5090) a wave64 program is refused with `SubgroupSize(64)`, never
+emitted for a size the device cannot run. The guest LDS keeps the compute
+path's zero-initialised workgroup variable (`Interface::lds_bytes`,
+`shaderZeroInitializeWorkgroupMemory`); the mesh state itself has no
+initializer.
 
 **Decisions.**
 
@@ -684,6 +702,24 @@ cannot run.
 - Decision: slice 1 refuses the outputs it has no fixture for by name in
   `check_mesh` rather than emitting them unverified — because a wrong clip distance
   or point size is a silent rendering error.
+- Decision: point lists are refused (`PA_SU_POINT_SIZE`) rather than drawn with a
+  `PointSize` of 1.0 — because the guest's size comes from that register, which is
+  not decoded, and a mesh point without a `PointSize` write has an undefined size
+  (or needs `maintenance5`). Enforced by the policy and `check_mesh_lowering`
+  tests.
+- Decision: the allocation words are zeroed by thread 0 behind an entry barrier,
+  not by `OpConstantNull` initializers (contract §9.3) — because an initializer
+  needs `shaderZeroInitializeWorkgroupMemory`, which the mesh gate does not
+  request. `usable` needs neither: each of the T_max invocations stores its own
+  word before the final barrier and the epilogue reads only words below T_max
+  after it. Enforced by the evaluator, which fails on a read of an unwritten
+  workgroup word without an initializer.
+- Decision: a request after an export of the same wave is detected with a
+  per-invocation private flag, not a per-wave "requested" flag checked at each
+  export — because only one wave requests, so a "requested" flag would flag every
+  export of the other waves; the export flag is set at every export instruction
+  whatever EXEC holds, so it is uniform in the wave and needs no
+  synchronisation. Enforced by the `export-before-request` fixture.
 
 **Costs.** Emission is O(n + p) for n SSA values and p exported parameters; the
 prologue and epilogue are a constant number of instructions (three corners at
@@ -695,19 +731,31 @@ record is `2 + waves + 9 * T_max` words.
 thread ids from the wave index and `v_mbcnt`, LDS and `s_barrier` across waves,
 GS_ALLOC_REQ with counts other than the launched ones, null primitives, each output
 primitive type with the first and the last vertex provoking, waves with no vertices
-or primitives, partial waves, NaN positions, a missing parameter, invalid
-allocations, the no-message passthrough and a mismatched launch. `tests/mesh.rs`
+or primitives, partial waves, NaN and ±infinity positions, a missing parameter,
+invalid allocations (two requests, none, no vertices, requested vertices or
+primitives above T through a wrapping delta, a request after the wave's exports),
+a request with lane 0's EXEC bit clear and one from wave 1, the no-message
+passthrough at 256 vertices and primitives (9-bit counts), a mismatched launch and
+the `T = T_max - W` boundary. param0.z is v5 of each wave's last lane, so an absent
+lane that read the record's junk instead of 0 shows. `tests/mesh.rs`
 runs them in the interpreter against expectations worked out from the formation,
 lowers them, validates every module with `spirv-val` (Vulkan 1.3, ignored without
 the SDK), and executes every module with `tests/mesh/eval.rs`, a SPIR-V evaluator
 that runs one subgroup at a time between barriers in lockstep over structured
 control flow, in both subgroup orders, comparing the outputs with the interpreter's.
+The evaluator enforces the rules the module relies on: an unwritten workgroup word
+without an initializer is undefined and fails when read; every barrier orders
+workgroup memory at its own scope; `OpSetMeshOutputsEXT` is called once, by every
+invocation, with uniform counts, before any output store, and no store reaches a
+slot at or above its count.
 Rejection tests cover each refused message, export, policy field, lowering and wave
 count, an exit before the barrier, and `select_mesh` on a 32-lane-only device.
-Sixteen targeted mutations of the emitter (dropped or moved final barrier, swapped
-connectivity fields, wrong rotation, null bit, NaN test, implicit allocation, lane
-0 recording, request and launch checks, culled indices, usability, launch record
-offsets, output counts, the wave-count check) are each caught. The `Paired` half
+Targeted mutations of the emitter (dropped or moved barriers, barrier scope and
+semantics, `OpSetMeshOutputsEXT` after `guest`, swapped connectivity fields, wrong
+rotation, null bit, NaN test, implicit allocation and its count width, lane 0
+recording, request, order and launch checks, culled indices, usability, launch
+record offsets and absent lanes, the entry zeroing, output counts, the wave-count
+check) are each caught. The `Paired` half
 mapping does not exist in this slice.
 
 **Limits.** No device available runs a wave64 `Native` mesh module (the RTX 5090's

@@ -81,11 +81,12 @@ Selection tries the candidates in order and picks the first whose constraints al
 - **Hardware vertex → `LaneWave`.** Needs nothing from subgroups. `select` takes the
   guest hardware stage: an NGG program that shades vertices is a geometry-stage program.
 - **Geometry (NGG), hull, domain.** Rejected by `select`. An NGG program lowered to a
-  mesh shader (#88) is selected by `select_mesh`: `Native` with the guest's size under
-  the mesh stage's bits (`stages::MESH` in the subgroup and required-size stages,
-  size control, full subgroups, BASIC and BALLOT, maximal reconvergence), then, for
-  wave64, `Paired`, which always fails with `NotImplemented`. A 32-lane-only device
-  thus rejects wave64 NGG naming `SubgroupSize(64)`. See
+  mesh shader (#88) is selected by `mesh::select_mesh`: `Native` with the guest's
+  size under the mesh stage's bits (`stages::MESH` in the subgroup and required-size
+  stages, size control, full subgroups, BASIC and BALLOT, maximal reconvergence).
+  `Paired` is not a candidate: the mesh emitter refuses it
+  (`module_cache::Error::MeshLowering`). A 32-lane-only device thus rejects wave64
+  NGG naming `SubgroupSize(64)`. See
   [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native).
   Passthrough NGG as a host vertex shader is a later #8 package.
 
