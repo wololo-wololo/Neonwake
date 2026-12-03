@@ -145,7 +145,12 @@ fn a_failure_reaches_every_waiter() {
             assert_eq!(result.err(), Some(error.clone()));
         }
         let stats = cache.statistics();
-        assert_eq!((stats.started, stats.joined), (1, THREADS as u64 - 1));
+        assert_eq!(stats.started + stats.joined, THREADS as u64);
+        if workers == 0 {
+            // Exact only without workers: one may finish the job before
+            // the last request, which then starts another.
+            assert_eq!(stats.started, 1);
+        }
         assert_eq!(cache.jobs(), 0);
         assert!(cache.is_empty());
         // A later request is a new job, failing the same way.
@@ -155,7 +160,7 @@ fn a_failure_reaches_every_waiter() {
             JobState::Pending | JobState::Failed(_)
         ));
         assert_eq!(again.wait().err(), Some(error));
-        assert_eq!(cache.statistics().started, 2);
+        assert_eq!(cache.statistics().started, stats.started + 1);
     }
 }
 
@@ -178,9 +183,16 @@ fn joined_requests_receive_one_module_then_hit() {
         mem.write_exact(GuestVa(CODE), &program(7)).unwrap();
         let revalidated = request(&cache, &mem, mapping, local(32)).wait().unwrap();
         assert!(Arc::ptr_eq(&revalidated, &lowered));
+        // Without workers every early request joins; with them, a request
+        // after the job finished hits instead.
         let stats = cache.statistics();
-        assert_eq!((stats.started, stats.joined), (1, THREADS as u64 - 1));
-        assert_eq!((stats.cache.hits, stats.cache.revalidated), (1, 1));
+        assert_eq!(stats.started, 1);
+        assert_eq!(
+            stats.started + stats.joined + stats.cache.hits,
+            THREADS as u64 + 1
+        );
+        assert!(workers > 0 || stats.joined == THREADS as u64 - 1);
+        assert_eq!(stats.cache.revalidated, 1);
         // New bytes evict the retained module and compile again.
         mem.write_exact(GuestVa(CODE), &program(9)).unwrap();
         let changed = request(&cache, &mem, mapping, local(32)).wait().unwrap();
@@ -368,9 +380,8 @@ fn results_for_changed_code_are_not_retained() {
     let hit = request(&cache, &mem, mapping, local(32)).wait().unwrap();
     assert!(Arc::ptr_eq(&hit, &current));
 
-    // Rewriting the same bytes in flight changes the backing version: the
-    // module is still the right one, but its snapshot is stale, so it is
-    // not retained either.
+    // Rewriting the same bytes in flight changes the backing version but
+    // not the code: the job recaptures equal bytes and retains its result.
     let width = local(64);
     let pending = request(&cache, &mem, mapping, width);
     mem.write_exact(GuestVa(CODE), &program(9)).unwrap();
@@ -378,8 +389,8 @@ fn results_for_changed_code_are_not_retained() {
         pending.wait().unwrap().module.words(),
         expected(&mem, mapping, width)
     );
-    assert_eq!(cache.statistics().stale, 2);
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.statistics().stale, 1);
+    assert_eq!(cache.len(), 2);
 }
 
 /// Retention follows the capacity rule, and results are unchanged by it.
@@ -436,4 +447,53 @@ fn capture_failures_start_no_job() {
     ));
     assert_eq!(cache.statistics().started, 0);
     assert_eq!(cache.jobs(), 0);
+}
+
+/// A thread holding an exclusive lease on the code's backing can wait for a
+/// job, run it itself, and shut the cache down: jobs never wait for a lease.
+/// The result is correct but, unable to recheck the code, not retained.
+#[test]
+fn waits_under_an_exclusive_lease_do_not_deadlock() {
+    for workers in [0, 1] {
+        let (mem, mapping) = fixture(&program(7));
+        let words = expected(&mem, mapping, local(32));
+        let cache = SharedModuleCache::new(128, workers);
+        let ticket = request(&cache, &mem, mapping, local(32));
+        let lease = mem.lease(mapping).unwrap();
+        assert_eq!(ticket.wait().unwrap().module.words(), words);
+        if workers == 0 {
+            // A worker may have finished before the lease was taken.
+            assert_eq!(cache.statistics().stale, 1);
+            assert!(cache.is_empty());
+        }
+        cache.shutdown();
+        drop(lease);
+    }
+}
+
+/// A write elsewhere in the code's backing moves its version but not its
+/// bytes: the job's result is still retained, as a lookup would revalidate.
+#[test]
+fn unrelated_writes_to_the_backing_keep_results() {
+    let code = program(7);
+    let size = code.len() + 64;
+    let mem = Memory::new(size);
+    let backing = mem.allocate(size).unwrap();
+    let whole = ByteRange::new(GuestVa(CODE), size as u64).unwrap();
+    let mapping = mem.map(whole, backing, 0, Protection::ReadWrite).unwrap();
+    mem.write_exact(GuestVa(CODE), &code).unwrap();
+    let range = ByteRange::new(GuestVa(CODE), code.len() as u64).unwrap();
+    let data = GuestVa(CODE + code.len() as u64);
+    let cache = SharedModuleCache::new(128, 0);
+    for value in 0..4u32 {
+        let ticket = cache.request(&mem, mapping, range, &options(), local(32));
+        mem.write_exact(data, &value.to_le_bytes()).unwrap();
+        ticket.wait().unwrap();
+    }
+    let stats = cache.statistics();
+    assert_eq!((stats.started, stats.stale, stats.cache.misses), (1, 0, 1));
+    // The first lookup after publication is a hit: publication recaptured
+    // after the write. Later ones revalidate.
+    assert_eq!((stats.cache.hits, stats.cache.revalidated), (1, 2));
+    assert_eq!(cache.len(), 1);
 }

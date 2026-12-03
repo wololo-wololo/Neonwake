@@ -266,50 +266,80 @@ impl ModuleCache {
         self.statistics.hits += 1;
     }
 
-    /// The retained variant for the freshly captured `source`. Unchanged
-    /// bytes revalidate the code at its address; changed bytes evict it. No
-    /// code is inserted, so a lookup that finds nothing retains nothing.
+    /// The retained variant for the freshly captured `source`, or `source`
+    /// back. Unchanged bytes revalidate the code at its address; changed
+    /// bytes evict it, unless its snapshot is newer than `source` (same
+    /// backing, later version): an older capture never evicts newer code.
+    /// No code is inserted, so a lookup that finds nothing retains nothing.
     /// O(n + k * o).
     pub(crate) fn revalidate(
         &mut self,
-        source: &Snapshot,
+        source: Snapshot,
         options: &TranslateOptions,
         lowering: Lowering,
-    ) -> Option<Arc<Lowered>> {
+    ) -> Result<Arc<Lowered>, Snapshot> {
         let start = source.identity().range.start().0;
-        let code = self.codes.get_mut(&start)?;
+        let Some(code) = self.codes.get_mut(&start) else {
+            return Err(source);
+        };
+        let newer = code.supersedes(&source);
         if code.source.bytes() != source.bytes() {
-            self.evict(start);
-            return None;
+            if !newer {
+                self.evict(start);
+            }
+            return Err(source);
         }
-        code.source = source.clone();
-        let lowered = code.variant(options, lowering)?;
+        let Some(lowered) = code.variant(options, lowering) else {
+            if !newer {
+                code.source = source.clone();
+            }
+            return Err(source);
+        };
+        if !newer {
+            code.source = source;
+        }
         self.statistics.revalidated += 1;
-        Some(lowered)
+        Ok(lowered)
     }
 
     /// Counts a compilation and retains its `lowered` result, compiled from
     /// `source`, as [`Self::module`] retains a miss and under the same
-    /// capacity. The caller checks that `source` is current first: an older
-    /// one would evict variants of newer bytes. O(n + k * o).
+    /// capacity. The caller checks that `source` is current first. Returns
+    /// false, retaining nothing, if the code at the address has a newer
+    /// snapshot of other bytes. O(n + k * o).
     pub(crate) fn publish(
         &mut self,
         source: Snapshot,
         options: &TranslateOptions,
         lowering: Lowering,
         lowered: Arc<Lowered>,
-    ) {
+    ) -> bool {
         let start = source.identity().range.start().0;
+        match self.codes.get(&start) {
+            Some(code) if code.supersedes(&source) => {
+                if code.source.bytes() != source.bytes() {
+                    return false;
+                }
+            }
+            _ => self.adopt(source),
+        }
         self.statistics.misses += 1;
-        self.adopt(source);
-        let code = self.codes.get(&start).expect("just adopted");
+        let code = self.codes.get(&start).expect("present or just adopted");
         if code.variant(options, lowering).is_none() {
             self.retain(start, options, lowering, lowered);
         }
+        true
     }
 }
 
 impl Code {
+    /// Whether this code's snapshot is a later capture of the same backing
+    /// than `source`. O(1).
+    fn supersedes(&self, source: &Snapshot) -> bool {
+        let (ours, theirs) = (self.source.identity(), source.identity());
+        ours.backing == theirs.backing && ours.version > theirs.version
+    }
+
     /// The variant compiled with `options` and lowered as `lowering`. O(k * o).
     fn variant(&self, options: &TranslateOptions, lowering: Lowering) -> Option<Arc<Lowered>> {
         self.variants
@@ -454,5 +484,38 @@ mod tests {
             cache.clear();
             assert!(cache.codes.is_empty());
         }
+    }
+
+    /// An older capture of the same backing never evicts or replaces code
+    /// retained from a newer one: not when looking up, not when publishing.
+    #[test]
+    fn older_captures_do_not_evict_newer_code() {
+        let memory = Memory::new(4);
+        let backing = memory.allocate(4).unwrap();
+        let range = ByteRange::new(GuestVa(0x1000), 4).unwrap();
+        let mapping = memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        let mut options = TranslateOptions::compute(32, 0);
+        options.strict_mode_writes = true;
+        let lowering = Lowering::Compute {
+            local_size: [32, 1, 1],
+            lds_bytes: 0,
+        };
+        let end = crate::testing::asm::S_ENDPGM.to_le_bytes();
+        memory.write_exact(range.start(), &[0; 4]).unwrap();
+        let old = Snapshot::capture(&memory, mapping, range).unwrap();
+        memory.write_exact(range.start(), &end).unwrap();
+        let mut cache = ModuleCache::new();
+        let lowered = cache
+            .module(&memory, mapping, range, &options, lowering)
+            .unwrap();
+        assert!(cache.revalidate(old.clone(), &options, lowering).is_err());
+        assert_eq!((cache.len(), cache.statistics().evicted), (1, 0));
+        assert!(!cache.publish(old, &options, lowering, lowered.clone()));
+        assert_eq!(cache.len(), 1);
+        let current = Snapshot::capture(&memory, mapping, range).unwrap();
+        let hit = cache.revalidate(current, &options, lowering).ok().unwrap();
+        assert!(Arc::ptr_eq(&hit, &lowered));
     }
 }

@@ -60,13 +60,28 @@ impl Snapshot {
     /// combining bytes from different points in time or acquiring leases in a cycle.
     /// Multiple descriptor snapshots are not implicitly claimed to be simultaneous.
     pub fn capture(memory: &Memory, mapping: Mapping, range: ByteRange) -> Result<Self, Error> {
+        Self::capture_with(memory, mapping, range, Memory::lease_read)
+    }
+
+    /// [`Self::capture`] without waiting: fails with `Busy` while a writer
+    /// holds the backing, so it is safe on any thread.
+    pub fn try_capture(memory: &Memory, mapping: Mapping, range: ByteRange) -> Result<Self, Error> {
+        Self::capture_with(memory, mapping, range, Memory::try_lease_read)
+    }
+
+    fn capture_with(
+        memory: &Memory,
+        mapping: Mapping,
+        range: ByteRange,
+        lease: fn(&Memory, Mapping) -> Result<nw_memory::CpuLease, nw_memory::Error>,
+    ) -> Result<Self, Error> {
         if range.len() > crate::MAX_CODE_BYTES as u64
             || !range.len().is_multiple_of(4)
             || !range.start().0.is_multiple_of(4)
         {
             return Err(Error::InvalidRange);
         }
-        let lease = memory.lease_read(mapping)?;
+        let lease = lease(memory, mapping)?;
         let mut bytes = vec![0; range.len() as usize];
         lease.read(range.start(), &mut bytes)?;
         let (backing, version) = lease.backing_version()?;

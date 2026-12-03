@@ -145,15 +145,19 @@ placeholder. A fixed pool of workers runs queued jobs in the background, so a
 request made early progresses before its wait; a waiter whose job is still queued
 runs it itself, so a wait never queues behind other jobs (zero workers run every
 job on the first waiter). A job compiles the bytes its requesters captured; a
-request that captures other bytes is another job. The result is retained only if
-the job's snapshot is still current after compiling, otherwise it counts as stale
-and is not published. Dropping a ticket withdraws it, and a queued job without
+request that captures other bytes is another job. After compiling, the job
+recaptures its code without waiting and retains the result only if the bytes are
+unchanged, as a lookup revalidates; changed bytes, a backing busy with a writer,
+or newer code already retained make it stale, and it is not published. An older
+capture never evicts code retained from a newer capture of the same backing. Dropping a ticket withdraws it, and a queued job without
 requesters is cancelled. `shutdown` (and drop) fails new requests and queued jobs
 with `ShutDown`, releases retained modules and joins the workers; a running job
 still delivers its result. A compiler panic fails its job with `Panicked`. One
 mutex guards all state, with a condition variable per job and one for the
 workers; memory leases and compilation never run under it, so there is no lock
-order to follow and a held memory lease cannot stall the cache. A current hit
+order to follow. `request` takes a waiting read lease, so like `module` it must not
+run while the thread holds an exclusive lease on the code's backing; jobs only try
+leases, so `wait` and `shutdown` are safe under any lease. A current hit
 takes O(k * o) under the lock plus one lease; otherwise a request captures in
 O(n) outside it and takes O(n + (k + j) * o + j * n) under it for j pending jobs
 at the address. A finished job wakes only its own requesters. Retention keeps

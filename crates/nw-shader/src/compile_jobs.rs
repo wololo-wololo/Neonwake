@@ -21,12 +21,15 @@
 //! **Code changes.** A job compiles the bytes captured when it was created,
 //! and its requesters, who all captured equal bytes, receive that module, as
 //! [`ModuleCache::module`] returns the module of the bytes it captured. A
-//! request that captures other bytes never joins that job. The result is
-//! retained only if the job's snapshot is still current after compiling
-//! (same mapping, unchanged backing version); otherwise it is not published
-//! and counts as [`JobStatistics::stale`]. A write between that check and
-//! publication changes the backing version, so the next lookup recaptures
-//! and compares the bytes, as for any snapshot.
+//! request that captures other bytes never joins that job. After compiling,
+//! the job captures its code again without waiting and retains the result
+//! with that fresh snapshot only if the bytes are unchanged, as a lookup
+//! revalidates; otherwise (changed bytes, a backing busy with a writer, or
+//! newer code already retained) nothing is published and the result counts
+//! as [`JobStatistics::stale`]. An older capture never evicts code retained
+//! from a newer one of the same backing. A write after the recapture
+//! changes the backing version, so the next lookup recaptures and compares
+//! the bytes, as for any snapshot.
 //!
 //! **Cancellation and shutdown.** Dropping a ticket withdraws its requester.
 //! A queued job whose last requester withdraws is cancelled and never
@@ -40,16 +43,21 @@
 //! **Locks.** One mutex guards all state: the retained modules, the jobs,
 //! the queue and the statistics. Each job has a condition variable on that
 //! mutex, and the workers share one. No other lock is taken while it is held:
-//! memory leases (capture, currency checks) and compilation run outside it,
-//! so a writer holding a memory lease cannot stall the cache, and there is no
-//! lock order to violate. Mutex poisoning is ignored: the state is never left
-//! inconsistent across code that can panic.
+//! memory leases and compilation run outside it, so there is no lock order
+//! to violate. [`SharedModuleCache::request`] captures and checks code with
+//! a waiting read lease, so, like [`ModuleCache::module`], it must not be
+//! called while this thread holds an exclusive lease on the code's backing.
+//! Jobs only try a lease and never wait for one, so [`Ticket::wait`] and
+//! [`SharedModuleCache::shutdown`] are safe while holding any lease. Mutex
+//! poisoning is ignored: the state is never left inconsistent across code
+//! that can panic.
 //!
 //! **Cost.** For n code bytes, k variants at the address, o option entries
 //! and j pending jobs at the address: a current hit takes O(k * o) under the
 //! lock and one lease outside it; otherwise a request captures the code in
 //! O(n) outside the lock and takes O(n + (k + j) * o + j * n) under it. A
-//! finished job wakes only its own requesters. Retention is bounded by the
+//! job adds one O(n) recapture outside the lock and O(n + k * o) under it to
+//! publish. A finished job wakes only its own requesters. Retention is bounded by the
 //! [`ModuleCache`] capacity; live jobs by the live tickets plus the jobs
 //! running; the queue by the jobs started since a worker last drained it.
 
@@ -86,7 +94,9 @@ pub enum JobState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JobStatistics {
-    /// Retained-module lookups. `misses` counts the job results retained.
+    /// Retained-module lookups. `misses` counts the job results whose code
+    /// was unchanged after compiling, offered for retention (at capacity,
+    /// not retained).
     pub cache: ModuleCacheStatistics,
     /// Jobs created: one per distinct pending key.
     pub started: u64,
@@ -94,7 +104,9 @@ pub struct JobStatistics {
     pub joined: u64,
     /// Queued jobs whose requesters all withdrew before they ran.
     pub cancelled: u64,
-    /// Compiled modules not retained because their code changed meanwhile.
+    /// Compiled modules not offered for retention: their code changed
+    /// meanwhile, its backing was busy with a writer, or newer code is
+    /// retained at the address.
     pub stale: u64,
 }
 
@@ -178,7 +190,12 @@ impl SharedModuleCache {
                 let shared = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("nw-shader-compile-{i}"))
-                    .spawn(move || work(&shared))
+                    // One large stack per worker, which its compilations
+                    // share instead of starting one each.
+                    .spawn(move || {
+                        crate::stack::with_large_stack(|| work(&shared))
+                            .unwrap_or_else(|_| work(&shared));
+                    })
                     .ok()
             })
             .collect();
@@ -219,9 +236,10 @@ impl SharedModuleCache {
         if state.shut_down {
             return Ticket::done(Err(JobError::ShutDown));
         }
-        if let Some(lowered) = state.cache.revalidate(&source, options, lowering) {
-            return Ticket::done(Ok(lowered));
-        }
+        let source = match state.cache.revalidate(source, options, lowering) {
+            Ok(lowered) => return Ticket::done(Ok(lowered)),
+            Err(source) => source,
+        };
         let start = range.start().0;
         let State {
             jobs,
@@ -448,17 +466,22 @@ fn claim(state: &mut State, id: u64) -> Option<Arc<Input>> {
     Some(job.input.clone())
 }
 
-/// Compiles a job's input, outside the lock.
+/// Compiles a job's input, outside the lock, then captures its code again
+/// without waiting: the result is published with that fresh snapshot if the
+/// bytes are unchanged. A backing busy with a writer (possibly the waiting
+/// thread itself) publishes nothing rather than waiting for it.
 fn run(input: &Input) -> Outcome {
     catch_unwind(AssertUnwindSafe(|| {
         let result = module_cache::lower(input.source.clone(), &input.options, input.lowering)
             .map(Arc::new)
             .map_err(JobError::Compile);
-        let current = result.is_ok() && input.source.is_current(&input.memory).unwrap_or(false);
-        Outcome {
-            publish: current.then(|| input.source.clone()),
-            result,
-        }
+        let identity = input.source.identity();
+        let publish = result
+            .is_ok()
+            .then(|| Snapshot::try_capture(&input.memory, identity.mapping, identity.range).ok())
+            .flatten()
+            .filter(|fresh| fresh.bytes() == input.source.bytes());
+        Outcome { result, publish }
     }))
     .unwrap_or(Outcome {
         result: Err(JobError::Panicked),
@@ -473,13 +496,13 @@ fn finish(state: &mut State, id: u64, outcome: Outcome) {
     if let Ok(lowered) = &outcome.result
         && !state.shut_down
     {
-        match outcome.publish {
-            Some(source) => {
-                state
-                    .cache
-                    .publish(source, &input.options, input.lowering, lowered.clone());
-            }
-            None => state.statistics.stale += 1,
+        let published = outcome.publish.is_some_and(|source| {
+            state
+                .cache
+                .publish(source, &input.options, input.lowering, lowered.clone())
+        });
+        if !published {
+            state.statistics.stale += 1;
         }
     }
     let job = state.jobs.get_mut(&id).expect("running job");
