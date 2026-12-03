@@ -353,7 +353,7 @@ pub(crate) fn check_support(
     Ok(subgroup)
 }
 
-fn has_feature(details: &Details, name: &str) -> bool {
+pub(crate) fn has_feature(details: &Details, name: &str) -> bool {
     details.features.iter().any(|&(n, on)| n == name && on)
 }
 
