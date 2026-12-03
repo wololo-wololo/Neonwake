@@ -1003,13 +1003,15 @@ impl Gpu {
         ash::ext::descriptor_buffer::Device::new(&self.context.instance, &self.device)
     }
 
-    /// Waits until the timeline reaches `value`, at most the last submitted
-    /// one, and returns the completed value. After [`TIMEOUT_NS`] it fails
+    /// Waits for `value` with a host wait. After [`TIMEOUT_NS`] it fails
     /// with `Vulkan(TIMEOUT)`, and the work stays pending.
     pub fn wait(&mut self, value: u64) -> Result<u64, Error> {
+        if value > self.latest || self.uncertain {
+            return Err(Error::CompletionUnknown);
+        }
         injected(Call::Wait)?;
         let semaphores = [self.timeline];
-        let values = [value.min(self.latest)];
+        let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
@@ -1017,7 +1019,12 @@ impl Gpu {
         // device, which the field invariant gives. Waiting at most for
         // `latest` waits only for a signal that was submitted.
         unsafe { self.device.wait_semaphores(&info, TIMEOUT_NS) }?;
-        self.completed()
+        if value == self.latest {
+            self.in_flight = false;
+        }
+        // A later value observed by a counter query may have signaled after
+        // the host wait. Return only the prefix covered by that wait.
+        Ok(value)
     }
 
     pub fn completed(&mut self) -> Result<u64, Error> {

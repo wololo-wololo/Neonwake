@@ -31,6 +31,7 @@ use std::ptr;
 
 use ash::vk;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
+use nw_shader::ssa::Stage;
 
 use crate::check::{HOST_READ, SHADER_WRITE, compute_pipeline_with};
 use crate::gpu::{Features, Gpu};
@@ -275,10 +276,14 @@ struct Mapped {
 impl Mapped {
     /// # Safety
     ///
-    /// The caller must ensure that `pointer` is valid for reads and writes of
-    /// `len` bytes while this value lives, that nothing else accesses them,
-    /// and that the device does not access a range while it is read or written.
+    /// The caller must ensure that `pointer` is non-null and valid for reads and
+    /// writes of `len` bytes in a single allocation while this value lives.
+    /// No other access may overlap initialization or any subsequent host access.
     unsafe fn new(pointer: *mut u8, len: usize) -> Self {
+        assert!(len <= isize::MAX as usize);
+        // SAFETY: the caller provides the full writable range with no other
+        // access during initialization. Raw writes need no initialized bytes.
+        unsafe { pointer.write_bytes(0, len) };
         Self { pointer, len }
     }
 
@@ -286,8 +291,8 @@ impl Mapped {
     fn range(&mut self, offset: usize, len: usize) -> &mut [u8] {
         assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
         // SAFETY: the range is inside the mapping, by the check above and
-        // `new`'s precondition, which also excludes other accesses. `&mut
-        // self` makes this slice the only one.
+        // `new`'s precondition, which also excludes concurrent access. `new`
+        // initialized these bytes and `&mut self` makes this slice the only one.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.add(offset), len) }
     }
 
@@ -315,6 +320,13 @@ fn align(value: u64, alignment: u64) -> u64 {
     value.next_multiple_of(alignment.max(1))
 }
 
+fn mapped_size(bytes: u64) -> Result<usize, Error> {
+    if bytes == 0 || bytes > isize::MAX as u64 {
+        return Err(Error::InvalidMemoryRange);
+    }
+    Ok(bytes as usize)
+}
+
 /// Runs `module` once per dispatch, as `groups` workgroups each, binding
 /// every dispatch's control words and buffers through a descriptor ring of
 /// `records` records, with at most `per_submit` dispatches per submission.
@@ -325,15 +337,16 @@ fn align(value: u64, alignment: u64) -> u64 {
 ///
 /// Inputs are checked as [`crate::guest::run_compute`] checks them, except
 /// that bindings within one dispatch must not overlap: aliases are rejected
-/// with [`Error::GuestInterface`], as are an empty batch, `groups` outside
+/// with [`Error::GuestInterface`], as are non-compute modules, an empty batch, `groups` outside
 /// `1..=65535`, `records` outside `1..=MAX_RECORDS`, `per_submit` outside
 /// `1..=records` and more
 /// than `2^27` bytes of buffers in all. A device without the descriptor
 /// buffer model fails with [`Error::UnsupportedBinding`], naming what it
 /// lacks: an explicit skip, never a pass.
 ///
-/// O(d (b + c) + w) host time and memory for d dispatches of b bindings and c
-/// control words, and w buffer words; O(r (b + c) + w) device memory for r
+/// O(d (b log b + c) + w) host time and O(d (b + c) + w) host memory for d
+/// dispatches of b bindings and c control words, and w buffer words.
+/// O(r (b + c) + w) device memory for r
 /// records. No
 /// descriptor set, pool or other Vulkan object is created per dispatch; one
 /// command buffer is created per submission and freed when it retires.
@@ -346,7 +359,8 @@ pub fn run_compute_batch(
     per_submit: usize,
 ) -> Result<BatchRun, Error> {
     let interface = module.interface();
-    if dispatches.is_empty()
+    if interface.stage != Stage::Compute
+        || dispatches.is_empty()
         || !(1..=65535).contains(&groups)
         || !(1..=MAX_RECORDS).contains(&records)
         || !(1..=records).contains(&per_submit)
@@ -440,9 +454,11 @@ pub fn run_compute_batch(
     // Saturating: a product past the device's range fails the gate.
     let descriptor_bytes = descriptor_stride.saturating_mul(records as u64);
     gate(descriptor_bytes)?;
+    let descriptor_bytes = mapped_size(descriptor_bytes)?;
     let storage_alignment = limits.min_storage_buffer_offset_alignment;
     let control_len = u64::from(interface.control_words()) * 4;
     let control_stride = align(control_len, storage_alignment);
+    let control_bytes = mapped_size(control_stride.saturating_mul(records as u64))?;
     // Each binding of each dispatch at an aligned offset of one buffer.
     let mut data_offsets = Vec::with_capacity(dispatches.len());
     let mut cursor = 0u64;
@@ -452,11 +468,11 @@ pub fn run_compute_batch(
             cursor = align(cursor, storage_alignment);
             offsets.push(cursor);
             cursor += buffer.words.len() as u64 * 4;
+            if cursor > MAX_BUFFER_BYTES as u64 {
+                return Err(Error::GuestInterface);
+            }
         }
         data_offsets.push(offsets);
-    }
-    if cursor > MAX_BUFFER_BYTES as u64 {
-        return Err(Error::GuestInterface);
     }
     let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
     let address = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -481,13 +497,9 @@ pub fn run_compute_batch(
     let (data, control, descriptors) = unsafe {
         (
             gpu.buffer(data_bytes.len(), storage | address, host)?,
+            gpu.buffer(control_bytes, storage | address, coherent)?,
             gpu.buffer(
-                (control_stride * records as u64) as usize,
-                storage | address,
-                coherent,
-            )?,
-            gpu.buffer(
-                descriptor_bytes as usize,
+                descriptor_bytes,
                 vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | address,
                 coherent,
             )?,
@@ -606,9 +618,8 @@ pub fn run_compute_batch(
                 // device-address usage, aligned to and within the storage
                 // limits, and `storageBufferDescriptorSize` bytes of output.
                 // Offsets are aligned to `minStorageBufferOffsetAlignment`, and
-                // so are the buffers' base addresses: allocations meet every
-                // memory-requirements alignment, and a storage buffer's
-                // includes that limit. Each range is in its buffer and at
+                // Vulkan guarantees the same alignment for storage-buffer
+                // addresses bound at memory offset zero. Each range fits and is at
                 // most 2^27 bytes, the minimum range limit.
                 unsafe { functions.get_descriptor(&get, target) };
                 stats.descriptor_writes += 1;
@@ -700,6 +711,59 @@ mod measure;
 mod tests {
     use super::*;
     use crate::tests::profile;
+
+    #[test]
+    fn mapped_slices_start_with_initialized_bytes() {
+        let mut bytes = [0xffu8; 12];
+        // SAFETY: this live array is writable and is not otherwise accessed
+        // while the mapping is used. It has no device access.
+        let mut mapped = unsafe { Mapped::new(bytes.as_mut_ptr(), bytes.len()) };
+        assert_eq!(mapped.range(0, 12), [0; 12]);
+        mapped.write(4, &[0x0102_0304]);
+        assert_eq!(mapped.read_u32(4), 0x0102_0304);
+    }
+
+    #[test]
+    fn mapped_sizes_fit_the_slice_address_space() {
+        assert!(matches!(mapped_size(0), Err(Error::InvalidMemoryRange)));
+        assert!(matches!(
+            mapped_size(isize::MAX as u64 + 1),
+            Err(Error::InvalidMemoryRange)
+        ));
+        assert_eq!(mapped_size(isize::MAX as u64).unwrap(), isize::MAX as usize);
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn timeline_wait_reports_only_the_waited_prefix() {
+        let Opened {
+            context,
+            physical,
+            family,
+            messages,
+            ..
+        } = open(0).unwrap();
+        // SAFETY: open supplies a supported device from this context, its
+        // graphics and compute queue family, and the required base features.
+        let mut gpu =
+            unsafe { Gpu::new(context, physical, family, &[], Features::default()) }.unwrap();
+        for value in [1, 2] {
+            let checkpoint = gpu.checkpoint();
+            let cmd = gpu.begin().unwrap();
+            // SAFETY: a recording command buffer with no rendering or query
+            // scope, and exclusive access through gpu.
+            unsafe { gpu.device().end_command_buffer(cmd) }.unwrap();
+            gpu.seal(checkpoint, value).unwrap();
+            // SAFETY: cmd is executable, never submitted, in the sealed
+            // batch, and value is the next timeline value.
+            unsafe { gpu.enqueue(&[cmd], value) }.unwrap();
+        }
+        assert_eq!(gpu.wait(2), Ok(2));
+        assert_eq!(gpu.wait(1), Ok(1));
+        assert_eq!(gpu.wait(3), Err(Error::CompletionUnknown));
+        gpu.finish().unwrap();
+        assert!(messages.is_empty());
+    }
 
     fn with_descriptor_buffer(db: Option<DescriptorBufferProfile>, address: bool) -> Profile {
         let mut p = profile(Some(Vec::new()));

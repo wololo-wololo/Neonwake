@@ -19,8 +19,10 @@ use std::time::Instant;
 
 use ash::vk;
 
-use super::{Mapped, Requirements, align, check};
-use crate::check::{compute_pipeline_with, pipeline_layout, shader, single};
+use super::{Mapped, Requirements, align, check, mapped_size};
+use crate::check::{
+    HOST_READ, SHADER_WRITE, compute_pipeline_with, pipeline_layout, shader, single,
+};
 use crate::gpu::{Buffer, Features, Gpu, Object};
 use crate::{Context, Error};
 
@@ -30,7 +32,9 @@ const WORDS: usize = 64;
 const USER_WORDS: usize = 16;
 const REPEATS: usize = 9;
 const BINDING: &[u8] = include_bytes!("../../shaders/binding.comp.spv");
+const BINDING_PUSH: &[u8] = include_bytes!("../../shaders/binding-push.comp.spv");
 const BINDLESS: &[u8] = include_bytes!("../../shaders/bindless.comp.spv");
+const BINDLESS_PUSH: &[u8] = include_bytes!("../../shaders/bindless-push.comp.spv");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Model {
@@ -75,11 +79,12 @@ struct Bench {
     control_stride: u64,
     control_address: u64,
     data: Vec<(Buffer, u64)>,
+    data_stride: usize,
     descriptor_map: Mapped,
     descriptor_address: u64,
     descriptor_stride: u64,
     descriptor_size: usize,
-    offsets: [u64; 2],
+    offsets: [[u64; 2]; 2],
     pool_pipeline: crate::check::ComputePipeline,
     buffer_pipelines: [crate::check::ComputePipeline; 2],
     bindless: (
@@ -162,43 +167,55 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
             coherent,
         )
     }?;
+    // Each binding changes each dispatch, including on wrap through the 64
+    // buffers: one aligned, disjoint range per dispatch avoids shader hazards.
+    let data_stride = align(WORDS as u64 * 4, limits.min_storage_buffer_offset_alignment) as usize;
     let mut data = Vec::with_capacity(BUFFERS);
+    let data_bytes = vec![0; data_stride * DISPATCHES.div_ceil(BUFFERS)];
     for _ in 0..BUFFERS {
         // SAFETY: as above.
-        let buffer = unsafe { gpu.buffer(WORDS * 4, storage | address, coherent) }?;
-        // SAFETY: new, unmapped, host-visible, `WORDS * 4` bytes, idle.
-        unsafe { gpu.upload(buffer, &[0; WORDS * 4]) }?;
+        let buffer = unsafe { gpu.buffer(data_bytes.len(), storage | address, coherent) }?;
+        // SAFETY: a new unmapped host-visible buffer of the same size, with
+        // no pending access. This initializes the alignment gaps for readback.
+        unsafe { gpu.upload(buffer, &data_bytes) }?;
         // SAFETY: device-address usage with the feature enabled.
         data.push((buffer, unsafe { gpu.address(buffer) }));
     }
     // SAFETY: the binding shader declares two storage buffers at set 0 and no
     // push constants, with 64 invocations, on a device with the features.
     let pool_pipeline = unsafe { compute_pipeline_with(&mut gpu, BINDING, 2, 0, None, false) }?;
-    // SAFETY: as above, with descriptor buffers enabled; push ranges unused by
-    // the shader are allowed.
+    // SAFETY: as above, with descriptor buffers enabled and the 16-word push
+    // range used by the push variant.
     let buffer_pipelines = unsafe {
         [
             compute_pipeline_with(&mut gpu, BINDING, 2, 0, None, true)?,
-            compute_pipeline_with(&mut gpu, BINDING, 2, 4 * USER_WORDS as u32, None, true)?,
+            compute_pipeline_with(&mut gpu, BINDING_PUSH, 2, 4 * USER_WORDS as u32, None, true)?,
         ]
     };
     let functions = gpu.descriptor_buffer();
-    let set_layout = buffer_pipelines[0].set_layout;
-    // SAFETY: a live descriptor-buffer set layout with bindings 0 and 1.
-    let (size, offsets) = unsafe {
-        (
-            functions.get_descriptor_set_layout_size(set_layout),
-            [
-                functions.get_descriptor_set_layout_binding_offset(set_layout, 0),
-                functions.get_descriptor_set_layout_binding_offset(set_layout, 1),
-            ],
-        )
-    };
+    let layouts = buffer_pipelines.each_ref().map(|pipeline| {
+        let set_layout = pipeline.set_layout;
+        // SAFETY: a live descriptor-buffer set layout with bindings 0 and 1.
+        unsafe {
+            (
+                functions.get_descriptor_set_layout_size(set_layout),
+                [
+                    functions.get_descriptor_set_layout_binding_offset(set_layout, 0),
+                    functions.get_descriptor_set_layout_binding_offset(set_layout, 1),
+                ],
+            )
+        }
+    });
+    let size = layouts[0].0.max(layouts[1].0);
+    let offsets = layouts.map(|(_, offsets)| offsets);
     let descriptor_stride = align(size, db.descriptor_buffer_offset_alignment);
+    let descriptor_bytes = descriptor_stride.saturating_mul(DISPATCHES as u64);
+    check(&profile, &Requirements { descriptor_bytes }).map_err(Error::UnsupportedBinding)?;
+    let descriptor_bytes = mapped_size(descriptor_bytes)?;
     // SAFETY: as for `control`.
     let descriptors = unsafe {
         gpu.buffer(
-            (descriptor_stride * DISPATCHES as u64) as usize,
+            descriptor_bytes,
             vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | address,
             coherent,
         )
@@ -228,6 +245,7 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
         control_stride,
         control_address,
         data,
+        data_stride,
         descriptor_map,
         descriptor_address,
         descriptor_stride,
@@ -277,6 +295,8 @@ unsafe fn bindless_support(
     }
     if properties12.max_per_stage_descriptor_update_after_bind_storage_buffers < count
         || properties12.max_descriptor_set_update_after_bind_storage_buffers < count
+        || properties12.max_per_stage_update_after_bind_resources < count
+        || properties12.max_update_after_bind_descriptors_in_all_pools < count
     {
         return Err("update-after-bind storage-buffer limits are below the array");
     }
@@ -341,12 +361,15 @@ unsafe fn bindless(
         .set_layouts(&layouts);
     // SAFETY: the pool has room for this one set of a live layout.
     let set = unsafe { device.allocate_descriptor_sets(&info) }?[0];
-    // SAFETY: `bindless.comp` is valid SPIR-V for Vulkan 1.3 (`spirv-val`)
-    // using runtime descriptor arrays, which are enabled.
-    let module = unsafe { shader(gpu, BINDLESS) }?;
     let mut pipelines = [vk::Pipeline::null(); 2];
     let mut layouts_out = [vk::PipelineLayout::null(); 2];
-    for (k, push) in [4, 4 + 4 * USER_WORDS as u32].into_iter().enumerate() {
+    for (k, (code, push)) in [(BINDLESS, 4), (BINDLESS_PUSH, 4 + 4 * USER_WORDS as u32)]
+        .into_iter()
+        .enumerate()
+    {
+        // SAFETY: both variants are valid SPIR-V for Vulkan 1.3 (`spirv-val`)
+        // using runtime descriptor arrays, which are enabled.
+        let module = unsafe { shader(gpu, code) }?;
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(push)];
@@ -360,7 +383,7 @@ unsafe fn bindless(
             .layout(this)
             .stage(stage)];
         // SAFETY: `bindless.comp` matches the layout: a storage-buffer array
-        // at set 0, binding 0, and a 4-byte push block within the range.
+        // at set 0, binding 0, and push constants within the range.
         let pipeline = single(unsafe {
             device.create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
         })?;
@@ -375,16 +398,16 @@ unsafe fn bindless(
 impl Bench {
     /// Records `DISPATCHES` dispatches with `model`, returning the recording
     /// time in nanoseconds per dispatch, then runs them.
-    fn run(&mut self, model: Model) -> Result<f64, Error> {
+    fn run(&mut self, model: Model, verify: bool) -> Result<f64, Error> {
         let checkpoint = self.gpu.checkpoint();
         let commands = self.gpu.begin()?;
         let device = self.gpu.device().clone();
         let functions = self.gpu.descriptor_buffer();
         let point = vk::PipelineBindPoint::COMPUTE;
         let kind = vk::DescriptorType::STORAGE_BUFFER;
-        let user: [u32; USER_WORDS] = std::array::from_fn(|i| i as u32);
-        let mut user_bytes = [0u8; 4 * USER_WORDS];
-        super::write_words(&mut user_bytes, &user);
+        // Use a different payload per run and dispatch, so a descriptor
+        // pointing at the wrong record or stale data cannot pass readback.
+        let first = (self.runs as u32 + 1) * DISPATCHES as u32;
         let start = Instant::now();
         // SAFETY: every command records into a recording command buffer with
         // exclusive access through `&mut self.gpu`; the objects are live and
@@ -431,6 +454,7 @@ impl Bench {
                 Model::Pool => {}
             }
             for k in 0..DISPATCHES {
+                let user: [u32; USER_WORDS] = std::array::from_fn(|i| first + k as u32 + i as u32);
                 let control_offset = k as u64 * self.control_stride;
                 let control_len = (1 + USER_WORDS as u64) * 4;
                 if model.pushes_user_data() {
@@ -440,6 +464,8 @@ impl Bench {
                     self.control_map.write(control_offset as usize + 4, &user);
                 }
                 let (data, data_address) = self.data[k % BUFFERS];
+                let data_offset = (k / BUFFERS * self.data_stride) as u64;
+                let data_range = (WORDS * 4) as u64;
                 let infos = [
                     vk::DescriptorBufferInfo::default()
                         .buffer(self.control.handle)
@@ -447,7 +473,8 @@ impl Bench {
                         .range(control_len),
                     vk::DescriptorBufferInfo::default()
                         .buffer(data.handle)
-                        .range(data.size as u64),
+                        .offset(data_offset)
+                        .range(data_range),
                 ];
                 match model {
                     Model::Pool => {
@@ -491,7 +518,7 @@ impl Bench {
                         let mut push = [0u8; 4 + 4 * USER_WORDS];
                         push[..4].copy_from_slice(&base.to_ne_bytes());
                         let len = if model == Model::BindlessPush {
-                            push[4..].copy_from_slice(&user_bytes);
+                            super::write_words(&mut push[4..], &user);
                             push.len()
                         } else {
                             4
@@ -508,9 +535,10 @@ impl Bench {
                         let base = k as u64 * self.descriptor_stride;
                         let ranges = [
                             (self.control_address + control_offset, control_len),
-                            (data_address, data.size as u64),
+                            (data_address + data_offset, data_range),
                         ];
-                        for ((address, range), offset) in ranges.into_iter().zip(self.offsets) {
+                        let offsets = self.offsets[usize::from(model.pushes_user_data())];
+                        for ((address, range), offset) in ranges.into_iter().zip(offsets) {
                             let info = vk::DescriptorAddressInfoEXT::default()
                                 .address(address)
                                 .range(range);
@@ -533,6 +561,8 @@ impl Bench {
                             &[base],
                         );
                         if model == Model::DescriptorBufferPush {
+                            let mut user_bytes = [0u8; 4 * USER_WORDS];
+                            super::write_words(&mut user_bytes, &user);
                             device.cmd_push_constants(
                                 commands,
                                 layout,
@@ -547,12 +577,41 @@ impl Bench {
             }
         }
         let nanos = start.elapsed().as_nanos() as f64 / DISPATCHES as f64;
+        if verify {
+            // SAFETY: recording outside rendering with supported scopes.
+            unsafe { self.gpu.barrier(commands, SHADER_WRITE, HOST_READ) };
+        }
         // SAFETY: a recording command buffer outside rendering.
         unsafe { device.end_command_buffer(commands) }?;
         // SAFETY: executable, from `gpu`, never submitted, owning objects of
-        // `gpu`; nothing else is pending. The dispatches' races on the data
-        // buffers are unobserved: nothing reads them.
+        // `gpu`; nothing else is pending. Each dispatch accesses disjoint
+        // ranges, and the optional barrier precedes validated host readback.
         unsafe { self.gpu.submit(commands, &[], &[]) }?;
+        if verify {
+            for (buffer_index, &(buffer, _)) in self.data.iter().enumerate() {
+                // SAFETY: host-visible, unmapped, and all writes were made
+                // available to the host before the successful wait above.
+                let bytes = unsafe { self.gpu.download(buffer) }?;
+                for (record, k) in (buffer_index..DISPATCHES).step_by(BUFFERS).enumerate() {
+                    let offset = record * self.data_stride;
+                    let output = &bytes[offset..][..WORDS * 4];
+                    for (word, &raw) in output.as_chunks::<4>().0.iter().enumerate() {
+                        assert_eq!(
+                            u32::from_le_bytes(raw),
+                            first + k as u32 + word as u32,
+                            "{} dispatch {k}, word {word}",
+                            model.name(),
+                        );
+                    }
+                    assert_eq!(
+                        self.control_map.read_u32(k * self.control_stride as usize),
+                        WORDS as u32,
+                        "{} dispatch {k} status",
+                        model.name(),
+                    );
+                }
+            }
+        }
         // Free this run's command buffer and pools, so that later runs don't
         // record against a growing object count.
         self.runs += 1;
@@ -569,35 +628,31 @@ fn binding_models_host_cost_per_dispatch() {
     let devices = crate::discover().unwrap().len();
     let mut measured = 0;
     for index in 0..devices {
-        // One validated run of each model first: the recordings must be
-        // valid API use. Their dispatches race on the data buffers by design,
-        // so synchronization hazards are expected; only the pool path's are
-        // reported (see docs/GPU_SCHEDULING.md).
-        if let Some(mut bench) = open(index, true).unwrap() {
+        // Verify all outputs and validation messages before taking timings.
+        let validated = if let Some(mut bench) = open(index, true).unwrap() {
             for model in Model::ALL {
-                bench.run(model).unwrap();
+                bench.run(model, true).unwrap();
                 let messages = bench.messages.take();
-                let invalid: Vec<_> = messages
-                    .iter()
-                    .filter(|m| !m.starts_with("SYNC-"))
-                    .collect();
-                assert!(invalid.is_empty(), "{}: {invalid:?}", model.name());
-                eprintln!(
-                    "device {index}: {} reports {} hazard messages",
-                    model.name(),
-                    messages.len()
-                );
+                assert!(messages.is_empty(), "{}: {messages:?}", model.name());
             }
-        }
+            bench.gpu.finish().unwrap();
+            assert!(bench.messages.is_empty());
+            true
+        } else {
+            false
+        };
         let Some(mut bench) = open(index, false).unwrap() else {
             continue;
         };
+        assert!(validated, "device {index}: validation unavailable");
         eprintln!(
             "device {index}: {DISPATCHES} dispatches, bindings change each dispatch, \
              median of {REPEATS} (min), ns per dispatch"
         );
         for model in Model::ALL {
-            let mut times: Vec<f64> = (0..REPEATS).map(|_| bench.run(model).unwrap()).collect();
+            let mut times: Vec<f64> = (0..REPEATS)
+                .map(|_| bench.run(model, false).unwrap())
+                .collect();
             times.sort_by(f64::total_cmp);
             eprintln!(
                 "  {:<45} {:>8.1} ({:.1})",

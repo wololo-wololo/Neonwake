@@ -5,11 +5,24 @@
 // buffer, indexed from a push constant (control, then data).
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer Words { uint words[]; } buffers[];
-layout(push_constant) uniform Push { uint base; } push;
+layout(push_constant) uniform Push {
+    uint base;
+#ifdef PUSH_USER
+    uint user_words[16];
+#endif
+} push;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < buffers[push.base + 1].words.length()) {
-        buffers[push.base + 1].words[i] += buffers[push.base].words[1];
+    uint len = uint(buffers[push.base + 1].words.length());
+    if (i == 0) {
+        buffers[push.base].words[0] = len;
+    }
+    if (i < len) {
+#ifdef PUSH_USER
+        buffers[push.base + 1].words[i] = push.user_words[0] + i;
+#else
+        buffers[push.base + 1].words[i] = buffers[push.base].words[1] + i;
+#endif
     }
 }

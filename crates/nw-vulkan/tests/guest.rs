@@ -7,7 +7,7 @@ use nw_shader::{
     memory::{self, Snapshot},
     resources::{ResourceSnapshot, ShaderResourcePlan, ShaderStage},
     spirv::{self, Module, status},
-    ssa::{Function, Op, Type, Value},
+    ssa::{Function, Op, Stage, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
         float_programs, int_programs,
@@ -1436,6 +1436,17 @@ fn batch_inputs_are_checked_before_any_device_work() {
     let input = aliased[0].buffers[0].clone();
     aliased[0].buffers[1] = input;
     assert_eq!(reject(&aliased, 1, 4, 1), Error::GuestInterface);
+
+    let vertex = nw_shader::testing::graphics_programs::module(32, Stage::Vertex).unwrap();
+    let empty = Dispatch {
+        user_data: Vec::new(),
+        table: ResolvedTable::empty(),
+        buffers: Vec::new(),
+    };
+    assert_eq!(
+        run_compute_batch(usize::MAX, &vertex, &[empty], 1, 1, 1).unwrap_err(),
+        Error::GuestInterface,
+    );
 }
 
 #[test]
