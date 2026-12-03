@@ -20,7 +20,7 @@ physical reads, and function boundaries checked against unwind records where
 available, with separate bounded initializer prefixes where they are absent. It
 follows bounded direct calls from startup roots and separately examines a
 bounded set of FS-access candidates near startup. Linear decoding is not path
-execution; indirect calls and unvisited bodies remain explicit frontiers.
+execution. Indirect calls and unvisited bodies remain explicit frontiers.
 A short straight-line register-use analysis deliberately does not infer aliases
 or cross-branch dataflow. No whole-image coverage or absence claim follows.
 Detailed coordinates, counts, source fingerprints and observations stay private.
@@ -28,8 +28,9 @@ No executable image was extracted and no target instruction was executed.
 
 This access shape is compatible with the existing explicit self-pointer and
 static-TLS machinery. It does not justify another layout API or automatic
-profile. The earlier positive-offset FS-relative diagnostic store occurs before an error trap;
-that observation does not identify errno, a canary, or a normally initialized
+profile. The earlier positive-offset FS-relative diagnostic store occurs before
+an error trap.
+That observation does not identify errno, a canary, or a normally initialized
 field. The canonical [static TLS address service](STATIC_TLS_SERVICE.md) remains
 an explicitly registered provider using the current pool and plan. Its success
 does not validate a guest DTV representation or a target import identity.
@@ -37,7 +38,7 @@ does not validate a guest DTV representation or a target import identity.
 ## What the public thread-pointer evidence adds
 
 A public author's retained hardware experiment observes a nonzero user FS base
-and zero GS base; that experiment skips setters and does not identify TCB
+and zero GS base. That experiment skips setters and does not identify TCB
 fields. A later experiment supplies a 4 KiB allocation with every word pointing
 back to the allocation and reports surviving selected failing syscalls. This
 construction obscures which pointer slots were used and cannot establish the
@@ -50,7 +51,7 @@ One nearby probe labels operations 130/131 as FS/GS getters, contradicting the
 It is excluded as field evidence. [Excluded probe][tp-excluded]
 
 Other implementations are useful comparisons with narrower authority. AnyPS5's
-examined self-pointer assertion is Linux-only; its TLS-address tests exercise
+examined self-pointer assertion is Linux-only. Its TLS-address tests exercise
 host thread-local machinery. They do not measure a native console TCB.
 ShadPS4 declares its own TCB fields and allocation geometry for another console
 emulator. Those choices do not establish this target's layout.
@@ -60,7 +61,8 @@ emulator. Those choices do not establish this target's layout.
 ## Main and companion arguments are different contracts
 
 A public native application experiment records arguments reaching C main after
-system launch and relaunch. Its measured relaunch does not prepend a program name; system launch supplies an
+system launch and relaunch. Its measured relaunch does not prepend a program
+name. System launch supplies an
 empty first argument.
 The pinned authored CRT consumes a leading count and inline argument vector,
 conditionally registers its second incoming argument as cleanup, and supplies
@@ -102,7 +104,7 @@ to #63 and does not resolve these ABI questions.
   created worker. Record the native ABI and firmware context. A register base
   alone does not establish a self field or identify errno.
 - Establish every consumed positive-offset word's meaning, initialization owner
-  and lifetime. Establish allocator extent and alignment independently; neither
+  and lifetime. Establish allocator extent and alignment independently. Neither
   an accessed offset nor a generously sized successful allocation proves them.
   A proposed DTV needs actual resolution for distinct modules and evidence for
   generation and slot rules, including allocation and release ownership.
@@ -124,10 +126,10 @@ cost. It preserves the missing evidence as a first-launch gate.
 ## Source scope and licensing
 
 All public references below are pinned. The hardware-research repository is
-CC-BY-NC-4.0; it is cited only for reported observations, with no source
-adaptation. AnyPS5 is GPL-2.0; the inspected ShadPS4 file is GPL-2.0-or-later.
-The inspected native application's own probe files carry LGPL-2.1-or-later;
-its referenced foundation CRT is GPL-3.0-or-later. No code or implementation is
+CC-BY-NC-4.0. It is cited only for reported observations, with no source
+adaptation. AnyPS5 is GPL-2.0. The inspected ShadPS4 file is GPL-2.0-or-later.
+The inspected native application's own probe files carry LGPL-2.1-or-later.
+Its referenced foundation CRT is GPL-3.0-or-later. No code or implementation is
 copied or adapted from these sources. No new hardware run was performed.
 
 [tp-probe]: https://github.com/SocialMDev/ps5-14.10-research/blob/37def24f7e3b8c947403594faa45d5eee75679d5/results/43c_sysarch_gsbase_20261016_180744.txt
