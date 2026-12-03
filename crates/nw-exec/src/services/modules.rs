@@ -45,8 +45,6 @@ pub enum Reason {
     /// Runtime ELF image lifecycle (dependency commit, initializers, dynamic
     /// TLS and retirement) is outside this profile.
     ImageLifecycle,
-    /// The table was built for another catalog generation.
-    StaleCatalog,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -55,7 +53,6 @@ impl Reason {
             Self::Retirement => "module-retirement-refused",
             Self::Limit => "module-activation-limit",
             Self::ImageLifecycle => "module-image-lifecycle-unsupported",
-            Self::StaleCatalog => "module-catalog-stale",
         }
     }
 }
@@ -148,6 +145,13 @@ impl SystemModules {
         })
     }
 
+    /// Whether this table was checked against exactly `catalog`. Coverage
+    /// checked against one catalog says nothing about another, so an owner
+    /// attaching the table must check this first. O(1).
+    pub fn issued_by(&self, catalog: &Catalog) -> bool {
+        self.generation == catalog.generation()
+    }
+
     /// The first refusal, retained across later calls.
     pub fn first_stop(&self) -> Option<Refusal> {
         self.first_stop
@@ -161,8 +165,8 @@ impl SystemModules {
     /// Activates the existing provider named by `id`. No guest code runs and
     /// no provider state changes: the catalog's providers are already linked,
     /// and host providers have no initializers. O(log S).
-    pub fn load(&mut self, catalog: &Catalog, id: u32) -> Result<(), Refusal> {
-        let slot = self.admit(catalog, Operation::SystemLoad, id)?;
+    pub fn load(&mut self, id: u32) -> Result<(), Refusal> {
+        let slot = self.admit(Operation::SystemLoad, id)?;
         match self.active[slot].checked_add(1) {
             Some(n) => {
                 self.active[slot] = n;
@@ -175,8 +179,8 @@ impl SystemModules {
     /// Releases one activation of `id`. Providers are never retired: the
     /// linked image's static bindings keep them referenced, so a release
     /// with no outstanding activation is refused rather than guessed. O(log S).
-    pub fn unload(&mut self, catalog: &Catalog, id: u32) -> Result<(), Refusal> {
-        let slot = self.admit(catalog, Operation::SystemUnload, id)?;
+    pub fn unload(&mut self, id: u32) -> Result<(), Refusal> {
+        let slot = self.admit(Operation::SystemUnload, id)?;
         match self.active[slot].checked_sub(1) {
             Some(n) => {
                 self.active[slot] = n;
@@ -200,15 +204,7 @@ impl SystemModules {
         self.ids.binary_search(&id).ok()
     }
 
-    fn admit(
-        &mut self,
-        catalog: &Catalog,
-        operation: Operation,
-        id: u32,
-    ) -> Result<usize, Refusal> {
-        if catalog.generation() != self.generation {
-            return Err(self.refuse(operation, Reason::StaleCatalog, id));
-        }
+    fn admit(&mut self, operation: Operation, id: u32) -> Result<usize, Refusal> {
         match self.slot(id) {
             Some(slot) => Ok(slot),
             None => Err(self.refuse(operation, Reason::Unqualified, id)),

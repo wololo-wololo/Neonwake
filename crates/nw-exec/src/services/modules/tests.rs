@@ -54,13 +54,13 @@ fn covered_identifiers_activate_and_release_balanced() {
     assert_eq!(t.activations(3), Some(0));
     assert_eq!(t.activations(4), None);
     for _ in 0..3 {
-        t.load(&c, 3).unwrap();
+        t.load(3).unwrap();
     }
-    t.load(&c, 0x8000_0010).unwrap();
+    t.load(0x8000_0010).unwrap();
     assert_eq!(t.activations(3), Some(3));
     assert_eq!(t.activations(0x8000_0010), Some(1));
     for left in (0..3).rev() {
-        t.unload(&c, 3).unwrap();
+        t.unload(3).unwrap();
         assert_eq!(t.activations(3), Some(left));
     }
     // The other identifier's count is independent.
@@ -74,18 +74,18 @@ fn undeclared_identifiers_never_succeed() {
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
     for id in [0, 2, 4, u32::MAX] {
         assert_eq!(
-            t.load(&c, id),
+            t.load(id),
             Err(refusal(Operation::SystemLoad, Reason::Unqualified, id))
         );
         assert_eq!(
-            t.unload(&c, id),
+            t.unload(id),
             Err(refusal(Operation::SystemUnload, Reason::Unqualified, id))
         );
     }
     // An empty table qualifies nothing.
     let mut empty = SystemModules::new(&c, &[]).unwrap();
     assert_eq!(
-        empty.load(&c, 3),
+        empty.load(3),
         Err(refusal(Operation::SystemLoad, Reason::Unqualified, 3))
     );
 }
@@ -95,14 +95,14 @@ fn release_without_activation_is_refused_not_retired() {
     let c = catalog();
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
     assert_eq!(
-        t.unload(&c, 3),
+        t.unload(3),
         Err(refusal(Operation::SystemUnload, Reason::Retirement, 3))
     );
     assert_eq!(t.activations(3), Some(0));
-    t.load(&c, 3).unwrap();
-    t.unload(&c, 3).unwrap();
+    t.load(3).unwrap();
+    t.unload(3).unwrap();
     assert_eq!(
-        t.unload(&c, 3),
+        t.unload(3),
         Err(refusal(Operation::SystemUnload, Reason::Retirement, 3))
     );
     // The catalog still covers the module: nothing was retired.
@@ -116,7 +116,7 @@ fn activation_overflow_is_refused_without_wrapping() {
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
     t.active[0] = u32::MAX;
     assert_eq!(
-        t.load(&c, 3),
+        t.load(3),
         Err(refusal(Operation::SystemLoad, Reason::Limit, 3))
     );
     assert_eq!(t.activations(3), Some(u32::MAX));
@@ -140,29 +140,24 @@ fn image_lifecycle_is_always_refused() {
 fn first_refusal_is_retained() {
     let c = catalog();
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
-    t.load(&c, 3).unwrap();
+    t.load(3).unwrap();
     let first = t.image(Operation::ImageLoadStart);
     assert_eq!(t.first_stop(), Some(first));
-    t.load(&c, 9).unwrap_err();
-    t.unload(&c, 3).unwrap();
-    t.unload(&c, 3).unwrap_err();
+    t.load(9).unwrap_err();
+    t.unload(3).unwrap();
+    t.unload(3).unwrap_err();
     assert_eq!(t.first_stop(), Some(first));
 }
 
 #[test]
-fn a_table_serves_only_its_catalog_generation() {
+fn a_table_is_issued_by_exactly_one_catalog() {
     let c = catalog();
+    // Identical declarations, but another catalog generation.
     let other = catalog();
-    let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
-    assert_eq!(
-        t.load(&other, 3),
-        Err(refusal(Operation::SystemLoad, Reason::StaleCatalog, 3))
-    );
-    assert_eq!(
-        t.unload(&other, 3),
-        Err(refusal(Operation::SystemUnload, Reason::StaleCatalog, 3))
-    );
-    assert_eq!(t.activations(3), Some(0));
+    let t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
+    assert!(t.issued_by(&c));
+    assert!(!t.issued_by(&other));
+    assert!(SystemModules::new(&other, &[]).unwrap().issued_by(&other));
 }
 
 #[test]
@@ -206,7 +201,7 @@ fn lookups_are_independent_of_declaration_order() {
         SystemModules::new(&c, &b).unwrap(),
     );
     for id in 0..10 {
-        assert_eq!(x.load(&c, id).is_ok(), y.load(&c, id).is_ok());
+        assert_eq!(x.load(id).is_ok(), y.load(id).is_ok());
         assert_eq!(x.activations(id), y.activations(id));
     }
     assert_eq!(&*x.ids, &[2, 7]);
@@ -219,7 +214,6 @@ fn reason_codes_are_distinct() {
         Reason::Retirement,
         Reason::Limit,
         Reason::ImageLifecycle,
-        Reason::StaleCatalog,
     ]
     .map(Reason::code);
     for (i, a) in codes.iter().enumerate() {
@@ -251,12 +245,12 @@ fn growth_at_three_sizes() {
             .collect();
         let mut t = SystemModules::new(&c, &entries).unwrap();
         for e in &entries {
-            t.load(&c, e.id).unwrap();
+            t.load(e.id).unwrap();
             assert_eq!(t.activations(e.id), Some(1));
             assert_eq!(t.activations(e.id + 1), None);
-            t.unload(&c, e.id).unwrap();
+            t.unload(e.id).unwrap();
         }
-        assert!(t.load(&c, 1).is_err());
+        assert!(t.load(1).is_err());
         assert_eq!(t.ids.len(), size);
     }
 }

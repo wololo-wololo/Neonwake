@@ -40,7 +40,9 @@ lifecycle excludes dynamic load and unload. These requests stop the run.
   allocation. Identifiers come from the caller's private requirement matrix;
   the repository declares none and never derives one from a name or NID.
 - **Catalog identity.** The table records the catalog's process-unique
-  generation. A call with another catalog is refused as `StaleCatalog`.
+  generation. `issued_by(&Catalog)` must hold before an owner attaches the
+  table, because coverage checked against one catalog says nothing about
+  another.
 - **Load.** A declared identifier increments its activation count and
   succeeds. An undeclared identifier is `Unqualified`. Count overflow is
   `Limit`, never a wrap.
@@ -93,9 +95,10 @@ always referenced, so only guest-made activations are counted and released.
 - Decision: the first refusal is retained and never overwritten, because the
   first stop is the evidence a launch attempt needs (enforced by
   `first_refusal_is_retained`).
-- Decision: a table is bound to one catalog generation, because coverage
-  checked against one catalog says nothing about another (enforced by
-  `a_table_serves_only_its_catalog_generation`).
+- Decision: a table is bound to one catalog generation, checked once when it
+  is attached rather than on every call, because the call path (the
+  dispatcher) does not own the catalog (enforced by
+  `a_table_is_issued_by_exactly_one_catalog`).
 
 ## Costs
 
