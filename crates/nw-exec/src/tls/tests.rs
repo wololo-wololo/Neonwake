@@ -87,7 +87,6 @@ fn every_descriptor_rejection_is_distinct() {
     assert_eq!(offsets(&zero), [5, 8]);
     assert_eq!(plan(&[tls(0, 0, 1, 12)]).err(), Some(Error::Alignment));
     assert_eq!(plan(&[tls(0, 2, 1, 1)]).err(), Some(Error::TemplateSize));
-    assert_eq!(plan(&[tls(4, 1, 1, 8)]).err(), Some(Error::Misaligned));
     assert_eq!(
         plan(&[tls(0, 0, 1, MAX_TLS_ALIGNMENT * 2)]).err(),
         Some(Error::Limit)
@@ -308,11 +307,10 @@ fn oracle(modules: &[Tls], caps: TlsCaps) -> Result<(Vec<u64>, u64), Error> {
         if m.initialized_bytes > m.memory_bytes {
             return Err(Error::TemplateSize);
         }
-        if u128::from(m.address) % align != 0 {
-            return Err(Error::Misaligned);
-        }
+        // Smallest offset >= end whose block start, tp - offset, has the
+        // image's residue: (offset + p_vaddr) % align == 0.
         let end = previous + u128::from(m.memory_bytes);
-        let offset = end.div_ceil(align) * align;
+        let offset = end + (align - (end + u128::from(m.address)) % align) % align;
         if end > u128::from(u64::MAX) || offset > u128::from(u64::MAX) {
             return Err(Error::Overflow);
         }
@@ -345,6 +343,7 @@ fn planner_matches_independent_oracle_on_generated_inputs() {
         alignment: 1 << 12,
     };
     let mut accepted = 0;
+    let mut misaligned = 0;
     let mut errors = std::collections::BTreeMap::new();
     for _ in 0..20_000 {
         let count = (next() % 14) as usize;
@@ -367,8 +366,9 @@ fn planner_matches_independent_oracle_on_generated_inputs() {
                     0 => memory.saturating_add(1),
                     _ => memory.min((r >> 32) % 3000),
                 };
-                let address = match (r >> 40) % 37 {
+                let address = match (r >> 40) % 7 {
                     0 => 5,
+                    1 => (r >> 44) % 4096,
                     _ => alignment.max(1) * ((r >> 44) % 4),
                 };
                 tls(address, init, memory, alignment)
@@ -379,14 +379,21 @@ fn planner_matches_independent_oracle_on_generated_inputs() {
         let want = oracle(&modules, caps);
         assert_eq!(got, want);
         match want {
-            Ok(_) => accepted += 1,
+            Ok(_) => {
+                accepted += 1;
+                let odd = |m: &Tls| m.alignment > 1 && !m.address.is_multiple_of(m.alignment);
+                if modules.iter().any(odd) {
+                    misaligned += 1;
+                }
+            }
             Err(e) => *errors.entry(e.code()).or_insert(0) += 1,
         }
     }
-    // The generator reaches acceptance (including p_align 0) and every
-    // descriptor rejection.
+    // The generator reaches acceptance (including p_align 0 and misaligned
+    // images) and every descriptor rejection.
     assert!(accepted > 1000, "{accepted}");
-    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert!(misaligned > 300, "{misaligned}");
+    assert_eq!(errors.len(), 4, "{errors:?}");
 }
 
 #[test]
@@ -404,13 +411,43 @@ fn freebsd_amd64_layout_matches_struct_tcb() {
     assert_eq!(p.block_bytes(), 16 + 24 + 8 * 3);
 }
 
+/// A misaligned image keeps its residue below tp, as FreeBSD rtld's
+/// `calculate_tls_offset` places it.
 #[test]
-fn tls_relocation_kinds_are_exactly_16_17_and_18() {
-    assert_eq!(TlsRelocation::from_kind(16), Some(TlsRelocation::DtpMod64));
-    assert_eq!(TlsRelocation::from_kind(17), Some(TlsRelocation::DtpOff64));
-    assert_eq!(TlsRelocation::from_kind(18), Some(TlsRelocation::TpOff64));
-    for kind in [0, 1, 6, 7, 8, 15, 19, 20, 21, 22, 23, 36, u32::MAX] {
-        assert_eq!(TlsRelocation::from_kind(kind), None, "kind {kind}");
+fn misaligned_images_follow_rtld_calculate_tls_offset() {
+    // rtld: res = prev + size + align - 1; res -= (res + p_vaddr) & (align - 1).
+    let rtld = |prev: u64, size: u64, align: u64, vaddr: u64| {
+        let res = prev + size + align - 1;
+        res - ((res + vaddr) & (align - 1))
+    };
+    // 5 bytes @8 at p_vaddr 4: 12, so tp - 12 = 4 (mod 8). Then 3 bytes @16
+    // at p_vaddr 0x1003: 29, so tp - 29 = 0x1003 (mod 16).
+    let p = plan(&[tls(4, 5, 5, 8), tls(0x1003, 1, 3, 16)]).unwrap();
+    assert_eq!(offsets(&p), [12, 29]);
+    assert_eq!(offsets(&p), [rtld(0, 5, 8, 4), rtld(12, 3, 16, 0x1003)]);
+    for (m, vaddr, align) in [(0, 4u64, 8u64), (1, 0x1003, 16)] {
+        let below = p.tp_offset(p.module_id(m).unwrap()).unwrap();
+        assert_eq!(below.wrapping_neg() % align, vaddr % align);
+    }
+    // Aligned images keep the round-up rule exactly.
+    for vaddr in [0, 8, 64] {
+        assert_eq!(rtld(0, 5, 8, vaddr), 8);
+    }
+    assert_eq!(offsets(&plan(&[tls(64, 5, 5, 8)]).unwrap()), [8]);
+}
+
+#[test]
+fn tls_relocation_kinds_are_supported_unsupported_or_not_tls() {
+    use TlsRelocation::*;
+    assert_eq!(TlsKind::of(16), TlsKind::Supported(DtpMod64));
+    assert_eq!(TlsKind::of(17), TlsKind::Supported(DtpOff64));
+    assert_eq!(TlsKind::of(18), TlsKind::Supported(TpOff64));
+    // DTPOFF32 (21), TPOFF32 (23), TLSDESC (36) and the other psABI TLS kinds.
+    for kind in [19, 20, 21, 22, 23, 34, 35, 36] {
+        assert_eq!(TlsKind::of(kind), TlsKind::Unsupported, "kind {kind}");
+    }
+    for kind in [0, 1, 6, 7, 8, 15, 24, 33, 37, u32::MAX] {
+        assert_eq!(TlsKind::of(kind), TlsKind::NotTls, "kind {kind}");
     }
 }
 
@@ -419,7 +456,7 @@ fn tls_relocation_values_follow_rtld_amd64() {
     // Offsets 8 (5 @8) and 128 (round_up(8 + 100, 64)).
     let p = plan(&[tls(0, 5, 5, 8), tls(64, 0, 100, 64)]).unwrap();
     let (a, b) = (p.module_id(0).unwrap(), p.module_id(1).unwrap());
-    let v = |k, id, value, addend| p.relocation_value(k, id, value, addend);
+    let v = |k, id, value, addend| p.relocation_value(k, id, value, addend, 0);
     use TlsRelocation::*;
     // DTPMOD64 is TlsModuleId::index, whatever the symbol.
     assert_eq!(v(DtpMod64, a, 0, 0), Ok(1));
@@ -435,6 +472,16 @@ fn tls_relocation_values_follow_rtld_amd64() {
     assert_eq!(v(TpOff64, a, 5, 1), Err(Error::Relocation));
     assert_eq!(v(DtpOff64, a, 0, -1), Err(Error::Relocation));
     assert_eq!(v(DtpOff64, a, u64::MAX, 1), Err(Error::Relocation));
+    // rtld adds DTPMOD64 and DTPOFF64 to the word in place, wrapping as
+    // unsigned; TPOFF64 replaces it.
+    let w = |k, value, addend, word| p.relocation_value(k, b, value, addend, word);
+    assert_eq!(w(DtpMod64, 0, 0, 0x100), Ok(0x102));
+    assert_eq!(w(DtpMod64, 0, 0, u64::MAX), Ok(1));
+    assert_eq!(w(DtpOff64, 40, 2, 0x1000), Ok(0x102a));
+    assert_eq!(w(DtpOff64, 40, 2, u64::MAX - 1), Ok(40));
+    assert_eq!(w(TpOff64, 0, 0, 0x1234), Ok((-128i64) as u64));
+    // A range failure stays a failure whatever the word holds.
+    assert_eq!(w(DtpOff64, 101, 0, 7), Err(Error::Relocation));
     // Another plan's identity is stale for every kind.
     let other = plan(&[tls(0, 5, 5, 8)]).unwrap().module_id(0).unwrap();
     for k in [DtpMod64, DtpOff64, TpOff64] {
