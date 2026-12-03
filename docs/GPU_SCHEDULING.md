@@ -289,7 +289,8 @@ For each command, the executor:
 | --- | --- |
 | `SetRegisters`, `ClearState` | None. `nw_gpu::ordered::Ordered` answers each later command's register state. |
 | `Dispatch` | `Ordered::compute_launch` gives the state when the command processor reached it. The wave lowering is selected for the device, so wave64 is `Paired` on a 32-lane device and `Native` on a 64-lane one. The code is compiled through `ModuleCache`, and descriptors are read from canonical memory (`nw_shader::memory::materialize_with`). V# ranges and indirect arguments become bindings. |
-| `WriteData`, `Release` with data | `Write` |
+| `WriteData` | `Write` |
+| `Release` with data | The batch is flushed and published, then `Write`: publication across backings is not atomic, so whoever sees the release value already sees every earlier output |
 | `Copy`, `Fill` | The existing `Copy` and `Fill` |
 | `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
 | `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order |
@@ -299,9 +300,14 @@ For each command, the executor:
 Authority is per operation. Register state comes from the command's own
 position. Code and descriptor words are read only after every earlier
 command that writes them has published: the batch is flushed first when it
-writes the code range or any descriptor word the materializer read. When a
-command is refused, the batch before it is still published, as the command
-processor would have executed it. Nothing after it runs.
+writes the code range or any descriptor word the materializer read. Work the
+scheduler still holds when `execute` starts (an earlier batch that timed
+out, or another caller's) is published first. When a command is refused, the
+batch before it is still published, as the command processor would have
+executed it. Nothing after it runs. A refusal the GPU detects (`GuestStatus`,
+`GuestGroups`) cancels its whole batch, so `Error::Schedule` and
+`Error::Timeout` name the batch's first command: every command before the
+error's `command` is published and none from it on.
 
 Batches follow the scheduler's limits (256 operations, 64 bindings, 8 MiB).
 An exactly repeated range shares one binding, and its write intent is
@@ -333,7 +339,8 @@ whose V#s change between dispatches.
 
 Limits refused explicitly in this slice: images, samplers, device-address
 (FLAT) accesses, deferred or bindless tables, candidate buffers, zero-length
-V#s, misaligned binding offsets, `TG_SIZE_EN`/scratch/trap launches, draws,
+V#s, misaligned binding offsets, `TG_SIZE_EN`/scratch/trap launches,
+workgroups of more than 2^32 threads (`Wave`), draws,
 and aliased overlapping outputs across backings (scheduler `Invalid`).
 
 Cost, for C commands, V register values and b bindings in a batch: O(V log V)
@@ -358,6 +365,13 @@ tracking, a wrong update-write stage (caught by synchronization
 validation), inverted status check, no flush before a refusal, a shifted
 workgroup-ID SGPR, an unknown shared-VGPR count, and a V# extent that
 ignored stride.
+
+The independent review added three checks, each with its mutation caught: a
+release write publishes in its own batch after the earlier work (the frame
+reports two tokens), a GPU-detected refusal names the batch's first command,
+work the scheduler still held is published before `execute` reads memory
+(`work_the_scheduler_still_holds_publishes_before_memory_is_read`), and a
+thread count that would wrap to 64 is refused rather than wrapped.
 
 ## Integration with concurrent work
 

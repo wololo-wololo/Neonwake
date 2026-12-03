@@ -113,7 +113,7 @@ impl Vulkan {
             profile
                 .details
                 .as_ref()
-                .is_some_and(|d| d.features.iter().any(|&(n, on)| n == name && on))
+                .is_some_and(|d| crate::guest::has_feature(d, name))
         };
         let features = Features {
             subgroup_size_control: feature("subgroupSizeControl"),
@@ -846,8 +846,10 @@ impl Driver for Vulkan {
             // buffer, and the launch's barrier made its writes available to
             // HOST before the batch's final signal.
             let bytes = unsafe { self.gpu.download(control) }?;
+            let word = Interface::STATUS_WORD as usize * 4;
             let status = bytes
-                .first_chunk::<4>()
+                .get(word..word + 4)
+                .and_then(|w| w.first_chunk::<4>())
                 .map(|w| u32::from_le_bytes(*w))
                 .ok_or(Error::Invalid)?;
             if status != 0 {
