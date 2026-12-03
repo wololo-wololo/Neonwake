@@ -81,7 +81,7 @@ compares every output byte with values worked out on the CPU:
 - `offscreen-triangle` draws to a 64x64 image. No pixel center is on an edge, so every
   pixel has one correct value.
 - `offscreen-mesh` draws the same image with one mesh workgroup (see
-  [mesh shaders](#mesh-shaders)). Its second triangle is culled and must leave no pixel.
+  [mesh shaders](#mesh-shaders)). Its first triangle is culled and must leave no pixel.
 
 These checks test the backend, not guest shader translation. The command needs the
 Khronos validation layer, for example from the Vulkan SDK. It requests core and
@@ -149,9 +149,9 @@ shaders. `nw_vulkan::mesh` holds the device side:
 `offscreen-mesh` uses `shaders/mesh.mesh`: 32 invocations exchange the vertices and the
 output counts through workgroup memory behind a barrier, call `SetMeshOutputsEXT` once
 from uniform control flow (6 vertices and 2 triangles, fewer than the launched
-invocations), and write triangle indices and `CullPrimitiveEXT` on the second
-triangle. A subgroup ballot moves the vertices off the target unless every subgroup is
-full. The pipeline requires subgroup size 32 (or the device maximum if lower), full
+invocations), and write triangle indices and `CullPrimitiveEXT` on the first
+triangle. The visible triangle is last, so output counts that drop a primitive fail.
+A subgroup ballot moves the vertices off the target unless every subgroup is full. The pipeline requires subgroup size 32 (or the device maximum if lower), full
 subgroups and maximal reconvergence. A unit test parses the committed SPIR-V for one
 barrier before one `OpSetMeshOutputsEXT`, two workgroup variables, the cull built-in,
 maximal reconvergence and the counts the gate is given. The shader is compiled with
