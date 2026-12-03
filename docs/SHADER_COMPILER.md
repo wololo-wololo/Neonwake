@@ -49,7 +49,7 @@ Compiling an older immutable snapshot is intentional and remains possible.
 
 `memory::compile` accepts at most 16,384 code-object dwords (64 KiB) and 1,024
 control-flow instructions. Extended computed-target programs are checked before
-each CFG build. It requires wave32 or wave64, strict MODE-write handling, all
+each CFG build. It requires wave32 or wave64, a known count of no wave-shared VGPRs (`shared_vgpr_blocks` is `Some(0)`), strict MODE-write handling, all
 modeled float rules, and no fast transcendental/native-FTZ/host-float shortcuts.
 Unsupported named instructions still fail during translation. SSA is verified
 before and after optimization. The returned `program` is the initially decoded
@@ -105,20 +105,25 @@ up to 64 extensions. The largest such program tested took 1.2 s to compile in a
 release build.
 
 No environment variable changes the result. A future persistent cache must still
-include a compiler version, all semantic options and backend capabilities in its key.
+include `module_cache::COMPILER_VERSION`, all semantic options and backend
+capabilities in its key.
 
 **Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
 resource plans) by code address. A module is a pure function of the code bytes,
-the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS, or, for the
+mesh lowering, the module part of a draw's NGG stage and its `MeshLowering`), so each
 address holds one code `Snapshot` and the variants compiled from it, reused while
 the snapshot is current and the caller's mapping is its own. After a code write,
 an alias write to the backing or a remap, the code is captured again: unchanged
 bytes revalidate every variant without compiling, and changed bytes, or another
 range at the address, evict them all. A failed compilation caches nothing, and
-options without a dense, unique user-data prefix starting at s0 and ending before
-VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
+options without a dense, unique user-data prefix starting at s0 (s8 for a
+geometry translation, whose s0-s7 are NGG system SGPRs) and ending before VCC are
+rejected (`module_cache::plan`). Canonical module planning treats raw
 entry EXEC words as unknown: a partial wave must not prune a live resource branch
-or supply a guessed descriptor base. Unevaluable branch conditions retain both
+or supply a guessed descriptor base. A compute caller chooses `TranslateOptions::initial_exec`
+with `InitialExec::compute(W, T)` for the workgroup it lowers: a full-wave translation
+of a group whose last wave is partial fails emission (`Error::PartialWave`). Unevaluable branch conditions retain both
 bindings; unresolved resource addresses fail explicitly. The legacy research
 planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
 user data and table words come from the run's control binding, and each V# base
@@ -133,7 +138,103 @@ being retained. `clear` releases retained entries; caller-held modules remain
 valid. Failed first compilations retain no source. Retained space is bounded by
 capacity times the compiler-bounded source, module and plan sizes; this is not a
 physical-residency measurement. The cache is in memory only, and a persistent one
-would also need the compiler version and device capabilities in its key.
+would also need device capabilities in its key.
+
+**Compiler version.** Each variant's key also holds `COMPILER_VERSION`, so a
+module is never reused by a compiler that would produce a different one. Bump it
+in any change that can change, for the same code bytes, options and lowering, the
+decoded program, the IR, the resource plan, the emitted SPIR-V or its interface,
+or that rejects input that used to compile. Only a change with identical output
+for everything that compiled before, rejecting only input that already failed,
+needs no bump. In one process the version is constant; it
+matters to any cache that outlives the process, which must key on it too.
+
+**Compile measurements.** `ModuleCache::module_measured` is the same lookup as
+`module`, also returning a `Measurement`: whether it was a hit, a revalidation
+or a compilation (warm or cold), its total and re-capture time, and on a
+compilation the `Stages`: decode, IR, planning and SPIR-V emission times, the
+guest instruction count, the IR's blocks and instructions before and after
+optimization, and the module's words. The IR and planning times include
+starting the large-stack thread each runs on, which dominates for small
+shaders; `phases` is the compiler's own `translate::PHASES` time without it. It
+adds O(1) clock reads per stage; `module` adds no clock reads to the compiler's
+own phase timings and allocates nothing more. The
+guest Vulkan runs report the driver's pipeline creation time (layouts, shader
+modules and `vkCreate*Pipelines`, with no `VkPipelineCache`) as `pipeline`.
+Print the reports for the authored fixtures with:
+
+```powershell
+cargo test -p nw-shader --release --locked --test module_cache -- --ignored --nocapture compile_stage_report
+cargo test -p nw-vulkan --release --locked --test guest -- --ignored --nocapture compile_and_pipeline_creation_report
+```
+
+The second runs each fixture twice on each device and checks the compute
+results. Its driver times include the validation layer's work, and a faster
+repeat comes from the driver's own cache, not Neonwake's.
+
+**Mesh requests.** `Lowering::Mesh { ngg, mesh }` carries `nw_gpu::ngg::NggModule`
+and a `mesh::MeshLowering`: the wave lowering and the waves per subgroup, which fix
+the host subgroup size, the local size `[W, waves, 1]`, the declared output limits
+and `T_max = waves * W`. Subgroup limits and the input primitive type only shape
+the subgroups the host forms, so they stay out of the key. `module_cache::check_mesh`
+keeps two kinds of check apart:
+
+- **Request match:** a geometry translation in the stage's wave size and
+  `RSRC1_GS` float mode, reading no more user SGPRs than `RSRC2_GS` loads, with
+  exactly the launch registers of `TranslateOptions::ngg` (`Error::NggLaunch`).
+- **The contract's v1 policy:** fast launch, wave32, `RECTLIST`, polygon mode,
+  line stipple, per-primitive or half-packed parameters, compressed or partial
+  position formats, an index export format other than 1COMP, the per-vertex
+  layer, viewport, edge flag, VRS rate and line width, and viewport-transform
+  shapes other than Mesa's two (§9.8 lists the export and transform rules).
+  Slice 1 of the lowering also refuses, by register field, what it has no
+  lowering and fixture for yet: the window-space transform
+  (`PA_CL_VTE_CNTL` 0x300), pos0 other than 4COMP, pos1-pos4, clip and cull
+  distances, point size, the kill flag, and the misc and clip/cull vectors, and
+  point lists (`PA_SU_POINT_SIZE`, value 0: the register a point's size comes
+  from is not decoded).
+
+The policy lives here, and not in the register decoder, because it widens as the
+lowering grows while the decoder stays true to the hardware. Then
+`check_mesh_lowering` accepts only `Native` with the stage's wave size
+(`Error::MeshLowering` names `Paired` and the graphics lowerings; `select_mesh`
+does not offer them) and 1..=256/W
+waves (`Error::MeshWaves`). A refused request caches nothing. See
+[GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers) and
+[NGG_CONTRACT.md](NGG_CONTRACT.md).
+
+**Compile jobs.** `compile_jobs::SharedModuleCache` shares a `ModuleCache` between
+threads (#15). `request` returns a `Ticket`: ready at once for a retained, current
+module, else a handle on the one compile job of its key (code bytes and range,
+options, lowering). Concurrent requests for a key join that job, and every
+requester receives the same module or the same `JobError`; `poll` reports
+`Ready`, `Pending` or `Failed` without blocking, and `wait` never returns a
+placeholder. A fixed pool of workers runs queued jobs in the background, so a
+request made early progresses before its wait; a waiter whose job is still queued
+runs it itself, so a wait never queues behind other jobs (zero workers run every
+job on the first waiter). A job compiles the bytes its requesters captured; a
+request that captures other bytes is another job. After compiling, the job
+recaptures its code without waiting and retains the result only if the bytes are
+unchanged, as a lookup revalidates; changed bytes, a backing busy with a writer,
+or newer code already retained make it stale, and it is not published. An older
+capture never evicts code retained from a newer capture of the same backing.
+Dropping the last ticket for a queued job cancels it and removes it from the
+worker queue. `shutdown` (and drop) fails new requests and queued jobs
+with `ShutDown`, releases retained modules and joins the workers; a running job
+still delivers its result. A compiler panic fails its job with `Panicked`. One
+mutex guards all state, with a condition variable per job and one for the
+workers; memory leases and compilation never run under it, so there is no lock
+order to follow. `request` takes a waiting read lease, so like `module` it must not
+run while the thread holds an exclusive lease on the code's backing; jobs only try
+leases, so `wait` and `shutdown` are safe under any lease. A current hit
+takes O(k * o) under the lock plus one lease; otherwise a request captures in
+O(n) outside it and takes O(n + (k + j) * o + j * n) under it for j pending jobs
+at the address. Queue insertion, claim and cancellation take O(log q) for q
+queued jobs. A finished job wakes only its own requesters. Retention keeps
+the `ModuleCache` capacity. Invalid compiler inputs never become jobs.
+At most 128 distinct jobs can be live per cache, including finished jobs
+held by tickets. Hits and joins can still succeed at that limit. A new job
+returns `AtCapacity` until a ticket is collected or dropped.
 
 ## SPIR-V lowering
 
@@ -162,10 +263,16 @@ split.
 
 **Waves.** Each invocation runs one guest lane, so the host subgroup must be the
 guest wave. The pipeline requires a subgroup size equal to the wave size
-(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
-and subgroup numbers with the local invocation index. Host waves that don't match
-the guest layout set a status bit, as does a lane read from a lane the host didn't
-launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
+(`subgroupSizeControl`). That is the `Native` wave lowering. The module's
+`Interface::wave_lowering` records it, and `nw_shader::wave::select` decides per
+device which lowering a program needs (see [WAVE_LOWERING.md](WAVE_LOWERING.md)). A
+module runs only where its lowering is the one selected. A compute module's host
+workgroup is one full subgroup per guest wave, and the prologue derives each guest
+lane's thread, presence and launch values from `SubgroupId` and
+`SubgroupLocalInvocationId`. Lanes past the workgroup's threads exist, start with EXEC
+clear and have launch values 0 (see WAVE_LOWERING.md, WP2). A subgroup of another size
+sets `WAVE_LAYOUT`. In a graphics stage, a lane read from a lane the guest wave doesn't
+have sets `ABSENT_LANE`. Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
 whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
@@ -206,13 +313,22 @@ interface component limits to cover each stage, including its built-ins. Distinc
 fragment output locations plus the fragment status buffer must also fit
 `maxFragmentCombinedOutputResources`.
 
-Graphics supports per-lane programs whose optimized SSA does not observe wave
-packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
-rejected until guest graphics packing is modeled. For this subset, a host subgroup
-no larger than the wave may run its present lanes; a larger subgroup sets
-`WAVE_LAYOUT`. This does not establish general graphics wave64 support. The
-AMD device tested runs vertex and fragment shaders in 64-lane subgroups, so its
-wave32 pair reports `WAVE_LAYOUT` and is skipped. Per-vertex inputs are read one
+A vertex module is a one-lane guest wave per vertex (`LaneWave`,
+`docs/WAVE_LOWERING.md`): lane operations take their lane-0 meaning, the module
+uses no subgroup operation and has no `WAVE_LAYOUT` check, so any host packing
+runs it. Passthrough NGG programs are vertex modules too
+(`TranslateOptions::ngg_passthrough`, user data from s8); the emitter drops their
+`GS_ALLOC_REQ` and their primitive export only when both describe exactly the
+one-vertex, one-primitive launch (`Error::Passthrough` otherwise).
+
+A pixel module runs each 2x2 quad as one guest wave (`QuadWave`,
+`docs/WAVE_LOWERING.md`): lanes 0-3 are the quad's invocations, helpers included
+(`RequireFullQuadsKHR`), and lanes 4 and up are absent. Ballots and lane reads are
+quad broadcasts, `HelperInvocation` gives the guest's initial EXEC, and each
+invocation reports its quad's status. The module needs quad operations and
+`shaderQuadControl` in the fragment stage, but no subgroup size, and has no
+`WAVE_LAYOUT` check. Results that depend on packing several quads into one wave
+get the one-quad result. Per-vertex inputs are read one
 element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`
 when a module loads a whole per-vertex array, with or without validation.
 
@@ -264,11 +380,17 @@ address computation is still lowered, a program with `s_load` needs `shaderInt64
 `emit_compute` first runs `ssa::verify` and checks each operation's operand types,
 including buffer accesses, so a function built or edited outside the translator is
 rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
-SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+SPIR-V. A lane read past the wave sets `UNDEFINED` in compute (`ABSENT_LANE` in a
+graphics stage) and reads lane 0. In a vertex module lanes 1 to W - 1 are absent:
+a read of one gives 0 and sets `ABSENT_LANE`.
 
 `guest::run_compute` binds guest memory: bindings with the same base, length and
 words share one host buffer, so a store through one is seen through the other, and
 any other overlap between bindings is rejected with `Error::GuestInterface`.
+`binding::run_compute_batch` binds the same layout through a
+`VK_EXT_descriptor_buffer` ring, many dispatches per submission, without
+creating a descriptor set per dispatch; the emitted modules are unchanged (see
+[GPU scheduling](GPU_SCHEDULING.md)).
 
 **Floats.** The IR's float operations are exact IEEE: round to nearest even,
 denormals kept, and `interp` computes them with Rust's f32 operations. The
@@ -526,8 +648,9 @@ values computed in the test.
 - Aliased bindings: the load and store V#s name one guest buffer; both bindings
   read back the interpreter's result. Partially overlapping bindings are rejected.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
-  loads, with a moved and an unaligned base), `ABSENT_LANE`
-  (a lane outside the launched lanes, and a lane past a full wave),
+  loads, with a moved and an unaligned base); a lane read of an absent lane in a
+  4-thread group, which succeeds and reads 0; a lane read past a full wave
+  (`UNDEFINED`);
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
 
@@ -537,20 +660,198 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
-NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
-on a device needs one whose subgroup size range includes 64. `neonwake
-vulkan-info` reports each device's `required_size_stage_bits`.
+reconvergence or `computeFullSubgroups`, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+The same happens where selection picks a lowering other than the module's.
+NVIDIA devices only have 32-lane subgroups, so selection picks `Paired` for wave64,
+and the device tests lower wave64 modules that way there (`docs/WAVE_LOWERING.md`,
+WP3). A device whose subgroup size range includes 64 runs them as `Native { 64 }`. `neonwake vulkan-info` reports each
+device's `required_size_stage_bits` and its wave-lowering row (`waves`).
 The float tests also skip a program on a device without the float controls it
 needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
 a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
 in default and IEEE mode, including add/subtract/multiply despite the device
 reporting no f32 denormal preservation. The separate native-CPU arithmetic oracle
-passes all 136,482 exact results. Wave64 and a second vendor remain untested;
-the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
+passes all 136,482 exact results. Since WP3 the wave64 float programs run there
+paired; a second vendor, and wave64 on 64-lane subgroups, remain untested. `vulkan-info` reports float controls.
 Hardware checks retain Khronos synchronization validation and disable implicit
 layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
 not establish target-title playability.
+
+### Mesh lowering (#88, slice 1: `Native`)
+
+`spirv::emit_mesh` lowers a geometry (NGG primitive shader) function to a
+`VK_EXT_mesh_shader` module (`MeshEXT`, SPIR-V 1.6), one workgroup per subgroup the
+host forms. It implements `docs/NGG_CONTRACT.md` §9 under the `Native` wave model
+of [WAVE_LOWERING.md](WAVE_LOWERING.md): the host subgroup is the guest wave (W =
+64), the local size is `[W, waves, 1]`, guest thread `t = W * SubgroupId +
+SubgroupLocalInvocationId`, and a subgroup of T < T_max threads runs partial waves
+whose lanes past T are absent, exactly as a partial compute workgroup.
+
+**Launch values.** `TranslateOptions::ngg` maps user data to s8+, s2 to
+`GsTgInfo`, s3 to `MergedWaveInfo` and v0..v8 to `NggVgpr(k)`, with initial EXEC
+the present lanes. The module reads them from a launch buffer (binding
+`FIRST_BUFFER_BINDING + buffers`, `MeshInterface::launch_binding`) holding one
+record per workgroup, record `WorkgroupId.x`. `mesh::LaunchLayout` is the layout,
+register-major so a wave's lanes read consecutive words:
+
+| Word | Value |
+|------|-------|
+| 0 | `gs_tg_info` (s2) |
+| 1 | T, the subgroup's threads |
+| 2 + w | `merged_wave_info` (s3) of wave w, w < waves |
+| 2 + waves + k * T_max + t | v_k of thread t, k < 9 |
+
+The draw path writes the subgroup former's values verbatim; a VGPR of an absent
+lane reads 0. The module computes record words in 32 bits, so
+`LaunchLayout::max_workgroups_per_dispatch` = `floor((2^32 - 1) / words())`
+bounds one dispatch: the draw path splits dispatches against it, as it must
+against `maxMeshWorkGroupCount`. s0-s1 and s4-s7 are not modelled (the contract leaves them to the
+driver) and read as uninitialised registers do.
+
+**Module shape.** The guest program becomes a SPIR-V function `guest`, every exit
+of which returns, called once from `main`:
+
+1. `OpSetMeshOutputsEXT(n, n)` with `n = min(T, T_max)`, in uniform control flow
+   before anything is written, so every export writes its slot in place (§9.5).
+   Thread 0 stores zeros to the four allocation words, then an entry workgroup
+   barrier (`AcquireRelease | WorkgroupMemory`) publishes them before any wave
+   runs (§9.3).
+2. `guest()`. `s_sendmsg GS_ALLOC_REQ` is recorded by lane 0 of the sending wave
+   (the message is scalar and control flow is wave-uniform): an atomic count of
+   requests and atomic stores of `M0[10:0]` and `M0[22:12]`, and, if the wave has
+   already executed an export instruction (a private flag every export sets,
+   whatever EXEC holds), the order word. `exp pos0` writes `Position[t]` and records whether pos0 was
+   exported without a NaN component; `exp paramN` writes `u32x4` location N at slot
+   t; `exp prim` keeps its value in a private variable (§9.4, §9.7, §9.8). Any
+   other message or export target is refused (`Error::Unsupported`).
+3. Each invocation publishes whether vertex slot t is usable, then the final
+   workgroup barrier (§9.6). Nothing written by another subgroup is read before it.
+4. After the barrier the allocation is read once and checked; the no-message
+   passthrough mode allocates the input counts from s2 (§9.4). Thread t writes
+   primitive slot t: the indices of `exp prim` fields 0/10/20 (9 bits), rotated
+   `(a, b, c) -> (c, a, b)` (a line's ends swapped) when the last vertex provokes,
+   and `CullPrimitiveEXT` for a null primitive, a slot at or past P, a missing
+   export, a corner at or past V, or a corner without a usable position (§9.7,
+   §9.10). A culled slot's indices are 0.
+5. The status is flushed to the control word once.
+
+**Diagnostics.** Status bits name what the guest did wrong, and the workgroup's
+primitives are culled instead of drawing garbage: `MESH_ALLOCATION` (a second
+request, no request without `PRIMGEN_PASSTHRU_NO_MSG`, counts above T,
+exactly one zero count, or a request after an export of the same wave),
+`MESH_INDEX` (a live primitive naming a vertex at or
+past V), `MESH_LAUNCH` (a record whose T does not need exactly the module's
+waves), `UNDEFINED` (an allocated vertex without its pos0 or parameter export),
+and the compute bits such as `ABSENT_ACCESS`.
+
+Recorded deviation from contract §9.4: an export by one wave before another
+wave's request is not detected. The waves' relative order is not observable
+without a barrier between them, and adding one would change the guest's
+synchronisation; only the same wave's order is checked, which needs none.
+
+**Requirements.** `Interface::mesh_requirements` gives `mesh::MeshRequirements`,
+the fields of `nw_vulkan::mesh::Requirements` (#92): local size, T_max output
+vertices and primitives, 4 components per parameter, 16 bytes per vertex output
+(pos0 and each parameter) and 4 per primitive, shared memory `LDS + 4 * (4 +
+T_max)`, a required subgroup size of W with full subgroups, BASIC and BALLOT (and
+SHUFFLE when used), and maximal reconvergence. `mesh::select_mesh` picks the
+lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else
+a rejection naming the constraints `Native` fails. `Paired` is not a candidate
+(the emitter refuses it as `Error::MeshLowering(Paired)`), so on a 32-lane-only
+device (RTX 5090) a wave64 program is refused with `SubgroupSize(64)`, never
+emitted for a size the device cannot run. No workgroup variable of a mesh
+module has an initializer, the guest LDS included: it is undefined at launch
+(contract §9.3), unlike the compute path's zero-initialised LDS. So
+`MeshRequirements::zero_initialize_workgroup_memory` is false.
+
+**Decisions.**
+
+- Decision: one module per wave count (`T_max = waves * W`), not one at 256
+  threads — because the local size and the declared output limits are fixed at
+  compile time, and a 256-thread module would run up to three idle subgroups and
+  declare four times the outputs for a one-wave subgroup; the draw path groups
+  subgroups by `ceil(T / W)`. Enforced by the `MESH_LAUNCH` fixture and the
+  cache-key test.
+- Decision: the epilogue reads the allocation only after the final barrier and
+  publishes usability before it — because only then has every wave sent its
+  request and exported its vertices. Enforced by running every module with its
+  subgroups in both orders.
+- Decision: NaN positions and unexported positions cull the primitives that name
+  them — because the hardware culls them (§9.7) and a mesh shader would draw them.
+  Enforced by the `nan-position` and `unexported-parameter` fixtures.
+- Decision: slice 1 refuses the outputs it has no fixture for by name in
+  `check_mesh` rather than emitting them unverified — because a wrong clip distance
+  or point size is a silent rendering error.
+- Decision: point lists are refused (`PA_SU_POINT_SIZE`) rather than drawn with a
+  `PointSize` of 1.0 — because the guest's size comes from that register, which is
+  not decoded, and a mesh point without a `PointSize` write has an undefined size
+  (or needs `maintenance5`). Enforced by the policy and `check_mesh_lowering`
+  tests.
+- Decision: the allocation words are zeroed by thread 0 behind an entry barrier,
+  and the guest LDS has no initializer, not `OpConstantNull` initializers
+  (contract §9.3) — because an initializer needs
+  `shaderZeroInitializeWorkgroupMemory`, which the mesh gate does not request,
+  and the contract leaves the guest's LDS undefined at launch. `usable` needs
+  no zeroing: each of the T_max invocations stores its own word before the
+  final barrier and the epilogue reads only words below T_max after it.
+  Enforced by the evaluator, which fails on a read of an unwritten workgroup
+  word without an initializer (allocation words, `usable` and guest LDS
+  alike), by `request-at-start-from-wave-1`, whose wave 1 requests before any
+  guest barrier and runs first in the reversed order, and by a test that finds
+  no initialised workgroup variable in any fixture's module.
+- Decision: a request after an export of the same wave is detected with a
+  per-invocation private flag, not a per-wave "requested" flag checked at each
+  export — because only one wave requests, so a "requested" flag would flag every
+  export of the other waves; the export flag is set at every export instruction
+  whatever EXEC holds, so it is uniform in the wave and needs no
+  synchronisation. Enforced by the `export-before-request` fixture, and by
+  `export-before-request-without-lane-0`, where the recording lane 0 has EXEC
+  clear at every export of its wave.
+
+**Costs.** Emission is O(n + p) for n SSA values and p exported parameters; the
+prologue and epilogue are a constant number of instructions (three corners at
+most). A module declares T_max vertices and primitives and O(T_max) words of
+workgroup memory beyond the LDS. Per invocation, the epilogue is O(1); the launch
+record is `2 + waves + 9 * T_max` words.
+
+**Tests.** `testing::ngg` holds authored NGG programs (no title code): workgroup
+thread ids from the wave index and `v_mbcnt`, LDS and `s_barrier` across waves,
+GS_ALLOC_REQ with counts other than the launched ones, null primitives, each output
+primitive type with the first and the last vertex provoking, waves with no vertices
+or primitives, partial waves, NaN and ±infinity positions, a missing parameter,
+invalid allocations (two requests, none, no vertices, requested vertices or
+primitives above T through a wrapping delta, a request after the wave's exports),
+a request with lane 0's EXEC bit clear, one from wave 1 and one from wave 1
+before any barrier (M0 from s2), a late request whose lane 0 exported nothing,
+the no-message
+passthrough at 256 vertices and primitives (9-bit counts), a mismatched launch and
+the `T = T_max - W` boundary. param0.z is v5 of each wave's last lane, so an absent
+lane that read the record's junk instead of 0 shows. `tests/mesh.rs`
+runs them in the interpreter against expectations worked out from the formation,
+lowers them, validates every module with `spirv-val` (Vulkan 1.3, ignored without
+the SDK), and executes every module with `tests/mesh/eval.rs`, a SPIR-V evaluator
+that runs one subgroup at a time between barriers in lockstep over structured
+control flow, in both subgroup orders, comparing the outputs with the interpreter's.
+The evaluator enforces the rules the module relies on: an unwritten workgroup word
+without an initializer is undefined and fails when read; every barrier orders
+workgroup memory at its own scope; `OpSetMeshOutputsEXT` is called once, by every
+invocation, with uniform counts, before any output store, and no store reaches a
+slot at or above its count.
+Rejection tests cover each refused message, export, policy field, lowering and wave
+count, an exit before the barrier, and `select_mesh` on a 32-lane-only device.
+Targeted mutations of the emitter (dropped or moved barriers, barrier scope and
+semantics, `OpSetMeshOutputsEXT` after `guest`, swapped connectivity fields, wrong
+rotation, null bit, NaN test, implicit allocation and its count width, lane 0
+recording, request, order and launch checks, culled indices, usability, launch
+record offsets and absent lanes, the entry zeroing, output counts, the wave-count
+check) are each caught. The `Paired` half
+mapping does not exist in this slice.
+
+**Limits.** No device available runs a wave64 `Native` mesh module (the RTX 5090's
+subgroup is 32), so there is no hardware evidence; the evaluator stands in for one.
+`Paired` (#8's WP3), the draw path that forms subgroups and binds the launch buffer,
+the `nw_vulkan::mesh::Requirements` conversion (after #92), the slice-1 refusals
+above, primitive parameters and window-space positions are later work.
 
 ## Tests and limits
 

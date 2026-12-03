@@ -2,11 +2,14 @@
 //! They do not test guest shader translation.
 
 use std::io::Cursor;
+use std::path::Path;
+use std::time::Instant;
 
 use ash::vk;
 
 use crate::gpu::{Buffer, Features, Gpu, Object};
-use crate::{Context, Error, Profile, profiles};
+use crate::pipeline_cache::{CacheMeasurement, Load, PipelineStats};
+use crate::{Context, Error, Profile, mesh, profiles};
 
 const WORDS: u32 = 16 << 10;
 /// Must match `local_size_x` in `sentinel.comp`.
@@ -35,16 +38,18 @@ enum Check {
     Copy,
     Compute,
     Triangle,
+    Mesh,
 }
 
 impl Check {
-    const ALL: [Self; 3] = [Self::Copy, Self::Compute, Self::Triangle];
+    const ALL: [Self; 4] = [Self::Copy, Self::Compute, Self::Triangle, Self::Mesh];
 
     fn name(self) -> &'static str {
         match self {
             Self::Copy => "buffer-round-trip",
             Self::Compute => "compute-sentinel",
             Self::Triangle => "offscreen-triangle",
+            Self::Mesh => "offscreen-mesh",
         }
     }
 
@@ -57,7 +62,9 @@ impl Check {
                 .map(|(i, word)| word.wrapping_mul(3).wrapping_add(i) ^ 0xa5a5_a5a5)
                 .flat_map(u32::to_le_bytes)
                 .collect(),
-            Self::Triangle => (0..EXTENT)
+            // The mesh check's culled triangle must leave no pixel, so its
+            // image is the triangle check's.
+            Self::Triangle | Self::Mesh => (0..EXTENT)
                 .flat_map(|y| (0..EXTENT).map(move |x| x + 2 * y <= 62))
                 .flat_map(|covered| match covered {
                     true => [0xff, 0x00, 0x33, 0x99],
@@ -157,17 +164,25 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
+    /// Whether this result counts as a device test; see [`Self::tested`].
+    pub fn is_supported(&self) -> bool {
+        self.tested()
+    }
     pub fn passed(&self) -> bool {
         self.result == Ok(true) && self.messages.is_empty()
     }
 
     /// Whether this result counts as a test of the device. A device outside the
     /// base profile is untested. So is one that cleanly lacks the explicit
-    /// presentation-fence capability, which is checked before any object is
-    /// created. Validation messages make it a failure again.
+    /// presentation-fence capability or a mesh requirement, which are checked
+    /// before any object is created. Validation messages make it a failure
+    /// again.
     pub fn tested(&self) -> bool {
-        self.profile.is_supported()
-            && !(self.result == Err(Error::UnsupportedPresentation) && self.messages.is_empty())
+        let skipped = matches!(
+            self.result,
+            Err(Error::UnsupportedPresentation | Error::UnsupportedMesh(_))
+        );
+        self.profile.is_supported() && !(skipped && self.messages.is_empty())
     }
 }
 
@@ -184,7 +199,7 @@ pub(crate) fn single(
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 and only
 /// uses capabilities that `gpu`'s device supports with the features enabled on it.
 ///
-/// If this succeeds, the module is live until `gpu` is dropped.
+/// If this succeeds, the module is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(|_| Error::InvalidShader)?;
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -199,11 +214,15 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 
 /// # Safety
 ///
-/// The caller must ensure that each set layout is a live child of this device
-/// that `gpu` owns, and that each push range is non-empty, a multiple of 4
-/// bytes and at most 128 bytes long.
+/// The caller must provide at most two live set layouts owned by this device
+/// (within the mandatory `maxBoundDescriptorSets` of 4), containing only
+/// storage-buffer bindings, whose descriptor counts per stage fit
+/// `maxPerStageDescriptorStorageBuffers` and `maxPerStageResources`, and whose
+/// total fits `maxDescriptorSetStorageBuffers`. Push ranges must be empty or
+/// one zero-offset COMPUTE range whose nonzero size is a multiple of four and
+/// at most 128 bytes, within the mandatory push-constant limit.
 ///
-/// If this succeeds, the layout is live until `gpu` is dropped.
+/// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn pipeline_layout(
     gpu: &mut Gpu,
     sets: &[vk::DescriptorSetLayout],
@@ -214,8 +233,9 @@ pub(crate) unsafe fn pipeline_layout(
         .push_constant_ranges(push);
     // SAFETY: `vkCreatePipelineLayout` needs a live device, live set layouts
     // and push ranges within `maxPushConstantsSize`, which is at least 128.
-    // `Gpu::device` and the preconditions give these. Each caller passes at
-    // most one set and one range, which is always within limits.
+    // `Gpu::device` and the preconditions give these. The precondition bounds
+    // the set count and the descriptor counts against per-stage and aggregate
+    // set limits.
     let layout = unsafe { gpu.device().create_pipeline_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `layout` is new, and the precondition covers the set layouts.
@@ -237,6 +257,29 @@ pub(crate) unsafe fn storage_set_layout(
     bindings: u32,
     stages: vk::ShaderStageFlags,
 ) -> Result<vk::DescriptorSetLayout, Error> {
+    // SAFETY: the same precondition; no flags.
+    unsafe {
+        storage_set_layout_with(
+            gpu,
+            bindings,
+            stages,
+            vk::DescriptorSetLayoutCreateFlags::empty(),
+        )
+    }
+}
+
+/// [`storage_set_layout`] with creation `flags`.
+///
+/// # Safety
+///
+/// As for [`storage_set_layout`]. `DESCRIPTOR_BUFFER_EXT` also needs
+/// `descriptorBuffer` enabled.
+pub(crate) unsafe fn storage_set_layout_with(
+    gpu: &mut Gpu,
+    bindings: u32,
+    stages: vk::ShaderStageFlags,
+    flags: vk::DescriptorSetLayoutCreateFlags,
+) -> Result<vk::DescriptorSetLayout, Error> {
     let kind = vk::DescriptorType::STORAGE_BUFFER;
     let list: Vec<_> = (0..bindings)
         .map(|binding| {
@@ -247,10 +290,12 @@ pub(crate) unsafe fn storage_set_layout(
                 .stage_flags(stages)
         })
         .collect();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
+    let info = vk::DescriptorSetLayoutCreateInfo::default()
+        .flags(flags)
+        .bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
     // bindings: distinct numbers, within `maxPerStageDescriptorStorageBuffers`
-    // by the precondition.
+    // by the precondition, and flags whose features are enabled.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
@@ -326,9 +371,9 @@ pub(crate) unsafe fn storage_set(
 /// objects are owned by the `Gpu` that created it, so it can be reused.
 #[derive(Clone, Copy)]
 pub(crate) struct ComputePipeline {
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) pipeline: vk::Pipeline,
     bindings: u32,
     push: u32,
 }
@@ -342,15 +387,18 @@ pub(crate) struct ComputePipeline {
 /// it, with a compute entry point `main` whose workgroup is within the device's
 /// limits. Its resources must be exactly `bindings` storage buffers at set 0,
 /// bindings `0..bindings`, at least 1 and at most the device's
-/// `maxPerStageDescriptorStorageBuffers` (always at least 4), and push
+/// `maxPerStageDescriptorStorageBuffers`, `maxDescriptorSetStorageBuffers` and
+/// `maxPerStageResources` (each always at least 4), and push
 /// constants of at most `push` bytes, a multiple of 4 no larger than 128, or
 /// none if `push` is 0. If `subgroup` is set, `gpu` enabled
-/// `subgroupSizeControl`, the device's `requiredSubgroupSizeStages` include
-/// compute, and the size is a power of two between its minimum and maximum
-/// subgroup sizes, with a workgroup of at most
-/// `maxComputeWorkgroupSubgroups` subgroups of that size.
+/// `subgroupSizeControl` and `computeFullSubgroups`, the device's
+/// `requiredSubgroupSizeStages` include compute, and the size is a power of
+/// two between its minimum and maximum subgroup sizes, with a workgroup of at
+/// most `maxComputeWorkgroupSubgroups` subgroups of that size whose X
+/// dimension is a multiple of it: the pipeline requires full subgroups of
+/// that size.
 ///
-/// If this succeeds, every object is live until `gpu` is dropped.
+/// If this succeeds, every object is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn compute_pipeline(
     gpu: &mut Gpu,
     code: &[u8],
@@ -358,14 +406,44 @@ pub(crate) unsafe fn compute_pipeline(
     push: u32,
     subgroup: Option<u32>,
 ) -> Result<ComputePipeline, Error> {
-    // SAFETY: the precondition bounds `bindings`.
-    let set_layout = unsafe { storage_set_layout(gpu, bindings, vk::ShaderStageFlags::COMPUTE) }?;
+    // SAFETY: the same precondition, without descriptor buffers.
+    unsafe { compute_pipeline_with(gpu, code, bindings, push, subgroup, false) }
+}
+
+/// [`compute_pipeline`], whose set layout and pipeline bind through a
+/// descriptor buffer when `descriptor_buffer` is set.
+///
+/// # Safety
+///
+/// As for [`compute_pipeline`]. `descriptor_buffer` also needs
+/// `descriptorBuffer` enabled on `gpu`'s device.
+pub(crate) unsafe fn compute_pipeline_with(
+    gpu: &mut Gpu,
+    code: &[u8],
+    bindings: u32,
+    push: u32,
+    subgroup: Option<u32>,
+    descriptor_buffer: bool,
+) -> Result<ComputePipeline, Error> {
+    let (set_flags, pipeline_flags) = if descriptor_buffer {
+        (
+            vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT,
+            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT,
+        )
+    } else {
+        Default::default()
+    };
+    let stages = vk::ShaderStageFlags::COMPUTE;
+    // SAFETY: the precondition bounds `bindings` and enables the feature the
+    // flags need.
+    let set_layout = unsafe { storage_set_layout_with(gpu, bindings, stages, set_flags) }?;
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push)];
     let ranges = if push == 0 { &[][..] } else { &ranges[..] };
-    // SAFETY: `gpu` owns the live `set_layout`, and the precondition bounds the
-    // only push range, which is non-empty when present.
+    // SAFETY: `gpu` owns the live `set_layout` containing only COMPUTE storage
+    // buffers. The precondition bounds its count against both per-stage and
+    // aggregate set limits, and bounds the only push range, non-empty if present.
     let layout = unsafe { pipeline_layout(gpu, &[set_layout], ranges) }?;
     // SAFETY: this function's precondition on `code` includes that of `shader`.
     let module = unsafe { shader(gpu, code) }?;
@@ -376,21 +454,34 @@ pub(crate) unsafe fn compute_pipeline(
         .module(module)
         .name(c"main");
     if subgroup.is_some() {
-        stage = stage.push_next(&mut required);
+        stage = stage
+            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+            .push_next(&mut required);
     }
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let infos = [vk::ComputePipelineCreateInfo::default()
+        .flags(pipeline_flags)
         .layout(layout)
-        .stage(stage)];
+        .stage(stage)
+        .push_next(&mut feedback_info)];
+    let cache = gpu.pipeline_cache()?;
+    let start = Instant::now();
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
     // entry point, a layout that matches the shader, and a workgroup within
     // limits. The precondition gives the entry point, workgroup and resources,
+    // including the total resource count within `maxPerStageResources`,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
-    // `required` outlives the call.
-    let pipeline = single(unsafe {
-        gpu.device()
-            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
+    // full subgroups need `computeFullSubgroups` and an X dimension that is a
+    // multiple of that size, also given; `required` outlives the call.
+    // When requested, the descriptor-buffer feature and its matching layout
+    // flag are present. The live cache is externally synchronized by
+    // `gpu: &mut Gpu`. Creation feedback without stage entries is valid on Vulkan 1.3
+    // (`VUID-VkComputePipelineCreateInfo-pipelineStageCreationFeedbackCount-06566`).
+    let pipeline = single(unsafe { gpu.device().create_compute_pipelines(cache, &infos, None) })?;
+    gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `pipeline` is new, and `gpu` owns its layout and module.
     unsafe { gpu.own(Object::Pipeline(pipeline)) };
@@ -411,20 +502,24 @@ pub(crate) unsafe fn compute_pipeline(
 /// The caller must ensure that:
 /// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
 ///   rendering;
-/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, with
+/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, is still live
+///   and unmodified, with
 ///   `pipeline.bindings == buffers.len()` and `pipeline.push == push.len() * 4`;
-/// - each buffer came from [`Gpu::buffer`] on `gpu` with storage usage and at
+/// - each buffer came from [`Gpu::buffer`] on `gpu`, is still live and
+///   unmodified, with storage usage and at
 ///   most `2^27` bytes, the minimum `maxStorageBufferRange`;
 /// - `indirect`, if present, came from [`Gpu::buffer`] on `gpu` with indirect
 ///   usage and holds one dispatch command within the minimum group limits when
 ///   it executes; otherwise `groups` is between 1 and 65535;
 /// - with these buffers, push constants and groups, the shader only accesses
 ///   bytes inside the buffers;
+/// - every referenced pipeline, buffer and allocation is retained until all
+///   submitted commands that reference it have completed;
 /// - earlier commands that access the buffers are synchronized with compute
 ///   shader storage reads and writes, and writes to `indirect` with indirect
 ///   command reads, unless the commands are never submitted.
 ///
-/// If this succeeds, the pool is live until `gpu` is dropped.
+/// If this succeeds, the pool is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn record_dispatch(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -525,7 +620,7 @@ unsafe fn record_compute(
 /// The caller must only use the pipeline with dynamic rendering to one
 /// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
 ///
-/// If this succeeds, the pipeline is live until `gpu` is dropped.
+/// If this succeeds, the pipeline is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn triangle_pipeline(
     gpu: &mut Gpu,
     fetched: bool,
@@ -562,31 +657,65 @@ pub(crate) unsafe fn triangle_pipeline(
     // `spirv-val`: they define `main`, have no resources, and the vertex
     // shader's inputs are those of `vertex_input`. The only fragment output
     // is a float color at location 0, which matches the `FORMAT` attachment.
-    unsafe { graphics_pipeline(gpu, layout, (vertex, fragment), &vertex_input, &[FORMAT]) }
+    unsafe {
+        graphics_pipeline(
+            gpu,
+            layout,
+            Geometry::Vertex(vertex, &vertex_input),
+            fragment,
+            &[FORMAT],
+        )
+    }
 }
 
-/// A graphics pipeline drawing triangle lists with `stages` (vertex, then
-/// fragment) to single-sampled color attachments of `formats`, `EXTENT` by
-/// `EXTENT` pixels, without blending, culling or depth.
+/// The stage before rasterization of a [`graphics_pipeline`].
+#[derive(Clone, Copy)]
+pub(crate) enum Geometry<'a> {
+    /// A vertex shader fed by this vertex input, drawing triangle lists.
+    Vertex(
+        vk::ShaderModule,
+        &'a vk::PipelineVertexInputStateCreateInfo<'a>,
+    ),
+    /// A mesh shader, with no vertex input or input assembly, requiring
+    /// `subgroup_size` and full subgroups when set.
+    Mesh {
+        module: vk::ShaderModule,
+        subgroup_size: Option<u32>,
+        full_subgroups: bool,
+    },
+}
+
+/// A graphics pipeline drawing with `geometry`, then `fragment`, to
+/// single-sampled color attachments of `formats`, `EXTENT` by `EXTENT` pixels,
+/// without blending, culling or depth.
 ///
 /// # Safety
 ///
 /// The caller must ensure that both modules are live children of `gpu`,
 /// valid for the device's enabled features, with entry points `main` of their
-/// stage whose interfaces match each other, `vertex_input` and, at location
-/// k, an output of the class of `formats[k]` (an integer format needs an
-/// integer output); that their resources are exactly those of `layout`, a
-/// live layout `gpu` owns; that each format supports color attachments; that
-/// there are at most `maxColorAttachments` formats and the interface between
-/// the stages fits the device's component limits; and that the pipeline is
-/// only used with dynamic rendering to such attachments.
+/// stage whose interfaces match each other, the vertex input if any and, at
+/// location k, an output of the class of `formats[k]` (an integer format
+/// needs an integer output); that their resources are exactly those of
+/// `layout`, a live layout `gpu` owns; that each format supports color
+/// attachments; that there are at most `maxColorAttachments` formats and the
+/// interface between the stages fits the device's component limits; and that
+/// the pipeline is only used with dynamic rendering to such attachments.
+///
+/// For [`Geometry::Mesh`], `gpu` must also have enabled `meshShader`, and the
+/// mesh module must be within the device's mesh limits. A required subgroup
+/// size needs `subgroupSizeControl` enabled, `MESH` in
+/// `requiredSubgroupSizeStages`, a power of two in the device's subgroup size
+/// range and a workgroup of at most `maxComputeWorkgroupSubgroups` subgroups
+/// of it. Full subgroups need `computeFullSubgroups` enabled and a workgroup
+/// X size that is a multiple of the required, or else maximum, subgroup size.
+/// [`crate::mesh::check`] checks all of these against the profile.
 ///
 /// If this succeeds, the pipeline is live until `gpu` is dropped.
 pub(crate) unsafe fn graphics_pipeline(
     gpu: &mut Gpu,
     layout: vk::PipelineLayout,
-    (vertex, fragment): (vk::ShaderModule, vk::ShaderModule),
-    vertex_input: &vk::PipelineVertexInputStateCreateInfo,
+    geometry: Geometry,
+    fragment: vk::ShaderModule,
     formats: &[vk::Format],
 ) -> Result<vk::Pipeline, Error> {
     let stage = |stage, module| {
@@ -595,10 +724,26 @@ pub(crate) unsafe fn graphics_pipeline(
             .module(module)
             .name(c"main")
     };
-    let stages = [
-        stage(vk::ShaderStageFlags::VERTEX, vertex),
-        stage(vk::ShaderStageFlags::FRAGMENT, fragment),
-    ];
+    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+    let first = match geometry {
+        Geometry::Vertex(vertex, _) => stage(vk::ShaderStageFlags::VERTEX, vertex),
+        Geometry::Mesh {
+            module,
+            subgroup_size,
+            full_subgroups,
+        } => {
+            let mut first = stage(vk::ShaderStageFlags::MESH_EXT, module);
+            if full_subgroups {
+                first = first.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if let Some(size) = subgroup_size {
+                required.required_subgroup_size = size;
+                first = first.push_next(&mut required);
+            }
+            first
+        }
+    };
+    let stages = [first, stage(vk::ShaderStageFlags::FRAGMENT, fragment)];
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewports = [vk::Viewport {
@@ -625,26 +770,38 @@ pub(crate) unsafe fn graphics_pipeline(
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     let mut rendering =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
-    let infos = [vk::GraphicsPipelineCreateInfo::default()
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+    let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
-        .vertex_input_state(vertex_input)
-        .input_assembly_state(&assembly)
         .viewport_state(&viewport)
         .rasterization_state(&rasterization)
         .multisample_state(&multisample)
         .color_blend_state(&blend)
         .layout(layout)
-        .push_next(&mut rendering)];
+        .push_next(&mut rendering)
+        .push_next(&mut feedback_info);
+    // Mesh pipelines have no vertex input or input assembly state.
+    let infos = [match geometry {
+        Geometry::Vertex(_, vertex_input) => info
+            .vertex_input_state(vertex_input)
+            .input_assembly_state(&assembly),
+        Geometry::Mesh { .. } => info,
+    }];
+    let cache = gpu.pipeline_cache()?;
+    let start = Instant::now();
     // SAFETY: `vkCreateGraphicsPipelines` needs live objects, existing entry
     // points with matching interfaces, complete state within limits, and
     // `dynamicRendering`, as there is no render pass. The precondition gives
     // the modules, entry points, interfaces, layout, formats and their limits. The state
     // needs no optional feature, and `Gpu::device` enables dynamic rendering.
-    // All borrowed state outlives the call.
-    let pipeline = single(unsafe {
-        gpu.device()
-            .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
+    // A mesh stage's feature, subgroup size and full-subgroup requirements are
+    // the precondition's. All borrowed state, including `required`, outlives
+    // the call. The cache and feedback are as for
+    // `compute_pipeline`: this function holds `gpu: &mut Gpu` across the call.
+    let pipeline = single(unsafe { gpu.device().create_graphics_pipelines(cache, &infos, None) })?;
+    gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `pipeline` is new, and `gpu` owns its layout and modules.
     unsafe { gpu.own(Object::Pipeline(pipeline)) };
@@ -665,7 +822,7 @@ fn area() -> vk::Rect2D {
 ///
 /// The image is a new single-sampled `format` image of `EXTENT` by `EXTENT`
 /// pixels, with color-attachment and transfer-source usage, bound memory and
-/// the `UNDEFINED` layout. Both handles are live until `gpu` is dropped.
+/// the `UNDEFINED` layout. Both handles are live until its batch retires or `gpu` finishes/drops.
 pub(crate) fn target(
     gpu: &mut Gpu,
     format: vk::Format,
@@ -758,8 +915,11 @@ pub(crate) fn color_range() -> vk::ImageSubresourceRange {
 /// # Safety
 ///
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
-/// is recording outside rendering. `readback` must be an unused buffer of `gpu`
-/// with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// is recording outside rendering. `readback` must be a live, unmodified buffer
+/// of `gpu` with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// Earlier accesses to its output range must be ordered before this transfer
+/// write; concurrent access to that range is forbidden. All referenced handles
+/// and allocations remain live through completion of their submitted commands.
 unsafe fn record_triangle(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -773,6 +933,106 @@ unsafe fn record_triangle(
     unsafe { record_draw(gpu, commands, pipeline, readback, 0, None, None) }
 }
 
+/// What the mesh check's pipeline needs. Every output is counted as a whole
+/// location, 4 components of 4 bytes, which is the most it can occupy.
+///
+/// Decision: require a subgroup size of 32, or the device's maximum if lower,
+/// with full subgroups, because 32 invocations then form whole subgroups and
+/// the guest path will require a fixed host subgroup size the same way.
+fn mesh_requirements(profile: &Profile) -> mesh::Requirements {
+    let max = profile.details.as_ref().map_or(0, |d| d.max_subgroup_size);
+    mesh::Requirements {
+        // These match `mesh.mesh`, as a unit test checks.
+        local_size: [MESH_INVOCATIONS, 1, 1],
+        output_vertices: 6,
+        output_primitives: 2,
+        // `Position`, then `CullPrimitiveEXT`.
+        output_components: 8,
+        vertex_output_bytes: 16,
+        primitive_output_bytes: 16,
+        // `vec2 positions[6]` and `uvec2 counts`.
+        shared_memory_bytes: 56,
+        // `mesh.mesh` declares no initializers.
+        zero_initialize_workgroup_memory: false,
+        subgroup_size: Some(MESH_INVOCATIONS.min(max)),
+        full_subgroups: true,
+        subgroup_operations: (vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT)
+            .as_raw(),
+        maximal_reconvergence: true,
+    }
+}
+
+/// Must match `local_size_x` in `mesh.mesh`.
+const MESH_INVOCATIONS: u32 = 32;
+
+/// Records one mesh workgroup drawing to a new target, and a copy of its
+/// pixels to `readback`.
+///
+/// # Safety
+///
+/// As for [`record_triangle`]. `gpu` must also have enabled `meshShader`,
+/// `subgroupSizeControl`, `computeFullSubgroups` and maximal reconvergence,
+/// and [`mesh::check`] must have accepted `required`, from
+/// [`mesh_requirements`], for its device.
+unsafe fn record_mesh(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    readback: Buffer,
+    required: mesh::Requirements,
+) -> Result<(), Error> {
+    // SAFETY: no set layouts or push ranges are passed.
+    let layout = unsafe { pipeline_layout(gpu, &[], &[]) }?;
+    // SAFETY: both shaders were compiled for Vulkan 1.3 and passed `spirv-val`.
+    // The mesh shader needs `MeshShadingEXT`, `GroupNonUniformBallot` in the
+    // mesh stage and maximal reconvergence, which the precondition enables
+    // and the accepted requirements show the device supports.
+    let (module, fragment) = unsafe {
+        (
+            shader(gpu, include_bytes!("../shaders/mesh.mesh.spv"))?,
+            shader(gpu, include_bytes!("../shaders/triangle.frag.spv"))?,
+        )
+    };
+    let geometry = Geometry::Mesh {
+        module,
+        subgroup_size: required.subgroup_size,
+        full_subgroups: required.full_subgroups,
+    };
+    // SAFETY: both modules define `main` and have no resources. The mesh
+    // shader writes only `Position` and the fragment shader reads nothing.
+    // Its only output is a float color at location 0, matching the `FORMAT`
+    // attachment. `mesh::check` accepted `required`, which states the mesh
+    // shader's workgroup, outputs, shared memory, subgroup size and full
+    // subgroups, and the precondition enables the features they need.
+    let pipeline = unsafe { graphics_pipeline(gpu, layout, geometry, fragment, &[FORMAT]) }?;
+    let functions = ash::ext::mesh_shader::Device::new(&gpu.context().instance, gpu.device());
+    let (image, view) = target(gpu, FORMAT)?;
+    let clear = vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        },
+    };
+    // SAFETY: the preconditions give `commands` and `readback`. The pipeline
+    // was made with `Geometry::Mesh` for one `FORMAT` attachment and no
+    // descriptors, the target is new, and `functions` belong to `gpu`'s
+    // device, which enabled `VK_EXT_mesh_shader`.
+    unsafe {
+        record_rendering(
+            gpu,
+            commands,
+            Rendering {
+                pipeline,
+                sets: None,
+                targets: &[(image, view, FORMAT)],
+                clear,
+                mesh: Some(&functions),
+            },
+            (readback, 0),
+            None,
+            None,
+        )
+    }
+}
+
 /// # Safety
 /// As for record_triangle; output_offset addresses 64*64*4 valid output bytes.
 /// `pipeline` came from [`triangle_pipeline`] on `gpu`, with `fetched` set
@@ -780,7 +1040,10 @@ unsafe fn record_triangle(
 /// Optional vertices are a bound VERTEX_BUFFER with six initialized f32 values
 /// at offset; optional arguments are a validated INDIRECT_BUFFER containing one
 /// draw with at most three vertices, one instance, and in-range first vertex.
-/// All producer writes must be made visible to their consuming stages.
+/// All producer writes must be made visible to their consuming stages. These
+/// handles and their metadata are unmodified and live through completion.
+/// Sharing a buffer with earlier operations is allowed only with ordered,
+/// nonconflicting accesses, including the output copy range.
 pub(crate) unsafe fn record_draw(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -809,6 +1072,7 @@ pub(crate) unsafe fn record_draw(
                 sets: None,
                 targets: &[(image, view, FORMAT)],
                 clear,
+                mesh: None,
             },
             (readback, output_offset),
             vertices,
@@ -824,9 +1088,12 @@ pub(crate) struct Rendering<'a> {
     pub sets: Option<(vk::PipelineLayout, &'a [vk::DescriptorSet])>,
     pub targets: &'a [(vk::Image, vk::ImageView, vk::Format)],
     pub clear: vk::ClearValue,
+    /// Present for a mesh pipeline, which is drawn with one workgroup.
+    pub mesh: Option<&'a ash::ext::mesh_shader::Device>,
 }
 
-/// Records a draw of three vertices with `rendering`, and copies of its
+/// Records a draw of three vertices, or with `mesh` one mesh workgroup, with
+/// `rendering`, and copies of its
 /// targets' pixels to `readback` from its offset: target k's tightly packed
 /// after the k targets before it.
 ///
@@ -848,7 +1115,10 @@ pub(crate) struct Rendering<'a> {
 ///   bound `VERTEX_BUFFER` with six initialized f32 values at its offset, and
 ///   `arguments`, if present, a validated `INDIRECT_BUFFER` with one draw of
 ///   at most three vertices, one instance, and an in-range first vertex,
-///   their producers' writes made visible to their consuming stages.
+///   their producers' writes made visible to their consuming stages;
+/// - `mesh`, if present, holds the functions of `gpu`'s device, `pipeline`
+///   was made with [`Geometry::Mesh`], and `vertices` and `arguments` are
+///   absent.
 pub(crate) unsafe fn record_rendering(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -864,6 +1134,7 @@ pub(crate) unsafe fn record_rendering(
         sets,
         targets,
         clear,
+        mesh,
     } = rendering;
     let to_color: Vec<_> = targets
         .iter()
@@ -960,7 +1231,10 @@ pub(crate) unsafe fn record_rendering(
         if let Some((buffer, offset)) = vertices {
             device.cmd_bind_vertex_buffers(commands, 0, &[buffer.handle], &[offset]);
         }
-        if let Some(buffer) = arguments {
+        if let Some(mesh) = mesh {
+            // One workgroup is within every group-count limit.
+            mesh.cmd_draw_mesh_tasks(commands, 1, 1, 1);
+        } else if let Some(buffer) = arguments {
             device.cmd_draw_indirect(commands, buffer.handle, 0, 1, 16);
         } else {
             device.cmd_draw(commands, 3, 1, 0, 0);
@@ -1068,7 +1342,9 @@ unsafe fn record_words(
 /// # Safety
 ///
 /// The caller must ensure that the arguments meet the requirements of
-/// [`Gpu::new`] and that `size` is the length of `check.expected()`.
+/// [`Gpu::new`] and that `size` is the length of `check.expected()`. `mesh`
+/// must be present exactly for [`Check::Mesh`], and [`mesh::check`] must have
+/// accepted it for this device.
 unsafe fn run(
     context: Context,
     physical: vk::PhysicalDevice,
@@ -1076,10 +1352,35 @@ unsafe fn run(
     check: Check,
     size: usize,
     probe: Option<Probe>,
+    mesh: Option<mesh::Requirements>,
 ) -> Result<Vec<u8>, Error> {
+    debug_assert_eq!(mesh.is_some(), check == Check::Mesh);
     let messages = context.messages();
-    // SAFETY: this function's preconditions include those of `Gpu::new`.
-    let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
+    // Mesh features are enabled only for the mesh check, whose gate found
+    // them supported, so other checks run on devices without them.
+    let (extensions, features): (&[&std::ffi::CStr], _) = match mesh {
+        Some(required) => (
+            &[
+                ash::ext::mesh_shader::NAME,
+                ash::khr::shader_maximal_reconvergence::NAME,
+            ],
+            Features {
+                mesh_shader: true,
+                subgroup_size_control: required.subgroup_size.is_some(),
+                compute_full_subgroups: required.full_subgroups,
+                maximal_reconvergence: required.maximal_reconvergence,
+                zero_initialize_workgroup_memory: required.zero_initialize_workgroup_memory,
+                ..Features::default()
+            },
+        ),
+        None => (&[], Features::default()),
+    };
+    // SAFETY: this function's preconditions include those of `Gpu::new`. With
+    // `mesh`, the accepted requirements show that the device has
+    // `VK_EXT_mesh_shader` and every feature requested, and maximal
+    // reconvergence, whose extension is listed. Neither extension needs an
+    // instance extension beyond Vulkan 1.3.
+    let mut gpu = unsafe { Gpu::new(context, physical, family, extensions, features) }?;
     // SAFETY: expected output is never empty, so `size` is not zero, and the
     // usage is one transfer flag.
     let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;
@@ -1087,11 +1388,13 @@ unsafe fn run(
     let compute = check == Check::Compute;
     // SAFETY: `commands` is recording outside rendering, by `begin`. `readback`
     // is new, with the required usage. By the precondition, its size is
-    // `EXTENT * EXTENT * 4` for the triangle and `WORDS * 4` otherwise. Nothing
-    // has been submitted, and nothing will be if `probe` is set.
+    // `EXTENT * EXTENT * 4` for the triangle and mesh and `WORDS * 4`
+    // otherwise. Nothing has been submitted, and nothing will be if `probe` is
+    // set. `mesh` was accepted, and `gpu` enabled what it needs above.
     unsafe {
-        match check {
-            Check::Triangle => record_triangle(&mut gpu, commands, readback)?,
+        match (check, mesh) {
+            (_, Some(required)) => record_mesh(&mut gpu, commands, readback, required)?,
+            (Check::Triangle, None) => record_triangle(&mut gpu, commands, readback)?,
             _ => record_words(&mut gpu, commands, readback, compute, probe)?,
         }
     }
@@ -1152,12 +1455,36 @@ fn check_device(
     let result = match family {
         Some(family) if profile.is_supported() => {
             let expected = check.expected();
-            // SAFETY: `physical` was enumerated from `context`. A supported
-            // profile means Vulkan 1.3 with `synchronization2` and
-            // `dynamicRendering`, and `family` came from this device's graphics
-            // and compute families. The size is `expected.len()`.
-            unsafe { run(context, physical, family, check, expected.len(), probe) }
-                .map(|output| output == expected)
+            // The mesh gate runs before any object is created.
+            let mesh = match check {
+                Check::Mesh => {
+                    let required = mesh_requirements(&profile);
+                    mesh::check(&profile, &required)
+                        .map(|()| Some(required))
+                        .map_err(Error::UnsupportedMesh)
+                }
+                _ => Ok(None),
+            };
+            mesh.and_then(|mesh| {
+                // SAFETY: `physical` was enumerated from `context`. A supported
+                // profile means Vulkan 1.3 with `synchronization2` and
+                // `dynamicRendering`, and `family` came from this device's
+                // graphics and compute families. The size is
+                // `expected.len()`, and `mesh` is present, and accepted, only
+                // for the mesh check.
+                unsafe {
+                    run(
+                        context,
+                        physical,
+                        family,
+                        check,
+                        expected.len(),
+                        probe,
+                        mesh,
+                    )
+                }
+            })
+            .map(|output| output == expected)
         }
         _ => Err(Error::UnsupportedDevice),
     };
@@ -1244,6 +1571,102 @@ pub fn check_devices() -> CheckRun {
     CheckRun { results, error }
 }
 
+/// Creates every authored pipeline on the device at `index` through a cache
+/// loaded from `path`, then saves the cache back to `path`. Validation messages,
+/// including teardown's, are added to `messages`.
+///
+/// # Safety
+///
+/// `path` must satisfy [`Gpu::load_pipeline_cache`]'s provenance and local
+/// file trust requirements.
+unsafe fn cache_pass(
+    expected: &[Profile],
+    index: usize,
+    path: &Path,
+    messages: &mut Vec<String>,
+) -> Result<(Load, PipelineStats, usize), Error> {
+    let context = Context::new(true, false)?;
+    let devices = context.devices()?;
+    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
+    let log = context.messages();
+    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
+    // invariant of `devices`.
+    let profile = unsafe { context.profile(physical) };
+    same_device(expected, index, devices.len(), &profile)?;
+    // SAFETY: as above.
+    let family = unsafe { context.graphics_compute_family(physical) }
+        .filter(|_| profile.is_supported())
+        .ok_or(Error::UnsupportedDevice)?;
+    let result = (|| {
+        // SAFETY: `physical` came from `context`, and a supported profile means
+        // Vulkan 1.3 with every feature `Gpu::new` always enables; `family` is
+        // one of its graphics and compute families.
+        let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
+        // SAFETY: the caller guarantees the cache file's provenance and
+        // protection from untrusted writers.
+        let load = unsafe { gpu.load_pipeline_cache(path) }?;
+        let compute: [(&[u8], u32, u32); 4] = [
+            (include_bytes!("../shaders/sentinel.comp.spv"), 1, 0),
+            (include_bytes!("../shaders/schedule.comp.spv"), 1, 16),
+            (include_bytes!("../shaders/guard.comp.spv"), 2, 12),
+            (include_bytes!("../shaders/residency.comp.spv"), 4, 24),
+        ];
+        for (code, bindings, push) in compute {
+            // SAFETY: the authored compute shaders were built for Vulkan 1.3,
+            // passed `spirv-val`, use only the `Shader` capability and declare
+            // `main` with 64 or 1 invocations. Their storage buffers and push
+            // bytes are those listed, as `record_compute` and the scheduler's
+            // driver also rely on.
+            unsafe { compute_pipeline(&mut gpu, code, bindings, push, None) }?;
+        }
+        for fetched in [false, true] {
+            // SAFETY: the pipelines are never used.
+            unsafe { triangle_pipeline(&mut gpu, fetched) }?;
+        }
+        let saved = gpu.save_pipeline_cache(path)?;
+        Ok((load, gpu.pipeline_stats(), saved))
+    })();
+    // Read last, so that messages from teardown are included.
+    messages.extend(log.take());
+    result
+}
+
+/// Measures pipeline creation on the device at `index`, first through a cache
+/// loaded from `path` (normally missing, so cold), which is then saved, then
+/// on a new device through the saved cache (warm). Both passes create the same
+/// six authored pipelines with validation on, so the times include the layer.
+///
+/// # Safety
+///
+/// Any file loaded from `path` whose checks pass must contain the exact
+/// opaque payload produced by an earlier call to `vkGetPipelineCacheData`.
+/// Use a local cache path protected from untrusted writers throughout both
+/// passes. File compatibility checks do not prove driver provenance.
+///
+/// ```compile_fail
+/// nw_vulkan::measure_pipeline_cache(0, std::path::Path::new("cache.bin"));
+/// ```
+pub unsafe fn measure_pipeline_cache(index: usize, path: &Path) -> Result<CacheMeasurement, Error> {
+    let expected = profiles(true)?;
+    prove_validation(&expected, &mut Vec::new())?;
+    let mut messages = Vec::new();
+    // SAFETY: the caller guarantees the existing file's provenance and
+    // protection from untrusted writers.
+    let (cold_load, cold, saved_bytes) =
+        unsafe { cache_pass(&expected, index, path, &mut messages) }?;
+    // SAFETY: the first pass saved this cache directly from Vulkan. The
+    // caller guarantees the file remains protected for the second pass.
+    let (warm_load, warm, _) = unsafe { cache_pass(&expected, index, path, &mut messages) }?;
+    Ok(CacheMeasurement {
+        cold_load,
+        cold,
+        saved_bytes,
+        warm_load,
+        warm,
+        messages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1263,6 +1686,207 @@ mod tests {
         let covered = triangle.chunks(4).filter(|pixel| pixel[0] == 0xff);
         // Rows 0 to 31 cover 63, 61, ..., 1 pixels, which is 32 squared.
         assert_eq!(covered.count(), 1024);
+    }
+
+    /// The committed mesh module has the shape the check and issue #88 need:
+    /// workgroup memory, one barrier before the one `OpSetMeshOutputsEXT`,
+    /// culling, maximal reconvergence, and the output counts of
+    /// [`mesh_requirements`].
+    #[test]
+    fn mesh_module_matches_its_requirements() {
+        const EXECUTION_MODE: u32 = 16;
+        const VARIABLE: u32 = 59;
+        const MEMBER_DECORATE: u32 = 72;
+        const CONTROL_BARRIER: u32 = 224;
+        const SET_MESH_OUTPUTS: u32 = 5295;
+        const OUTPUT_VERTICES: u32 = 26;
+        const OUTPUT_PRIMITIVES: u32 = 5270;
+        const MAXIMALLY_RECONVERGES: u32 = 6023;
+        const WORKGROUP: u32 = 4;
+        const BUILT_IN: u32 = 11;
+        const CULL_PRIMITIVE: u32 = 5299;
+
+        let words =
+            ash::util::read_spv(&mut Cursor::new(include_bytes!("../shaders/mesh.mesh.spv")))
+                .unwrap();
+        let mut instructions = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            assert!(count > 0);
+            instructions.push((words[at] & 0xffff, &words[at + 1..at + count]));
+            at += count;
+        }
+        let position = |opcode| instructions.iter().position(|&(op, _)| op == opcode);
+        let count = |opcode| instructions.iter().filter(|&&(op, _)| op == opcode).count();
+        let mode = |mode| {
+            instructions
+                .iter()
+                .find(|&&(op, operands)| op == EXECUTION_MODE && operands[1] == mode)
+                .map(|&(_, operands)| operands[2..].to_vec())
+        };
+        let required = mesh_requirements(&crate::tests::profile(None));
+        assert_eq!(count(SET_MESH_OUTPUTS), 1);
+        assert_eq!(count(CONTROL_BARRIER), 1);
+        assert!(position(CONTROL_BARRIER) < position(SET_MESH_OUTPUTS));
+        let shared = instructions
+            .iter()
+            .filter(|&&(op, operands)| op == VARIABLE && operands[2] == WORKGROUP);
+        assert_eq!(shared.count(), 2);
+        assert!(instructions.iter().any(|&(op, operands)| {
+            op == MEMBER_DECORATE && operands[2..] == [BUILT_IN, CULL_PRIMITIVE]
+        }));
+        assert_eq!(mode(OUTPUT_VERTICES), Some(vec![required.output_vertices]));
+        assert_eq!(
+            mode(OUTPUT_PRIMITIVES),
+            Some(vec![required.output_primitives])
+        );
+        assert_eq!(mode(MAXIMALLY_RECONVERGES), Some(Vec::new()));
+        assert_eq!(required.local_size, [32, 1, 1]);
+        // No device: the size is 0 and the gate rejects it.
+        assert_eq!(required.subgroup_size, Some(0));
+
+        let module = MeshModule::parse(&instructions);
+        assert_eq!(required.shared_memory_bytes, module.shared_bytes);
+        // Each output counts as a whole location: 4 components, 16 bytes.
+        let [vertex, primitive] = module.outputs;
+        assert_eq!((vertex, primitive), (1, 1));
+        assert_eq!(required.output_components, 4 * (vertex + primitive));
+        assert_eq!(required.vertex_output_bytes, 16 * vertex);
+        assert_eq!(required.primitive_output_bytes, 16 * primitive);
+        assert_eq!(required.subgroup_operations, module.subgroup_operations);
+        assert_eq!(
+            required.zero_initialize_workgroup_memory,
+            module.zero_initialized
+        );
+    }
+
+    /// What [`mesh_requirements`] must state about a mesh module.
+    struct MeshModule {
+        /// Bytes of all `Workgroup` variables.
+        shared_bytes: u32,
+        /// Whether a `Workgroup` variable has an initializer.
+        zero_initialized: bool,
+        /// Per-vertex and per-primitive outputs, without primitive indices.
+        outputs: [u32; 2],
+        /// `VkSubgroupFeatureFlags` bits of the declared subgroup capabilities.
+        subgroup_operations: u32,
+    }
+
+    impl MeshModule {
+        /// Types are declared before use, so one pass sizes them. Only the
+        /// scalar, vector, array and unpadded struct types the module uses
+        /// are handled; anything else panics, so the test must be extended.
+        fn parse(instructions: &[(u32, &[u32])]) -> Self {
+            use std::collections::HashMap;
+            const CAPABILITY: u32 = 17;
+            const TYPE_BOOL: u32 = 20;
+            const TYPE_INT: u32 = 21;
+            const TYPE_FLOAT: u32 = 22;
+            const TYPE_VECTOR: u32 = 23;
+            const TYPE_ARRAY: u32 = 28;
+            const TYPE_STRUCT: u32 = 30;
+            const TYPE_POINTER: u32 = 32;
+            const CONSTANT: u32 = 43;
+            const VARIABLE: u32 = 59;
+            const DECORATE: u32 = 71;
+            const MEMBER_DECORATE: u32 = 72;
+            const OUTPUT: u32 = 3;
+            const WORKGROUP: u32 = 4;
+            const BUILT_IN: u32 = 11;
+            const PRIMITIVE_INDICES: u32 = 5296;
+            const PER_PRIMITIVE: u32 = 5271;
+            // `GroupNonUniform` to `GroupNonUniformQuad` are consecutive, in
+            // the order of the `VkSubgroupFeatureFlags` bits.
+            const GROUP_NON_UNIFORM: u32 = 61;
+            const GROUP_NON_UNIFORM_QUAD: u32 = 68;
+
+            let mut sizes = HashMap::new();
+            let mut constants = HashMap::new();
+            let mut members: HashMap<u32, usize> = HashMap::new();
+            let mut elements = HashMap::new();
+            let mut pointers = HashMap::new();
+            let mut module = Self {
+                shared_bytes: 0,
+                zero_initialized: false,
+                outputs: [0; 2],
+                subgroup_operations: 0,
+            };
+            let decorated = |target: u32, decoration: &[u32]| {
+                instructions
+                    .iter()
+                    .any(|&(op, o)| op == DECORATE && o[0] == target && o[1..] == *decoration)
+            };
+            let member_per_primitive = |target: u32, member: u32| {
+                instructions.iter().any(|&(op, o)| {
+                    op == MEMBER_DECORATE && o[..3] == [target, member, PER_PRIMITIVE]
+                })
+            };
+            for &(op, o) in instructions {
+                match op {
+                    CAPABILITY if (GROUP_NON_UNIFORM..=GROUP_NON_UNIFORM_QUAD).contains(&o[0]) => {
+                        module.subgroup_operations |= 1 << (o[0] - GROUP_NON_UNIFORM);
+                    }
+                    TYPE_BOOL => {
+                        sizes.insert(o[0], 4);
+                    }
+                    TYPE_INT | TYPE_FLOAT => {
+                        sizes.insert(o[0], o[1] / 8);
+                    }
+                    TYPE_VECTOR => {
+                        sizes.insert(o[0], sizes[&o[1]] * o[2]);
+                    }
+                    CONSTANT => {
+                        constants.insert(o[1], o[2]);
+                    }
+                    TYPE_ARRAY => {
+                        sizes.insert(o[0], sizes[&o[1]] * constants[&o[2]]);
+                        elements.insert(o[0], o[1]);
+                    }
+                    TYPE_STRUCT => {
+                        sizes.insert(o[0], o[1..].iter().map(|t| sizes[t]).sum());
+                        members.insert(o[0], o.len() - 1);
+                    }
+                    TYPE_POINTER => {
+                        pointers.insert(o[0], o[2]);
+                    }
+                    VARIABLE if o[2] == WORKGROUP => {
+                        module.shared_bytes += sizes[&pointers[&o[0]]];
+                        // The optional fourth operand is the initializer.
+                        module.zero_initialized |= o.len() > 3;
+                    }
+                    VARIABLE
+                        if o[2] == OUTPUT && !decorated(o[1], &[BUILT_IN, PRIMITIVE_INDICES]) =>
+                    {
+                        // Mesh outputs are arrays of one element per vertex
+                        // or primitive.
+                        let element = elements[&pointers[&o[0]]];
+                        match members.get(&element) {
+                            Some(&count) => {
+                                for member in 0..count as u32 {
+                                    let primitive = member_per_primitive(element, member);
+                                    module.outputs[usize::from(primitive)] += 1;
+                                }
+                            }
+                            None => {
+                                let primitive = decorated(o[1], &[PER_PRIMITIVE]);
+                                module.outputs[usize::from(primitive)] += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            module
+        }
+    }
+
+    #[test]
+    fn mesh_rejection_is_untested_not_failed() {
+        let rejection = Error::UnsupportedMesh(mesh::Rejection::Feature("meshShader"));
+        assert!(!result(Err(rejection), &[]).tested());
+        assert!(result(Err(rejection), &["VUID-x"]).tested());
+        assert_eq!(Check::Mesh.expected(), Check::Triangle.expected());
     }
 
     fn result(result: Result<bool, Error>, messages: &[&str]) -> CheckResult {
@@ -1404,6 +2028,17 @@ mod tests {
         ] {
             assert_eq!(passed(vec![pass(), failure], setup), Some(false));
         }
+        assert_eq!(
+            passed(vec![result(Err(Error::UnsupportedPresentation), &[])], None),
+            None
+        );
+        assert_eq!(
+            passed(
+                vec![result(Err(Error::UnsupportedPresentation), &["VUID-bad"])],
+                None
+            ),
+            Some(false)
+        );
         let mut unsupported = result(Err(Error::UnsupportedDevice), &[]);
         unsupported.profile = crate::tests::profile(None);
         assert_eq!(passed(vec![unsupported], None), None);
@@ -1481,5 +2116,90 @@ mod tests {
                 assert_eq!(result.messages, [probe.hazard()], "{probe:?}");
             }
         }
+    }
+
+    /// Cold and warm pipeline creation through the host cache, on every
+    /// supported device. Requires active validation and at least one device.
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn warm_pipeline_cache_round_trips_with_clean_validation() {
+        let expected = profiles(true).unwrap();
+        let supported: Vec<_> = (0..expected.len())
+            .filter(|&index| expected[index].is_supported())
+            .collect();
+        assert!(!supported.is_empty(), "no supported device");
+        for index in supported {
+            let dir = crate::pipeline_cache::scratch("gpu");
+            let path = dir.join("cache.bin");
+            // SAFETY: the test reserves a fresh directory in the operator's
+            // trusted local temp directory. The cache file is absent, then
+            // written only by this measurement with exact Vulkan bytes.
+            let run = unsafe { measure_pipeline_cache(index, &path) }.unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            println!("device {index}: {run:?}");
+            assert_eq!(run.messages, Vec::<String>::new(), "validation messages");
+            assert_eq!(run.cold_load, Load::Missing);
+            assert!(run.saved_bytes > 0);
+            assert_eq!(
+                run.warm_load,
+                Load::Warm {
+                    bytes: run.saved_bytes
+                }
+            );
+            for stats in [run.cold, run.warm] {
+                assert_eq!(stats.created, 6);
+                assert!(stats.cache_hits <= stats.with_feedback);
+                assert!(stats.with_feedback <= stats.created);
+            }
+        }
+    }
+
+    /// A blob saved on this device, rewritten so that it is intact but names
+    /// another driver version, is refused, never reaches the driver, and is
+    /// replaced by the next save.
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn stale_blob_is_refused_and_replaced_on_the_device() {
+        use crate::pipeline_cache::{
+            DEVICE_AT, DRIVER_AT, HEADER, Identity, Rejected, UUID_AT, VENDOR_AT, encode,
+        };
+
+        let expected = profiles(true).unwrap();
+        let index = (0..expected.len())
+            .find(|&i| expected[i].is_supported())
+            .expect("no supported device");
+        prove_validation(&expected, &mut Vec::new()).unwrap();
+        let dir = crate::pipeline_cache::scratch("stale");
+        let path = dir.join("cache.bin");
+        let mut messages = Vec::new();
+        // SAFETY: this test owns a fresh directory under the operator's
+        // trusted local temp directory. Only the test writes the cache.
+        unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
+        let blob = std::fs::read(&path).unwrap();
+        let word = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
+        let stale = Identity {
+            vendor: word(VENDOR_AT),
+            device: word(DEVICE_AT),
+            driver: word(DRIVER_AT) ^ 1,
+            uuid: blob[UUID_AT..UUID_AT + vk::UUID_SIZE].try_into().unwrap(),
+        };
+        std::fs::write(&path, encode(&stale, &blob[HEADER..])).unwrap();
+
+        // SAFETY: this test's file contains the exact prior Vulkan payload.
+        // Only the application header was changed.
+        let (load, stats, _) =
+            unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
+        assert_eq!(load, Load::Refused(Rejected::DriverVersion));
+        assert_eq!(stats.created, 6);
+        println!("device {index}: refused cache {stats:?}");
+        // SAFETY: this test still owns the file and the preceding pass
+        // replaced it with a fresh Vulkan cache.
+        let (load, stats, _) =
+            unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(load, Load::Warm { .. }), "replaced: {load:?}");
+        assert_eq!(stats.created, 6);
+        println!("device {index}: replacement cache {stats:?}");
+        assert_eq!(messages, Vec::<String>::new());
     }
 }

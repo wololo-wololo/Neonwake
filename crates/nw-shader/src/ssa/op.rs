@@ -369,6 +369,11 @@ pub enum SystemValue {
     GlobalInvocationId(u8),
     /// Wave index within the workgroup.
     SubgroupId,
+    /// Compute: 1 if the lane holds one of the workgroup's threads, 0 if it is
+    /// an absent lane of a partial wave. Every compute wave has all of its
+    /// lanes; absent ones start with their EXEC bit clear
+    /// ([`crate::translate::InitialExec::Present`]).
+    LanePresent,
     VertexIndex,
     InstanceIndex,
     PrimitiveId,
@@ -387,6 +392,26 @@ pub enum SystemValue {
     /// Value of an SGPR whose meaning the caller defines (e.g. a
     /// hardware-generated SGPR such as the compute TG_SIZE word).
     Custom(u32),
+    /// Passthrough NGG: launch v0, the primitive the hardware assembled, in
+    /// `exp prim` format (`PRIMGEN_PASSTHRU_EN`). A host vertex shader
+    /// accepts it only as the unmodified value of the program's one
+    /// primitive export, which the host's own primitive assembly replaces
+    /// ([`crate::translate::TranslateOptions::ngg_passthrough`]).
+    NggPrimitive,
+    /// A launch register the host does not provide: SGPR `n` for `n < 256`,
+    /// VGPR `n - 256` otherwise. A module that still reads it after
+    /// optimisation is rejected.
+    Unprovided(u16),
+    /// NGG (geometry stage, mesh lowering): `gs_tg_info`, the subgroup's
+    /// input vertex and primitive totals that s2 holds at launch
+    /// (`docs/NGG_CONTRACT.md` §1). Uniform in the subgroup.
+    GsTgInfo,
+    /// NGG: `merged_wave_info`, this wave's counts, index and the wave
+    /// count, which s3 holds at launch (contract §1). Uniform in the wave.
+    MergedWaveInfo,
+    /// NGG: launch VGPR `vN`, 0 to 8 (contract §2): the GS part in v0-v4,
+    /// the ES part in v5-v8.
+    NggVgpr(u8),
 }
 
 /// An IR operation. `args` conventions are documented per variant; `exec`

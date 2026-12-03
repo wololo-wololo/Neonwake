@@ -11,7 +11,7 @@ use std::{fmt, ops::Range};
 pub(in crate::container) mod budget;
 mod inspect;
 pub use budget::{InspectionLimits, InspectionUsage};
-mod read;
+pub(in crate::container) mod read;
 mod tables;
 pub(super) use inspect::inspect;
 pub(in crate::container) use inspect::inspect_budgeted;
@@ -209,10 +209,10 @@ impl fmt::Debug for Metadata {
     }
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+pub(in crate::container) fn u64_at(bytes: &[u8], at: usize) -> u64 {
     // Callers supply fixed-size checked records, never arbitrary offsets.
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("fixed record"))
 }
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub(in crate::container) fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("fixed record"))
 }

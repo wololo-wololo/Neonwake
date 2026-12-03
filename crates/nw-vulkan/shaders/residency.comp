@@ -65,5 +65,5 @@ void main() {
         stack[sp++]=uvec2(node[2],node[3]);
         stack[sp++]=uvec2(node[0],node[1]);
     }
-    result.data[4]=4u;
+    result.data[4]=sp==0u ? 6u : 4u;
 }

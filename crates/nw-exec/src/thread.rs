@@ -2,24 +2,28 @@
 //! docs/TLS_LIFECYCLE.md, "Guest threads".
 //!
 //! A [`GuestThread`] ties one [`ThreadPool`] slot (TLS block and guest stack)
-//! to one coordinator [`Participant`] and runs its entry on the native
-//! runtime. The slot is written through the participant, inside its CPU
+//! to one coordinator [`Participant`] and runs its entry on the canonical
+//! scalar machine or the Windows fixture runtime. The slot is written through the participant, inside its CPU
 //! epoch, because a running session owns every backing. The participant
 //! exits and the slot returns to the pool on every path: a clean return, an
 //! error, cancellation, a failed start, a drop or a panic.
 #![forbid(unsafe_code)]
+mod initialized;
+pub use initialized::InitializationFailure;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nw_memory::{ByteRange, GuestVa};
 
+use crate::Error;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::Runtime;
 use crate::coordinator::{
     Coordinator, MemoryPort, Participant, ParticipantId, Reply, Request, Safepoint, Sealed,
     StackFrameClaim,
 };
 use crate::tls::{Entry, EntryRequest, ThreadBlock, ThreadPool};
-use crate::{Error, Runtime};
 
 /// The end of a guest thread, delivered to its owner after the participant
 /// has exited and the slot is back in the pool.
@@ -31,6 +35,24 @@ pub struct Exit {
     /// The guest's RAX on a return to the entry's sentinel, or why the
     /// thread ended.
     pub result: Result<u64, Error>,
+}
+
+/// A canonical thread exit retaining bounded execution evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportedExit {
+    pub tag: u64,
+    pub result: Result<crate::machine::Summary, crate::machine::Failure>,
+}
+impl ReportedExit {
+    fn into_exit(self) -> Exit {
+        Exit {
+            tag: self.tag,
+            result: self
+                .result
+                .map(|summary| summary.value)
+                .map_err(|failure| failure.error),
+        }
+    }
 }
 impl Exit {
     /// The join value for the owner's wait table (#67 `Waits::exit(handle,
@@ -54,18 +76,44 @@ pub struct GuestThread<P: MemoryPort> {
     entry: Entry,
 }
 
+/// Non-owning resolver authority. Dropping this never releases a pool slot;
+/// the GuestThread remains its sole owner. Every lookup rechecks its live token.
+pub(crate) struct TlsResolver {
+    pool: Arc<Mutex<ThreadPool>>,
+    identity: crate::tls::ThreadIdentity,
+}
+impl TlsResolver {
+    pub(crate) fn address(&self, module: u64, offset: u64) -> Result<GuestVa, Error> {
+        lock(&self.pool)
+            .static_address(&self.identity, module, offset)
+            .map_err(Error::from)
+    }
+}
+
 fn lock(pool: &Mutex<ThreadPool>) -> MutexGuard<'_, ThreadPool> {
     pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<P: MemoryPort + 'static> GuestThread<P> {
+    pub(crate) fn tls_resolver(
+        &self,
+        owner: &crate::coordinator::Notifier,
+    ) -> Result<TlsResolver, Error> {
+        self.participant.check_owner(owner)?;
+        Ok(TlsResolver {
+            identity: lock(&self.pool).identity(&self.block)?,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
     /// Admits a participant, takes the pool's lowest free slot, writes its
     /// complete TLS block (O(S + K) bytes, one checked write) and the entry
     /// frame (O(n + b), one checked write) through the participant, and
-    /// returns the thread ready to [`run`](Self::run). Nothing runs yet.
+    /// returns the thread ready to [`run_machine`](Self::run_machine). Nothing runs yet.
     ///
     /// `request` must be an [`EntryKind::Call`](crate::tls::EntryKind::Call)
-    /// entry for the native runtime ([`Runtime::run_entry`]). Errors:
+    /// entry for the Windows fixture runtime. The canonical machine also accepts
+    /// the explicit Process form. Errors:
     /// [`Error::StaleCapability`] when the pool belongs to another Memory
     /// (checked before admission or writes), `UnsupportedProfile` when the port
     /// cannot prove memory identity; admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
@@ -145,12 +193,13 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     }
 
     /// Runs the entry on `runtime` as this thread's participant
-    /// ([`Runtime::run_entry`]: TLS loads read `tp + displacement`, imports
+    /// (TLS loads read `tp + displacement`, imports
     /// are coordinator requests, the frame copy lives on the slot's guest
     /// stack), on the calling thread. The participant has exited and the
     /// slot is free before this returns, on every path: the runtime ends a
     /// run by exiting its participant, which for a guest thread is
     /// [`Drop`]. O(1) beyond the run: one pool lock and one O(1) release.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn run(self, runtime: &Runtime) -> Exit {
         let tag = self.tag;
         let entry = self.entry;
@@ -162,6 +211,31 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
 }
 
 impl<P: MemoryPort> GuestThread<P> {
+    /// Runs canonical scalar code on this thread's existing stack and TLS slot.
+    /// Both checked and native canonical ports use the same participant; imports,
+    /// callbacks and exit notifications follow the ordinary coordinator path.
+    /// The instruction/transition budget is explicit. On every return, error or
+    /// unwind the participant leaves before its pool slot becomes available.
+    /// No pool lock is held while guest code or a service executes.
+    pub fn run_machine(self, machine: &crate::machine::Machine, budget: u64) -> Exit {
+        self.run_machine_reported(machine, budget).into_exit()
+    }
+
+    /// Like [`Self::run_machine`], retaining call progress on failure. Slot and
+    /// participant retirement still complete before the result is returned.
+    pub fn run_machine_reported(
+        mut self,
+        machine: &crate::machine::Machine,
+        budget: u64,
+    ) -> ReportedExit {
+        ReportedExit {
+            tag: self.tag,
+            result: machine
+                .run_participant_reported(&mut self.participant, self.entry, budget)
+                .map(Into::into),
+        }
+    }
+
     /// The participant this thread runs as.
     pub fn id(&self) -> ParticipantId {
         self.participant.id()

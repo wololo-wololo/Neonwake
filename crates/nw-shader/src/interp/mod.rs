@@ -180,12 +180,23 @@ pub struct Machine<'a> {
     pub interp: Option<Box<dyn Fn(u8, u8, InterpParam, u32) -> f32 + 'a>>,
     pub images: Option<Box<dyn ImageHandler + 'a>>,
     pub messages: Vec<(u16, u32)>,
+    /// For each of [`Self::messages`], the export instructions the wave
+    /// had executed before it (whatever EXEC held).
+    pub message_exports: Vec<usize>,
     pub step_limit: u64,
     pub barriers: u32,
-    /// Invocations that exist (`0..present`; default all lanes): lanes
-    /// past them keep registers but never take part in memory accesses,
-    /// exports or ballots, whatever EXEC holds.
+    /// Lanes that hold a thread (`0..present`; default all lanes). The
+    /// others are a partial compute wave's absent lanes: they exist, take
+    /// part in ballots and lane reads, and read 0 as
+    /// [`SystemValue::LanePresent`], so they start with EXEC clear
+    /// ([`crate::translate::InitialExec::Present`]). A memory write
+    /// (store, atomic, image store or atomic) or export by one whose EXEC
+    /// bit is set is not performed and sets [`Self::absent_access`]; its
+    /// loads, image reads included, are performed.
     pub present: Option<u32>,
+    /// An absent lane had its EXEC bit set at a memory write or export
+    /// (the device's `spirv::status::ABSENT_ACCESS`).
+    pub absent_access: bool,
     /// The work-group this wave runs in with others (see [`WaveGroup`]).
     pub group: Option<std::sync::Arc<WaveGroup>>,
     /// `s_memrealtime` reads `realtime_base` plus the steps run so far (a
@@ -199,6 +210,8 @@ pub struct GroupMemory {
     pub memory: Memory,
     pub lds: Vec<u8>,
     pub gds: Vec<u8>,
+    /// After a run: some wave reported [`Machine::absent_access`].
+    pub absent_access: bool,
 }
 
 #[derive(Default)]
@@ -303,9 +316,11 @@ impl<'a> Machine<'a> {
             interp: None,
             images: None,
             messages: Vec::new(),
+            message_exports: Vec::new(),
             step_limit: 50_000_000,
             barriers: 0,
             present: None,
+            absent_access: false,
             group: None,
             realtime_base: 0,
         }
@@ -488,6 +503,12 @@ impl<'a> Machine<'a> {
     /// Run the function. Errors on undefined behaviour, divergent branches
     /// or unsupported operations.
     pub fn run(&mut self, func: &Function) -> Result<(), InterpError> {
+        if func.one_lane && self.lanes != 1 {
+            return Err(InterpError::Unsupported(format!(
+                "a function optimised for one-lane waves run with {} lanes",
+                self.lanes
+            )));
+        }
         let group = self.group.clone();
         if let Some(g) = &group {
             g.acquire(self);
@@ -527,11 +548,19 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
         self.m.lanes as usize
     }
 
-    /// The trailing EXEC operand of `d`, cleared for absent invocations.
-    fn exec_arg(&self, d: &ValueData) -> Vec<Val> {
+    /// The trailing EXEC operand of `d`. For an operation that writes
+    /// ([`Op::has_side_effects`]: a store, an atomic, an image store or
+    /// atomic, or an export) it is cleared for absent lanes, and one whose
+    /// bit was set records [`Machine::absent_access`]. Loads, image reads
+    /// included, keep it: an absent lane's load has no side effect and reads
+    /// what its registers address, as on the hardware.
+    fn exec_arg(&mut self, d: &ValueData) -> Vec<Val> {
         let mut e = self.get(*d.args.last().unwrap());
-        if let Some(p) = self.m.present {
+        if let Some(p) = self.m.present
+            && d.op.has_side_effects()
+        {
             for x in e.iter_mut().skip(p as usize) {
+                self.m.absent_access |= x[0] != 0;
                 x[0] = 0;
             }
         }
@@ -675,11 +704,12 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
                 ));
             }
             Op::LaneId => self.set(v, (0..n).map(|l| [l as u64, 0, 0, 0]).collect()),
+            // Every lane counts, absent or not: an absent lane's bit is its
+            // EXEC-guarded predicate, as on the hardware.
             Op::Ballot => {
                 let b = arg(self, 0);
                 let mut mask = 0u64;
-                let present = self.m.present.map_or(b.len(), |p| p as usize);
-                for (l, x) in b.iter().enumerate().take(present) {
+                for (l, x) in b.iter().enumerate() {
                     if x[0] != 0 {
                         mask |= 1 << l;
                     }
@@ -729,6 +759,15 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
             Op::UserData(i) => {
                 let x = self.m.user_data.get(i as usize).copied().unwrap_or(0);
                 self.set(v, vec![[x as u64, 0, 0, 0]; n]);
+            }
+            Op::SystemValue(SystemValue::LanePresent) => {
+                let present = self.m.present.unwrap_or(self.m.lanes);
+                self.set(
+                    v,
+                    (0..n as u32)
+                        .map(|l| [u64::from(l < present), 0, 0, 0])
+                        .collect(),
+                );
             }
             Op::SystemValue(s) => {
                 let vals = self.m.system.get(&s).cloned().unwrap_or_default();
@@ -1243,6 +1282,7 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
                 self.m
                     .messages
                     .push((message, m0.first().map_or(0, |x| x[0] as u32)));
+                self.m.message_exports.push(self.m.exports.len());
             }
             Op::Phi | Op::Const(_) | Op::Undef => {}
             op => {
@@ -1476,4 +1516,66 @@ pub fn atomic(op: AtomicOp, old: u64, data: u64, cmp: Option<u64>, bits: u32) ->
         }
     };
     r & mask
+}
+
+#[cfg(test)]
+mod absent_lane_tests {
+    use super::*;
+
+    /// Records each lane's EXEC bit of the image operations it receives.
+    struct Seen(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+
+    impl ImageHandler for Seen {
+        fn image(&mut self, _: &ImageAttr, lanes: &[ImageLane]) -> Result<Vec<[u32; 4]>, String> {
+            *self.0.borrow_mut() = lanes.iter().map(|l| l.exec).collect();
+            Ok(vec![[0; 4]; lanes.len()])
+        }
+    }
+
+    /// An absent lane of a partial wave with its EXEC bit set performs an
+    /// image read like any other load, and only an image write is dropped
+    /// and reported.
+    #[test]
+    fn absent_lanes_perform_image_reads_and_report_image_writes() {
+        for (op, ty, data_dwords, performed) in [
+            (ImageOp::Load, Type::U32X4, 0, true),
+            (ImageOp::Sample, Type::U32X4, 0, true),
+            (ImageOp::Store, Type::Void, 1, false),
+        ] {
+            let mut f = Function::new(32, Stage::Compute, 0);
+            let b = f.new_block();
+            f.entry = b;
+            f.order.push(b);
+            let descriptor = f.undef(Type::U32X4);
+            let address = f.const_u32(0);
+            let exec = f.const_bool(true);
+            let mut args = vec![descriptor, descriptor, descriptor, address];
+            args.extend((0..data_dwords).map(|_| address));
+            args.push(exec);
+            let attr = ImageAttr {
+                pc: 0,
+                op,
+                flags: SampleFlags::default(),
+                dim: 1,
+                dmask: 0xF,
+                a16: false,
+                d16: false,
+                glc: false,
+                slc: false,
+                address_dwords: 1,
+                data_dwords,
+            };
+            f.append(b, Op::Image(attr), ty, args);
+            f.block_mut(b).term = Terminator::Return;
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut m = Machine::new(32, 32);
+            m.present = Some(1);
+            m.images = Some(Box::new(Seen(seen.clone())));
+            m.run(&f).unwrap();
+            let seen = seen.borrow();
+            assert!(seen[0], "{op:?}");
+            assert_eq!(seen[1..].iter().all(|&e| e), performed, "{op:?}");
+            assert_eq!(m.absent_access, !performed, "{op:?}");
+        }
+    }
 }

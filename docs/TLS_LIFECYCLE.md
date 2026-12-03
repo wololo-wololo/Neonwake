@@ -1,5 +1,10 @@
 # Static TLS plan, thread pool, entry context and guest threads (#66, slices 1-3 and 6)
 
+3 December 2026: guest-thread TLS loads now read canonical memory on every load,
+including between imports/polls. Another participant can write a TLS alias in
+the same epoch. Earlier per-epoch cache descriptions and cached-load timings
+below describe historical behavior; see [CPU_PROVIDER.md](CPU_PROVIDER.md).
+
 Implementation contract, 2 December 2026. This covers slices 1-3 and 6 of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure static TLS
 layout planner, a bounded pool of per-thread TLS blocks and guest stacks on
@@ -92,6 +97,22 @@ and no donor offset is treated as console truth:
   the host TEB, so a native thread-pointer register would not be portable.
   Implemented: `ThreadBlock::tp` is a `GuestVa` and the pool reads and writes
   guest memory only through `nw-memory`; nothing in `tls` touches FS/GS.
+
+## Canonical execution update (3 December 2026)
+
+`GuestThread` is portable and `run_machine` consumes the existing owner through
+`Machine`, preserving participant-before-slot cleanup on success, explicit exit,
+failure and cancellation. The legacy Windows fixture runtime is unchanged.
+`run_initialized` adds explicit scalar constructor calls on that same owner before
+entry; see [INIT_LIFECYCLE.md](INIT_LIFECYCLE.md). These are authored execution
+capabilities, not a linked target startup profile.
+
+The pool now rounds TLS+errno backings and mappings to `LAYOUT_PAGE` (16 KiB).
+Every start clears the complete padding as well as TLS, TCB, DTV and errno.
+`ThreadBlock::block()` keeps its logical length. Full owned pages are charged to
+Memory; guard gaps remain unmapped. This makes pooled threads representable by the
+native canonical provider without weakening its partial-page checks. Costs below
+from the original pool implementation are historical where explicitly marked.
 
 ## Pool: `nw_exec::tls::ThreadPool`
 
@@ -195,7 +216,14 @@ each allocation; exhausting it part way rolls back.
 M is the number of existing mappings. Measured counts, Host backend, Windows, 16 KiB
 stacks, modules of 64 bytes (48 initialized, alignment 16), DTV layout:
 
-| K modules | block bytes | T threads | backings / mappings | logical bytes | rounded / mapped bytes | start writes / bytes |
+The following table is historical, before page-rounded TLS+errno storage. The
+current test still measures 1/8/64 threads and 1/16/256 modules, now charging and
+copying 16/16/32 KiB per thread block respectively (including errno and padding).
+With a 16 KiB stack, total backing bytes per thread are 32/32/48 KiB. Mapping and
+backing counts remain two per thread; each start remains one checked block write.
+These are allocation/copy counts, not physical-residency or throughput results.
+
+| K modules | historical block bytes | T threads | backings / mappings | historical logical bytes | historical rounded / mapped bytes | historical start writes / bytes |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 152 | 1 / 8 / 64 | 2 / 16 / 128 | 16,536 / 132,288 / 1,058,304 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 152 / 1,216 / 9,728 bytes |
 | 16 | 1,232 | 1 / 8 / 64 | 2 / 16 / 128 | 17,616 / 140,928 / 1,127,424 | 20,480 / 163,840 / 1,310,720 | 1 / 8 / 64 writes; 1,232 / 9,856 / 78,848 bytes |
@@ -797,3 +825,7 @@ failed at least one test. The review revision was checked the same way: the
 in-place word ignored for DTPMOD64 or DTPOFF64, added for TPOFF64, kind 21 or 36
 treated as not TLS, and the offset residue computed without `p_vaddr` or with
 its sign flipped; each was caught and the source restored exactly.
+
+The explicitly registered canonical static address provider is documented in
+[STATIC_TLS_SERVICE.md](STATIC_TLS_SERVICE.md). It resolves current-thread
+static module addresses without interpreting guest DTV contents.

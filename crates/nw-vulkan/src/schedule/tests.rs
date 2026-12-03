@@ -2,6 +2,65 @@ use super::*;
 use nw_memory::{Backend, GuestVa, Protection};
 
 #[test]
+fn cpu_readmission_requires_fresh_health_publication_and_retirement() {
+    for failure in 0..4 {
+        let (memory, binding, _) = fixture(Backend::Model);
+        let mut core = Core::new(Fake::default(), memory.clone(), 2, 4096).unwrap();
+        let first = core
+            .submit(&[binding], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(false));
+        core.driver.done = 1;
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(true));
+        assert_eq!(core.driver.retired, 1);
+        let second = core
+            .submit(&[binding], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        // Historical success cannot authorize readmission with newer work.
+        assert_eq!(core.status(first), Ok(Status::CpuVisible));
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(false));
+        core.driver.done = 2;
+        match failure {
+            0 => core.driver.query_error = true,
+            1 => core.driver.read_error = Some(Error::Publication),
+            2 => core.driver.retire_error = true,
+            _ => core.driver.read_error = Some(Error::NoHit),
+        }
+        assert!(core.cpu_readmission(&memory, &[first, second]).is_err());
+    }
+}
+
+#[test]
+fn cpu_readmission_rejects_foreign_memory_tokens_and_terminal_scheduler() {
+    let (memory, binding, _) = fixture(Backend::Model);
+    let mut core = Core::new(Fake::default(), memory.clone(), 2, 4096).unwrap();
+    assert_eq!(
+        core.cpu_readmission(&Memory::with_backend(64, Backend::Model), &[]),
+        Err(Error::Invalid)
+    );
+    let token = core
+        .submit(&[binding], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    core.driver.done = 1;
+    assert_eq!(core.cpu_readmission(&memory, &[token]), Ok(true));
+    assert_eq!(
+        core.cpu_readmission(
+            &memory,
+            &[Token {
+                epoch: token.epoch + 1,
+                value: token.value
+            }]
+        ),
+        Err(Error::StaleToken)
+    );
+    core.finish().unwrap();
+    assert_eq!(
+        core.cpu_readmission(&memory, &[token]),
+        Err(Error::Shutdown)
+    );
+}
+
+#[test]
 fn invalid_limits_are_rejected_before_device_discovery() {
     for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
         assert!(matches!(
@@ -294,12 +353,17 @@ fn a_walk_without_a_leaf_is_its_own_outcome_but_bad_addresses_stop_the_run() {
         c.driver.done = 2;
         c.poll().unwrap();
         assert_eq!(c.status(walked), Ok(Status::CpuVisible));
+        assert_eq!(
+            (c.stats.submitted, c.stats.gpu_complete, c.stats.published),
+            (2, 2, 1)
+        );
         let transformed = c
             .submit(&[b], &[Operation::Transform { words: 0 }])
             .unwrap();
         c.driver.done = 3;
         c.poll().unwrap();
         assert_eq!(c.status(transformed), Ok(Status::CpuVisible));
+        assert_eq!(c.stats.published, 2);
         assert_eq!(c.status(t), Err(outcome));
         m.read_exact(b.range.start(), &mut bytes).unwrap();
         assert_ne!(bytes, [0x55; 8]);
@@ -859,6 +923,250 @@ fn dropped_scheduler_does_not_release_pending_mapping_leases() {
     assert_eq!(m.shutdown(), Err(nw_memory::Error::Busy));
 }
 
+// One oracle drives both the model and actual GPU, with expected arithmetic
+// computed independently from the canonical backing's word indices.
+fn overlapping_alias_contract<D: Driver>(mut c: Core<D>, mut complete: impl FnMut(&mut D, u64)) {
+    let m = c.memory.clone();
+    let id = m.allocate(128).unwrap();
+    let a = m
+        .map(
+            ByteRange::new(GuestVa(0), 128).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let alias = m
+        .map(
+            ByteRange::new(GuestVa(256), 128).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let intervals = [(8u64, 32u64), (24, 32), (28, 8), (80, 16)];
+    let bindings: Vec<_> = intervals
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, len))| Binding {
+            mapping: if i % 2 == 0 { a } else { alias },
+            range: ByteRange::new(GuestVa(start + if i % 2 == 0 { 0 } else { 256 }), len).unwrap(),
+            write: true,
+        })
+        .collect();
+    let ops: Vec<_> = (0..bindings.len())
+        .map(|words| Operation::Transform { words })
+        .collect();
+    let mut expected = [0u32; 32];
+    for round in 1..=2u64 {
+        // CPU overwrite after retirement must be the next GPU input, even in holes.
+        for (i, w) in expected.iter_mut().enumerate() {
+            *w = i as u32 + round as u32 * 100;
+        }
+        let bytes: Vec<_> = expected.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.write_exact(GuestVa(256), &bytes).unwrap();
+        let version = m.try_lease_read(a).unwrap().backing_version().unwrap().1;
+        let t = c.submit(&bindings, &ops).unwrap();
+        assert_eq!(m.unmap(alias), Err(nw_memory::Error::Busy));
+        assert!(matches!(m.try_lease(a), Err(nw_memory::Error::Busy)));
+        complete(&mut c.driver, round);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while c.status(t).unwrap() != Status::CpuVisible {
+            c.poll().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for &(start, len) in &intervals {
+            for i in 0..len / 4 {
+                let word = &mut expected[(start / 4 + i) as usize];
+                *word = word.wrapping_mul(3).wrapping_add(i as u32) ^ 0xa5a5a5a5;
+            }
+        }
+        let expected_bytes: Vec<_> = expected.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut actual = [0; 128];
+        m.read_exact(GuestVa(0), &mut actual).unwrap();
+        assert_eq!(actual.as_slice(), expected_bytes);
+        m.read_exact(GuestVa(256), &mut actual).unwrap();
+        assert_eq!(actual.as_slice(), expected_bytes);
+        assert_eq!(
+            m.try_lease_read(a).unwrap().backing_version().unwrap().1,
+            version + 1
+        );
+        assert_eq!(m.pending_operations(), Ok(0));
+        assert_eq!(c.stats.live_bytes, 0);
+    }
+    m.unmap(a).unwrap();
+    m.unmap(alias).unwrap();
+    let fresh = m.allocate(128).unwrap();
+    let new = m.map(a.range(), fresh, 0, Protection::ReadWrite).unwrap();
+    assert!(matches!(
+        m.try_lease_read(a),
+        Err(nw_memory::Error::StaleMapping)
+    ));
+    let mut bytes = [1; 128];
+    m.read_exact(new.range().start(), &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 128]);
+    assert!(matches!(
+        c.submit(&bindings, &ops),
+        Err(Error::Memory(nw_memory::Error::StaleMapping))
+    ));
+    let t = c
+        .submit(
+            &[Binding {
+                mapping: new,
+                range: new.range(),
+                write: true,
+            }],
+            &[Operation::Transform { words: 0 }],
+        )
+        .unwrap();
+    complete(&mut c.driver, 3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while c.status(t).unwrap() != Status::CpuVisible {
+        c.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    m.read_exact(GuestVa(0), &mut bytes).unwrap();
+    let expected: Vec<_> = (0..32u32)
+        .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+        .collect();
+    assert_eq!(bytes.as_slice(), expected);
+    c.finish().unwrap();
+}
+
+#[test]
+fn overlapping_aliases_publish_once_preserve_holes_and_refresh_cpu_writes() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(512, backend);
+        overlapping_alias_contract(Core::new(Fake::default(), m, 2, 4096).unwrap(), |d, v| {
+            d.done = v
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn gpu_overlapping_aliases_publish_once_preserve_holes_and_refresh_cpu_writes() {
+    let m = Memory::new(512);
+    overlapping_alias_contract(
+        Core::new(crate::schedule_driver::Vulkan::new(0).unwrap(), m, 2, 4096).unwrap(),
+        |_, _| {},
+    );
+}
+
+#[test]
+fn alias_union_growth_is_bounded_and_covers_each_byte_once() {
+    for n in [1, 8, 64] {
+        let m = Memory::with_backend(1024, Backend::Model);
+        let id = m.allocate(1024).unwrap();
+        let a = m
+            .map(
+                ByteRange::new(GuestVa(0), 1024).unwrap(),
+                id,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+        let bindings: Vec<_> = (0..n)
+            .map(|i| Binding {
+                mapping: a,
+                range: ByteRange::new(GuestVa(i * 4), 16).unwrap(),
+                write: true,
+            })
+            .collect();
+        let (p, o, bytes) =
+            prepare(&m, &bindings, &[Operation::Transform { words: 0 }], 4096).unwrap();
+        assert_eq!(bytes, (n as usize - 1) * 4 + 16);
+        assert_eq!(p.inputs.len(), 1);
+        assert_eq!(o.parts.len(), 1);
+        assert_eq!(o.parts[0].len(), n as usize);
+        assert_eq!(o.parts[0].iter().map(|p| p.len).sum::<usize>(), bytes);
+        let mut end = 0;
+        for part in &o.parts[0] {
+            assert_eq!(part.offset, end);
+            end += part.len;
+        }
+    }
+}
+
+impl Plan {
+    pub(crate) fn test_transform() -> Self {
+        Plan {
+            table: None,
+            inputs: vec![vec![0; 64]],
+            outputs: vec![true],
+            slices: vec![Slice {
+                group: 0,
+                offset: 0,
+                len: 64,
+                write: true,
+            }],
+            operations: vec![Operation::Transform { words: 0 }],
+            barriers: vec![vec![Dependency {
+                group: 0,
+                before: Access::CopyWrite,
+                after: Access::ComputeReadWrite,
+            }]],
+        }
+    }
+    pub(crate) fn test_walk() -> Self {
+        Plan {
+            table: Some(crate::residency::AddressTable {
+                words: vec![0, 0, 64, 0, 0, 1],
+                arena_bytes: 64,
+            }),
+            inputs: vec![vec![0; 64]],
+            outputs: vec![true],
+            slices: vec![
+                Slice {
+                    group: 0,
+                    offset: 0,
+                    len: 64,
+                    write: false,
+                },
+                Slice {
+                    group: 0,
+                    offset: 48,
+                    len: 8,
+                    write: true,
+                },
+            ],
+            operations: vec![Operation::Walk {
+                root: 0,
+                selector: 0,
+                max_steps: 1,
+                output: 1,
+            }],
+            barriers: vec![vec![]],
+        }
+    }
+}
+
+#[test]
+fn fully_covered_write_view_cannot_borrow_another_alias_permission() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, mut b, alias) = fixture(backend);
+        b.range = b.mapping.range();
+        m.protect(alias, Protection::Read).unwrap();
+        let covered = Binding {
+            mapping: alias,
+            range: ByteRange::new(GuestVa(136), 8).unwrap(),
+            write: true,
+        };
+        let mut c = Core::new(Fake::default(), m.clone(), 2, 4096).unwrap();
+        assert_eq!(
+            c.submit(&[b, covered], &[Operation::Transform { words: 1 }]),
+            Err(Error::Memory(nw_memory::Error::Permission))
+        );
+        assert_eq!(c.driver.calls, 0);
+        assert_eq!(m.pending_operations(), Ok(0));
+        let mut bytes = [0; 64];
+        m.read_exact(GuestVa(0), &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55; 64]);
+    }
+}
+
 #[test]
 fn only_output_groups_are_charged_for_readback() {
     let m = Memory::with_backend(256, Backend::Model);
@@ -888,4 +1196,27 @@ fn only_output_groups_are_charged_for_readback() {
     c.poll().unwrap();
     assert_eq!(c.stats.live_bytes, 0);
     assert_eq!(m.pending_operations(), Ok(0));
+}
+
+impl Plan {
+    /// A plan with zeroed output groups of these sizes, using real hazards.
+    pub(crate) fn test_operations(
+        groups: &[usize],
+        slices: Vec<Slice>,
+        operations: Vec<Operation>,
+    ) -> Plan {
+        let barriers = crate::schedule::dependencies(&slices, &operations, groups.len()).unwrap();
+        let mut outputs = vec![false; groups.len()];
+        for s in &slices {
+            outputs[s.group] |= s.write;
+        }
+        Plan {
+            table: None,
+            inputs: groups.iter().map(|&n| vec![0; n]).collect(),
+            outputs,
+            slices,
+            operations,
+            barriers,
+        }
+    }
 }

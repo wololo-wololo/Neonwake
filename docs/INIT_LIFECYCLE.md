@@ -4,8 +4,8 @@ Implementation contract, 2 December 2026. This is slice 4 of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure planner for
 DT_PREINIT_ARRAY/DT_INIT/DT_INIT_ARRAY/DT_FINI_ARRAY/DT_FINI order and a state
 machine that drives a caller one call at a time. It runs no guest code itself.
-The real caller (#63's admitted CPU profile through the coordinator) and the
-gates that must hold before the first call are later slices; see
+A canonical scalar caller is now provided by `GuestThread::run_initialized` as
+described below. Linked-image and target-profile readiness remain separate; see
 [the TLS plan](TLS_LIFECYCLE.md) for slices 1 and 2.
 
 ## Input: `nw_exec::init::Lifecycle::new`
@@ -35,6 +35,11 @@ The module set is the whole static set, loaded and relocated. The planner runs
 after relocation (#65), so the array words in guest memory are final targets.
 
 ## Order
+
+The rules below describe the default loader-owned policy. An explicitly
+entry-owned main can instead use `Lifecycle::with_main_owner`; see
+[main CRT ownership](MAIN_CRT_OWNERSHIP.md). Delegated work is never counted
+as completed by this lifecycle.
 
 The reference is FreeBSD rtld's startup path
 ([`rtld.c`](https://github.com/freebsd/freebsd-src/blob/6d3244ec2b637828c2832a8fd6b810c069ec59c7/libexec/rtld-elf/rtld.c)).
@@ -85,19 +90,26 @@ unreadable ranges return `Memory { module, phase, error }`. DT_INIT/DT_FINI targ
 are `bias + address`, checked for overflow. Array entries are absolute relocated
 addresses.
 
-`admit` is asked about every target of every phase, fini included, before the first
+`admit` is asked about every loader-owned target, fini included, before the first
 call. An unadmitted target returns `Unadmitted(call)`, and nothing has run.
 
 **Snapshot limit.** rtld reads each array entry when it calls it. This planner
-reads every preinit, init **and fini** array once, after relocation and before any
+reads every loader-owned preinit, init **and fini** array once, after relocation and before any
 constructor runs. A constructor write to any init or fini array, in its own module
 or another, is therefore not observed.
 
 Other rejections, all before ordering or reading: caps (`Limit`); not exactly one
 main (`MainModule`); dependency out of range (`Dependency`); unknown or repeated
-record tag, more than five records, or a preinit array outside main (`Record`). The
+record tag, more than five records, or a nonempty preinit array outside main (`Record`). The
 gABI allows DT_PREINIT_ARRAY only in executables. rtld ignores it in other objects,
-but this profile rejects it.
+but the default profile rejects a nonempty shared array. An explicit zero-length
+record is vacuous metadata and adds no call or read. The explicit `Lifecycle::with_ownership`
+policy can delegate selected shared preinit spans to their retained DT_INIT.
+It checks and records the exact relocated aligned span and initializer, without
+reading slots or pre-admitting their targets. Canonical execution checks actual
+CRT reads/calls; the policy itself proves no mapped coverage or execution.
+See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). Other arrays and main ownership
+retain their separate rules.
 
 ## State machine
 
@@ -237,13 +249,80 @@ a walk rooted at position 0 instead of main.
   returning the recorded state". A typed refusal cannot be mistaken for a second
   successful run, and `state()` still reports the recorded outcome. Tested by
   `reentry_duplicate_and_out_of_order_runs_are_refused`.
-- DT_PREINIT_ARRAY outside main rejects, as rtld runs preinit only for the main
-  object (`records_must_be_known_unique_and_preinit_only_in_main`).
+- Nonempty DT_PREINIT_ARRAY outside main rejects by default, as rtld runs preinit only for
+  main (`records_must_be_known_unique_and_preinit_only_in_main`). Explicit
+  companion CRT ownership is the separate policy described above.
 - A module whose initializers fail part-way is not finalized, because its
   state is unknown and fini code may assume a completed init
   (`failure_records_the_phase_and_fini_runs_only_for_completed_modules`).
-- Every array is snapshotted before the first call, so a constructor that
+- Every loader-owned array is snapshotted before the first call, so a constructor that
   writes an array cannot change what runs
   (`phases_follow_rtld_order_and_arrays_come_from_memory`).
 - The step API is the primitive, and admission is a predicate separate from the
   caller.
+
+## Canonical scalar initialization and entry
+
+`GuestThread::run_initialized` consumes one pooled thread and a fresh Lifecycle.
+It rejects externally advanced lifecycle progress: this owner must execute every
+initializer itself. It checks the Machine/participant Memory identity and all initializer code ranges
+before any constructor; a permissive planner admission closure cannot bypass
+that runtime range check. Instructions remain checked on demand, so a valid entry
+range is not proof of complete instruction coverage. Logical import addresses are
+not constructor entries. The original process entry is checked before calls too.
+
+Each constructor runs on the same participant and TP. Its call frame sits below
+the original entry's red zone, leaving the original argc/argv/envp/auxv storage
+unchanged. Six explicit scalar constructor arguments are supplied by the caller;
+no console constructor signature is guessed. In particular FreeBSD rtld's
+`call_init_pointer` passes argc/argv/environ, while another profile may differ.
+Main CRT ownership must be established separately to prevent double initialization.
+The bridge does not replace dependency planning or establish relocation readiness.
+
+The existing begin/finish state machine records actual completed calls. Balanced
+root returns use ReturnToOwner behavior, without thread-exit notifications.
+Explicit service Exit (even value zero), failed instructions, cancellation or
+budget exhaustion fail the in-flight call and prevent process entry. The existing
+completed prefix remains observable. Every instruction/transition shares one total
+budget across constructors and entry; each constructor setup consumes another unit.
+Only the process entry's ordinary completion uses the thread-exit callback protocol.
+The whole owner is consumed on every path, so failed callback depth cannot be reused.
+
+Runtime prechecks are O(C(log R + log I)) for C calls, R retained code ranges
+and I import entries; execution
+adds O(C) bounded frame writes and the budgeted instruction work. Callback storage
+is bounded at eight frames. The existing Machine loop allocates that bounded
+continuation Vec once per call (O(C) allocations, O(8) peak frame storage); calls
+are not allocation-free. No pool lock is held during execution or service waits.
+Tests execute authored instructions on checked and exact-native canonical providers,
+including shared TLS, persistent argument mutation, constructor imports, deferred
+exit notification, explicit early exit and cumulative-budget failure.
+
+Finalizers, main CRT policy, relocated TLS readiness, process parameters and broader
+CPU/ABI coverage remain separate. This bridge does not assert target first instruction
+or first screen. Primary semantic references and the pre-implementation decisions
+are in [STARTUP_INTEGRATION_PLAN.md](STARTUP_INTEGRATION_PLAN.md).
+
+## Acceptance for this integration
+
+Source a1292637: Windows workspace debug/release each pass 924 tests, zero
+failures; 57 existing hardware/SDK/benchmark tests are excluded by default.
+Formatting, check/build, Clippy, replay/status pass; Linux-target all-target
+Clippy passed for the runtime integration. Nine canonical thread/initializer tests
+pass 100 fresh release processes (900 passes), with source and executable hashes
+unchanged. Three existing CPU/service/GPU ownership regressions pass in debug and
+release at 9340248e; the later runtime delta is only the fresh-lifecycle guard.
+The GPU uses RTX 5090 / driver 617.42, implicit layers disabled, Khronos validation
+retained. A first hardware attempt lacked the SDK layer search path and failed
+setup; that log is retained and excluded, not counted as a GPU pass.
+
+Separate independent source/cost review approves the runtime. Four thread-owner/
+page-padding mutations and five initializer/exit/budget mutations were caught and
+restored in isolated snapshots. Independent authored probes cover malformed returns,
+unsupported instructions, constructor failures, early explicit exits and cancellation.
+The main-only canonical marker probe is retained in the test suite. Hosted CI must
+be checked at the published head; local checks do not imply hosted success.
+
+No private input was used and no target code was executed. Draft dependency #87,
+#65 linked-image/template readiness, verified startup ABI/CRT policy, console
+provider adapters and general CPU coverage remain outside this acceptance.

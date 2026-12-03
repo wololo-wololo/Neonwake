@@ -10,6 +10,7 @@ use nw_replay::{
 use nw_vulkan::{Details, Profile};
 
 mod module;
+mod startup;
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
 fn read_input(path: &OsStr, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -77,16 +78,94 @@ fn details_json(details: &Details) -> String {
         details.required_subgroup_stages
     );
     let limits = format!(
-        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
+        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"max_compute_workgroup_size":{:?},"max_compute_workgroup_invocations":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
         details.max_storage_buffer_range,
         details.max_compute_shared_memory,
+        details.max_workgroup_size,
+        details.max_workgroup_invocations,
         details.min_storage_buffer_alignment,
         details.non_coherent_atom_size
     );
     let missing = list(&details.missing, |name| quote(name));
+    let mesh = optional(details.mesh.as_ref(), mesh_json);
     format!(
-        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"limits":{limits},"formats":{formats}}}"#
+        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"quad_operations_in_all_stages":{},"limits":{limits},"mesh":{mesh},"waves":{},"formats":{formats}}}"#,
+        details.quad_operations_in_all_stages,
+        waves_json(details)
     )
+}
+
+/// `VK_EXT_mesh_shader` features and limits, with their Vulkan names.
+fn mesh_json(mesh: &nw_vulkan::mesh::MeshProfile) -> String {
+    let size = |s: [u32; 3]| format!("[{},{},{}]", s[0], s[1], s[2]);
+    format!(
+        concat!(
+            r#"{{"meshShader":{},"taskShader":{},"maxMeshWorkGroupTotalCount":{},"#,
+            r#""maxMeshWorkGroupCount":{},"maxMeshWorkGroupInvocations":{},"#,
+            r#""maxMeshWorkGroupSize":{},"maxMeshSharedMemorySize":{},"#,
+            r#""maxMeshPayloadAndSharedMemorySize":{},"maxMeshOutputMemorySize":{},"#,
+            r#""maxMeshPayloadAndOutputMemorySize":{},"maxMeshOutputComponents":{},"#,
+            r#""maxMeshOutputVertices":{},"maxMeshOutputPrimitives":{},"maxMeshOutputLayers":{},"#,
+            r#""meshOutputPerVertexGranularity":{},"meshOutputPerPrimitiveGranularity":{},"#,
+            r#""maxPreferredMeshWorkGroupInvocations":{},"#,
+            r#""prefersLocalInvocationVertexOutput":{},"prefersLocalInvocationPrimitiveOutput":{},"#,
+            r#""prefersCompactVertexOutput":{},"prefersCompactPrimitiveOutput":{}}}"#
+        ),
+        mesh.mesh_shader,
+        mesh.task_shader,
+        mesh.max_mesh_work_group_total_count,
+        size(mesh.max_mesh_work_group_count),
+        mesh.max_mesh_work_group_invocations,
+        size(mesh.max_mesh_work_group_size),
+        mesh.max_mesh_shared_memory_size,
+        mesh.max_mesh_payload_and_shared_memory_size,
+        mesh.max_mesh_output_memory_size,
+        mesh.max_mesh_payload_and_output_memory_size,
+        mesh.max_mesh_output_components,
+        mesh.max_mesh_output_vertices,
+        mesh.max_mesh_output_primitives,
+        mesh.max_mesh_output_layers,
+        mesh.mesh_output_per_vertex_granularity,
+        mesh.mesh_output_per_primitive_granularity,
+        mesh.max_preferred_mesh_work_group_invocations,
+        mesh.prefers_local_invocation_vertex_output,
+        mesh.prefers_local_invocation_primitive_output,
+        mesh.prefers_compact_vertex_output,
+        mesh.prefers_compact_primitive_output,
+    )
+}
+
+/// The device's row of the wave-lowering matrix (`docs/WAVE_LOWERING.md`):
+/// per stage and guest wave size, the selected lowering and whether it is
+/// implemented, or the rejection with every failed constraint. Compute rows
+/// are for the largest guest workgroup, 1024 threads.
+fn waves_json(details: &Details) -> String {
+    use nw_shader::{ssa::Stage, wave};
+    let device = details.waves();
+    let rows = [
+        (Stage::Compute, 32),
+        (Stage::Compute, 64),
+        (Stage::Pixel, 32),
+        (Stage::Pixel, 64),
+        (Stage::Vertex, 32),
+        (Stage::Vertex, 64),
+        (Stage::Geometry, 32),
+        (Stage::Geometry, 64),
+    ];
+    list(&rows, |&(stage, size)| {
+        let result = match wave::select(stage, size, wave::MAX_GROUP_THREADS, &device) {
+            Ok(lowering) => format!(
+                r#""lowering":{},"implemented":{}"#,
+                quote(&format!("{lowering:?}")),
+                lowering.implemented()
+            ),
+            Err(rejection) => format!(r#""rejected":{}"#, quote(&format!("{rejection:?}"))),
+        };
+        format!(
+            r#"{{"stage":{},"wave":{size},{result}}}"#,
+            quote(&format!("{stage:?}"))
+        )
+    })
 }
 
 fn profile_json(profile: &Profile) -> String {
@@ -117,6 +196,22 @@ fn run_vulkan_info() -> ExitCode {
     }
 }
 
+/// A check's error. A mesh rejection is shown with its text, which names the
+/// failing constraint, such as `maxMeshOutputVertices 128 < required 256`.
+fn error_text(error: &nw_vulkan::Error) -> String {
+    match error {
+        nw_vulkan::Error::UnsupportedMesh(rejection) => format!("UnsupportedMesh: {rejection}"),
+        error => format!("{error:?}"),
+    }
+}
+
+fn result_text(result: &Result<bool, nw_vulkan::Error>) -> String {
+    match result {
+        Ok(matched) => format!("Ok({matched})"),
+        Err(error) => format!("Err({})", error_text(error)),
+    }
+}
+
 fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
     let checks = list(&run.results, |check| {
         let verdict = match check.tested() {
@@ -128,12 +223,12 @@ fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
             r#"{{"check":{},"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
             quote(check.name),
             quote(verdict.name()),
-            quote(&format!("{:?}", check.result)),
+            quote(&result_text(&check.result)),
             list(&check.messages, |message| quote(message)),
             profile_json(&check.profile)
         )
     });
-    let error = optional(run.error, |error| quote(&format!("{error:?}")));
+    let error = optional(run.error, |error| quote(&error_text(&error)));
     println!(r#"{{"setup_error":{error},"checks":{checks}}}"#);
     match run.passed() {
         Some(true) => ExitCode::SUCCESS,
@@ -260,6 +355,7 @@ fn main() -> ExitCode {
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              neonwake inspect-module <file> (non-executing container inspection)\n\
              neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
+             neonwake startup-check <main> [companions...] (bounded admission; no guest execution)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
@@ -271,6 +367,9 @@ fn main() -> ExitCode {
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["inspect-module", _] => return module::inspect(&args[1], false),
         ["inspect-dynamic", _] => return module::inspect(&args[1], true),
+        ["startup-check", ..] => return startup::run(&args[1..]),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        ["__startup-check-worker", ..] => return startup::worker(&args[1..]),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
         #[cfg(windows)]
@@ -297,4 +396,31 @@ fn main() -> ExitCode {
         _ => return unsupported_command(),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_vulkan::Error;
+    use nw_vulkan::mesh::Rejection;
+
+    #[test]
+    fn check_results_name_the_failing_mesh_constraint() {
+        let limit = Rejection::Limit {
+            name: "maxMeshOutputVertices",
+            device: 128,
+            required: 256,
+        };
+        assert_eq!(
+            result_text(&Err(Error::UnsupportedMesh(limit))),
+            "Err(UnsupportedMesh: maxMeshOutputVertices 128 < required 256)"
+        );
+        assert_eq!(
+            error_text(&Error::UnsupportedMesh(Rejection::Feature("meshShader"))),
+            "UnsupportedMesh: meshShader is not supported"
+        );
+        // Other results keep their previous text.
+        assert_eq!(result_text(&Ok(true)), "Ok(true)");
+        assert_eq!(result_text(&Err(Error::Validation)), "Err(Validation)");
+    }
 }

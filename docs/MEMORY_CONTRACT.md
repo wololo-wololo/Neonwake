@@ -25,6 +25,24 @@ this protocol. Preparation/commit cost is O(r log m + b) for r ranges, m mapping
 and b copied bytes, with r <= 64, and O(r) metadata. These tokens still do not
 prove actual GPU completion.
 
+## #111 host import windows
+
+`CpuLease::host_import(range, alignment, expected_version)` maps a separate OS
+window (`nw_host::HostWindow`) of a read lease's mapping, for a device to import
+by address. The window is the range widened to multiples of `alignment`, and
+must lie inside the leased mapping's part of the backing. It fails with
+`OutOfBounds` otherwise, `Conflict` for another version, `Permission` without
+access, and `InvalidOperation` for a write lease, a bad alignment or the Model
+backend. The import takes its own read reservation, so until it drops, no
+writer, publication, protection change, unmap, free or shutdown can proceed,
+even after its lease drops. Its owner frees the imported device memory first,
+then drops the import. It takes only the backing's access lock and is O(1),
+plus one OS mapping. It exposes a raw address that this crate never
+dereferences, and no slice. The OS window is read-write because a measured
+driver rejects importing read-only pages; safe code has no write through it.
+Only the #111 measurement uses it. The scheduler does not import; see
+[host memory import](HOST_MEMORY_IMPORT.md).
+
 `nw-memory` is the canonical CPU memory service. Memory::new uses actual shared OS
 storage through nw-host; with_backend(Model) uses Vec storage with the same ownership
 implementation. Both run the same tests. Neither consumer nor Vulkan is a
@@ -167,3 +185,11 @@ forbidden.
 
 Fatal process OOM during Rust bookkeeping is not represented as a recoverable host
 allocation error. Explicit backing allocation failures are recoverable and tested.
+
+## Checked CPU epochs (#64)
+
+`Memory::begin_cpu_epoch` reserves the frozen table by canonical backing while
+`CpuEpoch` resolves each access through its own alias permissions and window.
+Explicit sealing publishes one conservative version per writable backing;
+unsealed drop closes admission. The API exposes checked synchronous copies only.
+See [CPU epochs](CPU_EPOCHS.md) for failure semantics, bounds and integration gates.

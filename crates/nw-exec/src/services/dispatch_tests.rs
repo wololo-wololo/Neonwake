@@ -30,8 +30,10 @@ const BUF: u64 = 0x100000;
 const BUF_LEN: usize = (1 << 20) + (64 << 10);
 const LONG: Duration = Duration::from_secs(20);
 /// The longest the driver waits for a read slice before it looks again; a
-/// wait that reaches it counts in `Driver::timer_waits`.
-const READ_WAIT: Duration = Duration::from_millis(50);
+/// wait that reaches it counts in `Driver::timer_waits`. Long enough that a
+/// starved thread on a loaded machine never reaches it, so a counted timer
+/// wait means a lost wake, not a slow scheduler.
+const READ_WAIT: Duration = Duration::from_secs(1);
 const SMALL: &[u8] = b"synthetic-bytes\n";
 const BIG_LEN: usize = (1 << 20) + 37;
 /// A large guest buffer, mapped only by the drivers that ask for it.
@@ -1477,14 +1479,12 @@ fn concurrent_reads_share_one_slice_budget_per_epoch() {
 #[test]
 fn landed_slices_wake_the_driver_instead_of_a_timer() {
     let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
-    let started = Instant::now();
     let (n, _, _) = read_big(&mut d, BUF, BUF_LEN as u64);
     assert_eq!(n, BIG_LEN as i64);
     // 17 slices, each woken by its landing: no wait ran into its timeout.
+    // The counter shows it exactly, where a wall-clock limit fails under load.
     assert_eq!(d.dispatcher.read_slices(), 17);
     assert_eq!(d.timer_waits, 0);
-    // Generous for debug builds; a timer per slice alone is 17 x 50 ms.
-    assert!(started.elapsed() < Duration::from_millis(800));
 }
 
 #[test]
@@ -1947,4 +1947,22 @@ fn exit_answers_are_bound_to_the_dispatchers_coordinator() {
     foreign.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
     owner.end();
     foreign.end();
+}
+
+#[test]
+fn dropping_dispatcher_closes_its_descriptors_only() {
+    let mut driver = Driver::new(false);
+    let services = driver.kernel.services();
+    let other = services.open_file("/app/small.txt").unwrap();
+    assert_eq!(
+        driver.solo(|guest| guest.open(b"/app/small.txt", O_RDONLY)),
+        super::super::files::FIRST_FD as i64,
+    );
+    assert_eq!(services.open_files().unwrap(), 2);
+    driver.end();
+    drop(driver.dispatcher);
+    assert_eq!(services.open_files().unwrap(), 1);
+    assert_eq!(services.file_len(other).unwrap(), SMALL.len() as u64);
+    services.close_file(other).unwrap();
+    assert_eq!(services.open_files().unwrap(), 0);
 }

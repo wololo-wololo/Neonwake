@@ -706,7 +706,10 @@ fn costs_scale_linearly_in_threads_and_template_bytes() {
                 );
                 // The block plus the 8-byte errno word (already 8-aligned).
                 let block = thread_bytes(&plan).unwrap().1;
-                assert_eq!(block, plan.block_bytes() + ERRNO_BYTES);
+                assert_eq!(
+                    block,
+                    (plan.block_bytes() + ERRNO_BYTES).next_multiple_of(LAYOUT_PAGE)
+                );
                 let port = Faulty::new(&memory, usize::MAX, false);
                 let mut pool =
                     ThreadPool::new_with(&port, &memory, plan, &templates, config(threads))
@@ -919,7 +922,7 @@ fn every_thread_has_its_own_errno_word_zeroed_at_each_start() {
         let (offset, bytes) = thread_bytes(&plan).unwrap();
         // Right after the block, 8-aligned, never inside the TLS block.
         assert_eq!(offset, plan.block_bytes().next_multiple_of(8));
-        assert_eq!(bytes, offset + ERRNO_BYTES);
+        assert_eq!(bytes, (offset + ERRNO_BYTES).next_multiple_of(LAYOUT_PAGE));
         let mut pool = pool(&memory, 3).unwrap();
         let threads: Vec<_> = (0..3).map(|_| pool.start().unwrap()).collect();
         let mut seen = Vec::new();
@@ -958,4 +961,189 @@ fn every_thread_has_its_own_errno_word_zeroed_at_each_start() {
         pool.close().unwrap();
         assert_eq!(memory.stats().unwrap(), MemoryStats::default());
     }
+}
+
+#[test]
+fn page_padding_is_charged_zeroed_and_reinitialized_on_slot_reuse() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(1 << 20, backend);
+        let mut pool = pool(&memory, 1).unwrap();
+        let t = pool.start().unwrap();
+        let logical_end = t.errno().0 + ERRNO_BYTES;
+        let end = logical_end.next_multiple_of(LAYOUT_PAGE);
+        assert!(end > logical_end);
+        let pad = ByteRange::new(GuestVa(logical_end), end - logical_end).unwrap();
+        assert_eq!(read(&memory, pad), vec![0; pad.len() as usize]);
+        memory
+            .write_exact(pad.start(), &vec![0xa5; pad.len() as usize])
+            .unwrap();
+        pool.exit(t).unwrap();
+        let t = pool.start().unwrap();
+        assert_eq!(read(&memory, pad), vec![0; pad.len() as usize]);
+        assert_eq!(
+            memory.stats().unwrap().logical_bytes as u64,
+            STACK + LAYOUT_PAGE
+        );
+        assert!(memory.read_exact(GuestVa(end), &mut [0]).is_err());
+        pool.exit(t).unwrap();
+        pool.close().unwrap();
+    }
+}
+
+#[test]
+fn static_address_checks_live_owner_generation_and_module_extent() {
+    let memory = Memory::with_backend(1 << 20, Backend::Model);
+    let mut p = pool(&memory, 2).unwrap();
+    let first = p.start().unwrap();
+    let second = p.start().unwrap();
+    let identity = p.identity(&first).unwrap();
+    let other = p.identity(&second).unwrap();
+    // Independently computed from the four descriptors above.
+    for (module, distance, size) in [(1, 16, 13), (3, 64, 40), (4, 67, 3)] {
+        for offset in [0, size - 1] {
+            assert_eq!(
+                p.static_address(&identity, module, offset),
+                Ok(GuestVa(first.tp().0 - distance + offset))
+            );
+            assert_eq!(
+                p.static_address(&other, module, offset),
+                Ok(GuestVa(second.tp().0 - distance + offset))
+            );
+        }
+        for offset in [size, size + 1, u64::MAX] {
+            assert_eq!(
+                p.static_address(&identity, module, offset),
+                Err(Error::AddressRange)
+            );
+        }
+    }
+    assert_eq!(p.static_address(&identity, 2, 0), Err(Error::AddressRange));
+    for module in [0, 5, u64::MAX] {
+        assert_eq!(
+            p.static_address(&identity, module, 0),
+            Err(Error::StaleModule)
+        );
+    }
+    let wrong = ThreadIdentity {
+        generation: identity.generation + 1,
+        slot: identity.slot,
+        token: identity.token,
+    };
+    assert_eq!(p.static_address(&wrong, 1, 0), Err(Error::StaleModule));
+    // Guest DTV corruption cannot redirect this explicitly static profile.
+    memory
+        .write_exact(GuestVa(first.tp().0 + 8), &u64::MAX.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        p.static_address(&identity, 1, 0),
+        Ok(GuestVa(first.tp().0 - 16))
+    );
+    p.exit(first).unwrap();
+    assert_eq!(p.static_address(&identity, 1, 0), Err(Error::StaleThread));
+    let reused = p.start().unwrap();
+    assert_eq!(reused.tp(), GuestVa(p.slots[identity.slot].tp.0));
+    assert_eq!(p.static_address(&identity, 1, 0), Err(Error::StaleThread));
+    let other_memory = Memory::with_backend(1 << 20, Backend::Model);
+    let mut other_pool = pool(&other_memory, 2).unwrap();
+    let foreign = other_pool.start().unwrap();
+    let foreign_identity = other_pool.identity(&foreign).unwrap();
+    assert_eq!(
+        p.static_address(&foreign_identity, 1, 0),
+        Err(Error::StaleThread)
+    );
+    p.exit(reused).unwrap();
+    p.exit(second).unwrap();
+    other_pool.exit(foreign).unwrap();
+}
+
+#[test]
+fn static_address_module_growth_never_allocates_or_changes_canonical_bytes() {
+    for count in [1, 8, 64] {
+        let descriptors: Vec<_> = (0..count).map(|_| tls(0, 8, 8, 16)).collect();
+        let templates: Vec<Vec<u8>> = (0..count)
+            .map(|i| (100 + i as u64).to_le_bytes().to_vec())
+            .collect();
+        let plan = StaticTlsPlan::new(
+            &descriptors.iter().collect::<Vec<_>>(),
+            LAYOUT,
+            TlsCaps::MAX,
+        )
+        .unwrap();
+        let memory = Memory::with_backend(1 << 20, Backend::Model);
+        let mut p = ThreadPool::new(
+            &memory,
+            plan,
+            &templates.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            config(1),
+        )
+        .unwrap();
+        let block = p.start().unwrap();
+        let identity = p.identity(&block).unwrap();
+        let before = memory.stats().unwrap();
+        let bytes = read(&memory, block.block());
+        for module in 1..=count as u64 {
+            let address = p.static_address(&identity, module, 0).unwrap();
+            // Every 8-byte module aligned to16 consumes exactly16 bytes.
+            assert_eq!(address.0, block.tp().0 - module * 16);
+            let mut word = [0; 8];
+            memory.read_exact(address, &mut word).unwrap();
+            assert_eq!(u64::from_le_bytes(word), 99 + module);
+        }
+        assert_eq!(read(&memory, block.block()), bytes);
+        assert_eq!(memory.stats().unwrap(), before);
+        p.exit(block).unwrap();
+    }
+}
+
+/// `live` replaced the inline liveness checks of `is_running` and
+/// `static_address`; both old forms are oracles over running, exited, reused,
+/// out-of-range and wrong-token identities.
+#[test]
+fn live_matches_both_replaced_inline_checks() {
+    let memory = Memory::with_backend(1 << 20, Backend::Model);
+    let mut p = pool(&memory, 2).unwrap();
+    let check = |p: &ThreadPool| {
+        let tokens: Vec<u64> = p.slots.iter().map(|s| s.token).collect();
+        for slot in 0..p.slots.len() + 2 {
+            let base = tokens.get(slot).copied().unwrap_or(0);
+            for token in [
+                base,
+                base.wrapping_add(1),
+                base.wrapping_sub(1),
+                0,
+                u64::MAX,
+            ] {
+                let running = p
+                    .slots
+                    .get(slot)
+                    .is_some_and(|s| p.busy & (1 << slot) != 0 && s.token == token);
+                let resolver = p
+                    .slots
+                    .get(slot)
+                    .ok_or(())
+                    .and_then(|s| {
+                        if p.busy & (1 << slot) == 0 || s.token != token {
+                            Err(())
+                        } else {
+                            Ok(s.tp)
+                        }
+                    })
+                    .ok();
+                let live = p.live(slot, token);
+                assert_eq!(live.is_some(), running, "slot {slot} token {token}");
+                assert_eq!(live.map(|s| s.tp), resolver, "slot {slot} token {token}");
+            }
+        }
+    };
+    check(&p);
+    let first = p.start().unwrap();
+    let second = p.start().unwrap();
+    check(&p);
+    p.exit(first).unwrap();
+    check(&p);
+    let reused = p.start().unwrap();
+    check(&p);
+    p.exit(second).unwrap();
+    p.exit(reused).unwrap();
+    check(&p);
 }

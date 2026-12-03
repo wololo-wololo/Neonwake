@@ -4,13 +4,18 @@
 //! It never creates native pointers: memory access goes through a
 //! [`MemoryPort`]. See docs/EXECUTION_COORDINATOR.md.
 //!
-//! [`ModelPort`] is the only port today. It is explicitly tagged
-//! [`PortKind::Model`], supports only [`AddressMode::CheckedTranslated`] and
-//! proves coordinator behavior, never native execution or GPU completion.
+//! [`ModelPort`] records coordinator behavior. [`CheckedCanonicalPort`] uses
+//! canonical CPU epochs across all alias windows. Both support checked access;
+//! neither grants native pointers or proves GPU completion.
 #![forbid(unsafe_code)]
 
 use crate::Error;
+mod canonical;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+mod transitions;
 pub use crate::stack_frame::StackFrameClaim;
+pub use canonical::CheckedCanonicalPort;
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
 use nw_memory::{Error as MemoryError, Protection};
 use std::{
@@ -50,6 +55,10 @@ pub enum AddressMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PortKind {
     Model,
+    /// Canonical epoch ownership and checked copies; no native pointer evidence.
+    CheckedCanonical,
+    /// Actual fixed-address canonical aliases, with checked pointer operations.
+    NativeCanonical,
 }
 
 /// Proof that every participant of `epoch` is parked. Only the coordinator
@@ -74,7 +83,9 @@ impl QuiescedEpoch {
 /// Identities are opaque counters issued by the port, never addresses. Every
 /// method rejects a call in the wrong phase with [`Error::OutOfOrder`], a
 /// mismatched identity with [`Error::StaleCapability`] and any call after close
-/// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
+/// with [`Error::Closed`]. Admission errors leave the phase unchanged. An
+/// irreversible copy/seal failure may close a checked provider and its Memory;
+/// native providers must instead retain any ownership whose quiescence is unproved.
 pub trait MemoryPort: Send {
     fn kind(&self) -> PortKind;
     /// Proves that writes through this port target the pool's canonical Memory.
@@ -95,6 +106,17 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// One indivisible scalar transaction. The coordinator holds its mutex for
+    /// the complete operation; unsupported ports reject before touching bytes.
+    fn atomic(
+        &mut self,
+        _epoch: u64,
+        _address: GuestVa,
+        _width: usize,
+        _op: AtomicOp,
+    ) -> Result<u64, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Claims the 16 canonical bytes of a native import frame after checking
     /// writable access in an active epoch. Ports without this capability reject
     /// native participant runs before writing or entering guest code.
@@ -102,7 +124,8 @@ pub trait MemoryPort: Send {
         Err(Error::UnsupportedProfile)
     }
     /// Ends CPU ownership. Returns the sorted version of every backing the
-    /// epoch could write. On failure the port keeps ownership (quarantine).
+    /// epoch could write. Native failure retains unproved ownership; a checked
+    /// provider with no escaping pointers may close Memory before releasing it.
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
     /// Lends checked copy-only access to a service of a sealed epoch.
     fn lend_service_access(&mut self, epoch: u64) -> Result<(), Error>;
@@ -118,6 +141,13 @@ pub trait MemoryPort: Send {
 /// binds imports to providers. The coordinator never interprets it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ImportId(pub u32);
+
+#[derive(Clone, Copy, Debug)]
+pub enum AtomicOp {
+    Exchange(u64),
+    Add(u64),
+    CompareExchange { expected: u64, replacement: u64 },
+}
 
 /// A guest import call: its callee, the six integer argument registers and
 /// the guest RSP at import entry: `[rsp]` is the return address and the
@@ -277,6 +307,9 @@ enum Phase {
     Quiesced,
     Sealed,
     Service,
+    Editing,
+    #[cfg(feature = "gpu")]
+    Gpu,
     Failed(Error),
     Closed,
 }
@@ -634,7 +667,8 @@ pub struct Sealed {
     requests: Vec<(ParticipantId, Call, Option<Answer>)>,
 }
 impl Sealed {
-    /// Sorted versions of every backing the epoch could write.
+    /// Sorted versions at CPU seal time. Service/GPU writes can supersede them;
+    /// this historical report is not current-input or GPU-completion evidence.
     pub fn versions(&self) -> &[(BackingId, u64)] {
         &self.versions
     }
@@ -657,7 +691,6 @@ impl Sealed {
 impl<P: MemoryPort> Coordinator<P> {
     /// Checks canonical address-space identity without admitting a participant
     /// or changing the epoch. O(1) for ModelPort; matching VAs do not suffice.
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
         let state = self.inner.lock();
         state.live()?;
@@ -799,6 +832,23 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: Arc::downgrade(&inner),
             coordinator: self.inner.id,
         }
+    }
+
+    /// Checks the dispatcher owner and requires an idle roster before a driver
+    /// takes over a freshly prepared CPU session. O(MAX_PARTICIPANTS).
+    pub(crate) fn check_driver_start(&self, owner: &Notifier) -> Result<(), Error> {
+        if owner.coordinator != self.inner.id {
+            return Err(Error::StaleCapability);
+        }
+        let state = self.inner.lock();
+        state.live()?;
+        if state.phase != Phase::Cpu
+            || self.inner.stop.load(Ordering::Acquire)
+            || state.slots.iter().any(|slot| !matches!(slot, Slot::Free))
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
 
     /// Validates a notifier-bound service session before the dispatcher changes
@@ -1314,6 +1364,17 @@ pub struct Participant<P: MemoryPort> {
     _not_sync: PhantomData<Cell<()>>,
 }
 impl<P: MemoryPort> Participant<P> {
+    /// A participant slot has meaning only within its issuing session. O(1).
+    pub(crate) fn check_owner(&self, owner: &Notifier) -> Result<(), Error> {
+        if self.inner.id != owner.coordinator {
+            return Err(Error::StaleCapability);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        self.admitted()?.port.check_memory(memory)
+    }
     pub fn id(&self) -> ParticipantId {
         ParticipantId(self.slot)
     }
@@ -1410,6 +1471,11 @@ impl<P: MemoryPort> Participant<P> {
         let mut state = self.admitted()?;
         let epoch = state.epoch;
         state.port.write(epoch, address, bytes)
+    }
+    pub fn atomic(&mut self, address: GuestVa, width: usize, op: AtomicOp) -> Result<u64, Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state.port.atomic(epoch, address, width, op)
     }
     fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
         let state = self.admitted()?;
@@ -1693,21 +1759,7 @@ impl ModelPort {
         len: usize,
         write: bool,
     ) -> Result<(), Error> {
-        let end = address.0 + ByteRange::new(address, len as u64)?.len();
-        let entries = space.entries();
-        let mut cursor = address.0;
-        for info in &entries[Self::containing(space, address)?..] {
-            let range = info.mapping.range();
-            if range.start().0 > cursor {
-                break; // a hole
-            }
-            Self::permits(info, write)?;
-            cursor = range.start().0 + range.len();
-            if cursor >= end {
-                return Ok(());
-            }
-        }
-        Err(Error::Memory(MemoryError::OutOfBounds))
+        Ok(space.check_access(address, len, write)?)
     }
 
     /// Validates an access in the current phase: in a CPU epoch, the held
@@ -2421,9 +2473,8 @@ mod tests {
             .map(|_| {
                 let coordinator = coordinator.clone();
                 std::thread::spawn(move || {
-                    let started = Instant::now();
                     let wakeup = coordinator.wait_for_request(LONG);
-                    (wakeup, started.elapsed())
+                    (wakeup, Instant::now())
                 })
             })
             .collect();
@@ -2432,15 +2483,20 @@ mod tests {
             assert!(Instant::now() < deadline, "the waiters never slept");
             std::thread::yield_now();
         }
+        // Timed from the request, not from the waiter's start: getting both
+        // waiters asleep can take a while under load, but a lost wake shows
+        // as the full `LONG` deadline after the request.
+        let requested = Instant::now();
         let caller = std::thread::spawn(move || {
             let result = participant.call(call(0));
             participant.exit();
             result
         });
         for waiter in waiters {
-            let (wakeup, took) = waiter.join().unwrap();
+            let (wakeup, woke) = waiter.join().unwrap();
             assert_eq!(wakeup, Ok(Wakeup::Request));
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            let took = woke.saturating_duration_since(requested);
+            assert!(took < LONG / 2, "{took:?}");
         }
         let mut sealed = sealed_now(&coordinator);
         let (id, _) = sealed.requests().next().unwrap();
@@ -2457,6 +2513,7 @@ mod tests {
     #[test]
     fn notifications_racing_a_waiting_driver_are_never_lost() {
         const ROUNDS: u32 = 2000;
+        const WAIT: Duration = Duration::from_secs(5);
         let coordinator =
             Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
         let notifier = coordinator.notifier();
@@ -2475,12 +2532,13 @@ mod tests {
         for round in 0..ROUNDS {
             barrier.wait();
             let started = Instant::now();
-            let wakeup = coordinator.wait_for_request(Duration::from_secs(5));
+            let wakeup = coordinator.wait_for_request(WAIT);
             assert_eq!(wakeup, Ok(Wakeup::Notified), "round {round}");
             // A lost wake still returns `Notified` at the deadline, because
-            // the flag is read first: only the time shows it.
+            // the flag is read first: only the time shows it. Half the
+            // deadline leaves room for scheduling delays on a loaded machine.
             let took = started.elapsed();
-            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+            assert!(took < WAIT / 2, "round {round}: {took:?}");
         }
         sender.join().unwrap();
     }

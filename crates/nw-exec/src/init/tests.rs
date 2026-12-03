@@ -1,6 +1,8 @@
 use super::*;
 use nw_memory::{Backend, ByteRange, Protection};
 
+mod companion;
+
 /// Arrays live in one mapped region; targets live in an admitted code range.
 const DATA: u64 = 0x10_0000;
 const DATA_BYTES: u64 = 0x1_0000;
@@ -97,6 +99,79 @@ fn plan(specs: &[Spec]) -> Result<Lifecycle, Error> {
 }
 fn order(needed: &[&[usize]]) -> Vec<usize> {
     plan(&graph(needed)).unwrap().order().to_vec()
+}
+
+#[test]
+fn entry_owned_main_is_never_reported_as_loader_completed() {
+    for count in [1, 8, 64] {
+        let mut specs = vec![spec(true, &(1..count).collect::<Vec<_>>())];
+        specs.extend((1..count).map(|_| spec(false, &[])));
+        for (i, s) in specs.iter_mut().enumerate() {
+            s.records = vec![
+                rec(DT_INIT, CODE + 16 * i as u64, 0),
+                rec(DT_FINI, CODE + 16 * i as u64 + 8, 0),
+            ];
+        }
+        let mut life = Lifecycle::with_main_owner(
+            &modules(&specs),
+            &memory(),
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+        .unwrap();
+        assert_eq!(life.main_owner(), MainOwner::EntryOwnsInitFini);
+        let expected = (1..count).rev().collect::<Vec<_>>();
+        assert_eq!(life.order(), expected);
+        assert_eq!(life.init_calls().len(), count - 1);
+        assert_eq!(life.fini_calls().len(), count - 1);
+        let mut caller = Model::default();
+        life.run_init(&mut caller).unwrap();
+        assert_eq!(life.completed(), expected);
+        assert_eq!(life.state(), State::Initialized);
+        life.run_fini(&mut caller).unwrap();
+        assert_eq!(life.state(), State::Finalized);
+        assert!(caller.calls.iter().all(|c| c.module != 0));
+        assert_eq!(caller.calls.len(), 2 * (count - 1));
+        let default = plan(&specs).unwrap();
+        assert_eq!(default.main_owner(), MainOwner::Loader);
+        assert_eq!(default.init_calls().len(), count);
+    }
+}
+
+#[test]
+fn main_delegation_keeps_record_graph_and_array_guards() {
+    let m = memory();
+    let make = |specs: &[Spec]| {
+        Lifecycle::with_main_owner(
+            &modules(specs),
+            &m,
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+    };
+    for tag in [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY] {
+        let mut specs = graph(&[&[]]);
+        specs[0].records.push(Initialization {
+            tag,
+            address: DATA,
+            values: vec![0],
+        });
+        put(&m, DATA, &[0]);
+        assert_eq!(make(&specs).unwrap_err(), Error::MainOwnership);
+        specs[0].records[0].values.clear();
+        assert!(make(&specs).is_ok());
+    }
+    let mut specs = graph(&[&[]]);
+    specs[0].records.push(rec(0x1234, 0, 0));
+    assert_eq!(make(&specs).unwrap_err(), Error::Record { module: 0 });
+    let specs = graph(&[&[1], &[0]]);
+    assert!(matches!(make(&specs), Err(Error::Cycle(_))));
+    let specs = graph(&[&[], &[]]);
+    assert_eq!(make(&specs).unwrap_err(), Error::Unreachable { module: 1 });
+    let specs = graph(&[&[2], &[]]);
+    assert_eq!(make(&specs).unwrap_err(), Error::Dependency { module: 0 });
 }
 
 /// Independent statement of FreeBSD rtld's startup rule, written from
@@ -686,4 +761,129 @@ fn caps_hold_at_the_limit_and_reject_one_past_it() {
     let g = process(&m);
     assert!(plan_with(&g, &m, caps(2, 1, 16)).is_ok());
     assert_eq!(plan_with(&g, &m, caps(2, 1, 15)).unwrap_err(), Error::Limit);
+}
+#[test]
+fn main_at_each_position_and_failed_prefix_finalization() {
+    for main in 0..4 {
+        let mut specs: Vec<_> = (0..4).map(|i| spec(i == main, &[])).collect();
+        specs[main].needed = (0..4).filter(|i| *i != main).collect();
+        for (i, s) in specs.iter_mut().enumerate() {
+            s.records = vec![
+                rec(DT_INIT, CODE + 16 * i as u64, 0),
+                rec(DT_FINI, CODE + 16 * i as u64 + 8, 0),
+            ];
+        }
+        let mut life = Lifecycle::with_main_owner(
+            &modules(&specs),
+            &memory(),
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+        .unwrap();
+        let expected: Vec<_> = (0..4).rev().filter(|i| *i != main).collect();
+        assert_eq!(life.order(), expected);
+        assert_eq!(life.completed(), []);
+        let mut caller = Model {
+            fail_at: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(life.run_init(&mut caller), Err(Error::Failed(_))));
+        assert_eq!(life.completed(), &expected[..1]);
+        assert_eq!(life.begin_init(), Err(Error::Duplicate));
+        caller.fail_at = None;
+        life.run_fini(&mut caller).unwrap();
+        assert_eq!(caller.calls.len(), 3);
+        assert_eq!(caller.calls[2].module, expected[0]);
+        assert_eq!(caller.calls[2].phase, Phase::Fini);
+        assert!(caller.calls.iter().all(|c| c.module != main));
+        assert_eq!(life.main_owner(), MainOwner::EntryOwnsInitFini);
+        assert_eq!(life.state(), State::Finalized);
+        assert_eq!(life.begin_fini(), Err(Error::Duplicate));
+    }
+}
+
+#[test]
+fn delegation_does_not_skip_nonzero_index_main_validation() {
+    let mut specs = graph_at(&[&[], &[0]], 1);
+    let m = memory();
+    let make = |s: &[Spec], caps| {
+        Lifecycle::with_main_owner(
+            &modules(s),
+            &m,
+            caps,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+    };
+    specs[1].records = vec![rec(DT_INIT, CODE, 0), rec(DT_INIT, CODE, 0)];
+    assert_eq!(
+        make(&specs, InitCaps::MAX).unwrap_err(),
+        Error::Record { module: 1 }
+    );
+    for tag in [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY] {
+        specs[1].records = vec![rec(tag, DATA, 1)];
+        assert_eq!(
+            make(&specs, InitCaps::MAX).unwrap_err(),
+            Error::MainOwnership
+        );
+        assert_eq!(
+            make(
+                &specs,
+                InitCaps {
+                    entries: 0,
+                    ..InitCaps::MAX
+                }
+            )
+            .unwrap_err(),
+            Error::Limit
+        );
+    }
+    specs[1].records.clear();
+    assert_eq!(
+        make(
+            &specs,
+            InitCaps {
+                modules: 1,
+                ..InitCaps::MAX
+            }
+        )
+        .unwrap_err(),
+        Error::Limit
+    );
+    assert_eq!(
+        make(
+            &specs,
+            InitCaps {
+                edges: 0,
+                ..InitCaps::MAX
+            }
+        )
+        .unwrap_err(),
+        Error::Limit
+    );
+    specs[0].role = Role::Main;
+    assert_eq!(make(&specs, InitCaps::MAX).unwrap_err(), Error::MainModule);
+}
+
+#[test]
+fn main_only_delegation_admits_no_calls_and_claims_no_completion() {
+    let mut specs = graph(&[&[]]);
+    specs[0].records = vec![rec(DT_INIT, u64::MAX, 0), rec(DT_FINI, u64::MAX, 0)];
+    let mut life = Lifecycle::with_main_owner(
+        &modules(&specs),
+        &memory(),
+        InitCaps::MAX,
+        MainOwner::EntryOwnsInitFini,
+        |_| panic!("delegated function was admitted as loader work"),
+    )
+    .unwrap();
+    assert!(life.completed().is_empty());
+    assert_eq!(life.begin_fini(), Err(Error::Order));
+    assert_eq!(life.begin_init(), Ok(None));
+    assert_eq!(life.state(), State::Initialized);
+    assert_eq!(life.begin_init(), Err(Error::Duplicate));
+    assert_eq!(life.begin_fini(), Ok(None));
+    assert_eq!(life.state(), State::Finalized);
+    assert!(life.completed().is_empty());
 }

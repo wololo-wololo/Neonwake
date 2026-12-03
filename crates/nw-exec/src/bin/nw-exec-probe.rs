@@ -1,5 +1,9 @@
 //! Disposable worker: authored diagnostics only, no executable-file argument.
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "nw-exec-probe/containment.rs"]
+mod containment;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn main() {
     if let Err(error) = worker() {
         eprintln!("{}", error.code());
@@ -32,7 +36,14 @@ fn worker() -> Result<(), nw_exec::Error> {
         time::Instant,
     };
     let handler = FaultHandler::install().map_err(|_| Error::Host)?;
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = containment::run(&raw) {
+        return result.and_then(|()| handler.close().map_err(|_| Error::Host));
+    }
+    let args: Vec<_> = raw
+        .into_iter()
+        .map(|arg| arg.into_string().map_err(|_| Error::UnsupportedInstruction))
+        .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
             let mode = args[0].clone();
@@ -121,7 +132,7 @@ fn worker() -> Result<(), nw_exec::Error> {
         Protection::ReadWrite,
     )?;
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let run = |index: usize, args, seed: u64| {
         runtime.run(
             declarations[index].address,
@@ -139,7 +150,7 @@ fn worker() -> Result<(), nw_exec::Error> {
     };
     // Two runtimes over one Memory: while the first holds TLS slot 0, the
     // second's slot 0 must map elsewhere and still see its own template.
-    let second = Runtime::new(audit(&program, &declarations)?)?;
+    let mut second = Runtime::new(audit(&program, &declarations)?)?;
     let cancel = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| -> Result<(), Error> {
         let held = {
@@ -410,7 +421,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
     let idle = || Arc::new(AtomicBool::new(false));
     // The coordinator's model port has its own Memory: the native runtime's
@@ -751,7 +762,7 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
     // A fixture import (operation 0, a TLS read) returns RDX = 0: the guest
     // returns RAX + RDX, exactly the TLS word.
@@ -1214,7 +1225,7 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
         f::tls_pair(),
     ];
     let (program, declarations) = f::load(&functions)?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let (looping, faulting) = (declarations[0].address, declarations[1].address);
     let (echo, spin) = (declarations[2].address, declarations[3].address);
     let pair = declarations[4].address;
@@ -1758,14 +1769,14 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         f::spin(at(6), false, false, f::Edge::Jnz),
     ];
     let (program, declarations) = f::load(&functions)?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let target = declarations[0].address;
     let adders = [1, 2, 3].map(|i| declarations[i].address.0);
     let importing = declarations[4].address;
     let (looping, spinning) = (declarations[5].address.0, declarations[6].address.0);
 
     // Every service under a synthetic key; import id i is Service::ALL[i].
-    const NIDS: [&[u8]; 26] = [
+    const NIDS: [&[u8]; Service::ALL.len()] = [
         b"nid-cbk-00-",
         b"nid-cbk-01-",
         b"nid-cbk-02-",
@@ -1792,6 +1803,10 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         b"nid-cbk-23-",
         b"nid-cbk-24-",
         b"nid-cbk-25-",
+        b"nid-cbk-26-",
+        b"nid-cbk-27-",
+        b"nid-cbk-28-",
+        b"nid-cbk-29-",
     ];
     let catalog: Vec<(ProviderKey<'static>, Service)> = NIDS
         .iter()
@@ -2367,7 +2382,7 @@ fn threads_bench() -> Result<(), nw_exec::Error> {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     let (program, declarations) = f::load(&[f::tls_word(), f::tls_loop()])?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let module = Tls {
         address: 0,
         initialized_bytes: 8,
@@ -2502,7 +2517,7 @@ fn bench() -> Result<(), nw_exec::Error> {
             0x75, 0xef, 0xc3,
         ],
     ])?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let best = |reps: usize, total: u64, run: &dyn Fn() -> Result<(), Error>| {
         let mut best = f64::MAX;
         for _ in 0..reps {

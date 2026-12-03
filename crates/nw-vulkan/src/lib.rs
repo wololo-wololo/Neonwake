@@ -2,10 +2,14 @@
 //!
 //! [`discover`] creates no logical device and runs no GPU work.
 
+pub mod binding;
 mod check;
 mod gpu;
 pub mod guest;
+mod host_import;
+pub mod mesh;
 mod messages;
+pub mod pipeline_cache;
 #[cfg(windows)]
 mod present;
 pub mod residency;
@@ -18,7 +22,7 @@ use std::fmt;
 use ash::ext::{debug_utils, layer_settings};
 use ash::{Entry, Instance, vk};
 
-pub use check::{CheckResult, CheckRun, check_devices};
+pub use check::{CheckResult, CheckRun, check_devices, measure_pipeline_cache};
 use messages::Messages;
 #[cfg(windows)]
 pub use present::check_presentation;
@@ -50,9 +54,9 @@ pub enum Error {
     /// No usable memory type has the required properties.
     NoMemoryType,
     InvalidMemoryRange,
-    /// A batch with this id is already retained; nothing was moved into it.
-    DuplicateBatch,
-    /// A submission's outcome is unknown, so the device is never destroyed.
+    /// A closed owner or invalid resource lifecycle was used.
+    InvalidState,
+    /// Completion is unproven; resources remain quarantined.
     CompletionUnknown,
     /// The presentation check's window could not be created or resized.
     Window,
@@ -63,12 +67,23 @@ pub enum Error {
     UnsupportedSurface,
     /// Explicit presentation-fence capability is absent.
     UnsupportedPresentation,
+    /// A batch with this id is already retained; nothing was moved into it.
+    DuplicateBatch,
     /// The device cannot run the guest wave: its compute subgroups cannot be
     /// required to have the wave's size, or lack an operation or feature the
     /// module uses.
     UnsupportedWave,
+    /// A pipeline cache file could not be read or written.
+    CacheFile(std::io::ErrorKind),
+    /// The cache replacement was published, but directory sync failed.
+    CacheFileDirectorySync(std::io::ErrorKind),
     /// Guest inputs do not match the module's interface.
     GuestInterface,
+    /// The device fails a requirement of the mesh path, named by the rejection.
+    UnsupportedMesh(mesh::Rejection),
+    /// The device lacks what [`binding`]'s descriptor ring needs; the
+    /// rejection names the first missing feature or limit.
+    UnsupportedBinding(binding::Rejection),
     Vulkan(vk::Result),
 }
 
@@ -107,13 +122,54 @@ pub struct Details {
     pub required_subgroup_stages: u32,
     /// Most subgroups one compute workgroup can have.
     pub max_workgroup_subgroups: u32,
+    /// `maxComputeWorkGroupSize` and `maxComputeWorkGroupInvocations`.
+    pub max_workgroup_size: [u32; 3],
+    pub max_workgroup_invocations: u32,
+    /// `subgroupQuadOperationsInAllStages`. Recorded only: quad operations
+    /// are always available in the fragment stage, which is all Quad-wave
+    /// needs.
+    pub quad_operations_in_all_stages: bool,
+    /// `VK_EXT_mesh_shader` features and limits, when the device has the extension.
+    pub mesh: Option<mesh::MeshProfile>,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared_memory: u32,
     pub min_storage_buffer_alignment: u64,
     pub non_coherent_atom_size: u64,
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
+    /// `None` if the device lacks `VK_EXT_descriptor_buffer`.
+    pub descriptor_buffer: Option<binding::DescriptorBufferProfile>,
     uuid: DeviceUuid,
+}
+
+impl Details {
+    /// Whether the device has the named feature from [`Details::features`].
+    /// O(f) for the constant number f of recorded features.
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|&(n, on)| n == name && on)
+    }
+
+    /// The facts [`nw_shader::wave::select`] reads. Stage and operation bits
+    /// are Vulkan's, which `nw_shader::wave` uses as well.
+    pub fn waves(&self) -> nw_shader::wave::DeviceWaves {
+        let feature = |name| self.has_feature(name);
+        nw_shader::wave::DeviceWaves {
+            min_subgroup_size: self.min_subgroup_size,
+            max_subgroup_size: self.max_subgroup_size,
+            subgroup_stages: self.subgroup_stages,
+            subgroup_operations: self.subgroup_operations,
+            required_subgroup_stages: self.required_subgroup_stages,
+            subgroup_size_control: feature("subgroupSizeControl"),
+            compute_full_subgroups: feature("computeFullSubgroups"),
+            maximal_reconvergence: feature("shaderMaximalReconvergence"),
+            quad_control: feature("shaderQuadControl"),
+            demote_to_helper: feature("shaderDemoteToHelperInvocation"),
+            fragment_stores_and_atomics: feature("fragmentStoresAndAtomics"),
+            max_workgroup_size: self.max_workgroup_size,
+            max_workgroup_invocations: self.max_workgroup_invocations,
+            max_workgroup_subgroups: self.max_workgroup_subgroups,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -356,8 +412,16 @@ impl Context {
         };
         let has_reconvergence = has(ash::khr::shader_maximal_reconvergence::NAME);
         let has_barycentric = has(ash::khr::fragment_shader_barycentric::NAME);
+        let has_quad_control = has(ash::khr::shader_quad_control::NAME);
+        let has_mesh = has(ash::ext::mesh_shader::NAME);
+        let has_descriptor_buffer = has(ash::ext::descriptor_buffer::NAME);
+        let mut descriptor_buffer = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+        let mut descriptor_buffer_properties =
+            vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+        let mut quad_control = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -369,11 +433,20 @@ impl Context {
         if has_barycentric {
             features = features.push_next(&mut barycentric);
         }
+        if has_quad_control {
+            features = features.push_next(&mut quad_control);
+        }
+        if has_mesh {
+            features = features.push_next(&mut mesh);
+        }
+        if has_descriptor_buffer {
+            features = features.push_next(&mut descriptor_buffer);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
         // available. The chain holds distinct, correctly typed structures that
-        // are exclusively borrowed for the call. The reconvergence and
-        // barycentric structures are chained only when the device has their
-        // extensions.
+        // are exclusively borrowed for the call. The reconvergence,
+        // barycentric, quad-control, mesh and descriptor-buffer structures
+        // are chained only when the device has their extensions.
         unsafe {
             self.instance
                 .get_physical_device_features2(device, &mut features)
@@ -386,11 +459,19 @@ impl Context {
         let mut properties11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut mesh_properties = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut properties11)
             .push_next(&mut properties12)
             .push_next(&mut properties13);
-        // SAFETY: as above, with three distinct property structures.
+        if has_mesh {
+            properties = properties.push_next(&mut mesh_properties);
+        }
+        if has_descriptor_buffer {
+            properties = properties.push_next(&mut descriptor_buffer_properties);
+        }
+        // SAFETY: as above, with distinct property structures. The mesh and
+        // descriptor-buffer ones are included only with their extensions.
         unsafe {
             self.instance
                 .get_physical_device_properties2(device, &mut properties)
@@ -403,6 +484,10 @@ impl Context {
             ("graphics-compute-queue", has_queue),
             ("synchronization2", features13.synchronization2 == vk::TRUE),
             ("dynamicRendering", features13.dynamic_rendering == vk::TRUE),
+            (
+                "pipelineCreationCacheControl",
+                features13.pipeline_creation_cache_control == vk::TRUE,
+            ),
             (
                 "timelineSemaphore",
                 features12.timeline_semaphore == vk::TRUE,
@@ -430,7 +515,21 @@ impl Context {
                 "subgroupSizeControl",
                 features13.subgroup_size_control == vk::TRUE,
             ),
+            (
+                "computeFullSubgroups",
+                features13.compute_full_subgroups == vk::TRUE,
+            ),
+            (
+                "subgroupBroadcastDynamicId",
+                features12.subgroup_broadcast_dynamic_id == vk::TRUE,
+            ),
             ("shaderMaximalReconvergence", reconverges),
+            (
+                "shaderQuadControl",
+                has_quad_control && quad_control.shader_quad_control == vk::TRUE,
+            ),
+            ("meshShader", has_mesh && mesh.mesh_shader == vk::TRUE),
+            ("taskShader", has_mesh && mesh.task_shader == vk::TRUE),
             (
                 "vertexPipelineStoresAndAtomics",
                 core.vertex_pipeline_stores_and_atomics == vk::TRUE,
@@ -459,6 +558,10 @@ impl Context {
                 "shaderSampledImageArrayNonUniformIndexing",
                 features12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
             ),
+            (
+                "descriptorBuffer",
+                has_descriptor_buffer && descriptor_buffer.descriptor_buffer == vk::TRUE,
+            ),
         ];
         let formats = [
             ("R8G8B8A8_UNORM", vk::Format::R8G8B8A8_UNORM),
@@ -471,6 +574,12 @@ impl Context {
                 .into_iter()
                 .filter_map(|(name, supported)| (!supported).then_some(name))
                 .collect(),
+            descriptor_buffer: has_descriptor_buffer.then(|| {
+                binding::DescriptorBufferProfile::new(
+                    &descriptor_buffer,
+                    &descriptor_buffer_properties,
+                )
+            }),
             uuid: DeviceUuid(properties11.device_uuid),
             subgroup_size: properties11.subgroup_size,
             min_subgroup_size: properties13.min_subgroup_size,
@@ -479,6 +588,11 @@ impl Context {
             subgroup_operations: properties11.subgroup_supported_operations.as_raw(),
             required_subgroup_stages: properties13.required_subgroup_size_stages.as_raw(),
             max_workgroup_subgroups: properties13.max_compute_workgroup_subgroups,
+            max_workgroup_size: limits.max_compute_work_group_size,
+            max_workgroup_invocations: limits.max_compute_work_group_invocations,
+            quad_operations_in_all_stages: properties11.subgroup_quad_operations_in_all_stages
+                == vk::TRUE,
+            mesh: has_mesh.then(|| mesh::MeshProfile::new(&mesh, &mesh_properties)),
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_compute_shared_memory: limits.max_compute_shared_memory_size,
             min_storage_buffer_alignment: limits.min_storage_buffer_offset_alignment,
@@ -538,11 +652,16 @@ mod tests {
                 subgroup_operations: 0,
                 required_subgroup_stages: 0,
                 max_workgroup_subgroups: 0,
+                max_workgroup_size: [0; 3],
+                max_workgroup_invocations: 0,
+                quad_operations_in_all_stages: false,
+                mesh: None,
                 max_storage_buffer_range: 0,
                 max_compute_shared_memory: 0,
                 min_storage_buffer_alignment: 0,
                 non_coherent_atom_size: 0,
                 formats: Vec::new(),
+                descriptor_buffer: None,
             }),
         }
     }

@@ -14,11 +14,14 @@ use nw_shader::{
         asm::*,
         compile_planned, float_programs, graphics_programs,
         int_programs::{self, IntProgram},
+        paired_waves, partial_waves,
     },
     translate::TranslateOptions,
+    wave::WaveLowering,
 };
-use std::path::PathBuf;
-use std::process::Command;
+mod support;
+
+use support::validate;
 
 const LOCAL: [u32; 3] = [int_programs::LANES as u32, 1, 1];
 
@@ -324,74 +327,6 @@ fn ordered_multiwave_atomics_validate_for_vulkan_1_3() {
     }
 }
 
-/// The reviewed SPIRV-Tools builds (Vulkan SDK 1.4.363.0 and 1.4.363.1),
-/// the first line of `spirv-val --version`. Moving these pins means
-/// running every validation test with the new build and updating
-/// docs/DEPENDENCIES.md.
-const SPIRV_TOOLS: [&str; 2] = [
-    "SPIRV-Tools v2026.4 v2026.4.rc2-0-gef96ed76",
-    "SPIRV-Tools v2026.4 v2026.4-0-gef96ed76",
-];
-
-/// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory,
-/// checked to be the pinned [`SPIRV_TOOLS`] build.
-fn spirv_val() -> PathBuf {
-    static CHECKED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    CHECKED
-        .get_or_init(|| {
-            let path = find_spirv_val();
-            let output = Command::new(&path).arg("--version").output().unwrap();
-            let version = String::from_utf8_lossy(&output.stdout);
-            let first = version.lines().next().unwrap_or_default().trim();
-            assert!(
-                output.status.success() && SPIRV_TOOLS.contains(&first),
-                "{} is not the pinned SPIRV-Tools build",
-                path.display()
-            );
-            path
-        })
-        .clone()
-}
-
-fn find_spirv_val() -> PathBuf {
-    let name = if cfg!(windows) {
-        "spirv-val.exe"
-    } else {
-        "spirv-val"
-    };
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file());
-    on_path
-        .or_else(|| {
-            let sdk = PathBuf::from(std::env::var_os("VULKAN_SDK")?);
-            ["Bin", "bin"]
-                .into_iter()
-                .map(|dir| sdk.join(dir).join(name))
-                .find(|path| path.is_file())
-        })
-        .expect("spirv-val was not found on PATH or in the Vulkan SDK")
-}
-
-pub fn validate(name: &str, module: &Module) {
-    let path = std::env::temp_dir().join(format!("nw-spirv-{}-{name}.spv", std::process::id()));
-    std::fs::write(&path, module.bytes()).unwrap();
-    let output = Command::new(spirv_val())
-        .args(["--target-env", "vulkan1.3"])
-        .arg(&path)
-        .output()
-        .unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert!(
-        output.status.success(),
-        "{name}: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn every_fixture_validates_for_vulkan_1_3() {
@@ -400,6 +335,73 @@ fn every_fixture_validates_for_vulkan_1_3() {
             let module = lower_program(&program, wave);
             validate(&format!("{}-wave{wave}", program.name), &module);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn partial_wave_fixtures_validate_for_vulkan_1_3() {
+    for wave in [32, 64] {
+        for program in partial_waves::all(wave) {
+            let (function, plan) = compile_test(&program.io_test(wave));
+            let module =
+                spirv::emit_compute(&function, &plan, program.shape, program.lds_bytes).unwrap();
+            let [x, y, z] = program.shape;
+            validate(&format!("{}-{x}x{y}x{z}-wave{wave}", program.name), &module);
+        }
+    }
+}
+
+/// The Lane-wave vertex modules (#8 WP4a): the passthrough NGG program, the
+/// probes with and without optimisation (the emitter's own lane operations)
+/// and the read of a lane the wave does not have.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn vertex_wave_fixtures_validate_for_vulkan_1_3() {
+    use nw_shader::testing::vertex_waves as w;
+    validate(
+        "ngg-passthrough",
+        &w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
+    );
+    for wave in [32, 64] {
+        for optimize in [true, false] {
+            let module = w::module(&w::lane_probes(), &w::probe_options(wave, optimize)).unwrap();
+            validate(&format!("lane-probes-wave{wave}-{optimize}"), &module);
+        }
+        let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
+        validate(&format!("absent-lane-wave{wave}"), &module);
+        let module = w::module(&w::read_lane(64), &w::vertex_options(wave)).unwrap();
+        validate(&format!("lane-64-wave{wave}"), &module);
+    }
+}
+
+/// Every wave64 fixture lowered for 32-lane hosts, and the fixtures that
+/// cross the 32-lane halves under both lowerings.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn paired_fixtures_validate_for_vulkan_1_3() {
+    let paired = |test: &IoTest, local, lds| {
+        let (function, plan) = compile_test(test);
+        spirv::emit_compute_lowered(&function, &plan, local, lds, WaveLowering::Paired).unwrap()
+    };
+    for program in int_programs::all(64) {
+        let local = [program.lanes as u32, 1, 1];
+        let module = paired(&program.io_test(64), local, program.lds_bytes);
+        validate(&format!("{}-paired", program.name), &module);
+    }
+    for program in partial_waves::all(64) {
+        let module = paired(&program.io_test(64), program.shape, program.lds_bytes);
+        let [x, y, z] = program.shape;
+        validate(&format!("{}-{x}x{y}x{z}-paired", program.name), &module);
+    }
+    for program in paired_waves::all() {
+        let test = program.io_test(64);
+        let module = paired(&test, program.shape, program.lds_bytes);
+        validate(&format!("{}-paired", program.name), &module);
+        let (function, plan) = compile_test(&test);
+        let native =
+            spirv::emit_compute(&function, &plan, program.shape, program.lds_bytes).unwrap();
+        validate(&format!("{}-wave64", program.name), &native);
     }
 }
 
@@ -772,7 +774,8 @@ fn graphics_programs_lower_with_their_interfaces() {
         assert_eq!((i.stage, i.params, i.targets), (Stage::Pixel, 1, 0b111));
         assert!(i.barycentric);
         assert_eq!(i.descriptor_set(), 1);
-        // Two subgroup scalars, FragCoord, and both barycentric triples.
+        // The subgroup lane, HelperInvocation, FragCoord, and both
+        // barycentric triples.
         assert_eq!(i.pixel_builtin_components, 12);
         // The interpreter runs both: the vertices get their positions.
         let f = graphics_programs::compile(wave, Stage::Vertex).unwrap();
@@ -796,6 +799,12 @@ fn graphics_programs_validate() {
             validate(
                 &format!("{stage:?}-wave{wave}"),
                 &graphics_programs::module(wave, stage).unwrap(),
+            );
+        }
+        for program in nw_shader::testing::quad_waves::all() {
+            validate(
+                &format!("quad-{}-wave{wave}", program.name),
+                &nw_shader::testing::quad_waves::module(&program, wave).unwrap(),
             );
         }
     }
@@ -839,11 +848,19 @@ fn stages_reject_operations_of_other_stages() {
     far.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
     far.push(S_ENDPGM);
     unsupported(&far, Stage::Pixel);
-    // LDS in a pixel module: ds_read_b32 v1, v0, exported.
+    // LDS in a pixel module other than per-lane slots: ds_read_b32 v1, v0,
+    // exported. Pixel LDS is only `addtid` offload (`quad_waves`).
     let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
     code.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
     code.push(S_ENDPGM);
-    unsupported(&code, Stage::Pixel);
+    let (function, plan) = compile_stage(&code, 32, Stage::Pixel);
+    let result = spirv::emit_pixel(&function, &plan);
+    assert!(matches!(result, Err(Error::LaneSlots(_))), "{result:?}");
+    // LDS in a vertex module.
+    let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
+    code.extend(exp(12, 0xF, [1, 1, 1, 1], true, false));
+    code.push(S_ENDPGM);
+    unsupported(&code, Stage::Vertex);
     // A compute module from a vertex function, and the reverse.
     let (function, plan) = compile_stage(&graphics_programs::vertex(), 32, Stage::Vertex);
     assert!(matches!(
@@ -881,16 +898,21 @@ fn graphics_reject_missing_required_exports() {
     }
 }
 
+/// What observes wave packing is defined by the stage's lowering: a pixel
+/// module runs each quad as a wave (`QuadWave`), so its EXEC high word is
+/// read as a ballot of the quad; a vertex module runs each vertex as a
+/// one-lane wave (`LaneWave`), so its lane-0 read is its own value.
 #[test]
-fn graphics_reject_operations_that_observe_wave_packing() {
+fn wave_packing_follows_the_stage_lowering() {
     let mut exec_hi = vec![vop1(OP_V_MOV_B32, 0, EXEC_HI)];
     exec_hi.extend(exp(0, 0xF, [0; 4], true, true));
     exec_hi.push(S_ENDPGM);
     let (function, plan) = compile_stage(&exec_hi, 64, Stage::Pixel);
-    assert!(matches!(
-        spirv::emit_pixel(&function, &plan),
-        Err(Error::Unsupported { .. })
-    ));
+    let module = spirv::emit_pixel(&function, &plan).unwrap();
+    assert_eq!(
+        module.interface().wave_lowering,
+        Some(nw_shader::wave::WaveLowering::QuadWave)
+    );
 
     let mut vertex = vop3(0x360, 0, vgpr(0), inline_u32(0), 0).to_vec(); // v_readlane_b32
     vertex.push(vop1(OP_V_MOV_B32, 0, 0));
@@ -903,10 +925,18 @@ fn graphics_reject_operations_that_observe_wave_packing() {
     )];
     let (function, plan) =
         compile_planned(&vertex, graphics_programs::CODE_ADDRESS, &options).unwrap();
-    assert!(matches!(
-        spirv::emit_vertex(&function, &plan),
-        Err(Error::Unsupported { .. })
-    ));
+    // The read of lane 0 is the value itself, so no lane read is left.
+    assert!(
+        !function
+            .values
+            .iter()
+            .any(|v| v.block.is_some() && v.op == Op::ReadLane)
+    );
+    let module = spirv::emit_vertex(&function, &plan).unwrap();
+    assert_eq!(
+        module.interface().wave_lowering,
+        Some(nw_shader::wave::WaveLowering::LaneWave)
+    );
 }
 
 /// The pixel program on the interpreter: what each lane writes, against values

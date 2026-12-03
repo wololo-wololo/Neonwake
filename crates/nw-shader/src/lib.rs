@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod compile_jobs;
 mod decode;
 pub mod disasm;
 pub mod hash;
@@ -19,6 +20,7 @@ pub mod interp;
 pub mod ir;
 mod ir_types;
 pub mod memory;
+pub mod mesh;
 pub mod module_cache;
 pub mod opcode;
 pub mod opt;
@@ -29,6 +31,7 @@ pub mod ssa;
 mod stack;
 pub mod testing;
 pub mod translate;
+pub mod wave;
 
 pub use program::{
     CodeSlice, CodeSource, DecodeError, FUSED_CONTINUATION_ALIGNMENT, FusedLayout,

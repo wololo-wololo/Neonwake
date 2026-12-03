@@ -40,10 +40,12 @@ const OUT: u64 = DATA + 0x100;
 /// The thread-create attribute record.
 const ATTR: u64 = DATA + 0x80;
 const POOL: u64 = 0x1000_0000;
-const LONG: Duration = Duration::from_secs(20);
+/// Hang guard only: a passing run never comes near it, but 126 debug threads
+/// on a saturated machine can take well over 20 s.
+const LONG: Duration = Duration::from_secs(120);
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-const NIDS: [&[u8]; 26] = [
+const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-00-",
     b"nid-svc-01-",
     b"nid-svc-02-",
@@ -70,6 +72,10 @@ const NIDS: [&[u8]; 26] = [
     b"nid-svc-23-",
     b"nid-svc-24-",
     b"nid-svc-25-",
+    b"nid-svc-26-",
+    b"nid-svc-27-",
+    b"nid-svc-28-",
+    b"nid-svc-29-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1580,4 +1586,146 @@ fn failed_creates_leave_no_object_behind() {
     });
     d.finish(main).unwrap();
     d.close_clean();
+}
+
+#[test]
+fn static_tls_plain_attachment_has_no_resolver_authority() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let main = d.main(|g| {
+        g.put(DATA, 1)?;
+        g.put(DATA + 8, 0)?;
+        g.call(Service::StaticTlsGetAddr, &[DATA])?;
+        panic!("a plain attached participant must not acquire TLS authority");
+    });
+    assert_eq!(
+        d.run_while(|_| !main.worker.is_finished()),
+        Err(Error::UnsupportedProfile)
+    );
+    assert_eq!(d.coordinator.failure(), Some(Error::UnsupportedProfile));
+    assert!(matches!(
+        main.worker.join().unwrap(),
+        Err(End::Fail(Error::Closed))
+    ));
+    d.join_workers();
+}
+
+#[test]
+fn static_tls_binding_rejects_foreign_coordinator_at_same_slot() {
+    let mut owner = Driver::new(Limits::DEFAULT);
+    let other = Driver::new(Limits::DEFAULT);
+    let foreign =
+        crate::thread::GuestThread::start(&other.coordinator, &other.pool, &request(E_MAIN, 0), 0)
+            .unwrap();
+    // Two independent fresh coordinators issue their first participant slot.
+    assert_eq!(foreign.id().index(), 0);
+    let main = owner.main(|g| {
+        g.put(DATA, 1)?;
+        g.put(DATA + 8, 0)?;
+        Ok(g.call(Service::StaticTlsGetAddr, &[DATA])? as u64)
+    });
+    let binding = owner.dispatcher.bind_tls(&foreign);
+    let result = owner.run_while(|_| !main.worker.is_finished());
+    let guest = main.worker.join().unwrap();
+    owner.join_workers();
+    drop(foreign);
+    assert_eq!(binding, Err(Error::StaleCapability));
+    assert_eq!(result, Err(Error::UnsupportedProfile));
+    assert!(matches!(guest, Err(End::Fail(Error::Closed))));
+}
+
+#[test]
+fn static_tls_authority_is_issued_by_coordinator_even_for_same_memory() {
+    let owner = Driver::new(Limits::DEFAULT);
+    let sealed = owner
+        .coordinator
+        .seal(owner.coordinator.quiesce(LONG).unwrap())
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let other = Coordinator::start(
+        ModelPort::new(owner.memory.clone()),
+        AddressMode::CheckedTranslated,
+    )
+    .unwrap();
+    let foreign =
+        crate::thread::GuestThread::start(&other, &owner.pool, &request(E_MAIN, 0), 0).unwrap();
+    assert!(matches!(
+        foreign.tls_resolver(&owner.coordinator.notifier()),
+        Err(Error::StaleCapability)
+    ));
+    assert!(foreign.tls_resolver(&other.notifier()).is_ok());
+    drop(foreign);
+    let other_seal = other
+        .seal(other.quiesce(LONG).unwrap())
+        .map_err(|(_, e)| e)
+        .unwrap();
+    other.close(other_seal).map_err(|(_, e)| e).unwrap();
+    owner.coordinator.close(sealed).map_err(|(_, e)| e).unwrap();
+}
+
+#[test]
+fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_token() {
+    let driver = Driver::new(Limits::DEFAULT);
+    let owner = driver.coordinator.notifier();
+    let mut threads = Threads::new();
+    let mut waits = Waits::<()>::new(Limits::DEFAULT);
+    let old = crate::thread::GuestThread::start(
+        &driver.coordinator,
+        &driver.pool,
+        &request(E_MAIN, 0),
+        0,
+    )
+    .unwrap();
+    let slot = old.id();
+    let old_tls = old.tls_resolver(&owner).unwrap();
+    let old_handle = threads
+        .attach(&mut waits, slot, old.errno(), false, false)
+        .unwrap();
+    threads
+        .bind_tls(slot, old.tls_resolver(&owner).unwrap())
+        .unwrap();
+    let expected = old.tp().0 - 16 + 15;
+    assert_eq!(threads.tls_address(slot, 1, 15), Ok(expected));
+    drop(old);
+    assert_eq!(
+        threads.tls_address(slot, 1, 15),
+        Err(Error::Tls(crate::tls::Error::StaleThread))
+    );
+
+    let new = crate::thread::GuestThread::start(
+        &driver.coordinator,
+        &driver.pool,
+        &request(E_MAIN, 0),
+        1,
+    )
+    .unwrap();
+    assert_eq!(new.id(), slot);
+    let new_handle = waits.thread().unwrap();
+    threads.adopt(new_handle, slot, new.errno(), false);
+    threads
+        .bind_tls(slot, new.tls_resolver(&owner).unwrap())
+        .unwrap();
+    threads
+        .exited(&mut waits, old_handle.raw(), Err(Error::Cancelled))
+        .unwrap();
+    assert_eq!(threads.tls_address(slot, 1, 15), Ok(expected));
+    assert_eq!(
+        old_tls.address(1, 15),
+        Err(Error::Tls(crate::tls::Error::StaleThread))
+    );
+    drop(new);
+    threads
+        .exited(&mut waits, new_handle.raw(), Err(Error::Cancelled))
+        .unwrap();
+    assert_eq!(threads.live(), 0);
+    let sealed = driver
+        .coordinator
+        .seal(driver.coordinator.quiesce(LONG).unwrap())
+        .map_err(|(_, e)| e)
+        .unwrap();
+    driver
+        .coordinator
+        .close(sealed)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    driver.pool.lock().unwrap().close().unwrap();
 }

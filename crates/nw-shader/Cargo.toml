@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nw-gpu = { path = "../nw-gpu" }
 nw-memory = { path = "../nw-memory" }
 smallvec = "=1.16.6"
 

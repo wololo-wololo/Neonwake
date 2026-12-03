@@ -61,6 +61,7 @@ struct Record {
     slot: ParticipantId,
     errno: GuestVa,
     values: Values,
+    tls: Option<crate::thread::TlsResolver>,
     /// Set once the thread's exit began (`ThreadExit` or `Call::Exiting`):
     /// its exit value and where its key destructors stand.
     exit: Option<(u64, Cleanup)>,
@@ -136,6 +137,7 @@ impl Threads {
                 slot: participant,
                 errno,
                 values: Values::default(),
+                tls: None,
                 exit: None,
                 main: false,
             },
@@ -160,6 +162,35 @@ impl Threads {
     /// ESRCH. O(P) for P creates in this epoch.
     pub(super) fn unstarted(&self, thread: Handle) -> bool {
         self.pending.iter().any(|p| p.handle == thread)
+    }
+
+    /// Bind once, before this thread runs. Uses the existing handle record so
+    /// a delayed exit of an old participant cannot remove a newer binding.
+    pub(super) fn bind_tls(
+        &mut self,
+        participant: ParticipantId,
+        resolver: crate::thread::TlsResolver,
+    ) -> Result<(), Error> {
+        let record = self.record(participant)?;
+        if record.tls.is_some() {
+            return Err(Error::OutOfOrder);
+        }
+        record.tls = Some(resolver);
+        Ok(())
+    }
+
+    pub(super) fn tls_address(
+        &mut self,
+        participant: ParticipantId,
+        module: u64,
+        offset: u64,
+    ) -> Result<u64, Error> {
+        self.record(participant)?
+            .tls
+            .as_ref()
+            .ok_or(Error::UnsupportedProfile)?
+            .address(module, offset)
+            .map(|address| address.0)
     }
 
     /// The calling thread's errno word. O(log T).

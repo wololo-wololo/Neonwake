@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod decode;
+pub mod ngg;
 pub mod pm4;
+pub mod waves;
 
 pub const MAX_STREAM_DWORDS: usize = 1024 * 1024 / 4;
 

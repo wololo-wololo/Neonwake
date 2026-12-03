@@ -8,6 +8,7 @@ use crate::{
     messages::Messages,
 };
 use ash::vk;
+use std::sync::Arc;
 use vk::{
     AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
     PipelineStageFlags2 as Stage,
@@ -17,6 +18,10 @@ use vk::{
 /// destroyed; batches only add descriptor pools and per-draw images.
 pub(crate) struct Vulkan {
     gpu: Gpu,
+    owner: Arc<()>,
+    closed: bool,
+    last_submitted: u64,
+    observed_complete: u64,
     // `schedule.comp`: one storage buffer and 16 bytes of push constants.
     schedule: ComputePipeline,
     // `guard.comp`: two storage buffers and 12 bytes of push constants.
@@ -29,7 +34,15 @@ pub(crate) struct Vulkan {
     messages: Messages,
     max_difference: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prepared,
+    Submitted(u64),
+    Unknown,
+}
 pub(crate) struct Batch {
+    owner: Arc<()>,
+    phase: Phase,
     id: u64,
     commands: Vec<vk::CommandBuffer>,
     // One per group; `None` for a group without output.
@@ -111,6 +124,10 @@ impl Vulkan {
         let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
         Ok(Self {
             gpu,
+            owner: Arc::new(()),
+            closed: false,
+            last_submitted: 0,
+            observed_complete: 0,
             schedule,
             guard,
             residency,
@@ -127,13 +144,30 @@ impl Vulkan {
             Err(crate::Error::Validation.into())
         }
     }
+    fn check_batch(&self, batch: &Batch) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Shutdown);
+        }
+        if !Arc::ptr_eq(&self.owner, &batch.owner) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn complete_batch(&self, batch: &Batch, allow_prepared: bool) -> Result<(), Error> {
+        self.check_batch(batch)?;
+        match batch.phase {
+            Phase::Prepared if allow_prepared => Ok(()),
+            Phase::Submitted(value) if self.observed_complete >= value => Ok(()),
+            _ => Err(Error::CompletionUnknown),
+        }
+    }
     fn record(&mut self, plan: &Plan, id: u64) -> Result<Batch, Error> {
         let mut buffers = Vec::new();
         let mut uploads = Vec::new();
         let mut readbacks = Vec::new();
         let mut commands = Vec::new();
         let upload = self.gpu.begin()?;
-        for (bytes, &output) in plan.inputs.iter().zip(&plan.outputs) {
+        for (bytes, &output) in plan.inputs().iter().zip(plan.outputs()) {
             let usage = Usage::TRANSFER_DST
                 | Usage::TRANSFER_SRC
                 | Usage::STORAGE_BUFFER
@@ -175,9 +209,9 @@ impl Vulkan {
         unsafe { end(&mut self.gpu, upload) }?;
         commands.push(upload);
         let mut guards = Vec::new();
-        for (i, &op) in plan.operations.iter().enumerate() {
+        for (i, &op) in plan.operations().iter().enumerate() {
             let cmd = self.gpu.begin()?;
-            for d in &plan.barriers[i] {
+            for d in &plan.barriers()[i] {
                 // SAFETY: recording outside rendering; fixed supported scopes.
                 unsafe { self.gpu.barrier(cmd, scope(d.before), scope(d.after)) };
             }
@@ -188,7 +222,7 @@ impl Vulkan {
                     max_steps,
                     output,
                 } => {
-                    let table = plan.table.as_ref().ok_or(Error::Invalid)?;
+                    let table = plan.table().ok_or(Error::Invalid)?;
                     let encoded = table.encoded();
                     // SAFETY: admission bounds nonempty aligned atlas/table sizes;
                     // all four storage bindings fit mandatory Vulkan 1.3 limits.
@@ -224,7 +258,7 @@ impl Vulkan {
                         )
                     };
                     let mut offset = 0;
-                    for (&buffer, bytes) in buffers.iter().zip(&plan.inputs) {
+                    for (&buffer, bytes) in buffers.iter().zip(plan.inputs()) {
                         // SAFETY: `cmd` came from `begin` and records outside
                         // rendering. Each local buffer (TRANSFER_SRC) holds
                         // `bytes.len()` nonzero bytes, and the groups are laid
@@ -246,7 +280,7 @@ impl Vulkan {
                             ),
                         )
                     };
-                    let out = plan.slices[output];
+                    let out = plan.slices()[output];
                     // SAFETY: `record_dispatch` needs:
                     // - `cmd` recording outside rendering: it came from `begin`.
                     // - a pipeline from `self.gpu` matching the buffers and push
@@ -256,7 +290,7 @@ impl Vulkan {
                     //   and `checked` has 20 bytes; all have STORAGE_BUFFER usage.
                     // - one group, and in-bounds accesses: the shader checks every
                     //   arena index against the arena length, reads only `rows`
-                    //   eight-word table rows, writes the five `checked` words,
+                    //   six-word table rows, writes the five `checked` words,
                     //   and writes the two output words admission placed inside
                     //   the eight-byte output slice of that group.
                     // - synchronized earlier commands: the barrier above orders
@@ -295,7 +329,7 @@ impl Vulkan {
                     guards.push((error_readback, true));
                 }
                 Operation::Fill { target, value } => {
-                    let t = plan.slices[target];
+                    let t = plan.slices()[target];
                     // SAFETY: checked nonempty four-byte aligned range in an
                     // owned TRANSFER_DST buffer; hazard scopes precede this.
                     unsafe {
@@ -314,19 +348,19 @@ impl Vulkan {
                         WordOp::Xor(v) => (2, v),
                         WordOp::Mul(v) => (3, v),
                     };
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     // SAFETY: `cmd` came from `begin` and records outside
                     // rendering; `buffers` holds this plan's local buffers.
                     // Barriers above order earlier accesses to this backing.
                     unsafe { self.words(cmd, buffers[s.group], s, (kind, operand), None) }?;
                 }
                 Operation::Transform { words } => {
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     // SAFETY: as for `Word`.
                     unsafe { self.words(cmd, buffers[s.group], s, (0, 0), None) }?;
                 }
                 Operation::Copy { source, target } => {
-                    let (s, t) = (plan.slices[source], plan.slices[target]);
+                    let (s, t) = (plan.slices()[source], plan.slices()[target]);
                     // SAFETY: `cmd` came from `begin` and records outside
                     // rendering. Local buffers have both transfer usages.
                     // Admission placed each slice inside its group's buffer and
@@ -350,7 +384,7 @@ impl Vulkan {
                     target,
                     arguments,
                 } => {
-                    let (v, t) = (plan.slices[vertices], plan.slices[target]);
+                    let (v, t) = (plan.slices()[vertices], plan.slices()[target]);
                     let args = if let Some(a) = arguments {
                         // SAFETY: `cmd` came from `begin` and records outside
                         // rendering; `buffers` holds this plan's local buffers,
@@ -376,7 +410,7 @@ impl Vulkan {
                     }?;
                 }
                 Operation::DispatchIndirect { words, arguments } => {
-                    let s = plan.slices[words];
+                    let s = plan.slices()[words];
                     // SAFETY: as for the guard of an indirect draw.
                     let args = unsafe {
                         self.guard(
@@ -432,6 +466,8 @@ impl Vulkan {
         commands.push(cmd);
         self.check()?;
         Ok(Batch {
+            owner: self.owner.clone(),
+            phase: Phase::Prepared,
             id,
             commands,
             readbacks,
@@ -449,7 +485,11 @@ impl Vulkan {
     /// The caller must ensure that `cmd` came from `self.gpu.begin()` and is
     /// recording outside rendering, that `buffers` holds this plan's local
     /// buffers, and that earlier writes to the argument slice are synchronized
-    /// with compute storage reads.
+    /// with compute storage reads. `binding` is an admitted slice of at least
+    /// 16 bytes for draw or 12 bytes for dispatch. Draw limit is exactly three
+    /// vertices; dispatch limit matches the admitted consuming slice's bounded
+    /// workgroup count. Handles and metadata are unmodified and remain live
+    /// until all submitted commands using them complete.
     unsafe fn guard(
         &mut self,
         plan: &Plan,
@@ -460,7 +500,7 @@ impl Vulkan {
         guards: &mut Vec<(Buffer, bool)>,
     ) -> Result<Buffer, Error> {
         let (draw, limit) = mode;
-        let s = plan.slices[binding];
+        let s = plan.slices()[binding];
         // SAFETY: new bounded mandatory-usage buffers, five u32 words each.
         let (checked, readback) = unsafe {
             (
@@ -562,13 +602,15 @@ impl Vulkan {
 impl Driver for Vulkan {
     type Batch = Batch;
     fn prepare(&mut self, plan: &Plan) -> Result<Batch, Error> {
+        self.gpu.ensure_open()?;
         let id = self.next_batch;
         self.next_batch = id.checked_add(1).ok_or(Error::Capacity)?;
         let start = self.gpu.checkpoint();
         let result = self.record(plan, id);
-        // A failed seal leaves the new objects with the device, not with the
-        // batch that already uses this id, so that batch must not be retired.
-        self.gpu.seal(start, id)?;
+        // SAFETY: start was captured from this owner immediately before isolated
+        // record; new objects depend only on the persistent pool or earlier
+        // objects in this batch. No submit has occurred and id is fresh.
+        unsafe { self.gpu.seal(start, id) }?;
         if result.is_err() {
             // SAFETY: recording failure happened before any submission.
             unsafe { self.gpu.retire(id) };
@@ -576,27 +618,50 @@ impl Driver for Vulkan {
         result
     }
     fn submit(&mut self, batch: &mut Batch, value: u64) -> Result<(), SubmitError> {
+        self.check_batch(batch).map_err(SubmitError::Rejected)?;
+        self.gpu
+            .ensure_open()
+            .map_err(|e| SubmitError::Rejected(e.into()))?;
+        if batch.phase != Phase::Prepared || value <= self.last_submitted {
+            return Err(SubmitError::Rejected(Error::Invalid));
+        }
+        // A cached observed signal is a monotonic completion proof. This check
+        // never queries the driver or misclassifies unsubmitted work as accepted.
+        if value.saturating_sub(self.observed_complete) > self.max_difference {
+            return Err(SubmitError::Rejected(Error::Capacity));
+        }
         // SAFETY: record validated the bounded operations and complete barriers;
         // all commands are executable and uniquely owned by the sealed batch.
         // Core assigns strictly increasing values within max_difference.
         match unsafe { self.gpu.enqueue(&batch.commands, value) } {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                batch.phase = Phase::Submitted(value);
+                self.last_submitted = value;
+                Ok(())
+            }
             Err(
                 e @ crate::Error::Vulkan(
                     vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
                 ),
             ) => Err(SubmitError::Rejected(e.into())),
             Err(crate::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => {
+                batch.phase = Phase::Unknown;
                 Err(SubmitError::Unknown(Error::DeviceLost))
             }
-            Err(e) => Err(SubmitError::Unknown(e.into())),
+            Err(e) => {
+                batch.phase = Phase::Unknown;
+                Err(SubmitError::Unknown(e.into()))
+            }
         }
     }
     fn completed(&mut self) -> Result<u64, Error> {
         self.check()?;
-        Ok(self.gpu.completed()?)
+        let completed = self.gpu.completed()?;
+        self.observed_complete = completed;
+        Ok(self.observed_complete)
     }
     fn readback(&mut self, batch: &mut Batch) -> Result<Vec<Vec<u8>>, Error> {
+        self.complete_batch(batch, false)?;
         self.check()?;
         for &(guard, residency) in &batch.guards {
             // SAFETY: Core observed the batch's final ALL_COMMANDS signal; all
@@ -631,12 +696,14 @@ impl Driver for Vulkan {
             .collect()
     }
     fn retire(&mut self, batch: Batch) -> Result<(), Error> {
+        self.complete_batch(&batch, true)?;
         // SAFETY: Core calls only before submission or after proven completion.
         unsafe { self.gpu.retire(batch.id) };
         self.check()
     }
     fn finish(&mut self) -> Result<(), Error> {
         self.gpu.finish()?;
+        self.closed = true;
         self.check()
     }
     fn max_difference(&self) -> u64 {
@@ -666,7 +733,7 @@ fn scope(access: Access) -> (Stage, Flags) {
 ///
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
 /// is recording outside rendering, with no active query.
-unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
+pub(crate) unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
     // SAFETY: `vkEndCommandBuffer` needs a command buffer in the recording state,
     // outside rendering and queries, and exclusive access to its pool. The
     // preconditions give the first two, and `&mut Gpu` the last, as `begin`
@@ -689,7 +756,7 @@ unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
 /// - earlier commands that access these ranges are synchronized with transfer
 ///   reads of the source and transfer writes of the target, unless the
 ///   commands are never submitted.
-unsafe fn copy(
+pub(crate) unsafe fn copy(
     gpu: &mut Gpu,
     cmd: vk::CommandBuffer,
     source: Buffer,
@@ -718,7 +785,187 @@ unsafe fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{FAULT, Fault};
+    use crate::gpu::{FAULT, Fault, fault_count};
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation; quarantine until exit"]
+    fn invalid_timeline_samples_never_authorize_retirement() {
+        // Also reject a plausible injected value: it cannot prove native completion.
+        for sample in [0, 2, 1] {
+            let mut d = Vulkan::new(0).unwrap();
+            let mut batch = d.prepare(&Plan::test_transform()).unwrap();
+            assert!(d.submit(&mut batch, 1).is_ok());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while d.completed().unwrap() < 1 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            FAULT.set(Some(Fault::Counter(sample)));
+            assert_eq!(d.completed(), Err(Error::CompletionUnknown));
+            assert_eq!(d.finish(), Err(Error::CompletionUnknown));
+            assert!(!d.gpu.is_idle());
+            assert!(d.messages().is_empty());
+            crate::gpu::LEAKED.set(false);
+            drop(d);
+            assert!(crate::gpu::LEAKED.get());
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn mapping_failure_unmaps_before_upload_and_readback_retry() {
+        let mut d = Vulkan::new(0).unwrap();
+        // SAFETY: bounded nonzero buffer size and supported transfer usage.
+        let buffer =
+            unsafe { d.gpu.buffer(64, Usage::TRANSFER_SRC, Memory::HOST_VISIBLE) }.unwrap();
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
+        // SAFETY: same still-live buffer, unchanged metadata, unmapped, no work;
+        // this exact 64-byte Rust input does not alias its host mapping.
+        assert!(unsafe { d.gpu.upload(buffer, &[3; 64]) }.is_err());
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
+        // SAFETY: failed upload's mapping guard unmapped before returning.
+        unsafe { d.gpu.upload(buffer, &[3; 64]) }.unwrap();
+        let mut batch = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(d.submit(&mut batch, 1).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
+        assert!(d.readback(&mut batch).is_err());
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
+        let data = d.readback(&mut batch).unwrap();
+        let expected: Vec<_> = (0..16u32)
+            .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+            .collect();
+        assert_eq!(data, vec![expected]);
+        d.retire(batch).unwrap();
+        d.finish().unwrap();
+        assert!(d.messages().is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn submission_uses_cached_completion_until_explicit_poll() {
+        let mut d = Vulkan::new(0).unwrap();
+        d.max_difference = 1;
+        let mut first = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(d.submit(&mut first, 1).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Bypass only the driver cache to prove the GPU really is complete.
+        while d.gpu.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut second = d.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            d.submit(&mut second, 2),
+            Err(SubmitError::Rejected(Error::Capacity))
+        ));
+        assert_eq!(d.completed().unwrap(), 1);
+        assert!(d.submit(&mut second, 2).is_ok());
+        while d.completed().unwrap() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        d.retire(first).unwrap();
+        d.retire(second).unwrap();
+        d.finish().unwrap();
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn closed_driver_and_gpu_reject_safe_use_without_native_access() {
+        let mut d = Vulkan::new(0).unwrap();
+        d.finish().unwrap();
+        d.finish().unwrap();
+        assert!(matches!(
+            d.prepare(&Plan::test_transform()),
+            Err(Error::Vulkan(crate::Error::InvalidState))
+        ));
+        assert_eq!(d.gpu.begin(), Err(crate::Error::InvalidState));
+        assert_eq!(d.gpu.semaphore(), Err(crate::Error::InvalidState));
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.context();
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.device();
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = d.gpu.queue();
+            }))
+            .is_err()
+        );
+        assert!(d.messages().is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn unknown_work_cannot_be_cleared_by_an_unrelated_timeline() {
+        let mut d = Vulkan::new(0).unwrap();
+        crate::gpu::LEAKED.set(false);
+        d.gpu.mark_unknown();
+        assert_eq!(d.gpu.completed(), Err(crate::Error::CompletionUnknown));
+        assert_eq!(d.gpu.finish(), Err(crate::Error::CompletionUnknown));
+        assert_eq!(d.gpu.begin(), Err(crate::Error::CompletionUnknown));
+        assert!(!d.gpu.is_idle());
+        let messages = d.messages.clone();
+        drop(d);
+        assert!(crate::gpu::LEAKED.get());
+        assert!(messages.is_empty());
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn batches_require_their_owner_and_observed_completion() {
+        let mut a = Vulkan::new(0).unwrap();
+        let mut b = Vulkan::new(0).unwrap();
+        let mut batch = a.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            b.submit(&mut batch, 1),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        assert_eq!(b.readback(&mut batch), Err(Error::Invalid));
+        assert_eq!(a.readback(&mut batch), Err(Error::CompletionUnknown));
+        let before = a.retained_objects();
+        assert_eq!(b.retire(batch), Err(Error::Invalid));
+        assert_eq!(a.retained_objects(), before);
+        // A future completion proof must be observed, not inferred from a batch
+        // merely carrying Submitted. No work exists at this future timeline value.
+        let mut future = a.prepare(&Plan::test_transform()).unwrap();
+        future.phase = Phase::Submitted(1);
+        assert_eq!(a.readback(&mut future), Err(Error::CompletionUnknown));
+        let retained = a.retained_objects();
+        assert_eq!(a.retire(future), Err(Error::CompletionUnknown));
+        assert_eq!(a.retained_objects(), retained);
+        let mut valid = b.prepare(&Plan::test_transform()).unwrap();
+        assert!(matches!(
+            b.submit(&mut valid, 0),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        assert!(b.submit(&mut valid, 1).is_ok());
+        assert!(matches!(
+            b.submit(&mut valid, 2),
+            Err(SubmitError::Rejected(Error::Invalid))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while b.completed().unwrap() < 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let data = b.readback(&mut valid).unwrap();
+        let expected: Vec<_> = (0..16u32)
+            .flat_map(|i| (i ^ 0xa5a5a5a5).to_le_bytes())
+            .collect();
+        assert_eq!(data, vec![expected]);
+        b.retire(valid).unwrap();
+        assert_eq!(b.retained_objects(), 0);
+        a.finish().unwrap();
+        b.finish().unwrap();
+    }
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn invalidate_failure_after_gpu_completion_closes_memory_and_retires() {
@@ -729,7 +976,7 @@ mod tests {
         let r = ByteRange::new(GuestVa(0), 64).unwrap();
         let mapping = m.map(r, b, 0, Protection::ReadWrite).unwrap();
         let mut core = Core::new(Vulkan::new(0).unwrap(), m.clone(), 2, 4096).unwrap();
-        FAULT.set(None);
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         core.submit(
             &[Binding {
                 mapping,
@@ -752,28 +999,12 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        FAULT.set(None);
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         assert_eq!(m.pending_operations(), Ok(0));
         assert!(matches!(
             m.try_lease_read(mapping),
             Err(nw_memory::Error::Shutdown)
         ));
-    }
-    /// A plan with zeroed output groups of these sizes, using real hazards.
-    fn plan(groups: &[usize], slices: Vec<Slice>, operations: Vec<Operation>) -> Plan {
-        let barriers = crate::schedule::dependencies(&slices, &operations, groups.len()).unwrap();
-        let mut outputs = vec![false; groups.len()];
-        for s in &slices {
-            outputs[s.group] |= s.write;
-        }
-        Plan {
-            table: None,
-            inputs: groups.iter().map(|&n| vec![0; n]).collect(),
-            outputs,
-            slices,
-            operations,
-            barriers,
-        }
     }
     fn slice(group: usize, len: usize) -> Slice {
         Slice {
@@ -785,7 +1016,7 @@ mod tests {
     }
     /// One in-place transform of a 64-byte output group.
     fn transform_plan() -> Plan {
-        plan(
+        Plan::test_operations(
             &[64],
             vec![slice(0, 64)],
             vec![Operation::Transform { words: 0 }],
@@ -805,7 +1036,7 @@ mod tests {
                 };
                 count
             ]);
-            let p = plan(
+            let p = Plan::test_operations(
                 &[64, 16384],
                 vec![slice(0, 64), slice(0, 24), slice(1, 16384)],
                 operations,
@@ -816,11 +1047,11 @@ mod tests {
             objects
         };
         let one = retained(&mut driver, 1);
-        let two = retained(&mut driver, 2);
-        // A transform adds a command buffer and a descriptor pool; a draw adds a
-        // command buffer and an image with its memory and view. No layouts,
-        // shaders or pipelines.
-        assert_eq!(two - one, 2 + 4);
+        // Each transform adds a command buffer and descriptor pool; each draw
+        // adds a command buffer, image, memory and view. Pipelines stay fixed.
+        for count in [8, 64] {
+            assert_eq!(retained(&mut driver, count) - one, (count - 1) * 6);
+        }
         driver.finish().unwrap();
         assert!(driver.messages().is_empty(), "{:?}", driver.messages());
     }
@@ -838,7 +1069,11 @@ mod tests {
                 target: 0,
             }];
             let batch = driver
-                .prepare(&plan(&[64, 64], vec![slice(0, 64), input], operations))
+                .prepare(&Plan::test_operations(
+                    &[64, 64],
+                    vec![slice(0, 64), input],
+                    operations,
+                ))
                 .unwrap();
             let objects = driver.retained_objects();
             (batch, objects)
@@ -870,15 +1105,10 @@ mod tests {
         // The work is submitted, but its outcome is reported as unknown.
         FAULT.set(Some(Fault::Nth { at: 1, count: 0 }));
         let result = driver.submit(&mut batch, 1);
-        FAULT.set(None);
+        FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         assert!(matches!(result, Err(SubmitError::Unknown(_))));
-        // The timeline still reports the last accepted value, zero, at once,
-        // and later even the uncertain value. Neither proves idleness.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while driver.completed().unwrap() < 1 {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        // A real submission occurred, but no counter sample may clear quarantine.
+        assert_eq!(driver.completed(), Err(Error::CompletionUnknown));
         assert_eq!(driver.finish(), Err(Error::CompletionUnknown));
         assert!(driver.retained_objects() > 0);
         assert!(driver.messages().is_empty(), "{:?}", driver.messages());
@@ -894,7 +1124,9 @@ mod tests {
         let start = driver.gpu.checkpoint();
         driver.gpu.begin().unwrap();
         assert_eq!(
-            driver.gpu.seal(start, batch.id),
+            // SAFETY: exact checkpoint before isolated recording, no submission;
+            // duplicate id is explicitly supported and leaves ownership unchanged.
+            unsafe { driver.gpu.seal(start, batch.id) },
             Err(crate::Error::DuplicateBatch)
         );
         // The new command buffer stays with the device; the batch is unchanged.
@@ -911,20 +1143,17 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn every_prepare_failure_destroys_partial_resources_before_success() {
-        let plan = transform_plan();
+        let plan = Plan::test_transform();
         let mut driver = Vulkan::new(0).unwrap();
         FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let batch = driver.prepare(&plan).unwrap();
-        let Some(Fault::Nth { count, .. }) = FAULT.get() else {
-            unreachable!()
-        };
-        FAULT.set(None);
+        let count = fault_count();
         driver.retire(batch).unwrap();
         assert!(count >= 6);
         for at in 1..=count {
             FAULT.set(Some(Fault::Nth { at, count: 0 }));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
-            FAULT.set(None);
+            FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
             assert_eq!(driver.retained_objects(), 0, "checkpoint {at}");
             assert!(driver.messages().is_empty(), "{:?}", driver.messages());
         }
@@ -935,51 +1164,17 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and synchronization validation"]
     fn first_access_prepare_failures_retire_atlas_table_and_allocations() {
-        use crate::schedule::Slice;
-        let plan = Plan {
-            table: Some(crate::residency::AddressTable {
-                words: vec![0, 0, 64, 0, 0, 1],
-                arena_bytes: 64,
-            }),
-            inputs: vec![vec![0; 64]],
-            outputs: vec![true],
-            slices: vec![
-                Slice {
-                    group: 0,
-                    offset: 0,
-                    len: 64,
-                    write: false,
-                },
-                Slice {
-                    group: 0,
-                    offset: 48,
-                    len: 8,
-                    write: true,
-                },
-            ],
-            operations: vec![Operation::Walk {
-                root: 0,
-                selector: 0,
-                max_steps: 1,
-                output: 1,
-            }],
-            barriers: vec![vec![]],
-        };
+        let plan = Plan::test_walk();
         let mut driver = Vulkan::new(0).unwrap();
         FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
         let batch = driver.prepare(&plan).unwrap();
-        let Some(Fault::Nth { count, .. }) = FAULT.get() else {
-            unreachable!()
-        };
-        FAULT.set(None);
+        let count = fault_count();
         driver.retire(batch).unwrap();
-        // Pipelines are created with the device, so preparation only adds
-        // buffers, memory, descriptor pools and command buffers.
-        assert!(count >= 11);
+        assert_eq!(count, 11);
         for at in 1..=count {
             FAULT.set(Some(Fault::Nth { at, count: 0 }));
             assert!(driver.prepare(&plan).is_err(), "checkpoint {at}");
-            FAULT.set(None);
+            FAULT.set(Some(Fault::Nth { at: 0, count: 0 }));
             assert_eq!(driver.retained_objects(), 0);
             assert_eq!(driver.allocation_usage().allocated_bytes, 0);
             assert_eq!(driver.allocation_usage().allocations, 0);

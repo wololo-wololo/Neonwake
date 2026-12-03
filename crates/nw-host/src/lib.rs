@@ -12,9 +12,12 @@ pub mod exec;
 pub mod fault;
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;
+pub mod native;
 mod platform;
 #[cfg(test)]
 mod tests;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod worker;
 
 fn failure(point: &str) -> io::Result<()> {
     #[cfg(feature = "fault-injection")]
@@ -54,6 +57,19 @@ pub fn page_rounded(bytes: usize) -> usize {
     bytes.next_multiple_of(page_size())
 }
 
+/// Rounded host window for a future shared view. No mapping or allocation.
+/// Includes the prefix required by the platform's mapping-offset granularity.
+pub fn view_cost(offset: usize, len: usize) -> io::Result<usize> {
+    if len == 0
+        || offset
+            .checked_add(len)
+            .is_none_or(|end| end > isize::MAX as usize)
+    {
+        return Err(invalid());
+    }
+    Ok(page_rounded(offset % platform::granularity() + len))
+}
+
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }
@@ -67,7 +83,19 @@ struct Inner {
     handle: platform::Handle,
     closed: bool,
     lock: RwLock<()>,
+    native: std::sync::atomic::AtomicBool,
     size: usize,
+}
+
+impl Inner {
+    // Called while holding lock: native gate acquisition uses its write side.
+    fn check_native(&self) -> io::Result<()> {
+        if self.native.load(std::sync::atomic::Ordering::Acquire) {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 // SAFETY: the handle is owned and immutable until final drop. Aliases share
@@ -111,6 +139,7 @@ impl Backing {
             handle,
             closed: false,
             lock: RwLock::new(()),
+            native: std::sync::atomic::AtomicBool::new(false),
             size,
         })))
     }
@@ -146,6 +175,18 @@ impl Backing {
             view.protect(protection)?;
         }
         Ok(view)
+    }
+    /// Maps `len` bytes from `offset` for a device to import by address
+    /// (`VK_EXT_external_memory_host`). The window is a separate mapping, so
+    /// no alias's unmap or protection change can invalidate it, and safe code
+    /// can neither change its protection nor write through it.
+    ///
+    /// The OS mapping is readable and writable: a driver may pin the pages for
+    /// writing, and one measured driver rejects importing read-only pages (see
+    /// `docs/HOST_MEMORY_IMPORT.md`). O(1) plus the OS mapping.
+    pub fn host_window(&self, offset: usize, len: usize) -> io::Result<HostWindow> {
+        failure("host_window")?;
+        Ok(HostWindow(self.view(offset, len, Protection::ReadWrite)?))
     }
     /// Consumes this owner. Other clones/views must be released first.
     /// A failed OS close is reported and never retried (Linux fd reuse/EINTR).
@@ -223,6 +264,7 @@ impl View {
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
         self.check(offset, out.len(), false)?;
         let _guard = self.owner.lock.read().map_err(|_| poisoned())?;
+        self.owner.check_native()?;
         // SAFETY: `check` proved that `offset` and the range are within `len`.
         let source = unsafe { self.at(offset) };
         // SAFETY: the source is live, in bounds and readable, as `check` proved.
@@ -238,6 +280,7 @@ impl View {
     pub fn write(&self, offset: usize, input: &[u8]) -> io::Result<()> {
         self.check(offset, input.len(), true)?;
         let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
+        self.owner.check_native()?;
         // SAFETY: `check` proved that `offset` and the range are within `len`.
         let target = unsafe { self.at(offset) };
         // SAFETY: as in `read`. `check` also proved that the target is writable,
@@ -251,6 +294,7 @@ impl View {
     /// allows no access until a later change succeeds.
     pub fn protect(&mut self, protection: Protection) -> io::Result<()> {
         let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
+        self.owner.check_native()?;
         failure("protect")?;
         self.protection = Protection::None;
         failure("protect_call")?;
@@ -303,9 +347,40 @@ impl View {
     /// later execution is forbidden, even if the pointer value is returned.
     pub unsafe fn with_pointer<R>(&self, f: impl FnOnce(*mut u8, usize) -> R) -> io::Result<R> {
         let _guard = self.owner.lock.write().map_err(|_| poisoned())?;
+        self.owner.check_native()?;
         // SAFETY: 0 is at most `len`.
         let start = unsafe { self.at(0) };
         Ok(f(start, self.len))
+    }
+}
+
+/// A mapping of a backing range whose address a device imports.
+///
+/// This type never dereferences [`Self::address`] and offers no write. Its
+/// holder must keep it alive until no imported device memory uses the address
+/// any more, and must exclude writes through every alias while the device
+/// reads. Dropping it unmaps it.
+pub struct HostWindow(View);
+
+impl HostWindow {
+    /// The first byte of the window, readable for [`Self::len`] bytes while
+    /// `self` lives. On Windows it is a multiple of the 64 KiB allocation
+    /// granularity plus the offset's remainder modulo it; on Linux, of the page.
+    pub fn address(&self) -> NonNull<u8> {
+        // SAFETY: `at` needs an offset of at most `len`, and 0 is. Its result
+        // points into the view's live mapping, which is never null.
+        unsafe { NonNull::new_unchecked(self.0.at(0)) }
+    }
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+    /// Never true: views are not empty.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    /// Unmaps the window and reports any OS failure. It is leaked on failure.
+    pub fn close(self) -> io::Result<()> {
+        self.0.close()
     }
 }
 

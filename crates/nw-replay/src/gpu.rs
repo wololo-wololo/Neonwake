@@ -163,6 +163,48 @@ fn packet(
         _ => Err(Reason::UnsupportedPacket.into()),
     }
 }
+#[cfg(test)]
+thread_local! { static OVERLAP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Whether any nonempty `(backing, start, end)` interval of `reads` shares a
+/// byte with one of `writes` on the same backing. Sorts the S + T intervals by backing
+/// and start, then sweeps once, keeping the furthest end of each side seen so
+/// far on the current backing: a later interval overlaps an earlier one of
+/// the other side exactly when it starts before that end. O((S + T)
+/// log(S + T)) time and O(S + T) memory, instead of S x T pair checks.
+fn reads_overlap_writes(
+    reads: &[(nw_memory::BackingId, u64, u64)],
+    writes: &[(nw_memory::BackingId, u64, u64)],
+) -> bool {
+    let mut all: Vec<_> = reads
+        .iter()
+        .map(|&(id, start, end)| (id, start, end, false))
+        .chain(
+            writes
+                .iter()
+                .map(|&(id, start, end)| (id, start, end, true)),
+        )
+        .collect();
+    all.sort_unstable_by_key(|&(id, start, _, _)| (id, start));
+    let mut current = None;
+    // The furthest end of the reads and of the writes on `current`.
+    let mut ends = [0u64; 2];
+    for (id, start, end, write) in all {
+        #[cfg(test)]
+        OVERLAP_COMPARISONS.set(OVERLAP_COMPARISONS.get() + 1);
+        if current != Some(id) {
+            current = Some(id);
+            ends = [0; 2];
+        }
+        if start < ends[usize::from(!write)] {
+            return true;
+        }
+        let side = &mut ends[usize::from(write)];
+        *side = (*side).max(end);
+    }
+    false
+}
+
 fn transfer(
     fixture: &Fixture,
     c: &Canonical,
@@ -173,6 +215,30 @@ fn transfer(
 ) -> Result<(Vec<Binding>, Vec<Operation>), Diagnostic> {
     let sources = c.parts(fixture, source, len, false)?;
     let targets = c.parts(fixture, target, len, true)?;
+    // Validate the whole canonical transfer before chunk lowering. A write in
+    // one chunk must not clobber a later source chunk through another alias.
+    // This bounded backend rejects overlapping copies instead of claiming the
+    // CPU oracle's snapshot semantics without a real scratch representation.
+    if sources.len() + targets.len() > nw_vulkan::schedule::MAX_BINDINGS {
+        return Err(Reason::LimitExceeded.into());
+    }
+    let intervals = |bindings: &[Binding]| -> Result<Vec<_>, Diagnostic> {
+        bindings
+            .iter()
+            .map(|b| {
+                let lease = c.memory.try_lease_read(b.mapping).map_err(failure)?;
+                let (id, _) = lease.backing_version().map_err(failure)?;
+                let start = lease.backing_offset() as u64
+                    + (b.range.start().0 - b.mapping.range().start().0);
+                Ok((id, start, start + b.range.len()))
+            })
+            .collect()
+    };
+    let input = intervals(&sources)?;
+    let output = intervals(&targets)?;
+    if reads_overlap_writes(&input, &output) {
+        return Err(Reason::UnsupportedCapability.into());
+    }
     let (mut si, mut ti, mut so, mut to) = (0, 0, 0, 0);
     let mut bindings = Vec::new();
     let mut ops = Vec::new();
@@ -237,15 +303,6 @@ fn wait(s: &mut Scheduler, token: nw_vulkan::schedule::Token) -> Result<(), Erro
     }
 }
 
-/// The backings whose version differs, with their new version, in backing
-/// order. O(k) for k backings.
-fn changed(before: &[u64], after: &[u64]) -> Vec<(usize, u64)> {
-    (0..after.len())
-        .filter(|&i| before.get(i) != Some(&after[i]))
-        .map(|i| (i, after[i]))
-        .collect()
-}
-
 fn steps(
     fixture: &Fixture,
     c: &Canonical,
@@ -268,13 +325,13 @@ fn steps(
                 work,
             } => {
                 let id = report.submissions.len();
+                let before = c.versions()?;
                 report.submissions.push(Submission {
                     queue: *queue,
                     required: *work,
                     executed: 0,
                     generations: Vec::new(),
                 });
-                let before = c.versions().ok();
                 let run = (|| {
                     if *queue != 0 {
                         return Err(Reason::UnsupportedCapability.into());
@@ -314,11 +371,12 @@ fn steps(
                 // A failed GPU publication can leave versions inaccessible;
                 // preserve that absence rather than reading a stale mirror.
                 if let Ok(versions) = c.versions() {
-                    // As in CPU replay: each backing this submission
-                    // published to, with its generation after it.
-                    if let Some(before) = before {
-                        report.submissions[id].generations = changed(&before, &versions);
-                    }
+                    report.submissions[id].generations = versions
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, v)| before[*i] != **v)
+                        .map(|(i, v)| (i, *v))
+                        .collect();
                     report.gpu.as_mut().unwrap().generations.push(versions);
                 }
                 report.gpu.as_mut().unwrap().stats = s.stats();
@@ -437,6 +495,128 @@ pub fn replay_gpu(fixture: Fixture, device: usize) -> Report {
 mod tests {
     use super::*;
     const FIXTURE: &[u8] = include_bytes!("../../../fixtures/synthetic/compute-alias.nwfix");
+    const CROSS_CHUNK: [&[u8]; 2] = [
+        include_bytes!("../../../fixtures/synthetic/cross-chunk-copy.nwfix"),
+        include_bytes!("../../../fixtures/synthetic/cross-chunk-dispatch.nwfix"),
+    ];
+    #[test]
+    fn transfer_overlap_work_is_capped_before_comparisons_and_handles_high_addresses() {
+        for n in [1, 8, 32, 33] {
+            let mut text = String::from(
+                "neonwake-fixture 1 synthetic\nrequires synthetic\nbacking size=512 fill=0\n",
+            );
+            for i in 0..n {
+                text.push_str(&format!("map va={} size=4 backing=0 offset={} access=r\nmap va={} size=4 backing=0 offset={} access=rw\n",0x10000+i*4,i*4,0x20000+i*4,256+i*4));
+            }
+            text.push_str("payload kind=synthetic-commands hex=0206574e0000010000000000000002000000000001000000\nsubmit queue=0 payload=0 work=1\nexpect backing=0 offset=0 hex=00000000\nend\n");
+            let f = Fixture::parse(text.as_bytes()).unwrap();
+            let c = Canonical::new(&f).unwrap();
+            OVERLAP_COMPARISONS.set(0);
+            let result = transfer(&f, &c, 0x10000, 0x20000, n * 4, &[]);
+            if n <= 32 {
+                assert!(result.is_ok());
+                // One sweep step per interval, not one check per pair.
+                assert_eq!(OVERLAP_COMPARISONS.get(), 2 * n);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Diagnostic {
+                        reason: Reason::LimitExceeded,
+                        ..
+                    })
+                ));
+                assert_eq!(OVERLAP_COMPARISONS.get(), 0);
+            }
+        }
+        let text = "neonwake-fixture 1 synthetic\nrequires synthetic\nbacking size=256 fill=0\nmap va=0xffffffffffffffe0 size=16 backing=0 offset=128 access=r\nmap va=0x20000 size=16 backing=0 offset=192 access=rw\npayload kind=synthetic-commands hex=0206574ee0ffffffffffffff000002000000000004000000\nsubmit queue=0 payload=0 work=1\nexpect backing=0 offset=192 hex=00000000\nend\n";
+        let f = Fixture::parse(text.as_bytes()).unwrap();
+        let c = Canonical::new(&f).unwrap();
+        assert!(transfer(&f, &c, u64::MAX - 31, 0x20000, 16, &[]).is_ok());
+    }
+
+    #[test]
+    fn overlap_sweep_matches_pairwise_check() {
+        // The pairwise check the sweep replaced, as the oracle.
+        type Interval = (nw_memory::BackingId, u64, u64);
+        fn pairwise(reads: &[Interval], writes: &[Interval]) -> bool {
+            reads.iter().any(|&(id, start, end)| {
+                writes
+                    .iter()
+                    .any(|&(other, lo, hi)| id == other && start < hi && lo < end)
+            })
+        }
+        let memory = nw_memory::Memory::with_backend(1 << 20, nw_memory::Backend::Model);
+        let ids = [memory.allocate(64).unwrap(), memory.allocate(64).unwrap()];
+        // Deterministic xorshift: small coordinates make ties, touching ends,
+        // containment and equal intervals common.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut hits, mut misses) = (0, 0);
+        for round in 0..20_000 {
+            let high = round % 5 == 0;
+            let base = if high { u64::MAX - 40 } else { 0 };
+            let counts = [next(6), next(6)];
+            let [reads, writes] = counts.map(|count| {
+                (0..count)
+                    .map(|_| {
+                        let id = ids[next(2) as usize];
+                        let start = base + next(24);
+                        (id, start, start + 1 + next(8))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let expected = pairwise(&reads, &writes);
+            assert_eq!(
+                reads_overlap_writes(&reads, &writes),
+                expected,
+                "{reads:?} {writes:?}"
+            );
+            if expected { hits += 1 } else { misses += 1 }
+        }
+        assert!(hits > 1000 && misses > 1000, "{hits} {misses}");
+    }
+
+    #[test]
+    fn canonical_transfer_overlap_rejects_before_chunk_lowering() {
+        for data in CROSS_CHUNK {
+            let f = Fixture::parse(data).unwrap();
+            assert_eq!(
+                crate::replay(Fixture::parse(data).unwrap(), None).verdict,
+                Verdict::Pass
+            );
+            let c = Canonical::new(&f).unwrap();
+            let result = transfer(&f, &c, 0x10000, 0x20000, 8, &[]);
+            assert!(matches!(
+                result,
+                Err(Diagnostic {
+                    reason: Reason::UnsupportedCapability,
+                    ..
+                })
+            ));
+            assert_eq!(c.memory.pending_operations(), Ok(0));
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan and synchronization validation"]
+    fn gpu_cross_chunk_overlap_never_submits_or_publishes() {
+        for data in CROSS_CHUNK {
+            let report = replay_gpu(Fixture::parse(data).unwrap(), 0);
+            assert_eq!(report.verdict, Verdict::Fail, "{}", report.to_json());
+            assert_eq!(report.submissions[0].executed, 0);
+            assert!(report.submissions[0].generations.is_empty());
+            assert!(report.outputs.is_empty());
+            let stats = report.gpu.unwrap().stats;
+            assert_eq!(
+                (stats.submitted, stats.gpu_complete, stats.published),
+                (0, 0, 0)
+            );
+        }
+    }
     #[test]
     fn canonical_fixture_initialization_preserves_guest_permissions_and_aliases() {
         let f = Fixture::parse(FIXTURE).unwrap();
@@ -458,6 +638,8 @@ mod tests {
         for (a, b) in cpu.outputs.iter().zip(&gpu.outputs) {
             assert_eq!(a.actual, b.actual);
         }
+        assert_eq!(gpu.submissions[0].generations, vec![(1, 3)]);
+        assert_eq!(gpu.submissions[1].generations, vec![(1, 5)]);
         let evidence = gpu.gpu.as_ref().unwrap();
         assert_eq!(
             (
@@ -468,11 +650,8 @@ mod tests {
             (4, 4, 4)
         );
         assert_eq!(evidence.generations, vec![vec![2, 3], vec![3, 5]]);
-        // Per submission, the backings it published to, as in CPU replay. The
-        // host write before each submission is not part of it. Generation
-        // numbers are canonical versions, which CPU replay counts separately.
-        let changed: Vec<_> = gpu.submissions.iter().map(|s| &s.generations).collect();
-        assert_eq!(changed, [&vec![(1, 3)], &vec![(1, 5)]]);
+        // Both replays must attribute publication to the same backings; their
+        // canonical version numbers are counted independently.
         let backings = |r: &crate::Report| -> Vec<Vec<usize>> {
             r.submissions
                 .iter()
@@ -487,6 +666,7 @@ mod tests {
         assert_eq!(partial.verdict, Verdict::Fail, "{}", partial.to_json());
         assert_eq!(partial.submissions.len(), 1);
         assert_eq!(partial.submissions[0].executed, 2);
+        assert_eq!(partial.submissions[0].generations, vec![(1, 3)]);
         assert!(partial.outputs.is_empty());
         assert_eq!(partial.gpu.as_ref().unwrap().stats.published, 2);
         assert_eq!(partial.gpu.as_ref().unwrap().generations, vec![vec![2, 3]]);

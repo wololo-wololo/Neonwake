@@ -51,10 +51,31 @@ pub enum InputValue {
 /// Initial EXEC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialExec {
-    /// Every invocation that runs is active (compute, vertex).
+    /// Every invocation that runs is active (vertex; compute when every wave
+    /// of the workgroup is full, so EXEC starts as the constant `true` the
+    /// optimizer can fold).
     All,
     /// Active where the system value is zero (pixel helper invocations).
     NotSystem(SystemValue),
+    /// Compute with a partial wave: active where the lane holds a thread
+    /// ([`SystemValue::LanePresent`]). Every lane of a compute wave exists,
+    /// so the absent lanes start inactive, as on the hardware. The function
+    /// records it ([`crate::ssa::Function::partial_waves`]); the emitter
+    /// refuses a workgroup with a partial wave without it.
+    Present,
+}
+
+impl InitialExec {
+    /// The initial EXEC of a compute workgroup of `threads` threads in waves
+    /// of `wave_size` lanes: [`Self::All`] when every wave is full,
+    /// [`Self::Present`] otherwise.
+    pub const fn compute(wave_size: u32, threads: u32) -> Self {
+        if wave_size != 0 && threads.is_multiple_of(wave_size) {
+            Self::All
+        } else {
+            Self::Present
+        }
+    }
 }
 
 /// The float controls of SPI_SHADER_PGM_RSRC1 / COMPUTE_PGM_RSRC1.
@@ -83,6 +104,18 @@ impl Default for FloatMode {
             dx10_clamp: true,
             ieee: false,
             fp16_overflow: false,
+        }
+    }
+}
+
+impl From<nw_gpu::ngg::FloatControls> for FloatMode {
+    /// The float controls an NGG stage's `SPI_SHADER_PGM_RSRC1_GS` holds.
+    fn from(float: nw_gpu::ngg::FloatControls) -> Self {
+        FloatMode {
+            mode: float.mode,
+            dx10_clamp: float.dx10_clamp,
+            ieee: float.ieee,
+            fp16_overflow: float.fp16_overflow,
         }
     }
 }
@@ -128,6 +161,16 @@ impl FloatMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslateOptions {
     pub wave_size: u32,
+    /// The stage's `SHARED_VGPR_CNT` (`COMPUTE_PGM_RSRC3` or
+    /// `SPI_SHADER_PGM_RSRC2_*`, see `nw_gpu::waves`): blocks of 8 VGPRs the
+    /// lanes of a wave share, or `None` when the register state is unknown
+    /// (`nw_gpu::decode::Op::Dispatch::shared_vgprs` is `None` when the
+    /// submission never wrote it). No lowering models shared VGPRs, so
+    /// translation refuses any nonzero count, and refuses `None` rather than
+    /// assume 0. The constructors set `Some(0)`: they describe authored
+    /// programs, which declare none. A caller translating guest work must set
+    /// this from the guest's register state.
+    pub shared_vgpr_blocks: Option<u8>,
     pub stage: Stage,
     /// Initial SGPR values.
     pub sgprs: Vec<(u8, InputValue)>,
@@ -201,13 +244,15 @@ pub mod rewrites {
     /// otherwise, as the lazy arm of a select
     /// ([`crate::ssa::Function::lazy_selects`]).
     pub const HALF_FMA_FAST: u32 = 1 << 4;
-    /// Not an optimisation: s_cbranch_execz/execnz look only at the lanes
-    /// the host runs (present at entry). The guest may enable every lane
-    /// of its wave (`s_mov_b64 exec, -1`); on the hardware those lanes
-    /// exist and clear their bits again, here a lane the host lacks (a
-    /// partial wave, wave64 on a 32-lane host) never does, and a waterfall
-    /// loop waiting for EXEC to empty would never end. The EXEC words keep
-    /// the guest's bits (the hardware reads them back as written).
+    /// Not an optimisation: in graphics stages, s_cbranch_execz/execnz look
+    /// only at the lanes the host runs (present at entry). The guest may
+    /// enable every lane of its wave (`s_mov_b64 exec, -1`); on the hardware
+    /// those lanes exist and clear their bits again, here a lane the host
+    /// lacks (a partially filled wave) never does, and a waterfall loop
+    /// waiting for EXEC to empty would never end. The EXEC words keep the
+    /// guest's bits (the hardware reads them back as written). Compute
+    /// ([`InitialExec::Present`]) never needs it: every lane of its waves
+    /// exists, so EXEC tests read the real words.
     pub const PRESENT_EXEC: u32 = 1 << 5;
     /// The NaN an f32 add/sub/mul/fma returns is chosen among the sources
     /// off the result's dependency chain, and the result passes through one
@@ -314,6 +359,7 @@ impl TranslateOptions {
             .collect();
         TranslateOptions {
             wave_size,
+            shared_vgpr_blocks: Some(0),
             stage: Stage::Compute,
             sgprs,
             vgprs,
@@ -330,17 +376,26 @@ impl TranslateOptions {
         }
     }
 
-    /// Generic options with only user data (no system values).
+    /// Generic options with only user data (no system values in registers).
+    /// A pixel wave starts with EXEC set for the lanes that are not helper
+    /// invocations (`InitialExec::NotSystem(HelperInvocation)`): helpers
+    /// join only when the guest enables them (`s_wqm`); every other stage
+    /// starts with every lane.
     pub fn with_user_data(wave_size: u32, stage: Stage, user_sgprs: u32) -> Self {
         let sgprs = (0..user_sgprs)
             .map(|i| (i as u8, InputValue::UserData(i)))
             .collect();
         TranslateOptions {
             wave_size,
+            shared_vgpr_blocks: Some(0),
             stage,
             sgprs,
             vgprs: Vec::new(),
-            initial_exec: InitialExec::All,
+            initial_exec: if stage == Stage::Pixel {
+                InitialExec::NotSystem(SystemValue::HelperInvocation)
+            } else {
+                InitialExec::All
+            },
             optimize: true,
             fold_code_address: true,
             float_mode: FloatMode::default(),
@@ -351,6 +406,140 @@ impl TranslateOptions {
             native_ftz: false,
             host_float: crate::opt::denorm::HostFloat::NONE,
         }
+    }
+
+    /// A passthrough NGG program (`PRIMGEN_PASSTHRU_EN = 1`) translated as a
+    /// host vertex shader: each vertex is one guest wave holding only that
+    /// vertex (`docs/WAVE_LOWERING.md`, Lane-wave). Launch state, following
+    /// the guest NGG contract of #88 (system SGPRs and launch VGPRs):
+    ///
+    /// - s2 (`gs_tg_info`) and s3 (`merged_wave_info`) describe a subgroup of
+    ///   one wave with one vertex and one primitive, a shape the hardware
+    ///   can form for any vertex ([`PASSTHROUGH_GS_TG_INFO`],
+    ///   [`PASSTHROUGH_MERGED_WAVE_INFO`]);
+    /// - user data from s8;
+    /// - v0 is [`SystemValue::NggPrimitive`], v5 the vertex index and, when
+    ///   `ES_VGPR_COMP_CNT` is 3, v8 the instance index;
+    /// - the other system registers (s0, s1, s4–s7, v1–v4, v6, v7 and v8
+    ///   below count 3) are [`SystemValue::Unprovided`]: the host has no
+    ///   value for them, so a module that still reads one is rejected.
+    ///
+    /// The draw must make the host vertex index equal the guest's v5. The
+    /// caller decides that the program is passthrough from the guest's
+    /// registers; the emitter then checks that the primitive export is the
+    /// unmodified v0 before it drops it.
+    ///
+    /// `None` when `user_sgprs` is above 63, the most `USER_SGPR` (with
+    /// `USER_SGPR_MSB`) encodes: user data then ends at s70, below VCC.
+    pub fn ngg_passthrough(launch: PassthroughLaunch) -> Option<Self> {
+        if launch.user_sgprs > MAX_USER_SGPRS {
+            return None;
+        }
+        let system = |s| InputValue::System(s);
+        let unprovided = |reg: u16| InputValue::System(SystemValue::Unprovided(reg));
+        let mut options = Self::with_user_data(launch.wave_size, Stage::Vertex, 0);
+        options.sgprs = vec![
+            (0, unprovided(0)),
+            (1, unprovided(1)),
+            (2, InputValue::Const(PASSTHROUGH_GS_TG_INFO)),
+            (3, InputValue::Const(PASSTHROUGH_MERGED_WAVE_INFO)),
+            (4, unprovided(4)),
+            (5, unprovided(5)),
+            (6, unprovided(6)),
+            (7, unprovided(7)),
+        ];
+        // At most 63 words (checked above), so s8 + i fits below VCC.
+        options
+            .sgprs
+            .extend((0..launch.user_sgprs).map(|i| (8 + i as u8, InputValue::UserData(i))));
+        let instance = if launch.es_vgpr_comp_cnt >= 3 {
+            system(SystemValue::InstanceIndex)
+        } else {
+            unprovided(256 + 8)
+        };
+        options.vgprs = vec![
+            (0, system(SystemValue::NggPrimitive)),
+            (1, unprovided(256 + 1)),
+            (2, unprovided(256 + 2)),
+            (3, unprovided(256 + 3)),
+            (4, unprovided(256 + 4)),
+            (5, system(SystemValue::VertexIndex)),
+            (6, unprovided(256 + 6)),
+            (7, unprovided(256 + 7)),
+            (8, instance),
+        ];
+        Some(options)
+    }
+}
+
+/// Launch facts of a passthrough NGG program, from the guest's
+/// `SPI_SHADER_PGM_RSRC1/2_GS` and `VGT_SHADER_STAGES_EN`
+/// ([`TranslateOptions::ngg_passthrough`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PassthroughLaunch {
+    /// 32 when `GS_W32_EN` is set, else 64.
+    pub wave_size: u32,
+    /// `USER_SGPR`: user data SGPRs, from s8. At most 63.
+    pub user_sgprs: u32,
+    /// `ES_VGPR_COMP_CNT`: 3 loads the instance index into v8.
+    pub es_vgpr_comp_cnt: u8,
+}
+
+/// The most user data SGPRs a passthrough launch has (`USER_SGPR` with
+/// `USER_SGPR_MSB`, 6 bits).
+pub const MAX_USER_SGPRS: u32 = 63;
+
+/// `gs_tg_info` (s2) of a passthrough NGG vertex run as a host vertex: one
+/// vertex (bits 20:12) and one primitive (bits 30:22), ordered wave 0.
+pub const PASSTHROUGH_GS_TG_INFO: u32 = 1 << 12 | 1 << 22;
+
+/// `merged_wave_info` (s3) of the same: one vertex (bits 7:0), one primitive
+/// (bits 15:8), wave 0 (bits 27:24) of one wave (bits 31:28).
+pub const PASSTHROUGH_MERGED_WAVE_INFO: u32 = 1 | 1 << 8 | 1 << 28;
+
+impl TranslateOptions {
+    /// First user-data SGPR of an NGG (merged ES/GS) program: s0-s7 are
+    /// system SGPRs (`docs/NGG_CONTRACT.md` §1).
+    pub const NGG_USER_SGPR: u8 = 8;
+    /// Number of user-data registers in the NGG launch.
+    const NGG_MAX_USER_SGPRS: u32 = 32;
+    /// Launch VGPRs of an NGG program: v0-v4 (GS part) and v5-v8 (ES part),
+    /// contract §2.
+    pub const NGG_LAUNCH_VGPRS: u8 = 9;
+
+    /// An NGG primitive shader of `module`'s stage, for the mesh lowering
+    /// (#88): a geometry translation in the stage's wave size and float
+    /// mode, with `module.user_sgprs` user-data SGPRs from s8, `gs_tg_info`
+    /// in s2, `merged_wave_info` in s3 and the launch VGPRs v0-v8
+    /// ([`SystemValue::GsTgInfo`], [`SystemValue::MergedWaveInfo`],
+    /// [`SystemValue::NggVgpr`]). EXEC starts as the lanes that hold one of
+    /// the subgroup's threads ([`InitialExec::Present`], #8's partial-wave
+    /// model). s0-s1 and s4-s7 are not modelled (contract §1: a driver
+    /// pointer, the tess and scratch offsets); like any register without an
+    /// input they read 0. `shared_vgpr_blocks` is `Some(0)`; a caller
+    /// translating guest work sets it from `SPI_SHADER_PGM_RSRC2_GS`.
+    /// A manually constructed module can exceed the 32 user SGPR limit.
+    /// Its options retain the out-of-range indices for translation to reject.
+    pub fn ngg(module: &nw_gpu::ngg::NggModule) -> Self {
+        let mut options = Self::with_user_data(module.wave.lanes(), Stage::Geometry, 0);
+        options.sgprs = (0..module.user_sgprs)
+            .map(|i| {
+                (
+                    Self::NGG_USER_SGPR.saturating_add(i),
+                    InputValue::UserData(i.into()),
+                )
+            })
+            .chain([
+                (2, InputValue::System(SystemValue::GsTgInfo)),
+                (3, InputValue::System(SystemValue::MergedWaveInfo)),
+            ])
+            .collect();
+        options.vgprs = (0..Self::NGG_LAUNCH_VGPRS)
+            .map(|k| (u16::from(k), InputValue::System(SystemValue::NggVgpr(k))))
+            .collect();
+        options.initial_exec = InitialExec::Present;
+        options.float_mode = FloatMode::from(module.float);
+        options
     }
 }
 
@@ -680,7 +869,48 @@ pub fn translate_structured(
             reason: format!("wave size {}", options.wave_size),
         });
     }
+    if options.stage == Stage::Geometry
+        && options.sgprs.iter().any(|&(_, source)| {
+            matches!(source, InputValue::UserData(index) if index >= TranslateOptions::NGG_MAX_USER_SGPRS)
+        })
+    {
+        return Err(TranslateError::Invalid {
+            pc: 0,
+            reason: "NGG launch exceeds 32 user SGPRs".into(),
+        });
+    }
+    // Wave32 may not declare shared VGPRs (LLVM AMDGPUUsage,
+    // COMPUTE_PGM_RSRC3), and no lowering models them in wave64
+    // (docs/WAVE_LOWERING.md). An unknown count is not taken as 0.
+    let shared = match options.shared_vgpr_blocks {
+        Some(0) => None,
+        Some(blocks) => Some(format!(
+            "{blocks} wave-shared VGPR blocks in wave{}",
+            options.wave_size
+        )),
+        None => Some("unknown wave-shared VGPR count".into()),
+    };
+    if let Some(reason) = shared {
+        return Err(TranslateError::Unsupported {
+            pc: 0,
+            opcode: "SHARED_VGPR_CNT".into(),
+            reason,
+        });
+    }
+    // Only compute waves and NGG subgroups lowered to mesh workgroups have
+    // absent lanes (docs/WAVE_LOWERING.md, docs/SHADER_COMPILER.md).
+    let partial_waves = options.initial_exec == InitialExec::Present;
+    if partial_waves && !matches!(options.stage, Stage::Compute | Stage::Geometry) {
+        return Err(TranslateError::Unsupported {
+            pc: 0,
+            opcode: "initial EXEC".into(),
+            reason: format!("absent lanes in a {:?} program", options.stage),
+        });
+    }
     let mut func = Function::new(options.wave_size, options.stage, program.address);
+    func.partial_waves = partial_waves;
+    func.live_pixel_exec =
+        options.initial_exec == InitialExec::NotSystem(SystemValue::HelperInvocation);
     let entry = func.new_block();
     func.entry = entry;
     func.order.push(entry);
@@ -804,13 +1034,15 @@ impl<'a> Translator<'a> {
             let v = self.input_value(input);
             self.b().set_reg(Reg::Vgpr(reg), v);
         }
+        let zero_test = |t: &mut Self, sv, predicate| {
+            let s = t.b().emit(Op::SystemValue(sv), Type::U32, vec![]);
+            let zero = t.b().u32(0);
+            t.b().icmp(predicate, s, zero)
+        };
         let exec = match opts.initial_exec {
             InitialExec::All => self.b().bool(true),
-            InitialExec::NotSystem(sv) => {
-                let s = self.b().emit(Op::SystemValue(sv), Type::U32, vec![]);
-                let zero = self.b().u32(0);
-                self.b().icmp(ICmp::Eq, s, zero)
-            }
+            InitialExec::NotSystem(sv) => zero_test(self, sv, ICmp::Eq),
+            InitialExec::Present => zero_test(self, SystemValue::LanePresent, ICmp::Ne),
         };
         self.b().set_reg(Reg::SgprBit(Reg::EXEC), exec);
         let (lo, hi) = self.b().ballot(exec);
@@ -818,13 +1050,16 @@ impl<'a> Translator<'a> {
         self.b().set_reg(Reg::Sgpr(Reg::EXEC), lo);
         self.b().set_reg(Reg::Sgpr(Reg::EXEC + 1), hi);
         if opts.rewrites & rewrites::PRESENT_EXEC != 0 {
-            self.present = Some(match opts.initial_exec {
-                InitialExec::All => (lo, hi),
+            self.present = match opts.initial_exec {
+                InitialExec::All => Some((lo, hi)),
                 InitialExec::NotSystem(_) => {
                     let all = self.b().bool(true);
-                    self.b().ballot(all)
+                    Some(self.b().ballot(all))
                 }
-            });
+                // Every lane of a compute wave exists: EXEC tests read the
+                // real words.
+                InitialExec::Present => None,
+            };
         }
     }
 
@@ -1258,4 +1493,84 @@ pub fn opcode_set(program: &Program) -> BTreeSet<String> {
         .iter()
         .map(|i| format!("{:?}/{}", i.encoding, i.opcode.name()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::MeshLowering;
+    use crate::module_cache::{Error as CacheError, Lowering, ModuleCache};
+    use crate::testing::{asm::S_ENDPGM, ngg};
+    use crate::wave::WaveLowering;
+    use nw_gpu::ngg::{OutputPrimitive, Passthrough, ProvokingVertex};
+    use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+
+    #[test]
+    fn oversized_ngg_user_counts_fail_closed() {
+        let mut module = ngg::module(
+            OutputPrimitive::TriStrip,
+            ProvokingVertex::First,
+            Passthrough::Off,
+        );
+        let code = S_ENDPGM.to_le_bytes();
+        let program = crate::decode_blob(&code, ngg::CODE_ADDRESS).unwrap();
+        let memory = Memory::new(4096);
+        let backing = memory.allocate(4096).unwrap();
+        let base = GuestVa(ngg::CODE_ADDRESS);
+        let whole = ByteRange::new(base, 4096).unwrap();
+        let mapping = memory
+            .map(whole, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory.write_exact(base, &code).unwrap();
+        let range = ByteRange::new(base, code.len() as u64).unwrap();
+        let mut cache = ModuleCache::new();
+
+        for count in [0, 32, 33, u8::MAX] {
+            module.user_sgprs = count;
+            let mut options = TranslateOptions::ngg(&module);
+            options.strict_mode_writes = true;
+            let direct = compile(&program, &options, None);
+            if count <= 32 {
+                assert!(direct.is_ok(), "{count}: {direct:?}");
+                continue;
+            }
+            let error = TranslateError::Invalid {
+                pc: 0,
+                reason: "NGG launch exceeds 32 user SGPRs".into(),
+            };
+            assert_eq!(direct.unwrap_err(), error);
+            let expected = if count == u8::MAX {
+                crate::memory::Error::InvalidOptions
+            } else {
+                crate::memory::Error::Translate(error)
+            };
+            assert_eq!(
+                cache
+                    .module(
+                        &memory,
+                        mapping,
+                        range,
+                        &options,
+                        Lowering::Mesh {
+                            ngg: module,
+                            mesh: MeshLowering {
+                                wave: WaveLowering::Native { subgroup: 64 },
+                                waves: 1,
+                            },
+                        },
+                    )
+                    .unwrap_err(),
+                CacheError::Memory(expected),
+            );
+            assert!(cache.is_empty());
+        }
+
+        let passthrough = TranslateOptions::ngg_passthrough(PassthroughLaunch {
+            wave_size: 64,
+            user_sgprs: 63,
+            es_vgpr_comp_cnt: 3,
+        })
+        .unwrap();
+        assert!(compile(&program, &passthrough, None).is_ok());
+    }
 }

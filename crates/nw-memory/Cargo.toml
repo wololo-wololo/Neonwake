@@ -9,5 +9,9 @@ publish = false
 [dependencies]
 nw-host = { path = "../nw-host" }
 
+[features]
+# Explicit authored failure harness only; never enabled by runtime dependencies.
+fault-injection = ["nw-host/fault-injection"]
+
 [lints]
 workspace = true

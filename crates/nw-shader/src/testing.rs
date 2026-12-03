@@ -398,8 +398,12 @@ pub fn raw_buffer_descriptor(base: u64, bytes: u32) -> [u32; 4] {
 pub struct ComputeRun {
     pub code: Vec<u32>,
     pub wave_size: u32,
-    /// Invocations in the wave.
+    /// Threads in the workgroup: one wave, or with [`Self::run_group`] all
+    /// of its waves.
     pub threads: u32,
+    /// The workgroup's shape, whose product is `threads`: thread f has the
+    /// local id `(f % X, (f / X) % Y, f / (X * Y))`.
+    pub shape: [u32; 3],
     pub user_data: Vec<u32>,
     /// Address the code object is mapped at (S_GETPC_B64 bases).
     pub code_address: u64,
@@ -427,6 +431,7 @@ impl ComputeRun {
             code,
             wave_size,
             threads,
+            shape: [threads, 1, 1],
             user_data,
             code_address: 0x10_0000_0000,
             thread_id_vgprs: 1,
@@ -449,6 +454,7 @@ impl ComputeRun {
             o.sgprs
                 .push((n + k, InputValue::System(SystemValue::WorkgroupId(k))));
         }
+        o.initial_exec = crate::translate::InitialExec::compute(self.wave_size, self.threads);
         o.vgprs = (0..self.thread_id_vgprs as u16)
             .map(|a| {
                 (
@@ -478,17 +484,59 @@ impl ComputeRun {
         m
     }
 
-    /// A machine for the invocations `ids` (along x), without memory.
+    /// A workgroup of `shape` threads, with all three local id components
+    /// in v0..v2.
+    pub fn with_shape(
+        code: Vec<u32>,
+        wave_size: u32,
+        shape: [u32; 3],
+        user_data: Vec<u32>,
+    ) -> Self {
+        let threads = shape.iter().product();
+        let mut run = Self::new(code, wave_size, threads, user_data);
+        run.shape = shape;
+        run.thread_id_vgprs = 3;
+        run
+    }
+
+    /// A machine for the wave of threads `ids`, without memory. A wave of
+    /// fewer threads than its size is partial: it still has all of its
+    /// lanes, and the lanes past `ids` are absent ([`Machine::present`]),
+    /// with every launch value 0.
     fn lanes(&self, ids: std::ops::Range<u32>) -> Machine<'static> {
-        let count = ids.len();
-        let mut m = Machine::new(self.wave_size, count as u32);
+        assert_eq!(
+            self.threads,
+            self.shape.iter().product::<u32>(),
+            "a run's threads are its shape's"
+        );
+        let present = ids.len() as u32;
+        let count = present.max(self.wave_size);
+        let mut m = Machine::new(self.wave_size, count);
+        m.present = (present < count).then_some(present);
         m.user_data = self.user_data.clone();
-        m.system
-            .insert(SystemValue::LocalInvocationId(0), ids.collect());
-        for c in 1..3 {
+        let [x, y, _] = self.shape;
+        let id = |f: u32, c: u8| match c {
+            0 => f % x,
+            1 => (f / x) % y,
+            _ => f / (x * y),
+        };
+        let launch = |value: &dyn Fn(u32) -> u32| -> Vec<u32> {
+            (0..count)
+                .map(|l| if l < present { value(ids.start + l) } else { 0 })
+                .collect()
+        };
+        for c in 0..3 {
+            // One workgroup (id 0), so the global id is the local id.
             m.system
-                .insert(SystemValue::LocalInvocationId(c), vec![0; count]);
+                .insert(SystemValue::LocalInvocationId(c), launch(&|f| id(f, c)));
+            m.system
+                .insert(SystemValue::GlobalInvocationId(c), launch(&|f| id(f, c)));
         }
+        m.system
+            .insert(SystemValue::LocalInvocationIndex, launch(&|f| f));
+        let wave = ids.start / self.wave_size;
+        m.system
+            .insert(SystemValue::SubgroupId, vec![wave; count as usize]);
         m
     }
 
@@ -518,7 +566,8 @@ impl ComputeRun {
     /// Runs `f` as the workgroup's `threads / wave_size` waves, one thread
     /// each, sharing memory and LDS through a [`WaveGroup`]: one wave runs
     /// at a time and hands over at `s_barrier`. `setup` prepares the shared
-    /// memory; the memory after every wave ended is returned.
+    /// memory; the memory after every wave ended is returned, with whether
+    /// any wave reported [`Machine::absent_access`].
     pub fn run_group(
         &self,
         f: &Function,
@@ -531,10 +580,11 @@ impl ComputeRun {
             memory: std::mem::take(&mut first.memory),
             lds: std::mem::take(&mut first.lds),
             gds: std::mem::take(&mut first.gds),
+            absent_access: false,
         };
         let waves = self.threads.div_ceil(wave);
         let group = std::sync::Arc::new(WaveGroup::new(waves, shared));
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<bool, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..waves)
                 .map(|w| {
                     let group = group.clone();
@@ -542,7 +592,9 @@ impl ComputeRun {
                         let first = w * wave;
                         let mut m = self.lanes(first..self.threads.min(first + wave));
                         m.group = Some(group);
-                        m.run(f).map_err(|e| format!("wave {w}: {e}"))
+                        m.run(f)
+                            .map(|()| m.absent_access)
+                            .map_err(|e| format!("wave {w}: {e}"))
                     })
                 })
                 .collect();
@@ -551,9 +603,11 @@ impl ComputeRun {
                 .map(|h| h.join().unwrap_or_else(|_| Err("a wave panicked".into())))
                 .collect()
         });
-        results.into_iter().collect::<Result<(), String>>()?;
+        let absent = results.into_iter().collect::<Result<Vec<bool>, String>>()?;
         let group = std::sync::Arc::into_inner(group).ok_or("a wave kept its group")?;
-        Ok(group.into_memory())
+        let mut memory = group.into_memory();
+        memory.absent_access = absent.contains(&true);
+        Ok(memory)
     }
 
     /// Run both unoptimized and optimized; the memory must agree. Returns
@@ -565,6 +619,9 @@ impl ComputeRun {
     ) -> Result<Machine<'static>, String> {
         let plain = self.run_with(false, setup)?;
         let opt = self.run_with(true, setup)?;
+        if plain.absent_access != opt.absent_access {
+            return Err("optimized run differs in its absent-lane accesses".into());
+        }
         for &(addr, n) in outputs {
             let a = plain.memory.read_words(addr, n);
             let b = opt.memory.read_words(addr, n);
@@ -695,12 +752,25 @@ impl IoTest {
     /// [`Self::run`] for a workgroup of one or more waves: more than one runs
     /// through [`ComputeRun::run_group`], sharing memory and LDS.
     pub fn run_workgroup(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        self.run_reporting(input).map(|(words, _)| words)
+    }
+
+    /// [`Self::run_workgroup`], and whether an absent lane had EXEC set at a
+    /// memory access ([`Machine::absent_access`]).
+    pub fn run_reporting(&self, input: &[u32]) -> Result<(Vec<u32>, bool), String> {
+        let ob = self.output_base;
         if self.run.threads <= self.run.wave_size {
-            return self.run(input);
+            let m = self
+                .run
+                .run_checked(&self.setup(input), &[(ob, self.dwords)])?;
+            return Ok((m.memory.read_words(ob, self.dwords), m.absent_access));
         }
         let function = self.run.compile(true)?;
         let shared = self.run.run_group(&function, &self.setup(input))?;
-        Ok(shared.memory.read_words(self.output_base, self.dwords))
+        Ok((
+            shared.memory.read_words(ob, self.dwords),
+            shared.absent_access,
+        ))
     }
 
     fn setup<'a>(&'a self, input: &'a [u32]) -> impl Fn(&mut Machine) + 'a {
@@ -711,6 +781,1087 @@ impl IoTest {
             m.memory.write_words(ib, input);
             m.memory.write_words(ob, &vec![0xDEAD_BEEF; n]);
         }
+    }
+}
+
+/// Compute programs on workgroups whose last wave is partial, in the
+/// [`IoTest`] layout, with expectations worked out here from the ISA's
+/// rules (issue #8 part 3, section 9.1): every lane of a wave exists, the
+/// lanes past the workgroup's threads are absent and start with EXEC clear,
+/// and their launch values are 0. Shared by the interpreter and device
+/// tests. Added for Neonwake on 2026-12-03.
+pub mod partial_waves {
+    use super::IoTest;
+    use super::asm::*;
+    use super::int_programs::{prologue, store};
+
+    pub struct PartialProgram {
+        pub name: &'static str,
+        /// The workgroup; its last wave is partial unless the thread count
+        /// is a multiple of the wave size.
+        pub shape: [u32; 3],
+        pub code: Vec<u32>,
+        /// LDS the module declares.
+        pub lds_bytes: u32,
+        pub input: Vec<u32>,
+        /// Output words: one per lane of every wave. Words past the threads,
+        /// and those no thread stores, keep 0xDEADBEEF.
+        pub expected: Vec<u32>,
+        /// An absent lane had EXEC set at a memory access, which the run
+        /// reports (`Machine::absent_access`, `status::ABSENT_ACCESS`).
+        pub absent_access: bool,
+    }
+
+    impl PartialProgram {
+        pub fn threads(&self) -> u32 {
+            self.shape.iter().product()
+        }
+
+        /// The harness for this program at `wave`, with v0..v2 holding the
+        /// local id. Run it with [`IoTest::run_workgroup`].
+        pub fn io_test(&self, wave: u32) -> IoTest {
+            let threads = self.threads();
+            let mut test = IoTest::with_wave(&self.code, wave, threads, self.expected.len());
+            test.run.shape = self.shape;
+            test.run.thread_id_vgprs = 3;
+            test
+        }
+    }
+
+    /// Output words for `threads` threads in waves of `wave`: every lane.
+    fn words(wave: u32, threads: u32) -> usize {
+        (threads.div_ceil(wave) * wave) as usize
+    }
+
+    fn input(words: usize) -> Vec<u32> {
+        (0..words as u32).map(|i| (i * 7 + 3) % 101).collect()
+    }
+
+    /// Each thread stores its local id `x | y << 8 | z << 16` at its
+    /// flattened index `x + X * (y + Y * z)`, which it computes itself.
+    pub fn local_ids(wave: u32, shape: [u32; 3]) -> PartialProgram {
+        let mut code = vec![
+            vop2(0x1A, 7, inline_u32(8), 1),  // v_lshlrev_b32 v7, 8, v1
+            vop2(0x1A, 8, inline_u32(16), 2), // v_lshlrev_b32 v8, 16, v2
+            vop2(0x25, 6, vgpr(0), 7),        // v_add_nc_u32 v6, v0, v7
+            vop2(0x25, 6, vgpr(6), 8),        // v_add_nc_u32 v6, v6, v8
+        ];
+        code.extend(store_at_own_index(shape));
+        let threads: u32 = shape.iter().product();
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = packed_id(shape, f);
+        }
+        PartialProgram {
+            name: "local-ids",
+            shape,
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Thread `f`'s local id in `shape`, as `x | y << 8 | z << 16`.
+    fn packed_id(shape: [u32; 3], f: u32) -> u32 {
+        let [x, y, _] = shape;
+        (f % x) | (((f / x) % y) << 8) | ((f / (x * y)) << 16)
+    }
+
+    /// Stores v6 at the thread's flattened index `x + X * (y + Y * z)`,
+    /// computed from v0..v2, and ends the program.
+    fn store_at_own_index(shape: [u32; 3]) -> Vec<u32> {
+        let [x, y, _] = shape;
+        let mut code = vop3(0x143, 5, vgpr(2), inline_u32(y), vgpr(1)); // v_mad_u32_u24 v5, v2, Y, v1
+        code.extend(vop3(0x143, 5, vgpr(5), inline_u32(x), vgpr(0))); // v_mad_u32_u24 v5, v5, X, v0
+        code.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            6,
+            5,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// Each thread reads the local id of its wave's last lane with
+    /// `v_readlane` and stores it packed as in [`local_ids`]. When that lane
+    /// is absent its launch values are 0, so the threads of a partial last
+    /// wave store 0.
+    pub fn absent_ids(wave: u32, shape: [u32; 3]) -> PartialProgram {
+        let mut code = Vec::new();
+        for (s, v) in [(20, 0), (21, 1), (22, 2)] {
+            code.extend(vop3(0x360, s, vgpr(v), inline_u32(wave - 1), 0)); // v_readlane_b32 s, v, W-1
+        }
+        code.push(sop2(0x1E, 21, 21, inline_u32(8))); // s_lshl_b32 s21, s21, 8
+        code.push(sop2(0x1E, 22, 22, inline_u32(16))); // s_lshl_b32 s22, s22, 16
+        code.push(sop2(0x00, 20, 20, 21)); // s_add_u32 s20, s20, s21
+        code.push(sop2(0x00, 20, 20, 22)); // s_add_u32 s20, s20, s22
+        code.push(vop1(OP_V_MOV_B32, 6, 20));
+        code.extend(store_at_own_index(shape));
+        let threads: u32 = shape.iter().product();
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let last = f - f % wave + wave - 1;
+            expected[f as usize] = if last < threads {
+                packed_id(shape, last)
+            } else {
+                0
+            };
+        }
+        PartialProgram {
+            name: "absent-ids",
+            shape,
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// `s_or_saveexec` of all lanes into s[10:11] (s10 in wave32).
+    fn force_exec(wave: u32) -> u32 {
+        let op = if wave == 64 { 0x25 } else { 0x3D };
+        sop1(op, 10, inline_neg(1))
+    }
+
+    /// EXEC back from s[10:11] (s10 in wave32).
+    fn restore_exec(wave: u32) -> u32 {
+        let op = if wave == 64 { 0x04 } else { 0x03 };
+        sop1(op, EXEC_LO, 10)
+    }
+
+    /// The compiler's inclusive scan on a partial wave: under all-ones EXEC
+    /// v3 = 0, then each thread's input; a scan of v3 within each 32-lane
+    /// half by `ds_bpermute` (which stays inside its half, also in wave64);
+    /// in wave64 lane 31's sum added to the upper half; the wave's total
+    /// read from lane W - 1, which is an absent lane of a partial wave.
+    /// Each thread stores `prefix + (total << 16)`.
+    pub fn scan(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.push(vop2(0x1B, 8, inline_u32(31), 5)); // v_and_b32 v8, 31, v5
+        for k in [1, 2, 4, 8, 16] {
+            code.push(vop2(0x27, 6, inline_u32(k), 5)); // v_subrev_nc_u32 v6, k, v5
+            code.push(vop2(0x1A, 6, inline_u32(2), 6)); // v_lshlrev_b32 v6, 2, v6
+            code.extend(ds(0xB3, 7, 6, 3, 0, 0, 0)); // ds_bpermute_b32 v7, v6, v3
+            code.push(vopc(0xC3, inline_u32(k), 8)); // v_cmp_le_u32 vcc, k, v8
+            code.push(vop2(0x01, 7, inline_u32(0), 7)); // v_cndmask_b32 v7, 0, v7, vcc
+            code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        }
+        if wave == 64 {
+            code.extend(vop3(0x360, 20, vgpr(3), inline_u32(31), 0)); // v_readlane_b32 s20, v3, 31
+            code.push(vop1(OP_V_MOV_B32, 9, 20));
+            code.push(vopc(0xC3, inline_u32(32), 5)); // v_cmp_le_u32 vcc, 32, v5
+            code.push(vop2(0x01, 7, inline_u32(0), 9)); // v_cndmask_b32 v7, 0, v9, vcc
+            code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        }
+        code.extend(vop3(0x360, 21, vgpr(3), inline_u32(wave - 1), 0)); // v_readlane_b32 s21, v3, W-1
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 10, 21));
+        code.push(vop2(0x1A, 10, inline_u32(16), 10)); // v_lshlrev_b32 v10, 16, v10
+        code.push(vop2(0x25, 4, vgpr(3), 10)); // v_add_nc_u32 v4, v3, v10
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+
+        let n = words(wave, threads);
+        let input = input(n);
+        let value = |f: u32| if f < threads { input[f as usize] } else { 0 };
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let base = f - f % wave;
+            let lane = f - base;
+            let half = lane - lane % 32;
+            let mut prefix: u32 = (half..=lane).map(|j| value(base + j)).sum();
+            if half == 32 {
+                prefix += (0..32).map(|j| value(base + j)).sum::<u32>();
+            }
+            let total: u32 = (0..wave).map(|j| value(base + j)).sum();
+            expected[f as usize] = prefix + (total << 16);
+        }
+        PartialProgram {
+            name: "scan",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC, a loop that shifts EXEC left once per iteration
+    /// until it is empty: W iterations whatever the thread count, because
+    /// every lane of the wave exists. Each thread stores the count.
+    pub fn exec_loop(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.push(s_mov_b32(20, inline_u32(0)));
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        let shift = if wave == 64 { 0x1F } else { 0x1E };
+        code.push(sop2(shift, EXEC_LO, EXEC_LO, inline_u32(1))); // s_lshl exec, exec, 1
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_EXECNZ, delta));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        expected[..threads as usize].fill(wave);
+        PartialProgram {
+            name: "exec-loop",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC, `v_cmp` of a condition every lane meets, then
+    /// the mask's bit count: W whatever the thread count, because absent
+    /// lanes vote too. Each thread stores the count.
+    pub fn ballot_count(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0xC3, 20, inline_u32(0), vgpr(0), 0)); // v_cmp_le_u32 s[20:21], 0, v0
+        // s_bcnt1_i32_b64 s16, s[20:21] (b32 of s20 in wave32, where the
+        // compare writes only s20)
+        let count = if wave == 64 { 0x10 } else { 0x0F };
+        code.push(sop1(count, 16, 20));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 16));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        expected[..threads as usize].fill(wave);
+        PartialProgram {
+            name: "ballot-count",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane stores `100 + lane` at its thread id,
+    /// which is 0 in an absent lane. The absent lanes' stores are not
+    /// performed, so word 0 keeps lane 0's 100, and the run reports them.
+    pub fn absent_store(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.push(vop2(0x25, 3, LITERAL, 5)); // v_add_nc_u32 v3, 100, v5
+        code.push(100);
+        code.extend(store(3));
+        code.push(restore_exec(wave));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = 100 + f % wave;
+        }
+        PartialProgram {
+            name: "absent-store",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: true,
+        }
+    }
+
+    const S_BARRIER: u32 = 0x0A;
+
+    /// Each thread stores its wave's number, from
+    /// `s_get_waveid_in_workgroup`: `f / W`.
+    pub fn wave_ids(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.extend(smem(0x2A, 20, 0, 0, NULL)); // s_get_waveid_in_workgroup s20
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = f / wave;
+        }
+        PartialProgram {
+            name: "wave-ids",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane loads `input[tid]` (tid 0 in an absent
+    /// lane: loads have no side effect, so it is performed and not
+    /// reported); each thread stores what its wave's last lane loaded.
+    pub fn absent_load(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = vec![force_exec(wave)];
+        code.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            2,
+            0,
+            0,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        )); // buffer_load_dword v2, v0, s[0:3] idxen
+        code.extend(vop3(0x360, 20, vgpr(2), inline_u32(wave - 1), 0)); // v_readlane_b32 s20, v2, W-1
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let input = input(n);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let last = f - f % wave + wave - 1;
+            expected[f as usize] = input[if last < threads { last as usize } else { 0 }];
+        }
+        PartialProgram {
+            name: "absent-load",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// The LDS word counting the atomics, past every thread's word.
+    const COUNTER: u32 = 4096;
+
+    /// Several waves, the last partial, share LDS. Each thread writes its
+    /// input at dword tid and adds 1 to the counter; after `s_barrier` it
+    /// reads dword `T - 1 - tid` and the counter, which every thread (and
+    /// no absent lane) incremented: it stores `input[T - 1 - tid] + (T << 16)`.
+    pub fn lds_group(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), COUNTER]);
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(1)));
+        code.extend(ds(0x00, 0, 7, 8, 0, 0, 0)); // ds_add_u32 v7, v8
+        code.push(sopp(S_BARRIER, 0));
+        code.extend([vop1(OP_V_MOV_B32, 6, LITERAL), threads - 1]);
+        code.push(vop2(0x27, 5, vgpr(0), 6)); // v_subrev_nc_u32 v5, v0, v6
+        code.push(vop2(0x1A, 5, inline_u32(2), 5)); // v_lshlrev_b32 v5, 2, v5
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.extend(ds(0x36, 9, 7, 0, 0, 0, 0)); // ds_read_b32 v9, v7
+        code.push(vop2(0x1A, 9, inline_u32(16), 9)); // v_lshlrev_b32 v9, 16, v9
+        code.push(vop2(0x25, 3, vgpr(3), 9)); // v_add_nc_u32 v3, v3, v9
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let input = input(n);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = input[(threads - 1 - f) as usize] + (threads << 16);
+        }
+        PartialProgram {
+            name: "lds-group",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: COUNTER + 4,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane writes `100 + lane` to LDS at its
+    /// thread id (0 in an absent lane) and adds 1 to the counter. The
+    /// absent lanes' writes are not performed and the run reports them.
+    /// After `s_barrier` each thread reads its own word and the counter, T,
+    /// and stores `100 + lane + (T << 16)`.
+    pub fn absent_lds(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.extend([vop2(0x25, 3, LITERAL, 5), 100]); // v_add_nc_u32 v3, 100, v5
+        code.extend(ds(0x0D, 0, 1, 3, 0, 0, 0)); // ds_write_b32 v1, v3
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), COUNTER]);
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(1)));
+        code.extend(ds(0x00, 0, 7, 8, 0, 0, 0)); // ds_add_u32 v7, v8
+        code.push(restore_exec(wave));
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x36, 4, 1, 0, 0, 0, 0)); // ds_read_b32 v4, v1
+        code.extend(ds(0x36, 9, 7, 0, 0, 0, 0)); // ds_read_b32 v9, v7
+        code.push(vop2(0x1A, 9, inline_u32(16), 9)); // v_lshlrev_b32 v9, 16, v9
+        code.push(vop2(0x25, 4, vgpr(4), 9)); // v_add_nc_u32 v4, v4, v9
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = 100 + f % wave + (threads << 16);
+        }
+        PartialProgram {
+            name: "absent-lds",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: COUNTER + 4,
+            input: input(n),
+            expected,
+            absent_access: true,
+        }
+    }
+
+    /// DPP16 `row_shl:1` of each thread's input, so the last present lane
+    /// of a partial wave reads the first absent one, which is inactive: with
+    /// `bound_ctrl` it reads 0, without it the destination keeps 0x77. A
+    /// lane at the end of its row reads past it (invalid either way). The
+    /// two results go to words `tid` and `n + tid`, n being the lanes.
+    pub fn dpp_absent(wave: u32, threads: u32) -> PartialProgram {
+        let n = words(wave, threads);
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0x33)));
+        code.extend([
+            vop1(OP_V_MOV_B32, 3, 0xFA),
+            dpp(2, 0x101, 0xF, 0xF, true, false),
+        ]);
+        code.extend([vop1(OP_V_MOV_B32, 4, LITERAL), 0x77]);
+        code.extend([
+            vop1(OP_V_MOV_B32, 4, 0xFA),
+            dpp(2, 0x101, 0xF, 0xF, false, false),
+        ]);
+        code.extend(store(3));
+        code.extend([vop2(0x25, 0, LITERAL, 0), n as u32]); // v_add_nc_u32 v0, n, v0
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+        let input = input(2 * n);
+        let mut expected = vec![0xDEAD_BEEF; 2 * n];
+        for f in 0..threads {
+            let source = f + 1;
+            let read = (f % 16 != 15 && source < threads).then(|| input[source as usize]);
+            expected[f as usize] = read.unwrap_or(0);
+            expected[n + f as usize] = read.unwrap_or(0x77);
+        }
+        PartialProgram {
+            name: "dpp-absent",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Every program and shape the tests run at `wave`: partial last waves
+    /// at several thread counts (and some full ones, which must agree).
+    pub fn all(wave: u32) -> Vec<PartialProgram> {
+        let mut programs: Vec<PartialProgram> = [[8, 8, 1], [4, 4, 4], [5, 5, 5], [7, 3, 2]]
+            .into_iter()
+            .map(|shape| local_ids(wave, shape))
+            .collect();
+        for shape in [[3, 1, 1], [4, 4, 4], [5, 5, 5], [7, 3, 2]] {
+            programs.push(absent_ids(wave, shape));
+        }
+        // 1000 and 1024 threads are 32 waves of wave32: the most a 32-lane
+        // host must run in one workgroup.
+        for threads in [1, 4, 33, 40, 63, 64, 65, 100, 125, 1000, 1024] {
+            programs.push(scan(wave, threads));
+            programs.push(exec_loop(wave, threads));
+            programs.push(ballot_count(wave, threads));
+        }
+        for threads in [1, 40, 100, 1000, 1024] {
+            programs.push(wave_ids(wave, threads));
+            programs.push(lds_group(wave, threads));
+        }
+        // One wave, and several with the last partial.
+        for threads in [1, 20, wave - 1, wave + 8, 3 * wave + 1] {
+            programs.push(absent_store(wave, threads));
+            programs.push(absent_lds(wave, threads));
+            programs.push(absent_load(wave, threads));
+        }
+        // The last present lane inside a row (20, 40) and at a row's end (48).
+        for threads in [20, 40, 48, wave + 8] {
+            programs.push(dpp_absent(wave, threads));
+        }
+        programs
+    }
+}
+
+/// Wave64 programs whose lanes cross the 32-lane halves (issue #8, WP3):
+/// under `Paired` a host invocation carries lanes `j` and `j + 32`, so
+/// these read, write and count lanes on both sides of lane 31/32. Each runs
+/// two full waves of 64 (128 threads) and stores to `areas` blocks of 128
+/// words, block `k` at word `128 k + tid`. Expectations are worked out here
+/// from the ISA's definitions, without the compiler. Every lane-crossing
+/// operation except the lane reads, lane writes and masks is local to its
+/// 32-lane half or 16-lane row; those are checked across the row
+/// boundaries 15/16, 31/32 and 47/48.
+pub mod paired_waves {
+    use super::asm::*;
+    use super::int_programs::{prologue, store};
+    use super::partial_waves::PartialProgram;
+
+    pub const WAVE: u32 = 64;
+    pub const THREADS: u32 = 2 * WAVE;
+
+    fn input(words: usize) -> Vec<u32> {
+        (0..words as u32).map(|i| (i * 7 + 3) % 101).collect()
+    }
+
+    fn program(name: &'static str, code: Vec<u32>, lds_bytes: u32, areas: usize) -> PartialProgram {
+        let n = areas * THREADS as usize;
+        PartialProgram {
+            name,
+            shape: [THREADS, 1, 1],
+            code,
+            lds_bytes,
+            input: input(n),
+            expected: vec![0xDEAD_BEEF; n],
+            absent_access: false,
+        }
+    }
+
+    /// Stores v`reg` at word `128 area + tid`, through v31.
+    fn store_area(reg: u32, area: u32) -> Vec<u32> {
+        if area == 0 {
+            return store(reg);
+        }
+        let mut code = vec![vop2(0x25, 31, LITERAL, 0), area * THREADS]; // v_add_nc_u32 v31, 128 area, v0
+        code.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            reg,
+            31,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        code
+    }
+
+    /// v5 = the lane in the wave, from `v_mbcnt` of all lanes.
+    fn lane_id() -> Vec<u32> {
+        let mut code = vop3(0x365, 5, inline_neg(1), inline_u32(0), 0); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        code
+    }
+
+    /// Calls `f(area, tid, wave input)` for every thread and area, setting
+    /// the expected word it returns (`None` keeps 0xDEADBEEF).
+    fn expect(
+        program: &mut PartialProgram,
+        areas: u32,
+        mut f: impl FnMut(u32, usize, &[u32]) -> Option<u32>,
+    ) {
+        for wave in 0..2 {
+            let base = wave * WAVE as usize;
+            let wave_input = program.input[base..base + WAVE as usize].to_vec();
+            for area in 0..areas {
+                for lane in 0..WAVE as usize {
+                    if let Some(word) = f(area, lane, &wave_input) {
+                        program.expected[(area * THREADS) as usize + base + lane] = word;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Masks of lanes 32-63 only, lanes 0-31 only, both halves, no lane, and
+    /// the whole upper half, from `v_cmp` of the lane and the input's parity.
+    /// For each, lane l stores `mbcnt + (s_bcnt1_b64 << 8) + (s_ff1_b64 <<
+    /// 16)`, the find-first byte being 0xFF for an empty mask.
+    pub fn ballots() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 7, inline_u32(1), 2)); // v_and_b32 v7, 1, v2
+        code.extend(vop3(0xC3, 20, inline_u32(32), vgpr(5), 0)); // v_cmp_le_u32 s[20:21], 32, v5
+        code.extend(vop3(0xC5, 22, inline_u32(0), vgpr(7), 0)); // v_cmp_ne_u32 s[22:23], 0, v7
+        code.push(sop2(0x0F, 24, 20, 22)); // s_and_b64 s[24:25], s[20:21], s[22:23]
+        code.push(sop2(0x15, 26, 22, 20)); // s_andn2_b64 s[26:27], s[22:23], s[20:21]
+        code.extend(vop3(0xC4, 28, inline_u32(0), vgpr(5), 0)); // v_cmp_gt_u32 s[28:29], 0, v5
+        let masks = [24, 26, 22, 28, 20];
+        for (area, &m) in masks.iter().enumerate() {
+            code.push(sop1(0x10, 16, m)); // s_bcnt1_i32_b64 s16, s[m:m+1]
+            code.push(sop1(0x14, 17, m)); // s_ff1_i32_b64 s17, s[m:m+1]
+            code.extend([sop2(0x0E, 17, 17, LITERAL), 0xFF]); // s_and_b32 s17, s17, 0xFF
+            code.push(sop2(0x1E, 17, 17, inline_u32(16))); // s_lshl_b32 s17, s17, 16
+            code.push(sop2(0x1E, 16, 16, inline_u32(8))); // s_lshl_b32 s16, s16, 8
+            code.push(sop2(0x00, 16, 16, 17)); // s_add_u32 s16, s16, s17
+            code.extend(vop3(0x365, 6, m, inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v6, s[m], 0
+            code.extend(vop3(0x366, 6, m + 1, vgpr(6), 0)); // v_mbcnt_hi_u32_b32 v6, s[m+1], v6
+            code.push(vop2(0x25, 6, 16, 6)); // v_add_nc_u32 v6, s16, v6
+            code.extend(store_area(6, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("ballots", code, 0, masks.len());
+        expect(&mut p, masks.len() as u32, |area, lane, input| {
+            let mask = (0..64u32).fold(0u64, |mask, l| {
+                let odd = input[l as usize] & 1 == 1;
+                let bit = match area {
+                    0 => l >= 32 && odd,
+                    1 => l < 32 && odd,
+                    2 => odd,
+                    3 => false,
+                    _ => l >= 32,
+                };
+                mask | (u64::from(bit) << l)
+            });
+            let below = (mask & ((1u64 << lane) - 1)).count_ones();
+            let first = if mask == 0 {
+                0xFF
+            } else {
+                mask.trailing_zeros()
+            };
+            Some(below + (mask.count_ones() << 8) + (first << 16))
+        });
+        p
+    }
+
+    /// `v_readlane` at lanes 0, 31, 32, 63 and at a lane computed from the
+    /// input; `v_readfirstlane` with EXEC's first lane 37 and 63; and
+    /// `v_writelane` from one half into the other (lanes 40 and 7, and the
+    /// computed lane), which ignores EXEC.
+    pub fn lane_reads() -> PartialProgram {
+        let mut code = prologue();
+        for (s, lane) in [(20, 0), (21, 31), (22, 32), (23, 63)] {
+            code.extend(vop3(0x360, s, vgpr(2), inline_u32(lane), 0)); // v_readlane_b32 s, v2, lane
+        }
+        code.push(sop2(0x0E, 24, 20, inline_u32(63))); // s_and_b32 s24, s20, 63
+        code.extend(vop3(0x360, 25, vgpr(2), 24, 0)); // v_readlane_b32 s25, v2, s24
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.push(s_mov_b32(EXEC_LO, inline_u32(0)));
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0xFF00_0020]);
+        code.push(vop1(0x02, 26, vgpr(2))); // v_readfirstlane_b32 s26, v2
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0000]);
+        code.push(vop1(0x02, 27, vgpr(2))); // v_readfirstlane_b32 s27, v2
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.push(vop1(OP_V_MOV_B32, 9, vgpr(2)));
+        code.extend(vop3(0x361, 9, 20, inline_u32(40), 0)); // v_writelane_b32 v9, s20, 40
+        code.extend(vop3(0x361, 9, 23, inline_u32(7), 0)); // v_writelane_b32 v9, s23, 7
+        code.extend(vop3(0x361, 9, 21, 24, 0)); // v_writelane_b32 v9, s21, s24
+        code.extend(store_area(9, 0));
+        for (s, shift) in [(21, 8), (22, 16), (23, 24)] {
+            code.push(sop2(0x1E, s, s, inline_u32(shift))); // s_lshl_b32 s, s, shift
+            code.push(sop2(0x00, 20, 20, s)); // s_add_u32 s20, s20, s
+        }
+        code.push(vop1(OP_V_MOV_B32, 6, 20));
+        code.extend(store_area(6, 1));
+        code.push(sop2(0x1E, 26, 26, inline_u32(8))); // s_lshl_b32 s26, s26, 8
+        code.push(sop2(0x1E, 27, 27, inline_u32(16))); // s_lshl_b32 s27, s27, 16
+        code.push(sop2(0x00, 25, 25, 26)); // s_add_u32 s25, s25, s26
+        code.push(sop2(0x00, 25, 25, 27)); // s_add_u32 s25, s25, s27
+        code.push(vop1(OP_V_MOV_B32, 6, 25));
+        code.extend(store_area(6, 2));
+        code.push(S_ENDPGM);
+        let mut p = program("lane-reads", code, 0, 3);
+        expect(&mut p, 3, |area, lane, input| {
+            let computed = (input[0] & 63) as usize;
+            Some(match area {
+                0 => {
+                    let mut v9 = input.to_vec();
+                    v9[40] = input[0];
+                    v9[7] = input[63];
+                    v9[computed] = input[31];
+                    v9[lane]
+                }
+                1 => input[0] | (input[31] << 8) | (input[32] << 16) | (input[63] << 24),
+                _ => input[computed] | (input[37] << 8) | (input[63] << 16),
+            })
+        });
+        p
+    }
+
+    /// DPP16 `v_mov_b32` with each RDNA row control: (control, row mask,
+    /// bank mask, bound_ctrl, the destination's earlier value).
+    const DPP: [(u32, u32, u32, bool, u32); 8] = [
+        (0x101, 0xF, 0xF, true, 0x11),  // row_shl:1
+        (0x111, 0xF, 0xF, false, 0x77), // row_shr:1, invalid lanes keep v
+        (0x140, 0xA, 0xF, true, 0x55),  // row_mirror, rows 1 and 3 written
+        (0x155, 0xF, 0x5, true, 0x66),  // row_share:5, banks 0 and 2 written
+        (0x169, 0xF, 0xF, true, 0x22),  // row_xmask:9
+        (0x1B, 0xF, 0xF, true, 0x33),   // quad_perm:[3,2,1,0]
+        (0x123, 0xF, 0xF, true, 0x44),  // row_ror:3
+        (0x141, 0xF, 0xF, true, 0x88),  // row_half_mirror
+    ];
+
+    /// DPP16 row operations of v2 in every row, so across 15/16, 31/32
+    /// and 47/48, with row and bank masks and bound_ctrl.
+    pub fn dpp_rows() -> PartialProgram {
+        let mut code = prologue();
+        for (k, &(control, row_mask, bank_mask, bound, old)) in DPP.iter().enumerate() {
+            let dst = 10 + k as u32;
+            code.extend([vop1(OP_V_MOV_B32, dst, LITERAL), old]);
+            code.extend([
+                vop1(OP_V_MOV_B32, dst, 0xFA),
+                dpp(2, control, row_mask, bank_mask, bound, false),
+            ]);
+            code.extend(store_area(dst, k as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("dpp-rows", code, 0, DPP.len());
+        expect(&mut p, DPP.len() as u32, |area, lane, input| {
+            let (control, row_mask, bank_mask, _, old) = DPP[area as usize];
+            let (row, within) = (lane & !15, lane & 15);
+            let read = match control {
+                0x101 => (within < 15).then(|| row + within + 1),
+                0x111 => (within >= 1).then(|| row + within - 1),
+                0x140 => Some(row + 15 - within),
+                0x155 => Some(row + 5),
+                0x169 => Some(lane ^ 9),
+                0x1B => Some((lane & !3) | (3 - (lane & 3))),
+                0x123 => Some(row + (within + 13) % 16),
+                _ => Some((lane & !7) | (7 - (lane & 7))),
+            };
+            let written =
+                row_mask >> (lane / 16) & 1 == 1 && bank_mask >> ((lane / 4) & 3) & 1 == 1;
+            Some(match (written, read) {
+                (false, _) => old,
+                (true, Some(l)) => input[l],
+                // Only row_shl uses bound_ctrl, and writes 0.
+                (true, None) if control == 0x101 => 0,
+                (true, None) => old,
+            })
+        });
+        p
+    }
+
+    const PERMLANE_LO: u32 = 0x1357_9BDF;
+    const PERMLANE_HI: u32 = 0x0246_8ACE;
+
+    /// `v_permlane16_b32` and `v_permlanex16_b32` with lane selects in
+    /// s30/s31, in all four rows; then `v_permlanex16_b32` under the even
+    /// lanes' EXEC, where an inactive source keeps the old value.
+    pub fn permlanes() -> PartialProgram {
+        let mut code = prologue();
+        code.extend([s_mov_b32(30, LITERAL), PERMLANE_LO]);
+        code.extend([s_mov_b32(31, LITERAL), PERMLANE_HI]);
+        code.extend(vop3(0x377, 10, vgpr(2), 30, 31)); // v_permlane16_b32 v10, v2, s30, s31
+        code.extend(vop3(0x378, 11, vgpr(2), 30, 31)); // v_permlanex16_b32 v11, v2, s30, s31
+        code.extend([vop1(OP_V_MOV_B32, 12, LITERAL), 0x99]);
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x5555_5555]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x5555_5555]);
+        code.extend(vop3(0x378, 12, vgpr(2), 30, 31)); // v_permlanex16_b32 v12, v2, s30, s31
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        for (area, reg) in [10, 11, 12].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("permlanes", code, 0, 3);
+        expect(&mut p, 3, |area, lane, input| {
+            let within = lane & 15;
+            let select = if within < 8 {
+                PERMLANE_LO >> (4 * within)
+            } else {
+                PERMLANE_HI >> (4 * (within - 8))
+            } as usize
+                & 15;
+            let row = if area == 0 {
+                lane & !15
+            } else {
+                (lane & !15) ^ 16
+            };
+            let source = row | select;
+            Some(match area {
+                2 if lane % 2 == 1 => 0x99,
+                2 if source % 2 == 1 => 0x99,
+                _ => input[source],
+            })
+        });
+        p
+    }
+
+    /// `ds_swizzle_b32` in bit mode (and 0x1C, or 0x01, xor 0x10) and quad
+    /// mode, and `ds_bpermute_b32` of lanes l + 17 and 63 - l: each stays in
+    /// its 32-lane half.
+    pub fn swizzles() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.extend(ds(0x35, 10, 2, 0, 0, 0x3C, 0x40)); // ds_swizzle_b32 v10, v2 offset:0x403C
+        code.extend(ds(0x35, 11, 2, 0, 0, 0x1B, 0x80)); // ds_swizzle_b32 v11, v2 offset:0x801B
+        code.push(vop2(0x25, 6, inline_u32(17), 5)); // v_add_nc_u32 v6, 17, v5
+        code.push(vop2(0x1A, 6, inline_u32(2), 6)); // v_lshlrev_b32 v6, 2, v6
+        code.extend(ds(0xB3, 12, 6, 2, 0, 0, 0)); // ds_bpermute_b32 v12, v6, v2
+        code.push(vop2(0x26, 7, inline_u32(63), 5)); // v_sub_nc_u32 v7, 63, v5
+        code.push(vop2(0x1A, 7, inline_u32(2), 7)); // v_lshlrev_b32 v7, 2, v7
+        code.extend(ds(0xB3, 13, 7, 2, 0, 0, 0)); // ds_bpermute_b32 v13, v7, v2
+        for (area, reg) in [10, 11, 12, 13].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("swizzles", code, 0, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let half = lane & 32;
+            let l = lane & 31;
+            let source = match area {
+                0 => half | (((l & 0x1C) | 0x01) ^ 0x10),
+                1 => (lane & !3) | (3 - (lane & 3)),
+                2 => half | ((lane + 17) & 31),
+                _ => half | ((63 - lane) & 31),
+            };
+            Some(input[source])
+        });
+        p
+    }
+
+    /// LDS atomics whose lanes 2k - 1 and 2k share dword k of their wave's
+    /// 256 bytes, so lanes 31 and 32 share dword 16: `ds_add_rtn_u32` of the
+    /// input, `ds_wrxchg_rtn_b32` of the lane, `ds_cmpst_rtn_b32` that swaps
+    /// in lane + 2 where the dword holds lane + 1 (so lane 2k matches only
+    /// after lane 2k - 1 swapped), and `ds_add_rtn_u32` of 1000 by lanes 0,
+    /// 31, 32 and 63 only; then each lane reads its dword. The hardware does
+    /// not order one instruction's lanes on one address; the expectations
+    /// follow the project's model (`interp`), in which they apply in lane
+    /// order.
+    pub fn shared_dword() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 8, inline_u32(64), 0)); // v_and_b32 v8, 64, v0
+        code.push(vop2(0x1A, 8, inline_u32(2), 8)); // v_lshlrev_b32 v8, 2, v8: the wave's bytes
+        code.push(vop2(0x1A, 11, inline_u32(2), 5)); // v_lshlrev_b32 v11, 2, v5
+        code.push(vop2(0x25, 11, vgpr(11), 8)); // v_add_nc_u32 v11, v11, v8
+        code.push(vop1(OP_V_MOV_B32, 12, inline_u32(0)));
+        code.extend(ds(0x0D, 0, 11, 12, 0, 0, 0)); // ds_write_b32 v11, v12
+        code.push(vop2(0x25, 9, inline_u32(1), 5)); // v_add_nc_u32 v9, 1, v5
+        code.push(vop2(0x16, 9, inline_u32(1), 9)); // v_lshrrev_b32 v9, 1, v9
+        code.push(vop2(0x1A, 9, inline_u32(2), 9)); // v_lshlrev_b32 v9, 2, v9
+        code.push(vop2(0x25, 9, vgpr(9), 8)); // v_add_nc_u32 v9, v9, v8
+        code.extend(ds(0x20, 13, 9, 2, 0, 0, 0)); // ds_add_rtn_u32 v13, v9, v2
+        code.extend(ds(0x2D, 14, 9, 5, 0, 0, 0)); // ds_wrxchg_rtn_b32 v14, v9, v5
+        code.push(vop2(0x25, 19, inline_u32(1), 5)); // v_add_nc_u32 v19, 1, v5
+        code.push(vop2(0x25, 20, inline_u32(2), 5)); // v_add_nc_u32 v20, 2, v5
+        code.extend(ds(0x30, 18, 9, 19, 20, 0, 0)); // ds_cmpst_rtn_b32 v18, v9, v19, v20
+        code.extend([vop1(OP_V_MOV_B32, 15, LITERAL), 0x44]);
+        code.extend([vop1(OP_V_MOV_B32, 16, LITERAL), 1000]);
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x8000_0001]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0001]);
+        code.extend(ds(0x20, 15, 9, 16, 0, 0, 0)); // ds_add_rtn_u32 v15, v9, v16
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(ds(0x36, 17, 9, 0, 0, 0, 0)); // ds_read_b32 v17, v9
+        for (area, reg) in [13, 14, 18, 15, 17].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("shared-dword", code, 512, 5);
+        expect(&mut p, 5, |area, lane, input| {
+            // The wave's dwords, each operation applied lane by lane.
+            let dword = |l: usize| l.div_ceil(2);
+            let mut dwords = [0u32; 33];
+            let mut returned = [[0x44u32; 64]; 4];
+            for (l, &data) in input.iter().enumerate() {
+                returned[0][l] = dwords[dword(l)];
+                dwords[dword(l)] = dwords[dword(l)].wrapping_add(data);
+            }
+            for (l, old) in returned[1].iter_mut().enumerate() {
+                *old = dwords[dword(l)];
+                dwords[dword(l)] = l as u32;
+            }
+            for (l, old) in returned[2].iter_mut().enumerate() {
+                *old = dwords[dword(l)];
+                if *old == l as u32 + 1 {
+                    dwords[dword(l)] = l as u32 + 2;
+                }
+            }
+            for l in [0, 31, 32, 63] {
+                returned[3][l] = dwords[dword(l)];
+                dwords[dword(l)] += 1000;
+            }
+            Some(match area {
+                4 => dwords[dword(lane)],
+                k => returned[k as usize][lane],
+            })
+        });
+        p
+    }
+
+    /// Stores and a VALU write under EXEC masks that differ between the
+    /// halves: the upper half only, the lower half only, lanes 0, 31, 32
+    /// and 63, and lanes 0-15 and 48-63.
+    pub fn split_exec() -> PartialProgram {
+        let mut code = prologue();
+        code.extend([vop2(0x25, 3, LITERAL, 2), 1000]); // v_add_nc_u32 v3, 1000, v2
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(5)));
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        let masks: [(u32, u32); 3] = [(0, !0), (!0, 0), (0x8000_0001, 0x8000_0001)];
+        for (area, &(lo, hi)) in masks.iter().enumerate() {
+            code.extend([s_mov_b32(EXEC_LO, LITERAL), lo]);
+            code.extend([s_mov_b32(EXEC_HI, LITERAL), hi]);
+            code.extend(store_area(3, area as u32));
+        }
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x0000_FFFF]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0xFFFF_0000]);
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(7)));
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(store_area(4, 3));
+        code.push(S_ENDPGM);
+        let mut p = program("split-exec", code, 0, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let active = |(lo, hi): (u32, u32)| {
+                let word = if lane < 32 { lo } else { hi };
+                word >> (lane % 32) & 1 == 1
+            };
+            match area {
+                3 => Some(if active((0x0000_FFFF, 0xFFFF_0000)) {
+                    7
+                } else {
+                    5
+                }),
+                k => active(masks[k as usize]).then(|| input[lane] + 1000),
+            }
+        });
+        p
+    }
+
+    /// `ds_write_addtid_b32` / `ds_read_addtid_b32` (M0 + offset + 4 *
+    /// lane) at two keys per wave, M0 being the wave's 256 bytes and the
+    /// second key 512 bytes further: lane l stores its input and l + 1000,
+    /// lanes 0, 31, 32 and 63 then overwrite their first slot with 0x55.
+    /// Each lane reloads both, and reads lane 63 - l's first slot and lane
+    /// l ^ 32's second with `ds_read_b32`, so the guest lane, not the host
+    /// invocation, must address each slot.
+    pub fn addtid() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 8, inline_u32(64), 0)); // v_and_b32 v8, 64, v0
+        code.push(vop2(0x1A, 8, inline_u32(2), 8)); // v_lshlrev_b32 v8, 2, v8: the wave's bytes
+        code.push(vop1(0x02, 20, vgpr(8))); // v_readfirstlane_b32 s20, v8
+        code.push(s_mov_b32(M0, 20));
+        code.extend(ds(0xB0, 0, 0, 2, 0, 0, 0)); // ds_write_addtid_b32 v2
+        code.extend([vop2(0x25, 6, LITERAL, 5), 1000]); // v_add_nc_u32 v6, 1000, v5
+        code.extend(ds(0xB0, 0, 0, 6, 0, 0, 2)); // ds_write_addtid_b32 v6 offset:512
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x8000_0001]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0001]);
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), 0x55]);
+        code.extend(ds(0xB0, 0, 0, 7, 0, 0, 0)); // ds_write_addtid_b32 v7
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(ds(0xB1, 13, 0, 0, 0, 0, 0)); // ds_read_addtid_b32 v13
+        code.extend(ds(0xB1, 14, 0, 0, 0, 0, 2)); // ds_read_addtid_b32 v14 offset:512
+        code.push(vop2(0x26, 16, inline_u32(63), 5)); // v_sub_nc_u32 v16, 63, v5
+        code.push(vop2(0x1A, 16, inline_u32(2), 16)); // v_lshlrev_b32 v16, 2, v16
+        code.push(vop2(0x25, 16, vgpr(16), 8)); // v_add_nc_u32 v16, v16, v8
+        code.extend(ds(0x36, 15, 16, 0, 0, 0, 0)); // ds_read_b32 v15, v16
+        code.push(vop2(0x1D, 17, inline_u32(32), 5)); // v_xor_b32 v17, 32, v5
+        code.push(vop2(0x1A, 17, inline_u32(2), 17)); // v_lshlrev_b32 v17, 2, v17
+        code.push(vop2(0x25, 17, vgpr(17), 8)); // v_add_nc_u32 v17, v17, v8
+        code.extend(ds(0x36, 18, 17, 0, 0, 0, 2)); // ds_read_b32 v18, v17 offset:512
+        for (area, reg) in [13, 14, 15, 18].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("addtid", code, 1024, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let first = |l: usize| {
+                if matches!(l, 0 | 31 | 32 | 63) {
+                    0x55
+                } else {
+                    input[l]
+                }
+            };
+            Some(match area {
+                0 => first(lane),
+                1 => lane as u32 + 1000,
+                2 => first(63 - lane),
+                _ => (lane ^ 32) as u32 + 1000,
+            })
+        });
+        p
+    }
+
+    /// A compiler's wave64 inclusive scan and reduction: `v_add_nc_u32_dpp`
+    /// with `row_shr:1, 2, 4, 8` (bound_ctrl) scans each 16-lane row;
+    /// `v_permlanex16_b32` with every select 15 gives each lane the other
+    /// row's total in its half, which the odd rows add; `v_readlane` of
+    /// lanes 31 and 63 then gives each half's total. Lanes store their
+    /// wave-wide prefix (the upper half adding lane 31's) and the totals.
+    pub fn reduction() -> PartialProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        for k in [1, 2, 4, 8] {
+            // v_add_nc_u32_dpp v3, v3, v3 row_shr:k bound_ctrl
+            code.extend([
+                vop2(0x25, 3, 0xFA, 3),
+                dpp(3, 0x110 | k, 0xF, 0xF, true, false),
+            ]);
+        }
+        code.extend([s_mov_b32(30, inline_neg(1)), s_mov_b32(31, inline_neg(1))]);
+        code.extend(vop3(0x378, 4, vgpr(3), 30, 31)); // v_permlanex16_b32 v4, v3, s30, s31
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 6, inline_u32(16), 5)); // v_and_b32 v6, 16, v5
+        code.push(vopc(0xC5, inline_u32(0), 6)); // v_cmp_ne_u32 vcc, 0, v6
+        code.push(vop2(0x01, 4, inline_u32(0), 4)); // v_cndmask_b32 v4, 0, v4, vcc
+        code.push(vop2(0x25, 3, vgpr(3), 4)); // v_add_nc_u32 v3, v3, v4
+        code.extend(vop3(0x360, 20, vgpr(3), inline_u32(31), 0)); // v_readlane_b32 s20, v3, 31
+        code.extend(vop3(0x360, 21, vgpr(3), inline_u32(63), 0)); // v_readlane_b32 s21, v3, 63
+        code.push(vopc(0xC3, inline_u32(32), 5)); // v_cmp_le_u32 vcc, 32, v5
+        code.push(vop1(OP_V_MOV_B32, 7, 20));
+        code.push(vop2(0x01, 7, inline_u32(0), 7)); // v_cndmask_b32 v7, 0, v7, vcc
+        code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        code.push(sop2(0x1E, 21, 21, inline_u32(16))); // s_lshl_b32 s21, s21, 16
+        code.push(sop2(0x00, 20, 20, 21)); // s_add_u32 s20, s20, s21
+        code.push(vop1(OP_V_MOV_B32, 8, 20));
+        code.extend(store_area(3, 0));
+        code.extend(store_area(8, 1));
+        code.push(S_ENDPGM);
+        let mut p = program("reduction", code, 0, 2);
+        expect(&mut p, 2, |area, lane, input| {
+            let half = |h: usize| input[32 * h..32 * h + 32].iter().sum::<u32>();
+            Some(match area {
+                0 => input[..=lane].iter().sum(),
+                _ => half(0) | half(1) << 16,
+            })
+        });
+        p
+    }
+
+    pub fn all() -> Vec<PartialProgram> {
+        vec![
+            ballots(),
+            lane_reads(),
+            dpp_rows(),
+            permlanes(),
+            swizzles(),
+            shared_dword(),
+            split_exec(),
+            addtid(),
+            reduction(),
+        ]
     }
 }
 
@@ -2250,9 +3401,14 @@ pub mod graphics_programs {
     /// Moves `values[vertex]` into `dst` by the vertex index in v0, through
     /// v9.
     fn pick(dst: u32, values: [u32; 3]) -> Vec<u32> {
+        pick_by(0, dst, values)
+    }
+
+    /// [`pick`] with the vertex index in v`index`.
+    pub(crate) fn pick_by(index: u32, dst: u32, values: [u32; 3]) -> Vec<u32> {
         let mut code = Vec::new();
         for (vertex, value) in [(1, values[1]), (2, values[2])] {
-            code.push(vopc(0xC2, inline_u32(vertex), vgpr(0))); // v_cmp_eq_u32 vcc
+            code.push(vopc(0xC2, inline_u32(vertex), vgpr(index))); // v_cmp_eq_u32 vcc
             code.extend([vop1(0x01, 9, LITERAL), value]); // v_mov_b32 v9
             let other = if vertex == 1 { LITERAL } else { vgpr(dst) };
             code.push(vop2(0x01, dst, other, 9)); // v_cndmask_b32
@@ -2315,7 +3471,8 @@ pub mod graphics_programs {
     /// and the fragment coordinate's x and y, as f32 bits.
     pub type PixelLaunch = [u32; 6];
 
-    fn options(wave: u32, stage: Stage) -> TranslateOptions {
+    /// The vertex (`stage` Vertex) or pixel program's translation options.
+    pub fn options(wave: u32, stage: Stage) -> TranslateOptions {
         let mut o = TranslateOptions::with_user_data(wave, stage, 0);
         o.vgprs = if stage == Stage::Vertex {
             vec![(0, InputValue::System(SystemValue::VertexIndex))]
@@ -2383,12 +3540,10 @@ pub mod graphics_programs {
         })
     }
 
-    /// Runs the vertex program on vertices 0, 1 and 2: its exports.
+    /// Runs the vertex program on vertices 0, 1 and 2, each a one-lane wave
+    /// (`LaneWave`): its exports, one lane per vertex.
     pub fn run_vertex(f: &Function) -> Result<Vec<ExportRecord>, String> {
-        let mut m = Machine::new(f.wave_size, 3);
-        m.system.insert(SystemValue::VertexIndex, vec![0, 1, 2]);
-        m.run(f).map_err(|e| format!("run: {e}"))?;
-        Ok(m.exports)
+        super::vertex_waves::run_lanes(f, 3, |_| Vec::new())
     }
 
     /// Runs the pixel program on `lanes` (at most a wave), interpolating from
@@ -2424,3 +3579,844 @@ pub mod graphics_programs {
         Ok(m.exports)
     }
 }
+
+/// Authored pixel programs for Quad-wave (#8 WP4b, `docs/WAVE_LOWERING.md`):
+/// each 2x2 quad is a guest wave whose lanes 0-3 are its pixels (lane
+/// `(x & 1) + 2 * (y & 1)`) and whose other lanes are absent. Every value is
+/// an integer function of the fragment coordinate, so a helper pixel's
+/// inputs are known. Each program saves the live mask, enables the quad's
+/// helpers with `s_wqm` as compilers do, computes in whole-quad mode and
+/// exports target 0 under the live mask.
+pub mod quad_waves {
+    use super::asm::*;
+    pub use super::graphics_programs::CODE_ADDRESS;
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, Stage, SystemValue};
+    use crate::translate::{InputValue, TranslateOptions};
+
+    /// An authored quad program: its name, its code for a guest wave size,
+    /// and the status bits a device run must report.
+    pub struct QuadProgram {
+        pub name: &'static str,
+        pub code: fn(u32) -> Vec<u32>,
+        pub status: u32,
+        /// Quad lanes the program kills wherever they are covered (bit k:
+        /// lane k): they compute in whole-quad mode but write nothing.
+        pub killed: u32,
+    }
+
+    /// Every quad program.
+    pub fn all() -> [QuadProgram; 12] {
+        use crate::spirv::status::ABSENT_LANE;
+        [
+            QuadProgram {
+                name: "derivatives",
+                code: derivatives,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "ballots",
+                code: ballots,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "branches",
+                code: branches,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "waterfall",
+                code: waterfall,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "spill",
+                code: spill,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "lane-two",
+                code: lane_two,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "absent-lane",
+                code: absent_lane,
+                status: ABSENT_LANE,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "helper-absent",
+                code: helper_absent,
+                status: ABSENT_LANE,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "wqm-export",
+                code: wqm_export,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "lane-slots",
+                code: lane_slots,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "spill-branch",
+                code: spill_branch,
+                status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "kill-diagonal",
+                code: kill_diagonal,
+                status: 0,
+                killed: 1 << 3,
+            },
+        ]
+    }
+
+    /// The scalar opcodes of a wave size's mask width.
+    struct Mask {
+        /// SOP1 s_mov.
+        mov: u32,
+        /// SOP1 s_wqm.
+        wqm: u32,
+        /// SOP1 s_and_saveexec.
+        and_saveexec: u32,
+        /// SOP1 s_bcnt1_i32.
+        bcnt1: u32,
+        /// SOP1 s_ff1_i32.
+        ff1: u32,
+        /// SOP1 s_quadmask.
+        quadmask: u32,
+        /// SOP2 s_and.
+        and: u32,
+        /// SOP2 s_xor.
+        xor: u32,
+    }
+
+    fn mask(wave: u32) -> Mask {
+        if wave == 32 {
+            Mask {
+                mov: 0x03,
+                wqm: 0x09,
+                and_saveexec: 0x3C,
+                bcnt1: 0x0F,
+                ff1: 0x13,
+                quadmask: 0x2C,
+                and: 0x0E,
+                xor: 0x12,
+            }
+        } else {
+            Mask {
+                mov: 0x04,
+                wqm: 0x0A,
+                and_saveexec: 0x24,
+                bcnt1: 0x10,
+                ff1: 0x14,
+                quadmask: 0x2D,
+                and: 0x0F,
+                xor: 0x13,
+            }
+        }
+    }
+
+    /// `quad_perm` DPP control: lane k reads lane `select[k]` of its quad.
+    pub const fn quad_perm(select: [u32; 4]) -> u32 {
+        select[0] | select[1] << 2 | select[2] << 4 | select[3] << 6
+    }
+
+    /// `v_mov_b32_dpp dst, src quad_perm:select` with full row and bank
+    /// masks. With `bound_ctrl` a disabled source lane reads 0; without it
+    /// the destination keeps its value.
+    fn quad_mov(dst: u32, src: u32, select: [u32; 4], bound_ctrl: bool) -> [u32; 2] {
+        [
+            vop1(OP_V_MOV_B32, dst, 0xFA),
+            dpp(src, quad_perm(select), 0xF, 0xF, bound_ctrl, false),
+        ]
+    }
+
+    /// The live mask into s[10:11] (s10 in wave32), whole-quad mode, then
+    /// v2 = x, v3 = y and v4 = the pixel's id `y << 16 | x` in every lane of
+    /// the quad.
+    fn prologue(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        vec![
+            sop1(m.mov, 10, EXEC_LO),
+            sop1(m.wqm, EXEC_LO, EXEC_LO),
+            vop1(0x07, 2, vgpr(0)),           // v_cvt_u32_f32 v2, v0
+            vop1(0x07, 3, vgpr(1)),           // v_cvt_u32_f32 v3, v1
+            vop2(0x1A, 4, inline_u32(16), 3), // v_lshlrev_b32 v4, 16, v3
+            vop2(0x1C, 4, vgpr(4), 2),        // v_or_b32 v4, v4, v2
+        ]
+    }
+
+    /// Back to the live mask, export `sources` to target 0 with the valid
+    /// mask and done, and end.
+    fn epilogue(wave: u32, sources: [u32; 4]) -> Vec<u32> {
+        let mut code = vec![sop1(mask(wave).mov, EXEC_LO, 10)];
+        code.extend(exp(0, 0xF, sources, true, true));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// v5 = bit 1 of x + y, and VCC = the lanes (under EXEC) where it is set.
+    fn condition() -> Vec<u32> {
+        vec![
+            vop2(0x25, 5, vgpr(2), 3),       // v_add_nc_u32 v5, v2, v3
+            vop2(0x1B, 5, inline_u32(2), 5), // v_and_b32 v5, 2, v5
+            vopc(0xC5, inline_u32(0), 5),    // v_cmp_ne_u32 vcc, 0, v5
+        ]
+    }
+
+    /// Derivative idioms in whole-quad mode: the horizontal and vertical
+    /// neighbour's id (fine ddx/ddy operands) and the quad's top-left id
+    /// (coarse); then, with only the live pixels, the diagonal
+    /// neighbour's id, or 0x77 where that neighbour is a helper.
+    pub fn derivatives(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend(quad_mov(5, 4, [1, 0, 3, 2], true));
+        code.extend(quad_mov(6, 4, [2, 3, 0, 1], true));
+        code.extend(quad_mov(7, 4, [0, 0, 0, 0], true));
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend([vop1(OP_V_MOV_B32, 8, LITERAL), 0x77]);
+        code.extend(quad_mov(8, 4, [3, 2, 1, 0], false));
+        code.extend(epilogue(wave, [5, 6, 7, 8]));
+        code
+    }
+
+    /// With only the live pixels: a `v_cmp` ballot, its `v_mbcnt` prefix,
+    /// `s_bcnt1`, `s_ff1` and `s_quadmask` (bytes 0, 1 and 2 of one word),
+    /// `v_readfirstlane` of the id (the first live pixel's) and `v_readlane`
+    /// of lane 2's id, a helper's when that pixel is not covered.
+    pub fn ballots(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(condition());
+        code.push(sop1(m.bcnt1, 12, VCC_LO));
+        code.push(sop1(m.ff1, 13, VCC_LO));
+        code.push(sop1(m.quadmask, 14, VCC_LO));
+        code.extend(vop3(0x365, 6, VCC_LO, inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v6, vcc_lo, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 6, VCC_HI, vgpr(6), 0)); // v_mbcnt_hi_u32_b32 v6, vcc_hi, v6
+        }
+        code.push(vop1(0x02, 16, vgpr(4))); // v_readfirstlane_b32 s16, v4
+        code.extend(vop3(0x360, 17, vgpr(4), inline_u32(2), 0)); // v_readlane_b32 s17, v4, 2
+        code.extend([sop2(0x0E, 13, 13, LITERAL), 0xFF]); // s_and_b32 s13, s13, 0xff
+        code.push(sop2(0x1E, 13, 13, inline_u32(8))); // s_lshl_b32 s13, s13, 8
+        code.push(sop2(0x1E, 14, 14, inline_u32(16))); // s_lshl_b32 s14, s14, 16
+        code.push(sop2(0x00, 12, 12, 13)); // s_add_u32 s12, s12, s13
+        code.push(sop2(0x00, 12, 12, 14)); // s_add_u32 s12, s12, s14
+        code.push(vop1(OP_V_MOV_B32, 7, 12));
+        code.push(vop1(OP_V_MOV_B32, 8, 16));
+        code.push(vop1(OP_V_MOV_B32, 9, 17));
+        code.extend(epilogue(wave, [6, 7, 8, 9]));
+        code
+    }
+
+    /// Quad-divergent control flow with only the live pixels: an `if` on the
+    /// ballot of [`condition`] (`s_and_saveexec`, `s_cbranch_execz`) holding
+    /// a quad read and an EXEC count, then a loop whose trip count differs
+    /// per pixel and per quad (`(x >> 1) + (y >> 1) + x`, modulo 4) that
+    /// reads the vertical neighbour's counter and counts EXEC each turn.
+    pub fn branches(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        // v9 = the trip count, computed in whole-quad mode.
+        code.push(vop2(0x16, 9, inline_u32(1), 2)); // v_lshrrev_b32 v9, 1, v2
+        code.push(vop2(0x16, 10, inline_u32(1), 3)); // v_lshrrev_b32 v10, 1, v3
+        code.push(vop2(0x25, 9, vgpr(9), 10)); // v_add_nc_u32 v9, v9, v10
+        code.push(vop2(0x25, 9, vgpr(9), 2)); // v_add_nc_u32 v9, v9, v2
+        code.push(vop2(0x1B, 9, inline_u32(3), 9)); // v_and_b32 v9, 3, v9
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(condition());
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.push(sop1(m.and_saveexec, 20, VCC_LO));
+        let mut then = Vec::new();
+        then.extend(quad_mov(6, 4, [1, 0, 3, 2], true));
+        then.push(sop1(m.bcnt1, 12, EXEC_LO));
+        then.push(vop2(0x25, 6, 12, 6)); // v_add_nc_u32 v6, s12, v6
+        code.push(branch(SOPP_CBRANCH_EXECZ, then.len() as i32));
+        code.extend(then);
+        code.push(sop1(m.mov, EXEC_LO, 20));
+        code.push(vop1(OP_V_MOV_B32, 7, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(0)));
+        code.push(sop1(m.mov, 22, EXEC_LO));
+        let mut body = vec![
+            vopc(0xC1, vgpr(7), 9),                // v_cmp_lt_u32 vcc, v7, v9
+            sop2(m.and, EXEC_LO, EXEC_LO, VCC_LO), // s_and exec, exec, vcc
+        ];
+        let mut turn = vec![vop2(0x25, 7, inline_u32(1), 7)]; // v_add_nc_u32 v7, 1, v7
+        turn.extend(quad_mov(10, 7, [2, 3, 0, 1], true));
+        turn.push(vop2(0x25, 8, vgpr(8), 10)); // v_add_nc_u32 v8, v8, v10
+        turn.push(sop1(m.bcnt1, 12, EXEC_LO));
+        turn.push(vop2(0x25, 8, 12, 8)); // v_add_nc_u32 v8, s12, v8
+        body.push(branch(SOPP_CBRANCH_EXECZ, turn.len() as i32 + 1));
+        body.extend(turn);
+        let back = -(body.len() as i32 + 1);
+        body.push(branch(SOPP_BRANCH, back));
+        code.extend(body);
+        code.push(sop1(m.mov, EXEC_LO, 22));
+        code.extend(epilogue(wave, [6, 7, 8, 9]));
+        code
+    }
+
+    /// A waterfall loop with only the live pixels: each turn takes the first
+    /// remaining pixel's key ((x + y) modulo 4) with `v_readfirstlane`,
+    /// handles every pixel with that key, and clears them from EXEC until
+    /// none is left. Each pixel gets `key + 16 * turn`; the last word is
+    /// the number of turns.
+    pub fn waterfall(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.push(vop2(0x1B, 5, inline_u32(3), 5)); // v_and_b32 v5, 3, v5
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.push(s_mov_b32(24, inline_u32(0)));
+        code.push(sop1(m.mov, 22, EXEC_LO));
+        let body = vec![
+            vop1(0x02, 20, vgpr(5)),           // v_readfirstlane_b32 s20, v5
+            vopc(0xC2, 20, 5),                 // v_cmp_eq_u32 vcc, s20, v5
+            sop1(m.and_saveexec, 26, VCC_LO),  // s_and_saveexec s[26], vcc
+            sop2(0x1E, 25, 24, inline_u32(4)), // s_lshl_b32 s25, s24, 4
+            sop2(0x00, 25, 25, 20),            // s_add_u32 s25, s25, s20
+            vop1(OP_V_MOV_B32, 6, 25),         // v_mov_b32 v6, s25
+            sop2(0x00, 24, 24, inline_u32(1)), // s_add_u32 s24, s24, 1
+            sop2(m.xor, EXEC_LO, 26, EXEC_LO), // s_xor exec, s[26], exec
+        ];
+        let back = -(body.len() as i32 + 1);
+        code.extend(body);
+        code.push(branch(SOPP_CBRANCH_EXECNZ, back));
+        code.push(sop1(m.mov, EXEC_LO, 22));
+        code.push(vop1(OP_V_MOV_B32, 7, 24));
+        code.extend(epilogue(wave, [6, 7, 5, 4]));
+        code
+    }
+
+    /// The lane an SGPR spill uses: past the quad, as a compiler's spill
+    /// lanes usually are.
+    pub const fn spill_lane(wave: u32) -> u32 {
+        if wave == 64 { 37 } else { 21 }
+    }
+
+    /// An SGPR spilled to a VGPR lane past the quad with `v_writelane` and
+    /// reloaded with `v_readlane`: the first live pixel's id comes back.
+    pub fn spill(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.push(vop1(0x02, 12, vgpr(4))); // v_readfirstlane_b32 s12, v4
+        let lane = inline_u32(spill_lane(wave));
+        code.extend(vop3(0x361, 40, 12, lane, 0)); // v_writelane_b32 v40, s12, lane
+        code.push(s_mov_b32(12, inline_u32(0)));
+        code.extend(vop3(0x360, 13, vgpr(40), lane, 0)); // v_readlane_b32 s13, v40, lane
+        code.push(vop1(OP_V_MOV_B32, 6, 13));
+        code.extend(epilogue(wave, [6, 4, 3, 2]));
+        code
+    }
+
+    /// `v_readlane` of lane 2's id and of lane 3's (x + y), whatever EXEC.
+    pub fn lane_two(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend(vop3(0x360, 12, vgpr(4), inline_u32(2), 0)); // v_readlane_b32 s12, v4, 2
+        code.extend(vop3(0x360, 13, vgpr(5), inline_u32(3), 0)); // v_readlane_b32 s13, v5, 3
+        code.push(vop1(OP_V_MOV_B32, 6, 12));
+        code.push(vop1(OP_V_MOV_B32, 7, 13));
+        code.extend(epilogue(wave, [6, 7, 4, 5]));
+        code
+    }
+
+    /// `v_readlane` of lane 5, which a quad's wave does not have: 0, and
+    /// the device run reports [`crate::spirv::status::ABSENT_LANE`].
+    pub fn absent_lane(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend(vop3(0x360, 12, vgpr(4), inline_u32(5), 0)); // v_readlane_b32 s12, v4, 5
+        code.push(vop1(OP_V_MOV_B32, 6, 12));
+        code.extend(epilogue(wave, [6, 4, 4, 4]));
+        code
+    }
+
+    /// `ds_bpermute_b32` in whole-quad mode where each live pixel reads its
+    /// own lane and each helper reads lane 5, which a quad's wave does not
+    /// have: only helpers read an absent lane, so a device run that reports
+    /// [`crate::spirv::status::ABSENT_LANE`] reports what a helper saw. A live
+    /// pixel exports its id, its id read back, its address and its lane.
+    pub fn helper_absent(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend(vop3(0x365, 8, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v8, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 8, inline_neg(1), vgpr(8), 0)); // v_mbcnt_hi_u32_b32 v8, -1, v8
+        }
+        code.push(vop2(0x1A, 7, inline_u32(2), 8)); // v_lshlrev_b32 v7, 2, v8
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(20)));
+        code.extend(vop3(0x101, 6, vgpr(6), vgpr(7), 10)); // v_cndmask_b32 v6, v6, v7, s[10]
+        code.extend(ds(0xB3, 9, 6, 4, 0, 0, 0)); // ds_bpermute_b32 v9, v6, v4
+        code.extend(epilogue(wave, [9, 4, 6, 8]));
+        code
+    }
+
+    /// Target 1 exported under the live mask, then the final target 0
+    /// export with the valid mask and done still in whole-quad mode, so the
+    /// helpers' EXEC bits are set at it. Helpers write nothing on the guest,
+    /// so their unwritten target 1 is not an error.
+    pub fn wqm_export(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(exp(1, 0xF, [3, 2, 4, 3], false, false));
+        code.push(sop1(m.wqm, EXEC_LO, EXEC_LO));
+        code.extend(exp(0, 0xF, [4, 2, 3, 4], true, true));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// The M0 base of [`lane_slots`]' LDS keys.
+    pub const SLOT_BASE: u32 = 0x40;
+
+    /// `ds_write_addtid_b32 data` / `ds_read_addtid_b32 vdst` at M0 +
+    /// `offset`: lane i's dword at M0 + offset + 4i.
+    pub fn addtid(write: bool, reg: u32, offset: u32) -> Vec<u32> {
+        let (lo, hi) = (offset & 0xFF, offset >> 8);
+        if write {
+            ds(0xB0, 0, 0, reg, 0, lo, hi)
+        } else {
+            ds(0xB1, reg, 0, 0, 0, lo, hi)
+        }
+    }
+
+    /// VGPR offload to LDS (`addtid`), as compilers spill per-lane values:
+    /// in whole-quad mode each lane stores its id at key `SLOT_BASE` and
+    /// x + y one wave of dwords further; the live pixels then overwrite
+    /// their first slot with id + 0x1000. After the registers are cleared,
+    /// whole-quad mode reloads both and reads the horizontal neighbour's
+    /// first slot and the vertical neighbour's second (derivative
+    /// operands): a helper's slot holds what the helper stored.
+    pub fn lane_slots(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let second = 4 * wave;
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, 12, EXEC_LO));
+        code.extend([s_mov_b32(M0, LITERAL), SLOT_BASE]);
+        code.extend(addtid(true, 4, 0));
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.extend(addtid(true, 5, second));
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend([vop2(0x25, 6, LITERAL, 4), 0x1000]); // v_add_nc_u32 v6, 0x1000, v4
+        code.extend(addtid(true, 6, 0));
+        code.push(sop1(m.mov, EXEC_LO, 12));
+        code.push(vop1(OP_V_MOV_B32, 5, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.extend(addtid(false, 7, 0));
+        code.extend(quad_mov(8, 7, [1, 0, 3, 2], true));
+        code.extend(addtid(false, 9, second));
+        code.extend(quad_mov(10, 9, [2, 3, 0, 1], true));
+        code.extend(epilogue(wave, [7, 8, 9, 10]));
+        code
+    }
+
+    /// [`spill`] with a quad-divergent `if` between the spill and its
+    /// reload, which clobbers the scalar: the first live pixel's id comes
+    /// back, and v6 is 0x99 where [`condition`] holds, else 0x11.
+    pub fn spill_branch(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.push(vop1(0x02, 12, vgpr(4))); // v_readfirstlane_b32 s12, v4
+        let lane = inline_u32(spill_lane(wave));
+        code.extend(vop3(0x361, 40, 12, lane, 0)); // v_writelane_b32 v40, s12, lane
+        code.push(s_mov_b32(12, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0x11)));
+        code.extend(condition());
+        code.push(sop1(m.and_saveexec, 20, VCC_LO));
+        let then = [
+            vop1(OP_V_MOV_B32, 6, LITERAL),
+            0x99,
+            s_mov_b32(13, inline_u32(0)),
+        ];
+        code.push(branch(SOPP_CBRANCH_EXECZ, then.len() as i32));
+        code.extend(then);
+        code.push(sop1(m.mov, EXEC_LO, 20));
+        code.extend(vop3(0x360, 13, vgpr(40), lane, 0)); // v_readlane_b32 s13, v40, lane
+        code.push(vop1(OP_V_MOV_B32, 7, 13));
+        code.extend(epilogue(wave, [7, 6, 3, 2]));
+        code
+    }
+
+    /// Kills the pixel at odd x and odd y (quad lane 3, the diagonal of lane
+    /// 0) as compilers lower a discard: its bit is cleared from the live
+    /// mask and whole-quad mode is re-entered from it, so it keeps running
+    /// for its neighbours' derivatives. Then the horizontal, vertical and
+    /// diagonal neighbours' ids and the live mask's count are exported
+    /// under the live mask.
+    pub fn kill_diagonal(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let andn2 = if wave == 64 { 0x15 } else { 0x14 };
+        let mut code = prologue(wave);
+        code.push(vop2(0x1B, 5, vgpr(2), 3)); // v_and_b32 v5, v2, v3
+        code.push(vop2(0x1B, 5, inline_u32(1), 5)); // v_and_b32 v5, 1, v5
+        code.push(vopc(0xC5, inline_u32(0), 5)); // v_cmp_ne_u32 vcc, 0, v5
+        code.push(sop2(andn2, 10, 10, VCC_LO)); // s_andn2 s10, s10, vcc
+        code.push(sop1(m.wqm, EXEC_LO, 10));
+        code.extend(quad_mov(5, 4, [1, 0, 3, 2], true));
+        code.extend(quad_mov(6, 4, [2, 3, 0, 1], true));
+        code.extend(quad_mov(7, 4, [3, 2, 1, 0], true));
+        code.push(sop1(m.bcnt1, 12, 10));
+        code.push(vop1(OP_V_MOV_B32, 8, 12));
+        code.extend(epilogue(wave, [5, 6, 7, 8]));
+        code
+    }
+
+    /// Pixel options: v0 and v1 are the fragment coordinate's x and y, and
+    /// EXEC starts with the pixels that are not helpers.
+    pub fn options(wave: u32) -> TranslateOptions {
+        let mut o = TranslateOptions::with_user_data(wave, Stage::Pixel, 0);
+        o.vgprs = (0..2u8)
+            .map(|c| (u16::from(c), InputValue::System(SystemValue::FragCoord(c))))
+            .collect();
+        o.strict_mode_writes = true;
+        o
+    }
+
+    /// Translates `program` for `wave`.
+    pub fn compile(program: &QuadProgram, wave: u32) -> Result<Function, String> {
+        compile_code(&(program.code)(wave), CODE_ADDRESS, &options(wave))
+    }
+
+    /// `program`'s pixel module for `wave`.
+    pub fn module(program: &QuadProgram, wave: u32) -> Result<crate::spirv::Module, String> {
+        module_of(&(program.code)(wave), wave)
+    }
+
+    /// The pixel module of `code` for `wave`.
+    pub fn module_of(code: &[u32], wave: u32) -> Result<crate::spirv::Module, String> {
+        let (function, plan) = compile_planned(code, CODE_ADDRESS, &options(wave))?;
+        crate::spirv::emit_pixel(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// `body` between the quad prologue (v2 = x, v3 = y, v4 = the id, in
+    /// whole-quad mode, the live mask in s10) and an export of v4.
+    pub fn wrapped(wave: u32, body: &[u32]) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend_from_slice(body);
+        code.extend(epilogue(wave, [4; 4]));
+        code
+    }
+
+    /// The pixel of quad lane `lane` in the quad whose top-left pixel is
+    /// `(x, y)`.
+    pub const fn pixel(x: u32, y: u32, lane: u32) -> (u32, u32) {
+        (x + (lane & 1), y + (lane >> 1))
+    }
+
+    /// Runs `f` on the quad whose top-left pixel is `(x, y)` (both even) as
+    /// one guest wave of four lanes (lane `k` is [`pixel`]`(x, y, k)`), with
+    /// lane `k` a helper where `helpers[k]`: what each lane writes to
+    /// target 0, `None` for helpers and pixels that write nothing.
+    pub fn run_quad(
+        f: &Function,
+        x: u32,
+        y: u32,
+        helpers: [bool; 4],
+    ) -> Result<[Option<[u32; 4]>; 4], String> {
+        let mut m = Machine::new(f.wave_size, 4);
+        let at = |lane: u32| pixel(x, y, lane);
+        let centre = |c: u32| (c as f32 + 0.5).to_bits();
+        m.system.insert(
+            SystemValue::FragCoord(0),
+            (0..4).map(|k| centre(at(k).0)).collect(),
+        );
+        m.system.insert(
+            SystemValue::FragCoord(1),
+            (0..4).map(|k| centre(at(k).1)).collect(),
+        );
+        m.system.insert(
+            SystemValue::HelperInvocation,
+            helpers.iter().map(|&h| u32::from(h)).collect(),
+        );
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(std::array::from_fn(|lane| {
+            (!helpers[lane])
+                .then(|| written(&m.exports, lane))
+                .flatten()
+        }))
+    }
+
+    /// What `lane` writes to target 0: its last export there with EXEC set,
+    /// if its last valid-mask export had EXEC set.
+    fn written(exports: &[ExportRecord], lane: usize) -> Option<[u32; 4]> {
+        let alive = exports
+            .iter()
+            .rev()
+            .find(|e| e.attr.valid_mask)
+            .is_some_and(|e| e.lanes[lane].1);
+        exports
+            .iter()
+            .rev()
+            .filter(|e| alive && e.attr.target == 0)
+            .find_map(|e| e.lanes[lane].1.then_some(e.lanes[lane].0))
+    }
+}
+
+/// Authored vertex-side programs for Lane-wave (#8 WP4a, `docs/WAVE_LOWERING.md`):
+/// each host vertex is a guest wave whose only lane is lane 0. They draw the
+/// triangle of [`graphics_programs`] with its pixel program, so a correct
+/// run gives that program pair's targets word for word.
+pub mod vertex_waves {
+    use super::asm::*;
+    use super::graphics_programs::{CODE_ADDRESS, PARAMS, POSITIONS, pick_by};
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, SystemValue};
+    use crate::translate::{
+        InputValue, PASSTHROUGH_MERGED_WAVE_INFO, PassthroughLaunch, TranslateOptions,
+    };
+
+    /// The passthrough program's launch: wave64 with the instance index.
+    pub const LAUNCH: PassthroughLaunch = PassthroughLaunch {
+        wave_size: 64,
+        user_sgprs: 0,
+        es_vgpr_comp_cnt: 3,
+    };
+
+    /// The launch primitive each vertex's v0 holds in the interpreter runs
+    /// (vertices 0, 1 and 2 in `exp prim` format).
+    pub const PRIMITIVE: u32 = 1 << 10 | 2 << 20;
+
+    /// The passthrough prologue (the guest NGG contract of #88): the
+    /// counts from `merged_wave_info` (s3) into M0, `GS_ALLOC_REQ`, EXEC
+    /// set to the lanes below the primitive count with `s_lshr_b64`, the
+    /// export of the launch primitive v0, and EXEC set to the lanes below the
+    /// vertex count.
+    pub fn prologue() -> Vec<u32> {
+        let mut code = vec![
+            sop2(0x27, VCC_HI, 3, LITERAL), // s_bfe_u32 vcc_hi, s3, 8 bits at 8: primitives
+            0x0008_0008,
+            sop2(0x0E, 0, 3, LITERAL), // s_and_b32 s0, s3, 0xff: vertices
+            0xFF,
+            sop2(0x1E, VCC_LO, VCC_HI, inline_u32(12)), // s_lshl_b32 vcc_lo, vcc_hi, 12
+            sop2(0x10, M0, 0, VCC_LO),                  // s_or_b32 m0, s0, vcc_lo
+            sopp(0x10, 9),                              // s_sendmsg GS_ALLOC_REQ
+            sop2(0x03, VCC_LO, inline_u32(64), VCC_HI), // s_sub_i32 vcc_lo, 64, vcc_hi
+            sop2(0x21, EXEC_LO, inline_neg(1), VCC_LO), // s_lshr_b64 exec, -1, vcc_lo
+        ];
+        code.extend(exp(20, 1, [0; 4], true, false)); // exp prim v0
+        code.extend([
+            sop2(0x03, VCC_LO, inline_u32(64), 0), // s_sub_i32 vcc_lo, 64, s0
+            sop2(0x21, EXEC_LO, inline_neg(1), VCC_LO), // s_lshr_b64 exec, -1, vcc_lo
+        ]);
+        code
+    }
+
+    /// Wave probes into v18, which a one-lane wave makes 0 for every vertex
+    /// (v5 is the vertex index, v8 the instance index):
+    /// `s_bcnt1_i32_b64` of EXEC - 1; `v_mbcnt` over all lanes;
+    /// `v_readfirstlane` of the vertex index xor the vertex index; the
+    /// instance index; and, in a region where only vertex 1 is active
+    /// (`v_cmpx`, `s_cbranch_execz`), the region's EXEC count - 1.
+    pub fn probes() -> Vec<u32> {
+        let mut code = vec![
+            sop1(0x10, 4, EXEC_LO),            // s_bcnt1_i32_b64 s4, exec
+            sop2(0x03, 4, 4, inline_u32(1)),   // s_sub_i32 s4, s4, 1
+            vop1(0x01, 20, vgpr(5)),           // v_mov_b32 v20, v5
+            vop1(0x02, 5, vgpr(20)),           // v_readfirstlane_b32 s5, v20
+            vop2(0x1D, 21, 5, 5),              // v_xor_b32 v21, s5, v5
+            vop1(0x01, 22, inline_u32(1)),     // v_mov_b32 v22, 1
+            sop1(0x04, 6, EXEC_LO),            // s_mov_b64 s[6:7], exec
+            vopc(0xD2, inline_u32(1), 5),      // v_cmpx_eq_u32 1, v5
+            branch(0x08, 2),                   // s_cbranch_execz past the region
+            sop1(0x10, 9, EXEC_LO),            // s_bcnt1_i32_b64 s9, exec
+            vop1(0x01, 22, 9),                 // v_mov_b32 v22, s9
+            sop1(0x04, EXEC_LO, 6),            // s_mov_b64 exec, s[6:7]
+            vop2(0x25, 22, inline_neg(1), 22), // v_add_nc_u32 v22, -1, v22
+        ];
+        code.extend(vop3(0x365, 19, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v19, -1, 0
+        code.extend(vop3(0x366, 19, inline_neg(1), vgpr(19), 0)); // v_mbcnt_hi_u32_b32 v19, -1, v19
+        code.extend([
+            vop2(0x1C, 18, 4, 19),        // v_or_b32 v18, s4, v19
+            vop2(0x1C, 18, vgpr(21), 18), // v_or_b32 v18, v21, v18
+            vop2(0x1C, 18, vgpr(8), 18),  // v_or_b32 v18, v8, v18
+            vop2(0x1C, 18, vgpr(22), 18), // v_or_b32 v18, v22, v18
+        ]);
+        code
+    }
+
+    /// The triangle's position into v10..v13 and attribute 0 into v14..v17
+    /// by the vertex index in v`index`, attribute 0's x and y raised by v18,
+    /// and the exports.
+    fn triangle(index: u32) -> Vec<u32> {
+        let mut code = Vec::new();
+        for c in 0..4 {
+            code.extend(pick_by(
+                index,
+                10 + c as u32,
+                POSITIONS.map(|p| p[c].to_bits()),
+            ));
+            code.extend(pick_by(
+                index,
+                14 + c as u32,
+                PARAMS.map(|p| p[c].to_bits()),
+            ));
+        }
+        code.push(vop2(0x25, 14, vgpr(18), 14)); // v_add_nc_u32 v14, v18, v14
+        code.push(vop2(0x25, 15, vgpr(18), 15)); // v_add_nc_u32 v15, v18, v15
+        code.extend(exp(12, 0xF, [10, 11, 12, 13], true, false)); // pos0
+        code.extend(exp(32, 0xF, [14, 15, 16, 17], false, false)); // param0
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// A passthrough NGG program in the guest's shape: [`prologue`],
+    /// [`probes`], and the triangle by the vertex index in v5.
+    pub fn passthrough() -> Vec<u32> {
+        let mut code = prologue();
+        code.extend(probes());
+        code.extend(triangle(5));
+        code
+    }
+
+    /// A hardware vertex program (v0 the vertex index) that reads lane 5 of
+    /// its vertex index (`v_readlane_b32`) into v18: lane 5 does not exist,
+    /// so the read gives 0 and the device sets `ABSENT_LANE`.
+    pub fn absent_lane() -> Vec<u32> {
+        read_lane(5)
+    }
+
+    /// [`absent_lane`] reading `lane` (at most 64). The lane is masked to
+    /// the wave size, as on the guest, so lane 64 is lane 0: the vertex's
+    /// own index.
+    pub fn read_lane(lane: u32) -> Vec<u32> {
+        let mut code = vop3(0x360, 4, vgpr(0), inline_u32(lane), 0); // v_readlane_b32 s4, v0, lane
+        code.push(vop1(0x01, 18, 4)); // v_mov_b32 v18, s4
+        code.extend(triangle(0));
+        code
+    }
+
+    /// [`probes`] and the triangle in a hardware vertex program (v5 the
+    /// vertex index, v8 the instance index; [`probe_options`]).
+    pub fn lane_probes() -> Vec<u32> {
+        let mut code = probes();
+        code.extend(triangle(5));
+        code
+    }
+
+    /// Options for [`lane_probes`]. Without optimisation the function keeps
+    /// its lane operations, so the emitter lowers them itself.
+    pub fn probe_options(wave: u32, optimize: bool) -> TranslateOptions {
+        let mut options = vertex_options(wave);
+        options.vgprs = vec![
+            (5, InputValue::System(SystemValue::VertexIndex)),
+            (8, InputValue::System(SystemValue::InstanceIndex)),
+        ];
+        options.optimize = optimize;
+        options
+    }
+
+    /// The passthrough program's options ([`TranslateOptions::ngg_passthrough`]).
+    pub fn passthrough_options() -> TranslateOptions {
+        let mut options = TranslateOptions::ngg_passthrough(LAUNCH).expect("63 user SGPRs at most");
+        options.strict_mode_writes = true;
+        options
+    }
+
+    /// Options for a hardware vertex program: v0 the vertex index.
+    pub fn vertex_options(wave: u32) -> TranslateOptions {
+        let mut options = TranslateOptions::with_user_data(wave, crate::ssa::Stage::Vertex, 0);
+        options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+        options.strict_mode_writes = true;
+        options
+    }
+
+    pub fn compile(code: &[u32], options: &TranslateOptions) -> Result<Function, String> {
+        compile_code(code, CODE_ADDRESS, options)
+    }
+
+    pub fn module(
+        code: &[u32],
+        options: &TranslateOptions,
+    ) -> Result<crate::spirv::Module, String> {
+        let (function, plan) = compile_planned(code, CODE_ADDRESS, options)?;
+        crate::spirv::emit_vertex(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Runs `f` on vertices `0..vertices`, each a one-lane wave
+    /// (`Machine::new(wave, 1)`) with vertex index v, instance index 0, the
+    /// launch primitive [`PRIMITIVE`] and the extra system values
+    /// `system(v)`: the exports, one lane per vertex. Every vertex must make
+    /// the same sequence of exports.
+    pub fn run_lanes(
+        f: &Function,
+        vertices: u32,
+        system: impl Fn(u32) -> Vec<(SystemValue, u32)>,
+    ) -> Result<Vec<ExportRecord>, String> {
+        let mut merged: Vec<ExportRecord> = Vec::new();
+        for v in 0..vertices {
+            let mut m = Machine::new(f.wave_size, 1);
+            m.system.insert(SystemValue::VertexIndex, vec![v]);
+            m.system.insert(SystemValue::InstanceIndex, vec![0]);
+            m.system.insert(SystemValue::NggPrimitive, vec![PRIMITIVE]);
+            for (value, x) in system(v) {
+                m.system.insert(value, vec![x]);
+            }
+            m.run(f).map_err(|e| format!("vertex {v}: {e}"))?;
+            if v == 0 {
+                merged = m.exports;
+                continue;
+            }
+            if m.exports.len() != merged.len()
+                || m.exports.iter().zip(&merged).any(|(a, b)| a.attr != b.attr)
+            {
+                return Err(format!("vertex {v} exports differently"));
+            }
+            for (record, lane) in merged.iter_mut().zip(m.exports) {
+                record.lanes.extend(lane.lanes);
+            }
+        }
+        Ok(merged)
+    }
+
+    /// The passthrough program as one wave of `vertices` lanes, as the guest
+    /// would pack them with one primitive: s3 counts all of them. Translated
+    /// without optimisation, since a vertex function's optimised form is a
+    /// one-lane wave's. Its position and attribute 0 match the one-lane runs
+    /// except for the probes, which depend on the packing.
+    pub fn run_packed(vertices: u32) -> Result<Vec<ExportRecord>, String> {
+        run_counts(vertices, 1)
+    }
+
+    /// [`run_packed`] with `primitives` primitives in s3 as well.
+    pub fn run_counts(vertices: u32, primitives: u32) -> Result<Vec<ExportRecord>, String> {
+        let mut options = passthrough_options();
+        options.optimize = false;
+        let merged = PASSTHROUGH_MERGED_WAVE_INFO & !0xFFFF | vertices | primitives << 8;
+        options.sgprs[3] = (3, InputValue::Const(merged));
+        let f = compile(&passthrough(), &options)?;
+        let mut m = Machine::new(f.wave_size, vertices);
+        m.system
+            .insert(SystemValue::VertexIndex, (0..vertices).collect());
+        m.system
+            .insert(SystemValue::InstanceIndex, vec![0; vertices as usize]);
+        m.system.insert(
+            SystemValue::NggPrimitive,
+            vec![PRIMITIVE; vertices as usize],
+        );
+        m.run(&f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
+    }
+}
+
+/// Authored NGG primitive-shader fixtures for the mesh lowering (#88).
+pub mod ngg;

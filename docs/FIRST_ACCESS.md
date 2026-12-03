@@ -214,6 +214,9 @@ data group no longer has a readback, and table rows have six words, not eight:
 | 262,144 | 262,208 | 786,608 | 524,352 | 9 |
 | 1,048,576 | 1,048,640 | 3,145,904 | 2,097,216 | 9 |
 
+The same post-merge allocation/upload counts were independently reproduced on
+RTX 5090 / driver 617.42 at integration source `175c72c0`.
+
 Every case reads the sentinel at the end of the allocation, matches its exact
 payload and counter=1, and retires to zero live allocations/bytes. These are size
 and operation-count measurements, not timing or frame-rate claims.
@@ -295,3 +298,8 @@ alias overwrite/concurrency policy and native CPU coherence; #6 owns image forma
 and publication. Noncoherent host-visible hardware and a second GPU vendor remain
 untested here. No private title inputs were used and no game was launched. Required
 dependency reviews and integrated title gates remain open.
+
+Status eviction is conservative: after an outcome is evicted, every token at or
+below that token is stale, including older successful tokens. Publication counts
+remain exact and separate from the private token frontier. A final permitted visit
+that empties the traversal stack is NoHit; TraversalLimit requires pending work.

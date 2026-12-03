@@ -50,6 +50,12 @@ is waited on at ALL_COMMANDS; the final batch signals the new value at ALL_COMMA
 There are no forward same-queue waits or host signals on this retirement timeline.
 Guest queue/wait/cache decoding remains #19; replay rejects queues other than zero.
 
+Read-only groups are always uploaded, never imported as host memory.
+[Host memory import](HOST_MEMORY_IMPORT.md) records the #111 measurements and
+that decision. The import code is compiled only for that measurement, so the
+scheduler cannot import. `AllocationUsage::imported_bytes` counts imports, and
+a hardware test asserting that it stays zero is a tripwire for wiring one in.
+
 ## Completion, retirement and failure
 
 Opaque tokens contain an instance epoch and timeline value. A token from another
@@ -64,7 +70,7 @@ or successful command recording cannot advance GPU completion. Caller-visible
 success requires all required outputs to have been published and retirement checks
 to have succeeded.
 
-The persistent command pool, timeline, and the two compute pipelines and fetched
+The persistent command pool, timeline, and the three compute pipelines and fetched
 draw pipeline (with their layouts and shaders) are created once per device and
 outlive every batch. Each sealed batch owns command buffers, buffers/memory,
 staging, descriptor pools/sets and image/view resources. Resources are destroyed
@@ -155,7 +161,8 @@ Limits are synthetic safety bounds, not asserted target-title requirements:
   neither read back nor charged for it. Driver padding, metadata, resident and
   committed memory are not inferred from these logical counters.
 - At most 64 publication intervals per backing; overlapping output declarations
-  are rejected. The existing memory service's 1,024-publication cap also applies.
+  are normalized to their disjoint canonical byte union. Original operation views
+  are retained, so overlapping writes execute in order and holes stay unchanged. The existing memory service's 1,024-publication cap also applies.
 - Timeline values cannot wrap or exceed the device's maximum outstanding value
   difference. No unbounded retries, command recording or queue inbox exists.
 - Replay retains its 16 MiB file/backing and 256-record bounds and shared byte-work
@@ -262,33 +269,127 @@ commands/shaders, first-access residency, broader alias/image conversions,
 native CPU interception and all title gameplay/performance gates remain #4-#6,
 #17/#19/#21 and the [playability contract](PLAYABILITY.md).
 
+## Resource binding without per-dispatch allocation (#111)
+
+`nw_vulkan::binding` binds translated modules' resources with O(1) host work
+per dispatch and no descriptor pool or set created per dispatch. The #22
+driver above still uses per-dispatch pools; moving it is a follow-up.
+
+**Measurement.** The ignored `binding::measure` test records 4,096 dispatches.
+Each dispatch has a distinct control record and a disjoint data range within
+one of 64 buffers. Each model prepares 16 user-data words and its shader reads
+the first word from the chosen transport, then writes the output and status.
+One execution of each model checks every status and output word with zero
+core or synchronization validation messages, including teardown. The timing
+pass measures recording only, with validation disabled. Pools and command
+buffers created by one run are freed before the next.
+
+Release build of `67c636ac` on Windows x64, NVIDIA GeForce RTX 5090 (driver
+617.42, Vulkan 1.4.351). Median of nine runs with the minimum in parentheses,
+in nanoseconds per dispatch.
+
+| Model | ns per dispatch |
+| --- | ---: |
+| New pool and set per dispatch | 669.4 (652.1) |
+| Bindless array, update-after-bind, partially bound, push base | 144.9 (142.9) |
+| Bindless array with pushed user data | 150.5 (148.4) |
+| `VK_EXT_descriptor_buffer` | 128.8 (128.0) |
+| Descriptor buffer with pushed user data | 151.7 (149.5) |
+
+Earlier timings used overlapping writable ranges without a dependency and the
+push variants read control-buffer words. They are excluded. The corrected
+measurement covers one discrete GPU and is sensitive to host load.
+
+**Decision.** Use descriptor buffers with user data in the control record.
+This keeps the translated modules' set layout of a control binding followed
+by plan buffers. The descriptor-buffer path recorded about 5.2 times faster
+than per-dispatch pools and 11% faster than the bindless array in this workload.
+Pushing user data added a command while the control record still held status.
+`run_compute_batch`'s GPU test enforces the unchanged layout by running an
+emitter-lowered module through the ring.
+
+**Profile gate.** Devices without the selected binding model receive an
+explicit error. `binding::check`
+needs Vulkan 1.3, `bufferDeviceAddress`, `VK_EXT_descriptor_buffer` with
+`descriptorBuffer`, at least one (resource) descriptor-buffer binding, and
+`maxResourceDescriptorBufferRange` and
+`resourceDescriptorBufferAddressSpaceSize` covering the ring. A device that
+fails returns `Error::UnsupportedBinding(rejection)` naming the first missing
+item. Only `check` creates the `Supported` proof that
+`Features::descriptor_buffer` needs, so no device enables the model without
+passing a gate. The proof does not name its device; the caller pairs it with
+the device whose profile it checked, as `run_compute_batch` does. `the_gate_names_the_first_missing_requirement` enforces each
+rejection. The measured device passes.
+
+**Decision: fixed-size records retired by timeline value** — because
+completion is in submission order on the single queue, so a FIFO of records
+tagged with the submission's timeline value frees exactly the completed ones,
+in O(1) each, as the scheduler's `poll` retires its prefix. A record holds one
+dispatch's control words, at `minStorageBufferOffsetAlignment`, and its
+descriptor set, at `descriptorBufferOffsetAlignment`. When every record is
+live, the runner waits for the oldest value. It retires the waited prefix
+before reusing records. The prefix test separately waits on an older value
+after a later submission has finished, and checks that the wait reports only
+the older value.
+
+**Runner.** `binding::run_compute_batch` runs one emitter-lowered compute module
+once per dispatch, each with its own user data, table and buffers. Buffers are
+packed into one host buffer at aligned offsets; descriptors address ranges of it
+and of the persistently mapped, host-coherent control and descriptor buffers.
+Each submission binds the descriptor buffer once and sets one offset per
+dispatch, then a shader-write to host-read barrier, and signals the next
+timeline value; its command buffer is a sealed batch retired by that value.
+Bindings of one dispatch may not alias (`Error::GuestInterface`).
+The runner consumes authored snapshots and accepts only compute modules.
+
+Costs: per dispatch O(b + c) host time for b bindings and c control words, all
+bounded by the module's interface: one fixed-size `vkGetDescriptorEXT` per
+binding, one control-word copy, one offsets command and the dispatch. Ring
+reservation and retirement are O(1). Device memory is O(r (b + c)) for r
+records, plus the packed buffers; host memory is O(d (b + c) + w) for d
+dispatches and w buffer words, because every dispatch's inputs, statuses and
+outputs are kept. Admission sorts the guest ranges of each dispatch to check
+aliasing, so total batch host time is O(d (b log b + c) + w). A submission
+adds one command buffer.
+
+**Evidence.** `batched_dispatches_rebind_through_the_descriptor_ring` runs 256
+dispatches of the `int_ops` fixture with random inputs through 16 records, 4
+per submission on the RTX 5090: 64 submissions, 60 waits, 240 record reuses and
+768 descriptor writes. Every third dispatch binds its output
+away from its V# base, so its status must be `BINDING_BASE` and its output
+untouched; this checks each status is read from its own record after
+retirement. Every other dispatch's output equals the interpreter's with a zero
+status. Validation reports zero messages. The authored tests also check ring
+wraparound, initialized host mappings, mapped lengths and invalid batch inputs.
+`records` is at most `binding::MAX_RECORDS` (65,536).
+
+**Limits.** Synchronization validation has blind spots for accesses through
+descriptor buffers. Disjoint ranges, barriers, the waited prefix and exact
+output tests provide independent checks. The corrected benchmark leaves AMD,
+graphics, images, samplers and RenderDoc capture outside its coverage. The
+runner's wait and submit failures follow the existing `Gpu` error and
+quarantine policy. Those failure paths lack dedicated fault injection here.
+
 ## Integration with concurrent work
 
-#38-#41 are merged into `main`, and this branch merges them:
+The integration branch combines Joao's #38-#41 and #42-#44 with merge commits,
+preserving their authors and failure coverage. CPU and GPU replay use #38's v2
+changed-backing generation schema; GPU entries exclude external CPU writes and
+retain completed writes on partial failure. #40 matrix and #41 presentation CLI
+commands coexist with GPU replay and authored guest execution.
 
-- **Report format (#38):** GPU replay fills each submission's `generations`
-  as CPU replay does: the backings whose canonical version changed during it,
-  with the new version. `GpuEvidence::generations` still records every
-  backing's version after each submission.
-- **One fault-injection mechanism (#39):** `gpu::injected(Call)` is the only
-  one. `gpu::FAULT` holds a `Fault`: `Fault::Call(call, result)` fails the
-  next call of that kind once, as #39's tests use it, and `Fault::Nth { at,
-  count }` counts every call and fails call `at` with
-  `ERROR_OUT_OF_DEVICE_MEMORY`, as the scheduler's tests use it. The former
-  `schedule_driver::checkpoint()` sites became `Call::Allocate` (already at
-  that point), `Call::Flush`, `Call::Invalidate`, `Call::Descriptor` and, after
-  a real submission in `Gpu::enqueue`, `Call::Submitted`, whose failure still
-  means an unknown outcome. #39's `Call::Submit` fails before submitting, so it
-  isn't reused there.
-- **Unknown completion (#41):** `Gpu::mark_unknown` also sets `uncertain`, so a
-  later `completed` can't declare the device idle, and `wait_idle` keeps
-  `in_flight` set for an uncertain submission. `Gpu::enqueue` is separate from
-  the synchronous submit helper, and draw recording shares the existing
-  image/pipeline helpers.
+Presentation now uses explicit retirement fences and fallible finalization.
+Rendering completion alone is not presentation retirement. The identical #42
+read-lease API is shared with the loader and executor. See
+[integration and coherent aliases](INTEGRATION_COHERENCE.md) for combined evidence,
+limits and remaining integration gates. Independent cost/ownership review is
+required before main merge; title playability remains unverified.
 
-Rendering completion is not presentation completion. The CLI keeps #40's
-`matrix` and #41's `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API is already included
-here as the small prerequisite; its loader/executor changes remain on that PR.
-Independent review of costs, unsafe ownership and integration is required before
-merge. Required missing evidence must remain visible rather than closing #22 by
-claiming title playability.
+The integrated failure mechanism lives in `gpu::FAULT`: named `Fault::Call`
+failures, counted `Fault::Nth` failures, and invalid timeline `Fault::Counter`
+samples share one test-only state. `injected` covers allocation, flush, invalidate,
+descriptor setup, submission/wait and presentation/finalization. `Submitted`
+occurs after a real enqueue and preserves unknown-completion quarantine; it is
+separate from the pre-submit failure. No environment variable enables injection.
+A raw completion sample below the last observation or above the last accepted
+submission quarantines the device before it can clear its in-flight state.

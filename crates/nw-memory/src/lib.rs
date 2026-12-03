@@ -1,9 +1,13 @@
 //! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+mod epoch;
 mod finalize;
+pub use epoch::{CpuEpoch, CpuSeal, MAX_CPU_EPOCH_MAPPINGS, NativeMappings};
+pub mod native_plan;
+pub use nw_host::native::Counts as NativeCounts;
 mod snapshot;
 mod storage;
-pub use finalize::{CleanupFailure, initial_storage_cost};
+pub use finalize::{CleanupFailure, initial_storage_cost, mapped_storage_cost};
 pub use snapshot::{MappingInfo, MappingSnapshot};
 #[cfg(test)]
 mod tests;
@@ -301,6 +305,7 @@ struct Inner {
     limit: usize,
     backend: Backend,
     closing: AtomicBool,
+    native_failure: Mutex<Option<nw_host::native::Failure>>,
 }
 #[derive(Clone)]
 pub struct Memory(Arc<Inner>);
@@ -371,7 +376,33 @@ impl Memory {
             limit,
             backend,
             closing: AtomicBool::new(false),
+            native_failure: Mutex::new(None),
         }))
+    }
+    /// Retained primary and cleanup diagnostics of the first native placement or
+    /// retirement failure. Taking diagnostics does not reopen a closed session.
+    pub fn take_native_failure(&self) -> Option<nw_host::native::Failure> {
+        self.0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+    fn record_native_failure(&self, failure: nw_host::native::Failure) -> Error {
+        let error = failure
+            .primary
+            .raw_os_error()
+            .map(Error::Host)
+            .unwrap_or(Error::Host(-1));
+        let mut slot = self
+            .0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(failure);
+        }
+        error
     }
     pub fn allocate(&self, size: usize) -> Result<BackingId, Error> {
         if size == 0 {
@@ -826,7 +857,20 @@ impl Memory {
         ranges: &[(Mapping, ByteRange)],
         expected_version: u64,
     ) -> Result<Publication, Error> {
-        if ranges.is_empty() || ranges.len() > 64 {
+        self.begin_publication_ranges_checked(ranges, expected_version, &[])
+    }
+    /// Reserve disjoint output ranges while atomically validating all original
+    /// mapping intents, including views removed from an overlapping write union.
+    /// Both slices are limited to 64; required mappings must alias the output
+    /// backing and require Read or ReadWrite. Generation and permissions are
+    /// checked under the space and backing locks before ownership is acquired.
+    pub fn begin_publication_ranges_checked(
+        &self,
+        ranges: &[(Mapping, ByteRange)],
+        expected_version: u64,
+        required_mappings: &[(Mapping, Protection)],
+    ) -> Result<Publication, Error> {
+        if ranges.is_empty() || ranges.len() > 64 || required_mappings.len() > 64 {
             return Err(Error::Capacity);
         }
         let mut s = lock(&self.0.space)?;
@@ -857,20 +901,36 @@ impl Memory {
             previous_end = start + range.len();
             parts.push((e, range));
         }
+        let mut required = Vec::with_capacity(required_mappings.len());
+        for &(mapping, protection) in required_mappings {
+            let entry = Self::entry(&s, mapping)?;
+            if Some(entry.backing.id) != backing {
+                return Err(Error::Overlap);
+            }
+            if protection == Protection::None {
+                return Err(Error::Permission);
+            }
+            required.push((entry, protection));
+        }
         let e = &parts[0].0;
         let mut a = lock(&e.backing.access)?;
         if a.busy() {
             return Err(Error::Busy);
         }
-        // Every part is an alias of this backing. A protection change on any of
-        // them can't be in progress here, as it makes the backing busy, and none
-        // can start while the space lock is held. One that finished after the
-        // check above is seen here, so check every part again.
-        if parts
-            .iter()
-            .any(|(e, _)| e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8)
-        {
-            return Err(Error::Permission);
+        // A protection change can't be in progress here, as it makes the backing
+        // busy, and none can start while this lock is held.
+        for (entry, _) in &parts {
+            if entry.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8 {
+                return Err(Error::Permission);
+            }
+        }
+        for (entry, protection) in &required {
+            let current = entry.protection.load(Ordering::Acquire);
+            if current == Protection::None as u8
+                || (*protection == Protection::ReadWrite && current != Protection::ReadWrite as u8)
+            {
+                return Err(Error::Permission);
+            }
         }
         if a.version != expected_version {
             return Err(Error::Conflict);
@@ -941,14 +1001,8 @@ impl Memory {
     /// Prevent new operations. Returns Busy while retained operations/leases remain.
     /// Call again after producers have completed/cancelled; no implicit destruction.
     pub fn shutdown(&self) -> Result<(), Error> {
+        self.close_admission();
         let mut s = lock(&self.0.space)?;
-        s.closing = true;
-        self.0.closing.store(true, Ordering::Release);
-        for b in s.backings.values() {
-            // Synchronize notification with the predicate check in acquire().
-            let _guard = lock(&b.access)?;
-            b.wake_all();
-        }
         if s.allocating != 0
             || s.table_pins != 0
             || !s.operations.is_empty()
@@ -974,6 +1028,20 @@ impl Memory {
         drop(views);
         drop(backings);
         Ok(())
+    }
+
+    // Close admission and wake every waiter even if an earlier mutex is
+    // poisoned. Only closure flags/notifications are touched through poison;
+    // no metadata invariant is repaired, and normal access still returns error.
+    // Call without backing/view guards. O(all allocated backings).
+    fn close_admission(&self) {
+        let mut space = self.0.space.lock().unwrap_or_else(|e| e.into_inner());
+        space.closing = true;
+        self.0.closing.store(true, Ordering::Release);
+        for backing in space.backings.values() {
+            let _guard = backing.access.lock();
+            backing.wake_all();
+        }
     }
     pub fn allocated_bytes(&self) -> Result<usize, Error> {
         Ok(lock(&self.0.space)?.allocated)
@@ -1059,6 +1127,109 @@ impl CpuLease {
     /// Canonical offset of this mapping; ownership pins its mapping generation.
     pub fn backing_offset(&self) -> usize {
         self.entry.offset
+    }
+    /// Maps `range` of this read lease's mapping for a device to import by
+    /// address. The window is `range` widened to multiples of `alignment` in
+    /// the backing, and must lie inside this mapping's part of it, so a device
+    /// is never given bytes outside the leased mapping.
+    ///
+    /// The import holds its own read reservation, so while it lives no CPU
+    /// writer, publication, protection change, unmap or free can touch the
+    /// backing, whatever happens to this lease. Drop it only after the device
+    /// has finished every use of its address.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidOperation`: a write lease, an `alignment` that is not a power
+    ///   of two, a Model backend (no OS storage), or an OS address that is not
+    ///   a multiple of `alignment`.
+    /// - `OutOfBounds`: `range` or its aligned window leaves this mapping.
+    /// - `Permission`: the mapping allows no access.
+    /// - `Conflict`: the backing's version is not `expected_version`.
+    ///
+    /// O(1) and no allocation, plus one OS mapping. Takes only this backing's
+    /// access lock, never the address-space lock.
+    pub fn host_import(
+        &self,
+        range: ByteRange,
+        alignment: usize,
+        expected_version: u64,
+    ) -> Result<HostImport, Error> {
+        if !self.read_only || !alignment.is_power_of_two() {
+            return Err(Error::InvalidOperation);
+        }
+        let offset = self.resolve(range.start(), range.len() as usize, false)?;
+        let mapping = self.entry.mapping.range;
+        let start = self.entry.offset + offset;
+        let end = start + range.len() as usize;
+        let first = start & !(alignment - 1);
+        let window_end = end
+            .checked_next_multiple_of(alignment)
+            .ok_or(Error::Overflow)?;
+        if first < self.entry.offset || window_end > self.entry.offset + mapping.len() as usize {
+            return Err(Error::OutOfBounds);
+        }
+        let pin = {
+            let mut a = lock(&self.entry.backing.access)?;
+            if a.version != expected_version {
+                return Err(Error::Conflict);
+            }
+            // This lease's own reservation keeps writers, publications and
+            // edits out, so another reader can always join.
+            a.readers += 1;
+            CpuLease {
+                entry: self.entry.clone(),
+                read_only: true,
+            }
+        };
+        let window = self
+            .entry
+            .backing
+            .storage
+            .host_window(first, window_end - first)?;
+        if !window.address().as_ptr().addr().is_multiple_of(alignment) {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(HostImport {
+            window,
+            offset: start - first,
+            version: expected_version,
+            _pin: pin,
+        })
+    }
+}
+
+/// An OS window of a canonical backing for a device to import by address,
+/// from [`CpuLease::host_import`]. Safe code can't write through it. Fields
+/// drop in order: the window is unmapped before its read reservation ends.
+pub struct HostImport {
+    window: nw_host::HostWindow,
+    offset: usize,
+    version: u64,
+    _pin: CpuLease,
+}
+impl HostImport {
+    /// The window's first byte, a multiple of the requested alignment. Valid
+    /// for reads of [`Self::len`] bytes, unchanging, while `self` lives. This
+    /// crate never dereferences it.
+    pub fn address(&self) -> std::ptr::NonNull<u8> {
+        self.window.address()
+    }
+    /// Window bytes, a multiple of the requested alignment.
+    pub fn len(&self) -> usize {
+        self.window.len()
+    }
+    /// Never true: windows are not empty.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    /// Where the imported range starts in the window.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+    /// The backing's content version, fixed while this lives.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 }
 impl Drop for CpuLease {

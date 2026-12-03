@@ -1,24 +1,38 @@
-//! Heap allocations per exact copy. This binary counts every allocation, so it
-//! holds a single test.
+//! Calling-thread heap allocations per synchronous exact copy.
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 struct Counting;
 
-static CALLS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // Const initialization and no destructor keep the allocator hook allocation-free.
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: every call forwards to `System` with the caller's arguments, so
-// `System`'s guarantees hold; the counter doesn't touch the memory.
+fn increment(counter: &Cell<usize>) {
+    counter.set(counter.get().wrapping_add(1));
+}
+
+fn count() {
+    let _ = CALLS.try_with(increment);
+}
+
+// SAFETY: every call forwards unchanged arguments to System and leaves memory
+// ownership with that allocator. The counter updates a destructor-free TLS
+// Cell without allocating or touching the managed memory. try_with tolerates
+// unavailable TLS and wrapping arithmetic cannot unwind.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed);
+        count();
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed);
+        count();
         // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -29,7 +43,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed);
+        count();
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
         unsafe { System.realloc(ptr, layout, size) }
     }
@@ -38,13 +52,47 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Allocations made by `calls` repetitions of `op`.
+/// Allocations on this thread during `calls` repetitions of `op`.
 fn allocations(calls: usize, mut op: impl FnMut()) -> usize {
-    let before = CALLS.load(Relaxed);
+    let before = CALLS.with(Cell::get);
     for _ in 0..calls {
         op();
     }
-    CALLS.load(Relaxed) - before
+    CALLS.with(Cell::get).wrapping_sub(before)
+}
+
+#[test]
+fn allocation_counter_wraps_without_unwinding() {
+    let counter = Cell::new(usize::MAX);
+    increment(&counter);
+    assert_eq!(counter.get(), 0);
+}
+
+#[test]
+fn allocations_on_another_thread_are_excluded() {
+    let measure = AtomicBool::new(false);
+    let measured = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait = |flag: &AtomicBool| {
+        while !flag.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "allocation probe timed out");
+            std::thread::yield_now();
+        }
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            wait(&measure);
+            let count = allocations(1, || drop(std::hint::black_box(vec![7u8; 4096])));
+            measured.store(true, Ordering::Release);
+            count
+        });
+        let count = allocations(1, || {
+            measure.store(true, Ordering::Release);
+            wait(&measured);
+        });
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(count, 0);
+    });
 }
 
 #[test]

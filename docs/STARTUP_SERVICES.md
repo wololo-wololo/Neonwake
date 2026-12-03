@@ -9,7 +9,8 @@ dispatcher, `nw_exec::services::Dispatcher`). The first two are non-executing.
 Marshalling, waits and providers run over the execution coordinator's
 interface without changing it, and are proved on the model port only. None of
 them binds a relocation or closes #67 or #16. A benchmark suite measures
-all of them (see Startup service benchmarks).
+all of them (see Startup service benchmarks). The POSIX adapter is described
+in [POSIX clock_gettime](POSIX_CLOCK_GETTIME.md).
 
 ## Provider registry
 
@@ -548,7 +549,8 @@ registry keeps their imports `Unsupported`.
 
 `nw_exec::services::Dispatcher` holds the first concrete providers:
 read-only files over nw-kernel capability mounts, and events and mutexes
-over the two-phase wait table. It is proved on the model port only, and no
+over the two-phase wait table. The canonical Machine integration is covered in
+[Canonical Machine service sessions](CANONICAL_SERVICE_SESSION.md). No
 real import is bound.
 
 ### Which services, and why
@@ -581,7 +583,8 @@ keys (`svc-module`, `svc-library`, `nid-*`).
 The thread, key and errno services are listed in Threads, thread keys and
 errno below.
 
-Every failure is the negated guest error number in RAX, sign-extended from
+The abstract services listed above return the negated guest error number in RAX,
+sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
 variables, sleeps, directories and module loading have no service.
@@ -915,10 +918,10 @@ would give the same register value today.
 - **Decision: failures return the negated FreeBSD error number in RAX** —
   because FreeBSD system calls return the error number in a register, and
   `pthread_*` functions return it directly. Slice 6 added a per-thread
-  errno word (`ErrnoLocation`), which the guest's libc writes; services
-  never do. Every success here (descriptor, count,
-  offset <= `i64::MAX`, 0) is non-negative, so the sign is unambiguous. A
-  guest ABI that wants `-1` plus errno translates in `Errno::ret` alone.
+  errno word (`ErrnoLocation`) for an adapter or guest libc to write.
+  Every success here (descriptor, count, offset <= `i64::MAX`, 0) is
+  non-negative, so the sign is unambiguous. The POSIX clock adapter defines
+  its own per-thread errno writeback and return convention.
 - **Decision: one guest error table, FreeBSD `errno.h` values** — because
   the guest's libc numbers errors the FreeBSD way. A unit test pins every
   value.
@@ -1407,9 +1410,9 @@ The main thread, which the host starts, is attached with
 
 **errno.** Each pool slot has an 8-byte errno word after its TLS block,
 zeroed at every start (`ThreadBlock::errno`). `ErrnoLocation` returns its
-address, as FreeBSD `__error()` does. Services never write it: they return
-the negated error number in RAX like FreeBSD system calls, and the guest's
-libc stub stores it.
+address, as FreeBSD `__error()` does. The abstract thread services return
+the negated error number in RAX and leave the word to the guest libc.
+The POSIX clock provider writes the caller's errno on a guest error.
 
 #### Costs
 
@@ -1577,9 +1580,10 @@ and killed).
   No run or service returns it: `execute` turns it into `Ok(value)`.
 - **Decision: a per-thread errno word now, with services still returning
   the negated error in RAX** — because #66 threads give each slot a place
-  for it. The word is Neonwake's (after the TLS block, not a TCB field, so
-  no guest layout is assumed) and services never write it, as FreeBSD
-  syscalls do not. Proved by `each_thread_has_its_own_errno_word`.
+  for it. The word follows the emulated TLS block at a thread pool
+  address. The abstract thread services leave it unchanged, and the POSIX
+  clock adapter can use it without assuming a target TCB offset. Proved by
+  `each_thread_has_its_own_errno_word`.
 - **Decision: FreeBSD `join_common` and `pthread_detach` order and codes**
   (NULL EINVAL, self EDEADLK, unknown ESRCH, detached EINVAL, second
   joiner ENOTSUP as EOPNOTSUPP) — because the guest's libthr returns them
@@ -1733,8 +1737,9 @@ They are caught now. CI and contributor review are still required.
 - Data-object imports, FP and aggregate arguments, a handler table indexed by
   `ProviderId` and CPU-time accounting are later slices. Waits and providers
   list their own limits in their sections.
-- Marshalling copies only through `ServiceAccess`, so it was exercised only on
-  the model port. The real #64 port must classify range errors the same way.
+- Marshalling copies only through `ServiceAccess`. The canonical session tests
+  below the public driver exercise file copy-out and guest range errors on both
+  checked translated and exact native storage.
 - A guest that changes an input after decoding is not seen: inputs are staged
   once, at decode time.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
