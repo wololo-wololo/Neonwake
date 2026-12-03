@@ -187,9 +187,9 @@ pub struct Machine<'a> {
     /// part in ballots and lane reads, and read 0 as
     /// [`SystemValue::LanePresent`], so they start with EXEC clear
     /// ([`crate::translate::InitialExec::Present`]). A memory write
-    /// (store, atomic, image operation) or export by one whose EXEC bit is
-    /// set is not performed and sets [`Self::absent_access`]; its loads are
-    /// performed.
+    /// (store, atomic, image store or atomic) or export by one whose EXEC
+    /// bit is set is not performed and sets [`Self::absent_access`]; its
+    /// loads, image reads included, are performed.
     pub present: Option<u32>,
     /// An absent lane had its EXEC bit set at a memory write or export
     /// (the device's `spirv::status::ABSENT_ACCESS`).
@@ -545,23 +545,15 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
     }
 
     /// The trailing EXEC operand of `d`. For an operation that writes
-    /// (a store, an atomic, an image operation or an export) it is cleared
-    /// for absent lanes, and one whose bit was set records
-    /// [`Machine::absent_access`]. Loads keep it: an absent lane's load has
-    /// no side effect and reads what its registers address, as on the
-    /// hardware.
+    /// ([`Op::has_side_effects`]: a store, an atomic, an image store or
+    /// atomic, or an export) it is cleared for absent lanes, and one whose
+    /// bit was set records [`Machine::absent_access`]. Loads, image reads
+    /// included, keep it: an absent lane's load has no side effect and reads
+    /// what its registers address, as on the hardware.
     fn exec_arg(&mut self, d: &ValueData) -> Vec<Val> {
         let mut e = self.get(*d.args.last().unwrap());
-        let load = matches!(
-            d.op,
-            Op::BufferLoad { .. }
-                | Op::GlobalLoad { .. }
-                | Op::ScratchLoad { .. }
-                | Op::LdsLoad { .. }
-                | Op::GdsLoad { .. }
-        );
         if let Some(p) = self.m.present
-            && !load
+            && d.op.has_side_effects()
         {
             for x in e.iter_mut().skip(p as usize) {
                 self.m.absent_access |= x[0] != 0;
@@ -1519,4 +1511,66 @@ pub fn atomic(op: AtomicOp, old: u64, data: u64, cmp: Option<u64>, bits: u32) ->
         }
     };
     r & mask
+}
+
+#[cfg(test)]
+mod absent_lane_tests {
+    use super::*;
+
+    /// Records each lane's EXEC bit of the image operations it receives.
+    struct Seen(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+
+    impl ImageHandler for Seen {
+        fn image(&mut self, _: &ImageAttr, lanes: &[ImageLane]) -> Result<Vec<[u32; 4]>, String> {
+            *self.0.borrow_mut() = lanes.iter().map(|l| l.exec).collect();
+            Ok(vec![[0; 4]; lanes.len()])
+        }
+    }
+
+    /// An absent lane of a partial wave with its EXEC bit set performs an
+    /// image read like any other load, and only an image write is dropped
+    /// and reported.
+    #[test]
+    fn absent_lanes_perform_image_reads_and_report_image_writes() {
+        for (op, ty, data_dwords, performed) in [
+            (ImageOp::Load, Type::U32X4, 0, true),
+            (ImageOp::Sample, Type::U32X4, 0, true),
+            (ImageOp::Store, Type::Void, 1, false),
+        ] {
+            let mut f = Function::new(32, Stage::Compute, 0);
+            let b = f.new_block();
+            f.entry = b;
+            f.order.push(b);
+            let descriptor = f.undef(Type::U32X4);
+            let address = f.const_u32(0);
+            let exec = f.const_bool(true);
+            let mut args = vec![descriptor, descriptor, descriptor, address];
+            args.extend((0..data_dwords).map(|_| address));
+            args.push(exec);
+            let attr = ImageAttr {
+                pc: 0,
+                op,
+                flags: SampleFlags::default(),
+                dim: 1,
+                dmask: 0xF,
+                a16: false,
+                d16: false,
+                glc: false,
+                slc: false,
+                address_dwords: 1,
+                data_dwords,
+            };
+            f.append(b, Op::Image(attr), ty, args);
+            f.block_mut(b).term = Terminator::Return;
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut m = Machine::new(32, 32);
+            m.present = Some(1);
+            m.images = Some(Box::new(Seen(seen.clone())));
+            m.run(&f).unwrap();
+            let seen = seen.borrow();
+            assert!(seen[0], "{op:?}");
+            assert_eq!(seen[1..].iter().all(|&e| e), performed, "{op:?}");
+            assert_eq!(m.absent_access, !performed, "{op:?}");
+        }
+    }
 }
