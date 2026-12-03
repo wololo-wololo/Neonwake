@@ -772,3 +772,85 @@ fn concurrent_exact_copies_never_tear_and_count_every_write() {
         assert_eq!(version(&b), across);
     }
 }
+
+#[test]
+fn exact_copies_check_permission_before_contention() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, a, b) = two_mappings(backend, Protection::Read);
+        m.protect(a.mapping, Protection::None).unwrap();
+        // Leases don't check protection, so both backings can be busy here.
+        let (_first, _second) = (m.lease(a.mapping).unwrap(), m.lease(b.mapping).unwrap());
+        assert_eq!(m.write_exact(GuestVa(0x110), &[1]), Err(Error::Permission));
+        assert_eq!(
+            m.read_exact(GuestVa(0x100), &mut [0]),
+            Err(Error::Permission)
+        );
+        assert_eq!(
+            m.read_exact(GuestVa(0x10f), &mut [0; 2]),
+            Err(Error::Permission)
+        );
+        assert_eq!(m.read_exact(GuestVa(0x110), &mut [0]), Err(Error::Busy));
+    }
+}
+
+#[test]
+fn a_copy_in_progress_excludes_conflicting_access() {
+    for backend in [Backend::Model, Backend::Host] {
+        for (write, address, size) in [
+            (true, 0x100, 1),
+            (false, 0x100, 1),
+            (true, 0x10f, 2),
+            (false, 0x10f, 2),
+        ] {
+            let (m, a, _) = two_mappings(backend, Protection::ReadWrite);
+            // Holding the first view stops the copy after its reservation.
+            let copying = a.view.write().unwrap();
+            let (done, result) = mpsc::channel();
+            let other = m.clone();
+            let worker = std::thread::spawn(move || {
+                let copied = if write {
+                    other.write_exact(GuestVa(address), &[5; 2][..size])
+                } else {
+                    other.read_exact(GuestVa(address), &mut [0; 2][..size])
+                };
+                done.send(copied).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let access = a.backing.access.lock().unwrap();
+                if access.writer || access.readers != 0 {
+                    assert_eq!(
+                        (access.writer, access.readers),
+                        (write, usize::from(!write))
+                    );
+                    break;
+                }
+                drop(access);
+                assert!(Instant::now() < deadline, "the copy never reserved");
+                std::thread::yield_now();
+            }
+            assert_eq!(m.try_lease(a.mapping).err(), Some(Error::Busy));
+            assert_eq!(m.try_lease_read(a.mapping).is_ok(), !write);
+            assert_eq!(m.protect(a.mapping, Protection::Read), Err(Error::Busy));
+            assert_eq!(m.unmap(a.mapping), Err(Error::Busy));
+            drop(copying);
+            assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+            worker.join().unwrap();
+            assert_eq!(version(&a), u64::from(write));
+        }
+    }
+}
+
+#[test]
+fn an_exact_read_passes_a_wake_up_on_to_waiting_readers() {
+    for size in [1, 2] {
+        let (m, a, _) = two_mappings(Backend::Model, Protection::ReadWrite);
+        // A woken reader still counts as waiting until it locks the backing again.
+        a.backing.access.lock().unwrap().waiting_readers = 1;
+        m.read_exact(GuestVa(0x10f), &mut [0; 2][..size]).unwrap();
+        let mut access = a.backing.access.lock().unwrap();
+        // One when reserved, one more when released.
+        assert_eq!(access.notified, 2);
+        access.waiting_readers = 0;
+    }
+}
