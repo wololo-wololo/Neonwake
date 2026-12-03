@@ -168,7 +168,7 @@ pub(super) fn relocations(
             let kind = info as u32;
             let symbol = (info >> 32) as u32;
             let addend = i64::from_le_bytes(b[16..24].try_into().expect("fixed record"));
-            if !matches!(kind, 0 | 1 | 6 | 7 | 8 | 16) {
+            if !matches!(kind, 0 | 1 | 6 | 7 | 8 | 16..=18) {
                 return Err(Error::UnsupportedRelocation);
             }
             if is_plt && !matches!(kind, 0 | 7) {
@@ -180,12 +180,12 @@ pub(super) fn relocations(
             match kind {
                 0 if target != 0 || symbol != 0 || addend != 0 => return Err(Error::Relocations),
                 8 if symbol != 0 => return Err(Error::Relocations),
-                1 | 6 | 7 if symbol == 0 => return Err(Error::Relocations),
+                1 | 6 | 7 | 17 | 18 if symbol == 0 => return Err(Error::Relocations),
                 _ => {}
             }
             if symbol != 0 {
                 let s = symbols.get(symbol as usize).ok_or(Error::Relocations)?;
-                if kind == 16 && s.kind != 6 || kind != 16 && s.kind == 6 {
+                if matches!(kind, 16..=18) != (s.kind == 6) {
                     return Err(Error::Relocations);
                 }
             }

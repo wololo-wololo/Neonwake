@@ -7,6 +7,7 @@ use nw_memory::{Backend, ByteRange};
 use std::{fmt, ops::Range};
 
 mod layout;
+pub mod linked;
 mod materialize;
 mod process;
 #[cfg(test)]

@@ -289,6 +289,26 @@ fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
     v.resize(len, fill);
     Ok(v.into_boxed_slice())
 }
+pub(super) fn catalog_handlers(
+    registry: &Registry,
+    catalog: &[(ProviderKey<'static>, Service)],
+) -> Result<Box<[Option<Service>]>, DispatchError> {
+    if catalog.len() > super::MAX_PROVIDERS {
+        return Err(DispatchError::Limits);
+    }
+    let mut handlers = table(registry.len(), None)?;
+    for (i, &(key, service)) in catalog.iter().enumerate() {
+        let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
+        let slot = &mut handlers[id.0 as usize];
+        if registry.providers[id.0 as usize].signature != service.signature() {
+            return Err(DispatchError::Signature(i));
+        }
+        if slot.replace(service).is_some() {
+            return Err(DispatchError::Duplicate(i));
+        }
+    }
+    Ok(handlers)
+}
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
 fn int(args: &Args, i: usize) -> Result<i64, Error> {
@@ -334,17 +354,7 @@ impl Dispatcher {
         if !reads.limits.valid() {
             return Err(DispatchError::Limits);
         }
-        let mut handlers = table(registry.len(), None)?;
-        for (i, &(key, service)) in catalog.iter().enumerate() {
-            let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
-            let slot = &mut handlers[id.0 as usize];
-            if registry.providers[id.0 as usize].signature != service.signature() {
-                return Err(DispatchError::Signature(i));
-            }
-            if slot.replace(service).is_some() {
-                return Err(DispatchError::Duplicate(i));
-            }
-        }
+        let handlers = catalog_handlers(registry, catalog)?;
         let mut by_import = table(bindings.len(), None)?;
         for (import, bound) in bindings.iter().enumerate() {
             let index = bound.provider.0 as usize;

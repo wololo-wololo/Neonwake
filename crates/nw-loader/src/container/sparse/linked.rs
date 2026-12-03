@@ -1,0 +1,533 @@
+//! Private ordinary relocation and RELRO preparation under the diagnostic,
+//! strict no-interposition policy. This is not an executable process image.
+use super::materialize::ViewPlan;
+use super::{MaterializedSegment, SparseProcessPlan, UnlinkedStorageImage};
+use crate::container::{binding, linkage, patches};
+use nw_memory::{ByteRange, CleanupFailure, GuestVa, Memory, Protection};
+use std::{cell::RefCell, ops::Range};
+pub mod services;
+pub mod tls;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Storage(super::Error),
+    Preflight(linkage::Error),
+    Binding(binding::Error),
+    Patches(patches::Error),
+    Tls(tls::Error),
+    Services(services::Error),
+    MissingDependency,
+    UninterpretedAttributes,
+    Limit,
+    Allocation,
+}
+impl From<super::Error> for Error {
+    fn from(e: super::Error) -> Self {
+        Self::Storage(e)
+    }
+}
+impl From<nw_memory::Error> for Error {
+    fn from(e: nw_memory::Error) -> Self {
+        Self::Storage(super::Error::Memory(e))
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildError {
+    pub cause: Error,
+    pub cleanup: Option<CleanupFailure>,
+}
+impl From<Error> for BuildError {
+    fn from(cause: Error) -> Self {
+        Self {
+            cause,
+            cleanup: None,
+        }
+    }
+}
+/// Separate admission for preparation metadata and split views. Limits can only
+/// lower defaults. Workspace is accounted vector capacity, not allocator/RSS cost;
+/// it conservatively includes prior inspection/preflight peaks and copy scratch.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub workspace: usize,
+    pub mappings: usize,
+    pub mapped_views: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            workspace: 512 << 20,
+            mappings: 8192,
+            mapped_views: 1 << 30,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub workspace_bound: usize,
+    pub patches: usize,
+    pub mappings: usize,
+    pub mapped_view_bytes: usize,
+    pub mapped_view_peak_bound: usize,
+}
+/// Storage and original metadata are retained, including all unresolved startup
+/// obligations. There is deliberately no conversion to an execution capability.
+pub struct DiagnosticLinkedImage<'a, A = tls::NoTls, R: services::Resolver = services::NoServices> {
+    storage: UnlinkedStorageImage<'a>,
+    usage: Usage,
+    adapter: A,
+    templates: Vec<tls::Template>,
+    bindings: Vec<binding::Resolution>,
+    services: R,
+    service_layout: services::Layout,
+    service_range: Option<ByteRange>,
+    service_tokens: Vec<Option<R::Token>>,
+}
+impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
+    pub fn memory(&self) -> &Memory {
+        self.storage.memory()
+    }
+    pub fn segments(&self) -> &[MaterializedSegment] {
+        self.storage.segments()
+    }
+    pub fn plan(&self) -> &SparseProcessPlan<'_> {
+        self.storage.plan()
+    }
+    pub fn usage(&self) -> Usage {
+        self.usage
+    }
+    pub fn tls_resolver(&self) -> &A {
+        &self.adapter
+    }
+    pub fn tls_templates(&self) -> &[tls::Template] {
+        &self.templates
+    }
+    /// Definition provenance for the retained exact source plan. These indices
+    /// are observational data, never callable targets or mutation capabilities.
+    pub fn bindings(&self) -> &[binding::Resolution] {
+        &self.bindings
+    }
+    pub fn service_range(&self) -> Option<ByteRange> {
+        self.service_range
+    }
+    pub fn service_layout(&self) -> &services::Layout {
+        &self.service_layout
+    }
+    pub fn service_target(&self, address: GuestVa) -> Option<services::Target<'_, R>> {
+        let range = self.service_range?;
+        let delta = address.0.checked_sub(range.start().0)?;
+        if delta >= range.len() || !delta.is_multiple_of(services::ENTRY_STRIDE) {
+            return None;
+        }
+        let token = self
+            .service_tokens
+            .get((delta / services::ENTRY_STRIDE) as usize)
+            .copied()
+            .flatten()?;
+        Some(services::Target {
+            owner: &self.services,
+            token,
+        })
+    }
+    /// A custom safe extension is not proof of guest/console TLS compatibility.
+    pub fn extension_gate(&self) -> tls::Gate {
+        tls::Gate::PolicyUnverified
+    }
+    pub fn policy_gate(&self) -> binding::PolicyGate {
+        binding::PolicyGate::ConsoleBindingPolicyUnverified
+    }
+    pub fn close(self) -> Result<(), CleanupFailure> {
+        self.storage.close()
+    }
+}
+impl<A, R: services::Resolver> std::fmt::Debug for DiagnosticLinkedImage<'_, A, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiagnosticLinkedImage")
+            .field("usage", &self.usage)
+            .finish_non_exhaustive()
+    }
+}
+fn charge(total: &mut usize, amount: usize, cap: usize) -> Result<(), Error> {
+    *total = total
+        .checked_add(amount)
+        .filter(|n| *n <= cap)
+        .ok_or(Error::Limit)?;
+    Ok(())
+}
+fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
+    Ok(v)
+}
+impl<'a> SparseProcessPlan<'a> {
+    /// Consumes a fresh plan, never externally exposed storage. All symbol and
+    /// dependency requirements must resolve under the named diagnostic policy.
+    /// Unknown dynamic attributes and TLS/HLE requirements reject explicitly.
+    /// Patches precede RELRO; no initializer, callback, or guest code is invoked.
+    pub fn link_diagnostic(self, limits: Limits) -> Result<DiagnosticLinkedImage<'a>, BuildError> {
+        self.link_with(limits, |_| Ok(()))
+    }
+    fn link_with(
+        self,
+        limits: Limits,
+        phase: impl FnMut(&'static str) -> Result<(), Error>,
+    ) -> Result<DiagnosticLinkedImage<'a>, BuildError> {
+        self.link_tls_with(limits, tls::NoTls, phase)
+    }
+    /// Retains the exact scalar resolver and snapshots initialized TLS bytes
+    /// after every relocation. Neither extension nor console readiness is inferred.
+    pub fn link_diagnostic_with_tls<A: tls::Resolver>(
+        self,
+        limits: Limits,
+        adapter: A,
+    ) -> Result<DiagnosticLinkedImage<'a, A>, BuildError> {
+        self.link_tls_with(limits, adapter, |_| Ok(()))
+    }
+    fn link_tls_with<A: tls::Resolver>(
+        self,
+        limits: Limits,
+        adapter: A,
+        phase: impl FnMut(&'static str) -> Result<(), Error>,
+    ) -> Result<DiagnosticLinkedImage<'a, A>, BuildError> {
+        self.link_adapters_with(
+            limits,
+            adapter,
+            services::NoServices,
+            services::unused_layout(),
+            phase,
+        )
+    }
+    /// Eager diagnostic binding with retained exact TLS and service owners.
+    /// Service entries are layout-reserved guest tokens, not executable mappings.
+    pub fn link_diagnostic_with_services<A: tls::Resolver, R: services::Resolver>(
+        self,
+        limits: Limits,
+        adapter: A,
+        services: R,
+        layout: services::Layout,
+    ) -> Result<DiagnosticLinkedImage<'a, A, R>, BuildError> {
+        self.link_adapters_with(limits, adapter, services, layout, |_| Ok(()))
+    }
+    fn link_adapters_with<A: tls::Resolver, R: services::Resolver>(
+        self,
+        limits: Limits,
+        mut adapter: A,
+        services: R,
+        service_layout: services::Layout,
+        phase: impl FnMut(&'static str) -> Result<(), Error>,
+    ) -> Result<DiagnosticLinkedImage<'a, A, R>, BuildError> {
+        let defaults = Limits::default();
+        let limits = Limits {
+            workspace: limits.workspace.min(defaults.workspace),
+            mappings: limits.mappings.min(defaults.mappings),
+            mapped_views: limits.mapped_views.min(defaults.mapped_views),
+        };
+        let mut usage = Usage {
+            workspace_bound: self.inspection.workspace_peak,
+            ..Usage::default()
+        };
+        charge(&mut usage.workspace_bound, 0, limits.workspace)?;
+        let slots = services.slots();
+        if slots > services::MAX_ENTRIES {
+            return Err(Error::Services(services::Error::Limit).into());
+        }
+        charge(
+            &mut usage.workspace_bound,
+            services.workspace_bound(),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            service_layout.workspace(),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            slots
+                .checked_mul(size_of::<Option<R::Token>>())
+                .ok_or(Error::Limit)?,
+            limits.workspace,
+        )?;
+        let service_range = service_layout
+            .range(slots, &self)
+            .map_err(Error::Services)?;
+        let mut service_tokens = reserve(slots)?;
+        service_tokens.resize(slots, None);
+        let report = linkage::LinkageReport::new(
+            &self,
+            linkage::Limits {
+                workspace: limits.workspace - usage.workspace_bound,
+                ..Default::default()
+            },
+        )
+        .map_err(Error::Preflight)?;
+        charge(
+            &mut usage.workspace_bound,
+            report.usage().workspace_peak,
+            limits.workspace,
+        )?;
+        services.check_guests(&report).map_err(Error::Services)?;
+        if report.dependencies().iter().any(|d| {
+            d.outcome != linkage::Outcome::ExactCandidate
+                && !(d.outcome == linkage::Outcome::MissingProvider
+                    && services.supplies(&report.declarations()[d.declaration_index]))
+        }) {
+            return Err(Error::MissingDependency.into());
+        }
+        if self
+            .modules
+            .iter()
+            .any(|m| !m.metadata.attributes().is_empty())
+        {
+            return Err(Error::UninterpretedAttributes.into());
+        }
+        let adapter_bytes = adapter
+            .prepare(&self, limits.workspace - usage.workspace_bound)
+            .map_err(Error::Tls)?;
+        charge(&mut usage.workspace_bound, adapter_bytes, limits.workspace)?;
+        charge(
+            &mut usage.workspace_bound,
+            report.symbols().len() * size_of::<binding::Resolution>(),
+            limits.workspace,
+        )?;
+        let mut bindings =
+            binding::BindingPlan::strict_diagnostic(&report).map_err(Error::Binding)?;
+        bindings
+            .bind_services(&services, service_range, &mut service_tokens)
+            .map_err(Error::Services)?;
+        let relocations: usize = self
+            .modules
+            .iter()
+            .map(|m| m.metadata.relocations().len())
+            .sum();
+        charge(
+            &mut usage.workspace_bound,
+            relocations * (size_of::<patches::Patch>() + size_of::<patches::TlsPatch>()),
+            limits.workspace,
+        )?;
+        let (mut patches, tls_patches) = patches::PatchPlan::including_tls(&bindings)
+            .map_err(Error::Patches)?
+            .into_parts();
+        usage.patches = patches.len() + tls_patches.len();
+        let bindings = bindings.into_resolutions();
+        drop(report);
+
+        let tls_count: usize = self.modules.iter().map(|m| m.metadata.tls().len()).sum();
+        charge(
+            &mut usage.workspace_bound,
+            tls_count * size_of::<tls::Template>(),
+            limits.workspace,
+        )?;
+        let mut templates = reserve(tls_count)?;
+        for (module, m) in self.modules.iter().enumerate() {
+            for descriptor in m.metadata.tls() {
+                let len =
+                    usize::try_from(descriptor.initialized_bytes).map_err(|_| Error::Limit)?;
+                charge(&mut usage.workspace_bound, len, limits.workspace)?;
+                let mut bytes = reserve(len)?;
+                bytes.resize(len, 0);
+                let address = GuestVa(
+                    m.layout
+                        .placement
+                        .bias
+                        .checked_add(descriptor.address)
+                        .ok_or(Error::Limit)?,
+                );
+                templates.push(tls::Template {
+                    module,
+                    address,
+                    bytes,
+                });
+            }
+        }
+
+        // Every union boundary can split at most one owned LOAD on either side.
+        // Count before allocating; intervals remain module-scoped even if their
+        // declared holes contain another module's LOADs.
+        let descriptors: usize = self
+            .modules
+            .iter()
+            .map(|m| m.layout.descriptors.len())
+            .sum();
+        let max_pieces = self.cost.mappings + 2 * descriptors;
+        charge(
+            &mut usage.workspace_bound,
+            descriptors * size_of::<Range<u64>>(),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            max_pieces
+                * (size_of::<ViewPlan>()
+                    + size_of::<Protection>()
+                    + size_of::<MaterializedSegment>()),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            super::COPY_CHUNK,
+            limits.workspace,
+        )?;
+        let mut pieces = reserve(max_pieces)?;
+        let mut protections = reserve(max_pieces)?;
+        let mut intervals: Vec<Range<u64>> = reserve(descriptors)?;
+        let mut segment = 0;
+        for module in &self.modules {
+            intervals.clear();
+            intervals.extend(
+                module
+                    .layout
+                    .descriptors
+                    .iter()
+                    .filter(|d| d.kind == 0x6474_e552)
+                    .filter_map(|d| d.memory.clone())
+                    .filter(|r| r.start < r.end),
+            );
+            intervals.sort_unstable_by_key(|r| r.start);
+            let mut merged = 0;
+            for i in 0..intervals.len() {
+                if merged > 0 && intervals[merged - 1].end >= intervals[i].start {
+                    intervals[merged - 1].end = intervals[merged - 1].end.max(intervals[i].end);
+                } else {
+                    intervals.swap(merged, i);
+                    merged += 1;
+                }
+            }
+            intervals.truncate(merged);
+            for s in &module.layout.segments {
+                let start = s.range.start().0;
+                let end = start + s.range.len();
+                let declared = match s.flags {
+                    0 => Protection::None,
+                    6 => Protection::ReadWrite,
+                    _ => Protection::Read,
+                };
+                let mut at = start;
+                let first = intervals.partition_point(|r| r.end <= start);
+                let mut push = |from: u64, to: u64, relro: bool| -> Result<(), Error> {
+                    if from < to {
+                        if pieces.len() == max_pieces || pieces.len() == limits.mappings {
+                            return Err(Error::Limit);
+                        }
+                        let protection = if relro && declared == Protection::ReadWrite {
+                            Protection::Read
+                        } else {
+                            declared
+                        };
+                        let offset = (from - start) as usize;
+                        let range = ByteRange::new(GuestVa(from), to - from)?;
+                        charge(
+                            &mut usage.mapped_view_bytes,
+                            nw_memory::mapped_storage_cost(
+                                self.backend,
+                                offset,
+                                range.len() as usize,
+                            )?,
+                            limits.mapped_views,
+                        )?;
+                        pieces.push(ViewPlan {
+                            segment,
+                            range,
+                            offset,
+                        });
+                        protections.push(protection);
+                    }
+                    Ok(())
+                };
+                for r in intervals[first..].iter().take_while(|r| r.start < end) {
+                    push(at, r.start.max(at).min(end), false)?;
+                    push(r.start.max(at), r.end.min(end), true)?;
+                    at = r.end.min(end);
+                }
+                push(at, end, false)?;
+                segment += 1;
+            }
+        }
+        usage.mappings = pieces.len();
+        usage.mapped_view_peak_bound = usage.mapped_view_bytes;
+        // Create the final partition directly. Retiring temporary views via Drop
+        // could hide an OS unmap error, so there are no temporary whole LOAD views.
+        let phase = RefCell::new(phase);
+        let expected = self.cost;
+        let (storage, ()) = self
+            .build_with(
+                Some((&pieces, usage.mapped_view_bytes)),
+                |name| phase.borrow_mut()(name),
+                |memory, segments| {
+                    // Every old word is sampled before any relocation write. The
+                    // original patch capacity includes all TLS records as well.
+                    for patch in &tls_patches {
+                        phase.borrow_mut()("tls-resolve")?;
+                        let mut old = [0; 8];
+                        memory.read_exact(patch.address, &mut old)?;
+                        let value = adapter
+                            .value(tls::Request {
+                                kind: patch.kind,
+                                current_module: patch.current_module,
+                                defining_module: patch.defining_module,
+                                symbol_offset: patch.symbol_offset,
+                                addend: patch.addend,
+                                old_word: u64::from_le_bytes(old),
+                            })
+                            .map_err(Error::Tls)?;
+                        patches.push(patches::Patch {
+                            address: patch.address,
+                            bytes: value.to_le_bytes(),
+                        });
+                    }
+                    for patch in &patches {
+                        phase.borrow_mut()("relocate")?;
+                        memory.write_exact(patch.address(), patch.bytes())?;
+                    }
+                    for template in &mut templates {
+                        phase.borrow_mut()("tls-snapshot")?;
+                        if !template.bytes.is_empty() {
+                            memory.read_exact(template.address, &mut template.bytes)?;
+                        }
+                    }
+                    for (owner, protection) in segments.iter().zip(&protections) {
+                        phase.borrow_mut()("relro-protect")?;
+                        if *protection != Protection::ReadWrite {
+                            memory.protect(owner.mapping, *protection)?;
+                        }
+                    }
+                    let stats = memory.stats()?;
+                    if segments.len() != pieces.len()
+                        || stats.mappings != usage.mappings
+                        || stats.mapped_view_bytes != usage.mapped_view_bytes
+                        || stats.logical_bytes != expected.logical_bytes
+                        || stats.rounded_backing_bytes != expected.rounded_backing_bytes
+                        || stats.backings != expected.mappings
+                        || stats.pending_allocations != 0
+                        || stats.pending_mappings != 0
+                        || stats.pending_publications != 0
+                    {
+                        return Err(Error::Storage(super::Error::Layout));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| BuildError {
+                cause: e.cause,
+                cleanup: e.cleanup,
+            })?;
+        Ok(DiagnosticLinkedImage {
+            storage,
+            usage,
+            adapter,
+            templates,
+            bindings,
+            services,
+            service_layout,
+            service_range,
+            service_tokens,
+        })
+    }
+}
+
+#[cfg(test)]
+mod growth;
+#[cfg(test)]
+mod oracle;
+#[cfg(test)]
+mod tests;

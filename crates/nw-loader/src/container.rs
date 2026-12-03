@@ -4,11 +4,14 @@
 use super::{u16_at, u32_at, u64_at};
 use std::{fmt, ops::Range};
 
+pub mod binding;
 pub mod dynamic;
 pub mod linkage;
 pub mod parameters;
+pub mod patches;
 mod payload;
 mod programs;
+pub mod relocation;
 pub mod sparse;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;

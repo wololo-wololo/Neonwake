@@ -7,7 +7,7 @@ pub mod native_plan;
 pub use nw_host::native::Counts as NativeCounts;
 mod snapshot;
 mod storage;
-pub use finalize::{CleanupFailure, initial_storage_cost};
+pub use finalize::{CleanupFailure, initial_storage_cost, mapped_storage_cost};
 pub use snapshot::{MappingInfo, MappingSnapshot};
 #[cfg(test)]
 mod tests;
