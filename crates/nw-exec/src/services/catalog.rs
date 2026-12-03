@@ -67,8 +67,14 @@ const _: () = assert!(
     fits(&Service::ALL, Mask::BITS),
     "Service::ALL must be dense and fit the catalog family Mask; widen Mask"
 );
-const fn bit(service: Service) -> Mask {
-    1 << service as u32
+/// The bit of the service at `index`, or `None` past `Mask::BITS`. `fits`
+/// covers `Service::ALL` only, not a variant left out of it; a plain shift
+/// would wrap that one onto another service's bit in release builds.
+const fn bit_at(index: u32) -> Option<Mask> {
+    (1 as Mask).checked_shl(index)
+}
+const fn bit(service: Service) -> Option<Mask> {
+    bit_at(service as u32)
 }
 /// The exact service set of each family, built once at compile time.
 const COMPLETE: [Mask; FAMILIES] = {
@@ -76,7 +82,7 @@ const COMPLETE: [Mask; FAMILIES] = {
     let mut i = 0;
     while i < Service::ALL.len() {
         let s = Service::ALL[i];
-        complete[family(s) as usize] |= bit(s);
+        complete[family(s) as usize] |= bit(s).expect("fits");
         i += 1;
     }
     complete
@@ -152,7 +158,7 @@ impl Catalog {
             let mut end = start;
             let mut bits: Mask = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= bit(handlers[order[end]].expect("checked handler"));
+                bits |= bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?;
                 end += 1;
             }
             if bits != complete(g.0) {

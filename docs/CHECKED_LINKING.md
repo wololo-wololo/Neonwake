@@ -66,7 +66,8 @@ scope: files; events; mutexes; and the combined threads/keys/errno family. Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a
-new service cannot overflow it. This conservative policy does not prove a
+new service cannot overflow it; a variant left out of `Service::ALL` past the
+width is refused with `Limit`, never wrapped onto another service's bit. This conservative policy does not prove a
 console ABI mapping. A separate exact module-coverage manifest is required;
 finding one service never supplies an entire dependency implicitly. ELF DT_NEEDED
 coverage by HLE remains unsupported. No allocator, FILE-object or other service
