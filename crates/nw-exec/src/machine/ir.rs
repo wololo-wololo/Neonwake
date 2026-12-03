@@ -60,6 +60,7 @@ pub(super) fn mask(width: usize) -> u64 {
 
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
+    Vector(usize),
     Reg(Reg),
     Imm(u64),
     Memory {
@@ -71,6 +72,7 @@ pub(super) enum Operand {
 impl Operand {
     pub fn width(self) -> usize {
         match self {
+            Self::Vector(_) => 16,
             Self::Reg(r) => r.width,
             Self::Memory { width, .. } => width,
             Self::Imm(_) => 8,
@@ -151,10 +153,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         return Err(Error::UnsupportedInstruction);
     }
     if let Some(op) = super::vector::decode(&i)? {
+        let mut operands = [Operand::Imm(0); 3];
+        for n in 0..i.op_count() {
+            operands[n as usize] = super::vector::operand(&i, n)?;
+        }
         return Ok(Decoded {
             op: Op::Vector(op),
-            operands: [Operand::Imm(0); 3],
-            count: 0,
+            operands,
+            count: i.op_count() as usize,
             next: ip.checked_add(i.len() as u64).ok_or(Error::Range)?,
             locked: false,
         });

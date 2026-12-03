@@ -11,6 +11,7 @@ fn read<P: MemoryPort>(
     r: &Registers,
 ) -> Result<u64, Error> {
     match operand {
+        Operand::Vector(_) => Err(Error::UnsupportedInstruction),
         Operand::Reg(reg) => Ok(reg.get(r)),
         Operand::Imm(value) => Ok(value),
         Operand::Memory { width, .. } => load(p, operand.address(r)?, width),
@@ -52,6 +53,11 @@ pub(super) fn execute<P: MemoryPort>(
     r: &mut Registers,
     i: ir::Decoded,
 ) -> Result<Event, Error> {
+    if let Op::Vector(op) = i.op {
+        super::vector::execute(op, i.operands, p, r)?;
+        r.rip = i.next;
+        return Ok(Event::Continue);
+    }
     let mut next = *r;
     next.rip = i.next;
     let a = i.operands.first().copied().unwrap_or(Operand::Imm(0));
@@ -59,7 +65,6 @@ pub(super) fn execute<P: MemoryPort>(
     let width = a.width();
     let mut event = Event::Continue;
     match i.op {
-        Op::Vector(op) => super::vector::execute(op, p, r, &mut next)?,
         Op::Mov => {
             let value = read(b, p, r)?;
             write(a, p, &mut next, value)?;
@@ -289,6 +294,10 @@ pub(super) fn execute<P: MemoryPort>(
             next.flags = flags;
         }
     }
-    *r = next;
+    // Scalar instructions cannot change vectors or segment bases. Committing
+    // only scalar fields also lets the compiler omit unused vector staging.
+    r.gpr = next.gpr;
+    r.flags = next.flags;
+    r.rip = next.rip;
     Ok(event)
 }
