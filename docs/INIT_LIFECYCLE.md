@@ -59,11 +59,11 @@ C, A, main. Input position has no effect, and duplicate edges are harmless.
 The walk is iterative. rtld marks an object scanned before descending; for an
 acyclic graph, the planner's three-colour walk gives the same order.
 
-**Unreachable modules: rejected ([WOLOLO]).** A module that main cannot reach
+**Unreachable modules: rejected (decided).** A module that main cannot reach
 through dependencies would be a preloaded object in rtld, and this profile has no
 preload support. It returns `Error::Unreachable { module }`.
 
-**Cycles: rejected (decision 5, [WOLOLO]).** rtld tolerates a cycle by skipping
+**Cycles: rejected (decision 5).** rtld tolerates a cycle by skipping
 scanned objects, which runs some module before a dependency. Here a dependency
 already on the walk's stack returns `Error::Cycle(modules)`. The modules are
 listed so that each needs the next and the last needs the first. A
@@ -219,14 +219,31 @@ a walk rooted at position 0 instead of main.
 
 ## Decisions
 
-- **[WOLOLO]** Decision 5: dependency cycles reject in this profile.
-- **[WOLOLO]** Modules unreachable from main reject; preloading is not supported.
+- **Decision 5: dependency cycles reject with `Error::Cycle(modules)`.** Because
+  rtld breaks a cycle by skipping scanned objects, which runs some module's
+  constructors before a dependency's; a typed stop that names the cycle is
+  safer than a silent misorder, and no target module set is known to need a
+  cycle. Implemented: the GRAY arm of the walk in `init.rs`; test
+  `cycles_are_rejected_naming_the_cycle`; the cycle-detection mutation is
+  killed (see Evidence).
+- **Modules unreachable from main reject with `Error::Unreachable`; preloading is
+  not supported.** Because an unreachable module is what rtld calls a preloaded
+  object, and this profile has no preload source, so such a module would have
+  no defined place in the order. Implemented: the final WHITE scan in
+  `init.rs`; test `modules_unreachable_from_main_are_rejected`; the
+  unreachable-detection mutation is killed.
 - Repeating a finished, failed or aborted phase returns `Err(Duplicate)` without
   calling anything. This supersedes the design note's "duplicates are no-ops
   returning the recorded state". A typed refusal cannot be mistaken for a second
-  successful run, and `state()` still reports the recorded outcome.
-- DT_PREINIT_ARRAY outside main rejects.
-- A module whose initializers fail part-way is not finalized.
-- Every array is snapshotted before the first call.
+  successful run, and `state()` still reports the recorded outcome. Tested by
+  `reentry_duplicate_and_out_of_order_runs_are_refused`.
+- DT_PREINIT_ARRAY outside main rejects, as rtld runs preinit only for the main
+  object (`records_must_be_known_unique_and_preinit_only_in_main`).
+- A module whose initializers fail part-way is not finalized, because its
+  state is unknown and fini code may assume a completed init
+  (`failure_records_the_phase_and_fini_runs_only_for_completed_modules`).
+- Every array is snapshotted before the first call, so a constructor that
+  writes an array cannot change what runs
+  (`phases_follow_rtld_order_and_arrays_come_from_memory`).
 - The step API is the primitive, and admission is a predicate separate from the
   caller.
