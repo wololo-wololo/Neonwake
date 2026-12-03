@@ -596,9 +596,21 @@ each round runs every case, on the Model backend):
 | A started thread dropped; a second start on a full pool; a process entry | Slot freed, no `ParticipantLost` (the next quiesce succeeds); `Tls(Exhausted)`; `UnsupportedProfile` |
 
 Every space closes with no session failure, an empty pool and memory
-statistics equal to the baseline. The test passed 100 consecutive repetitions
-of the whole process (each 100 rounds, each under the 120 s process deadline)
-in debug and in release: MUTATION_AND_REPEAT_RESULTS
+statistics equal to the baseline. The whole probe process (100 rounds each)
+passed 100 consecutive runs in release and 100 in debug on Windows, each run
+under a 120 s timeout, every exit code 0. Worst run: 6.3 s debug; 37.5 s
+release, measured while a full workspace build and test ran alongside (about
+3 s unloaded).
+
+Fourteen deliberate breaks were each caught and then restored exactly: TLS
+block not written at start, entry frame not written, TLS load off by 8, TLS
+load with its sign flipped, frame copy 16 bytes below the entry, return target
+not checked, process entry admitted, `run` not freeing the slot, release not
+exiting the participant (`ParticipantLost`), `Exit::value()` on a failure,
+the slot freed before the run (caught by the running-slot check added for
+it, after it first survived), a failed pool write ignored (pool unit tests),
+the balanced-return offset changed to +16, and TLS loads read from `Memory`
+instead of the participant (`Busy` under the epoch).
 
 **Limits:**
 

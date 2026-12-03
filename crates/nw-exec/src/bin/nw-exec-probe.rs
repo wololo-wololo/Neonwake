@@ -1302,6 +1302,9 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
             let mut done = 0;
             while done < loops {
                 let mut sealed = epoch(coordinator)?;
+                // A thread holds its slot until it has exited: every thread
+                // not yet answered for the last time is still running.
+                ensure(running(space) >= loops - done)?;
                 let requests: Vec<_> = sealed.requests().collect();
                 for (id, request) in requests {
                     let thread = table[id.index()].as_mut().ok_or(Error::Host)?;
