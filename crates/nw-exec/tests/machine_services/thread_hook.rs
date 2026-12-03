@@ -113,6 +113,83 @@ fn thread_exit_hook_runs_once_on_each_later_exit_before_key_destructors() {
     }
 }
 
+/// Registration by a worker arms every thread still in the roster through
+/// the coordinator: the registering worker itself (parked at the call) runs
+/// the hook at its return, and the main thread, blocked in its join, gets an
+/// exit call, so its return is the refused main return rather than a silent
+/// end without the hook.
+#[test]
+fn thread_exit_hook_registered_by_a_worker_arms_itself_and_the_blocked_main() {
+    let services = [HOOK_SET, Service::ThreadCreate, Service::ThreadJoin];
+    for native in [false, true] {
+        let s = Setup::new(native, 2, services.len(), &[], |base, data, _| {
+            let mut code = Code::default();
+            code.begin();
+            load_tp(&mut code);
+            code.save_rax(data + 0x200);
+            spawn_join(&mut code, base + 0x400, data + 0x100);
+            code.imm(0, MARK);
+            code.save_rax(data + 0x310);
+            code.end();
+
+            code.at(0x400);
+            code.begin();
+            load_tp(&mut code);
+            code.save_rax(data + 0x210);
+            set_hook(&mut code, base + HOOK as u64);
+            code.save_rax(data + 0x308);
+            code.imm(0, 0x44);
+            code.end();
+            hook(&mut code, data);
+            code
+        });
+        let failure = Error::UnsupportedProfile;
+        assert_eq!(s.run(s.dispatcher(&services, false), RUN), Err(failure));
+        let worker_tp = s.word(0x210);
+        assert_ne!(worker_tp, 0);
+        assert_ne!(worker_tp, s.word(0x200));
+        assert_log(&s, &[worker_tp]);
+        assert_eq!(s.word(0x100), 0x44);
+        assert_eq!(s.word(0x308), 0);
+        assert_eq!(s.word(0x310), MARK);
+        s.done(Some(failure));
+    }
+}
+
+/// A fault on an armed thread is the session's failure, never replaced by
+/// the hook rules: a fault in the worker body before its exit begins, and a
+/// fault inside the hook itself.
+#[test]
+fn thread_exit_hook_keeps_the_original_fault() {
+    let services = [HOOK_SET, Service::ThreadCreate, Service::ThreadJoin];
+    for native in [false, true] {
+        for fault_in_hook in [false, true] {
+            let s = Setup::new(native, 2, services.len(), &[], |base, data, _| {
+                let mut code = Code::default();
+                code.begin();
+                set_hook(&mut code, base + HOOK as u64);
+                spawn_join(&mut code, base + 0x400, data + 0x100);
+                code.imm(0, MARK);
+                code.save_rax(data + 0x308);
+                code.end();
+                code.at(0x400);
+                code.begin();
+                if !fault_in_hook {
+                    code.emit(&[0x0f, 0x0b]); // UD2 before the exit
+                }
+                code.end();
+                code.at(HOOK);
+                code.emit(&[0x0f, 0x0b]); // UD2 in the hook
+                code
+            });
+            let failure = Error::UnsupportedInstruction;
+            assert_eq!(s.run(s.dispatcher(&services, false), RUN), Err(failure));
+            assert_eq!(s.word(0x308), 0, "fault_in_hook {fault_in_hook}");
+            s.done(Some(failure));
+        }
+    }
+}
+
 /// The main-return refusal comes before any process exit callback runs.
 #[test]
 fn thread_exit_hook_refuses_main_return_before_process_callbacks() {
