@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decode;
+pub mod ngg;
 pub mod pm4;
 pub mod waves;
 

@@ -122,6 +122,7 @@ dependencies = [
 name = "nw-shader"
 version = "0.1.0"
 dependencies = [
+ "nw-gpu",
  "nw-memory",
  "smallvec",
 ]

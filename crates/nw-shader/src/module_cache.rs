@@ -3,7 +3,8 @@
 //! A cache of lowered SPIR-V modules over canonical guest memory.
 //!
 //! A module is a pure function of the code bytes, the translation options and
-//! the lowering (stage, workgroup size and LDS). The cache keeps, per code
+//! the lowering (stage, workgroup size and LDS, or the module part of a
+//! draw's NGG stage). The cache keeps, per code
 //! address, the code [`Snapshot`] and the variants (options and lowerings)
 //! compiled from it, and reuses them while the snapshot is current: same
 //! mapping, unchanged backing version. After a write, an alias write or a
@@ -28,8 +29,9 @@ use crate::memory::{self, Snapshot};
 use crate::resources::{ResourcePlanError, ScalarValueGraph, ShaderResourcePlan, ShaderStage};
 use crate::spirv::{self, Module};
 use crate::ssa::Stage;
-use crate::translate::{InputValue, TranslateOptions};
+use crate::translate::{FloatMode, InputValue, TranslateOptions};
 use crate::wave::WaveLowering;
+use nw_gpu::ngg::{ExportFormat, NggModule, OutputPrimitive, PolygonMode, WaveSize};
 use nw_memory::{ByteRange, Mapping, Memory};
 use std::sync::Arc;
 
@@ -47,6 +49,15 @@ pub enum Lowering {
     },
     Vertex,
     Pixel,
+    /// An NGG primitive shader lowered to a mesh shader (#88), keyed on the
+    /// module part of the draw's decoded stage (contract §9.12). Subgroup
+    /// limits and the input primitive type only shape the subgroups the host
+    /// forms, so they are not in the key. Not implemented yet:
+    /// [`ModuleCache::module`] runs [`check_mesh`], then fails with
+    /// [`Error::MeshNotImplemented`].
+    Mesh {
+        ngg: NggModule,
+    },
 }
 
 /// A lowered module and the resource plan its bindings follow.
@@ -76,6 +87,32 @@ pub enum Error {
     UserDataLayout,
     Plan(ResourcePlanError),
     Emit(spirv::Error),
+    /// A mesh lowering of a translation whose stage is not geometry.
+    NggStage(Stage),
+    /// The translation's wave size differs from the NGG stage's
+    /// `GS_W32_EN` wave size.
+    NggWaveSize {
+        options: u32,
+        registers: u32,
+    },
+    /// The translation's float mode differs from `SPI_SHADER_PGM_RSRC1_GS`.
+    NggFloatMode {
+        options: FloatMode,
+        registers: FloatMode,
+    },
+    /// The translation reads more user-data SGPRs than `RSRC2_GS` loads.
+    NggUserData {
+        options: u32,
+        registers: u8,
+    },
+    /// A decoded NGG field outside what the mesh lowering supports (contract
+    /// v1 policy); `field` names it.
+    MeshPolicy {
+        field: &'static str,
+        value: u32,
+    },
+    /// The mesh lowering of NGG programs is not implemented (#88).
+    MeshNotImplemented,
 }
 
 struct Variant {
@@ -289,20 +326,130 @@ fn lower(
     options: &TranslateOptions,
     lowering: Lowering,
 ) -> Result<Lowered, Error> {
-    let compiled = memory::compile(source, options).map_err(Error::Memory)?;
-    let plan = plan(compiled.program, options)?;
-    let function = &compiled.compiled.function;
-    let module = match lowering {
+    // The one match on the lowering: a mesh request fails before compiling.
+    let emit: Box<dyn Fn(&crate::ssa::Function, &ShaderResourcePlan) -> _> = match lowering {
         Lowering::Compute {
             local_size,
             lds_bytes,
             wave,
-        } => spirv::emit_compute_lowered(function, &plan, local_size, lds_bytes, wave),
-        Lowering::Vertex => spirv::emit_vertex(function, &plan),
-        Lowering::Pixel => spirv::emit_pixel(function, &plan),
-    }
-    .map_err(Error::Emit)?;
+        } => Box::new(move |function, plan| {
+            spirv::emit_compute_lowered(function, plan, local_size, lds_bytes, wave)
+        }),
+        Lowering::Vertex => Box::new(spirv::emit_vertex),
+        Lowering::Pixel => Box::new(spirv::emit_pixel),
+        Lowering::Mesh { ngg } => {
+            check_mesh(options, &ngg)?;
+            return Err(Error::MeshNotImplemented);
+        }
+    };
+    let compiled = memory::compile(source, options).map_err(Error::Memory)?;
+    let plan = plan(compiled.program, options)?;
+    let module = emit(&compiled.compiled.function, &plan).map_err(Error::Emit)?;
     Ok(Lowered { plan, module })
+}
+
+/// Whether a mesh request can be lowered. O(s) for s initial SGPR entries.
+///
+/// First the request must match the stage: a geometry translation in the
+/// stage's wave size and float mode, reading no more user SGPRs than the
+/// stage loads. Then the stage must be inside the mesh lowering's v1 policy
+/// (`docs/NGG_CONTRACT.md` §2.3, §9.2, §9.8-9.10; §9.8 includes
+/// `VS_HALF_PACK`, `IDX0_EXPORT_FORMAT` other than 1COMP and the
+/// `PA_CL_VTE_CNTL` shapes). The decoder
+/// (`nw_gpu::ngg`) rejects only reserved, invalid or unmodelled hardware
+/// state; this policy rejects what decodes but has no lowering yet, so it can
+/// widen as the lowering grows.
+pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Error> {
+    if options.stage != Stage::Geometry {
+        return Err(Error::NggStage(options.stage));
+    }
+    let policy = |field, value: u32| Err(Error::MeshPolicy { field, value });
+    // §2.3: fast launch is a compute-like launch without connectivity.
+    if ngg.fast_launch {
+        return policy("GS_FAST_LAUNCH", 1);
+    }
+    // §9.2: the synthesised inputs are for wave64.
+    if ngg.wave == WaveSize::Wave32 {
+        return policy("GS_W32_EN", 1);
+    }
+    // §9.9: mesh has no rectangle primitive; edge flags can't be honoured.
+    if ngg.output == OutputPrimitive::RectList {
+        return policy("OUTPRIM_TYPE", 3);
+    }
+    if ngg.polygon_mode != PolygonMode::Disabled {
+        return policy("POLY_MODE", 1);
+    }
+    // §9.10: swapping line endpoints for the provoking vertex reverses the
+    // stipple.
+    if ngg.line_stipple {
+        return policy("LINE_STIPPLE_ENABLE", 1);
+    }
+    // §9.8: only uncompressed 4-component positions and per-vertex
+    // parameters have a fixture.
+    let exports = &ngg.exports;
+    if exports.primitive_params != 0 {
+        return policy("PRIM_EXPORT_COUNT", u32::from(exports.primitive_params));
+    }
+    // §9.8: unpacked parameters and a one-component `exp prim`.
+    if exports.half_pack {
+        return policy("VS_HALF_PACK", 1);
+    }
+    if exports.index != ExportFormat::OneComponent {
+        return policy("IDX0_EXPORT_FORMAT", exports.index as u32);
+    }
+    if let Some(format) = exports
+        .positions
+        .iter()
+        .find(|&&f| !matches!(f, ExportFormat::None | ExportFormat::FourComponents))
+    {
+        return policy("POS_EXPORT_FORMAT", *format as u32);
+    }
+    let outputs = &ngg.outputs;
+    for (set, field) in [
+        (outputs.render_target_index, "USE_VTX_RENDER_TARGET_INDX"),
+        (outputs.viewport_index, "USE_VTX_VIEWPORT_INDX"),
+        (outputs.edge_flag, "USE_VTX_EDGE_FLAG"),
+        (outputs.vrs_rate, "USE_VTX_VRS_RATE"),
+        (outputs.line_width, "USE_VTX_LINE_WIDTH"),
+    ] {
+        if set {
+            return policy(field, 1);
+        }
+    }
+    // §9.8: Mesa's clip and window shapes only.
+    if ngg.transform.position_space().is_none() {
+        return policy("PA_CL_VTE_CNTL", 0);
+    }
+
+    if options.wave_size != ngg.wave.lanes() {
+        return Err(Error::NggWaveSize {
+            options: options.wave_size,
+            registers: ngg.wave.lanes(),
+        });
+    }
+    let registers = FloatMode::from(ngg.float);
+    if options.float_mode != registers {
+        return Err(Error::NggFloatMode {
+            options: options.float_mode,
+            registers,
+        });
+    }
+    let user_data = options
+        .sgprs
+        .iter()
+        .filter_map(|&(_, value)| match value {
+            InputValue::UserData(i) => Some(i.saturating_add(1)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if user_data > u32::from(ngg.user_sgprs) {
+        return Err(Error::NggUserData {
+            options: user_data,
+            registers: ngg.user_sgprs,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

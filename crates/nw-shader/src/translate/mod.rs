@@ -108,6 +108,18 @@ impl Default for FloatMode {
     }
 }
 
+impl From<nw_gpu::ngg::FloatControls> for FloatMode {
+    /// The float controls an NGG stage's `SPI_SHADER_PGM_RSRC1_GS` holds.
+    fn from(float: nw_gpu::ngg::FloatControls) -> Self {
+        FloatMode {
+            mode: float.mode,
+            dx10_clamp: float.dx10_clamp,
+            ieee: float.ieee,
+            fp16_overflow: float.fp16_overflow,
+        }
+    }
+}
+
 impl FloatMode {
     /// The float controls of an SPI_SHADER_PGM_RSRC1 / COMPUTE_PGM_RSRC1
     /// value; `fp16_overflow_bit` is the stage's FP16_OVFL bit (see
