@@ -27,6 +27,8 @@ synthetic rules, not an inferred target title contract.
 Deadlines are absolute Durations from a service-local monotonic origin. The real
 clock uses Instant; the manual clock advances only via advance(), which wakes the
 threads whose deadlines have passed. Overflow is rejected. Spurious wakeups retain the original deadline.
+Guest clock domains (wall, elapsed, virtual TSC) derive from this clock; see
+[STARTUP_SERVICES.md](STARTUP_SERVICES.md).
 Cancelling a token immediately wakes the threads that are waiting with it. Closing a token makes
 its future use invalid. Thread join has a deadline and is interrupted by shutdown
 when its target is still running; an already exited target may still be joined.

@@ -1,13 +1,15 @@
 use crate::audit::Site;
-use crate::coordinator::{ImportId, MemoryPort, Participant, Reply, Request, Safepoint};
+use crate::coordinator::{
+    ImportId, MemoryPort, Participant, Reply, Request, Safepoint, StackFrameClaim,
+};
 use crate::tls::Entry;
 use crate::{Error, Plan, native};
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
@@ -61,7 +63,7 @@ struct Guest {
     /// guest frame's visible words are published there before each request.
     rsp: GuestVa,
     /// The run's claim on its stack, once taken.
-    claim: Option<StackClaim>,
+    claim: Option<StackFrameClaim>,
 }
 impl Drop for Guest {
     fn drop(&mut self) {
@@ -92,35 +94,6 @@ pub struct Runtime {
     tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
     polls: Arc<AtomicU64>,
-    /// (coordinator id, guest stack) of live participant runs (at most 64,
-    /// one per slot).
-    stacks: Arc<Mutex<BTreeSet<(u64, u64)>>>,
-}
-
-/// A live participant run's claim on its guest stack in its coordinator's
-/// address space; a second concurrent run with the same stack and
-/// coordinator is [`Error::Stack`]. Released on drop.
-struct StackClaim {
-    stacks: Arc<Mutex<BTreeSet<(u64, u64)>>>,
-    key: (u64, u64),
-}
-impl StackClaim {
-    fn new(stacks: &Arc<Mutex<BTreeSet<(u64, u64)>>>, key: (u64, u64)) -> Result<Self, Error> {
-        let mut set = stacks.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(key) {
-            return Err(Error::Stack);
-        }
-        Ok(Self {
-            stacks: stacks.clone(),
-            key,
-        })
-    }
-}
-impl Drop for StackClaim {
-    fn drop(&mut self) {
-        let mut set = self.stacks.lock().unwrap_or_else(|p| p.into_inner());
-        set.remove(&self.key);
-    }
 }
 
 struct State {
@@ -195,7 +168,6 @@ impl Runtime {
             tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
             polls: Arc::new(AtomicU64::new(0)),
-            stacks: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
     pub fn import_calls(&self) -> u64 {
@@ -246,16 +218,15 @@ impl Runtime {
     /// An `Err` from the call or the copy ends the run with that error.
     /// Guest callbacks are not available: a reply cannot call guest code.
     ///
-    /// `stack` must be distinct for each concurrent run in one address space
-    /// (each run's frame copy lives there): a second live participant run of
-    /// this runtime with the same `stack` and the same coordinator is
-    /// [`Error::Stack`]; runs of different coordinators (separate address
-    /// spaces) may share a stack address. The claim is released before the
-    /// participant exits. It is checked before entry with one 16-byte
-    /// [`Participant::write`] (O(1)), so an unmapped or read-only stack fails
-    /// before any guest code runs, even in a run that makes no import. A
-    /// misaligned `stack` is [`Error::Stack`]. The participant exits when the
-    /// run ends, including when it fails before entering guest code.
+    /// The frame's canonical backing bytes must not overlap any live native
+    /// participant frame, including aliases and runs of other runtimes or
+    /// coordinators. A conflict is [`Error::Stack`]. The port validates the
+    /// writable range and claims it before the initial 16-byte write. The
+    /// shared interval registry costs O(log R) time and O(R) total space for R
+    /// live frames, with at most two neighboring interval comparisons. Separate
+    /// memories may reuse a guest address. The claim is released before the
+    /// participant exits, including failures before guest entry.
+    /// A misaligned `stack` is [`Error::Stack`].
     pub fn run_participant<P: MemoryPort + 'static>(
         &self,
         entry: GuestVa,
@@ -335,10 +306,7 @@ impl Runtime {
             return Err(Error::Stack);
         }
         if let Some(participant) = guest.participant.as_mut() {
-            // One run per stack and address space at a time, O(log R) for R
-            // live participant runs.
-            let key = (participant.coordinator(), stack.0);
-            guest.claim = Some(StackClaim::new(&self.stacks, key)?);
+            guest.claim = Some(participant.claim_stack_frame(guest.rsp)?);
             participant.write(guest.rsp, &[0; 16])?;
         }
         Ok(guest)

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Error;
+pub use crate::stack_frame::StackFrameClaim;
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
 use nw_memory::{Error as MemoryError, Protection};
 use std::{
@@ -88,6 +89,12 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Claims the 16 canonical bytes of a native import frame after checking
+    /// writable access in an active epoch. Ports without this capability reject
+    /// native participant runs before writing or entering guest code.
+    fn claim_stack_frame(&self, _epoch: u64, _address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Ends CPU ownership. Returns the sorted version of every backing the
     /// epoch could write. On failure the port keeps ownership (quarantine).
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
@@ -170,6 +177,9 @@ pub struct WaitToken {
 impl WaitToken {
     pub fn participant(&self) -> ParticipantId {
         self.participant
+    }
+    pub(crate) fn belongs_to<P: MemoryPort>(&self, coordinator: &Coordinator<P>) -> bool {
+        self.coordinator == coordinator.inner.id
     }
 }
 impl std::fmt::Debug for WaitToken {
@@ -656,6 +666,38 @@ impl<P: MemoryPort> Coordinator<P> {
             .ok_or(Error::OutOfOrder)
     }
 
+    /// Validates a retained wait before copying its results. This checks the
+    /// sealed epoch, live session, token owner and blocked state without taking
+    /// the token. Use it before every partial copy as well as final completion.
+    /// O(1) on success; O(P), P <= MAX_PARTICIPANTS, on rejection.
+    pub fn check_completion(&self, sealed: &Sealed, token: &WaitToken) -> Result<(), Error> {
+        self.validate_completion(&self.inner.lock(), sealed, token)
+    }
+
+    fn validate_completion(
+        &self,
+        state: &State<P>,
+        sealed: &Sealed,
+        token: &WaitToken,
+    ) -> Result<(), Error> {
+        self.inner.check(state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        if !token.belongs_to(self) {
+            return Err(Error::StaleCapability);
+        }
+        match state.slots[token.participant.0] {
+            Slot::Blocked { reply: None } => Ok(()),
+            _ if sealed
+                .requests
+                .iter()
+                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
+            {
+                Err(Error::OutOfOrder)
+            }
+            _ => Err(Error::StaleCapability),
+        }
+    }
+
     /// Finishes a blocked wait with its reply, after the driver revalidated
     /// and copied any results through `service` in this sealed epoch. The
     /// participant rejoins only at the next successful `resume`, never
@@ -670,31 +712,12 @@ impl<P: MemoryPort> Coordinator<P> {
         reply: Reply,
     ) -> Result<(), (WaitToken, Error)> {
         let mut state = self.inner.lock();
-        if let Err(error) = self
-            .inner
-            .check(&state, sealed.coordinator, sealed.epoch)
-            .and_then(|()| state.live())
-        {
+        if let Err(error) = self.validate_completion(&state, sealed, &token) {
             return Err((token, error));
         }
-        if token.coordinator != self.inner.id {
-            return Err((token, Error::StaleCapability));
-        }
-        match &mut state.slots[token.participant.0] {
-            Slot::Blocked { reply: slot @ None } => {
-                *slot = Some(reply);
-                token.session = None;
-                Ok(())
-            }
-            _ if sealed
-                .requests
-                .iter()
-                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
-            {
-                Err((token, Error::OutOfOrder))
-            }
-            _ => Err((token, Error::StaleCapability)),
-        }
+        state.slots[token.participant.0] = Slot::Blocked { reply: Some(reply) };
+        token.session = None;
+        Ok(())
     }
 
     /// Reacquires fresh ownership and readmits every parked participant with
@@ -972,6 +995,10 @@ impl<P: MemoryPort> Participant<P> {
         let epoch = state.epoch;
         state.port.write(epoch, address, bytes)
     }
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        let state = self.admitted()?;
+        state.port.claim_stack_frame(state.epoch, address)
+    }
     fn admitted(&self) -> Result<MutexGuard<'_, State<P>>, Error> {
         let state = self.inner.lock();
         state.live()?;
@@ -1029,8 +1056,7 @@ pub(crate) trait Safepoint: Send {
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
     /// Guest thread TLS loads at `tp + displacement` (#66 guest threads).
     fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
-    /// The coordinator's process-unique id: one guest address space.
-    fn coordinator(&self) -> u64;
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error>;
     fn exit(self: Box<Self>);
 }
 impl<P: MemoryPort> Safepoint for Participant<P> {
@@ -1049,8 +1075,8 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         Participant::read(self, address, out)
     }
-    fn coordinator(&self) -> u64 {
-        self.inner.id
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Participant::claim_stack_frame(self, address)
     }
     fn exit(self: Box<Self>) {
         Participant::exit(*self)
@@ -1378,6 +1404,15 @@ impl MemoryPort for ModelPort {
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        self.resolve(epoch, address, 16, true)?;
+        let PortState::Active { space, .. } = &self.state else {
+            return Err(Error::OutOfOrder);
+        };
+        let info = &space.entries()[Self::containing(space, address)?];
+        let offset = info.offset as u64 + (address.0 - info.mapping.range().start().0);
+        StackFrameClaim::new(info.backing, offset)
     }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         let result = match &self.state {

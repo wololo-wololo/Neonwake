@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 //! Synthetic M0 service semantics, not console ABI entry points.
+pub mod clock;
 mod filesystem;
 #[cfg(test)]
 mod tests;
 mod waits;
+pub use clock::{Domain, GuestClock};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -53,6 +55,8 @@ pub enum Error {
     TooLarge,
     Host(i32),
     Poisoned,
+    /// A clock domain whose origin the bootstrap has not supplied yet.
+    NotStarted,
 }
 fn host(e: std::io::Error) -> Error {
     Error::Host(e.raw_os_error().unwrap_or(-1))
