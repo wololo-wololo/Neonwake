@@ -241,6 +241,8 @@ struct State<P> {
     running: usize,
     lost: bool,
     cancelled: bool,
+    /// Set by [`Notifier::notify`]; taken by `wait_for_request`.
+    notified: bool,
 }
 impl<P> State<P> {
     /// Terminal and cancellation checks shared by every operation.
@@ -312,6 +314,47 @@ impl<P> Inner<P> {
     }
 }
 
+/// The driver-wake side of a coordinator, without its port type.
+trait Notify: Send + Sync {
+    fn notify(&self);
+}
+impl<P: Send> Notify for Inner<P> {
+    fn notify(&self) {
+        let mut state = self.lock();
+        state.notified = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Wakes the driver's [`Coordinator::wait_for_request`] from another host
+/// thread (for example a host reader that finished work a sealed epoch must
+/// pick up). It does not keep the session alive: once the coordinator is
+/// dropped, `notify` does nothing. O(1) plus one lock.
+#[derive(Clone)]
+pub struct Notifier(Weak<dyn Notify>);
+impl Notifier {
+    pub fn notify(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.notify();
+        }
+    }
+}
+
+/// Why [`Coordinator::wait_for_request`] returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wakeup {
+    /// A participant requested a stop: seal an epoch.
+    Request,
+    /// A [`Notifier`] was used since the last wait: look for driver work.
+    Notified,
+    Timeout,
+}
+impl Wakeup {
+    pub fn is_request(self) -> bool {
+        self == Self::Request
+    }
+}
+
 static NEXT_COORDINATOR: AtomicU64 = AtomicU64::new(1);
 
 /// Drives one guest process through CPU, quiescing, sealed and service phases.
@@ -376,6 +419,7 @@ impl<P: MemoryPort> Coordinator<P> {
                     running: 0,
                     lost: false,
                     cancelled: false,
+                    notified: false,
                 }),
                 changed: Condvar::new(),
             }),
@@ -421,21 +465,35 @@ impl<P: MemoryPort> Coordinator<P> {
         })
     }
 
-    /// Waits until a participant requests a stop (an import call) or `timeout`
-    /// passes. Returns whether a stop is requested.
-    pub fn wait_for_request(&self, timeout: Duration) -> Result<bool, Error> {
+    /// Waits until a participant requests a stop (an import call), a
+    /// [`Notifier`] is used, or `timeout` passes, and says which. A request
+    /// wins over a notification, which stays pending for the next wait. Both
+    /// are read under the session lock that sets them, so a notification
+    /// sent before the wait is not lost.
+    pub fn wait_for_request(&self, timeout: Duration) -> Result<Wakeup, Error> {
         let deadline = Instant::now().checked_add(timeout);
         let mut state = self.inner.lock();
         loop {
             state.live()?;
             if self.inner.stop.load(Ordering::Acquire) {
-                return Ok(true);
+                return Ok(Wakeup::Request);
+            }
+            if std::mem::take(&mut state.notified) {
+                return Ok(Wakeup::Notified);
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(false);
+                return Ok(Wakeup::Timeout);
             }
             state = self.inner.wait(state, deadline);
         }
+    }
+    /// A handle other host threads use to wake `wait_for_request`.
+    pub fn notifier(&self) -> Notifier
+    where
+        P: Send + 'static,
+    {
+        let inner: Arc<dyn Notify> = self.inner.clone();
+        Notifier(Arc::downgrade(&inner))
     }
 
     /// Closes admission and waits for every admitted participant to park.

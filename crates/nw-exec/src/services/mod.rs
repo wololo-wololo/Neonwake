@@ -13,7 +13,6 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 pub mod waits;
-mod wake;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
@@ -23,12 +22,11 @@ pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
-pub use reads::ReadLimits;
+pub use reads::{ReadLimits, ReadPath};
 pub use signature::{
     Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
     Signature, Value, Width,
 };
-pub use wake::{RequestWatch, Wake};
 
 pub const MAX_PROVIDERS: usize = 4096;
 /// Longest module or library name a provider may declare, in bytes.

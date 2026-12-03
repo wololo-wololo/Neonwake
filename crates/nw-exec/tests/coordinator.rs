@@ -3,7 +3,7 @@
 use nw_exec::Error;
 use nw_exec::coordinator::{
     AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, MemoryPort, ModelPort, Operation,
-    PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken,
+    PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken, Wakeup,
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -165,7 +165,7 @@ fn admission_rejects_late_entry_and_callback_reentry() {
     let quiescing = coordinator.clone();
     let worker = thread::spawn(move || {
         // Late entry while the driver waits for this participant's ack.
-        while !quiescing.wait_for_request(LONG).unwrap() {}
+        while !quiescing.wait_for_request(LONG).unwrap().is_request() {}
         tx.send(quiescing.enter().err()).unwrap();
         let result = guest.safepoint();
         (guest, result)
@@ -255,7 +255,7 @@ fn every_participant_acknowledges_and_a_late_writer_is_sealed() {
         handles.push(thread::spawn(move || -> Result<(), Error> {
             barrier.wait();
             // Each writes after the stop request and before its own ack.
-            while !poll.wait_for_request(LONG).unwrap() {}
+            while !poll.wait_for_request(LONG).unwrap().is_request() {}
             guest.write(GuestVa(DATA.0 + 8 * index), &(index + 1).to_le_bytes())?;
             loop {
                 if let Err(error) = guest.safepoint() {
@@ -303,7 +303,7 @@ fn import_is_a_phase_transfer_with_a_blocking_wait_outside_access() {
         guest.exit();
         (result, u64_at(out))
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = coordinator
         .seal(coordinator.quiesce(LONG).unwrap())
         .map_err(|e| e.1)
@@ -351,7 +351,7 @@ fn cancelled_service_writes_nothing_and_never_readmits() {
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = coordinator
         .seal(coordinator.quiesce(LONG).unwrap())
         .map_err(|e| e.1)
@@ -420,7 +420,7 @@ fn resume_busy_keeps_the_seal_for_a_later_attempt() {
     let parked = coordinator.clone();
     let worker = thread::spawn(move || {
         let mut guest = guest;
-        while !parked.wait_for_request(LONG).unwrap() {}
+        while !parked.wait_for_request(LONG).unwrap().is_request() {}
         let result = guest.safepoint();
         guest.exit();
         result
@@ -469,7 +469,7 @@ fn a_lost_participant_ends_quiescence_without_waiting_for_the_timeout() {
     let lost = coordinator.enter().unwrap();
     let waiter = coordinator.clone();
     let dropper = thread::spawn(move || {
-        while !waiter.wait_for_request(LONG).unwrap() {}
+        while !waiter.wait_for_request(LONG).unwrap().is_request() {}
         drop(lost);
     });
     let started = Instant::now();
@@ -492,7 +492,7 @@ fn a_pending_import_closes_admission_before_quiescence() {
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     assert_eq!(coordinator.enter().err(), Some(Error::Busy));
     let mut sealed = coordinator
         .seal(coordinator.quiesce(LONG).unwrap())
@@ -600,7 +600,7 @@ fn a_panic_under_the_lock_ends_the_session_and_wakes_parked_participants() {
         parked.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let crash = thread::spawn(move || faulty.write(DATA, &[1]));
     assert!(crash.join().is_err());
     assert_eq!(waiter.join().unwrap(), Err(Error::Closed));
@@ -627,7 +627,7 @@ fn import_id_and_rsp_reach_the_service_and_stack_arguments_are_checked() {
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(&coordinator);
     let (id, call) = sealed.requests().next().unwrap();
     assert_eq!((call.import, call.rsp), (ImportId(7), rsp));
@@ -662,7 +662,7 @@ fn a_guest_error_is_a_return_value_and_a_host_failure_aborts() {
         guest.exit();
         (first, write, second)
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(&coordinator);
     let (id, _) = sealed.requests().next().unwrap();
     let einval = Reply::Return {
@@ -671,7 +671,7 @@ fn a_guest_error_is_a_return_value_and_a_host_failure_aborts() {
     };
     coordinator.respond(&mut sealed, id, einval).unwrap();
     coordinator.resume(sealed).map_err(|e| e.1).unwrap();
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let sealed = seal_now(&coordinator);
     assert_eq!(coordinator.failure(), None);
     assert_eq!(sealed.requests().next().unwrap().1.import, ImportId(2));
@@ -707,7 +707,7 @@ fn a_panicking_service_ends_the_session() {
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(&coordinator);
     let panicked = catch_unwind(AssertUnwindSafe(|| {
         coordinator.service(&mut sealed, |_| -> Result<(), Error> { panic!("host bug") })
@@ -731,7 +731,7 @@ fn block_one(
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(coordinator);
     let (id, _) = sealed.requests().next().unwrap();
     let token = coordinator.block(&mut sealed, id).unwrap();
@@ -768,7 +768,7 @@ fn a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch() {
             let _ = progress.try_send(counter);
         }
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(&coordinator);
     let requests: Vec<_> = sealed.requests().collect();
     assert_eq!(requests.len(), 1);
@@ -909,7 +909,7 @@ fn one_eight_and_sixty_four_blocked_waiters() {
                 })
             })
             .collect();
-        assert!(coordinator.wait_for_request(LONG).unwrap());
+        assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
         let mut sealed = seal_now(&coordinator);
         let calls: Vec<_> = sealed.requests().collect();
         assert_eq!(calls.len(), count);
@@ -968,7 +968,7 @@ fn check_makes_multi_output_services_all_or_nothing() {
     };
     let mut replies = Vec::new();
     for _ in 0..2 {
-        assert!(coordinator.wait_for_request(LONG).unwrap());
+        assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
         let mut sealed = seal_now(&coordinator);
         let (id, call) = sealed.requests().next().unwrap();
         let reply = value(
@@ -1021,7 +1021,7 @@ fn a_copy_that_fails_after_a_write_ends_the_session() {
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = seal_now(&coordinator);
     let (_, call) = sealed.requests().next().unwrap();
     // Another owner reads the second backing while the epoch is sealed.
@@ -1060,4 +1060,66 @@ fn dropping_an_uncompleted_wait_token_ends_the_session() {
     assert_eq!(coordinator.failure(), Some(Error::ParticipantLost));
     assert_eq!(worker.join().unwrap(), Err(Error::Closed));
     assert_eq!(coordinator.quiesce(LONG).err(), Some(Error::Closed));
+}
+
+#[test]
+fn a_notification_wakes_the_driver_and_is_not_lost_before_the_wait() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let notifier = coordinator.notifier();
+    // Sent before the wait: the wait returns at once, and only once.
+    notifier.notify();
+    let started = Instant::now();
+    assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        coordinator.wait_for_request(Duration::ZERO),
+        Ok(Wakeup::Timeout)
+    );
+    // Sent while the driver waits, from another thread.
+    let remote = notifier.clone();
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        remote.notify();
+    });
+    let started = Instant::now();
+    assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    sender.join().unwrap();
+}
+
+#[test]
+fn a_request_wins_over_a_pending_notification_which_stays() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    coordinator.notifier().notify();
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(1, [0; 6]));
+        guest.exit();
+        reply
+    });
+    // The request may arrive after the notification is seen.
+    let mut seen = Vec::new();
+    while !seen.contains(&Wakeup::Request) {
+        seen.push(coordinator.wait_for_request(LONG).unwrap());
+    }
+    let mut sealed = seal_now(&coordinator);
+    let (id, _) = sealed.requests().next().unwrap();
+    coordinator.respond(&mut sealed, id, value(7)).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(value(7)));
+    // The notification was taken exactly once.
+    let notified = seen.iter().filter(|w| **w == Wakeup::Notified).count();
+    let pending = coordinator.wait_for_request(Duration::ZERO).unwrap();
+    assert_eq!(notified + usize::from(pending == Wakeup::Notified), 1);
+}
+
+#[test]
+fn a_notifier_outliving_its_coordinator_does_nothing() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let notifier = coordinator.notifier();
+    drop(coordinator);
+    notifier.notify();
 }

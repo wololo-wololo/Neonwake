@@ -79,18 +79,21 @@ impl Objects {
         Ok(thread)
     }
     /// Records the exit of `participant`'s guest thread (its owned mutexes
-    /// become abandoned), releases the thread object (unless a joiner
-    /// already took it) and frees the slot, so attaching and detaching never
-    /// accumulate objects.
+    /// become abandoned) and frees the slot. A detached thread's object is
+    /// released now (unless a joiner already took it), so attaching and
+    /// detaching never accumulate objects; a joinable one keeps its exit
+    /// value until a join releases it, as FreeBSD keeps an exited joinable
+    /// thread until `pthread_join`.
     pub(super) fn detach(
         &mut self,
         participant: ParticipantId,
         value: u64,
+        joinable: bool,
     ) -> Result<usize, WaitError> {
         let slot = &mut self.threads[participant.index()];
         let thread = slot.ok_or(WaitError::InvalidHandle)?;
         let woken = self.waits.exit(thread, value)?;
-        if self.waits.kind(thread).is_some() {
+        if !joinable && self.waits.kind(thread).is_some() {
             self.waits.close(thread)?;
         }
         *slot = None;

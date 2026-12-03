@@ -7,11 +7,10 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::errno::Errno;
-use super::files::{Files, PATH_MAX, Plan, STAT_LEN};
-use super::reads::{ReadLimits, Reads};
+use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
+use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::waits::{Handle, Kind, Limits, WaitError, Waits};
-use super::wake::Wake;
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
     Width, decode,
@@ -22,7 +21,6 @@ use crate::coordinator::{
 };
 use nw_kernel::{GuestClock, Services};
 use std::fmt;
-use std::sync::Arc;
 
 /// An abstract startup service. Names are the repository's own; binding a
 /// console import to one is the private requirement matrix's decision.
@@ -212,7 +210,6 @@ pub struct Dispatcher {
     by_import: Box<[Option<Service>]>,
     files: Files,
     reads: Reads,
-    wake: Arc<Wake>,
     sync: Objects,
 }
 
@@ -243,7 +240,8 @@ impl Dispatcher {
     /// O(C log P + I + P) time and O(I + P) memory for C catalog entries,
     /// P providers and I bindings. Files are opened through `files`; sync
     /// deadlines use `clock`; `reads` sizes the read path and starts its
-    /// host reader threads.
+    /// host reader threads, which wake the driver through its notifier
+    /// (`Coordinator::notifier`) when read work lands.
     pub fn new(
         registry: &Registry,
         bindings: &[Bound],
@@ -251,9 +249,9 @@ impl Dispatcher {
         files: Services,
         clock: GuestClock,
         limits: Limits,
-        reads: ReadLimits,
+        reads: ReadPath,
     ) -> Result<Self, DispatchError> {
-        if !reads.valid() {
+        if !reads.limits.valid() {
             return Err(DispatchError::Limits);
         }
         let mut handlers = table(registry.len(), None)?;
@@ -280,11 +278,10 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
-        let wake = Arc::new(Wake::default());
         Ok(Self {
             by_import,
-            reads: Reads::new(reads, &files, wake.clone()).map_err(|_| DispatchError::Thread)?,
-            wake,
+            reads: Reads::new(reads.limits, &files, reads.notifier)
+                .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
             sync: Objects::new(clock, limits),
         })
@@ -301,10 +298,16 @@ impl Dispatcher {
         self.sync.attach(participant)
     }
     /// Records the exit of a participant's guest thread: every mutex it
-    /// still owns becomes abandoned (ENOTRECOVERABLE for its waiters), and
-    /// the thread object is released.
-    pub fn detach(&mut self, participant: ParticipantId, value: u64) -> Result<usize, WaitError> {
-        self.sync.detach(participant, value)
+    /// still owns becomes abandoned (ENOTRECOVERABLE for its waiters). A
+    /// detached thread's object is released now; a `joinable` one stays
+    /// until a join takes its exit value (`Waits` releases it then).
+    pub fn detach(
+        &mut self,
+        participant: ParticipantId,
+        value: u64,
+        joinable: bool,
+    ) -> Result<usize, WaitError> {
+        self.sync.detach(participant, value, joinable)
     }
     /// The wait table, for `expire` and `next_deadline` in the driver loop.
     pub fn waits(&mut self) -> &mut Waits<WaitToken> {
@@ -330,7 +333,38 @@ impl Dispatcher {
     /// are in flight.
     #[cfg(test)]
     pub(super) fn hold_reads(&mut self, held: bool) {
-        self.reads.held = held;
+        self.reads.hooks.held = held;
+    }
+    /// Seeks blocked behind a read at their descriptor offset.
+    #[cfg(test)]
+    pub(super) fn seeks_waiting(&self) -> usize {
+        self.reads.seeks_waiting()
+    }
+    /// Whether a host reader has finished a slice not yet copied.
+    #[cfg(test)]
+    pub(super) fn slice_landed(&self) -> bool {
+        self.reads.landed()
+    }
+    /// The read path's test hooks.
+    #[cfg(test)]
+    pub(super) fn read_hooks(&mut self) -> &mut super::reads::Hooks {
+        &mut self.reads.hooks
+    }
+    /// Reader threads still running, readable after the dispatcher drops.
+    #[cfg(test)]
+    pub(super) fn live_readers(&self) -> Box<dyn Fn() -> usize + Send + Sync> {
+        self.reads.live_readers()
+    }
+    /// Replaces the reader pool with one whose readers sleep `delay` before
+    /// each host read.
+    #[cfg(test)]
+    pub(super) fn delay_readers(
+        &mut self,
+        reads: ReadPath,
+        delay: std::time::Duration,
+    ) -> Result<(), Error> {
+        self.reads = Reads::delayed(reads.limits, &self.files.services, reads.notifier, delay)?;
+        Ok(())
     }
     /// Read slices in the host pool or awaiting their copy.
     #[cfg(test)]
@@ -342,16 +376,10 @@ impl Dispatcher {
     pub(super) fn max_epoch_copy(&self) -> usize {
         self.reads.max_copied
     }
-    /// The wake the host reader pool signals when a read slice lands.
-    /// While reads are in flight the driver blocks on it (with a
-    /// `RequestWatch` turning participant requests into signals) instead of
-    /// sleeping, and calls `Wake::epoch_done` after every epoch.
-    pub fn wake(&self) -> Arc<Wake> {
-        self.wake.clone()
-    }
     /// Whether a sealed epoch has work even if no participant calls: a
-    /// resolved wait or a finished read slice. The driver seals another
-    /// epoch while this holds.
+    /// resolved wait, a finished read slice or a seek that ran. The driver
+    /// seals another epoch while this holds; otherwise it waits in
+    /// `Coordinator::wait_for_request` (a landed slice notifies it).
     pub fn has_ready(&self) -> bool {
         self.sync.waits.has_ready() || self.reads.has_ready()
     }
@@ -427,10 +455,30 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        self.reads.start(&mut self.files, call, token);
-                        return Ok(());
+                        return self.reads.start(&mut self.files, call, token);
                     }
                     Plan::Now(_) => return Err(Error::Host),
+                }
+            }
+            Service::FileSeek => {
+                let files = &mut self.files;
+                let plan = coordinator.service(sealed, |access| {
+                    Ok(match decode(access, &signature, &request)? {
+                        Err(fault) => Err(Errno::of_fault(fault, false)),
+                        Ok(args) => Ok((int(&args, 0)?, int(&args, 1)?, int(&args, 2)?)),
+                    })
+                })?;
+                match plan
+                    .map(|(fd, offset, whence)| (files.seek(fd, offset, whence), offset, whence))
+                {
+                    Err(errno) => Err(errno),
+                    Ok((SeekPlan::Answer(answer), ..)) => answer,
+                    Ok((SeekPlan::Later(file), offset, whence)) => {
+                        let token = coordinator.block(sealed, participant)?;
+                        return self
+                            .reads
+                            .start_seek(&mut self.files, file, offset, whence, token);
+                    }
                 }
             }
             _ => coordinator.service(sealed, |access| {
@@ -458,9 +506,6 @@ impl Dispatcher {
         match service {
             Service::FileOpen => self.files.open(path()?, int(&args, 1)? as u32),
             Service::FileClose => self.files.close(int(&args, 0)?),
-            Service::FileSeek => self
-                .files
-                .seek(int(&args, 0)?, int(&args, 1)?, int(&args, 2)?),
             Service::FileStat => match self.files.fstat(int(&args, 0)?) {
                 Ok(record) => deliver(access, &args, &record),
                 Err(errno) => Ok(Err(errno)),
@@ -487,6 +532,7 @@ impl Dispatcher {
             | Service::MutexLock
             | Service::MutexTrylock
             | Service::FileRead
+            | Service::FileSeek
             | Service::FilePread => Err(Error::Host),
         }
     }

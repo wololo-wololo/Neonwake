@@ -113,7 +113,7 @@ fn serve<P: MemoryPort + 'static>(
         guest.exit();
         result
     });
-    assert!(coordinator.wait_for_request(LONG).unwrap());
+    assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
     let mut sealed = coordinator
         .seal(coordinator.quiesce(LONG).unwrap())
         .map_err(|e| e.1)

@@ -272,7 +272,13 @@ impl Driver {
         let limit = Instant::now() + LONG;
         while busy(self) {
             assert!(Instant::now() < limit, "driver timed out");
-            if self.waits.has_ready() || self.coordinator.wait_for_request(ms(2)).unwrap() {
+            if self.waits.has_ready()
+                || self
+                    .coordinator
+                    .wait_for_request(ms(2))
+                    .unwrap()
+                    .is_request()
+            {
                 self.epoch();
             }
         }
@@ -468,7 +474,7 @@ fn zero_and_expired_timeouts_answer_without_blocking_and_expiry_is_exact() {
     });
     // Each immediate answer takes one epoch and records no wait.
     for _ in 0..4 {
-        assert!(d.coordinator.wait_for_request(LONG).unwrap());
+        assert!(d.coordinator.wait_for_request(LONG).unwrap().is_request());
         assert_eq!(d.epoch(), 0);
         assert_eq!(d.waits.waiting(), 0);
     }

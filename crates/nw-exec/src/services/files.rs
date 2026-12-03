@@ -152,10 +152,23 @@ pub(super) struct OpenFile {
     inflight: usize,
     /// No descriptor names this file any more.
     closed: bool,
-    /// A read at the descriptor offset is running: later ones wait in
-    /// `waiting`, like FreeBSD's `foffset_lock`.
+    /// A read at the descriptor offset is running: later reads and seeks
+    /// wait in `waiting`, like FreeBSD's `foffset_lock`.
     offset_busy: bool,
-    waiting: VecDeque<u64>,
+    waiting: VecDeque<Waiter>,
+}
+
+/// A call queued behind the descriptor-offset lock, by its id in `Reads`.
+enum Waiter {
+    Read(u64),
+    Seek { id: u64, offset: i64, whence: i64 },
+}
+
+/// What a seek call does.
+pub(super) enum SeekPlan {
+    Answer(Result<u64, Errno>),
+    /// A read holds the offset: block, and seek when it ends.
+    Later(u64),
 }
 
 /// What a read call does after validation.
@@ -186,6 +199,28 @@ pub(super) struct Files {
     next_file: u64,
     /// One SCRATCH chunk for synchronous reads, allocated once.
     scratch: Box<[u8]>,
+    /// Queued seeks done by `finish`, by id, for `Reads` to answer.
+    pub(super) seeks_done: VecDeque<(u64, Result<u64, Errno>)>,
+}
+
+/// Moves `file`'s offset: past the end is allowed (reads there return 0).
+/// A negative result is EINVAL, one that does not fit `off_t` is
+/// EOVERFLOW, an unknown whence is EINVAL, and SEEK_DATA and SEEK_HOLE are
+/// EOPNOTSUPP. O(1).
+fn seek_at(file: &mut OpenFile, offset: i64, whence: i64) -> Result<u64, Errno> {
+    let base = match i32::try_from(whence) {
+        Ok(SEEK_SET) => 0,
+        Ok(SEEK_CUR) => file.offset as i64,
+        Ok(SEEK_END) => file.size as i64,
+        Ok(SEEK_DATA | SEEK_HOLE) => return Err(Errno::EOPNOTSUPP),
+        _ => return Err(Errno::EINVAL),
+    };
+    let new = base.checked_add(offset).ok_or(Errno::EOVERFLOW)?;
+    if new < 0 {
+        return Err(Errno::EINVAL);
+    }
+    file.offset = new as u64;
+    Ok(new as u64)
 }
 
 /// A kernel failure on a lookup or read the provider already validated is
@@ -270,6 +305,7 @@ impl Files {
             next_fd: FIRST_FD,
             next_file: 0,
             scratch: vec![0; SCRATCH].into_boxed_slice(),
+            seeks_done: VecDeque::new(),
         }
     }
 
@@ -306,9 +342,14 @@ impl Files {
     /// EACCES. The other defined flags are accepted: on one process's
     /// read-only regular files they change nothing. O(len log F + log D).
     pub(super) fn open(&mut self, path: &[u8], flags: u32) -> Answer {
-        let access = flags & O_ACCMODE;
+        // openflags(): O_PATH ignores every access mode but O_EXEC.
+        let access = if flags & O_PATH != 0 {
+            O_RDONLY
+        } else {
+            flags & O_ACCMODE
+        };
         if flags & !FUSERALLOWED != 0
-            || (flags & O_EXEC != 0 && access != O_RDONLY)
+            || (flags & (O_EXEC | O_PATH) == O_EXEC && access != O_RDONLY)
             || access == O_ACCMODE
         {
             return Ok(Err(Errno::EINVAL));
@@ -469,38 +510,55 @@ impl Files {
                 break;
             }
         }
-        if done == 0 {
-            return Ok(Err(Errno::EFAULT));
+        // The prefix stays written and the offset moves past it, but a
+        // fault is EFAULT however much was copied: FreeBSD's dofileread
+        // keeps EFAULT (it clears only ERESTART, EINTR and EWOULDBLOCK).
+        if call.at.is_none() {
+            self.files.get_mut(&call.file).ok_or(Error::Host)?.offset = start + done;
         }
-        if call.at.is_none()
-            && let Some(open) = self.files.get_mut(&call.file)
-        {
-            open.offset = start + done;
-        }
-        Ok(Ok(done))
+        Ok(if done < total {
+            Err(Errno::EFAULT)
+        } else {
+            Ok(done)
+        })
     }
 
     /// Registers read `id` on its file. Returns the offset it starts at, or
     /// `None` if it waits for an earlier read at the descriptor offset.
-    pub(super) fn begin(&mut self, id: u64, call: ReadCall) -> Option<u64> {
-        let open = self.files.get_mut(&call.file)?;
+    /// A file planned in this epoch is always present: a missing one is a
+    /// provider bug, a host failure.
+    pub(super) fn begin(&mut self, id: u64, call: ReadCall) -> Result<Option<u64>, Error> {
+        let open = self.files.get_mut(&call.file).ok_or(Error::Host)?;
         open.inflight += 1;
-        match call.at {
+        Ok(match call.at {
             Some(at) => Some(at),
             None if open.offset_busy => {
-                open.waiting.push_back(id);
+                open.waiting.push_back(Waiter::Read(id));
                 None
             }
             None => {
                 open.offset_busy = true;
                 Some(open.offset)
             }
-        }
+        })
+    }
+    /// Queues seek `id` behind the read holding the file's offset.
+    pub(super) fn queue_seek(
+        &mut self,
+        file: u64,
+        id: u64,
+        offset: i64,
+        whence: i64,
+    ) -> Result<(), Error> {
+        let open = self.files.get_mut(&file).ok_or(Error::Host)?;
+        open.waiting.push_back(Waiter::Seek { id, offset, whence });
+        Ok(())
     }
     /// Finishes a read that copied up to `end`. A descriptor-offset read
-    /// moves the offset there and hands the offset to the next waiting
-    /// read, returned with its start offset. The kernel handle of a closed
-    /// file closes with its last read. O(log D).
+    /// moves the offset there and hands it on in arrival order: queued
+    /// seeks run now (into `seeks_done`), and the next waiting read is
+    /// returned with its start offset. The kernel handle of a closed file
+    /// closes with its last read. O(log D + seeks run).
     pub(super) fn finish(&mut self, call: ReadCall, end: u64) -> Result<Option<(u64, u64)>, Error> {
         let Some(open) = self.files.get_mut(&call.file) else {
             return Err(Error::Host);
@@ -510,9 +568,18 @@ impl Files {
         if call.at.is_none() {
             open.offset = end;
             open.offset_busy = false;
-            if let Some(id) = open.waiting.pop_front() {
-                open.offset_busy = true;
-                next = Some((id, open.offset));
+            while let Some(waiter) = open.waiting.pop_front() {
+                match waiter {
+                    Waiter::Seek { id, offset, whence } => {
+                        let result = seek_at(open, offset, whence);
+                        self.seeks_done.push_back((id, result));
+                    }
+                    Waiter::Read(id) => {
+                        open.offset_busy = true;
+                        next = Some((id, open.offset));
+                        break;
+                    }
+                }
             }
         }
         self.reap(call.file)?;
@@ -522,6 +589,7 @@ impl Files {
     /// session) and closes the kernel handles of closed files.
     pub(super) fn abandon_reads(&mut self) -> Result<(), Error> {
         let mut closed = Vec::new();
+        self.seeks_done.clear();
         for (&file, open) in &mut self.files {
             open.inflight = 0;
             open.offset_busy = false;
@@ -536,30 +604,24 @@ impl Files {
         Ok(())
     }
 
-    /// `lseek(fd, offset, whence)`: the new offset. Past the end is allowed
-    /// (reads there return 0). A negative result is EINVAL, one that does
-    /// not fit `off_t` is EOVERFLOW, an unknown whence is EINVAL, and
-    /// SEEK_DATA and SEEK_HOLE are EOPNOTSUPP. O(log D).
-    pub(super) fn seek(&mut self, fd: i64, offset: i64, whence: i64) -> Answer {
-        let file = match self.descriptor(fd) {
-            Ok(file) => file,
-            Err(errno) => return Ok(Err(errno)),
+    /// `lseek(fd, offset, whence)`, as FreeBSD `vn_seek`: `SEEK_CUR` with
+    /// 0 reads the offset without the lock; any other seek waits for a read
+    /// that holds the offset (`Later`) and then runs in order. O(log D).
+    pub(super) fn seek(&mut self, fd: i64, offset: i64, whence: i64) -> SeekPlan {
+        let Some((id, file)) = self
+            .file_of(fd)
+            .ok()
+            .and_then(|id| Some((id, self.files.get_mut(&id)?)))
+        else {
+            return SeekPlan::Answer(Err(Errno::EBADF));
         };
-        let base = match i32::try_from(whence) {
-            Ok(SEEK_SET) => 0,
-            Ok(SEEK_CUR) => file.offset as i64,
-            Ok(SEEK_END) => file.size as i64,
-            Ok(SEEK_DATA | SEEK_HOLE) => return Ok(Err(Errno::EOPNOTSUPP)),
-            _ => return Ok(Err(Errno::EINVAL)),
-        };
-        let Some(new) = base.checked_add(offset) else {
-            return Ok(Err(Errno::EOVERFLOW));
-        };
-        if new < 0 {
-            return Ok(Err(Errno::EINVAL));
+        if whence == i64::from(SEEK_CUR) && offset == 0 {
+            return SeekPlan::Answer(Ok(file.offset));
         }
-        file.offset = new as u64;
-        Ok(Ok(new as u64))
+        if file.offset_busy {
+            return SeekPlan::Later(id);
+        }
+        SeekPlan::Answer(seek_at(file, offset, whence))
     }
 
     /// The stat record of an open descriptor. O(log D).
