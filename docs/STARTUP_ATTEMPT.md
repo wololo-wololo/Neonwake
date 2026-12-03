@@ -3,7 +3,7 @@
 On Windows x64, build `neonwake`, then run:
 
 ```text
-neonwake startup-check <main-file> [companion-files...]
+neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
@@ -11,7 +11,8 @@ loader. It does not execute guest instructions. A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
-report unsupported containment.
+report unsupported containment. `--providers` is recognized only as the first
+argument and needs a manifest path and at least one input; otherwise usage error 2.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -20,8 +21,8 @@ non-executing implementation detail, not a supported standalone command or an
 authentication boundary. The installed executable and directory must be trusted.
 Windows process creation and scheduling have no hard real-time guarantee.
 
-Relative input paths become lexical absolute paths before forwarding; input opens
-and parsing occur only in the worker. The worker opens at most 16 regular files
+Relative input and manifest paths become lexical absolute paths before
+forwarding; all opens and parsing occur only in the worker. The worker opens at most 16 regular files
 read-only, checks the combined metadata size against 512 MiB before allocating
 file buffers, retains each handle and reads at most its admitted size plus one.
 A changed byte count refuses the attempt. This does not claim an atomic snapshot
@@ -34,17 +35,52 @@ Input zero is main; the rest are companions. Diagnostic placements use disjoint
 4 GiB-spaced biases, checked by `SparseProcessPlan`, with the model memory backend.
 These are explicit diagnostic choices, not a proven retail address layout. The
 worker uses existing default process, linkage and materialization limits without
-raising them, supplies no external providers or guessed TLS adapter, and does not
-reinterpret unknown attributes or weak-symbol policy. It closes any successful
-diagnostic image before reporting the remaining execution-policy gate.
+raising them, supplies no guessed TLS adapter, and does not reinterpret unknown
+attributes or weak-symbol policy. It closes any successful diagnostic image before
+reporting the remaining execution-policy gate.
+
+## Provider manifests
+
+Without `--providers`, the worker supplies no external providers and links exactly
+as before. With it, the worker first opens the manifest read-only, requires a
+regular file, checks its metadata size against its own 1 MiB cap (separate from
+the 512 MiB module input cap and not counted in `input_bytes`), reads at most
+that size plus one byte and refuses a changed byte count. It then parses the
+manifest strictly into an implemented catalog, as described in
+[dependency coverage](DEPENDENCY_COVERAGE.md), before any module input is opened.
+Linking uses `link_diagnostic_with_services` with no TLS adapter and service
+entries at the explicit diagnostic base `0x10000000`, inside the first 4 GiB slot
+that holds no module; the loader still refuses any overlap with module pages.
+The manifest buffer is leaked for the worker's lifetime because catalog keys are
+`'static`. A manifest names real provider identities and must stay private; it
+is never echoed, and no line number or field reaches the output.
+
+Manifest failures report phase `providers` with reason `manifest-unavailable`,
+`regular-file-required`, `manifest-limit`, `manifest-size-changed`,
+`manifest-refused` (syntax, limits, duplicates) or `catalog-refused` (a catalog
+construction rule such as an incomplete family, undeclared coverage or a
+conflicting association). A catalog that conflicts with the supplied guests is
+reported by the link as `services-refused`.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-56-byte record with checked codes and counts. It never echoes arbitrary worker
+80-byte `NWSTART2` record with checked codes, a provider flag matching the request
+and bounded, mutually consistent counts. It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
-aggregate counts, cleanup result and explicit zero guest instructions. Names,
+aggregate counts, provider mode (`none` or `manifest`), cleanup result and
+explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
+
+The counts are `modules`, `input_bytes`, `missing_dependency_records` (missing
+providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
+`uncovered_dependency_records` (missing-provider records the catalog does not
+supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
+no exact guest candidate and no catalog provider, including weak and unsupported
+rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
+coverage and service-binding rules. Without a manifest, or when the catalog refuses
+the guest set as a conflict, no coverage applies: uncovered equals missing and no
+symbol is catalog-bound. Counts stay zero for a phase that was not reached.
 
 ## Work and memory bounds
 
@@ -52,7 +88,9 @@ For `M` files and `B` total input bytes, input handling is O(M + B) time and
 O(M + B) storage, with M <= 16 and B <= 512 MiB checked before file-sized
 allocations. Each file gets one reserved buffer, plus one byte for growth
 detection. Plans borrow these buffers. Inspecting counts makes one linear pass
-over the retained module, dependency and symbol records.
+over the retained module, dependency and symbol records. A manifest adds an
+O(B) read of at most 1 MiB, its parse and catalog construction (see
+[the costs](DEPENDENCY_COVERAGE.md#costs)), and one guest check and summary pass.
 
 The command inherits the loader's bounded metadata inspection, sorted linkage
 indexes, strict binding and relocation costs; see
@@ -65,7 +103,10 @@ The supervisor adds bounded capture and linear encoded-argument/drained-byte wor
 
 Authored end-to-end fixtures check missing dependencies, privacy, unchanged input,
 oversized and missing files, relative paths and successful diagnostic linking at
-1, 4 and 16 modules with exact input byte counts. Linking success must still
+1, 4 and 16 modules with exact input byte counts. Manifest fixtures check module
+then ELF coverage clearing a missing dependency with a catalog-bound service,
+guest/catalog conflicts, typed and redacted manifest and catalog refusals before
+module input, oversized and missing manifests, and flag usage errors. Linking success must still
 refuse execution. The worker tests separately prove deadline, abnormal-exit,
 output-bound and retirement behavior. Neither fixture category proves game startup.
 
@@ -79,7 +120,7 @@ exists for this result.
 
 | Gate | Evidence still required |
 | --- | --- |
-| Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. |
+| Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. Explicit module, ELF and SONAME-less coverage can now be declared in a private manifest ([dependency coverage](DEPENDENCY_COVERAGE.md)); it does not qualify any family. |
 | Linking policy | Interpret raw attributes, unresolved weak behavior, TLS and relocations without suppressing refusals; retain exact plan and provider identity through preparation. |
 | Runtime ownership | Transfer/share the exact TLS plan generation and retained service catalog into the thread pool and dispatcher; preserve storage ownership and final RELRO mapping boundaries. |
 | Executable admission | Derive initialized executable extents from final mappings; resolve the current aggregate 64 MiB Machine code limit with bounded evidence. Diagnostic linked storage has no executable capability. |
