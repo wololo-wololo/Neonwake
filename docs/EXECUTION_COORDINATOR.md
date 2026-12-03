@@ -337,6 +337,40 @@ drop, ends the session with `Host` and wakes every waiter. Guest memory access i
 coordinator mutex; the native provider does not route guest accesses through
 it.
 
+## Driver notify hook (#67 addition)
+
+The #67 read services added one coordinator API so that host threads other
+than participants can wake the driver. Signatures are in
+`crates/nw-exec/src/coordinator.rs`.
+
+| Rust | Contract |
+| --- | --- |
+| `Coordinator::wait_for_request(timeout) -> Result<Wakeup, Error>` | Blocks until a participant requests a stop (`Wakeup::Request`), a notifier fires (`Wakeup::Notified`) or the timeout passes (`Wakeup::Timeout`). `Err` when the session is cancelled, closed or failed |
+| `Coordinator::notifier() -> Notifier` | A cloneable, `Send + Sync` handle, type-erased over the port, that holds only a weak reference to the coordinator |
+| `Notifier::notify()` | Sets a `notified` flag under the coordinator lock and wakes the waiter. After the coordinator is dropped it does nothing |
+
+`wait_for_request` used to return `bool`. Callers now ask
+`Wakeup::is_request()`. A request and a notification are both read under
+the coordinator mutex that sets them, so a notification sent before the
+driver waits is not lost: the next wait returns `Notified` at once. A
+pending request wins over a pending notification. The notification stays
+set and is returned by the next wait. Each notification is taken by exactly
+one wait, and repeated notifications coalesce. That is enough, because the
+driver looks for all ready work after every wakeup.
+
+Decision: the hook lives in the coordinator, not in a service-side wake
+object with a thread that watches for requests. Because the driver already
+blocks in `wait_for_request`, one flag under the same mutex gives one wait
+with no lost wakeup, no extra host thread and no polling. The previous
+`RequestWatch` design needed a thread that relayed every request and polled
+its own stop flag every 10 ms. Proved by
+`a_notification_wakes_the_driver_and_is_not_lost_before_the_wait`,
+`a_request_wins_over_a_pending_notification_which_stays` and
+`a_notifier_outliving_its_coordinator_does_nothing` (`tests/coordinator.rs`).
+These mutations are each caught by those tests or by the #67 read tests:
+the flag is never set, the flag is never checked, and the flag is consumed
+without being reported.
+
 ## Next slices
 
 1. iced-x86 decoder adapter and admitted-instruction classification (separate
