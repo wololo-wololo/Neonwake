@@ -57,11 +57,32 @@ pub struct GuestThread<P: MemoryPort> {
     entry: Entry,
 }
 
+/// Non-owning resolver authority. Dropping this never releases a pool slot;
+/// the GuestThread remains its sole owner. Every lookup rechecks its live token.
+pub(crate) struct TlsResolver {
+    pool: Arc<Mutex<ThreadPool>>,
+    identity: crate::tls::ThreadIdentity,
+}
+impl TlsResolver {
+    pub(crate) fn address(&self, module: u64, offset: u64) -> Result<GuestVa, Error> {
+        lock(&self.pool)
+            .static_address(&self.identity, module, offset)
+            .map_err(Error::from)
+    }
+}
+
 fn lock(pool: &Mutex<ThreadPool>) -> MutexGuard<'_, ThreadPool> {
     pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<P: MemoryPort + 'static> GuestThread<P> {
+    pub(crate) fn tls_resolver(&self) -> Result<TlsResolver, Error> {
+        Ok(TlsResolver {
+            identity: lock(&self.pool).identity(&self.block)?,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
     /// Admits a participant, takes the pool's lowest free slot, writes its
     /// complete TLS block (O(S + K) bytes, one checked write) and the entry
     /// frame (O(n + b), one checked write) through the participant, and

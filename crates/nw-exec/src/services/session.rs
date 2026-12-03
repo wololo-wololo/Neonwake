@@ -213,6 +213,7 @@ impl Session<'_> {
                 _ => Error::Host,
             })?
             .raw();
+        self.dispatcher.bind_tls(&guest)?;
         workers.launch(tag, guest, initializers)?;
         Ok(tag)
     }
@@ -329,6 +330,9 @@ impl Session<'_> {
                 prepared.push(guest);
                 Ok(started)
             })?;
+        for guest in prepared.iter() {
+            self.dispatcher.bind_tls(guest)?;
+        }
         self.dispatcher
             .complete_ready(self.coordinator, sealed)
             .map_err(|(_, error)| error)?;

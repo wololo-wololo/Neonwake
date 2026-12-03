@@ -238,7 +238,15 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
 
 #[test]
 fn singleton_posix_clock_catalog_retains_exact_token_and_requires_explicit_coverage() {
-    let service = Service::PosixClockGettime;
+    singleton_service_contract(Service::PosixClockGettime);
+}
+
+#[test]
+fn static_tls_service_is_a_complete_explicit_family() {
+    singleton_service_contract(Service::StaticTlsGetAddr);
+}
+
+fn singleton_service_contract(service: Service) {
     let key = ProviderKey {
         module: b"module",
         library: b"library",

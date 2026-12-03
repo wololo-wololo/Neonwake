@@ -71,6 +71,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-24-",
     b"nid-svc-25-",
     b"nid-svc-26-",
+    b"nid-svc-27-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1581,4 +1582,25 @@ fn failed_creates_leave_no_object_behind() {
     });
     d.finish(main).unwrap();
     d.close_clean();
+}
+
+#[test]
+fn static_tls_plain_attachment_has_no_resolver_authority() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let main = d.main(|g| {
+        g.put(DATA, 1)?;
+        g.put(DATA + 8, 0)?;
+        g.call(Service::StaticTlsGetAddr, &[DATA])?;
+        panic!("a plain attached participant must not acquire TLS authority");
+    });
+    assert_eq!(
+        d.run_while(|_| !main.worker.is_finished()),
+        Err(Error::UnsupportedProfile)
+    );
+    assert_eq!(d.coordinator.failure(), Some(Error::UnsupportedProfile));
+    assert!(matches!(
+        main.worker.join().unwrap(),
+        Err(End::Fail(Error::Closed))
+    ));
+    d.join_workers();
 }
