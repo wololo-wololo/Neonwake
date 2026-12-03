@@ -2421,9 +2421,8 @@ mod tests {
             .map(|_| {
                 let coordinator = coordinator.clone();
                 std::thread::spawn(move || {
-                    let started = Instant::now();
                     let wakeup = coordinator.wait_for_request(LONG);
-                    (wakeup, started.elapsed())
+                    (wakeup, Instant::now())
                 })
             })
             .collect();
@@ -2432,15 +2431,20 @@ mod tests {
             assert!(Instant::now() < deadline, "the waiters never slept");
             std::thread::yield_now();
         }
+        // Timed from the request, not from the waiter's start: getting both
+        // waiters asleep can take a while under load, but a lost wake shows
+        // as the full `LONG` deadline after the request.
+        let requested = Instant::now();
         let caller = std::thread::spawn(move || {
             let result = participant.call(call(0));
             participant.exit();
             result
         });
         for waiter in waiters {
-            let (wakeup, took) = waiter.join().unwrap();
+            let (wakeup, woke) = waiter.join().unwrap();
             assert_eq!(wakeup, Ok(Wakeup::Request));
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            let took = woke.saturating_duration_since(requested);
+            assert!(took < LONG / 2, "{took:?}");
         }
         let mut sealed = sealed_now(&coordinator);
         let (id, _) = sealed.requests().next().unwrap();
@@ -2457,6 +2461,7 @@ mod tests {
     #[test]
     fn notifications_racing_a_waiting_driver_are_never_lost() {
         const ROUNDS: u32 = 2000;
+        const WAIT: Duration = Duration::from_secs(5);
         let coordinator =
             Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
         let notifier = coordinator.notifier();
@@ -2475,12 +2480,13 @@ mod tests {
         for round in 0..ROUNDS {
             barrier.wait();
             let started = Instant::now();
-            let wakeup = coordinator.wait_for_request(Duration::from_secs(5));
+            let wakeup = coordinator.wait_for_request(WAIT);
             assert_eq!(wakeup, Ok(Wakeup::Notified), "round {round}");
             // A lost wake still returns `Notified` at the deadline, because
-            // the flag is read first: only the time shows it.
+            // the flag is read first: only the time shows it. Half the
+            // deadline leaves room for scheduling delays on a loaded machine.
             let took = started.elapsed();
-            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+            assert!(took < WAIT / 2, "round {round}: {took:?}");
         }
         sender.join().unwrap();
     }
