@@ -219,12 +219,6 @@ impl Threads {
         let record = self.records.get_mut(&thread).ok_or(Error::Host)?;
         Ok(self.keys.set(&mut record.values, key, value).map(|()| 0))
     }
-    /// Begins the calling thread's exit with `value` (a `ThreadExit` call,
-    /// or the end of its entry, `Call::Exiting`) and returns its first
-    /// step ([`Self::unwind`]). A thread whose exit already began is
-    /// [`Error::ExitInDestructor`]: libthr panics when `pthread_exit` is
-    /// called from a destructor, and the driver aborts with it. O(log T)
-    /// plus the step.
     /// Whether the calling participant runs the process main thread. O(log T).
     pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         Ok(self.record(participant)?.main)
@@ -234,21 +228,35 @@ impl Threads {
     pub(super) fn hooked_main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         Ok(self.hook.is_some() && self.main(participant)?)
     }
-    /// Arms every bound thread whose exit has not begun: `call_at_exit`
-    /// answers whether its slot could still be given an exit call.
-    /// O(P log T) for P participant slots.
+    /// Arms every bound thread whose exit has not begun and that is not
+    /// armed yet, giving its slot an exit call with `call_at_exit`
+    /// ([`Coordinator::call_at_exit`](crate::coordinator::Coordinator::call_at_exit)).
+    /// Its `OutOfOrder` means the slot's end is already posted: that thread
+    /// stays unarmed. Any other error is returned. O(P log T) for P
+    /// participant slots.
     pub(super) fn arm(
         &mut self,
-        mut call_at_exit: impl FnMut(ParticipantId) -> Result<bool, Error>,
+        mut call_at_exit: impl FnMut(ParticipantId) -> Result<(), Error>,
     ) -> Result<(), Error> {
         for thread in self.by_slot.iter().flatten() {
             let record = self.records.get_mut(thread).ok_or(Error::Host)?;
             if record.exit.is_none() && !record.armed {
-                record.armed = call_at_exit(record.slot)?;
+                record.armed = match call_at_exit(record.slot) {
+                    Ok(()) => true,
+                    Err(Error::OutOfOrder) => false,
+                    Err(error) => return Err(error),
+                };
             }
         }
         Ok(())
     }
+    /// Begins the calling thread's exit with `value` (a `ThreadExit` call,
+    /// or the end of its entry, `Call::Exiting`) and returns its first
+    /// step ([`Self::unwind`]): the registered teardown hook if there is
+    /// one, else its key destructors. A thread whose exit already began is
+    /// [`Error::ExitInDestructor`]: libthr panics when `pthread_exit` is
+    /// called from a destructor, and the driver aborts with it. O(log T)
+    /// plus the step.
     pub(super) fn begin_exit(
         &mut self,
         participant: ParticipantId,

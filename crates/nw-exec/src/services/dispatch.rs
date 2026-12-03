@@ -793,12 +793,7 @@ impl Dispatcher {
             return Err(Error::UnsupportedProfile);
         }
         machine.check_entry(hook)?;
-        threads.arm(|slot| match coordinator.call_at_exit(sealed, slot) {
-            Ok(()) => Ok(true),
-            // Not parked, blocked or reserved: its end is already posted.
-            Err(Error::OutOfOrder) => Ok(false),
-            Err(error) => Err(error),
-        })?;
+        threads.arm(|slot| coordinator.call_at_exit(sealed, slot))?;
         let reply = Service::ThreadExitHookSet.signature().ret.reply(0);
         coordinator.respond(sealed, participant, reply)?;
         threads.hook = Some(hook);

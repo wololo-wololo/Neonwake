@@ -1749,13 +1749,21 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
     );
     threads.hook = Some(GuestVa(0x4000));
     let mut asked = Vec::new();
-    // Slot 0's end is already posted: it cannot be given an exit call.
-    let arm = threads.arm(|p| {
+    // Slot 0's end is already posted: the coordinator refuses its exit call
+    // with OutOfOrder, which leaves it unarmed rather than failing.
+    let mut call_at_exit = |p: ParticipantId| {
         asked.push(p.index());
-        Ok(p.index() != 0)
-    });
-    assert_eq!(arm, Ok(()));
-    assert_eq!(asked, [0, 1], "an exit that began is not armed again");
+        if p.index() == 0 {
+            Err(Error::OutOfOrder)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    // Arming again asks only the unarmed live slot: an armed thread keeps
+    // the coordinator's mark it already has.
+    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(asked, [0, 1, 0], "an exit that began is not armed again");
     // The posted end ended before the hook existed: no refusal, no call.
     assert_eq!(threads.exited(&mut waits, gone.raw(), Ok(1)), Ok(0));
     assert_eq!(threads.exited(&mut waits, exiting.raw(), Ok(7)), Ok(0));
