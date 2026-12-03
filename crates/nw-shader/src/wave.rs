@@ -23,8 +23,9 @@ pub enum WaveLowering {
     Paired,
     /// Pixel: each 2x2 quad is one guest wave. Not implemented yet (WP4).
     QuadWave,
-    /// Hardware vertex stage: each vertex is one guest wave of one lane. Not
-    /// implemented yet (WP4).
+    /// Vertex stage (hardware VS, and passthrough NGG translated as a host
+    /// vertex shader): each vertex is one guest wave whose only lane is
+    /// lane 0. Needs nothing from subgroups.
     LaneWave,
 }
 
@@ -39,10 +40,11 @@ impl WaveLowering {
         }
     }
 
-    /// Whether the emitter implements this lowering: `Native` and, for
-    /// compute, `Paired`. The others are design targets.
+    /// Whether the emitter implements this lowering: `Native`, `Paired` for
+    /// compute, and `LaneWave` for vertex modules. `QuadWave` is a design
+    /// target.
     pub const fn implemented(self) -> bool {
-        matches!(self, Self::Native { .. } | Self::Paired)
+        matches!(self, Self::Native { .. } | Self::Paired | Self::LaneWave)
     }
 
     /// Guest lanes each invocation carries: 2 for `Paired`, else 1.
@@ -180,8 +182,11 @@ pub enum Rejection {
 /// Graphics stages ignore `threads`. `stage` is the guest *hardware* stage,
 /// not the API stage. An NGG program runs in the guest's geometry stage
 /// even when it shades vertices, so a caller passes [`Stage::Geometry`] for
-/// it (rejected until #88 or the passthrough package), never
-/// [`Stage::Vertex`]. `nw_gpu::waves` reads the wave size per hardware
+/// it (rejected until the mesh path of #88). The exception is a passthrough
+/// NGG program (`PRIMGEN_PASSTHRU_EN`), which the caller translates as a host
+/// vertex shader with
+/// [`TranslateOptions::ngg_passthrough`](crate::translate::TranslateOptions::ngg_passthrough)
+/// and selects for [`Stage::Vertex`]. `nw_gpu::waves` reads the wave size per hardware
 /// stage. An invalid wave size is reported first, then an invalid compute
 /// thread count, then the stage.
 ///

@@ -392,6 +392,16 @@ pub enum SystemValue {
     /// Value of an SGPR whose meaning the caller defines (e.g. a
     /// hardware-generated SGPR such as the compute TG_SIZE word).
     Custom(u32),
+    /// Passthrough NGG: launch v0, the primitive the hardware assembled, in
+    /// `exp prim` format (`PRIMGEN_PASSTHRU_EN`). A host vertex shader
+    /// accepts it only as the unmodified value of the program's one
+    /// primitive export, which the host's own primitive assembly replaces
+    /// ([`crate::translate::TranslateOptions::ngg_passthrough`]).
+    NggPrimitive,
+    /// A launch register the host does not provide: SGPR `n` for `n < 256`,
+    /// VGPR `n - 256` otherwise. A module that still reads it after
+    /// optimisation is rejected.
+    Unprovided(u16),
 }
 
 /// An IR operation. `args` conventions are documented per variant; `exec`

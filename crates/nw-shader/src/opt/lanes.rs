@@ -15,6 +15,10 @@
 //!   result (every use is guarded by a condition implying `c`).
 //! * [`project_lane_masks`] (LaneMaskProjection): in wave32, the lane's
 //!   bit of a mask computed from ballots is computed from their predicates.
+//!   A vertex function instead gets [`single_lane`]: each host vertex
+//!   invocation is a one-lane guest wave (Lane-wave, #8), so lane
+//!   operations become their lane-0 values and an optimised vertex function
+//!   is valid only under that lowering.
 //! * [`insert_lds_barriers`] (SharedMemoryBarrierInserter): a wave's LDS
 //!   writes become visible to its own other invocations only after a
 //!   subgroup memory barrier on the host; one is inserted before an LDS read
@@ -1139,6 +1143,9 @@ pub fn insert_lds_barriers(func: &mut Function) -> usize {
 /// or the constant 0 / all ones, and at least one a ballot. Returns the
 /// number of inverse ballots replaced.
 pub fn project_lane_masks(func: &mut Function) -> usize {
+    if func.stage == Stage::Vertex {
+        return single_lane(func);
+    }
     if func.wave_size != 32 {
         return 0;
     }
@@ -1174,6 +1181,55 @@ pub fn project_lane_masks(func: &mut Function) -> usize {
         replace.insert(v, p);
     }
     place_projected(func, &projected);
+    let n = replace.len();
+    func.replace_uses(&replace);
+    n
+}
+
+/// Lane-wave (vertex stages, `docs/WAVE_LOWERING.md`): each invocation is a
+/// guest wave whose only lane is lane 0, the interpreter's one-lane
+/// `Machine`. The lane id is 0; a ballot is its predicate in bit 0 of the low
+/// word; an own-lane mask bit is bit 0 of the low word; a read of lane 0 is
+/// the value itself. Reads of other lanes stay for the emitter, which
+/// reports them. Folding then removes the EXEC selects these leave
+/// constant. Returns the number of values replaced.
+///
+/// O(n) time and memory for n values.
+pub fn single_lane(func: &mut Function) -> usize {
+    let zero = func.const_u32(0);
+    let one = func.const_u32(1);
+    let mut replace: HashMap<Value, Value> = HashMap::default();
+    for b in func.order.clone() {
+        let old = std::mem::take(&mut func.block_mut(b).insts);
+        let mut insts = Vec::with_capacity(old.len());
+        for v in old {
+            let (op, args) = (func.op(v), func.args(v).to_vec());
+            let mut add = |func: &mut Function, op, ty, args| {
+                let x = func.new_value(op, ty, args);
+                func.value_mut(x).block = Some(b);
+                insts.push(x);
+                x
+            };
+            let replacement = match op {
+                Op::LaneId => Some(zero),
+                Op::Ballot => {
+                    let bit = add(func, Op::Select, Type::U32, vec![args[0], one, zero]);
+                    Some(add(func, Op::Construct, Type::U32X2, vec![bit, zero]))
+                }
+                Op::InverseBallot => {
+                    let low = add(func, Op::And, Type::U32, vec![args[0], one]);
+                    Some(add(func, Op::ICmp(ICmp::Ne), Type::BOOL, vec![low, zero]))
+                }
+                Op::ReadLane | Op::Shuffle if func.as_const(args[1]) == Some(0) => Some(args[0]),
+                _ => None,
+            };
+            if let Some(r) = replacement {
+                replace.insert(v, r);
+            }
+            insts.push(v);
+        }
+        func.block_mut(b).insts = insts;
+    }
     let n = replace.len();
     func.replace_uses(&replace);
     n

@@ -66,8 +66,9 @@ pub mod status {
     /// guest wave size (compute), or is larger than it (graphics).
     pub const WAVE_LAYOUT: u32 = 2;
     /// Graphics: a lane read named a lane the host did not launch (a
-    /// partially filled wave). Compute launches every lane of its waves, so
-    /// a compute lane read sets [`UNDEFINED`] only for a lane past the wave.
+    /// partially filled wave; in a vertex module, any lane but 0). Compute
+    /// launches every lane of its waves, so a compute lane read sets
+    /// [`UNDEFINED`] only for a lane past the wave.
     pub const ABSENT_LANE: u32 = 4;
     /// A buffer access's V# base differs from the base the host bound.
     pub const BINDING_BASE: u32 = 8;
@@ -142,26 +143,37 @@ pub enum Error {
     /// The function fails [`crate::ssa::verify::verify`]: its SSA form or an
     /// operand type is invalid, so no valid SPIR-V could be emitted for it.
     Invalid(String),
+    /// A vertex function breaks a passthrough NGG rule of [`emit_vertex`]
+    /// (the reason): the host's primitive assembly could not stand in for
+    /// the primitive it exports.
+    Passthrough(&'static str),
 }
+
+/// `exp prim`, export target 20 (GFX10+).
+const PRIM_TARGET: u8 = 20;
+
+/// The `s_sendmsg` immediate of `GS_ALLOC_REQ`.
+const GS_ALLOC_REQ: u16 = 9;
 
 /// What the host must provide to run a module. A compute pipeline must
 /// require the subgroup size of its `wave_lowering`
 /// (`VK_EXT_subgroup_size_control`, core in 1.3; today always `wave_size`,
 /// as only `Native` is emitted) with full subgroups, and its workgroup is
 /// `host_local_size`: one subgroup per guest wave, so guest lane identity
-/// comes from the subgroup built-ins. A graphics stage runs in subgroups of
-/// at most `wave_size` (a larger one sets [`status::WAVE_LAYOUT`]). Graphics
-/// operations that still depend on wave packing after translation are
-/// rejected.
+/// comes from the subgroup built-ins. A vertex module runs each vertex as a
+/// one-lane wave (`LaneWave`) and uses no subgroup operation. A pixel module
+/// runs in subgroups of at most `wave_size` (a larger one sets
+/// [`status::WAVE_LAYOUT`]), and its operations that still depend on wave
+/// packing after translation are rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub stage: Stage,
     /// The guest wave size.
     pub wave_size: u32,
-    /// Compute: how guest lanes map onto host invocations, which also gives
-    /// the subgroup size the pipeline must require
-    /// ([`WaveLowering::required_subgroup`]). `None` for graphics modules,
-    /// which still use the per-lane subset described above.
+    /// How guest lanes map onto host invocations. Compute: `Native` or
+    /// `Paired`, which also gives the subgroup size the pipeline must require
+    /// ([`WaveLowering::required_subgroup`]). Vertex: `LaneWave`. `None` for
+    /// pixel modules, which still use the per-lane subset described above.
     pub wave_lowering: Option<WaveLowering>,
     /// The guest workgroup. `[1, 1, 1]` for a graphics stage.
     pub local_size: [u32; 3],
@@ -324,8 +336,31 @@ pub fn emit_compute_lowered(
 /// Lowers a vertex `function` as [`emit_compute`] does, to a vertex module.
 /// `exp pos0` writes the position and `exp paramN` the `u32x4` output at
 /// location n: a pixel module's attribute n reads it.
+///
+/// Each invocation is one guest wave whose only lane is lane 0
+/// ([`WaveLowering::LaneWave`], the interpreter's one-lane `Machine`): the
+/// lane id is 0, a ballot is the predicate in bit 0, and a lane read of
+/// lane 0 is the value; a read of another lane gives 0 and sets
+/// [`status::ABSENT_LANE`]. The module uses no subgroup operation.
+///
+/// A passthrough NGG function
+/// ([`TranslateOptions::ngg_passthrough`](crate::translate::TranslateOptions::ngg_passthrough))
+/// may send `GS_ALLOC_REQ` (`s_sendmsg 9`), which emits nothing, and must
+/// export its primitive exactly once, unconditionally in the entry block,
+/// as the unmodified [`SystemValue::NggPrimitive`]: the export emits
+/// nothing, since the host's primitive assembly makes the same primitive.
+/// Anything else fails with [`Error::Passthrough`], as does a module that
+/// reads a launch register the host does not provide
+/// ([`SystemValue::Unprovided`], [`Error::Unsupported`]).
 pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Vertex, [1; 3], 0, None)
+    emit(
+        function,
+        plan,
+        Stage::Vertex,
+        [1; 3],
+        0,
+        Some(WaveLowering::LaneWave),
+    )
 }
 
 /// Lowers a pixel `function` as [`emit_compute`] does, to a fragment module.
@@ -387,15 +422,18 @@ fn emit(
         return Err(Error::LocalSize);
     };
     let host_local_size = match lowering {
-        Some(lowering) => {
+        Some(lowering) if stage == Stage::Compute => {
             if !threads.is_multiple_of(function.wave_size) && !function.partial_waves {
                 return Err(Error::PartialWave { threads });
             }
             crate::wave::host_local_size(lowering, function.wave_size, threads)
                 .ok_or(Error::LocalSize)?
         }
-        None => [1; 3],
+        _ => [1; 3],
     };
+    if stage == Stage::Vertex {
+        check_passthrough(function)?;
+    }
     check_workgroup_sites(function, threads > function.wave_size)?;
     let buffers = plan.info.buffers.len() as u32;
     let mut bindings = HashMap::default();
@@ -427,6 +465,8 @@ fn emit(
                 Op::UserData(i) => user_data_words = user_data_words.max(i + 1),
                 Op::Export(e) => match stage {
                     Stage::Vertex if e.target == 12 => exports_done |= e.done,
+                    // The passthrough primitive, which emits nothing.
+                    Stage::Vertex if e.target == PRIM_TARGET => {}
                     Stage::Vertex => params |= 1 << (e.target - 32),
                     Stage::Pixel => {
                         if e.target < 8 {
@@ -609,7 +649,7 @@ impl<'f> Emitter<'f> {
             slots,
             next: 1 + values + f.blocks.len() as u32,
             labels: 1 + values,
-            capabilities: BTreeSet::from([capability::SHADER, capability::GROUP_NON_UNIFORM]),
+            capabilities: BTreeSet::from([capability::SHADER]),
             decorations: Vec::new(),
             globals: Vec::new(),
             body: Vec::new(),
@@ -1237,6 +1277,7 @@ impl<'f> Emitter<'f> {
                 for &v in &f.block(block).insts {
                     if let Op::Export(e) = f.op(v)
                         && e.target != 9
+                        && e.target != PRIM_TARGET
                         && !self.written.contains_key(&e.target)
                     {
                         let id = flag(self);
@@ -1245,6 +1286,23 @@ impl<'f> Emitter<'f> {
                 }
             }
         }
+        if self.lane_wave() {
+            // Lane 0 of a one-lane wave: nothing to check, and no subgroup
+            // operation in the module.
+            let lane = self.u32(0)?;
+            let one = self.u32(1)?;
+            let launched = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[one, lane])?;
+            self.builtins = Some(Builtins {
+                lane,
+                lanes: [lane, lane],
+                launched: Some(launched),
+                compute: None,
+            });
+            let first = self.label(self.f.entry);
+            inst(&mut self.body, op::BRANCH, &[first]);
+            return Ok(());
+        }
+        self.capabilities.insert(capability::GROUP_NON_UNIFORM);
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
         let wave_size = self.u32(self.interface.wave_size)?;
@@ -1433,11 +1491,15 @@ impl<'f> Emitter<'f> {
         }
         // Lanes that leave a divergent selection run its merge together, as
         // the interpreter's do, so later lane operations see the whole wave.
-        inst(
-            &mut header,
-            op::EXTENSION,
-            &words::string("SPV_KHR_maximal_reconvergence"),
-        );
+        // A one-lane wave has no other lane to wait for.
+        let reconverge = !self.lane_wave();
+        if reconverge {
+            inst(
+                &mut header,
+                op::EXTENSION,
+                &words::string("SPV_KHR_maximal_reconvergence"),
+            );
+        }
         if self.interface.barycentric {
             inst(
                 &mut header,
@@ -1479,11 +1541,13 @@ impl<'f> Emitter<'f> {
             ),
             _ => {}
         }
-        inst(
-            &mut header,
-            op::EXECUTION_MODE,
-            &[main, words::EXECUTION_MODE_MAXIMALLY_RECONVERGES],
-        );
+        if reconverge {
+            inst(
+                &mut header,
+                op::EXECUTION_MODE,
+                &[main, words::EXECUTION_MODE_MAXIMALLY_RECONVERGES],
+            );
+        }
         if self.interface.float32 {
             for mode in [
                 words::EXECUTION_MODE_ROUNDING_MODE_RTE,
@@ -2195,6 +2259,11 @@ impl<'f> Emitter<'f> {
                 let value = self.control_word(word)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
+            // Read only by the primitive export, which emits nothing.
+            Op::SystemValue(SystemValue::NggPrimitive) => {
+                let zero = self.u32(0)?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[zero]);
+            }
             Op::SystemValue(s) if t == Type::U32 => {
                 if self.interface.stage != Stage::Compute {
                     let value = self.graphics_system_value(s)?;
@@ -2258,12 +2327,23 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[result[0]]);
             }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
+            // The host allocates the vertex's outputs, and its primitive
+            // assembly makes the passthrough primitive (`check_passthrough`).
+            Op::SendMessage {
+                message: GS_ALLOC_REQ,
+            } => {}
+            Op::Export(attr) if attr.target == PRIM_TARGET => {}
             Op::Export(attr) => self.export(attr, &args)?,
             Op::InterpParam { attr, chan, param } => self.interp_param(id, attr, chan, param)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
         }
         Ok(())
+    }
+
+    /// A vertex module: each invocation is a one-lane wave.
+    fn lane_wave(&self) -> bool {
+        self.interface.wave_lowering == Some(WaveLowering::LaneWave)
     }
 
     fn builtins(&self) -> &Builtins {
@@ -3005,9 +3085,16 @@ impl<'f> Emitter<'f> {
     }
 
     /// The guest wave's ballot (a `u32x2`) of each slot's condition: the
-    /// subgroup's under `Native`, and under `Paired` the 32-lane ballot of
-    /// slot 0 in word 0 and of slot 1 in word 1.
+    /// subgroup's under `Native`, under `Paired` the 32-lane ballot of slot 0
+    /// in word 0 and of slot 1 in word 1, and under `LaneWave` the condition
+    /// in bit 0.
     fn wave_ballot(&mut self, conditions: &[u32]) -> Result<u32, Error> {
+        if self.lane_wave() {
+            let one = self.u32(1)?;
+            let zero = self.u32(0)?;
+            let bit = self.select(Type::U32, conditions[0], one, zero)?;
+            return self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[bit, zero]);
+        }
         match conditions {
             [condition] => self.ballot(*condition),
             [low, high] => {
@@ -3025,6 +3112,12 @@ impl<'f> Emitter<'f> {
     /// each slot's value. Under `Paired`, lane `l` is host lane `l & 31`'s
     /// value in slot `l >> 5`.
     fn wave_read(&mut self, values: &[u32], lane: u32) -> Result<u32, Error> {
+        if self.lane_wave() {
+            // Lanes past lane 0 do not exist; the caller flags the read.
+            let zero = self.u32(0)?;
+            let own = self.icmp(op::I_EQUAL, lane, zero)?;
+            return self.select(Type::U32, own, values[0], zero);
+        }
         match values {
             [value] => self.broadcast(*value, lane),
             [low, high] => {
@@ -3546,10 +3639,15 @@ fn dwords(n: u8) -> Type {
 fn stage_supports(stage: Stage, op: Op) -> bool {
     let compute = stage == Stage::Compute;
     match op {
-        // Graphics subgroup packing is implementation-dependent. The lane
+        // Pixel subgroup packing is implementation-dependent: the lane
         // optimizer can remove EXEC/VCC mask operations whose results only
-        // depend on the current invocation. Reject operations it leaves.
-        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => compute,
+        // depend on the current invocation, and the operations it leaves are
+        // rejected. A vertex invocation is a one-lane wave (`LaneWave`).
+        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => {
+            compute || stage == Stage::Vertex
+        }
+        // The host allocates a vertex's output space itself.
+        Op::SendMessage { message } => stage == Stage::Vertex && message == GS_ALLOC_REQ,
         Op::LdsLoad { .. }
         | Op::LdsStore { .. }
         | Op::LdsAtomic { .. }
@@ -3564,10 +3662,16 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
             | SystemValue::SubgroupId
             | SystemValue::LanePresent => compute,
             SystemValue::VertexIndex | SystemValue::InstanceIndex => stage == Stage::Vertex,
+            // Read only by its primitive export (`check_passthrough`).
+            SystemValue::NggPrimitive => stage == Stage::Vertex,
             SystemValue::FragCoord(c) => stage == Stage::Pixel && c < 4,
             SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,
             _ => false,
         },
+        // The passthrough primitive: one dword (`check_passthrough`).
+        Op::Export(e) if stage == Stage::Vertex && e.target == PRIM_TARGET => {
+            !e.compressed && e.enable == 1 && e.done
+        }
         // Partly enabled exports would leave components Vulkan calls
         // undefined.
         Op::Export(e) => {
@@ -3588,6 +3692,59 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
                 && matches!(param, InterpParam::P0 | InterpParam::P10 | InterpParam::P20)
         }
         _ => true,
+    }
+}
+
+/// The passthrough NGG rules of [`emit_vertex`]: the launch primitive
+/// ([`SystemValue::NggPrimitive`]) is read only as the unmodified data of
+/// exactly one primitive export, which sits in the entry block with EXEC
+/// folded to true; a function without the launch primitive exports none.
+/// O(n) time for n values.
+fn check_passthrough(function: &Function) -> Result<(), Error> {
+    let primitive = |v: Value| function.op(v) == Op::SystemValue(SystemValue::NggPrimitive);
+    let (mut reads, mut exports) = (false, 0);
+    for &block in &function.order {
+        for &v in &function.block(block).insts {
+            let data = function.value(v);
+            let export = matches!(data.op, Op::Export(e) if e.target == PRIM_TARGET);
+            reads |= primitive(v);
+            if export {
+                exports += 1;
+                if !primitive(data.args[0]) {
+                    return Err(Error::Passthrough(
+                        "the primitive export is not the launch primitive, unmodified",
+                    ));
+                }
+                if block != function.entry || function.as_const(data.args[4]) != Some(1) {
+                    return Err(Error::Passthrough(
+                        "the primitive export is not unconditional in the entry block",
+                    ));
+                }
+            }
+            // The export's disabled components y, z and w may name it too
+            // (its enable mask is x only); its EXEC and any other value's
+            // operands may not.
+            let others = if export {
+                &data.args[4..]
+            } else {
+                &data.args[..]
+            };
+            if others.iter().any(|&a| primitive(a)) {
+                return Err(Error::Passthrough(
+                    "the launch primitive is read other than by its export",
+                ));
+            }
+        }
+    }
+    match (reads, exports) {
+        (false, 0) | (true, 1) => Ok(()),
+        (true, 0) => Err(Error::Passthrough("the launch primitive is not exported")),
+        (true, _) => Err(Error::Passthrough(
+            "the primitive is exported more than once",
+        )),
+        (false, _) => Err(Error::Passthrough(
+            "a primitive export without a passthrough launch primitive",
+        )),
     }
 }
 

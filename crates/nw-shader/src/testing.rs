@@ -3252,9 +3252,14 @@ pub mod graphics_programs {
     /// Moves `values[vertex]` into `dst` by the vertex index in v0, through
     /// v9.
     fn pick(dst: u32, values: [u32; 3]) -> Vec<u32> {
+        pick_by(0, dst, values)
+    }
+
+    /// [`pick`] with the vertex index in v`index`.
+    pub(crate) fn pick_by(index: u32, dst: u32, values: [u32; 3]) -> Vec<u32> {
         let mut code = Vec::new();
         for (vertex, value) in [(1, values[1]), (2, values[2])] {
-            code.push(vopc(0xC2, inline_u32(vertex), vgpr(0))); // v_cmp_eq_u32 vcc
+            code.push(vopc(0xC2, inline_u32(vertex), vgpr(index))); // v_cmp_eq_u32 vcc
             code.extend([vop1(0x01, 9, LITERAL), value]); // v_mov_b32 v9
             let other = if vertex == 1 { LITERAL } else { vgpr(dst) };
             code.push(vop2(0x01, dst, other, 9)); // v_cndmask_b32
@@ -3385,12 +3390,10 @@ pub mod graphics_programs {
         })
     }
 
-    /// Runs the vertex program on vertices 0, 1 and 2: its exports.
+    /// Runs the vertex program on vertices 0, 1 and 2, each a one-lane wave
+    /// (`LaneWave`): its exports, one lane per vertex.
     pub fn run_vertex(f: &Function) -> Result<Vec<ExportRecord>, String> {
-        let mut m = Machine::new(f.wave_size, 3);
-        m.system.insert(SystemValue::VertexIndex, vec![0, 1, 2]);
-        m.run(f).map_err(|e| format!("run: {e}"))?;
-        Ok(m.exports)
+        super::vertex_waves::run_lanes(f, 3, |_| Vec::new())
     }
 
     /// Runs the pixel program on `lanes` (at most a wave), interpolating from
@@ -3423,6 +3426,241 @@ pub mod graphics_programs {
             }
         }));
         m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
+    }
+}
+
+/// Authored vertex-side programs for Lane-wave (#8 WP4a, `docs/WAVE_LOWERING.md`):
+/// each host vertex is a guest wave whose only lane is lane 0. They draw the
+/// triangle of [`graphics_programs`] with its pixel program, so a correct
+/// run gives that program pair's targets word for word.
+pub mod vertex_waves {
+    use super::asm::*;
+    use super::graphics_programs::{CODE_ADDRESS, PARAMS, POSITIONS, pick_by};
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, SystemValue};
+    use crate::translate::{
+        InputValue, PASSTHROUGH_MERGED_WAVE_INFO, PassthroughLaunch, TranslateOptions,
+    };
+
+    /// The passthrough program's launch: wave64 with the instance index.
+    pub const LAUNCH: PassthroughLaunch = PassthroughLaunch {
+        wave_size: 64,
+        user_sgprs: 0,
+        es_vgpr_comp_cnt: 3,
+    };
+
+    /// The launch primitive each vertex's v0 holds in the interpreter runs
+    /// (vertices 0, 1 and 2 in `exp prim` format).
+    pub const PRIMITIVE: u32 = 1 << 10 | 2 << 20;
+
+    /// The passthrough prologue (the guest NGG contract of #88): the
+    /// counts from `merged_wave_info` (s3) into M0, `GS_ALLOC_REQ`, EXEC
+    /// set to the lanes below the primitive count with `s_lshr_b64`, the
+    /// export of the launch primitive v0, and EXEC set to the lanes below the
+    /// vertex count.
+    pub fn prologue() -> Vec<u32> {
+        let mut code = vec![
+            sop2(0x27, VCC_HI, 3, LITERAL), // s_bfe_u32 vcc_hi, s3, 8 bits at 8: primitives
+            0x0008_0008,
+            sop2(0x0E, 0, 3, LITERAL), // s_and_b32 s0, s3, 0xff: vertices
+            0xFF,
+            sop2(0x1E, VCC_LO, VCC_HI, inline_u32(12)), // s_lshl_b32 vcc_lo, vcc_hi, 12
+            sop2(0x10, M0, 0, VCC_LO),                  // s_or_b32 m0, s0, vcc_lo
+            sopp(0x10, 9),                              // s_sendmsg GS_ALLOC_REQ
+            sop2(0x03, VCC_LO, inline_u32(64), VCC_HI), // s_sub_i32 vcc_lo, 64, vcc_hi
+            sop2(0x21, EXEC_LO, inline_neg(1), VCC_LO), // s_lshr_b64 exec, -1, vcc_lo
+        ];
+        code.extend(exp(20, 1, [0; 4], true, false)); // exp prim v0
+        code.extend([
+            sop2(0x03, VCC_LO, inline_u32(64), 0), // s_sub_i32 vcc_lo, 64, s0
+            sop2(0x21, EXEC_LO, inline_neg(1), VCC_LO), // s_lshr_b64 exec, -1, vcc_lo
+        ]);
+        code
+    }
+
+    /// Wave probes into v18, which a one-lane wave makes 0 for every vertex
+    /// (v5 is the vertex index, v8 the instance index):
+    /// `s_bcnt1_i32_b64` of EXEC - 1; `v_mbcnt` over all lanes;
+    /// `v_readfirstlane` of the vertex index xor the vertex index; the
+    /// instance index; and, in a region where only vertex 1 is active
+    /// (`v_cmpx`, `s_cbranch_execz`), the region's EXEC count - 1.
+    pub fn probes() -> Vec<u32> {
+        let mut code = vec![
+            sop1(0x10, 4, EXEC_LO),            // s_bcnt1_i32_b64 s4, exec
+            sop2(0x03, 4, 4, inline_u32(1)),   // s_sub_i32 s4, s4, 1
+            vop1(0x01, 20, vgpr(5)),           // v_mov_b32 v20, v5
+            vop1(0x02, 5, vgpr(20)),           // v_readfirstlane_b32 s5, v20
+            vop2(0x1D, 21, 5, 5),              // v_xor_b32 v21, s5, v5
+            vop1(0x01, 22, inline_u32(1)),     // v_mov_b32 v22, 1
+            sop1(0x04, 6, EXEC_LO),            // s_mov_b64 s[6:7], exec
+            vopc(0xD2, inline_u32(1), 5),      // v_cmpx_eq_u32 1, v5
+            branch(0x08, 2),                   // s_cbranch_execz past the region
+            sop1(0x10, 9, EXEC_LO),            // s_bcnt1_i32_b64 s9, exec
+            vop1(0x01, 22, 9),                 // v_mov_b32 v22, s9
+            sop1(0x04, EXEC_LO, 6),            // s_mov_b64 exec, s[6:7]
+            vop2(0x25, 22, inline_neg(1), 22), // v_add_nc_u32 v22, -1, v22
+        ];
+        code.extend(vop3(0x365, 19, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v19, -1, 0
+        code.extend(vop3(0x366, 19, inline_neg(1), vgpr(19), 0)); // v_mbcnt_hi_u32_b32 v19, -1, v19
+        code.extend([
+            vop2(0x1C, 18, 4, 19),        // v_or_b32 v18, s4, v19
+            vop2(0x1C, 18, vgpr(21), 18), // v_or_b32 v18, v21, v18
+            vop2(0x1C, 18, vgpr(8), 18),  // v_or_b32 v18, v8, v18
+            vop2(0x1C, 18, vgpr(22), 18), // v_or_b32 v18, v22, v18
+        ]);
+        code
+    }
+
+    /// The triangle's position into v10..v13 and attribute 0 into v14..v17
+    /// by the vertex index in v`index`, attribute 0's x and y raised by v18,
+    /// and the exports.
+    fn triangle(index: u32) -> Vec<u32> {
+        let mut code = Vec::new();
+        for c in 0..4 {
+            code.extend(pick_by(
+                index,
+                10 + c as u32,
+                POSITIONS.map(|p| p[c].to_bits()),
+            ));
+            code.extend(pick_by(
+                index,
+                14 + c as u32,
+                PARAMS.map(|p| p[c].to_bits()),
+            ));
+        }
+        code.push(vop2(0x25, 14, vgpr(18), 14)); // v_add_nc_u32 v14, v18, v14
+        code.push(vop2(0x25, 15, vgpr(18), 15)); // v_add_nc_u32 v15, v18, v15
+        code.extend(exp(12, 0xF, [10, 11, 12, 13], true, false)); // pos0
+        code.extend(exp(32, 0xF, [14, 15, 16, 17], false, false)); // param0
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// A passthrough NGG program in the guest's shape: [`prologue`],
+    /// [`probes`], and the triangle by the vertex index in v5.
+    pub fn passthrough() -> Vec<u32> {
+        let mut code = prologue();
+        code.extend(probes());
+        code.extend(triangle(5));
+        code
+    }
+
+    /// A hardware vertex program (v0 the vertex index) that reads lane 5 of
+    /// its vertex index (`v_readlane_b32`) into v18: lane 5 does not exist,
+    /// so the read gives 0 and the device sets `ABSENT_LANE`.
+    pub fn absent_lane() -> Vec<u32> {
+        let mut code = vop3(0x360, 4, vgpr(0), inline_u32(5), 0); // v_readlane_b32 s4, v0, 5
+        code.push(vop1(0x01, 18, 4)); // v_mov_b32 v18, s4
+        code.extend(triangle(0));
+        code
+    }
+
+    /// [`probes`] and the triangle in a hardware vertex program (v5 the
+    /// vertex index, v8 the instance index; [`probe_options`]).
+    pub fn lane_probes() -> Vec<u32> {
+        let mut code = probes();
+        code.extend(triangle(5));
+        code
+    }
+
+    /// Options for [`lane_probes`]. Without optimisation the function keeps
+    /// its lane operations, so the emitter lowers them itself.
+    pub fn probe_options(wave: u32, optimize: bool) -> TranslateOptions {
+        let mut options = vertex_options(wave);
+        options.vgprs = vec![
+            (5, InputValue::System(SystemValue::VertexIndex)),
+            (8, InputValue::System(SystemValue::InstanceIndex)),
+        ];
+        options.optimize = optimize;
+        options
+    }
+
+    /// The passthrough program's options ([`TranslateOptions::ngg_passthrough`]).
+    pub fn passthrough_options() -> TranslateOptions {
+        let mut options = TranslateOptions::ngg_passthrough(LAUNCH);
+        options.strict_mode_writes = true;
+        options
+    }
+
+    /// Options for a hardware vertex program: v0 the vertex index.
+    pub fn vertex_options(wave: u32) -> TranslateOptions {
+        let mut options = TranslateOptions::with_user_data(wave, crate::ssa::Stage::Vertex, 0);
+        options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+        options.strict_mode_writes = true;
+        options
+    }
+
+    pub fn compile(code: &[u32], options: &TranslateOptions) -> Result<Function, String> {
+        compile_code(code, CODE_ADDRESS, options)
+    }
+
+    pub fn module(
+        code: &[u32],
+        options: &TranslateOptions,
+    ) -> Result<crate::spirv::Module, String> {
+        let (function, plan) = compile_planned(code, CODE_ADDRESS, options)?;
+        crate::spirv::emit_vertex(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Runs `f` on vertices `0..vertices`, each a one-lane wave
+    /// (`Machine::new(wave, 1)`) with vertex index v, instance index 0, the
+    /// launch primitive [`PRIMITIVE`] and the extra system values
+    /// `system(v)`: the exports, one lane per vertex. Every vertex must make
+    /// the same sequence of exports.
+    pub fn run_lanes(
+        f: &Function,
+        vertices: u32,
+        system: impl Fn(u32) -> Vec<(SystemValue, u32)>,
+    ) -> Result<Vec<ExportRecord>, String> {
+        let mut merged: Vec<ExportRecord> = Vec::new();
+        for v in 0..vertices {
+            let mut m = Machine::new(f.wave_size, 1);
+            m.system.insert(SystemValue::VertexIndex, vec![v]);
+            m.system.insert(SystemValue::InstanceIndex, vec![0]);
+            m.system.insert(SystemValue::NggPrimitive, vec![PRIMITIVE]);
+            for (value, x) in system(v) {
+                m.system.insert(value, vec![x]);
+            }
+            m.run(f).map_err(|e| format!("vertex {v}: {e}"))?;
+            if v == 0 {
+                merged = m.exports;
+                continue;
+            }
+            if m.exports.len() != merged.len()
+                || m.exports.iter().zip(&merged).any(|(a, b)| a.attr != b.attr)
+            {
+                return Err(format!("vertex {v} exports differently"));
+            }
+            for (record, lane) in merged.iter_mut().zip(m.exports) {
+                record.lanes.extend(lane.lanes);
+            }
+        }
+        Ok(merged)
+    }
+
+    /// The passthrough program as one wave of `vertices` lanes, as the guest
+    /// would pack them with one primitive: s3 counts all of them. Translated
+    /// without optimisation, since a vertex function's optimised form is a
+    /// one-lane wave's. Its position and attribute 0 match the one-lane runs
+    /// except for the probes, which depend on the packing.
+    pub fn run_packed(vertices: u32) -> Result<Vec<ExportRecord>, String> {
+        let mut options = passthrough_options();
+        options.optimize = false;
+        let merged = PASSTHROUGH_MERGED_WAVE_INFO & !0xFF | vertices;
+        options.sgprs[3] = (3, InputValue::Const(merged));
+        let f = compile(&passthrough(), &options)?;
+        let mut m = Machine::new(f.wave_size, vertices);
+        m.system
+            .insert(SystemValue::VertexIndex, (0..vertices).collect());
+        m.system
+            .insert(SystemValue::InstanceIndex, vec![0; vertices as usize]);
+        m.system.insert(
+            SystemValue::NggPrimitive,
+            vec![PRIMITIVE; vertices as usize],
+        );
+        m.run(&f).map_err(|e| format!("run: {e}"))?;
         Ok(m.exports)
     }
 }

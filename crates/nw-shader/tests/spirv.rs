@@ -421,6 +421,27 @@ fn partial_wave_fixtures_validate_for_vulkan_1_3() {
 
 /// Every wave64 fixture lowered for 32-lane hosts, and the fixtures that
 /// cross the 32-lane halves under both lowerings.
+/// The Lane-wave vertex modules (#8 WP4a): the passthrough NGG program, the
+/// probes with and without optimisation (the emitter's own lane operations)
+/// and the read of a lane the wave does not have.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn vertex_wave_fixtures_validate_for_vulkan_1_3() {
+    use nw_shader::testing::vertex_waves as w;
+    validate(
+        "ngg-passthrough",
+        &w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
+    );
+    for wave in [32, 64] {
+        for optimize in [true, false] {
+            let module = w::module(&w::lane_probes(), &w::probe_options(wave, optimize)).unwrap();
+            validate(&format!("lane-probes-wave{wave}-{optimize}"), &module);
+        }
+        let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
+        validate(&format!("absent-lane-wave{wave}"), &module);
+    }
+}
+
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn paired_fixtures_validate_for_vulkan_1_3() {
@@ -927,8 +948,11 @@ fn graphics_reject_missing_required_exports() {
     }
 }
 
+/// A pixel module rejects what observes wave packing. A vertex module runs
+/// each vertex as a one-lane wave (`LaneWave`), so its lane-0 read is its own
+/// value and the module is emitted.
 #[test]
-fn graphics_reject_operations_that_observe_wave_packing() {
+fn pixels_reject_operations_that_observe_wave_packing() {
     let mut exec_hi = vec![vop1(OP_V_MOV_B32, 0, EXEC_HI)];
     exec_hi.extend(exp(0, 0xF, [0; 4], true, true));
     exec_hi.push(S_ENDPGM);
@@ -949,10 +973,8 @@ fn graphics_reject_operations_that_observe_wave_packing() {
     )];
     let (function, plan) =
         compile_planned(&vertex, graphics_programs::CODE_ADDRESS, &options).unwrap();
-    assert!(matches!(
-        spirv::emit_vertex(&function, &plan),
-        Err(Error::Unsupported { .. })
-    ));
+    let module = spirv::emit_vertex(&function, &plan).unwrap();
+    assert!(!module.interface().shuffle);
 }
 
 /// The pixel program on the interpreter: what each lane writes, against values

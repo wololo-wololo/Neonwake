@@ -336,6 +336,11 @@ fn has_feature(details: &Details, name: &str) -> bool {
 /// Whether `stages` run `interface`'s subgroup operations with maximal
 /// reconvergence, and its 64-bit integers.
 fn runs_waves(details: &Details, interface: &Interface, stages: vk::ShaderStageFlags) -> bool {
+    // A vertex module runs each vertex as a one-lane wave: no subgroup
+    // operation, no reconvergence requirement.
+    if interface.wave_lowering == Some(nw_shader::wave::WaveLowering::LaneWave) {
+        return !interface.int64 || has_feature(details, "shaderInt64");
+    }
     let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
     if interface.shuffle {
         operations |= vk::SubgroupFeatureFlags::SHUFFLE;
@@ -504,11 +509,12 @@ pub const TARGET_EXTENT: u32 = EXTENT;
 /// shaders, demotion to helper invocations, (for a pixel module that
 /// interpolates) fragment barycentrics, or the color attachments and interface
 /// components the modules use fails with
-/// [`Error::UnsupportedDevice`], and one whose vertex and fragment stages lack
-/// the subgroup operations or reconvergence the modules use with
-/// [`Error::UnsupportedWave`]: explicit skips, never a pass. A host subgroup
-/// larger than a module's wave sets [`nw_shader::spirv::status::WAVE_LAYOUT`]
-/// in its status.
+/// [`Error::UnsupportedDevice`], and one whose fragment stage lacks the
+/// subgroup operations or reconvergence the pixel module uses with
+/// [`Error::UnsupportedWave`]: explicit skips, never a pass. The vertex module
+/// runs each vertex as a one-lane wave and needs no subgroup support. A host
+/// fragment subgroup larger than the pixel module's wave sets
+/// [`nw_shader::spirv::status::WAVE_LAYOUT`] in its status.
 ///
 /// O(t) time and memory for t target pixels, plus one draw.
 pub fn run_graphics(
@@ -542,8 +548,9 @@ pub fn run_graphics(
     } = open(index)?;
     let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
     let feature = |name| has_feature(details, name);
-    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-    if !(runs_waves(details, v, stages) && runs_waves(details, p, stages)) {
+    if !(runs_waves(details, v, vk::ShaderStageFlags::VERTEX)
+        && runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT))
+    {
         return Err(Error::UnsupportedWave);
     }
     let supported = graphics_limits(&limits, v, p, targets)

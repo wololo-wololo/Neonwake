@@ -1417,6 +1417,74 @@ fn guest_triangles_match_the_interpreter() {
     assert!(ran > 0, "no device drew the guest triangle");
 }
 
+/// Lane-wave vertex modules (#8 WP4a) draw the plain triangle: the
+/// passthrough NGG program and the probes (optimised, and unoptimised so the
+/// emitter lowers the lane operations itself) give the plain vertex
+/// program's targets word for word with status 0. The read of a lane the
+/// wave does not have gives them too, with `ABSENT_LANE` in the vertex
+/// status only. None of them needs vertex-stage subgroup support.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn vertex_waves_draw_the_plain_triangle() {
+    use nw_shader::spirv::status;
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::{graphics_programs as g, vertex_waves as w};
+    use nw_vulkan::guest::run_graphics;
+
+    let clear = [0xDEAD_BEEF; 4];
+    let pixel = g::module(64, Stage::Pixel).unwrap();
+    let plain = g::module(64, Stage::Vertex).unwrap();
+    let mut cases = vec![(
+        "ngg-passthrough".to_string(),
+        w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
+        0,
+    )];
+    for wave in [32, 64] {
+        for optimize in [true, false] {
+            let module = w::module(&w::lane_probes(), &w::probe_options(wave, optimize)).unwrap();
+            cases.push((format!("probes-wave{wave}-{optimize}"), module, 0));
+        }
+        let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
+        cases.push((
+            format!("absent-lane-wave{wave}"),
+            module,
+            status::ABSENT_LANE,
+        ));
+    }
+    let mut ran = 0;
+    for device in 0..devices() {
+        let reference = match run_graphics(device, &plain, &pixel, clear) {
+            Ok(run) => run,
+            Err(Error::UnsupportedWave | Error::UnsupportedDevice) => {
+                eprintln!("device {device}: skipped");
+                continue;
+            }
+            Err(error) => panic!("device {device}: {error:?}"),
+        };
+        assert!(reference.messages.is_empty(), "{:?}", reference.messages);
+        // A fragment subgroup larger than the pixel wave is an explicit
+        // skip; the vertex modules never set the bit.
+        assert_eq!(reference.status[0], 0, "device {device}");
+        if reference.status[1] & status::WAVE_LAYOUT != 0 {
+            eprintln!("device {device}: fragment subgroups larger than the wave, skipped");
+            continue;
+        }
+        assert_eq!(reference.status, [0, 0], "device {device}");
+        for (name, vertex, vertex_status) in &cases {
+            let run = run_graphics(device, vertex, &pixel, clear)
+                .unwrap_or_else(|error| panic!("device {device} {name}: {error:?}"));
+            assert!(run.messages.is_empty(), "{name}: {:?}", run.messages);
+            assert_eq!(run.status, [*vertex_status, 0], "device {device} {name}");
+            assert!(
+                run.targets == reference.targets,
+                "device {device} {name}: targets differ from the plain vertex program's"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no device drew the triangle");
+}
+
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn guest_pixel_paths_with_invalid_export_completion_report_failure() {

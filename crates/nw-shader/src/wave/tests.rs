@@ -235,14 +235,15 @@ fn other_stages_and_wave_sizes_are_rejected() {
 }
 
 #[test]
-fn native_and_paired_are_implemented_and_sizes_follow_the_lowering() {
+fn only_quad_wave_is_unimplemented_and_sizes_follow_the_lowering() {
     assert_eq!(Native { subgroup: 64 }.required_subgroup(), Some(64));
     assert_eq!(Paired.required_subgroup(), Some(32));
     assert_eq!(QuadWave.required_subgroup(), None);
     assert_eq!(LaneWave.required_subgroup(), None);
     assert!(Native { subgroup: 32 }.implemented());
     assert!(Paired.implemented());
-    assert!(![QuadWave, LaneWave].iter().any(|l| l.implemented()));
+    assert!(LaneWave.implemented());
+    assert!(!QuadWave.implemented());
 }
 
 #[test]

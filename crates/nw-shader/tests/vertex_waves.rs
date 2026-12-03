@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Lane-wave vertex modules and passthrough NGG (#8 WP4a): each vertex is a
+//! guest wave whose only lane is lane 0. Expected values are the triangle's
+//! hand-written positions and attribute 0 from `graphics_programs`.
+
+use nw_shader::interp::ExportRecord;
+use nw_shader::spirv::{Error, Module};
+use nw_shader::ssa::{Function, Op, SystemValue};
+use nw_shader::testing::asm::*;
+use nw_shader::testing::graphics_programs::{PARAMS, POSITIONS};
+use nw_shader::testing::vertex_waves as w;
+use nw_shader::wave::WaveLowering;
+
+/// The words each vertex exports to `target`, with its EXEC bit.
+fn target(exports: &[ExportRecord], target: u8) -> Vec<([u32; 4], bool)> {
+    let records: Vec<_> = exports.iter().filter(|e| e.attr.target == target).collect();
+    assert_eq!(records.len(), 1, "one export to target {target}");
+    records[0].lanes.clone()
+}
+
+/// The triangle's position and attribute 0 of each vertex, as exported.
+fn triangle() -> [Vec<([u32; 4], bool)>; 2] {
+    let lanes = |values: [[f32; 4]; 3]| {
+        values
+            .iter()
+            .map(|v| (v.map(f32::to_bits), true))
+            .collect::<Vec<_>>()
+    };
+    [lanes(POSITIONS), lanes(PARAMS)]
+}
+
+fn passthrough() -> Function {
+    w::compile(&w::passthrough(), &w::passthrough_options()).unwrap()
+}
+
+#[test]
+fn passthrough_vertices_are_one_lane_waves_that_draw_the_triangle() {
+    let exports = w::run_lanes(&passthrough(), 3, |_| Vec::new()).unwrap();
+    assert_eq!([target(&exports, 12), target(&exports, 32)], triangle());
+    // The primitive export is the launch primitive, by every vertex.
+    let primitive = target(&exports, 20);
+    assert!(
+        primitive
+            .iter()
+            .all(|&(words, exec)| words[0] == w::PRIMITIVE && exec)
+    );
+}
+
+#[test]
+fn optimisation_leaves_no_lane_operation_and_an_unconditional_primitive() {
+    let f = passthrough();
+    let live = |f: &Function| {
+        f.values
+            .iter()
+            .filter(|d| d.block.is_some())
+            .map(|d| d.op)
+            .collect::<Vec<_>>()
+    };
+    for op in live(&f) {
+        assert!(
+            !matches!(
+                op,
+                Op::LaneId
+                    | Op::Ballot
+                    | Op::InverseBallot
+                    | Op::ReadLane
+                    | Op::Shuffle
+                    | Op::SystemValue(SystemValue::Unprovided(_))
+            ),
+            "{op:?} left"
+        );
+    }
+    let export = f
+        .values
+        .iter()
+        .find(|d| d.block == Some(f.entry) && matches!(d.op, Op::Export(e) if e.target == 20))
+        .expect("the primitive export in the entry block");
+    assert_eq!(f.as_const(*export.args.last().unwrap()), Some(1));
+}
+
+/// The probes depend on how the guest packs vertices into waves: packed
+/// three to a wave they are not 0, so attribute 0's x and y differ there,
+/// while the position does not.
+#[test]
+fn packed_waves_change_only_the_probes() {
+    let [positions, params] = triangle();
+    let packed = w::run_packed(3).unwrap();
+    assert_eq!(target(&packed, 12), positions);
+    let packed = target(&packed, 32);
+    assert_ne!(packed, params);
+    for (got, want) in packed.iter().zip(&params) {
+        assert_eq!(got.0[2..], want.0[2..]);
+    }
+}
+
+#[test]
+fn a_read_of_another_lane_is_zero_and_left_for_the_device() {
+    let f = w::compile(&w::absent_lane(), &w::vertex_options(64)).unwrap();
+    assert!(
+        f.values
+            .iter()
+            .any(|d| d.block.is_some() && d.op == Op::ReadLane)
+    );
+    let exports = w::run_lanes(&f, 3, |_| Vec::new()).unwrap();
+    assert_eq!([target(&exports, 12), target(&exports, 32)], triangle());
+    w::module(&w::absent_lane(), &w::vertex_options(64)).unwrap();
+}
+
+/// The probes in a hardware vertex program, optimised (the lane operations
+/// fold away) and not (they stay for the emitter), give the triangle.
+#[test]
+fn hardware_vertex_probes_are_zero_with_and_without_optimisation() {
+    for wave in [32, 64] {
+        for optimize in [true, false] {
+            let options = w::probe_options(wave, optimize);
+            let f = w::compile(&w::lane_probes(), &options).unwrap();
+            let lane_ops = f
+                .values
+                .iter()
+                .filter(|d| d.block.is_some())
+                .filter(|d| {
+                    matches!(
+                        d.op,
+                        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane
+                    )
+                })
+                .count();
+            assert_eq!(lane_ops == 0, optimize, "wave{wave} optimize {optimize}");
+            let exports = w::run_lanes(&f, 3, |_| Vec::new()).unwrap();
+            assert_eq!(
+                [target(&exports, 12), target(&exports, 32)],
+                triangle(),
+                "wave{wave} optimize {optimize}"
+            );
+            w::module(&w::lane_probes(), &options).unwrap();
+        }
+    }
+}
+
+/// `OpCapability` operands and `OpExecutionMode` modes of a module.
+fn capabilities_and_modes(module: &Module) -> (Vec<u32>, Vec<u32>) {
+    let words = module.words();
+    let (mut capabilities, mut modes) = (Vec::new(), Vec::new());
+    let mut at = 5;
+    while at < words.len() {
+        let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+        match opcode {
+            17 => capabilities.push(words[at + 1]),
+            16 => modes.push(words[at + 2]),
+            _ => {}
+        }
+        at += count.max(1);
+    }
+    (capabilities, modes)
+}
+
+#[test]
+fn vertex_modules_use_no_subgroup_operation() {
+    let modules = [
+        w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
+        w::module(&w::absent_lane(), &w::vertex_options(64)).unwrap(),
+        w::module(&w::absent_lane(), &w::vertex_options(32)).unwrap(),
+        w::module(&w::lane_probes(), &w::probe_options(64, false)).unwrap(),
+        w::module(&w::lane_probes(), &w::probe_options(32, false)).unwrap(),
+    ];
+    for module in modules {
+        let interface = module.interface();
+        assert_eq!(interface.wave_lowering, Some(WaveLowering::LaneWave));
+        assert!(!interface.shuffle);
+        let (capabilities, modes) = capabilities_and_modes(&module);
+        // GroupNonUniform* are 61..=68; MaximallyReconvergesKHR is 6023.
+        assert!(
+            capabilities.iter().all(|c| !(61..=68).contains(c)),
+            "{capabilities:?}"
+        );
+        assert!(!modes.contains(&6023));
+    }
+}
+
+/// The passthrough program with `edit` applied to its code.
+fn edited(edit: impl FnOnce(&mut Vec<u32>)) -> Result<Module, String> {
+    let mut code = w::passthrough();
+    edit(&mut code);
+    w::module(&code, &w::passthrough_options())
+}
+
+/// Index of the primitive export in [`w::passthrough`].
+fn primitive_export() -> usize {
+    let code = w::passthrough();
+    let prim = exp(20, 1, [0; 4], true, false);
+    (0..code.len())
+        .find(|&i| code[i..].starts_with(&prim))
+        .unwrap()
+}
+
+fn passthrough_error(result: Result<Module, String>) -> String {
+    let error = result.expect_err("refused");
+    assert!(error.starts_with("Passthrough("), "{error}");
+    error
+}
+
+#[test]
+fn the_primitive_must_be_the_unmodified_launch_primitive() {
+    let error = passthrough_error(edited(|code| {
+        code.insert(0, vop2(0x1D, 0, inline_u32(1), 0)); // v_xor_b32 v0, 1, v0
+    }));
+    // The xor is the read the rule names.
+    assert!(error.contains("other than by its export"), "{error}");
+}
+
+#[test]
+fn the_primitive_export_must_export_the_launch_primitive() {
+    let error = passthrough_error(edited(|code| {
+        let at = primitive_export();
+        code.insert(at, vop1(0x01, 0, inline_u32(7))); // v_mov_b32 v0, 7
+    }));
+    assert!(error.contains("unmodified"), "{error}");
+}
+
+#[test]
+fn the_primitive_export_must_be_unconditional() {
+    let error = passthrough_error(edited(|code| {
+        let at = primitive_export();
+        code.insert(at, vopc(0xD2, inline_u32(1), 5)); // v_cmpx_eq_u32 1, v5
+    }));
+    assert!(error.contains("unconditional"), "{error}");
+}
+
+#[test]
+fn the_primitive_is_exported_once() {
+    let error = passthrough_error(edited(|code| {
+        let at = primitive_export();
+        let prim = exp(20, 1, [0; 4], true, false);
+        code.splice(at..at, prim);
+    }));
+    assert!(error.contains("more than once"), "{error}");
+}
+
+#[test]
+fn the_primitive_is_read_only_by_its_export() {
+    let error = passthrough_error(edited(|code| {
+        let end = code.len() - 1;
+        code.splice(end..end, exp(33, 0xF, [0; 4], false, false)); // exp param1 v0
+    }));
+    assert!(error.contains("other than"), "{error}");
+}
+
+#[test]
+fn a_primitive_export_needs_the_launch_primitive() {
+    let mut code = w::absent_lane();
+    code.splice(0..0, exp(20, 1, [0; 4], true, false));
+    let error = passthrough_error(w::module(&code, &w::vertex_options(64)));
+    assert!(error.contains("launch primitive"), "{error}");
+}
+
+#[test]
+fn unprovided_launch_registers_and_other_messages_are_refused() {
+    // The primitive id (v2) is not a host vertex input.
+    let read_v2 = edited(|code| {
+        let end = code.len() - 1;
+        code.insert(end - 4, vop2(0x1C, 14, vgpr(2), 14)); // v_or_b32 v14, v2, v14
+    });
+    let error = read_v2.unwrap_err();
+    assert!(error.contains("Unprovided"), "{error}");
+    // GS_ALLOC_REQ is the only message.
+    let message = edited(|code| {
+        let at = code.iter().position(|&word| word == sopp(0x10, 9)).unwrap();
+        code[at] = sopp(0x10, 2);
+    });
+    assert!(message.unwrap_err().contains("Unsupported"));
+}
+
+#[test]
+fn passthrough_errors_name_their_rule() {
+    // `Error::Passthrough` carries the reason.
+    let error = Error::Passthrough("the primitive is exported more than once");
+    assert!(format!("{error:?}").contains("more than once"));
+}

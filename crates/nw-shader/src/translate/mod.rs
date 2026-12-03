@@ -387,7 +387,87 @@ impl TranslateOptions {
             host_float: crate::opt::denorm::HostFloat::NONE,
         }
     }
+
+    /// A passthrough NGG program (`PRIMGEN_PASSTHRU_EN = 1`) translated as a
+    /// host vertex shader: each vertex is one guest wave holding only that
+    /// vertex (`docs/WAVE_LOWERING.md`, Lane-wave). Launch state, following
+    /// the guest NGG contract of #88 (system SGPRs and launch VGPRs):
+    ///
+    /// - s2 (`gs_tg_info`) and s3 (`merged_wave_info`) describe a subgroup of
+    ///   one wave with one vertex and one primitive, a shape the hardware
+    ///   can form for any vertex ([`PASSTHROUGH_GS_TG_INFO`],
+    ///   [`PASSTHROUGH_MERGED_WAVE_INFO`]);
+    /// - user data from s8;
+    /// - v0 is [`SystemValue::NggPrimitive`], v5 the vertex index and, when
+    ///   `ES_VGPR_COMP_CNT` is 3, v8 the instance index;
+    /// - the other system registers (s0, s1, s4–s7, v1–v4, v6, v7 and v8
+    ///   below count 3) are [`SystemValue::Unprovided`]: the host has no
+    ///   value for them, so a module that still reads one is rejected.
+    ///
+    /// The draw must make the host vertex index equal the guest's v5. The
+    /// caller decides that the program is passthrough from the guest's
+    /// registers; the emitter then checks that the primitive export is the
+    /// unmodified v0 before it drops it.
+    pub fn ngg_passthrough(launch: PassthroughLaunch) -> Self {
+        let system = |s| InputValue::System(s);
+        let unprovided = |reg: u16| InputValue::System(SystemValue::Unprovided(reg));
+        let mut options = Self::with_user_data(launch.wave_size, Stage::Vertex, 0);
+        options.sgprs = vec![
+            (0, unprovided(0)),
+            (1, unprovided(1)),
+            (2, InputValue::Const(PASSTHROUGH_GS_TG_INFO)),
+            (3, InputValue::Const(PASSTHROUGH_MERGED_WAVE_INFO)),
+            (4, unprovided(4)),
+            (5, unprovided(5)),
+            (6, unprovided(6)),
+            (7, unprovided(7)),
+        ];
+        // An index past the SGPR file makes `memory::compile` refuse the
+        // options instead of wrapping.
+        options.sgprs.extend((0..launch.user_sgprs).map(|i| {
+            let reg = u8::try_from(8 + i).unwrap_or(u8::MAX);
+            (reg, InputValue::UserData(i))
+        }));
+        let instance = if launch.es_vgpr_comp_cnt >= 3 {
+            system(SystemValue::InstanceIndex)
+        } else {
+            unprovided(256 + 8)
+        };
+        options.vgprs = vec![
+            (0, system(SystemValue::NggPrimitive)),
+            (1, unprovided(256 + 1)),
+            (2, unprovided(256 + 2)),
+            (3, unprovided(256 + 3)),
+            (4, unprovided(256 + 4)),
+            (5, system(SystemValue::VertexIndex)),
+            (6, unprovided(256 + 6)),
+            (7, unprovided(256 + 7)),
+            (8, instance),
+        ];
+        options
+    }
 }
+
+/// Launch facts of a passthrough NGG program, from the guest's
+/// `SPI_SHADER_PGM_RSRC1/2_GS` and `VGT_SHADER_STAGES_EN`
+/// ([`TranslateOptions::ngg_passthrough`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PassthroughLaunch {
+    /// 32 when `GS_W32_EN` is set, else 64.
+    pub wave_size: u32,
+    /// `USER_SGPR`: user data SGPRs, from s8.
+    pub user_sgprs: u32,
+    /// `ES_VGPR_COMP_CNT`: 3 loads the instance index into v8.
+    pub es_vgpr_comp_cnt: u8,
+}
+
+/// `gs_tg_info` (s2) of a passthrough NGG vertex run as a host vertex: one
+/// vertex (bits 20:12) and one primitive (bits 30:22), ordered wave 0.
+pub const PASSTHROUGH_GS_TG_INFO: u32 = 1 << 12 | 1 << 22;
+
+/// `merged_wave_info` (s3) of the same: one vertex (bits 7:0), one primitive
+/// (bits 15:8), wave 0 (bits 27:24) of one wave (bits 31:28).
+pub const PASSTHROUGH_MERGED_WAVE_INFO: u32 = 1 | 1 << 8 | 1 << 28;
 
 /// Which f32 denormals an instruction flushes (bit 0 inputs, bit 1
 /// results). With FLOAT_MODE[5:4] = 0: arithmetic, min/max, rounding and
