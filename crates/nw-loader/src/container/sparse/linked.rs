@@ -5,6 +5,7 @@ use super::{MaterializedSegment, SparseProcessPlan, UnlinkedStorageImage};
 use crate::container::{binding, linkage, patches};
 use nw_memory::{ByteRange, CleanupFailure, GuestVa, Memory, Protection};
 use std::{cell::RefCell, ops::Range};
+pub mod tls;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -12,6 +13,7 @@ pub enum Error {
     Preflight(linkage::Error),
     Binding(binding::Error),
     Patches(patches::Error),
+    Tls(tls::Error),
     MissingDependency,
     UninterpretedAttributes,
     Limit,
@@ -68,11 +70,14 @@ pub struct Usage {
 }
 /// Storage and original metadata are retained, including all unresolved startup
 /// obligations. There is deliberately no conversion to an execution capability.
-pub struct DiagnosticLinkedImage<'a> {
+pub struct DiagnosticLinkedImage<'a, A = tls::NoTls> {
     storage: UnlinkedStorageImage<'a>,
     usage: Usage,
+    adapter: A,
+    templates: Vec<tls::Template>,
+    bindings: Vec<binding::Resolution>,
 }
-impl DiagnosticLinkedImage<'_> {
+impl<A> DiagnosticLinkedImage<'_, A> {
     pub fn memory(&self) -> &Memory {
         self.storage.memory()
     }
@@ -85,6 +90,21 @@ impl DiagnosticLinkedImage<'_> {
     pub fn usage(&self) -> Usage {
         self.usage
     }
+    pub fn tls_resolver(&self) -> &A {
+        &self.adapter
+    }
+    pub fn tls_templates(&self) -> &[tls::Template] {
+        &self.templates
+    }
+    /// Definition provenance for the retained exact source plan. These indices
+    /// are observational data, never callable targets or mutation capabilities.
+    pub fn bindings(&self) -> &[binding::Resolution] {
+        &self.bindings
+    }
+    /// A custom safe extension is not proof of guest/console TLS compatibility.
+    pub fn extension_gate(&self) -> tls::Gate {
+        tls::Gate::PolicyUnverified
+    }
     pub fn policy_gate(&self) -> binding::PolicyGate {
         binding::PolicyGate::ConsoleBindingPolicyUnverified
     }
@@ -92,7 +112,7 @@ impl DiagnosticLinkedImage<'_> {
         self.storage.close()
     }
 }
-impl std::fmt::Debug for DiagnosticLinkedImage<'_> {
+impl<A> std::fmt::Debug for DiagnosticLinkedImage<'_, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DiagnosticLinkedImage")
             .field("usage", &self.usage)
@@ -124,6 +144,23 @@ impl<'a> SparseProcessPlan<'a> {
         limits: Limits,
         phase: impl FnMut(&'static str) -> Result<(), Error>,
     ) -> Result<DiagnosticLinkedImage<'a>, BuildError> {
+        self.link_tls_with(limits, tls::NoTls, phase)
+    }
+    /// Retains the exact scalar resolver and snapshots initialized TLS bytes
+    /// after every relocation. Neither extension nor console readiness is inferred.
+    pub fn link_diagnostic_with_tls<A: tls::Resolver>(
+        self,
+        limits: Limits,
+        adapter: A,
+    ) -> Result<DiagnosticLinkedImage<'a, A>, BuildError> {
+        self.link_tls_with(limits, adapter, |_| Ok(()))
+    }
+    fn link_tls_with<A: tls::Resolver>(
+        self,
+        limits: Limits,
+        mut adapter: A,
+        phase: impl FnMut(&'static str) -> Result<(), Error>,
+    ) -> Result<DiagnosticLinkedImage<'a, A>, BuildError> {
         let defaults = Limits::default();
         let limits = Limits {
             workspace: limits.workspace.min(defaults.workspace),
@@ -162,6 +199,10 @@ impl<'a> SparseProcessPlan<'a> {
         {
             return Err(Error::UninterpretedAttributes.into());
         }
+        let adapter_bytes = adapter
+            .prepare(&self, limits.workspace - usage.workspace_bound)
+            .map_err(Error::Tls)?;
+        charge(&mut usage.workspace_bound, adapter_bytes, limits.workspace)?;
         charge(
             &mut usage.workspace_bound,
             report.symbols().len() * size_of::<binding::Resolution>(),
@@ -175,15 +216,44 @@ impl<'a> SparseProcessPlan<'a> {
             .sum();
         charge(
             &mut usage.workspace_bound,
-            relocations * size_of::<patches::Patch>(),
+            relocations * (size_of::<patches::Patch>() + size_of::<patches::TlsPatch>()),
             limits.workspace,
         )?;
-        let patches = patches::PatchPlan::ordinary(&bindings)
+        let (mut patches, tls_patches) = patches::PatchPlan::including_tls(&bindings)
             .map_err(Error::Patches)?
-            .into_patches();
-        usage.patches = patches.len();
-        drop(bindings);
+            .into_parts();
+        usage.patches = patches.len() + tls_patches.len();
+        let bindings = bindings.into_resolutions();
         drop(report);
+
+        let tls_count: usize = self.modules.iter().map(|m| m.metadata.tls().len()).sum();
+        charge(
+            &mut usage.workspace_bound,
+            tls_count * size_of::<tls::Template>(),
+            limits.workspace,
+        )?;
+        let mut templates = reserve(tls_count)?;
+        for (module, m) in self.modules.iter().enumerate() {
+            for descriptor in m.metadata.tls() {
+                let len =
+                    usize::try_from(descriptor.initialized_bytes).map_err(|_| Error::Limit)?;
+                charge(&mut usage.workspace_bound, len, limits.workspace)?;
+                let mut bytes = reserve(len)?;
+                bytes.resize(len, 0);
+                let address = GuestVa(
+                    m.layout
+                        .placement
+                        .bias
+                        .checked_add(descriptor.address)
+                        .ok_or(Error::Limit)?,
+                );
+                templates.push(tls::Template {
+                    module,
+                    address,
+                    bytes,
+                });
+            }
+        }
 
         // Every union boundary can split at most one owned LOAD on either side.
         // Count before allocating; intervals remain module-scoped even if their
@@ -224,7 +294,8 @@ impl<'a> SparseProcessPlan<'a> {
                     .descriptors
                     .iter()
                     .filter(|d| d.kind == 0x6474_e552)
-                    .filter_map(|d| d.memory.clone()),
+                    .filter_map(|d| d.memory.clone())
+                    .filter(|r| r.start < r.end),
             );
             intervals.sort_unstable_by_key(|r| r.start);
             let mut merged = 0;
@@ -297,9 +368,36 @@ impl<'a> SparseProcessPlan<'a> {
                 Some((&pieces, usage.mapped_view_bytes)),
                 |name| phase.borrow_mut()(name),
                 |memory, segments| {
+                    // Every old word is sampled before any relocation write. The
+                    // original patch capacity includes all TLS records as well.
+                    for patch in &tls_patches {
+                        phase.borrow_mut()("tls-resolve")?;
+                        let mut old = [0; 8];
+                        memory.read_exact(patch.address, &mut old)?;
+                        let value = adapter
+                            .value(tls::Request {
+                                kind: patch.kind,
+                                current_module: patch.current_module,
+                                defining_module: patch.defining_module,
+                                symbol_offset: patch.symbol_offset,
+                                addend: patch.addend,
+                                old_word: u64::from_le_bytes(old),
+                            })
+                            .map_err(Error::Tls)?;
+                        patches.push(patches::Patch {
+                            address: patch.address,
+                            bytes: value.to_le_bytes(),
+                        });
+                    }
                     for patch in &patches {
                         phase.borrow_mut()("relocate")?;
                         memory.write_exact(patch.address(), patch.bytes())?;
+                    }
+                    for template in &mut templates {
+                        phase.borrow_mut()("tls-snapshot")?;
+                        if !template.bytes.is_empty() {
+                            memory.read_exact(template.address, &mut template.bytes)?;
+                        }
                     }
                     for (owner, protection) in segments.iter().zip(&protections) {
                         phase.borrow_mut()("relro-protect")?;
@@ -327,9 +425,17 @@ impl<'a> SparseProcessPlan<'a> {
                 cause: e.cause,
                 cleanup: e.cleanup,
             })?;
-        Ok(DiagnosticLinkedImage { storage, usage })
+        Ok(DiagnosticLinkedImage {
+            storage,
+            usage,
+            adapter,
+            templates,
+            bindings,
+        })
     }
 }
 
+#[cfg(test)]
+mod oracle;
 #[cfg(test)]
 mod tests;

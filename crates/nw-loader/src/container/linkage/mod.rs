@@ -175,6 +175,8 @@ pub struct RelocationRequirements {
     pub jump_slot: usize,
     pub tls_current_module: usize,
     pub tls_symbol_module: usize,
+    pub tls_module_offset: usize,
+    pub tls_tp_offset: usize,
     pub unsupported: usize,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -158,4 +158,7 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
     pub fn resolutions(&self) -> &[Resolution] {
         &self.resolutions
     }
+    pub(in crate::container) fn into_resolutions(self) -> Vec<Resolution> {
+        self.resolutions
+    }
 }

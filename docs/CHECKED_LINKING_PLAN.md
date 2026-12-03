@@ -138,3 +138,17 @@ previously published Memory. The retained console binding-policy gate remains
 unverified. A later adapter must return only loader-requested scalar values and
 retain the issuing TLS/catalog owner, never receive mutation capabilities or
 provide arbitrary relocation destinations.
+
+## TLS adapter profile decision
+
+The exec adapter owns `StaticTlsPlan` and an explicit supplied-module to minted-ID
+map. Two named diagnostic arithmetic profiles make the unresolved producer
+convention visible: `CommonSubset` requires old word zero for DTPMOD64/DTPOFF64
+and addend zero for DTPMOD64; `FreeBsdAmd64` selects the pinned helper's in-place
+unsigned addition. Neither asserts console compatibility. TPOFF64 replaces its
+word with the bounded symbol offset plus signed addend minus the defining TLS
+module's TP distance. The existing helper owns both calculation and generation
+checks. Admit only kinds 17/18 additionally in the inspector, require nonzero
+STT_TLS symbols, retain PLT and writable eight-byte extent checks, and keep every
+other TLS form unsupported. This explicitly supersedes the first arithmetic
+slice's decision to leave 17/18 inspection unchanged.

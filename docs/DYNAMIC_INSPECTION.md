@@ -69,11 +69,14 @@ relationships and attribute/version meaning are unresolved. Unknown tags,
 including OS dynamic-data-relative pointers, return an unsupported reason.
 
 RELA kinds are NONE (0), 64 (1), GLOB_DAT (6), JUMP_SLOT (7), RELATIVE (8) and
-DTPMOD64 (16). Non-NONE destinations cover eight writable guest memory bytes,
+DTPMOD64 (16), DTPOFF64 (17), and TPOFF64 (18). Non-NONE destinations cover eight writable guest memory bytes,
 including a declared BSS tail, and cannot overlap across both tables. NONE must
 be entirely zero; RELATIVE must have symbol zero; ordinary symbol relocations
 require a nonzero index. DTPMOD64 references must be TLS symbols, or symbol zero
-for the current module. This inspector does not compute relocation values,
+for the current module. DTPOFF64/TPOFF64 require nonzero STT_TLS symbol indexes;
+symbol-zero offset forms and all other TLS forms remain unsupported. The #65
+extension uses the existing checked reader and separate preflight counters.
+This inspector does not compute relocation values,
 load bias, module IDs, addend overflow or final permissions. A later linker must
 validate those operations and define its own supported semantics before writing.
 

@@ -16,8 +16,16 @@ pub enum Error {
     Arithmetic(relocation::Error),
 }
 pub struct Patch {
-    address: GuestVa,
-    bytes: [u8; 8],
+    pub(in crate::container) address: GuestVa,
+    pub(in crate::container) bytes: [u8; 8],
+}
+pub(in crate::container) struct TlsPatch {
+    pub kind: super::sparse::linked::tls::Kind,
+    pub address: GuestVa,
+    pub current_module: usize,
+    pub defining_module: usize,
+    pub symbol_offset: u64,
+    pub addend: i64,
 }
 impl Patch {
     pub fn address(&self) -> GuestVa {
@@ -32,11 +40,20 @@ impl Patch {
 pub struct PatchPlan<'b, 'r, 'a> {
     bindings: &'b BindingPlan<'r, 'a>,
     patches: Vec<Patch>,
+    tls: Vec<TlsPatch>,
 }
 impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
     /// O(N + R log R) time, O(R) additional storage. No source/Memory mutation.
     /// Every required symbol must resolve; TLS needs the typed exec adapter.
     pub fn ordinary(bindings: &'b BindingPlan<'r, 'a>) -> Result<Self, Error> {
+        Self::build(bindings, false)
+    }
+    pub(in crate::container) fn including_tls(
+        bindings: &'b BindingPlan<'r, 'a>,
+    ) -> Result<Self, Error> {
+        Self::build(bindings, true)
+    }
+    fn build(bindings: &'b BindingPlan<'r, 'a>, allow_tls: bool) -> Result<Self, Error> {
         if bindings
             .resolutions()
             .iter()
@@ -54,10 +71,59 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
         patches
             .try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
+        let tls_count = if allow_tls {
+            report
+                .plan()
+                .modules()
+                .iter()
+                .map(|m| {
+                    m.metadata()
+                        .relocations()
+                        .iter()
+                        .filter(|r| matches!(r.kind, 16..=18))
+                        .count()
+                })
+                .sum()
+        } else {
+            0
+        };
+        let mut tls = Vec::new();
+        tls.try_reserve_exact(tls_count)
+            .map_err(|_| Error::Allocation)?;
         let mut first = 0;
-        for module in report.plan().modules() {
+        for (current_module, module) in report.plan().modules().iter().enumerate() {
             let bias = module.layout().placement().bias;
             for record in module.metadata().relocations() {
+                if matches!(record.kind, 16..=18) && allow_tls {
+                    let (defining_module, symbol_offset) = if record.symbol == 0 {
+                        (current_module, 0)
+                    } else {
+                        let Some(Resolution::Definition { module, symbol }) =
+                            bindings.resolutions().get(first + record.symbol as usize)
+                        else {
+                            return Err(Error::UnresolvedSymbol);
+                        };
+                        let definition =
+                            &report.plan().modules()[*module].metadata().symbols()[*symbol];
+                        if definition.kind != 6 {
+                            return Err(Error::TlsRequired);
+                        }
+                        (*module, definition.value)
+                    };
+                    tls.push(TlsPatch {
+                        kind: match record.kind {
+                            16 => super::sparse::linked::tls::Kind::DtpMod64,
+                            17 => super::sparse::linked::tls::Kind::DtpOff64,
+                            _ => super::sparse::linked::tls::Kind::TpOff64,
+                        },
+                        address: GuestVa(bias.checked_add(record.target).ok_or(Error::Overflow)?),
+                        current_module,
+                        defining_module,
+                        symbol_offset,
+                        addend: record.addend,
+                    });
+                    continue;
+                }
                 if matches!(record.kind, 16..=23 | 34..=36) {
                     return Err(Error::TlsRequired);
                 }
@@ -111,7 +177,11 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
         {
             return Err(Error::Overlap);
         }
-        Ok(Self { bindings, patches })
+        Ok(Self {
+            bindings,
+            patches,
+            tls,
+        })
     }
     pub fn bindings(&self) -> &'b BindingPlan<'r, 'a> {
         self.bindings
@@ -119,8 +189,8 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
     pub fn patches(&self) -> &[Patch] {
         &self.patches
     }
-    pub(in crate::container) fn into_patches(self) -> Vec<Patch> {
-        self.patches
+    pub(in crate::container) fn into_parts(self) -> (Vec<Patch>, Vec<TlsPatch>) {
+        (self.patches, self.tls)
     }
 }
 
