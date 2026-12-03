@@ -519,7 +519,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
             std::thread::scope(|scope| -> Result<(), Error> {
                 // Request the stop first, so the guest parks at its first poll.
                 let quiesced = scope.spawn(|| coordinator.quiesce(LONG));
-                while !coordinator.wait_for_request(LONG)? {}
+                while !coordinator.wait_for_request(LONG)?.is_request() {}
                 let runtime = &runtime;
                 let entry = declarations[index].address;
                 let worker = scope
@@ -1447,7 +1447,7 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
                         // stop is requested, so the poll after its previous
                         // import takes the fast path and only the import's
                         // own cache clear can show the new word.
-                        ensure(coordinator.wait_for_request(LONG)?)?;
+                        ensure(coordinator.wait_for_request(LONG)?.is_request())?;
                         let sealed = epoch(coordinator)?;
                         let first = sealed.requests().next();
                         match first {

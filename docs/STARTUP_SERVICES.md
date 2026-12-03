@@ -1,9 +1,14 @@
 # Startup service providers, guest clock and waits (#67)
 
-This document covers the scoped provider registry with import preflight,
-the guest clock model, argument/result marshalling and two-phase blocking waits.
-Waits use the execution coordinator's block/complete interface; authored checks
-use the model port. No slice here binds a relocation or closes #67 or #16.
+This document covers five #67 slices: the scoped provider registry with
+import preflight (`nw_exec::services`), the guest clock model
+(`nw_kernel::clock`), argument/result marshalling over the coordinator's checked
+service access, two-phase blocking waits (`nw_exec::services::waits`), and the
+first concrete providers (read-only files and events/mutexes behind an import
+dispatcher, `nw_exec::services::Dispatcher`). The first two are non-executing.
+Marshalling, waits and providers run over the execution coordinator's
+interface without changing it, and are proved on the model port only. None of
+them binds a relocation or closes #67 or #16.
 
 ## Provider registry
 
@@ -530,6 +535,542 @@ registry keeps their imports `Unsupported`.
 - Benchmarks (trap path versus direct bridge at 1/8/64 waiters) are a later
   slice.
 
+## Providers
+
+`nw_exec::services::Dispatcher` holds the first concrete providers:
+read-only files over nw-kernel capability mounts, and events and mutexes
+over the two-phase wait table. It is proved on the model port only, and no
+real import is bound.
+
+### Which services, and why
+
+Issue #67's implementation sequence lists "thread creation/join and
+synchronization; read-only file/module operations" among the first
+slices. Design note sections 2.6 and 2.7 (slice 7) give the rows that reuse
+existing primitives: mutex and event over the wait table, and read-only files
+over `filesystem.rs` capability mounts. `Service` names the repository's own
+abstract services. They are not console names, and binding a console import
+to one is the private requirement matrix's job. The tests use only synthetic
+keys (`svc-module`, `svc-library`, `nid-*`).
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `FileOpen` | path (`Str`, 1,024 bytes with the NUL), flags (u32) | descriptor |
+| `FileClose` | fd (i32) | 0 |
+| `FileRead` | fd, buffer address (u64), len (u64) | bytes read (i64) |
+| `FilePread` | fd, buffer, len, offset (i64) | bytes read; the offset is unchanged |
+| `FileSeek` | fd, offset (i64), whence (i32) | new offset (i64) |
+| `FileStat` | fd, record (`Out`, 16 bytes) | 0 |
+| `PathStat` | path, record (`Out`, 16 bytes) | 0 |
+| `EventCreate` | handle (`Out`, 8 bytes), reset (0 manual, 1 auto), initially signalled | 0 |
+| `EventSignal`, `EventClose` | handle (u64) | 0 |
+| `EventWait` | handle, timeout (ns) | 0 |
+| `MutexCreate` | handle (`Out`, 8 bytes) | 0 |
+| `MutexLock` | handle, timeout (ns) | 0 |
+| `MutexTrylock`, `MutexUnlock`, `MutexClose` | handle | 0 |
+
+Every failure is the negated guest error number in RAX, sign-extended from
+the declared result width. The stat record is the file size (u64 LE), the mode
+`S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
+variables, joins, sleeps, directories and module loading have no service.
+Their imports stay `Unsupported` until the matrix shows a need for them.
+Directories are typed unsupported: a directory path is ENOENT (no directory
+object exists), `O_DIRECTORY` on a file is ENOTDIR as in FreeBSD `vn_open`,
+and `SEEK_DATA`/`SEEK_HOLE` are EOPNOTSUPP. FreeBSD implements those two
+whences through `VOP_IOCTL(FIOSEEKDATA/FIOSEEKHOLE)` and returns an error
+when the file system lacks them, so a typed refusal is a FreeBSD outcome; a
+fabricated offset is not.
+
+### Contract
+
+- **Building.** `Dispatcher::new(registry, bindings, catalog, files, clock,
+  limits, reads)`. `reads` is a `ReadPath { limits, notifier }`: a
+  `ReadLimits` (all fields nonzero, else `DispatchError::Limits`) and the
+  `Coordinator::notifier()` its host readers wake the driver with. Building
+  starts the reader threads (`DispatchError::Thread` if the host refuses
+  one); dropping the dispatcher stops and joins them. The bindings are the preflight result, and a binding's position is
+  its `ImportId`. The catalog pairs registry keys with services. Each catalog
+  key must be registered with exactly `Service::signature()`, and only once.
+  Every binding to an `Implemented` provider must have a handler, otherwise
+  building fails (`Unknown`, `Signature`, `Duplicate`, `Unhandled`). A weak
+  import bound to a `DiagnosticTrap` maps to no service.
+- **Serving.** `serve(coordinator, sealed, participant, request)` looks the
+  import up in a dense table, decodes the call with `services::decode`,
+  runs the provider inside `Coordinator::service` and answers with `respond`.
+  A wait that cannot finish, or a read above `sync_max`, answers with
+  `block`, and `complete_ready` answers it in a later epoch with the
+  service's own return type. `has_ready()` tells the run loop when a sealed
+  epoch has such work.
+- **Driver loop.** The loop seals an epoch when `has_ready()` holds.
+  Otherwise it makes one `Coordinator::wait_for_request` call, bounded by
+  the next wait deadline: `Request` seals an epoch, `Notified` (a reader
+  landed a slice; see EXECUTION_COORDINATOR.md, driver notify hook) looks
+  at `has_ready()` again, and `Timeout` expires waits. A notification sent
+  between `has_ready()` and the wait stays pending, so it is not lost.
+  After `Coordinator::cancel` or `close`, `drain()`
+  returns every token still held (waits, reads and seeks queued behind
+  reads). `Err` is a host failure, and the driver answers it with
+  `Coordinator::abort`. Host failures are: an unbound or trap import
+  (`MissingImport`), a copy failure or contention from marshalling, a kernel
+  failure, a source file that ends before its size snapshot, and a read
+  buffer that cannot be allocated while none exists. None of them
+  ever reaches the guest as a code.
+- **Guest error table.** `services::Errno` (`errno.rs`) is the only table.
+  Its values come from FreeBSD `sys/sys/errno.h`, and a unit test pins each
+  one. `Errno::of_fault(fault, path)` maps marshalling faults: a bad pointer
+  is EFAULT; an unterminated string is ENAMETOOLONG when the argument is a
+  path (`Service::path_arg`) and EINVAL otherwise; an oversized length is
+  EINVAL.
+- **Paths.** `files::normalize` handles only absolute guest paths. It drops
+  empty and `.` components and refuses every `..` (ENOTCAPABLE). A relative
+  path is EOPNOTSUPP, an empty path ENOENT, and a component above 255 bytes
+  ENAMETOOLONG. A component that no manifest entry can name (not UTF-8, or
+  containing `\` or `:`) is ENOENT. The string ends at its first NUL. The
+  result goes to `Services::open_file`, which resolves only files of an
+  explicit manifest of already-open host files. No host path is ever built
+  from guest input. The future host manifest builder must keep that true
+  for links: see Limits.
+- **Open.** The checks run in FreeBSD's `kern_openat`/`openflags`/`vn_open`
+  order. A bit outside `FUSERALLOWED`, `O_EXEC` together with an access
+  mode, or access mode 3 is EINVAL (`openflags()`). With `O_PATH` the access
+  mode is ignored, even 3, and so is `O_EXEC` (`openflags()` clears the
+  access mode for `O_PATH`). `O_PATH`, `O_VERIFY` and
+  `O_NAMEDATTR` are EOPNOTSUPP. A full descriptor table is EMFILE. A missing
+  path is ENOENT, or EROFS with `O_CREAT`. For an existing file,
+  `O_CREAT | O_EXCL` is EEXIST, `O_DIRECTORY` is ENOTDIR, write access or
+  `O_TRUNC` is EROFS, and `O_EXEC` is EACCES (mode 0444 has no execute
+  bit). Every other defined flag is accepted with no effect: `O_NONBLOCK`,
+  `O_APPEND`, `O_ASYNC`, `O_FSYNC`/`O_SYNC`,
+  `O_NOFOLLOW`, `O_NOCTTY`, `O_DIRECT`, `O_TTY_INIT`, `O_CLOEXEC`,
+  `O_RESOLVE_BENEATH`, `O_DSYNC`, `O_EMPTY_PATH` and `O_CLOFORK`. A refused
+  open closes its kernel handle.
+- **Descriptors** start at 3, are never reused and are capped at 256 open.
+  A closed, unknown or negative descriptor is EBADF. Only the low 32 bits of
+  the argument count.
+- **Read.** `read` uses the descriptor offset and `pread` uses an explicit
+  offset without moving it. Checks run in FreeBSD's order: a length above
+  `IOSIZE_MAX` (`i64::MAX`) is EINVAL, then a bad descriptor is EBADF, then
+  a negative `pread` offset is EINVAL. The read copies
+  `min(len, size - offset)` bytes, at any length, and is short only at the
+  end of the file; at or past the end it returns 0 without touching memory.
+  Guest memory is checked when bytes are copied, as in FreeBSD's
+  `dofileread`: the longest writable prefix is written and the offset moves
+  past it, but a read that falls short of its span because of a fault is
+  EFAULT, however much it copied. A null buffer is a 0-byte success only
+  when nothing would be copied. A span up to `ReadLimits::sync_max` (64 KiB)
+  is read and copied inside the caller's sealed phase, in one 64 KiB scratch
+  buffer. A larger span blocks the caller and is read by a bounded pool of
+  host reader threads (`workers`, default 2) into pooled `slice`-sized
+  buffers (`buffers`, default 4, allocated fallibly on demand and never
+  cleared: a reader sizes each one off the seal and overwrites every byte
+  it copies; a buffer that cannot be allocated while none exists is a host
+  failure, not a blocked guest). Each read keeps two slices in the pool, so the
+  next is read while the current one waits for its epoch; slices copy in
+  file order. Each sealed epoch copies at most one slice (4 MiB) in all,
+  rechecking the destination before each write; the read is answered through the ready path when the
+  span is copied or a slice falls short. Reads at one descriptor's offset are
+  serialized in arrival order, as FreeBSD's `foffset_lock` does, and each
+  moves the offset by what it copied. A close during a read removes the
+  descriptor at once, but its kernel handle closes when the last read ends.
+- **Seek.** `SEEK_SET`, `SEEK_CUR` and `SEEK_END` are supported, and seeking
+  past the end is allowed. As in FreeBSD's `vn_seek`, `SEEK_CUR` with 0
+  answers the current offset at once, without the offset lock; any other
+  seek on a descriptor whose offset a read holds blocks and runs, in arrival
+  order with reads, when that read ends. A negative result is EINVAL, overflow is
+  EOVERFLOW, an unknown whence is EINVAL, and `SEEK_DATA`/`SEEK_HOLE` are
+  EOPNOTSUPP.
+- **Sync.** `attach(participant)` gives each participant a wait-table thread
+  handle, and `detach(participant, value, joinable)` records its exit. A
+  detached thread's object is closed then, so attach/detach never exhausts
+  the object cap; a joinable one keeps its exit value until a join takes it
+  and releases the object. That handle is
+  the caller identity and the mutex owner. Timeouts are relative monotonic
+  nanoseconds: `u64::MAX` is infinite, and 0 polls (ETIMEDOUT if not ready).
+  `MutexTrylock` is EBUSY whenever the mutex is owned, by anyone. A zero or
+  invalid handle, or one of the wrong kind, is EINVAL. Relocking is EDEADLK,
+  and a non-owner unlock is EPERM. Closing an owned mutex is EBUSY. Waiters
+  of a closed event get ECANCELED, and an abandoned mutex gives
+  ENOTRECOVERABLE to its waiters and to every later lock. Object and waiter
+  caps are EAGAIN. A create whose handle cannot be written closes the new
+  object again.
+
+### Costs
+
+For a path of length L, F mounted files, D open descriptors, n bytes read,
+N sync objects, W waiters and k woken waiters:
+
+| Operation | Time | Memory / cap |
+| --- | --- | --- |
+| `Dispatcher::new` | O(C log P + I + P) for C catalog entries, P providers, I bindings | O(I + P), fallible |
+| Import lookup per call | O(1) | none |
+| `normalize` | O(L) | O(L), L < 1,024 |
+| `FileOpen`, `PathStat` | O(L) + O(L log F) kernel lookup + O(log D) + one host metadata call | D <= 256 |
+| `FileRead`, `FilePread`, n <= 64 KiB | O(log D + n) in the sealed phase: one host read pass and one checked write (O(log n) more checks on a fault) | one 64 KiB scratch, allocated once |
+| `FileRead`, `FilePread`, n > 64 KiB | O(log D + log R) to start; per slice O(s) host read off the seal and O(s + log s) checks and write in one sealed epoch; ceil(n / s) epochs | s = 4 MiB slice; at most `buffers` x s = 16 MiB of buffers, reused; `workers` = 2 threads |
+| `FileSeek`, `FileStat`, `FileClose` | O(log D) (close adds an O(log H) kernel removal); a seek behind a read adds O(log R) to queue and O(1) to run when the read ends | none |
+| `EventCreate`, `MutexCreate` | O(log N) | N <= 4,096 |
+| `EventSignal`, `EventClose`, `MutexClose` | O(log N + k log W) | none |
+| `EventWait`, `MutexLock`, `MutexTrylock`, `MutexUnlock` | O(log N + log W) | W <= 64 |
+
+R is the number of reads in flight. The slice budget bounds the sealed
+phase, not the read: guests run between slices.
+
+Measured on the development machine (release, Windows, model port, a warm
+file; `measure_read_stall_and_small_read_latency`, `#[ignore]`; six runs
+each before the notify hook, three after):
+
+| 64 MiB read | Longest sealed phase | Total |
+| --- | --- | --- |
+| Before: one sealed phase (`sync_max = u64::MAX`) | 11.5-16.1 ms | 15.6-26.6 ms, 2 epochs |
+| After slicing, driver polls on a timer | 0.48-0.56 ms | 252-268 ms, 18 epochs |
+| After the wake, two slices in flight, zeroing off the seal | 0.12-0.22 ms | 9.8-16.5 ms, 18-24 epochs |
+| Coordinator notify hook, buffers not re-zeroed (default) | 0.135-0.137 ms | 18.9-19.3 ms, 19-20 epochs |
+| One sealed phase, same runs | 11.1-11.5 ms | 19.4-27.5 ms, 2 epochs |
+
+| Small pread, 200 calls (after the wake) | Longest sealed phase | Per call |
+| --- | --- | --- |
+| 4 KiB, synchronous (default) | 23-25 us | 15-87 us |
+| 4 KiB, through the pool (`sync_max = 0`) | 21-44 us | 41-111 us |
+| 64 KiB, synchronous (default) | 25-31 us | 33-42 us |
+| 64 KiB, through the pool | 20-23 us | 42-114 us |
+
+| After the notify hook (three runs) | Longest sealed phase | Per call |
+| --- | --- | --- |
+| 4 KiB pread, synchronous (default) | 23-29 us | 18-87 us |
+| 4 KiB pread, through the pool | 20-41 us | 42-46 us |
+| 64 KiB pread, synchronous (default) | 25-40 us | 40-43 us |
+| 64 KiB pread, through the pool | 13-22 us | 43-44 us |
+| Ordinary import call (`FileClose` of a bad descriptor), 2,000 calls | one epoch each | 4.5-4.8 us |
+
+The notify hook replaced a wake object and a request-watch thread. The
+64 MiB read stays as fast as one sealed phase (within run-to-run noise of
+the same machine), its longest seal is about 80 times shorter, and an
+ordinary import call still takes one `wait_for_request` and one epoch.
+
+Before the wake, a small read through the pool cost 15.5-15.6 ms per call
+(one timer tick); synchronous reads were unchanged.
+
+Slicing cut the longest stall about 24 times but, while the driver slept on
+a timer between epochs (Windows rounds a 2 ms wait to its ~15.6 ms tick),
+made the read 10 times slower. With the wake, each landed slice starts the
+next epoch at once, and with two slices in flight the host read of slice
+k + 1 overlaps the copy of slice k: the sliced read is now as fast as one
+sealed phase, or faster, and stalls guests 60 to 100 times less. Moving the
+buffer zeroing to the readers took the longest sealed phase from about
+1 ms (two fresh 4 MiB buffers zeroed in the first epoch) to 0.2 ms.
+
+### Evidence
+
+`cargo test -p nw-exec`: `services::dispatch::tests` has 31 tests and one
+ignored measurement. All but the dispatch-table, errno and joinable-thread
+tests run real participant threads over the model-port coordinator; `services::files::tests`
+has 1 normalization test. Each test generates its read-only tree in a fresh
+temporary directory: a 16-byte text file, an empty file and a 1 MiB +
+37-byte patterned file in a subdirectory; one test adds a sparse 68 MiB +
+123-byte file with an 8-byte marker at every MiB. It is never game or
+console data. The import table comes from real preflight
+(`preflight::check`) over synthetic requirements: one guest-defined symbol,
+16 required imports and one weak trap import. Kernel handle leaks are
+checked with `nw_kernel::Services::open_files`.
+
+| Proof | Test |
+| --- | --- |
+| Import ids follow the preflight bindings; unknown, mismatched, duplicate and unhandled catalogs are refused; trap and out-of-range ids have no service | `the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs` |
+| Calling a trap binding aborts with `MissingImport`; the guest sees `Closed`, never a code | `calling_a_trap_binding_aborts_and_never_answers_the_guest` |
+| Open, fstat record, read, a short read that leaves the tail (0xAA) unchanged, EOF, every seek whence and error, pread without moving the offset, a null buffer at zero and nonzero length, path stat, ENOENT, an empty file; two kernel handles remain for two descriptors after stats | `open_read_short_read_eof_seek_and_stat` |
+| 36 open cases: `..` escapes, relative, drive, UNC, stream and backslash forms, directories, `/`, empty, EROFS/EEXIST/ENOTDIR, `openflags()` EINVAL cases (access mode 3, `O_EXEC | O_RDWR`, undefined bits), `O_PATH`/`O_VERIFY`/`O_NAMEDATTR` EOPNOTSUPP (`O_PATH` with access mode 3 or `O_EXEC` too), `O_EXEC` EACCES, PATH_MAX at equality and one above; every no-op flag at once is accepted; a NUL that hides `/../..`; null, unmapped and wrapping path pointers; zero kernel handles after all refusals | `escape_attempts_and_unsupported_opens_are_refused` |
+| Read-only, unmapped and wrapping buffers are EFAULT with nothing written; length, descriptor, memory are checked in FreeBSD order (EBADF before EFAULT, EINVAL above IOSIZE_MAX first); read-only or null records and failed creates are EFAULT with no object left; a read into 8 writable bytes before a hole writes those 8 and moves the offset by 8, and is EFAULT | `bad_buffers_fault_and_reads_copy_only_a_writable_prefix` |
+| A 1 MiB + 37-byte read, synchronous threshold and 64 KiB slices, is correct byte for byte, in exactly ceil(n / slice) slices, never more than one slice per epoch, and leaves the bytes after it unchanged | `a_one_mebibyte_read_runs_off_the_seal_in_bounded_slices` |
+| A sliced read whose destination ends 3 slices + 100 bytes in writes exactly that prefix, moves the offset by it and is EFAULT; the next read continues from there and is EFAULT too | `a_fault_part_way_through_a_sliced_read_writes_the_prefix_and_is_efault` |
+| A read of length `IOSIZE_MAX` over a sparse 68 MiB + 123-byte file returns the file size, in ceil(n / 4 MiB) slices of at most 4 MiB per epoch, every marker and zero correct; the next read is 0 | `a_read_above_64_mib_completes_in_slices_with_any_length` |
+| A second participant's calls are answered while a sliced read is in flight | `other_participants_run_guest_code_while_a_read_is_in_flight` |
+| Cancelling after 3 slices: one read token is drained, the reader wakes `Cancelled`, exactly the copied slices are written, nothing after, even once the host reader finishes | `cancelling_mid_read_returns_the_buffer_and_writes_nothing_after` |
+| Closing the descriptor during a (held) read: close succeeds and the descriptor is EBADF at once, the read has two slices outstanding, the kernel handle stays until the read completes in full, then reaches 0 | `closing_a_descriptor_mid_read_keeps_the_file_until_the_read_ends` |
+| Two concurrent 512 KiB reads at one descriptor offset get disjoint whole halves and leave the offset at 1 MiB | `reads_at_one_descriptor_offset_are_serialized` |
+| A synchronous-size read that arrives while a sliced read holds the offset waits and reads from where that read ends | `a_small_read_waits_behind_a_read_at_the_same_offset` |
+| A sliced read whose first slice copies nothing is EFAULT; a sliced pread copies the right bytes and leaves the descriptor offset at 0 | `an_async_read_that_copies_nothing_faults_and_pread_keeps_the_offset` |
+| Two concurrent preads whose slices are both ready before an epoch: no epoch copies more than one slice | `concurrent_reads_share_one_slice_budget_per_epoch` |
+| A 17-slice read wakes the driver for every slice: no driver wait reaches its 50 ms timeout, and the read ends within 800 ms | `landed_slices_wake_the_driver_instead_of_a_timer` |
+| With a read held in flight, 40 calls of another participant are served with no driver wait ending on its timer: each request wakes the driver | `participant_calls_wake_the_driver_while_a_read_is_held` |
+| `SEEK_CUR` 0 during a held read answers the old offset at once; a `SEEK_SET` blocks until the read ends and then wins (offset 4096, not the read's end) | `a_seek_waits_behind_a_read_at_the_offset_and_a_query_does_not` |
+| A close during a held read, then cancellation: the read is drained and the closed file's kernel handle goes (0 handles) | `cancelling_after_a_close_mid_read_releases_the_kernel_handle` |
+| A one-slice read whose slice lands before `complete_ready` of the epoch that blocked its reader is completed in the next epoch, correctly | `a_slice_landing_in_its_blocking_epoch_waits_for_the_next` |
+| A seek queued in the epoch where its read ends runs then, and is answered in the next epoch | `a_seek_queued_in_the_epoch_its_read_ends_waits_for_the_next` |
+| Dropping the dispatcher joins both reader threads, even while each sleeps inside a job | `dropping_the_dispatcher_joins_its_reader_threads` |
+| A read buffer that cannot be allocated, with none allocated, aborts the session with `Host`; the reader wakes `Closed` | `a_read_buffer_that_cannot_be_allocated_is_a_host_failure` |
+| A joinable thread's object stays after its exit, a join returns its value and releases it | `a_joinable_thread_keeps_its_object_until_joined` |
+| A closed descriptor is EBADF for read, seek, stat and close and is never reused; EMFILE at 257; closed and wrong-kind sync handles are EINVAL; handles are never reused; kernel handles track descriptors (0 after close, 256 at the cap) | `handles_are_invalid_after_close_and_never_reused` |
+| 32 attach/detach rounds of detached threads under an 8-object cap, then an event and a mutex are still created | `detaching_releases_the_thread_object` |
+| Event waits across epochs: a poll, a 50 ms timeout that does not expire at 49 ms and expires at 50 ms, an infinite wait woken by a later signal, close while waiting is ECANCELED | `event_waits_block_across_epochs_time_out_and_cancel` |
+| Mutex: lock, self-trylock EBUSY, relock EDEADLK, close-owned EBUSY, foreign trylock EBUSY, foreign unlock EPERM, a 30 ms timed lock that expires, unlock handoff to a waiter blocked in an earlier epoch, abandonment by an exiting owner (ENOTRECOVERABLE, now and later) | `mutex_lock_trylock_unlock_timeouts_and_abandonment` |
+| 8 threads x 25 locked read-yield-write increments lose none | `contended_mutex_keeps_exactly_one_owner` |
+| A source file that shrinks after open aborts with `Error::Host` instead of a short read | `a_source_that_changes_under_a_read_aborts_instead_of_answering` |
+| Every table value equals FreeBSD's; a 32-bit status sign-extends the code; an unterminated string is ENAMETOOLONG only for path arguments | `guest_error_numbers_are_freebsd_errno_values` |
+
+After the second review's fixes, the `services::dispatch` tests and
+`tests/coordinator.rs` were each run 100 times in debug and 100 times in
+release, as separate test-binary runs, each under a 120-second timeout:
+all 400 runs passed, with no timeouts. Earlier batches found two test races, both fixed: a cancelled reader joined after the session closed saw `Closed` (the test now joins it before closing), and `solo` counted finished guests after spawning one, so a guest with an empty body could finish first and the driver waited for it until its 20 s limit (2 of 300 release runs; it now counts before the spawn). Every driver loop also bounds itself (20 s).
+
+Forty-eight targeted mutations of `files.rs`, `reads.rs`, `sync.rs`,
+`dispatch.rs`, `errno.rs` and the coordinator notify hook were each caught
+by a failing test, never by a build error. They ran in a separate
+`CARGO_TARGET_DIR`, and the sources were restored byte-identical (SHA-256)
+after each one:
+
+- Threads and sync:
+  - a detached thread keeps its object
+  - a joinable thread's object is freed at exit
+  - a failed trylock reports ETIMEDOUT
+  - a non-owner unlock is EBUSY
+  - an abandoned mutex is reported as acquired
+- Open flags and paths:
+  - undefined open bits accepted
+  - historical no-op `O_EXLOCK` mutation (superseded by explicit unsupported-lock rejection)
+  - `O_EXEC` with an access mode accepted
+  - `O_PATH` keeps the access mode
+  - `O_EXEC` opens a 0444 file
+  - `O_PATH` ignored
+  - write access opens a read-only file
+  - path escape accepted (`..` skipped)
+  - an unterminated non-path string is ENAMETOOLONG
+  - the path flag dropped in dispatch
+- Kernel handles and descriptors:
+  - a refused open leaks its kernel handle
+  - a path stat leaks its kernel handle
+  - a close mid-read closes the kernel handle at once
+  - abandoned reads keep closed files open
+  - close does not invalidate the descriptor
+  - descriptor numbers reused
+- Fault prefix and EFAULT:
+  - prefix copy without bisection (all or nothing)
+  - prefix copy overwrites past the fault
+  - the sliced path answers a short read with its count
+  - the sliced path answers a faulting read with its count
+  - the synchronous path answers a short read with its count
+  - a synchronous fault does not move the offset
+- Slicing and read order:
+  - the per-epoch slice budget ignored
+  - every read synchronous
+  - offset reads not serialized, at plan time or at start (two mutations)
+  - a short slice keeps reading
+  - one slice in flight per read
+  - slices copied out of their file order
+  - `IOSIZE_MAX` not enforced
+  - pread moves the descriptor offset
+- Seeks:
+  - a seek ignores the offset lock
+  - `SEEK_CUR` 0 waits for the lock
+  - fake success for `SEEK_DATA`/`SEEK_HOLE`
+- Blocking-epoch completions:
+  - a queued seek is answered in its blocking epoch
+  - a slice completes its read in the blocking epoch
+- Reader pool lifetime:
+  - a first buffer that cannot be allocated leaves the read blocked
+  - the pool's drop does not join its readers
+- Wakeups and the coordinator notify hook:
+  - the reader pool never notifies
+  - notify does not set the coordinator flag
+  - the wait ignores a pending notification
+  - a notification is consumed but not reported
+- Error table:
+  - wrong errno value in the table
+
+The first run left two survivors: a queued seek, or a read's completion,
+in the blocking epoch. The test read was 17 slices long and never ended in
+that epoch, and no seek was queued there. Two tests now force exactly that
+epoch: a one-slice read, and a test hook that releases held reads when a
+seek is queued. Both mutations are now caught. Two items have no mutation:
+`Error::Host` for a missing file behind a queued read (unreachable while a
+deferred close keeps the file), and not re-zeroing pooled buffers
+(performance only; every copied byte comes from the host read).
+
+Replying with each service's own return type (rather than one shared type)
+has no mutation: every wait service returns a 32-bit status, so a wrong type
+would give the same register value today.
+
+### Decisions
+
+- **Decision: failures return the negated FreeBSD error number in RAX** —
+  because the thread-local errno word (#66) does not exist yet. FreeBSD
+  system calls return the error number in a register, and `pthread_*`
+  functions return it directly. Every success here (descriptor, count,
+  offset <= `i64::MAX`, 0) is non-negative, so the sign is unambiguous. A
+  guest ABI that wants `-1` plus errno translates in `Errno::ret` alone.
+- **Decision: one guest error table, FreeBSD `errno.h` values** — because
+  the guest's libc numbers errors the FreeBSD way. A unit test pins every
+  value.
+- **Decision: every `..` is refused with ENOTCAPABLE** — because FreeBSD
+  capability lookups (Capsicum, `O_RESOLVE_BENEATH`) refuse `..` escapes with
+  ENOTCAPABLE. The manifest has no directory objects to resolve `..`
+  against, and lexical resolution would be wrong once links exist. A guest
+  that uses `..` inside the tree fails clearly. It never escapes.
+- **Decision: relative paths are EOPNOTSUPP** — because no working directory
+  is modelled, and resolving one against any host directory would leak the
+  host layout. Host drive, UNC and stream forms are therefore either relative
+  (EOPNOTSUPP) or name a component no manifest entry can hold (ENOENT).
+- **Decision: open flags follow FreeBSD `openflags()` exactly: bits outside
+  `FUSERALLOWED` are EINVAL, and every defined flag is either served,
+  refused with a typed code, or accepted as a no-op** — because that is
+  what FreeBSD does: `openflags()` returns EINVAL for
+  `flags & ~FUSERALLOWED`, for `O_EXEC` with an access mode and for access
+  mode 3 (`sys/kern/vfs_syscalls.c`). Ignoring undefined bits would accept
+  calls FreeBSD refuses. Write access, `O_TRUNC` and creation are EROFS
+  (`vn_open` on a read-only mount). `O_PATH`, `O_VERIFY` and `O_NAMEDATTR`
+  ask for objects this provider cannot make (a path-only descriptor,
+  verified execution, a named attribute directory) and are EOPNOTSUPP.
+  `O_EXEC` is EACCES on a 0444 file, as `vn_open`'s `VEXEC` access check.
+- **Decision: advisory locks are unsupported.** `O_SHLOCK` and `O_EXLOCK`
+  return EOPNOTSUPP before opening a descriptor. Independent opens within one
+  process can conflict: file-object lock ownership is not process ownership.
+  Supporting locks requires real ownership and wait semantics first. References:
+  [FreeBSD open](https://man.freebsd.org/cgi/man.cgi?query=open&sektion=2),
+  [FreeBSD flock](https://man.freebsd.org/cgi/man.cgi?query=flock&sektion=2).
+
+- **Decision: write access, `O_TRUNC` and creation are EROFS** — because
+  FreeBSD `vn_open` refuses `FWRITE` and `O_TRUNC` on a read-only mount with
+  EROFS. The order follows `kern_openat`: `openflags()` EINVAL, then
+  EMFILE, then lookup, then the per-file checks.
+- **Decision: descriptors count up from 3 and are never reused** — because
+  #67 requires preventing stale-handle reuse. FreeBSD's lowest-free rule
+  would let a stale descriptor read another file. Descriptors 0 to 2 (the
+  standard streams) are not provided and are EBADF.
+- **Decision: the file size is snapshotted at open, and a host read that ends
+  early aborts the session** — because the mount is a read-only capability
+  for the session. A source that changes is a host-environment failure.
+  Inventing a short read, or an EIO the guest could act on, would hide it.
+- **Decision: reads check length, then descriptor, then memory, and a
+  fault part way writes the copied prefix, moves the offset past it and
+  returns EFAULT** — because FreeBSD's `sys_read`/`kern_preadv` check
+  `IOSIZE_MAX` before `fget` (EINVAL, then EBADF), and `dofileread` clears
+  an error after a partial transfer only for ERESTART, EINTR and
+  EWOULDBLOCK: EFAULT stays, while `vn_read` has already advanced
+  `f_offset` by the bytes moved (`sys_generic.c`, `vfs_vnops.c`). An earlier
+  version of this slice answered the count; that was wrong. The prefix is
+  the longest writable one, found by bisecting `ServiceAccess::check`, so
+  every write still follows a passed check. Proved by
+  `bad_buffers_fault_and_reads_copy_only_a_writable_prefix` (synchronous)
+  and `a_fault_part_way_through_a_sliced_read_writes_the_prefix_and_is_efault`
+  (sliced); mutations: either path answers the count, the synchronous
+  fault keeps the offset.
+- **Decision: any length up to `IOSIZE_MAX` is served, and a read is short
+  only at the end of the file** — because FreeBSD accepts any `nbyte` up to
+  `IOSIZE_MAX` and a regular-file read returns everything up to EOF. The
+  old 64 MiB cap was a staging limit, not guest semantics; reads no longer
+  stage through `Buffer`.
+- **Decision: reads above 64 KiB run off the seal on 2 host reader threads,
+  and each sealed epoch copies at most one 4 MiB slice** — because reading
+  inside the sealed phase stopped every guest for the whole read (12 ms for
+  64 MiB, measured), while one 4 MiB slice costs about 0.5 ms. The pool and
+  buffers are fixed and allocated fallibly, so memory is bounded (16 MiB of
+  slices) whatever the guest asks. Each read keeps two slices in the pool
+  so host I/O overlaps the copy; slices copy in file order whatever order
+  they land in.
+- **Decision: the reader pool wakes the driver through the coordinator's
+  `Notifier`, and the driver makes one `wait_for_request` per loop** —
+  because a driver that sleeps between epochs adds a timer tick to every
+  slice (the sliced 64 MiB read took 252-268 ms against 15.6-26.6 ms in one
+  seal). A notification and a participant request are read under the same
+  coordinator mutex, so neither is lost and no relay thread or poll is
+  needed. This replaced a service-side `Wake` plus a `RequestWatch` thread
+  that polled its stop flag every 10 ms. Proved by
+  `landed_slices_wake_the_driver_instead_of_a_timer` (no timer-ended wait
+  in 17 slices), `participant_calls_wake_the_driver_while_a_read_is_held`
+  and the coordinator notify tests; mutation: the pool never notifies.
+- **Decision: reads of at most 64 KiB stay synchronous** — by measurement
+  after the wake: a synchronous 64 KiB pread costs 33-42 us per call and a
+  pooled one 42-114 us (4 KiB: 15-87 us against 41-111 us), while either
+  keeps the longest sealed phase near 20-30 us. The pool adds a second
+  epoch and two thread handoffs for no shorter stall. 64 KiB is also the
+  existing scratch size, so no new memory is needed.
+- **Decision: reads at one descriptor offset are serialized, and a close
+  mid-read defers the kernel close to the read's end** — because FreeBSD
+  holds `foffset_lock` across a read, so two reads at one offset never
+  overlap, and a descriptor's file reference lives until the read that
+  holds it returns (`fget`/`fdrop`). The descriptor itself is gone at once.
+  Cancelling the session closes such a file's kernel handle when the read
+  is abandoned.
+- **Decision: a seek waits for the offset lock, except `SEEK_CUR` 0** —
+  because FreeBSD's `vn_seek` answers `L_INCR` with offset 0 from
+  `foffset_read` without the lock and takes `foffset_lock` for every other
+  seek, so a seek never lands in the middle of a read. Here a seek on a
+  busy offset blocks its caller and joins the same queue as reads, so reads
+  and seeks run in arrival order; it is answered in a later epoch. Proved by
+  `a_seek_waits_behind_a_read_at_the_offset_and_a_query_does_not`;
+  mutations: the seek ignores the lock, `SEEK_CUR` 0 waits, a queued seek
+  is answered in its blocking epoch.
+- **Decision: failing to allocate the first read buffer is a host
+  failure** — because with no buffer in use none will come back, and the
+  read would block its guest forever. A later allocation failure waits for
+  a buffer in use to return. A missing file behind a queued read is also a
+  host failure, never a silent drop. Proved by
+  `a_read_buffer_that_cannot_be_allocated_is_a_host_failure`.
+- **Decision: `SEEK_DATA` and `SEEK_HOLE` are EOPNOTSUPP** — because nothing
+  needs them for a first boot, and FreeBSD itself refuses them on a file
+  system without `FIOSEEKDATA`/`FIOSEEKHOLE` (`vn_seek` passes the
+  `VOP_IOCTL` error through). It is never a fabricated offset.
+- **Decision: detach closes a detached participant's thread object, and a
+  joinable one stays until joined** — because a detached thread object that
+  outlives its participant only fills the object cap (every waiter has
+  already been woken by `exit`, and handles are never reused, so a stale
+  handle stays EINVAL), while closing a joinable one would make a later
+  join EINVAL instead of returning the exit value, as FreeBSD keeps an
+  exited joinable thread until `pthread_join`. The join releases it. Proved
+  by `detaching_releases_the_thread_object` and
+  `a_joinable_thread_keeps_its_object_until_joined`.
+- **Decision: `O_PATH` clears the access mode, so `O_PATH` with access mode
+  3 or `O_EXEC` is EOPNOTSUPP, not EINVAL** — because current FreeBSD
+  `openflags()` sets the access mode to 0 for `O_PATH` before checking it.
+  Proved in `escape_attempts_and_unsupported_opens_are_refused`.
+- **Decision: sync timeouts are relative monotonic nanoseconds, `u64::MAX`
+  is infinite and 0 polls** — because FreeBSD umtx operations take relative
+  timeouts without `UMTX_ABSTIME`, and the wait table's deadlines are
+  monotonic.
+- **Decision: trylock is EBUSY whenever the mutex is owned, by the caller
+  too** — because FreeBSD libthr returns EBUSY for an error-checking
+  mutex's self-trylock. A zero timeout lock stays ETIMEDOUT.
+- **Decision: invalid, closed or wrong-kind sync handles are EINVAL** —
+  because FreeBSD `pthread_*` operations on a destroyed object return
+  EINVAL.
+- **Decision: abandonment is ENOTRECOVERABLE and a close during a wait is
+  ECANCELED** — because nobody owns an abandoned mutex, permanently, which
+  is FreeBSD's unrecoverable state. EOWNERDEAD would tell the caller it now
+  owns the mutex. ECANCELED separates "the object went away" from a timeout.
+- **Decision: callers are identified by `attach`/`detach` per participant
+  slot** — because the #66 thread lifecycle is not here yet. A sync call
+  from an unattached participant is a host failure, never a guess.
+- **Decision: marshalling contention (`Memory(Busy)`) aborts instead of
+  retrying** — because retrying needs a block-and-redecode path that no
+  test demands yet. Aborting is correct, only slower to recover.
+
+### Limits
+
+- Model port only. No real import is bound, no native participant runs, and
+  the stat record layout is authored, not a guest ABI. Timestamps and inode
+  numbers are not reported, because they cannot be proved.
+- Directories are not objects. A directory path, `/` and a mount root are
+  ENOENT, `O_DIRECTORY` on a file is ENOTDIR, and `SEEK_DATA`/`SEEK_HOLE`
+  are EOPNOTSUPP (see Which services). `..` and relative paths are refused.
+- The manifest is built by the host and trusted. The future host manifest
+  builder must enumerate with `symlink_metadata` (never following links),
+  reject symlinks and reparse points, open each file without following one
+  (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows, `O_NOFOLLOW` elsewhere), and
+  verify that the opened handle's final path (`GetFinalPathNameByHandleW`,
+  or `/proc/self/fd` / `F_GETPATH`) is under the mount root. Today's tests
+  pass handles they opened themselves. `docs/KERNEL_CONTRACT.md` states the
+  same rule.
+- Open flag bits outside FreeBSD's `FUSERALLOWED` are EINVAL. If the guest
+  libc passes a platform-private open bit, this rejects calls the real
+  system accepts. Preflight and the call trace would show such a failure;
+  the FreeBSD behaviour is kept until one is seen.
+- A guest that remaps its destination between slices is not seen until the
+  next slice's check: earlier slices stay written and count, as in FreeBSD.
+- The longest sealed phase is still a whole synchronous read of at most
+  64 KiB, plus one slice copy.
+- `attach`/`detach` stand in for #66. The driver must call `detach` for
+  every exiting guest thread, or that slot cannot attach again.
+- Benchmarks (trap path versus a direct bridge) are slice 8.
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy
@@ -653,11 +1194,12 @@ They are caught now. CI and contributor review are still required.
 - Dependency (`DT_NEEDED`/module import) requirements are not checked against
   the registry. A missing symbol already blocks.
 - Data-object imports, FP and aggregate arguments, a handler table indexed by
-  `ProviderId` and CPU-time accounting are later slices. Marshalling has no
-  dispatcher yet; its tests act as the provider. Waits retain their scoped limits.
-- Marshalling copies only through `ServiceAccess`, exercised on the model port.
-  The real #64 port must classify range errors the same way.
-- Inputs are staged once at decode; later guest changes are not observed.
+  `ProviderId` and CPU-time accounting are later slices. Waits and providers
+  list their own limits in their sections.
+- Marshalling copies only through `ServiceAccess`, so it was exercised only on
+  the model port. The real #64 port must classify range errors the same way.
+- A guest that changes an input after decoding is not seen: inputs are staged
+  once, at decode time.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
   other crates' tests. It is a dev-dependency feature only.
 
@@ -773,3 +1315,19 @@ The new code of this revision was mutation-checked and restored exactly:
 `TSC_AUX` 1, `rdtscp` reading monotonic nanoseconds instead of ticks, and
 preflight skipping unreferenced imports each failed a test. The earlier
 decisions are covered by the mutation list in Evidence.
+
+### Review corrections: service ownership and directory requirements
+
+The dispatcher retains its reader notifier's coordinator identity. Both serving
+and completion validate that identity and the sealed epoch before provider state
+changes. Each read slice also checks its retained wait token before copying,
+including nonfinal slices. Refusing another session does not consume read work or
+invoke a wait callback. Session validation is O(1), with no allocation; wait
+validation is O(1) on success and bounded O(P), P <= 64, on rejection.
+
+Normalization preserves a terminal slash or dot as a directory requirement. A
+manifest regular file with that suffix returns ENOTDIR and closes the temporary
+kernel handle. Missing paths retain ENOENT. This keeps O(L) normalization and
+O(L log F) lookup for L < 1024 bytes and F mounted files. No directory enumeration
+or new host-path lookup is introduced. Advisory lock flags return EOPNOTSUPP.
+Relative deadlines must fit the guest clock's u64 nanosecond domain.

@@ -54,7 +54,7 @@ pub struct Args {
 
 /// A failed range check is a guest fault only when the range itself is
 /// unmapped, not permitted or wraps; anything else is a host failure.
-fn checked(result: Result<(), Error>) -> Result<Result<(), ArgError>, Error> {
+pub(super) fn checked(result: Result<(), Error>) -> Result<Result<(), ArgError>, Error> {
     match result {
         Ok(()) => Ok(Ok(())),
         Err(Error::Memory(

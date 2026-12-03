@@ -35,7 +35,7 @@ fn canonical_stack_aliases_are_exclusive_across_runtimes() {
         let worker = scope.spawn(|| {
             first.run_participant(functions[0].address, [0; 6], &[], a, GuestVa(0x20ff8))
         });
-        assert!(coordinator.wait_for_request(LONG).unwrap());
+        assert!(coordinator.wait_for_request(LONG).unwrap().is_request());
         // The first import is parked with its frame retained before the other
         // Runtime attempts the same canonical bytes through a different alias.
         assert_eq!(
