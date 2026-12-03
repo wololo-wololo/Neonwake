@@ -5,8 +5,8 @@
 //! explicit [`Coverage`]); activating one never loads, relocates or
 //! initializes anything, it only counts a guest reference. An *ELF image*
 //! load/start or stop/unload would publish or retire guest code in a running
-//! process; this profile refuses it. Every refusal is terminal and the first
-//! one is retained as first-stop evidence.
+//! process; this profile refuses it. Every refusal is returned, and the first
+//! one is retained as first-stop evidence; the dispatcher ends the run on it.
 use super::catalog::{Catalog, Coverage};
 
 /// Most system-module identifiers one table may declare.
@@ -30,6 +30,13 @@ pub enum Operation {
     ImageLoadStart,
     /// Stop (and unload) an ELF image from the running process.
     ImageStopUnload,
+}
+
+/// A runtime ELF image lifecycle request; always refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Image {
+    LoadStart,
+    StopUnload,
 }
 
 /// Why an operation was refused. None of these is a guest error code.
@@ -208,13 +215,12 @@ impl SystemModules {
     }
 
     /// Runtime ELF image lifecycle is always refused in this profile. O(1).
-    pub fn image(&mut self, operation: Operation) -> Refusal {
-        let reason = match operation {
-            Operation::ImageLoadStart | Operation::ImageStopUnload => Reason::ImageLifecycle,
-            // A system operation routed here is a caller bug; still refuse.
-            Operation::SystemLoad | Operation::SystemUnload => Reason::Unqualified,
+    pub fn image(&mut self, image: Image) -> Refusal {
+        let operation = match image {
+            Image::LoadStart => Operation::ImageLoadStart,
+            Image::StopUnload => Operation::ImageStopUnload,
         };
-        self.refuse(operation, reason, 0)
+        self.refuse(operation, Reason::ImageLifecycle, 0)
     }
 
     fn slot(&self, id: u32) -> Option<usize> {
