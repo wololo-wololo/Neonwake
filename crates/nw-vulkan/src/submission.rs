@@ -488,7 +488,12 @@ impl Executor {
                         command,
                         what: "descriptors",
                     })?;
-            let reads = reads.into_inner().unwrap_or_default();
+            // A poisoned list would hide which words were read, and so a
+            // hazard: refuse rather than assume none.
+            let reads = reads.into_inner().map_err(|_| Error::Resources {
+                command,
+                what: "descriptors",
+            })?;
             // Descriptors written by unpublished work of this batch are read
             // again once it has published.
             if !batch.operations.is_empty()
