@@ -287,7 +287,8 @@ impl Gpu {
     ///
     /// The caller must ensure that `physical` was enumerated from the instance
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
-    /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
+    /// `dynamicRendering`, `timelineSemaphore` and `pipelineCreationCacheControl`
+    /// (all part of the base profile), that `family` is one of its
     /// graphics and compute queue families, and that the instance enabled every
     /// extension that the device `extensions` depend on, that it supports every
     /// feature `optional` requests, and that `extensions` holds
@@ -462,18 +463,22 @@ impl Gpu {
     ///
     /// # Safety-usable invariant
     ///
-    /// The cache is live while `self` is borrowed. It was created externally
-    /// synchronized, so it may only be used while this mutable borrow lasts,
-    /// and each creation should be reported with [`Self::created_pipeline`].
+    /// The cache is live until `self` is dropped. It was created externally
+    /// synchronized, so the caller must hold `&mut Gpu` for as long as it uses
+    /// the handle, not only for this call. `check::compute_pipeline` and
+    /// `check::graphics_pipeline`, the only users, take `&mut Gpu` for their
+    /// whole body. Each creation should be reported with
+    /// [`Self::created_pipeline`].
     pub fn pipeline_cache(&mut self) -> vk::PipelineCache {
         self.cache
     }
 
     /// Records one pipeline creation through [`Self::pipeline_cache`].
     pub fn created_pipeline(&mut self, feedback: vk::PipelineCreationFeedback, host: Duration) {
-        let hit = vk::PipelineCreationFeedbackFlags::VALID
-            | vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
+        let valid = vk::PipelineCreationFeedbackFlags::VALID;
+        let hit = valid | vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
         self.pipelines.created += 1;
+        self.pipelines.with_feedback += u32::from(feedback.flags.contains(valid));
         self.pipelines.cache_hits += u32::from(feedback.flags.contains(hit));
         self.pipelines.host += host;
     }
@@ -515,7 +520,12 @@ impl Gpu {
         // externally synchronized, no concurrent use; the field invariant and
         // `&mut self` give both. ash queries the size, then the data.
         let payload = unsafe { self.device.get_pipeline_cache_data(self.cache) }?;
-        pipeline_cache::write_atomically(path, &pipeline_cache::encode(&self.identity, &payload))?;
+        let blob = pipeline_cache::encode(&self.identity, &payload);
+        // A file that every later load would refuse is not worth writing.
+        if blob.len() as u64 > pipeline_cache::MAX_BLOB {
+            return Err(Error::CacheFile(std::io::ErrorKind::FileTooLarge));
+        }
+        pipeline_cache::write_atomically(path, &blob)?;
         Ok(payload.len())
     }
 

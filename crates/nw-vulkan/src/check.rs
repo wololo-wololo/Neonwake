@@ -395,9 +395,10 @@ pub(crate) unsafe fn compute_pipeline(
     // limits. The precondition gives the entry point, workgroup and resources,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
-    // `required` outlives the call. The cache is live and externally
-    // synchronized by `&mut Gpu`, and creation feedback without stage entries
-    // is always valid on Vulkan 1.3.
+    // `required` outlives the call. The cache is live, and it is externally
+    // synchronized because this function holds `gpu: &mut Gpu` across the
+    // call. Creation feedback without stage entries is valid on Vulkan 1.3
+    // (`VUID-VkComputePipelineCreateInfo-pipelineStageCreationFeedbackCount-06566`).
     let pipeline = single(unsafe { gpu.device().create_compute_pipelines(cache, &infos, None) })?;
     gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
@@ -656,7 +657,7 @@ pub(crate) unsafe fn graphics_pipeline(
     // the modules, entry points, interfaces, layout, formats and their limits. The state
     // needs no optional feature, and `Gpu::device` enables dynamic rendering.
     // All borrowed state outlives the call. The cache and feedback are as for
-    // `compute_pipeline`.
+    // `compute_pipeline`: this function holds `gpu: &mut Gpu` across the call.
     let pipeline = single(unsafe { gpu.device().create_graphics_pipelines(cache, &infos, None) })?;
     gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
@@ -1314,7 +1315,7 @@ fn cache_pass(
 /// Measures pipeline creation on the device at `index`, first through a cache
 /// loaded from `path` (normally missing, so cold), which is then saved, then
 /// on a new device through the saved cache (warm). Both passes create the same
-/// six authored pipelines with validation on.
+/// six authored pipelines with validation on, so the times include the layer.
 pub fn measure_pipeline_cache(index: usize, path: &Path) -> Result<CacheMeasurement, Error> {
     let expected = profiles(true)?;
     let mut messages = Vec::new();
@@ -1596,6 +1597,11 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             println!("device {index}: {run:?}");
             assert_eq!(run.messages, Vec::<String>::new(), "validation messages");
+            if run.warm.with_feedback < run.warm.created {
+                // Feedback is optional, so hits can't be checked here.
+                eprintln!("device {index}: hits skipped: no creation feedback");
+                continue;
+            }
             assert_eq!(run.cold_load, Load::Missing);
             assert_eq!(run.cold.created, 6);
             assert_eq!(run.cold.cache_hits, 0, "an empty cache can't hit");
@@ -1617,7 +1623,9 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
     fn stale_blob_is_refused_and_replaced_on_the_device() {
-        use crate::pipeline_cache::{Identity, Rejected, encode};
+        use crate::pipeline_cache::{
+            DEVICE_AT, DRIVER_AT, HEADER, Identity, Rejected, UUID_AT, VENDOR_AT, encode,
+        };
 
         let expected = match profiles(true) {
             Ok(expected) => expected,
@@ -1633,20 +1641,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut messages = Vec::new();
         cache_pass(&expected, index, &path, &mut messages).unwrap();
-        // Our header stores vendor, device and driver at bytes 12, 16 and 20,
-        // the cache UUID at 24 and the payload from 56.
         let blob = std::fs::read(&path).unwrap();
         let word = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
         let stale = Identity {
-            vendor: word(12),
-            device: word(16),
-            driver: word(20) ^ 1,
-            uuid: blob[24..40].try_into().unwrap(),
+            vendor: word(VENDOR_AT),
+            device: word(DEVICE_AT),
+            driver: word(DRIVER_AT) ^ 1,
+            uuid: blob[UUID_AT..UUID_AT + vk::UUID_SIZE].try_into().unwrap(),
         };
-        std::fs::write(&path, encode(&stale, &blob[56..])).unwrap();
+        std::fs::write(&path, encode(&stale, &blob[HEADER..])).unwrap();
 
         let (load, stats, _) = cache_pass(&expected, index, &path, &mut messages).unwrap();
         assert_eq!(load, Load::Refused(Rejected::DriverVersion));
+        if stats.with_feedback < stats.created {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return eprintln!("hits skipped: no creation feedback");
+        }
         assert_eq!(
             stats.cache_hits, 0,
             "the refused blob never reached the driver"

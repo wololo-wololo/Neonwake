@@ -407,6 +407,10 @@ impl Context {
             ("synchronization2", features13.synchronization2 == vk::TRUE),
             ("dynamicRendering", features13.dynamic_rendering == vk::TRUE),
             (
+                "pipelineCreationCacheControl",
+                features13.pipeline_creation_cache_control == vk::TRUE,
+            ),
+            (
                 "timelineSemaphore",
                 features12.timeline_semaphore == vk::TRUE,
             ),

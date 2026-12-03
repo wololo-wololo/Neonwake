@@ -26,7 +26,13 @@ const MAGIC: [u8; 8] = *b"NWPCACHE";
 pub const FORMAT_VERSION: u32 = 1;
 /// Magic, format version, vendor, device, driver, `pipelineCacheUUID`,
 /// payload length and checksum, all little-endian.
-const HEADER: usize = 8 + 4 + 4 + 4 + 4 + vk::UUID_SIZE + 8 + 8;
+pub(crate) const HEADER: usize = 8 + 4 + 4 + 4 + 4 + vk::UUID_SIZE + 8 + 8;
+/// Offsets of the stored vendor, device, driver and `pipelineCacheUUID`.
+pub(crate) const VENDOR_AT: usize = 12;
+pub(crate) const DEVICE_AT: usize = 16;
+pub(crate) const DRIVER_AT: usize = 20;
+pub(crate) const UUID_AT: usize = 24;
+const LENGTH_AT: usize = UUID_AT + vk::UUID_SIZE;
 /// Where the checksum is stored. It covers every byte before it and the
 /// payload after it.
 const CHECKSUM_AT: usize = HEADER - 8;
@@ -144,7 +150,7 @@ pub(crate) fn decode<'a>(identity: &Identity, blob: &'a [u8]) -> Result<&'a [u8]
         return Err(Rejected::FormatVersion);
     }
     let payload = &blob[HEADER..];
-    let length = u64_at(blob, 40);
+    let length = u64_at(blob, LENGTH_AT);
     match (payload.len() as u64).cmp(&length) {
         std::cmp::Ordering::Less => return Err(Rejected::Truncated),
         std::cmp::Ordering::Greater => return Err(Rejected::Length),
@@ -153,16 +159,16 @@ pub(crate) fn decode<'a>(identity: &Identity, blob: &'a [u8]) -> Result<&'a [u8]
     if checksum([&blob[..CHECKSUM_AT], payload]) != u64_at(blob, CHECKSUM_AT) {
         return Err(Rejected::Checksum);
     }
-    if u32_at(blob, 12) != identity.vendor {
+    if u32_at(blob, VENDOR_AT) != identity.vendor {
         return Err(Rejected::VendorId);
     }
-    if u32_at(blob, 16) != identity.device {
+    if u32_at(blob, DEVICE_AT) != identity.device {
         return Err(Rejected::DeviceId);
     }
-    if u32_at(blob, 20) != identity.driver {
+    if u32_at(blob, DRIVER_AT) != identity.driver {
         return Err(Rejected::DriverVersion);
     }
-    if blob[24..24 + vk::UUID_SIZE] != identity.uuid {
+    if blob[UUID_AT..LENGTH_AT] != identity.uuid {
         return Err(Rejected::PipelineCacheUuid);
     }
     check_vulkan_header(identity, payload)?;
@@ -175,18 +181,16 @@ pub(crate) fn decode<'a>(identity: &Identity, blob: &'a [u8]) -> Result<&'a [u8]
 /// also the `VkPipelineCacheHeaderVersionOne` reference page). Its fields are
 /// `headerSize`, `headerVersion`, `vendorID` and `deviceID` (each a 32-bit
 /// unsigned integer, written least significant byte first), then
-/// `pipelineCacheUUID`. Later header versions may be longer, so `headerSize`
-/// may exceed 32 but never the data.
+/// `pipelineCacheUUID`. `VUID-VkPipelineCacheHeaderVersionOne-headerSize-04967`
+/// requires `headerSize` to be exactly 32 for this version; a different layout
+/// would come with a different `headerVersion`, which is refused.
 fn check_vulkan_header(identity: &Identity, payload: &[u8]) -> Result<(), Rejected> {
     if payload.len() < VULKAN_HEADER {
         return Err(Rejected::VulkanHeader);
     }
     let size = u32_at(payload, 0) as usize;
     let version = u32_at(payload, 4);
-    if size < VULKAN_HEADER
-        || size > payload.len()
-        || version != vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
-    {
+    if size != VULKAN_HEADER || version != vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32 {
         return Err(Rejected::VulkanHeader);
     }
     if u32_at(payload, 8) != identity.vendor
@@ -240,26 +244,40 @@ fn read_capped(
 /// it unique between processes.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
+fn temporary_path(path: &Path) -> Result<PathBuf, Error> {
+    let mut name = path
+        .file_name()
+        .ok_or(Error::CacheFile(io::ErrorKind::InvalidInput))?
+        .to_os_string();
     let id = TEMPORARY.fetch_add(1, Ordering::Relaxed);
     name.push(format!(".{}.{id}.tmp", std::process::id()));
-    path.with_file_name(name)
+    Ok(path.with_file_name(name))
 }
 
 /// Replaces `path` with `bytes` atomically: the bytes are written and flushed
 /// to a new file in the same directory, which is then renamed over `path`. A
 /// reader sees the old file or the new one, never a mix, and a failed save
-/// leaves the old file and no temporary file. O(n).
+/// leaves the old file and no temporary file. A process killed between the
+/// write and the rename can leave a `<name>.<pid>.<n>.tmp` file behind. O(n).
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let temporary = temporary_path(path);
+    let temporary = temporary_path(path)?;
     let result = (|| {
         let mut file = fs::File::create_new(&temporary).map_err(io_error)?;
         file.write_all(bytes).map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         drop(file);
-        crate::gpu::injected(crate::gpu::Call::CacheRename)?;
-        fs::rename(&temporary, path).map_err(io_error)
+        crate::gpu::injected(crate::gpu::Call::CacheRename)
+            .map_err(|_| Error::CacheFile(io::ErrorKind::Other))?;
+        fs::rename(&temporary, path).map_err(io_error)?;
+        // On Unix the rename is only durable once its directory is synced.
+        // Windows has no portable equivalent; see the limits in the docs.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         // Best effort: the error being returned is the one that matters.
@@ -272,10 +290,15 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PipelineStats {
     pub created: u32,
+    /// Pipelines whose creation feedback was reported at all
+    /// (`VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT`). The spec leaves feedback
+    /// optional, so hits mean nothing without it.
+    pub with_feedback: u32,
     /// Pipelines whose creation feedback reported a hit in our cache
     /// (`VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT`).
     pub cache_hits: u32,
-    /// Host time spent in `vkCreate*Pipelines`.
+    /// Host time spent in `vkCreate*Pipelines`, including any layers enabled
+    /// on the instance (validation, for [`crate::measure_pipeline_cache`]).
     pub host: Duration,
 }
 
@@ -324,6 +347,8 @@ mod tests {
             std::process::id(),
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
+        // A failed run with a reused process id may have left one behind.
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -335,8 +360,11 @@ mod tests {
         assert_eq!(vk::PipelineCacheHeaderVersion::ONE.as_raw(), 1);
         let blob = encode(&identity(), &driver_blob(&identity()));
         assert_eq!(&blob[..8], b"NWPCACHE");
-        assert_eq!(u32_at(&blob, 12), 0x1234);
-        assert_eq!(u32_at(&blob, 20), 0x9abc);
+        assert_eq!(u32_at(&blob, VENDOR_AT), 0x1234);
+        assert_eq!(u32_at(&blob, DEVICE_AT), 0x5678);
+        assert_eq!(u32_at(&blob, DRIVER_AT), 0x9abc);
+        assert_eq!(blob[UUID_AT..LENGTH_AT], [7; vk::UUID_SIZE]);
+        assert_eq!(u64_at(&blob, LENGTH_AT), blob.len() as u64 - HEADER as u64);
     }
 
     #[test]
@@ -389,7 +417,7 @@ mod tests {
         // Any flipped bit in the identity, length-consistent payload or the
         // checksum itself is corruption, not a device mismatch.
         for at in (12..CHECKSUM_AT).chain(CHECKSUM_AT..blob.len()) {
-            if (40..48).contains(&at) {
+            if (LENGTH_AT..CHECKSUM_AT).contains(&at) {
                 continue; // The length field is covered above.
             }
             let mut flipped = blob.clone();
@@ -417,10 +445,11 @@ mod tests {
         let mut version = good.clone();
         version[4] = 2;
         assert_eq!(check(&version), Err(Rejected::VulkanHeader));
-        // A longer header from a later version is fine while it fits.
+        // Version one's header is exactly 32 bytes, even when more data fits.
         let mut longer = good.clone();
         longer[..4].copy_from_slice(&(good.len() as u32).to_le_bytes());
-        assert_eq!(check(&longer), Ok(longer.clone()));
+        assert_eq!(check(&longer), Err(Rejected::VulkanHeader));
+        assert_eq!(check(&good), Ok(good.clone()));
 
         for at in [8, 12, 16, 31] {
             let mut other = good.clone();
@@ -474,7 +503,7 @@ mod tests {
         )));
         let result = write_atomically(&path, &new);
         assert_eq!(FAULT.get(), None, "the rename was never reached");
-        assert_eq!(result, Err(Error::Vulkan(vk::Result::ERROR_UNKNOWN)));
+        assert_eq!(result, Err(Error::CacheFile(io::ErrorKind::Other)));
         assert_eq!(fs::read(&path).unwrap(), old);
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -482,6 +511,14 @@ mod tests {
             .collect();
         assert_eq!(names, ["cache.bin"]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_is_refused() {
+        assert_eq!(
+            write_atomically(Path::new(".."), b"x"),
+            Err(Error::CacheFile(io::ErrorKind::InvalidInput))
+        );
     }
 
     /// Writers and readers race on one file. Every read must see a whole blob
@@ -509,33 +546,41 @@ mod tests {
             })
             .collect();
         write_atomically(&path, &blobs[0]).unwrap();
+        let saved = AtomicU64::new(0);
+        let decoded = AtomicU64::new(0);
         std::thread::scope(|scope| {
             for blob in &blobs {
-                let path = &path;
+                let (path, saved) = (&path, &saved);
                 scope.spawn(move || {
                     for _ in 0..8 {
                         // Windows may refuse a rename while another one is in
                         // progress. That is an error, never a torn file.
-                        let _ = write_atomically(path, blob);
+                        if write_atomically(path, blob).is_ok() {
+                            saved.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 });
             }
             for _ in 0..2 {
                 scope.spawn(|| {
                     for _ in 0..16 {
-                        let bytes = match fs::read(&path) {
-                            Ok(bytes) => bytes,
-                            Err(_) => continue,
+                        let Ok(bytes) = fs::read(&path) else {
+                            continue;
                         };
                         assert!(
                             identities.iter().any(|i| decode(i, &bytes).is_ok()),
                             "torn read of {} bytes",
                             bytes.len()
                         );
+                        decoded.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
         });
+        assert!(saved.into_inner() > 0, "no save succeeded");
+        assert!(decoded.into_inner() > 0, "no read decoded");
+        let last = fs::read(&path).unwrap();
+        assert!(identities.iter().any(|i| decode(i, &last).is_ok()));
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
