@@ -182,7 +182,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    const fn bytes(self) -> u64 {
+    pub(crate) const fn bytes(self) -> u64 {
         match self {
             Self::U8 => 1,
             Self::U16 => 2,

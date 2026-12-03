@@ -39,7 +39,7 @@ fn baseline() -> NggRegisters {
     r
 }
 
-fn expected() -> NggStage {
+pub(super) fn expected() -> NggStage {
     NggStage {
         module: NggModule {
             wave: WaveSize::Wave64,

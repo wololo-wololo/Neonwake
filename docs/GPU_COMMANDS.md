@@ -363,6 +363,112 @@ Tests:
   - that the key excludes the former's fields and distinguishes every module
     field.
 
+## NGG subgroup formation
+
+`nw_gpu::ngg::subgroup` is the host side of the geometry engine for #88's
+mesh path (`docs/NGG_CONTRACT.md` §1, §2, §6, §7, §9.2 and §9.11).
+`Former::new` copies the formation fields out of an `NggStage`.
+`subgroups(&former, draw, max_threads)` then returns an iterator over the
+subgroups of one instance. For each input primitive, in order, it assigns
+ES vertex slots and packs the primitive into a subgroup. Each `Subgroup`
+holds its vertex ids, its primitives as slot triples and its first
+primitive id. It derives `gs_tg_info` (s2), the `merged_wave_info` (s3) of
+each wave, the `exp prim` value, and the v0-v8 launch VGPRs of each thread
+for a given instance id (`launch_vgprs(thread, instance)`).
+
+The draw is an index slice (8, 16 or 32 bits, little-endian, at least
+`count` indices) or an auto draw, plus an instance count. An instance count
+of 0 forms nothing; what the guest hardware does with `NUM_INSTANCES = 0`
+is unverified. The restart value is not decoded yet, so the caller passes
+it. It is compared with each raw index zero-extended to 32 bits, so for 8-
+and 16-bit indices the caller passes it masked to the index width
+(`VGT_MULTI_PRIM_IB_RESET_INDX & 0xFF` or `& 0xFFFF`).
+
+Supported inputs are point, line and triangle lists, line and triangle
+strips, and triangle fans. All other types are rejected by name
+(`SubgroupError::Input`). `Former::new` also rejects, by field name:
+wave32 and fast launch (also policy in `check_mesh`, but the former cannot
+form them), `PRIM_AMP_FACTOR` ≠ 1, `INDEX_BUF_EDGE_FLAG_ENA` (contract
+§2.1 marks the v3 edge-flag encoding as an inference), and
+`DISABLE_RESET_ON_EOI` when the program receives primitive ids
+(`PRIMITIVEID_EN` and `GS_VGPR_COMP_CNT` ≥ 2). EOI is read as end of
+instance [inference: it matches `BREAK_WAVE_AT_EOI` and Vulkan's
+per-instance `PrimitiveId` reset]. Contract §7's wording ("across draws")
+is being corrected. Ids would then continue across instances, while
+subgroups are formed per instance. Rejecting is safe under either reading.
+`subgroups`
+rejects an output type that isn't the input's class, an index slice that is
+too short, and limits that cannot hold one primitive. `GS_EN` without fast
+launch is rejected by the decoder.
+
+Decisions:
+
+- **Limits.** A subgroup holds V ≤ min(`ES_VERTS_PER_SUBGRP`,
+  `VERT_GRP_SIZE`, `MAX_VERTS_PER_SUBGROUP`, T_max) vertices and P ≤
+  min(`GS_PRIMS_PER_SUBGRP`, `PRIM_GRP_SIZE`, T_max) primitives, with T_max
+  capped at 256. Because: threads are max(V, P) for an NGG VS (contract §6),
+  so T ≤ T_max holds by construction. Packing is greedy. The primitive that
+  doesn't fit starts the next subgroup; none is dropped
+  (`vertex_limit_breaks_before_the_primitive_that_does_not_fit`,
+  `random_draws_match_the_reference`).
+- **Vertex order.** With the first vertex provoking, primitives use
+  Vulkan's vertex order: triangle i of a strip is (i, i+1+i%2, i+2−i%2) and
+  of a fan (i+1, i+2, 0). With the last vertex provoking, that triple is
+  rotated cyclically so the provoking vertex v_{i+2} is last: (i+i%2,
+  i+1−i%2, i+2) and (0, i+1, i+2). Lines and lists keep their order.
+  Because: radv relies on the hardware for provoking-vertex correctness, so
+  the GE must present the provoking vertex where `PROVOKING_VTX_LAST` reads
+  it, and a cyclic rotation keeps the winding [inference]. The mesh
+  lowering's rotation (contract §9.10) then works on this order. The test
+  oracle builds Vulkan's triple and rotates it
+  (`provoking_last_puts_the_provoking_vertex_last`,
+  `random_draws_match_the_reference`).
+- **Restart** ends assembly for every type. An incomplete list primitive is
+  dropped. Primitive ids keep counting across restarts and start again at 0
+  for each instance, as Vulkan's `PrimitiveId` does
+  (`restart_ends_the_run_and_keeps_counting_ids`).
+- **Instances are a dispatch dimension.** Subgroups are formed once, for
+  one instance, and each is dispatched once per instance. Only the ES
+  instance id (v8) depends on the instance. Because: every instance reads
+  the same indices, starts with an empty reuse table and restarts its
+  primitive ids, and no primitive spans two instances, so every instance
+  forms the same subgroups. The cost no longer depends on the instance
+  count (`instances_are_a_dispatch_dimension`: a quad drawn u32::MAX times
+  forms one subgroup). No subgroup holds two instances, which is valid
+  with or without `BREAK_WAVE_AT_EOI`. Limit: a tiny instanced mesh uses
+  few lanes per subgroup (a quad uses 4 of 64). Packing several instances
+  per subgroup waits for performance data from the lowering.
+- **Unloaded and unknown VGPRs are 0.** This covers registers above
+  `GS_VGPR_COMP_CNT` or `ES_VGPR_COMP_CNT`, the user VGPRs v6-v7, v3 (no GS
+  instancing; edge flags only matter in polygon mode, which the mesh path
+  rejects), v4 (adjacency only) and the `exp prim` edge and null bits.
+  v2 holds the primitive id only when `PRIMITIVEID_EN` is set and
+  `GS_VGPR_COMP_CNT` ≥ 2 (contract §2.1, §9.2;
+  `primitive_id_needs_primitiveid_en`).
+- **Provoking reuse.** With `NGG_DISABLE_PROVOK_REUSE`, each primitive's
+  provoking vertex gets a new slot that never enters the reuse table
+  (`unique_provoking_gives_each_provoking_vertex_its_own_slot`).
+- **Vertex reuse.** With `VERTEX_REUSE_OFF`, every primitive corner gets its
+  own slot, so V = P × corners
+  (`vertex_reuse_off_gives_every_corner_its_own_slot`). Otherwise slots are
+  shared within a subgroup. `VERTEX_REUSE_DEPTH` is not applied: it tunes
+  the hardware's reuse window, and any slot assignment within the limits is
+  valid (contract §7).
+
+- **Broken invariants fail, not hang.** A reuse-table probe stops after
+  512 entries (`unreachable!`: at most 256 are live), and a subgroup that
+  would be yielded empty fails a debug assertion.
+
+Costs: `Former::new` and `subgroups` are O(1). Iterating a draw is O(n)
+expected time for n indices, whatever the instance count; each launch
+value is O(1). Memory is O(1) besides the
+subgroup being built, which holds at most 256 vertices and 256 primitives.
+Vertex reuse is a 512-entry linear-probe table with at most 256 live
+entries. A generation stamp clears it in O(1) per subgroup. A lookup is O(1)
+expected and at most 256 probes, so adversarial indices still cost O(n).
+The ignored `formation_throughput` test (release) measured 14-15 ns per
+primitive on a triangle-list grid at 10K, 100K and 1M indices.
+
 ## Not done yet
 
 - Connecting decoded commands to synthetic replay, then to the runtime's
