@@ -18,9 +18,10 @@ use std::{
     collections::BTreeMap,
     marker::PhantomData,
     sync::{
-        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, LockResult, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 
@@ -278,6 +279,12 @@ struct State<P> {
     cancelled: bool,
     /// Set by [`Notifier::notify`]; taken by `wait_for_request`.
     notified: bool,
+    /// Threads asleep in [`Inner::wait`], registered under the lock: at
+    /// most one per slot queue (its participant is not `Sync`).
+    sleeping: [Option<Thread>; MAX_PARTICIPANTS],
+    /// Normally the one driver thread; `Coordinator` is `Sync`, so any
+    /// number. Starts with room for one, so a single driver never allocates.
+    sleeping_driver: Vec<Thread>,
 }
 impl<P> State<P> {
     /// Terminal and cancellation checks shared by every operation.
@@ -290,26 +297,96 @@ impl<P> State<P> {
     }
 }
 
+/// A wait queue of the session: the driver's (`quiesce`,
+/// `wait_for_request`) or one participant slot's (readmission).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Queue {
+    Driver,
+    Slot(usize),
+}
+
+/// The generation of one queue: bumped under the session lock by every
+/// wake of that queue. Waiters spin on it, then park until it moves.
+/// Aligned to a cache line, so a waiter spinning on its own generation is
+/// not disturbed by a wake of its neighbour.
+#[repr(align(64))]
+struct Generation {
+    value: AtomicU64,
+    /// Returns from [`Inner::wait`] on this queue, for wake-count tests.
+    #[cfg(test)]
+    woken: AtomicU64,
+}
+impl Generation {
+    fn new() -> Self {
+        Self {
+            value: AtomicU64::new(0),
+            #[cfg(test)]
+            woken: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Inner<P> {
     id: u64,
     /// Set while a stop is requested; read without the lock by safepoint polls.
     stop: AtomicBool,
     state: Mutex<State<P>>,
-    changed: Condvar,
-    /// Bumped (under the lock) by every [`Inner::notify`]: waiters spin on
-    /// it briefly before sleeping on `changed`.
-    generation: AtomicU64,
+    driver: Generation,
+    slots: [Generation; MAX_PARTICIPANTS],
 }
-/// Polls of `generation` a waiter makes before it sleeps on the condition
-/// variable. Bounded, so a wait costs at most a few microseconds of CPU
-/// before parking (see docs/EXECUTION_COORDINATOR.md).
+/// Polls of a queue's generation a waiter makes before it parks. Bounded,
+/// so a wait costs at most a few microseconds of CPU before sleeping (see
+/// docs/EXECUTION_COORDINATOR.md).
 const SPIN: u32 = 256;
+/// Wake protocol (docs/EXECUTION_COORDINATOR.md, "Targeted wakeups"). A
+/// waiter checks its condition and reads its queue's generation under the
+/// session lock, then waits for the generation to move ([`Inner::wait`]);
+/// before it sleeps it registers its thread under the lock, with the
+/// generation still unmoved. A waker publishes every state change a waiter
+/// checks under the session lock and then, still under it, bumps the
+/// generation of exactly the queues whose waiters check that change and
+/// takes their registered threads; it unparks them under the lock or after
+/// it. An unpark that precedes the waiter's `park` is kept as the thread's
+/// park token, so no wakeup is lost.
+///
+/// | Change | Checked by | Queue woken |
+/// | --- | --- | --- |
+/// | park (slot Parked, `running` - 1, stop set) | `quiesce`, `wait_for_request` | driver |
+/// | participant exit or loss (`running`, `lost`) | `quiesce` | driver |
+/// | `quiesce` sets stop | `wait_for_request` | driver |
+/// | [`Notifier`] sets `notified` | `wait_for_request` | driver |
+/// | `resume` readmits a slot | that participant | that slot |
+/// | failure, close, cancellation, poison (`live()` fails) | everyone | all |
+///
+/// Changes nobody waits on wake nobody: `resume` blocking a parked
+/// participant, admitting a reserved one or clearing stop; `complete`;
+/// `respond` and `block` (sealed-epoch bookkeeping).
 impl<P> Inner<P> {
-    /// Wakes every waiter. Called with the lock held, so a waiter that
-    /// re-locks and still sees its generation cannot have missed it.
-    fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        self.changed.notify_all();
+    fn generation(&self, queue: Queue) -> &Generation {
+        match queue {
+            Queue::Driver => &self.driver,
+            Queue::Slot(slot) => &self.slots[slot],
+        }
+    }
+    /// Bumps `queue`'s generation and unparks its sleepers. Call it with
+    /// the lock held, after publishing the change its waiters check.
+    fn wake(&self, state: &mut State<P>, queue: Queue) {
+        self.generation(queue).value.fetch_add(1, Ordering::Release);
+        match queue {
+            Queue::Driver => state.sleeping_driver.drain(..).for_each(|t| t.unpark()),
+            Queue::Slot(slot) => {
+                if let Some(thread) = state.sleeping[slot].take() {
+                    thread.unpark();
+                }
+            }
+        }
+    }
+    /// Terminal changes: every waiter must re-check `live()`. O(P).
+    fn wake_all(&self, state: &mut State<P>) {
+        self.wake(state, Queue::Driver);
+        for slot in 0..MAX_PARTICIPANTS {
+            self.wake(state, Queue::Slot(slot));
+        }
     }
     /// A panic under the lock (a port bug) poisons it. The next locker ends
     /// the session and wakes every waiter, so no parked participant hangs.
@@ -317,43 +394,70 @@ impl<P> Inner<P> {
         let state = self.state.lock();
         self.recover(state)
     }
-    /// Waits for a change until `deadline`, or without one if it is `None`.
-    /// Like a condition-variable wait it may return early; every caller
-    /// re-checks the state under the returned guard. It first releases the
-    /// lock and spins up to `SPIN` polls of `generation`, then re-locks:
-    /// if the generation moved (a notify ran, under the lock) it returns at
-    /// once, otherwise it sleeps on `changed`. No wakeup is lost: a notify
-    /// after the re-lock needs the lock, which the condition variable wait
-    /// releases atomically.
+    /// Waits on `queue` for a wake until `deadline`, or without one if it
+    /// is `None`. It may return early (at the deadline); every caller
+    /// re-checks the state under the returned guard. The caller holds the
+    /// lock from its check to this call, so the generation read here
+    /// predates any change the check missed. It releases the lock and spins
+    /// up to `SPIN` polls of the generation, then re-locks: if the
+    /// generation moved it returns; otherwise it registers its thread under
+    /// that lock (so the next wake, which needs the lock, unparks it), and
+    /// parks until the generation moves. An unpark that comes before the
+    /// `park` is kept as the thread's token; a stray one only makes it look
+    /// again.
     fn wait<'a>(
         &'a self,
-        state: MutexGuard<'a, State<P>>,
+        mut state: MutexGuard<'a, State<P>>,
+        queue: Queue,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, State<P>> {
-        let seen = self.generation.load(Ordering::Acquire);
+        let generation = self.generation(queue);
+        let seen = generation.value.load(Ordering::Acquire);
+        let moved = || generation.value.load(Ordering::Acquire) != seen;
         drop(state);
         for _ in 0..SPIN {
-            if self.generation.load(Ordering::Acquire) != seen {
+            if moved() {
                 break;
             }
             std::hint::spin_loop();
         }
-        let state = self.lock();
-        if self.generation.load(Ordering::Acquire) != seen {
+        state = self.lock();
+        if moved() {
+            #[cfg(test)]
+            generation.woken.fetch_add(1, Ordering::Relaxed);
             return state;
         }
-        match deadline {
-            None => self.recover(self.changed.wait(state)),
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                self.recover(
-                    self.changed
-                        .wait_timeout(state, left)
-                        .map(|r| r.0)
-                        .map_err(|poison| PoisonError::new(poison.into_inner().0)),
-                )
+        // Still unchanged under the lock: register to be unparked by the
+        // next wake, which needs this lock.
+        let me = thread::current();
+        match queue {
+            Queue::Driver => state.sleeping_driver.push(me),
+            Queue::Slot(slot) => state.sleeping[slot] = Some(me),
+        }
+        drop(state);
+        while !moved() {
+            match deadline {
+                None => thread::park(),
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => thread::park_timeout(left),
+                    _ => break,
+                },
             }
         }
+        let mut state = self.lock();
+        // Unregister if no wake took the registration (the deadline passed).
+        match queue {
+            Queue::Driver => {
+                let me = thread::current().id();
+                if let Some(at) = state.sleeping_driver.iter().position(|t| t.id() == me) {
+                    state.sleeping_driver.swap_remove(at);
+                }
+            }
+            Queue::Slot(slot) => state.sleeping[slot] = None,
+        }
+        #[cfg(test)]
+        generation.woken.fetch_add(1, Ordering::Relaxed);
+        state
     }
     fn recover<'a>(&self, state: LockResult<MutexGuard<'a, State<P>>>) -> MutexGuard<'a, State<P>> {
         state.unwrap_or_else(|poison| {
@@ -367,7 +471,7 @@ impl<P> Inner<P> {
             state.phase = Phase::Failed(error);
         }
         self.stop.store(true, Ordering::Release);
-        self.notify();
+        self.wake_all(state);
         error
     }
     fn check(&self, state: &State<P>, coordinator: u64, epoch: u64) -> Result<(), Error> {
@@ -389,7 +493,7 @@ impl<P: Send> Notify for Inner<P> {
     fn notify(&self) {
         let mut state = self.lock();
         state.notified = true;
-        self.changed.notify_all();
+        self.wake(&mut state, Queue::Driver);
     }
 }
 
@@ -498,9 +602,11 @@ impl<P: MemoryPort> Coordinator<P> {
                     lost: false,
                     cancelled: false,
                     notified: false,
+                    sleeping: std::array::from_fn(|_| None),
+                    sleeping_driver: Vec::with_capacity(1),
                 }),
-                changed: Condvar::new(),
-                generation: AtomicU64::new(0),
+                driver: Generation::new(),
+                slots: std::array::from_fn(|_| Generation::new()),
             }),
         })
     }
@@ -595,7 +701,7 @@ impl<P: MemoryPort> Coordinator<P> {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(Wakeup::Timeout);
             }
-            state = self.inner.wait(state, deadline);
+            state = self.inner.wait(state, Queue::Driver, deadline);
         }
     }
     /// A handle other host threads use to wake `wait_for_request`.
@@ -641,12 +747,14 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Quiescing;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        // Running participants see `stop` at their next poll; no one waits
+        // on it except a concurrent `wait_for_request`.
+        self.inner.wake(&mut state, Queue::Driver);
         while state.running > 0 && !state.lost {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(self.inner.fail(&mut state, Error::QuiescenceTimeout));
             }
-            state = self.inner.wait(state, deadline);
+            state = self.inner.wait(state, Queue::Driver, deadline);
             if matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
                 return Err(Error::Closed);
             }
@@ -883,11 +991,15 @@ impl<P: MemoryPort> Coordinator<P> {
             answers[id.0] = *answer;
         }
         let mut readmitted = 0;
-        for (slot, answer) in state.slots.iter_mut().zip(answers) {
+        // Slots whose waiting participant this resume readmits: only they
+        // are woken, after every change below is published (lock held).
+        let mut woken = 0u64;
+        for (index, (slot, answer)) in state.slots.iter_mut().zip(answers).enumerate() {
             *slot = match (*slot, answer) {
                 (Slot::Parked { .. }, Some(Answer::Block)) => Slot::Blocked { reply: None },
                 (Slot::Parked { .. }, answer) => {
                     readmitted += 1;
+                    woken |= 1 << index;
                     let reply = match answer {
                         Some(Answer::Reply(reply)) => Some(reply),
                         _ => None,
@@ -901,8 +1013,10 @@ impl<P: MemoryPort> Coordinator<P> {
                     _,
                 ) => {
                     readmitted += 1;
+                    woken |= 1 << index;
                     Slot::Readmitted { reply: Some(reply) }
                 }
+                // Not waiting: its host thread starts it after this resume.
                 (Slot::Reserved, _) => {
                     readmitted += 1;
                     Slot::Running
@@ -914,7 +1028,19 @@ impl<P: MemoryPort> Coordinator<P> {
         state.epoch = epoch;
         state.phase = Phase::Cpu;
         self.inner.stop.store(false, Ordering::Release);
-        self.inner.notify();
+        // `Inner::wake` for each readmitted slot, except that the unparks
+        // run after unlocking, so a woken participant does not contend for
+        // the lock this resume still holds.
+        let mut sleepers: [Option<Thread>; MAX_PARTICIPANTS] = std::array::from_fn(|_| None);
+        for slot in (0..MAX_PARTICIPANTS).filter(|slot| woken >> slot & 1 == 1) {
+            self.inner.slots[slot].value.fetch_add(1, Ordering::Release);
+            sleepers[slot] = state.sleeping[slot].take();
+        }
+        drop(state);
+        sleepers
+            .into_iter()
+            .flatten()
+            .for_each(|thread| thread.unpark());
         Ok(())
     }
 
@@ -934,7 +1060,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Closed;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        self.inner.wake_all(&mut state);
         Ok(())
     }
 
@@ -959,7 +1085,7 @@ impl<P: MemoryPort> Coordinator<P> {
         let mut state = self.inner.lock();
         state.cancelled = true;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        self.inner.wake_all(&mut state);
     }
 }
 
@@ -1105,7 +1231,7 @@ impl<P: MemoryPort> Participant<P> {
         state.slots[self.slot] = Slot::Parked { request };
         state.running -= 1;
         inner.stop.store(true, Ordering::Release);
-        inner.notify();
+        inner.wake(&mut state, Queue::Driver);
         loop {
             // A session that failed after readmission reports the failure,
             // not the reply. A blocked participant keeps waiting here.
@@ -1114,7 +1240,7 @@ impl<P: MemoryPort> Participant<P> {
                 state.slots[self.slot] = Slot::Running;
                 return Ok(reply);
             }
-            state = inner.wait(state, None);
+            state = inner.wait(state, Queue::Slot(self.slot), None);
         }
     }
 
@@ -1171,7 +1297,7 @@ impl<P: MemoryPort> Participant<P> {
             state.lost = true;
         }
         state.slots[self.slot] = to;
-        self.inner.notify();
+        self.inner.wake(&mut state, Queue::Driver);
     }
 }
 impl<P: MemoryPort> Drop for Participant<P> {
@@ -1979,5 +2105,213 @@ mod tests {
         coordinator.close(sealed).map_err(|e| e.1).unwrap();
         participant.exit();
         assert_eq!(coordinator.inner.lock().running, 0);
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// Wakes sent to and wait returns on each slot queue, then the driver's.
+    fn wakes(c: &Coordinator<ModelPort>) -> Vec<(u64, u64)> {
+        let inner = &c.inner;
+        inner
+            .slots
+            .iter()
+            .chain([&inner.driver])
+            .map(|w| {
+                (
+                    w.value.load(Ordering::Acquire),
+                    w.woken.load(Ordering::Acquire),
+                )
+            })
+            .collect()
+    }
+    fn call(import: u32) -> Request {
+        Request {
+            import: ImportId(import),
+            args: [import as u64; 6],
+            rsp: GuestVa(0x1800),
+        }
+    }
+    fn sealed_now(c: &Coordinator<ModelPort>) -> Sealed {
+        let quiesced = c.quiesce(LONG).unwrap();
+        c.seal(quiesced).map_err(|e| e.1).unwrap()
+    }
+
+    /// Slot 0 makes ROUNDS + 1 import calls while 63 participants stay
+    /// blocked: each resume wakes slot 0 alone, never a blocked waiter; a
+    /// notification wakes only the driver; a completion wakes only its own
+    /// participant; cancellation wakes everyone.
+    #[test]
+    fn a_resume_wakes_only_the_participants_it_readmits() {
+        const ROUNDS: u64 = 50;
+        let coordinator = std::sync::Arc::new(
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+        );
+        let (exit, gate) = std::sync::mpsc::channel::<()>();
+        // Admitted before any of them calls: a posted call closes admission.
+        let mut caller = coordinator.enter().unwrap();
+        let admitted: Vec<_> = (1..MAX_PARTICIPANTS)
+            .map(|_| coordinator.enter().unwrap())
+            .collect();
+        let looping = std::thread::spawn(move || {
+            for round in 0..=ROUNDS {
+                let reply = caller.call(call(0)).unwrap();
+                assert_eq!(reply, Reply::Return { rax: round, rdx: 0 });
+            }
+            gate.recv().unwrap();
+            caller.exit();
+        });
+        let waiters: Vec<_> = admitted
+            .into_iter()
+            .map(|mut participant| {
+                std::thread::spawn(move || {
+                    let result = participant.call(call(1));
+                    participant.exit();
+                    result
+                })
+            })
+            .collect();
+        // Every participant has parked with its request.
+        let mut sealed = sealed_now(&coordinator);
+        assert_eq!(sealed.requests().count(), MAX_PARTICIPANTS);
+        let mut tokens = Vec::new();
+        for (id, request) in sealed.requests().collect::<Vec<_>>() {
+            if request.import == ImportId(0) {
+                let reply = Reply::Return { rax: 0, rdx: 0 };
+                coordinator.respond(&mut sealed, id, reply).unwrap();
+            } else {
+                tokens.push(coordinator.block(&mut sealed, id).unwrap());
+            }
+        }
+        let before = wakes(&coordinator);
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        for round in 1..=ROUNDS {
+            let mut sealed = sealed_now(&coordinator);
+            let (id, _) = sealed.requests().next().unwrap();
+            assert_eq!(id.index(), 0);
+            let reply = Reply::Return { rax: round, rdx: 0 };
+            coordinator.respond(&mut sealed, id, reply).unwrap();
+            coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        }
+        let after = wakes(&coordinator);
+        // One wake per resume for slot 0; per round the driver got the
+        // quiesce's and slot 0's park wakes.
+        assert_eq!(after[0].0 - before[0].0, ROUNDS + 1);
+        assert_eq!(after[64].0 - before[64].0, 2 * ROUNDS);
+        // Blocked waiters were never woken, nor did their waits return.
+        for (slot, wakes) in after.iter().enumerate().take(MAX_PARTICIPANTS).skip(1) {
+            assert_eq!(*wakes, (0, 0), "slot {slot}");
+        }
+        // A notification wakes the driver only.
+        coordinator.notifier().notify();
+        let notified = wakes(&coordinator);
+        assert_eq!(notified[64].0, after[64].0 + 1);
+        assert!(notified[..64].iter().zip(&after).all(|(n, a)| n.0 == a.0));
+        assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+        // A completion readmits (and wakes) its own participant alone.
+        exit.send(()).unwrap();
+        looping.join().unwrap();
+        let mut sealed = sealed_now(&coordinator);
+        let token = tokens.remove(4);
+        let completed = token.participant().index();
+        let reply = Reply::Return { rax: 7, rdx: 0 };
+        coordinator.complete(&mut sealed, token, reply).unwrap();
+        let before = wakes(&coordinator);
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        let after = wakes(&coordinator);
+        for (slot, (a, b)) in after.iter().zip(&before).take(MAX_PARTICIPANTS).enumerate() {
+            assert_eq!(a.0 - b.0, u64::from(slot == completed), "slot {slot}");
+        }
+        let mut waiters = waiters;
+        let done = waiters.remove(completed - 1).join().unwrap();
+        assert_eq!(done, Ok(reply));
+        // Cancellation wakes everyone; the blocked waiters see it.
+        let before = wakes(&coordinator);
+        coordinator.cancel();
+        let after = wakes(&coordinator);
+        // (Woken waiters that exit at once wake the driver again.)
+        assert!(before[64].0 < after[64].0);
+        assert!(before[..64].iter().zip(&after).all(|(b, a)| a.0 == b.0 + 1));
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Err(Error::Cancelled));
+        }
+        let sealed = sealed_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        drop(tokens);
+    }
+
+    /// `Coordinator` is `Sync`: two host threads asleep in
+    /// `wait_for_request` both wake when one participant parks.
+    #[test]
+    fn every_sleeping_driver_thread_wakes() {
+        let coordinator = std::sync::Arc::new(
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+        );
+        let mut participant = coordinator.enter().unwrap();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let coordinator = coordinator.clone();
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let wakeup = coordinator.wait_for_request(LONG);
+                    (wakeup, started.elapsed())
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + LONG;
+        while coordinator.inner.lock().sleeping_driver.len() < 2 {
+            assert!(Instant::now() < deadline, "the waiters never slept");
+            std::thread::yield_now();
+        }
+        let caller = std::thread::spawn(move || {
+            let result = participant.call(call(0));
+            participant.exit();
+            result
+        });
+        for waiter in waiters {
+            let (wakeup, took) = waiter.join().unwrap();
+            assert_eq!(wakeup, Ok(Wakeup::Request));
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
+        let mut sealed = sealed_now(&coordinator);
+        let (id, _) = sealed.requests().next().unwrap();
+        let reply = Reply::Return { rax: 1, rdx: 0 };
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        assert_eq!(caller.join().unwrap(), Ok(reply));
+        let sealed = sealed_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    }
+
+    /// A notification that lands before the driver waits, while it spins or
+    /// while it is parked is never lost.
+    #[test]
+    fn notifications_racing_a_waiting_driver_are_never_lost() {
+        const ROUNDS: u32 = 2000;
+        let coordinator =
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
+        let notifier = coordinator.notifier();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let go = barrier.clone();
+        let sender = std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                go.wait();
+                // Lands before the wait, during its spin, or while it sleeps.
+                for _ in 0..(round * 7919) % 4096 {
+                    std::hint::spin_loop();
+                }
+                notifier.notify();
+            }
+        });
+        for round in 0..ROUNDS {
+            barrier.wait();
+            let started = Instant::now();
+            let wakeup = coordinator.wait_for_request(Duration::from_secs(5));
+            assert_eq!(wakeup, Ok(Wakeup::Notified), "round {round}");
+            // A lost wake still returns `Notified` at the deadline, because
+            // the flag is read first: only the time shows it.
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+        }
+        sender.join().unwrap();
     }
 }
