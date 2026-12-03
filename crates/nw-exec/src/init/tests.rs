@@ -1,6 +1,8 @@
 use super::*;
 use nw_memory::{Backend, ByteRange, Protection};
 
+mod companion;
+
 /// Arrays live in one mapped region; targets live in an admitted code range.
 const DATA: u64 = 0x10_0000;
 const DATA_BYTES: u64 = 0x1_0000;

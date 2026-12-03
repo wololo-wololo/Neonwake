@@ -19,34 +19,37 @@ ignored local reports. No executable image is extracted or run. A static call
 site does not prove runtime reachability, callback authority, complete argument
 semantics, or the meaning of a returned status.
 
-## Planned bounded changes
+## Implemented ownership policy
 
-1. Allow an explicit owner to delegate a selected shared module's preinit array
+`Lifecycle::with_ownership` allows an explicit owner to delegate a selected shared module's preinit array
    to that module's DT_INIT. Preserve rejection by default. Select modules
    individually, require a nonempty preinit array and a nonzero DT_INIT, and
    retain existing graph, record, count and target checks. The loader must not
-   read, schedule or report a separate call to a delegated array entry. Main
+   read, schedule or report a separate call to a delegated array entry. Retained
+   `DelegatedPreinit` records bind each choice to its exact relocated, aligned
+   array span and DT_INIT address. Main
    ownership and other arrays remain governed by their existing rules.
-2. Bind constructor register arguments to individual planned calls. Reject a
-   missing, extra, reordered or mismatched binding before any constructor runs.
-   Preserve the explicit uniform-argument option. No guessed argc/argv/envp,
-   callback, parameter pointer or success-status interpretation is installed.
+The change adds O(M+S) validation and O(S) retained ownership for M modules
+and S explicitly delegated modules, bounded by the existing module cap. A fixed
+module-cap bitmap detects duplicate choices without a nested scan. It changes
+neither canonical memory, execution budget, target checks nor thread ownership.
 
-The first change adds O(M+S) validation and O(S) retained ownership for M modules
-and S explicitly delegated modules, bounded by the existing module cap. The
-second adds O(A) preflight and O(1) lookup per call for A already bounded planned
-calls, with borrowed arguments and no runtime allocation. Neither changes the
-canonical memory, execution budget, call-target checks or thread ownership.
+## Argument research decision
+
+The initial plan considered distinct register bindings per planned call. Further
+research did not establish the admitted caller's argument values, callback
+authority or return-status contract. That extension is deferred until a concrete
+caller needs it. The existing runner still takes explicit supplied arguments;
+no guessed argc/argv/envp, callback, parameter pointer or status interpretation
+is installed. Shared-preinit ownership does not settle those separate questions.
 
 ## Acceptance
 
 Use independently authored model and actual Machine cases. Prove a delegated
 preinit executes once inside DT_INIT, default rejection, missing-owner/DT_INIT
 refusal, unchanged main and other array behavior, and preservation of graph and
-caps. Distinct arguments must reach distinct calls, including a guest tail
-callback, while a mismatched binding causes no constructor side effects.
-Exercise checked and native paths, service-session propagation, failure before
-entry and retained thread/TLS ownership. Measure 1/8/64-module growth. Run pinned
+caps. Exercise checked and native paths, failure before entry and retained
+thread/TLS ownership. Measure 2/8/64-module growth with main at every position. Run pinned
 workspace checks, Windows/Linux CI, 100 repeats for threaded cases, and separate
 source/cost review with compiled mutations. No title-startup claim follows from
 these authored fixtures.

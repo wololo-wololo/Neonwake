@@ -1,0 +1,200 @@
+use super::*;
+
+fn owned(specs: &[Spec], selected: &[usize]) -> Result<Lifecycle, Error> {
+    Lifecycle::with_ownership(
+        &modules(specs),
+        &memory(),
+        InitCaps::MAX,
+        Ownership {
+            main: MainOwner::Loader,
+            shared_preinit: selected,
+        },
+        admitted,
+    )
+}
+
+#[test]
+fn explicit_shared_preinit_is_delegated_but_its_init_is_retained() {
+    for count in [2, 8, 64] {
+        for main in 0..count {
+            let mut specs: Vec<_> = (0..count).map(|i| spec(i == main, &[])).collect();
+            let selected: Vec<_> = (0..count).filter(|&i| i != main).collect();
+            specs[main].needed = selected.clone();
+            for &i in &selected {
+                specs[i].records = vec![
+                    rec(DT_INIT, CODE + 16 * i as u64, 0),
+                    // This is intentionally unreadable: only the CRT may read it.
+                    rec(DT_PREINIT_ARRAY, DATA + DATA_BYTES, 1),
+                    rec(DT_FINI, CODE + 16 * i as u64 + 8, 0),
+                ];
+            }
+            assert!(matches!(plan(&specs), Err(Error::Record { .. })));
+            let mut life = owned(&specs, &selected).unwrap();
+            assert_eq!(
+                life.shared_preinit()
+                    .iter()
+                    .map(|d| d.module)
+                    .collect::<Vec<_>>(),
+                selected
+            );
+            for d in life.shared_preinit() {
+                assert_eq!(
+                    d.array,
+                    ByteRange::new(GuestVa(DATA + DATA_BYTES), 8).unwrap()
+                );
+                assert_eq!(d.initializer, GuestVa(CODE + 16 * d.module as u64));
+            }
+            assert_eq!(life.init_calls().len(), count - 1);
+            assert!(life.init_calls().iter().all(|c| c.phase == Phase::Init));
+            let mut model = Model::default();
+            life.run_init(&mut model).unwrap();
+            life.run_fini(&mut model).unwrap();
+            assert_eq!(model.calls.len(), 2 * (count - 1));
+            assert_eq!(
+                life.shared_preinit()
+                    .iter()
+                    .map(|d| d.module)
+                    .collect::<Vec<_>>(),
+                selected
+            );
+        }
+    }
+}
+
+#[test]
+fn delegation_rejects_missing_owners_and_keeps_record_graph_and_cap_checks() {
+    let mut specs = graph(&[&[1], &[]]);
+    specs[1].records = vec![rec(DT_INIT, CODE, 0), rec(DT_PREINIT_ARRAY, DATA, 1)];
+    for selected in [&[0][..], &[2], &[usize::MAX], &[1, 1]] {
+        assert!(matches!(
+            owned(&specs, selected),
+            Err(Error::PreinitOwnership { .. })
+        ));
+    }
+    for records in [
+        vec![rec(DT_PREINIT_ARRAY, DATA, 1)],
+        vec![rec(DT_INIT, 0, 0), rec(DT_PREINIT_ARRAY, DATA, 1)],
+        vec![rec(DT_INIT, CODE, 0)],
+        vec![rec(DT_INIT, CODE, 0), rec(DT_PREINIT_ARRAY, DATA, 0)],
+    ] {
+        specs[1].records = records;
+        assert!(matches!(
+            owned(&specs, &[1]),
+            Err(Error::PreinitOwnership { module: 1 })
+        ));
+    }
+    specs[1].records = vec![rec(DT_INIT, CODE, 0), rec(DT_PREINIT_ARRAY, DATA, 2)];
+    let caps = InitCaps {
+        entries: 1,
+        ..InitCaps::MAX
+    };
+    assert!(matches!(
+        Lifecycle::with_ownership(
+            &modules(&specs),
+            &memory(),
+            caps,
+            Ownership {
+                main: MainOwner::Loader,
+                shared_preinit: &[1]
+            },
+            admitted
+        ),
+        Err(Error::Limit)
+    ));
+    specs[1].records.push(rec(DT_PREINIT_ARRAY, DATA, 1));
+    assert!(matches!(
+        owned(&specs, &[1]),
+        Err(Error::Record { module: 1 })
+    ));
+    specs[1].records.pop();
+    specs[1].records.push(rec(999, 0, 0));
+    assert!(matches!(
+        owned(&specs, &[1]),
+        Err(Error::Record { module: 1 })
+    ));
+    specs[1].records.pop();
+    specs[1].needed = vec![0];
+    assert!(matches!(owned(&specs, &[1]), Err(Error::Cycle(_))));
+    specs[1].needed = vec![2];
+    assert!(matches!(
+        owned(&specs, &[1]),
+        Err(Error::Dependency { module: 1 })
+    ));
+}
+
+#[test]
+fn delegation_does_not_change_main_or_other_arrays_or_admission() {
+    let m = memory();
+    put(&m, DATA, &[CODE + 16, CODE + 32, CODE + 48]);
+    let mut specs = graph(&[&[1], &[]]);
+    specs[0].records = vec![rec(DT_PREINIT_ARRAY, DATA, 1)];
+    specs[1].records = vec![
+        rec(DT_INIT, CODE, 0),
+        rec(DT_PREINIT_ARRAY, DATA + DATA_BYTES, 1),
+        rec(DT_INIT_ARRAY, DATA + 8, 1),
+        rec(DT_FINI_ARRAY, DATA + 16, 1),
+    ];
+    let ownership = Ownership {
+        main: MainOwner::Loader,
+        shared_preinit: &[1],
+    };
+    let life = Lifecycle::with_ownership(&modules(&specs), &m, InitCaps::MAX, ownership, admitted)
+        .unwrap();
+    assert_eq!(
+        life.init_calls()
+            .iter()
+            .map(|c| c.target.0)
+            .collect::<Vec<_>>(),
+        [CODE + 16, CODE, CODE + 32]
+    );
+    assert_eq!(life.fini_calls()[0].target, GuestVa(CODE + 48));
+    assert!(matches!(
+        Lifecycle::with_ownership(&modules(&specs), &m, InitCaps::MAX, ownership, |va| va.0
+            != CODE),
+        Err(Error::Unadmitted(_))
+    ));
+    assert!(matches!(
+        Lifecycle::with_ownership(
+            &modules(&specs),
+            &m,
+            InitCaps::MAX,
+            Ownership {
+                main: MainOwner::EntryOwnsInitFini,
+                ..ownership
+            },
+            admitted
+        ),
+        Err(Error::MainOwnership)
+    ));
+}
+
+#[test]
+fn delegated_span_is_checked_and_relocated_without_reading_slots() {
+    let mut specs = graph(&[&[1], &[]]);
+    specs[1].bias = 0x1000;
+    specs[1].records = vec![
+        rec(DT_INIT, CODE - 0x1000, 0),
+        rec(DT_PREINIT_ARRAY, DATA + DATA_BYTES - 0x1000, 1),
+    ];
+    let life = owned(&specs, &[1]).unwrap();
+    assert_eq!(life.shared_preinit()[0].initializer, GuestVa(CODE));
+    assert_eq!(
+        life.shared_preinit()[0].array,
+        ByteRange::new(GuestVa(DATA + DATA_BYTES), 8).unwrap()
+    );
+    for (bias, address) in [
+        (0, DATA + 1),
+        (0, u64::MAX - 7),
+        (0x1000, u64::MAX - 0x1007),
+    ] {
+        specs[1].bias = bias;
+        specs[1].records[1].address = address;
+        assert!(matches!(
+            owned(&specs, &[1]),
+            Err(Error::Address {
+                module: 1,
+                phase: Phase::Preinit
+            })
+        ));
+    }
+}

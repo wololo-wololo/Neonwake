@@ -15,6 +15,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[path = "machine_threads/companion_startup.rs"]
+mod companion_startup;
+
 struct CancelOnPanic<'a>(&'a Coordinator<CheckedCanonicalPort>);
 impl Drop for CancelOnPanic<'_> {
     fn drop(&mut self) {
@@ -64,6 +67,15 @@ fn setup_imports(
     slots: usize,
     imports: &[(GuestVa, nw_exec::coordinator::ImportId)],
 ) -> Setup {
+    setup_before_start(bytes, native, slots, imports, |_, _| {})
+}
+fn setup_before_start(
+    bytes: &[u8],
+    native: bool,
+    slots: usize,
+    imports: &[(GuestVa, nw_exec::coordinator::ImportId)],
+    prepare: impl FnOnce(&Memory, GuestVa),
+) -> Setup {
     let base = NEXT.fetch_add(0x1000000, Ordering::Relaxed);
     let memory = Memory::with_backend(
         1 << 20,
@@ -84,6 +96,7 @@ fn setup_imports(
         .unwrap();
     memory.write_exact(GuestVa(base), bytes).unwrap();
     memory.protect(map, Protection::Read).unwrap();
+    prepare(&memory, GuestVa(base));
     let pool = pool(&memory, base + 0x10000, slots);
     let machine = Machine::from_ranges(
         &memory,

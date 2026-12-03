@@ -13,6 +13,9 @@ use nw_loader::container::linkage::MAX_DECLARATIONS;
 use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
 
+mod ownership;
+pub use ownership::{DelegatedPreinit, Ownership};
+
 /// Hard upper bounds, shared with the loader so they cannot drift. A caller's
 /// [`InitCaps`] may be lower, never higher.
 pub const MAX_INIT_MODULES: usize = nw_loader::MAX_MODULES;
@@ -112,6 +115,8 @@ pub enum Error {
     MainModule,
     /// Entry-owned main init/fini combined with nonempty standard main arrays.
     MainOwnership,
+    /// Invalid shared-module preinit delegation, or no nonempty preinit/DT_INIT.
+    PreinitOwnership { module: usize },
     /// A dependency outside the set.
     Dependency { module: usize },
     /// Dependency cycle, as module positions: each one needs the next, and
@@ -146,6 +151,7 @@ impl Error {
             Self::Limit => "init-limit",
             Self::MainModule => "init-main-module",
             Self::MainOwnership => "init-main-ownership",
+            Self::PreinitOwnership { .. } => "init-preinit-ownership",
             Self::Dependency { .. } => "init-dependency",
             Self::Cycle(_) => "init-dependency-cycle",
             Self::Unreachable { .. } => "init-unreachable-module",
@@ -182,6 +188,7 @@ pub enum State {
 #[derive(Debug)]
 pub struct Lifecycle {
     main_owner: MainOwner,
+    shared_preinit: Box<[DelegatedPreinit]>,
     /// Loader-owned module positions, dependencies first, loader-owned main last.
     order: Box<[usize]>,
     /// Preinit, then each module's DT_INIT and DT_INIT_ARRAY in `order`.
@@ -200,14 +207,21 @@ pub struct Lifecycle {
 
 struct Records<'a>([Option<&'a Initialization>; 5]);
 impl<'a> Records<'a> {
-    fn new(module: usize, m: &'a InitModule<'_>, main: bool) -> Result<Self, Error> {
+    fn new(
+        module: usize,
+        m: &'a InitModule<'_>,
+        main: bool,
+        delegated: bool,
+    ) -> Result<Self, Error> {
         let mut slots = [None; 5];
         for r in m.records {
             let slot = TAGS
                 .iter()
                 .position(|&t| t == r.tag)
                 .ok_or(Error::Record { module })?;
-            if slots[slot].replace(r).is_some() || (r.tag == DT_PREINIT_ARRAY && !main) {
+            if slots[slot].replace(r).is_some()
+                || (r.tag == DT_PREINIT_ARRAY && !main && !delegated)
+            {
                 return Err(Error::Record { module });
             }
         }
@@ -392,6 +406,36 @@ impl Lifecycle {
         main_owner: MainOwner,
         admit: impl Fn(GuestVa) -> bool,
     ) -> Result<Self, Error> {
+        Self::with_ownership(
+            modules,
+            memory,
+            caps,
+            Ownership {
+                main: main_owner,
+                shared_preinit: &[],
+            },
+            admit,
+        )
+    }
+
+    /// Plans loader calls under explicit main and shared-preinit ownership.
+    /// Delegated preinit slots are neither read nor separately scheduled: their
+    /// module's retained DT_INIT owns them. Its actual guest accesses and calls
+    /// remain subject to canonical execution checks. No code pattern selects
+    /// this policy, and it does not prove that the CRT executes its arrays.
+    ///
+    /// # Errors
+    /// Returns [`Error::PreinitOwnership`] for duplicate/invalid module choices
+    /// or missing nonempty preinit/nonzero DT_INIT. All existing graph, record,
+    /// cap, memory and call-admission errors still apply to loader-owned work.
+    pub fn with_ownership(
+        modules: &[InitModule<'_>],
+        memory: &Memory,
+        caps: InitCaps,
+        ownership: Ownership<'_>,
+        admit: impl Fn(GuestVa) -> bool,
+    ) -> Result<Self, Error> {
+        let main_owner = ownership.main;
         if caps.modules > MAX_INIT_MODULES
             || caps.edges > MAX_INIT_EDGES
             || caps.entries > MAX_INIT_ENTRIES
@@ -423,12 +467,20 @@ impl Lifecycle {
             (Some((i, _)), None) => i,
             _ => return Err(Error::MainModule),
         };
+        let delegated = ownership::delegated(modules, ownership.shared_preinit)?;
         let mut records = Vec::with_capacity(modules.len());
         for (i, m) in modules.iter().enumerate() {
             if m.needed.iter().any(|&d| d >= modules.len()) {
                 return Err(Error::Dependency { module: i });
             }
-            records.push(Records::new(i, m, i == main)?);
+            let r = Records::new(i, m, i == main, delegated[i])?;
+            if delegated[i]
+                && (r.get(DT_PREINIT_ARRAY).is_none_or(|r| r.values.is_empty())
+                    || r.get(DT_INIT).is_none_or(|r| r.address == 0))
+            {
+                return Err(Error::PreinitOwnership { module: i });
+            }
+            records.push(r);
         }
         let mut order = post_order(modules, main)?;
         if main_owner == MainOwner::EntryOwnsInitFini {
@@ -446,6 +498,32 @@ impl Lifecycle {
             memory,
             admit,
         };
+        let mut shared_preinit = Vec::with_capacity(ownership.shared_preinit.len());
+        for &module in ownership.shared_preinit {
+            let r = &records[module];
+            let preinit = r
+                .get(DT_PREINIT_ARRAY)
+                .ok_or(Error::PreinitOwnership { module })?;
+            let init = r.get(DT_INIT).ok_or(Error::PreinitOwnership { module })?;
+            let start = b.address(module, preinit.address, Phase::Preinit)?;
+            let array =
+                nw_memory::ByteRange::new(GuestVa(start), preinit.values.len() as u64 * WORD)
+                    .map_err(|_| Error::Address {
+                        module,
+                        phase: Phase::Preinit,
+                    })?;
+            if !start.is_multiple_of(WORD) {
+                return Err(Error::Address {
+                    module,
+                    phase: Phase::Preinit,
+                });
+            }
+            shared_preinit.push(DelegatedPreinit {
+                module,
+                array,
+                initializer: GuestVa(b.address(module, init.address, Phase::Init)?),
+            });
+        }
         let mut init = Vec::with_capacity(entries + 2 * modules.len());
         let mut ends = Vec::with_capacity(modules.len());
         if main_owner == MainOwner::Loader {
@@ -468,6 +546,7 @@ impl Lifecycle {
         }
         Ok(Self {
             main_owner,
+            shared_preinit: shared_preinit.into_boxed_slice(),
             order: order.into_boxed_slice(),
             init: init.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
@@ -482,6 +561,11 @@ impl Lifecycle {
     /// The selected ownership, retained even after all loader-owned work ends.
     pub fn main_owner(&self) -> MainOwner {
         self.main_owner
+    }
+    /// Exact preinit spans and DT_INIT owners, in caller-selected module order.
+    /// Retained after failure/finalization; this records policy, not execution.
+    pub fn shared_preinit(&self) -> &[DelegatedPreinit] {
+        &self.shared_preinit
     }
     /// Loader-owned module positions in initialization order.
     pub fn order(&self) -> &[usize] {
