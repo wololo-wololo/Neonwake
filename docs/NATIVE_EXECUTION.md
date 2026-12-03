@@ -37,12 +37,12 @@ reservations. Unsealed native drop quarantines ownership; forgetting it retains
 ownership. `Memory::take_native_failure` retains primary and cleanup diagnostics.
 No exception is recovered and no instruction/atomic is retried.
 
-## Canonical scalar executor
+## Canonical subset executor
 
 `machine::Machine` fetches/decodes on demand from pinned executable ranges,
 including ranges from a `LoadedProgram`; it needs no complete function list.
 `Registers` holds logical guest RIP/RSP, all integer registers, flags and FS/GS
-bases. Calls push logical guest next-PCs. Variable frames, red-zone operands,
+bases and sixteen logical YMM byte arrays. Calls push logical guest next-PCs. Variable frames, red-zone operands,
 stack pivots and pointers into stacks use canonical memory. Host helper frames
 and callback continuations never reside on guest stacks.
 
@@ -52,6 +52,10 @@ PUSH/POP/LEAVE, near direct/indirect CALL/JMP, Jcc, RET/RET imm16, SETcc/CMOVcc;
 XCHG/XADD/CMPXCHG and LOCK ADD. Addressing includes GPR/SIB, RIP-relative and
 FS/GS with decoded address-size behavior. Width-correct register effects include
 false dword CMOV, zero-count dword shifts and failed register CMPXCHG.
+
+The [startup vector subset](STARTUP_VECTOR.md) additionally admits VEX.128
+VXORPS and VMOVUPS, with register, load and store forms. Register writes zero
+the upper YMM half; memory operations use one checked 16-byte canonical copy.
 
 Each instruction stages registers until its memory operation succeeds. Imports
 use actual canonical return/argument slots; service stack writes survive resume.
@@ -63,7 +67,8 @@ budget. Guest recursion uses canonical bytes and an iterative host loop.
 The admitted user-address profile is lower canonical 48-bit x86-64. Accesses must
 fit one mapping; ordinary cross-page accesses within it work. Mixed-mapping
 operations, REP/string partial progress, far/system/segment-control forms,
-non-temporal stores, SIMD/floating point and unlisted instructions stop explicitly.
+non-temporal stores, other SIMD forms, floating-point arithmetic and unlisted
+instructions stop explicitly.
 Subword shifts with masked counts >= operand bits stop outside the defined flags
 profile. Atomics require naturally aligned 1/2/4/8-byte operands in one mapping
 and execute in one coordinator transaction. Indivisibility comes from the epoch

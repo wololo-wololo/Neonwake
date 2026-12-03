@@ -59,6 +59,7 @@ pub(super) fn execute<P: MemoryPort>(
     let width = a.width();
     let mut event = Event::Continue;
     match i.op {
+        Op::Vector(op) => super::vector::execute(op, p, r, &mut next)?,
         Op::Mov => {
             let value = read(b, p, r)?;
             write(a, p, &mut next, value)?;

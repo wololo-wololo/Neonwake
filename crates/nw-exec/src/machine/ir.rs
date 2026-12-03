@@ -98,6 +98,7 @@ impl Operand {
 
 #[derive(Clone, Copy)]
 pub(super) enum Op {
+    Vector(super::vector::Operation),
     Mov,
     Extend(bool),
     Lea,
@@ -148,6 +149,15 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
     }
     if super::super::decode::unsupported(&i) || i.has_rep_prefix() || i.has_repne_prefix() {
         return Err(Error::UnsupportedInstruction);
+    }
+    if let Some(op) = super::vector::decode(&i)? {
+        return Ok(Decoded {
+            op: Op::Vector(op),
+            operands: [Operand::Imm(0); 3],
+            count: 0,
+            next: ip.checked_add(i.len() as u64).ok_or(Error::Range)?,
+            locked: false,
+        });
     }
     let condition = i.condition_code() as u8;
     let op = match i.mnemonic() {
@@ -240,11 +250,6 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
             operands[n as usize] = match i.op_kind(n) {
                 OpKind::Register => Operand::Reg(Reg::from(i.op_register(n))?),
                 OpKind::Memory => {
-                    for r in [i.memory_base(), i.memory_index()] {
-                        if !matches!(r, Register::None | Register::RIP | Register::EIP) {
-                            Reg::from(r)?;
-                        }
-                    }
                     let width = if matches!(op, Op::Lea) {
                         8
                     } else {
@@ -257,11 +262,7 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
                     if matches!(op, Op::Lea) {
                         address_instruction.set_segment_prefix(Register::None);
                     }
-                    Operand::Memory {
-                        instruction: address_instruction,
-                        operand: n,
-                        width,
-                    }
+                    memory_operand(address_instruction, n, width)?
                 }
                 OpKind::NearBranch64 => Operand::Imm(i.near_branch64()),
                 OpKind::Immediate8 => Operand::Imm(i.immediate8() as u64),
@@ -291,5 +292,23 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         count,
         next: ip.checked_add(i.len() as u64).ok_or(Error::Range)?,
         locked: i.has_lock_prefix(),
+    })
+}
+
+/// Shared GPR-based memory addressing validation for scalar and vector operands.
+pub(super) fn memory_operand(
+    instruction: Instruction,
+    operand: u32,
+    width: usize,
+) -> Result<Operand, Error> {
+    for r in [instruction.memory_base(), instruction.memory_index()] {
+        if !matches!(r, Register::None | Register::RIP | Register::EIP) {
+            Reg::from(r)?;
+        }
+    }
+    Ok(Operand::Memory {
+        instruction,
+        operand,
+        width,
     })
 }

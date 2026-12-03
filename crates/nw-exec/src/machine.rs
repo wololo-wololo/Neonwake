@@ -1,10 +1,11 @@
-//! Canonical scalar x86-64 execution with logical guest RIP/RSP. Rust helpers
+//! Canonical x86-64 subset execution with logical guest RIP/RSP. Rust helpers
 //! never run on the guest stack. Every access uses the current coordinator epoch.
 #![forbid(unsafe_code)]
 mod flags;
 mod ir;
 mod run;
 mod step;
+mod vector;
 use crate::{
     Error,
     coordinator::{Coordinator, ImportId, MemoryPort, Participant},
@@ -29,11 +30,14 @@ fn guest_range(address: u64, len: usize) -> Result<GuestVa, Error> {
     Ok(GuestVa(address))
 }
 
-/// Architectural integer state. GPR order is RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
+/// Architectural state. GPR order is RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
 /// R8..R15. FS/GS are logical guest bases, never host TLS or host pointers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Registers {
     pub gpr: [u64; 16],
+    /// YMM0..15 as little-endian bytes. The admitted VEX.128 operations write
+    /// the low 16 bytes and zero the high 16; this does not admit VEX.256.
+    pub ymm: [[u8; 32]; 16],
     pub rip: u64,
     pub flags: u64,
     pub fs: u64,
@@ -43,6 +47,7 @@ impl Default for Registers {
     fn default() -> Self {
         Self {
             gpr: [0; 16],
+            ymm: [[0; 32]; 16],
             rip: 0,
             flags: 2,
             fs: 0,

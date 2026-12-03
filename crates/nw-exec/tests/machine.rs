@@ -11,6 +11,9 @@ use std::{
 };
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0060_0000_0000);
 
+#[path = "machine/vector.rs"]
+mod vector;
+
 struct Setup {
     memory: Memory,
     machine: Machine,
@@ -223,17 +226,24 @@ fn stack_instruction_address_timing_and_faults_are_precise() {
 #[test]
 fn services_modify_the_real_stack_and_callbacks_keep_host_frames_private() {
     let service = GuestVa(0x70000000);
-    // sub rsp,24; mov [rsp],41; mov eax,service; call rax;
-    // mov rax,[rsp]; add rsp,24; ret; callback: mov eax,7; ret
+    // Load vector state before the import; the callback clobbers it. The saved
+    // continuation must restore it alongside the logical integer/stack state.
+    // vmovups xmm2,[rdi]; sub rsp,24; mov [rsp],41; mov eax,service; call rax;
+    // mov rax,[rsp]; add rsp,24; ret; callback: vxorps xmm2,xmm2,xmm2; mov eax,7; ret
     let code = [
-        0x48, 0x83, 0xec, 24, 0x48, 0xc7, 0x04, 0x24, 41, 0, 0, 0, 0xb8, 0, 0, 0, 0x70, 0xff, 0xd0,
-        0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 24, 0xc3, 0xb8, 7, 0, 0, 0, 0xc3,
+        0xc5, 0xf8, 0x10, 0x17, 0x48, 0x83, 0xec, 24, 0x48, 0xc7, 0x04, 0x24, 41, 0, 0, 0, 0xb8, 0,
+        0, 0, 0x70, 0xff, 0xd0, 0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 24, 0xc3, 0xc5, 0xe8,
+        0x57, 0xd2, 0xb8, 7, 0, 0, 0, 0xc3,
     ];
     for native in [false, true] {
         let s = setup(&code, native, &[(service, ImportId(1))]);
         std::thread::scope(|scope| {
-            let p = s.c.enter().unwrap();
-            let worker = scope.spawn(|| s.machine.run(p, s.entry, 100));
+            let mut p = s.c.enter().unwrap();
+            p.write(GuestVa(s.base + 0x10001), &[0x96; 16]).unwrap();
+            let mut entry = s.entry;
+            entry.args[0] = s.base + 0x10001;
+            let machine = &s.machine;
+            let worker = scope.spawn(move || machine.run(p, entry, 100));
             let mut sealed =
                 s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
                     .map_err(|e| e.1)
@@ -257,7 +267,7 @@ fn services_modify_the_real_stack_and_callbacks_keep_host_frames_private() {
                 &mut sealed,
                 id,
                 Reply::Callback {
-                    entry: GuestVa(s.base + 28),
+                    entry: GuestVa(s.base + 32),
                     args: [0; 6],
                 },
             )
@@ -278,7 +288,10 @@ fn services_modify_the_real_stack_and_callbacks_keep_host_frames_private() {
                 }
                 s.c.resume(sealed).map_err(|e| e.1).unwrap();
             }
-            assert_eq!(worker.join().unwrap().unwrap().registers.gpr[0], 42);
+            let result = worker.join().unwrap().unwrap();
+            assert_eq!(result.registers.gpr[0], 42);
+            assert_eq!(result.registers.ymm[2][..16], [0x96; 16]);
+            assert_eq!(result.registers.ymm[2][16..], [0; 16]);
         });
         close(&s);
     }
