@@ -203,6 +203,9 @@ that allocation until worker exit; it cannot produce successful cleanup evidence
 
 ## Remaining work before title boot
 
+The general CPU path (#63) starts with the [execution coordinator](EXECUTION_COORDINATOR.md):
+participant roster, safepoints, import phase transfers and the #64 memory-port contract.
+
 Console-specific containers/modules, complete required import services, broader
 instruction and data-pointer translation, ELF/console TLS metadata/relocations and
 module lifecycle still need their own validated profiles. Native unwinding, dynamic
