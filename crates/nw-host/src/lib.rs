@@ -55,6 +55,19 @@ pub fn page_rounded(bytes: usize) -> usize {
     bytes.next_multiple_of(page_size())
 }
 
+/// Rounded host window for a future shared view. No mapping or allocation.
+/// Includes the prefix required by the platform's mapping-offset granularity.
+pub fn view_cost(offset: usize, len: usize) -> io::Result<usize> {
+    if len == 0
+        || offset
+            .checked_add(len)
+            .is_none_or(|end| end > isize::MAX as usize)
+    {
+        return Err(invalid());
+    }
+    Ok(page_rounded(offset % platform::granularity() + len))
+}
+
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }

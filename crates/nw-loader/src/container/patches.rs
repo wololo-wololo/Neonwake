@@ -119,6 +119,9 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
     pub fn patches(&self) -> &[Patch] {
         &self.patches
     }
+    pub(in crate::container) fn into_patches(self) -> Vec<Patch> {
+        self.patches
+    }
 }
 
 #[cfg(test)]

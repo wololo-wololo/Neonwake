@@ -118,3 +118,23 @@ It is a semantic comparison only; no source is copied or translated into runtime
 code. The existing TLS module remains the sole owner of its selected formulas.
 Independent review has confirmed the additional default-symbol preemption and
 registry-local ProviderId hazards; integrated binding must address both.
+
+## Private storage implementation decision
+
+Create the final RELRO view partition initially, retaining one canonical backing
+per LOAD. Copy initialized prefixes through those views, apply all patches, then
+seal the RELRO intersections. Do not retire temporary whole-LOAD mappings through
+ordinary `Memory::unmap`: its drop-based host retirement cannot report OS cleanup
+failure. Direct partition construction avoids that failure channel and temporary
+double mapping costs. Charge each actual host window using its backing offset;
+Windows allocation granularity can make disjoint guest slices map overlapping host
+windows. Such windows do not grant guest ownership of their prefixes. Checked
+byte permissions do not discharge the retained native page-permission gate.
+
+The first writing entry point is explicitly diagnostic. It rejects unresolved
+dependencies even without symbol uses, all uninterpreted dynamic attributes,
+TLS and external services. It consumes fresh source plans and never accepts a
+previously published Memory. The retained console binding-policy gate remains
+unverified. A later adapter must return only loader-requested scalar values and
+retain the issuing TLS/catalog owner, never receive mutation capabilities or
+provide arbitrary relocation destinations.
