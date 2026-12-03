@@ -898,3 +898,46 @@ These are authored and structural checks. They are no evidence about the target 
 and no guest draw uses `ngg_passthrough` yet. Not tested: other GPUs and Linux hardware
 runs, indexed draws and vertex reuse, instance counts above 1, and a guest pixel module
 under `QuadWave` (WP4b).
+
+## Validation (WP4b)
+
+Windows, pinned toolchain, source `2759dbf1`:
+- **Formatting and lint:** `cargo fmt --check` and Clippy with `-D warnings` are clean.
+- **Workspace tests:** debug and release each pass 642 tests, 0 failures. 55 hardware
+  and SDK tests are ignored by default.
+- **CLI checks:** the replay fixture and `--status` pass. `vulkan-info` reports pixel
+  `QuadWave` as implemented at wave32 and wave64.
+
+Hardware runs used an RTX 5090 with driver 617.42 (Vulkan 1.4.351), implicit layers
+disabled and Khronos validation enabled:
+- **nw-shader with ignored tests included** (SPIR-V validation among them): 312 tests
+  pass in debug and in release.
+- **nw-vulkan and nw-replay with ignored tests included:** 125 tests pass in debug and in
+  release, none ignored, none skipped. `quad_waves_match_the_interpreter_per_quad` draws
+  all nine quad programs at wave32 and wave64; each draw covers 359 quads, 55 of them
+  with helpers.
+
+Mutations were applied one at a time, each after a baseline run that had to pass, with
+the sources restored from Git afterwards. Of 22, 21 are caught:
+- lane id `& 1`, the launched mask, the ballot's lane, shift and high word, the lane
+  read's lane and its value past the quad, `ABSENT_LANE`;
+- the quad status OR, the helper flag inverted, `HelperInvocation` not Volatile;
+- `RequireFullQuadsKHR` or `QuadDerivativesKHR` not declared, lane operations rejected
+  in pixel modules;
+- pixel EXEC starting with every lane, the `PixelExec` guard removed or always passed,
+  helpers counted as writing targets;
+- `QuadWave` not implemented, the quad control feature or extension not enabled.
+
+The survivor drops the `HELPER_WRITE` flag: no test runs a pixel buffer store, because
+graphics modules bind no guest memory yet.
+
+An independent review found no blockers. Its fixes are included: the `PixelExec`
+guard, helpers excluded from unwritten-target checks (with the wqm-export fixture),
+`HELPER_WRITE`, the explicit lowering check in `run_graphics`, and the documentation of
+the status, lane reads past the quad and quad-uniform values.
+
+These are authored and structural checks. They are no evidence about the target title,
+and no guest draw path uses Quad-wave yet. Not tested: other GPUs (AMD's 64-lane fragment
+subgroups among them) and Linux hardware runs, helper buffer stores, pixel exits through
+the loop limit or an unreachable block, DPP row operations past the quad, and packing
+several quads into one wave.
