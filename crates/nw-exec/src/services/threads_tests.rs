@@ -1055,6 +1055,70 @@ fn end_with_joins_blocked(close: bool) {
 }
 
 #[test]
+fn cancel_before_start_drains_pending_creates_without_launching_threads() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let main = d.main(|g| g.create(E_RET, 9, 0).map(|h| h as u64));
+    d.start();
+    while !d.coordinator.wait_for_request(LONG).unwrap().is_request() {}
+    let quiesced = d.coordinator.quiesce(LONG).unwrap();
+    let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    let (id, request) = sealed.requests().next().unwrap();
+    d.dispatcher
+        .serve(&d.coordinator, &mut sealed, id, request)
+        .unwrap();
+    assert!(d.dispatcher.has_spawns());
+    assert_eq!(d.dispatcher.threads(), 1);
+    assert_eq!(d.pool.lock().unwrap().running(), 1);
+    let memory_before = d.memory.stats().unwrap();
+
+    d.coordinator.cancel();
+    let mut called = false;
+    assert_eq!(
+        d.dispatcher
+            .start_threads(&d.coordinator, &mut sealed, |_, _| {
+                called = true;
+                Err(Error::Limit)
+            }),
+        Err(Error::Cancelled)
+    );
+    assert!(!called);
+    assert!(d.dispatcher.has_spawns());
+    assert!(d.dispatcher.drain().unwrap().is_empty());
+    assert!(!d.dispatcher.has_spawns());
+    assert!(d.launches.is_empty());
+    assert!(d.workers.is_empty());
+    assert!(d.errnos.is_empty());
+    assert_eq!(d.memory.stats().unwrap(), memory_before);
+    assert!(matches!(
+        main.worker.join().unwrap(),
+        Err(End::Fail(Error::Cancelled))
+    ));
+    d.dispatcher
+        .exited(main.thread, Err(Error::Cancelled))
+        .unwrap();
+    assert_eq!(d.dispatcher.threads(), 0);
+    assert_eq!(d.pool.lock().unwrap().running(), 0);
+    assert_eq!(d.coordinator.failure(), None);
+    d.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    d.pool.lock().unwrap().close().unwrap();
+    let memory = d.memory.clone();
+    let readers = d.dispatcher.live_readers();
+    drop(d);
+    assert_eq!(readers(), 0);
+    let stats = memory.stats().unwrap();
+    // The test's own DATA/ROM remain; every pool mapping/backing is gone.
+    assert_eq!((stats.backings, stats.mappings), (2, 2));
+    assert_eq!(
+        (
+            stats.pending_allocations,
+            stats.pending_mappings,
+            stats.pending_publications
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
 fn cancel_wakes_threads_blocked_in_join() {
     end_with_joins_blocked(false);
 }
