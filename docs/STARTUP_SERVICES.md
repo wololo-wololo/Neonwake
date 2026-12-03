@@ -1542,9 +1542,11 @@ and killed).
 - Model port and native probe only; no real import is bound.
 - No guest callbacks: a key destructor that would run stops the session
   (the next slice runs it).
-- `drain` drops creates still pending when a session is cancelled mid
-  epoch; no test reaches that path.
-  Stack size, priority, affinity, names, cancellation and signals are not
+- Cancellation before `start_threads` invokes no start callback, and `drain`
+  clears the pending creates. The creator ends with `Cancelled`; shutdown
+  releases pool mappings/backings and host readers. Tested by
+  `cancel_before_start_drains_pending_creates_without_launching_threads`.
+- Stack size, priority, affinity, names, cancellation and signals are not
   served.
 - At most 64 participants, main included: `ThreadCreate` is EAGAIN beyond
   that.
