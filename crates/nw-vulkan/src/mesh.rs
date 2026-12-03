@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use vk::SubgroupFeatureFlags as Ops;
 
-    /// A device with the RTX 5090's mesh limits as recorded in the docs.
+    /// A device with the RTX 4070 Ti SUPER's mesh limits as recorded in the docs.
     fn device() -> Profile {
         let mut profile = crate::tests::profile(Some(Vec::new()));
         let details = profile.details.as_mut().unwrap();
@@ -359,7 +359,7 @@ mod tests {
     }
 
     /// The Paired shape at host subgroup size 32: four guest wave64 waves in
-    /// 128 invocations, 256 vertices and primitives. On the RTX 5090 its
+    /// 128 invocations, 256 vertices and primitives. On the RTX 4070 Ti SUPER its
     /// 32768 output bytes leave 128 bytes per vertex and primitive pair at
     /// 256/256. `CullPrimitiveEXT` takes 16 bytes per primitive, so each
     /// vertex has 112: `Position` and six params. More exports need a smaller

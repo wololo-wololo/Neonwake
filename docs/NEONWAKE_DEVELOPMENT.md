@@ -149,7 +149,7 @@ shaders. `nw_vulkan::mesh` holds the device side:
 - `maxMeshWorkGroupCount` and `maxMeshWorkGroupTotalCount` limit the workgroups of one
   draw, not a pipeline, so the gate does not check them. The draw path must split
   draws that exceed them.
-- On the RTX 5090, the Paired shape at subgroup size 32 (128 invocations, 256 vertices
+- On the RTX 4070 Ti SUPER, the Paired shape at subgroup size 32 (128 invocations, 256 vertices
   and primitives) has 32768 output bytes, or 128 bytes per vertex and primitive pair.
   `CullPrimitiveEXT` takes 16 of them, which leaves 112 per vertex: `Position` and six
   params. More exports need a smaller guest subgroup.
@@ -171,7 +171,7 @@ maximal reconvergence and the counts the gate is given. The shader is compiled w
 `--target-spv=spv1.4` added to the usual command, so its workgroup size is a literal
 `LocalSize`; the SPIR-V 1.6 default emits `LocalSizeId`, which needs `maintenance4`.
 
-Hardware run, 2026-12-03: Windows 11 x64, NVIDIA GeForce RTX 5090 (vendor `0x10de`,
+Hardware run, 2026-12-03: Windows 11 x64, NVIDIA GeForce RTX 4070 Ti SUPER (vendor `0x10de`,
 device `0x2705`), driver 621.24 (raw `2605056000`), Vulkan API 1.4.357, Khronos
 validation from Vulkan SDK 1.4.363.0 with `VK_LOADER_LAYERS_DISABLE=~implicit~`.
 `offscreen-mesh` passed with zero validation messages, as did the other checks and
@@ -189,7 +189,7 @@ every stage, `MESH` included, in the supported and required-size stages. The sam
 reported an AMD device without `VK_EXT_mesh_shader` as `untested` with
 `UnsupportedMesh(Extension("VK_EXT_mesh_shader"))`, and its other checks passed.
 
-Not tested on hardware: a device whose subgroups can be partial (the RTX 5090 runs 32
+Not tested on hardware: a device whose subgroups can be partial (the RTX 4070 Ti SUPER runs 32
 invocations as one full subgroup either way, so dropping the full-subgroups flag is not
 caught there), dropping the required subgroup size (the device's minimum and maximum
 are both 32, so the size is 32 either way), a race on the workgroup memory (one
