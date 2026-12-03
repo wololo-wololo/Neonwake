@@ -595,7 +595,12 @@ fabricated offset is not.
   Every binding to an `Implemented` provider must have a handler, otherwise
   building fails (`Unknown`, `Signature`, `Duplicate`, `Unhandled`). A weak
   import bound to a `DiagnosticTrap` maps to no service.
-- **Serving.** `serve(coordinator, sealed, participant, request)` looks the
+- **Serving.** `answer(coordinator, sealed, participant, call)` answers
+  every call of `Sealed::calls()`: the steps of a thread's exit
+  (`Call::Exiting`, `Call::Returned`; see the exit protocol) and imports.
+  It is the only driver entry, because an import can begin an exit whose
+  later steps `Sealed::requests()` does not show (a driver that served
+  only requests would never answer them). For an import it looks the
   import up in a dense table, decodes the call with `services::decode`,
   runs the provider inside `Coordinator::service` and answers with `respond`.
   A wait that cannot finish, or a read above `sync_max`, answers with
@@ -1128,12 +1133,15 @@ exits its participant, frees its slot and reports
 a driver that forgets `start_threads` fails loudly.
 
 **Exit protocol.** A thread ends by returning from its entry or with
-`ThreadExit`. That service replies `Reply::Exit { value }`: the native
+`ThreadExit`. Once its key destructors have run (below), that service
+replies `Reply::Exit { value }`: the native
 runtime stops the run at the import (a sticky `Error::Exited`, so no guest
 instruction runs after it) and the run returns `Ok(value)`. The driver
 reports the end of every thread to `Dispatcher::exited(tag, result)`,
 where the tag is the thread's handle: a created thread's #66 `Exit::tag`,
-or the handle `attach` returned for the host-started main thread. Ends are
+or the handle `attach` returned for the host-started main thread
+(`attach_created` for an authored driver's host-started thread that
+stands in for a created one). Ends are
 never keyed by participant slot, because a slot can already run a newly
 created thread when the old thread's end reaches the driver:
 
@@ -1183,7 +1191,10 @@ The main thread, which the host starts, is attached with
   as a guest callback (`Reply::Callback`) on the exiting thread. Values set
   by destructors are found by the next pass; values left after the fourth
   pass are dropped. Other values are cleared silently. A `ThreadExit`
-  inside a destructor is `Error::Reentry` (libthr panics there). The walk
+  inside a destructor is `Error::ExitInDestructor` (libthr panics there).
+  The main thread (`attach`) returning is process exit, as in FreeBSD: no
+  destructor runs and its values are dropped; its `ThreadExit` runs them.
+  The walk
   is a resumable cursor (`Keys::next`, `Cleanup`): each callback result
   resumes it in the epoch that receives it.
 
@@ -1210,6 +1221,14 @@ the number of waiters on one object, and K = `KEYS_MAX` (256).
 | `KeyDelete` | O(1) |
 | `KeySetValue`, `KeyGetValue` | O(log T); the first set allocates K x 16 bytes for that thread |
 
+Epochs: a thread that ever set a nonzero value under a key with a
+destructor (not the main thread) ends through at least one extra sealed
+epoch (its `Call::Exiting`), plus two epochs per destructor call (a CPU
+epoch that runs it and a sealed epoch that answers its `Call::Returned`),
+plus the epochs of the destructor's own imports. `ThreadExit` costs the
+same minus the `Exiting` epoch. Threads that never set such a value end
+with no extra epoch.
+
 Memory: 8 bytes per pool slot for errno; the key table is fixed (K x 16
 bytes plus a 32-byte bitmap); each thread that sets a value holds K x 16
 bytes until it exits.
@@ -1227,7 +1246,8 @@ thread has its own participant, pool slot and host thread):
 | 63 threads plus main (64 participants) at once, the 64th create is EAGAIN, all joined with their values, twice, reusing all 63 slots | `sixty_three_threads_run_at_once_then_every_slot_is_reused` |
 | Key values are per thread across 8 concurrent threads; keys start at 1; 256 keys then EAGAIN; delete semantics and index reuse without the old value; out-of-range keys | `key_values_are_per_thread_and_keys_follow_libthr_limits` |
 | Exits needing no destructor call are clean (no destructor, null value, a deleted key) | `exits_that_need_no_destructor_call_are_clean` |
-| Destructors run as callbacks on the exiting thread, through a return and through `ThreadExit`: key order, value cleared before the call, a key set again by a destructor is found by the next pass, a destructor that always sets again runs 4 times, `ThreadExit` in a destructor is `Reentry` | `key_destructors_run_as_callbacks_on_the_exiting_thread` |
+| Destructors run as callbacks on the exiting thread, through a return and through `ThreadExit`: key order, value cleared before the call, a key set again by a destructor is found by the next pass, a destructor that always sets again runs 4 times, `ThreadExit` in a destructor is `ExitInDestructor` | `key_destructors_run_as_callbacks_on_the_exiting_thread` |
+| The main thread's return runs no destructor (values dropped, no `KeyDestructor`); its `ThreadExit` runs it | `the_main_threads_return_runs_no_destructors_but_its_thread_exit_does` |
 | Native: 1 key and 3 keys (return and `ThreadExit`), 4 iterations through a destructor import, `ErrnoLocation` and `KeyGetValue` imports in destructors, a polled destructor loop (3 epochs sealed during it), cancel during a looping destructor, 8 threads exiting at once with 3 destructors each; 100 rounds, debug and release | `key_destructors_run_as_callbacks_on_exiting_threads_repeat_100_times` (`nw-exec-probe callbacks`) |
 | Every thread's errno word is distinct from main's and the others', zero at each start (slots reused), untouched by a failing service | `each_thread_has_its_own_errno_word` |
 | Cancel and close with three joins and three event waits blocked: `drain` returns 6 tokens, every thread ends with the session error and no value, no failure | `cancel_wakes_threads_blocked_in_join`, `close_wakes_threads_blocked_in_join` |
@@ -1314,9 +1334,18 @@ and killed).
   extra epoch, and drivers that never arm see no new call. Proved by
   `exit_calls_are_opt_in_and_answered_only_by_callbacks_or_exit` and
   `exits_that_need_no_destructor_call_are_clean`.
-- **Decision: `ThreadExit` inside a destructor is `Error::Reentry`** —
-  because libthr panics there (`pthread_exit` while exiting). Proved by
+- **Decision: `ThreadExit` inside a destructor is its own
+  `Error::ExitInDestructor` (`exit-in-destructor`)** — because libthr
+  panics there (`pthread_exit` while exiting), and a dedicated code names
+  the guest bug instead of the generic `Reentry`. Proved by
   `key_destructors_run_as_callbacks_on_the_exiting_thread`.
+- **Decision: the main thread's return runs no key destructors; only its
+  `ThreadExit` does** — because in FreeBSD returning from `main` is
+  `exit`, which does not run TSD destructors. `KeySetValue` does not arm
+  the exit call for the attached main thread, and its end drops leftover
+  values instead of reporting `KeyDestructor`. `attach_created` is for a
+  host-started thread that stands in for a created one (the probe).
+  Proved by `the_main_threads_return_runs_no_destructors_but_its_thread_exit_does`.
 - **Decision: `KeyDestructor(address)` stays only for an end reported
   without its exit calls** (a driver that bypasses `answer`) — because
   silently dropping a due destructor there would hide the bypass; the

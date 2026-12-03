@@ -517,8 +517,11 @@ impl Sealed {
     pub fn versions(&self) -> &[(BackingId, u64)] {
         &self.versions
     }
-    /// The import calls of [`Self::calls`]. A driver that never answers
-    /// with `Callback` or `call_at_exit` sees only these.
+    /// The import calls of [`Self::calls`]. Only a driver that never
+    /// answers with `Callback` nor calls `call_at_exit` (itself or through
+    /// a service: the `Dispatcher` does both for key destructors) may
+    /// answer only these; any other would leave a `Returned` or `Exiting`
+    /// call unanswered, and `resume` refuses while one waits.
     pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
         self.requests
             .iter()

@@ -390,7 +390,8 @@ that landed while `wait_for_request` spun with the lock released was
 missed at the re-lock and the driver slept until its timeout. It now bumps
 the generation like every other notify. Proved by
 `a_notification_during_the_wait_spin_is_not_lost` (2,000 notifies sent as
-the driver starts waiting; it hung before the fix). Found by the callback
+the driver starts waiting, each wait bounded by 1 s, so the first lost
+wakeup fails the test in about a second). Found by the callback
 probe, whose driver waits with a 30 s timeout.
 
 ## Native safepoint polls
@@ -722,7 +723,7 @@ are in `crates/nw-exec/src/coordinator.rs`.
 | --- | --- |
 | `Reply::Callback { entry: GuestVa, args: [u64; 6] }` | The participant calls the translated guest function `entry` with `args` in RDI..R9 on its own thread, below its current frames, in a CPU epoch. Its imports are ordinary calls through the coordinator; it parks at polls like any guest code |
 | `Call::{Import(Request), Returned { rax }, Exiting { value }}` | What a parked participant posted. `Returned` is a callback's result; `Exiting` a run's end that asked for exit calls |
-| `Quiesced::calls`, `Sealed::calls` | Every posted call. `requests()` keeps yielding imports only, so drivers that never answer callbacks are unchanged |
+| `Quiesced::calls`, `Sealed::calls` | Every posted call. `requests()` yields the imports only: enough only for a driver that never answers `Callback` nor arms `call_at_exit` (directly or through a service). A driver of the `Dispatcher` must answer every call with `Dispatcher::answer` (its only entry; `serve` is crate-private), because key destructors make `Returned` and `Exiting` calls that `requests()` does not show and `resume` refuses while one is unanswered |
 | `Participant::returned(rax) -> Result<Reply, Error>` | Posts a callback's result; the answer continues the sequence: `Return` to the pending import, another `Callback`, or `Exit` |
 | `Participant::exiting(value) -> Result<Option<Reply>, Error>` | After the entry returns: `Ok(None)` unless armed; else posts `Exiting` and returns the answer (`Callback` or `Exit`) |
 | `Coordinator::call_at_exit(&Sealed, ParticipantId)` | Arms `Exiting` for that participant's run (O(1), idempotent); `OutOfOrder` outside a sealed epoch or for a slot that is not parked, blocked or reserved |
@@ -743,7 +744,13 @@ a callback's imports overwrite it (limit below).
   the native `callbacks` probe (destructor imports, polled loop, cancel).
 - **Decision: a typed `Call` enum instead of new `Request` fields** —
   because callback results and exits are not imports; `requests()`
-  filtering imports keeps every existing driver and test unchanged.
+  filtering imports keeps drivers that make no callbacks unchanged.
+- **Decision: `Dispatcher::answer` is the only dispatcher entry (`serve`
+  is `pub(crate)`)** — because the dispatcher answers with callbacks and
+  arms exit calls for key destructors, so a driver that served
+  `requests()` alone would leave `Returned`/`Exiting` unanswered and
+  never resume (a review reproduced the hang). Enforced by the compiler:
+  the probe and every test driver go through `answer`.
 - **Decision: depth bound 8, checked at `respond`/`complete`** — because
   the design note bounds nesting at 8, and checking where the driver
   answers lets it refuse in the same epoch instead of failing the guest
@@ -764,8 +771,14 @@ Costs. Per callback: O(1) coordinator work (depth, bits), one CPU epoch to
 run it and one sealed epoch to answer its result, plus an O(log C) entry
 lookup (C translated callbacks). Memory: 1 byte per slot for depth and two
 64-bit masks.
+An armed exit (`call_at_exit`) adds one sealed epoch for `Exiting`; a
+thread that ever set a destructor key therefore ends through at least one
+sealed epoch plus two per destructor (STARTUP_SERVICES.md, costs).
 
-Evidence: `tests/coordinator.rs` (the three tests above) and
+Evidence: `tests/coordinator.rs` (the tests above, and
+`a_reused_slot_starts_without_callback_depth_or_exit_call`: a slot whose
+participant ended by `Exit` eight callbacks deep, then one that ended
+after its exit call, nests eight again and returns normally) and
 `nw-exec-probe callbacks` through
 `key_destructors_run_as_callbacks_on_exiting_threads_repeat_100_times`
 (100 rounds, debug and release). Slowest quiescence during a polled
@@ -775,7 +788,8 @@ Limits: a callback's RDX and floating-point results are not kept; a
 callback's imports overwrite the run's frame copy, so a service needing the
 pending import's stack words reads them when first served; callbacks run on
 the host stack below the participant's frames (guest-stack nesting waits
-for #64).
+for #64); every thread that ever set a destructor key pays the exit
+epochs above, even when its destructors do nothing.
 
 ## Next slices
 

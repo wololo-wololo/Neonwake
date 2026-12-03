@@ -64,6 +64,10 @@ struct Record {
     /// Set once the thread's exit began (`ThreadExit` or `Call::Exiting`):
     /// its exit value and where its key destructors stand.
     exit: Option<(u64, Cleanup)>,
+    /// The process main thread: its return from the entry is process exit,
+    /// which runs no key destructors (FreeBSD `exit`); only its
+    /// `ThreadExit` runs them.
+    main: bool,
 }
 
 pub(super) struct Threads {
@@ -90,22 +94,26 @@ impl Threads {
         }
     }
 
-    /// Gives `participant` a new guest thread with `errno` as its errno
-    /// word (the main thread, started by the host). `Busy` if the slot
-    /// already runs a live thread; `Limit` at the object cap.
-    /// O(log N + log T).
+    /// Gives `participant` a new guest thread, started by the host, with
+    /// `errno` as its errno word; `main` marks the process main thread
+    /// (see `Record::main`). `Busy` if the slot already runs a live
+    /// thread; `Limit` at the object cap. O(log N + log T).
     pub(super) fn attach<T>(
         &mut self,
         waits: &mut Waits<T>,
         participant: ParticipantId,
         errno: GuestVa,
         joinable: bool,
+        main: bool,
     ) -> Result<Handle, WaitError> {
         if self.by_slot[participant.index()].is_some() {
             return Err(WaitError::Busy);
         }
         let thread = waits.thread()?;
         self.adopt(thread, participant, errno, joinable);
+        if let Some(record) = self.records.get_mut(&thread) {
+            record.main = main;
+        }
         Ok(thread)
     }
     /// Binds a thread object to the participant that runs it. A slot still
@@ -129,6 +137,7 @@ impl Threads {
                 errno,
                 values: Values::default(),
                 exit: None,
+                main: false,
             },
         );
     }
@@ -171,8 +180,13 @@ impl Threads {
     /// Begins the calling thread's exit with `value` (a `ThreadExit` call,
     /// or the end of its entry, `Call::Exiting`) and returns its first
     /// step ([`Self::unwind`]). A thread whose exit already began is
-    /// [`Error::Reentry`]: libthr panics when `pthread_exit` is called from
-    /// a destructor, and the driver aborts with it. O(log T) plus the step.
+    /// [`Error::ExitInDestructor`]: libthr panics when `pthread_exit` is
+    /// called from a destructor, and the driver aborts with it. O(log T)
+    /// plus the step.
+    /// Whether the calling participant runs the process main thread. O(log T).
+    pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        Ok(self.record(participant)?.main)
+    }
     pub(super) fn begin_exit(
         &mut self,
         participant: ParticipantId,
@@ -180,7 +194,7 @@ impl Threads {
     ) -> Result<Reply, Error> {
         let record = self.record(participant)?;
         if record.exit.is_some() {
-            return Err(Error::Reentry);
+            return Err(Error::ExitInDestructor);
         }
         record.exit = Some((value, Cleanup::default()));
         self.unwind(participant)
@@ -283,7 +297,10 @@ impl Threads {
         value: u64,
     ) -> Result<usize, Error> {
         let record = self.records.get(&thread).ok_or(Error::Host)?;
-        if let Some(destructor) = self.keys.due(&record.values) {
+        // The main thread's end without `ThreadExit` is process exit:
+        // its values are dropped with no destructor call.
+        let due = self.keys.due(&record.values).filter(|_| !record.main);
+        if let Some(destructor) = due {
             return Err(Error::KeyDestructor(destructor));
         }
         let record = self.forget(thread).ok_or(Error::Host)?;

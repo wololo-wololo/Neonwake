@@ -1049,19 +1049,46 @@ fn key_destructors_run_as_callbacks_on_the_exiting_thread() {
     let calls: Vec<_> = (0x30..0x34).map(|v| (E_D3, v, 0)).collect();
     assert_eq!(*log.lock().unwrap(), calls);
     // `pthread_exit` inside a destructor: libthr panics, so the session
-    // ends with Reentry.
+    // ends with ExitInDestructor.
     let mut d = Driver::new(Limits::DEFAULT);
     let log = destructors(&mut d);
     let main = d.main(|g| run_sets(g, 4));
     let ran = d.run_while(|_| !main.worker.is_finished());
-    assert_eq!(ran, Err(Error::Reentry));
-    assert_eq!(d.coordinator.failure(), Some(Error::Reentry));
+    assert_eq!(ran, Err(Error::ExitInDestructor));
+    assert_eq!(d.coordinator.failure(), Some(Error::ExitInDestructor));
     assert_eq!(*log.lock().unwrap(), [(E_D4, 0x30, 0)]);
     assert!(matches!(
         main.worker.join().unwrap(),
         Err(End::Fail(Error::Closed))
     ));
     d.join_workers();
+}
+
+/// FreeBSD: the main thread's return is process exit (`exit`), which runs
+/// no key destructors; only its `pthread_exit` runs them.
+#[test]
+fn the_main_threads_return_runs_no_destructors_but_its_thread_exit_does() {
+    for (exit, expected) in [(false, Ok(0x66)), (true, Err(0x67))] {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let log = destructors(&mut d);
+        let main = d.main(move |g| {
+            assert_eq!(g.call(Service::KeyCreate, &[E_D1])?, 1);
+            assert_eq!(g.call(Service::KeySetValue, &[1, 0x11])?, 0);
+            if exit {
+                g.call(Service::ThreadExit, &[0x67])?;
+            }
+            Ok(0x66)
+        });
+        let ended = match d.finish(main) {
+            Ok(value) => Ok(value),
+            Err(End::Exit(value)) => Err(value),
+            Err(End::Fail(error)) => panic!("{error:?}"),
+        };
+        assert_eq!(ended, expected);
+        d.close_clean();
+        let calls = if exit { vec![(E_D1, 0x11, 0)] } else { vec![] };
+        assert_eq!(*log.lock().unwrap(), calls);
+    }
 }
 
 #[test]
@@ -1195,9 +1222,9 @@ fn a_create_is_answered_only_by_start_threads() {
     while !d.coordinator.wait_for_request(LONG).unwrap().is_request() {}
     let quiesced = d.coordinator.quiesce(LONG).unwrap();
     let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
-    let (id, request) = sealed.requests().next().unwrap();
+    let (id, call) = sealed.calls().next().unwrap();
     d.dispatcher
-        .serve(&d.coordinator, &mut sealed, id, request)
+        .answer(&d.coordinator, &mut sealed, id, call)
         .unwrap();
     assert!(d.dispatcher.has_spawns());
     // Without `start_threads` the creator is unanswered.
@@ -1228,10 +1255,10 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     let mut threads = Threads::new();
     let slot = |i| ParticipantId::for_test(i);
     let a = threads
-        .attach(&mut waits, slot(0), GuestVa(0x80), true)
+        .attach(&mut waits, slot(0), GuestVa(0x80), true, false)
         .unwrap();
     assert_eq!(
-        threads.attach(&mut waits, slot(0), GuestVa(0x80), true),
+        threads.attach(&mut waits, slot(0), GuestVa(0x80), true, false),
         Err(WaitError::Busy)
     );
     assert_eq!(threads.caller(slot(0)), Ok(a));
@@ -1264,7 +1291,7 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     assert_eq!(threads.live(), 0);
     // A guest fault is returned for the driver to abort with.
     let c = threads
-        .attach(&mut waits, slot(2), GuestVa(0x90), false)
+        .attach(&mut waits, slot(2), GuestVa(0x90), false, false)
         .unwrap();
     let fault = Error::Memory(MemoryError::Permission);
     assert_eq!(threads.exited(&mut waits, c.raw(), Err(fault)), Err(fault));
@@ -1276,7 +1303,7 @@ fn a_refused_key_destructor_changes_nothing() {
     let mut threads = Threads::new();
     let slot = ParticipantId::for_test(3);
     let thread = threads
-        .attach(&mut waits, slot, GuestVa(0x80), true)
+        .attach(&mut waits, slot, GuestVa(0x80), true, false)
         .unwrap();
     let key = threads.keys.create(0xd0).unwrap();
     assert_eq!(threads.set(slot, key, 9), Ok(Ok(0)));

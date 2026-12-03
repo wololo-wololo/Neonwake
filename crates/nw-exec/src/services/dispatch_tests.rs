@@ -309,12 +309,12 @@ impl Driver {
         self.epochs += 1;
         let now = super::super::waits::now(self.dispatcher.clock()).unwrap();
         self.dispatcher.waits().expire(now);
-        let requests: Vec<_> = sealed.requests().collect();
+        let calls: Vec<_> = sealed.calls().collect();
         let mut served = Ok(());
-        for (id, request) in requests {
+        for (id, call) in calls {
             served = served.and_then(|()| {
                 self.dispatcher
-                    .serve(&self.coordinator, &mut sealed, id, request)
+                    .answer(&self.coordinator, &mut sealed, id, call)
             });
         }
         let served = served.and_then(|()| {

@@ -1921,7 +1921,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         for (tag, steps) in scripts.into_iter().enumerate() {
             let thread = GuestThread::start(coordinator, pool, &call(target), tag as u64)?;
             let handle = dispatcher
-                .attach(thread.id(), thread.errno(), false)
+                .attach_created(thread.id(), thread.errno(), false)
                 .map_err(|_| Error::Host)?;
             table[thread.id().index()] = Some(Live {
                 tp: thread.tp(),
@@ -2003,7 +2003,8 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
                                     args,
                                     rsp: request.rsp,
                                 };
-                                dispatcher.serve(coordinator, &mut sealed, id, request)?;
+                                let call = Call::Import(request);
+                                dispatcher.answer(coordinator, &mut sealed, id, call)?;
                             }
                             Step::Finish(value) => {
                                 let at = GuestVa(live.tp.0 - 8);

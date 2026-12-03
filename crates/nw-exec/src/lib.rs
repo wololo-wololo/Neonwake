@@ -69,6 +69,10 @@ pub enum Error {
     /// A [`coordinator::Reply::Callback`] would nest deeper than
     /// [`coordinator::MAX_CALLBACK_DEPTH`] callbacks on one participant.
     CallbackDepth,
+    /// A guest thread called `ThreadExit` (`pthread_exit`) while its exit
+    /// was already running key destructors: libthr panics there, so the
+    /// session stops (#67).
+    ExitInDestructor,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -114,6 +118,7 @@ impl Error {
             Self::Exited => "guest-thread-exited",
             Self::KeyDestructor(_) => "key-destructor",
             Self::CallbackDepth => "callback-depth",
+            Self::ExitInDestructor => "exit-in-destructor",
         }
     }
 }
