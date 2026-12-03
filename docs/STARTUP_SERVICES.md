@@ -228,7 +228,8 @@ overflow and never saturates, and an infinite guest timeout must reach the
 kernel wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time
 to a monotonic deadline once. Before a wall origin is set it is `NotStarted`,
 never an implied zero offset. A wall time that has already passed becomes the
-current instant. Readings take `&self`. Only the bootstrap mutates the start
+current instant. `rdtscp()` returns the `Tsc` reading and `TSC_AUX` (0) for a
+translated `RDTSCP`. Readings take `&self`. Only the bootstrap mutates the start
 mark and the wall offset. All clock operations are O(1).
 
 ## Evidence
@@ -363,45 +364,111 @@ They are caught now. CI and contributor review are still required.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
   other crates' tests. It is a dev-dependency feature only.
 
-## Decisions needing wololo's agreement
+## Decisions made, and why
 
-- **[WOLOLO/#63]** An unreadable stack-argument slot is a host failure
-  (`Error::Stack`) that ends the session, not a guest error code. A native
-  callee would fault on the same read.
-- **[WOLOLO/#64]** Only `OutOfBounds`, `Permission` and `Overflow` from a range
-  check are guest faults. Any other port error is a host failure. The real
-  port must report bad guest ranges with exactly these errors.
-- **[WOLOLO]** A zero-length buffer at a non-null address touches no memory and
-  is accepted even when that address is unmapped. Null is still rejected
-  where declared.
-- **[WOLOLO]** Outputs are checked at decode time and again before writing.
-  If the recheck fails after a provider has had side effects, the provider
+- **An unreadable stack-argument slot is a host failure (`Error::Stack`) that
+  ends the session, not a guest error code.** Decision: host failure — because
+  a native callee would fault on the same read before it could return a code,
+  and the SysV psABI gives the caller no error path for its own argument
+  area. #63's port must report the read failure, never a guest code.
+  Implemented: `decode` reads stack slots with one checked read and returns
+  `Error::Stack`; test
+  `unreadable_stack_slots_are_a_host_failure_never_a_guest_code`.
+- **Only `OutOfBounds`, `Permission` and `Overflow` from a range check are
+  guest faults; any other port error is a host failure.** Decision: these
+  three — because they are the errors that describe the guest's own range
+  (unmapped, not permitted, wrapping); every other error describes host
+  state. #64's port must report bad guest ranges with exactly these errors.
+  Implemented: `checked` in `services/marshal.rs`; test
+  `host_check_failures_are_never_guest_faults`.
+- **A zero-length buffer at a non-null address touches no memory and is
+  accepted even when that address is unmapped; null is still rejected where
+  declared.** Decision: accept — because no byte is read or written, so
+  there is no guest range to fault on, while a declared non-null rule is about
+  the pointer, not the bytes. Implemented: the
+  `len > 0` guards in `decode` and `Args::write`; tests
+  `length_relations_are_capped_and_checked_before_use` and
+  `a_zero_length_output_at_a_hole_is_written_without_touching_memory`.
+- **Outputs are checked at decode time and again before writing.** Decision:
+  check twice; if the recheck fails after a provider side effect, the provider
   undoes what it can (see Provider obligations) and replies with the fault
-  code. Each wait service must specify the side effects it cannot undo, for
-  example a mutex that is still held.
-- **[WOLOLO]** Large guest buffers use `Buffer`: checked whole and copied by
-  the provider in bounded chunks, capped at 64 MiB per call. Staged arguments
-  stay capped at 64 KiB per call.
-- **[WOLOLO/#63]** `Memory(Busy)` from decoding is contention, not a guest
-  error. The provider blocks and retries or aborts, and never returns a guest
-  code for it.
+  code — because guest memory can change between decode and write, and a
+  fault code is what a native callee would return after a failed copy-out.
+  Each wait service states the side effects it cannot undo, for example a
+  mutex that is still held. Implemented: `Args::write` rechecks every
+  destination before the first write; tests
+  `outputs_are_rechecked_before_the_first_write`,
+  `outputs_are_written_all_or_nothing`.
+- **Large guest buffers use `Buffer`, checked whole and copied by the provider
+  in bounded chunks, capped at 64 MiB per call; staged arguments stay capped
+  at 64 KiB per call.** Decision: these caps — because staging copies into
+  host memory, so it must stay small, while chunked copies keep host memory
+  bounded for large guest I/O. Implemented: `MAX_UNSTAGED`, `MAX_COPY`; tests
+  `unstaged_buffers_are_checked_whole_and_copied_in_chunks`,
+  `length_relations_are_capped_and_checked_before_use`.
+- **`Memory(Busy)` from decoding is contention, not a guest error.** Decision:
+  never a guest code; the provider blocks and retries, or aborts — because
+  Busy describes another owner holding the backing, not the guest's range.
+  #63's driver retries in a later sealed epoch. Implemented: `checked` passes
+  Busy through as a host error; test
+  `host_copy_failures_abort_and_never_become_guest_codes`.
 
-- **[WOLOLO/#65]** Weak imports with no provider are blocked and never bound to
-  null. ELF would resolve them to zero, but #62 leaves weak policy unverified. A
-  provider author can register a `DiagnosticTrap` to allow one explicitly. This
-  is not equivalent to ELF null resolution. A trap binding gives the weak symbol
-  a non-null address, so guest code that guards a call with `if (&sym)` takes
-  the call path and stops at the trap, where an ELF null would skip it. Choosing
-  between a trap and a null binding is part of #65's weak policy.
-- **[WOLOLO/#65]** Versions match exactly. A compatibility range needs #65's
-  version policy first.
-- **[WOLOLO/#65]** Unreferenced undefined symbols are still required (see Limits).
-- **[WOLOLO]** Absolute wall-clock waits are converted to a monotonic deadline
-  once, at wait start, and later `set_wall` calls do not move them. POSIX
-  realtime waits would follow the change. The alternative is to reject absolute
-  wall waits in v1.
-- **[WOLOLO/#63]** The virtual TSC assumes #63 translates `RDTSC`/`RDTSCP` into a
-  `Tsc` read. Native pass-through needs an invariant host TSC reported as
-  `tsc_hz`. The `TSC_AUX` value is still open.
-- **[WOLOLO/#65]** Undefined `STT_NOTYPE` imports are treated as functions for
-  provider binding. Object, TLS and other kinds still block.
+The zero-length write path was mutation-checked in this revision: removing the
+write-time `len == 0` skip fails
+`a_zero_length_output_at_a_hole_is_written_without_touching_memory`, and
+removing each decode-time `len > 0` guard fails a test; sources restored
+exactly.
+
+- **Weak imports with no provider are blocked, never bound to null.** Decision:
+  block, with an explicit `DiagnosticTrap` as the only opt-in — because #62
+  leaves weak policy unverified and a silent null binding would change guest
+  control flow without evidence. A trap is not ELF null resolution: it gives
+  the symbol a non-null address, so guest code that guards a call with
+  `if (&sym)` takes the call path and stops at the trap, where an ELF null would
+  skip it. That stop is visible, which is the fail-closed outcome. #65's weak
+  policy may add null binding later as a per-import choice backed by evidence.
+  Implemented: `classify` in `services/preflight.rs` binds a trap only for a
+  weak import; tests `weak_imports_may_bind_a_trap_but_never_an_invented_null`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+- **Versions match exactly.** Decision: exact match — because no
+  version-compatibility data exists, and a range would accept an unverified ABI.
+  A range needs #65's version policy and evidence first. Implemented: the
+  registry key includes both versions; test
+  `versions_match_exactly_in_both_namespaces`.
+- **Unreferenced undefined symbols are still required** (see Limits). Decision:
+  required — because relocation counts do not show runtime lookup, so
+  `relocation_uses == 0` does not prove a symbol is unused. Implemented:
+  `preflight` never reads `relocation_uses`; test
+  `real_report_blocks_missing_required_and_non_function_imports` asserts zero
+  uses for both blocked imports.
+- **Absolute wall-clock waits are converted to a monotonic deadline once, at
+  wait start; later `set_wall` calls do not move them.** Decision: convert once,
+  rather than follow wall changes (POSIX) or reject absolute waits — because it
+  keeps every deadline in the one monotonic domain the kernel waits on, needs no
+  rescan of waiters on `set_wall`, and only the bootstrap sets the wall offset,
+  so no startup wait can observe the difference. Rejecting would block guests
+  that use absolute timed waits for no gain. Implemented:
+  `GuestClock::wall_deadline`; test
+  `wall_changes_never_move_monotonic_time_or_deadlines`.
+- **The virtual TSC is read through #63's translator.** Decision: #63 translates
+  `RDTSC`/`RDTSCP` into a `Tsc` read; native pass-through is not used — because
+  the guest must see exactly `tsc_hz` ticks per monotonic second, which the host
+  TSC does not guarantee. `RDTSCP` returns `TSC_AUX` = 0 in ECX — because the
+  coordinator models no guest CPU placement, 0 is a valid CPU number, and the
+  host value would expose host CPU layout and vary between runs. Implemented:
+  `clock::TSC_AUX` and `GuestClock::rdtscp` in `nw-kernel`; test
+  `tsc_and_reported_frequency_agree_by_construction`. The translator's
+  `RDTSC`/`RDTSCP` lowering calls these; it lands with the #63 native import
+  path.
+- **Undefined `STT_NOTYPE` imports are treated as functions for provider
+  binding.** Decision: function — because assemblers and linkers commonly emit
+  undefined references as `STT_NOTYPE`, and a provider binding is a function
+  entry. Object, TLS and other kinds still block, since they need data
+  placement. Implemented: `STT_NOTYPE`/`STT_FUNC` check in `classify`; tests
+  `guest_supplied_definitions_and_linkage_failures_are_not_service_bindings`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+
+The new code of this revision was mutation-checked and restored exactly:
+`TSC_AUX` 1, `rdtscp` reading monotonic nanoseconds instead of ticks, and
+preflight skipping unreferenced imports each failed a test. The earlier
+decisions are covered by the mutation list in Evidence.
