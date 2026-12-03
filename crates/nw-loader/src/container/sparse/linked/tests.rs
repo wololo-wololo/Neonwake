@@ -360,7 +360,7 @@ fn resolver_sees_each_missing_dependency_index_and_refuses_before_storage() {
     }
     impl services::Resolver for Probe {
         type Token = ();
-        type Guests = u32;
+        type Guests<'r> = u32;
         fn slots(&self) -> usize {
             0
         }
@@ -373,7 +373,7 @@ fn resolver_sees_each_missing_dependency_index_and_refuses_before_storage() {
         fn index(&self, _: ()) -> Result<usize, services::Error> {
             Err(services::Error::Identity)
         }
-        fn check_guests(&self, _: &LinkageReport<'_>) -> Result<u32, services::Error> {
+        fn check_guests<'r>(&'r self, _: &'r LinkageReport<'r>) -> Result<u32, services::Error> {
             if self.refuse {
                 Err(services::Error::Conflict)
             } else {

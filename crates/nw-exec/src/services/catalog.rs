@@ -55,9 +55,30 @@ pub struct Catalog {
     workspace: usize,
 }
 /// Per-report guest facts for `GuestNeeded` entries, one per distinct module
-/// identity. Valid only for the exact plan whose report produced them.
-pub struct GuestFacts {
-    plan: usize,
+/// identity. They borrow the exact report and catalog that produced them, so
+/// they cannot outlive either; `supplies` also refuses them for any other live
+/// report (pointer identity) or any other catalog (generation).
+///
+/// ```compile_fail,E0597
+/// use nw_exec::services::catalog::Catalog;
+/// use nw_loader::container::{
+///     linkage::LinkageReport,
+///     sparse::{Role, linked::services::Resolver},
+///     test_fixtures::{Spec, bytes, checked},
+/// };
+/// fn stale(catalog: &Catalog) {
+///     let inputs = vec![bytes(&Spec::importer(), Role::Main)];
+///     let facts = {
+///         let plan = checked(&inputs);
+///         let report = LinkageReport::new(&plan, Default::default()).unwrap();
+///         catalog.check_guests(&report).unwrap()
+///     };
+///     drop(facts);
+/// }
+/// ```
+pub struct GuestFacts<'r> {
+    report: &'r LinkageReport<'r>,
+    generation: u64,
     identities: Vec<Identified>,
 }
 #[derive(Clone, Copy, Default)]
@@ -315,7 +336,7 @@ impl Catalog {
 }
 impl Resolver for Catalog {
     type Token = Token;
-    type Guests = GuestFacts;
+    type Guests<'r> = GuestFacts<'r>;
     fn slots(&self) -> usize {
         self.registry.len()
     }
@@ -341,11 +362,12 @@ impl Resolver for Catalog {
         }
         Ok(token.slot as usize)
     }
-    /// O(S log P + D log(C + E + G)) for S symbols and D declarations, plus one
-    /// fallible allocation of one fact per distinct guest-needed identity
-    /// (charged in `workspace_bound`). Refuses mixed guest/catalog claims of a
-    /// symbol or of a dependency declaration before any storage is created.
-    fn check_guests(&self, report: &LinkageReport<'_>) -> Result<GuestFacts, Error> {
+    /// O(S log P + N log(C + E + G)) for S symbols and N declaration records
+    /// (N >= D dependency records, N <= 16,384), plus one fallible allocation
+    /// of one fact per distinct guest-needed identity (charged in
+    /// `workspace_bound`). Refuses mixed guest/catalog claims of a symbol or of
+    /// a dependency declaration before any storage is created.
+    fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>) -> Result<GuestFacts<'r>, Error> {
         for req in report.symbols() {
             if (req.definition != Definition::Undefined || req.outcome == Outcome::ExactCandidate)
                 && let Some(identity) = req.identity
@@ -368,18 +390,18 @@ impl Resolver for Catalog {
                 return Err(Error::Conflict);
             }
         }
+        let mut sonames = 0u64;
+        for d in declarations {
+            if d.module_index >= MODULE_BITS {
+                return Err(Error::Limit);
+            }
+            if d.kind == DeclarationKind::Soname {
+                sonames |= 1 << d.module_index;
+            }
+        }
         let mut identities = reserve(self.guest_modules.len())?;
         identities.resize(self.guest_modules.len(), Identified::default());
         if !identities.is_empty() {
-            let mut sonames = 0u64;
-            for d in declarations {
-                if d.module_index >= MODULE_BITS {
-                    return Err(Error::Limit);
-                }
-                if d.kind == DeclarationKind::Soname {
-                    sonames |= 1 << d.module_index;
-                }
-            }
             // An exact outcome has exactly one candidate in the whole supplied
             // set, so every exact import of one identity names one exporter.
             for (i, dep) in report.dependencies().iter().enumerate() {
@@ -409,7 +431,8 @@ impl Resolver for Catalog {
             }
         }
         Ok(GuestFacts {
-            plan: plan_address(report),
+            report,
+            generation: self.generation,
             identities,
         })
     }
@@ -419,7 +442,12 @@ impl Resolver for Catalog {
     /// when, in this report, exactly one supplied module exports its identity,
     /// that module declares no SONAME, and the declaring importer's own module
     /// import of that identity resolves exactly to it. Never a filename record.
-    fn supplies(&self, guests: &GuestFacts, report: &LinkageReport<'_>, dependency: usize) -> bool {
+    fn supplies(
+        &self,
+        guests: &GuestFacts<'_>,
+        report: &LinkageReport<'_>,
+        dependency: usize,
+    ) -> bool {
         let Some(d) = report
             .dependencies()
             .get(dependency)
@@ -432,7 +460,8 @@ impl Resolver for Catalog {
             (NamespaceFamily::Newer, DeclarationKind::ModuleImport) => self.claims(d),
             (NamespaceFamily::Elf, DeclarationKind::Needed) => {
                 self.elf.binary_search(&d.name).is_ok()
-                    || (guests.plan == plan_address(report)
+                    || (guests.generation == self.generation
+                        && same_report(guests.report, report)
                         && d.module_index < MODULE_BITS
                         && self
                             .guest_needed(d.name)
@@ -451,9 +480,13 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
     v.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
     Ok(v)
 }
-/// Identity of the exact plan a report borrows; facts never transfer to another.
-fn plan_address(report: &LinkageReport<'_>) -> usize {
-    std::ptr::from_ref(report.plan()).addr()
+/// Whether two borrowed reports are the same live report. Facts borrow their
+/// report, so it cannot be dropped and its address reused while they exist.
+fn same_report(a: &LinkageReport<'_>, b: &LinkageReport<'_>) -> bool {
+    std::ptr::eq(
+        std::ptr::from_ref(a).cast::<()>(),
+        std::ptr::from_ref(b).cast::<()>(),
+    )
 }
 
 #[cfg(test)]

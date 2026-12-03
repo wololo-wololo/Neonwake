@@ -671,6 +671,39 @@ fn facts_from_another_plan_never_supply() {
     let bad_report = LinkageReport::new(&bad_plan, Default::default()).unwrap();
     assert!(!catalog.supplies(&facts, &bad_report, 0));
     assert!(!catalog.supplies(&facts, &good_report, 99));
+    // A second live report of the same plan is a different report too. (A
+    // dropped report cannot be reused: facts borrow it; see the compile-fail
+    // example on GuestFacts.)
+    let again = LinkageReport::new(&good_plan, Default::default()).unwrap();
+    assert!(!catalog.supplies(&facts, &again, 0));
+    assert!(catalog.supplies(&catalog.check_guests(&again).unwrap(), &again, 0));
+}
+
+#[test]
+fn facts_from_another_catalog_never_supply() {
+    let (main, companion) = companion_profile();
+    let inputs = modules(&[main, companion]);
+    let plan = checked(&inputs);
+    let report = LinkageReport::new(&plan, Default::default()).unwrap();
+    let first = guest_catalog();
+    let facts = first.check_guests(&report).unwrap();
+    assert!(first.supplies(&facts, &report, 0));
+    // Identical content but another catalog: its generation differs.
+    let same = guest_catalog();
+    assert!(!same.supplies(&facts, &report, 0));
+    // Another catalog whose fact index 0 names a different identity.
+    let other = build(
+        &[],
+        &[],
+        &[GuestNeeded {
+            soname: COMPANION.soname,
+            module: b"zzz",
+            version: 9,
+        }],
+    )
+    .unwrap();
+    assert!(!other.supplies(&facts, &report, 0));
+    assert!(!other.supplies(&other.check_guests(&report).unwrap(), &report, 0));
 }
 
 #[test]

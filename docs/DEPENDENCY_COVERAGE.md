@@ -56,11 +56,15 @@ implemented, signature-exact provider or a unique guest definition.
 
 ### Resolver interface
 
-The `nw_loader` `services::Resolver` trait gained an associated `Guests` type.
-`check_guests(&report) -> Result<Guests, Error>` computes per-report facts once.
-The link gate then calls `supplies(&guests, &report, dependency_index)` for each
-`MissingProvider` dependency. `supplies` answers `false` for any other outcome or
-index, and the catalog's facts answer `false` for a report of a different plan.
+The `nw_loader` `services::Resolver` trait gained a lifetime-bound associated
+type `Guests<'r>`. `check_guests(&'r self, &'r report) -> Result<Guests<'r>, Error>`
+computes per-report facts once. The link gate then calls
+`supplies(&guests, &report, dependency_index)` for each `MissingProvider`
+dependency. `supplies` answers `false` for any other outcome or index. The
+catalog's `GuestFacts<'r>` borrow the report and catalog that produced them, so
+they cannot outlive either (a compile-fail example checks this). Its `supplies`
+also ignores facts from another live report, compared by pointer identity, and
+from another catalog, compared by generation, even one with identical content.
 `NoServices` uses `()` and supplies nothing. This design replaces a per-call
 module scan (quadratic in duplicated `DT_NEEDED` records) with one linear pass.
 
@@ -186,7 +190,7 @@ Authored tests cover both namespace directions with identical name bytes, exact
 bytes and versions, guest/catalog conflicts for exact, ambiguous and other-version
 module and ELF claims, ambiguity without fallback, partial families, every ELF and
 guest-needed construction refusal, the SONAME-less rule and each of its refusal
-conditions, facts from another plan, summary counts, a loader gate probe that
+conditions, facts from another report, plan or catalog, summary counts, a loader gate probe that
 proves resolver refusals occur with no storage phase, the manifest accept/reject
 table with line numbers and limits, and `startup-check` with and without a
 manifest. Compiled mutations of each new rule are caught; see the pull request.

@@ -24,8 +24,13 @@ pub enum Error {
 pub trait Resolver {
     type Token: Copy + Eq;
     /// Per-report facts computed once by `check_guests` and consulted by every
-    /// later `supplies` call for the same report. Never retained in an image.
-    type Guests;
+    /// later `supplies` call for the same report. They borrow the resolver and
+    /// the report, so they cannot outlive either, and are never retained in an
+    /// image. Implementations must refuse facts issued for another report or by
+    /// another resolver.
+    type Guests<'r>
+    where
+        Self: 'r;
     fn slots(&self) -> usize;
     fn workspace_bound(&self) -> usize;
     fn find(&self, identity: Identity<'_>) -> Result<Option<Self::Token>, Error>;
@@ -34,13 +39,14 @@ pub trait Resolver {
     /// policy: symbols and dependency declarations that both the guest set and
     /// the catalog claim refuse with `Conflict`. Runs before any storage exists.
     /// This is separate from looking up a missing symbol.
-    fn check_guests(&self, report: &LinkageReport<'_>) -> Result<Self::Guests, Error>;
+    fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>)
+    -> Result<Self::Guests<'r>, Error>;
     /// Whether `report.dependencies()[dependency]` is supplied. Implementations
     /// must answer `false` for every outcome other than `MissingProvider` and
     /// for an index outside the report; `guests` is this report's own result.
     fn supplies(
         &self,
-        guests: &Self::Guests,
+        guests: &Self::Guests<'_>,
         report: &LinkageReport<'_>,
         dependency: usize,
     ) -> bool;
@@ -48,7 +54,7 @@ pub trait Resolver {
 pub struct NoServices;
 impl Resolver for NoServices {
     type Token = ();
-    type Guests = ();
+    type Guests<'r> = ();
     fn slots(&self) -> usize {
         0
     }
@@ -86,7 +92,7 @@ pub struct Summary {
 pub fn summarize<R: Resolver>(
     report: &LinkageReport<'_>,
     resolver: &R,
-    guests: &R::Guests,
+    guests: &R::Guests<'_>,
 ) -> Summary {
     let mut summary = Summary::default();
     for (i, d) in report.dependencies().iter().enumerate() {
