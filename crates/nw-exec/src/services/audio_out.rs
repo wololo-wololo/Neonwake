@@ -133,8 +133,9 @@ pub trait Stream: Send {
 
 /// A blocked caller and what it waits for.
 enum Pending<T> {
-    /// A granule copied at the call, queued once there is room.
-    Granule(T, Vec<u8>),
+    /// A granule copied at the call into the port's `copy`, queued once
+    /// there is room.
+    Granule(T),
     /// A drain: done once every queued granule has played.
     Drain(T),
 }
@@ -146,6 +147,9 @@ struct Port<T> {
     /// Set by the first device failure; every later output is EIO.
     failed: bool,
     pending: Option<Pending<T>>,
+    /// The blocked granule's bytes. Its capacity is kept, so only a port's
+    /// first block allocates.
+    copy: Vec<u8>,
 }
 impl<T> Port<T> {
     /// Unplayed granules, or EIO (marking the port failed) if the device
@@ -189,6 +193,8 @@ pub struct Ports<T> {
     ports: BTreeMap<u64, Port<T>>,
     /// Handles start at 1 and are never reused.
     next: u64,
+    /// Ports with a blocked caller, so `has_pending` is O(1).
+    blocked: usize,
 }
 impl<T> Ports<T> {
     /// `depth` is 1 to MAX_DEPTH unplayed granules per port.
@@ -199,6 +205,7 @@ impl<T> Ports<T> {
             depth,
             ports: BTreeMap::new(),
             next: 1,
+            blocked: 0,
         })
     }
     /// Opens a device stream and returns a new handle. EAGAIN at
@@ -222,6 +229,7 @@ impl<T> Ports<T> {
                 queued: 0,
                 failed: false,
                 pending: None,
+                copy: Vec::new(),
             },
         );
         Ok(handle)
@@ -240,7 +248,8 @@ impl<T> Ports<T> {
     /// caller's token (and a copy of its granule) until `progress`. EBADF
     /// for a bad handle, EBUSY while another caller is blocked on the
     /// port, EIO after a device failure, ENOMEM if the copy cannot be
-    /// allocated. O(log P + B) for B granule bytes.
+    /// allocated. O(log P + B) for B granule bytes; only a port's first
+    /// block allocates (its copy buffer is reused).
     pub fn output<E>(
         &mut self,
         handle: u64,
@@ -261,24 +270,24 @@ impl<T> Ports<T> {
             Ok(n) => n,
             Err(e) => return Ok(Err(e)),
         };
-        let pending = match granule {
+        match granule {
             None if unplayed == 0 => return Ok(Ok(Step::Done)),
             Some(bytes) if unplayed < depth => return Ok(port.queue(bytes).map(|()| Step::Done)),
-            None => None,
+            None => {}
             Some(bytes) => {
-                let mut copy = Vec::new();
-                if copy.try_reserve_exact(bytes.len()).is_err() {
+                port.copy.clear();
+                if port.copy.try_reserve_exact(bytes.len()).is_err() {
                     return Ok(Err(Errno::ENOMEM));
                 }
-                copy.extend_from_slice(bytes);
-                Some(copy)
+                port.copy.extend_from_slice(bytes);
             }
-        };
+        }
         let token = block()?;
-        port.pending = Some(match pending {
-            Some(copy) => Pending::Granule(token, copy),
+        port.pending = Some(match granule {
+            Some(_) => Pending::Granule(token),
             None => Pending::Drain(token),
         });
+        self.blocked += 1;
         Ok(Ok(Step::Blocked))
     }
     /// Closes a port and drops its stream. Returns the blocked caller's
@@ -286,11 +295,13 @@ impl<T> Ports<T> {
     /// handle. O(log P).
     pub fn close(&mut self, handle: u64) -> Result<Option<T>, Errno> {
         let port = self.ports.remove(&handle).ok_or(Errno::EBADF)?;
-        Ok(port.pending.map(Pending::token))
+        let token = port.pending.map(Pending::token);
+        self.blocked -= usize::from(token.is_some());
+        Ok(token)
     }
-    /// Whether any caller is blocked.
+    /// Whether any caller is blocked. O(1).
     pub fn has_pending(&self) -> bool {
-        self.ports.values().any(|p| p.pending.is_some())
+        self.blocked != 0
     }
     /// Answers every blocked caller the device has made room for: a
     /// granule is queued then and answered `Ok`, a drain is answered `Ok`
@@ -310,18 +321,25 @@ impl<T> Ports<T> {
                 Ok(_) => continue,
             };
             let result = match port.pending.take() {
-                Some(Pending::Granule(token, bytes)) => {
-                    (token, ready.and_then(|()| port.queue(&bytes)))
+                Some(Pending::Granule(token)) => {
+                    // Taking the buffer moves it without allocating; it is
+                    // put back so its capacity serves the next block.
+                    let bytes = std::mem::take(&mut port.copy);
+                    let queued = ready.and_then(|()| port.queue(&bytes));
+                    port.copy = bytes;
+                    (token, queued)
                 }
                 Some(Pending::Drain(token)) => (token, ready),
                 None => continue,
             };
+            self.blocked -= 1;
             answer(result.0, result.1);
         }
     }
     /// Removes every blocked caller and returns their tokens, for session
     /// cancellation. Ports stay open. O(P).
     pub fn drain(&mut self) -> Vec<T> {
+        self.blocked = 0;
         self.ports
             .values_mut()
             .filter_map(|p| p.pending.take().map(Pending::token))
@@ -335,7 +353,7 @@ impl<T> Ports<T> {
 impl<T> Pending<T> {
     fn token(self) -> T {
         match self {
-            Self::Granule(token, _) | Self::Drain(token) => token,
+            Self::Granule(token) | Self::Drain(token) => token,
         }
     }
 }
