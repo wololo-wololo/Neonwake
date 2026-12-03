@@ -86,8 +86,9 @@ const FUSERALLOWED: u32 = O_ACCMODE
     | O_NAMEDATTR
     | O_CLOFORK;
 /// Defined flags whose effect cannot be provided: a path-only descriptor,
-/// verified execution and named attributes. EOPNOTSUPP, never ignored.
-const UNSUPPORTED_FLAGS: u32 = O_PATH | O_VERIFY | O_NAMEDATTR;
+/// verified execution, named attributes and advisory locks. EOPNOTSUPP,
+/// never ignored: separate opens in one process can conflict on a lock.
+const UNSUPPORTED_FLAGS: u32 = O_PATH | O_VERIFY | O_NAMEDATTR | O_SHLOCK | O_EXLOCK;
 
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
@@ -100,7 +101,8 @@ pub const SEEK_HOLE: i32 = 4;
 pub(super) type Answer = Result<Result<u64, Errno>, Error>;
 
 /// Normalizes an absolute guest path into the kernel's `/mount/path` form.
-/// Empty and `.` components are dropped (`//`, `/./`); `..` is refused
+/// Empty and `.` components are dropped (`//`, `/./`), with a trailing slash
+/// retained when the final component requires a directory; `..` is refused
 /// whole (ENOTCAPABLE), never resolved; a relative path is EOPNOTSUPP (no
 /// working directory is modelled); an empty path is ENOENT; a component
 /// above NAME_MAX is ENAMETOOLONG. A component that no manifest entry can
@@ -137,6 +139,9 @@ pub fn normalize(path: &[u8]) -> Result<String, Errno> {
     }
     if missing || out.is_empty() {
         return Err(Errno::ENOENT);
+    }
+    if path.ends_with(b"/") || path.ends_with(b"/.") {
+        out.push('/');
     }
     Ok(out)
 }
@@ -316,11 +321,17 @@ impl Files {
             Ok(path) => path,
             Err(errno) => return Ok(Err(errno)),
         };
-        let handle = match self.services.open_file(&path) {
+        let directory = path.ends_with('/');
+        let lookup = path.strip_suffix('/').unwrap_or(&path);
+        let handle = match self.services.open_file(lookup) {
             Ok(handle) => handle,
             Err(KernelError::InvalidPath) => return Ok(Err(Errno::ENOENT)),
             Err(error) => return Err(host(error)),
         };
+        if directory {
+            self.services.close_file(handle).map_err(host)?;
+            return Ok(Err(Errno::ENOTDIR));
+        }
         match self.services.file_len(handle) {
             Ok(size) if size <= IOSIZE_MAX => Ok(Ok((handle, size))),
             other => {
@@ -655,6 +666,9 @@ mod tests {
             (&b"/app/data.bin"[..], Ok("/app/data.bin")),
             (b"//app///sub/./x", Ok("/app/sub/x")),
             (b"/app/.hidden", Ok("/app/.hidden")),
+            (b"/app/data.bin/", Ok("/app/data.bin/")),
+            (b"/app/data.bin/.", Ok("/app/data.bin/")),
+            (b"/app/data.bin//./", Ok("/app/data.bin/")),
             (b"/app/...", Ok("/app/...")),
             (b"", Err(Errno::ENOENT)),
             (b"/", Err(Errno::ENOENT)),

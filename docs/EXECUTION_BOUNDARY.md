@@ -36,11 +36,13 @@ console formats and target boot are explicitly separate. No game input is needed
 Audit all declared function extents before allocating executable storage. Whitelist
 individual instruction encodings, operand forms, direct import targets and balanced
 stack adjustments. Reject unknown instructions, raw guest pointers, unsupported FS/GS access,
-syscalls, arbitrary indirect branches, unwind and recursive callbacks. The only admitted
-loop form is a backward conditional branch to an earlier instruction start at the same
-stack depth, with an inserted safepoint poll (#63, see
-[native safepoint polls](EXECUTION_COORDINATOR.md#native-safepoint-polls)); every other
-loop or backward branch is rejected.
+syscalls, arbitrary indirect branches, unwind and recursive callbacks. Direct `Jcc`
+and `JMP` branches are admitted to an instruction start of the same function at the
+same stack depth; every back-edge among them (including a branch to itself) gets an
+inserted safepoint poll, and forward branches, which cannot close a cycle, get none
+(#63, see [native safepoint polls](EXECUTION_COORDINATOR.md#native-safepoint-polls)).
+`LOOP`/`JRCXZ`, indirect transfers, direct calls and `REP` string instructions are
+rejected with a typed `Error::Unpolled` reason.
 Native translation is a derived immutable code cache, not another guest-memory
 source of truth. Hold canonical read leases for code and import slots while it is
 used. Guest data and per-thread TLS use checked nw-memory operations through real
@@ -124,7 +126,7 @@ loads. The executor supports selected volatile-register integer moves/additions,
 ADC, NOP/RET, the alignment query, balanced eight-byte stack adjustments, bounded
 red-zone RAX loads/stores, self-XOR XMM instructions, calls through the registered
 GOT service token, the static TLS load described above, DEC of a volatile register
-and polled backward conditional branches (#63). All other encodings fail before RX
+and direct `Jcc`/`JMP` branches with polled back-edges (#63). All other encodings fail before RX
 allocation. The fixed entry/callback signature is six u64 arguments returning
 u64, plus a seventh stack argument that only the runtime passes: the address of the
 run's poll cell, which holds the address of the stop flag that inserted polls read.
@@ -146,7 +148,8 @@ translated bytes/function and 512 KiB aggregate translation. Runtime limits are
 64 live workers, a requested 1 MiB OS stack per worker, 64 canonical TLS bytes per
 worker, and callback depth one. The native TLS and poll helpers save the complete
 FXSAVE state in an aligned 512-byte frame; the caller saves/restores flags. Each
-backward branch expands to 65 translated bytes at stack depth 0 (75 at depth 8),
+`Jcc` back-edge expands to 65 translated bytes at stack depth 0 (75 at depth 8), a `JMP`
+back-edge to 64 (74), a forward branch to its rel32 form,
 and an import call to 65 (its site number, the call and the poll after it), under the same per-function cap. AVX/AVX-512,
 arbitrary indirect control flow, general native data pointers and guest unwinding
 are not supported. An explicit diagnostic wait import requires cancellation; the
@@ -156,7 +159,7 @@ For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H + I log I) time and
 O(H + F + B + I) metadata (the I log I term assigns import ids, see
 [native participant imports](EXECUTION_COORDINATOR.md#native-participant-imports)). Translation has a fixed expansion bound and no graph
-walk or input-controlled recursion; backward-branch targets are found in O(1)
+walk or input-controlled recursion; branch targets are found in O(1)
 through an instruction-start index of two bytes per input byte. A poll's fast path
 is O(1) and flag-free (see the benchmark in the coordinator note). RX construction copies/protects the bounded
 output once, and Runtime construction builds the callback table once in O(F log F).
@@ -219,6 +222,7 @@ Growth evidence is deterministic rather than timing-based:
 | 1 / 8 / 64 six-byte functions | 22 / 176 / 1,408 translated bytes |
 | 1 / 16 / 128 static TLS loads | 51 / 561 / 4,369 translated bytes |
 | 1 / 16 / 128 polled loops (#63), depth 0 / depth 8 | 84 / 1,089 / 8,593 and 102 / 1,257 / 9,881 translated bytes |
+| 1 / 16 / 128 polled `JMP` loops (#63), depth 0 / depth 8 | 83 / 1,073 / 8,465 and 101 / 1,241 / 9,753 translated bytes |
 | 1 / 16 / 128 import calls in one function (#63) | 90 / 1,065 / 8,345 translated bytes |
 | 1 / 8 / 64 held native workers | +64 / +512 / +4,096 logical TLS bytes; +1 / +8 / +64 backings and mappings, then exact baseline after joining |
 
@@ -235,7 +239,10 @@ participant roster, safepoints, import phase transfers and the #64 memory-port c
 Console-specific containers/modules, complete required import services, broader
 instruction and data-pointer translation, ELF/console TLS metadata/relocations and
 module lifecycle still need their own validated profiles. The
-[static TLS plan, thread pool and guest threads](TLS_LIFECYCLE.md) are the first #66 slices. Native unwinding, dynamic
+[static TLS plan, thread pool and guest threads](TLS_LIFECYCLE.md) are the first #66 slices, and the
+[initializer lifecycle planner](INIT_LIFECYCLE.md) is slice 4.
+A bounded iced-x86 decoder adapter exists as an experiment that admits nothing;
+see [CPU_DECODER.md](CPU_DECODER.md). Native unwinding, dynamic
 code mutation and unconstrained guest callbacks are rejected. Integration with CPU
 services and guest GPU submission must preserve canonical ownership and ordered
 writeback; these tests do not establish GPU unified-memory coherence. Real title

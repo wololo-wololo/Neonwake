@@ -16,6 +16,7 @@ use nw_memory::{ByteRange, GuestVa};
 
 use crate::coordinator::{
     Coordinator, MemoryPort, Participant, ParticipantId, Reply, Request, Safepoint, Sealed,
+    StackFrameClaim,
 };
 use crate::tls::{Entry, EntryRequest, ThreadBlock, ThreadPool};
 use crate::{Error, Runtime};
@@ -207,8 +208,8 @@ impl<P: MemoryPort + 'static> Safepoint for GuestThread<P> {
     fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         self.participant.read(address, out)
     }
-    fn coordinator(&self) -> u64 {
-        Safepoint::coordinator(&self.participant)
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Safepoint::claim_stack_frame(&self.participant, address)
     }
     fn exit(self: Box<Self>) {
         drop(self);

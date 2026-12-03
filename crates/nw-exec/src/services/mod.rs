@@ -101,7 +101,8 @@ pub struct Registry {
     providers: Box<[Provider]>,
 }
 impl Registry {
-    /// O(P log P) key comparisons of at most MAX_NAME bytes, O(P) memory.
+    /// O(P log P) key comparisons of at most MAX_NAME bytes, O(P) memory in
+    /// two fallible allocations; the sort is in place.
     /// The count cap is checked before any allocation or validation.
     pub fn new(providers: &[Provider]) -> Result<Self, RegistryError> {
         if providers.len() > MAX_PROVIDERS {
@@ -127,8 +128,10 @@ impl Registry {
             }
             order.push(i);
         }
-        // Stable, so equal keys stay in input order and the error is deterministic.
-        order.sort_by_key(|&i| providers[i].key);
+        // In place, so it never allocates. The input index breaks ties, so
+        // equal keys stay in input order (the order a stable sort gives) and
+        // the error is deterministic.
+        order.sort_unstable_by(|&a, &b| providers[a].key.cmp(&providers[b].key).then(a.cmp(&b)));
         if let Some(w) = order
             .windows(2)
             .find(|w| providers[w[0]].key == providers[w[1]].key)

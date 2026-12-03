@@ -537,3 +537,407 @@ fn exact_copies_keep_the_order_of_their_errors() {
         Err(Error::Permission)
     );
 }
+
+/// Two adjacent mappings of separate backings: [0x100, 0x110) and [0x110, 0x120).
+fn two_mappings(backend: Backend, second: Protection) -> (Memory, Arc<Entry>, Arc<Entry>) {
+    let m = Memory::with_backend(32, backend);
+    let at = |start| ByteRange::new(GuestVa(start), 16).unwrap();
+    let (a, b) = (m.allocate(16).unwrap(), m.allocate(16).unwrap());
+    let first = m.map(at(0x100), a, 0, Protection::ReadWrite).unwrap();
+    let second = m.map(at(0x110), b, 0, second).unwrap();
+    let s = m.0.space.lock().unwrap();
+    let entries = (
+        Memory::entry(&s, first).unwrap(),
+        Memory::entry(&s, second).unwrap(),
+    );
+    drop(s);
+    (m, entries.0, entries.1)
+}
+fn version(e: &Entry) -> u64 {
+    let a = e.backing.access.lock().unwrap();
+    assert!(!a.busy(), "a copy kept its reservation");
+    a.version
+}
+
+#[test]
+fn exact_copies_switch_paths_exactly_at_mapping_ends() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, a, b) = two_mappings(backend, Protection::Read);
+        let mut bytes = [0; 8];
+        // Ends exactly at the first mapping's end: one mapping.
+        m.write_exact(GuestVa(0x108), &[1; 8]).unwrap();
+        assert_eq!((version(&a), version(&b)), (1, 0));
+        // Crossing by one byte reaches the read-only mapping and changes nothing.
+        assert_eq!(
+            m.write_exact(GuestVa(0x109), &[2; 8]),
+            Err(Error::Permission)
+        );
+        assert_eq!((version(&a), version(&b)), (1, 0));
+        m.read_exact(GuestVa(0x109), &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 1, 1, 1, 1, 1, 1, 0]);
+        // Starts exactly at the second mapping, which allows reads only.
+        m.read_exact(GuestVa(0x110), &mut bytes).unwrap();
+        assert_eq!(m.write_exact(GuestVa(0x110), &[3]), Err(Error::Permission));
+        assert_eq!(m.write_exact(GuestVa(0x10f), &[3]), Ok(()));
+        // The last byte of the space, then one past it.
+        m.read_exact(GuestVa(0x11f), &mut [0]).unwrap();
+        let mut outside = [9; 2];
+        assert_eq!(
+            m.read_exact(GuestVa(0x11f), &mut outside),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(outside, [9; 2]);
+        assert_eq!(
+            m.read_exact(GuestVa(0xff), &mut [0]),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(
+            m.read_exact(GuestVa(0x120), &mut [0]),
+            Err(Error::OutOfBounds)
+        );
+
+        // A mapping without access fails on both paths; its neighbour still works.
+        m.protect(a.mapping, Protection::None).unwrap();
+        assert_eq!(
+            m.read_exact(GuestVa(0x10f), &mut [0]),
+            Err(Error::Permission)
+        );
+        assert_eq!(
+            m.read_exact(GuestVa(0x10f), &mut [0; 2]),
+            Err(Error::Permission)
+        );
+        m.read_exact(GuestVa(0x110), &mut [0; 16]).unwrap();
+        m.protect(a.mapping, Protection::ReadWrite).unwrap();
+        m.protect(b.mapping, Protection::ReadWrite).unwrap();
+        // A crossing write advances each backing once; so does a single one.
+        m.write_exact(GuestVa(0x10f), &[4, 5]).unwrap();
+        assert_eq!((version(&a), version(&b)), (3, 1));
+        m.write_exact(GuestVa(0x100), &[6; 16]).unwrap();
+        assert_eq!((version(&a), version(&b)), (4, 1));
+        let mut whole = [0; 32];
+        m.read_exact(GuestVa(0x100), &mut whole).unwrap();
+        assert_eq!(whole[15..18], [6, 5, 0]);
+        assert_eq!((version(&a), version(&b)), (4, 1));
+    }
+}
+
+#[test]
+fn aliases_of_one_backing_reserve_and_version_it_once() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(16, backend);
+        let b = m.allocate(16).unwrap();
+        let at = |start| ByteRange::new(GuestVa(start), 8).unwrap();
+        let first = m.map(at(0), b, 0, Protection::ReadWrite).unwrap();
+        m.map(at(8), b, 8, Protection::ReadWrite).unwrap();
+        let e = Memory::entry(&m.0.space.lock().unwrap(), first).unwrap();
+        m.write_exact(GuestVa(4), &[7; 8]).unwrap();
+        assert_eq!(version(&e), 1);
+        let mut bytes = [0; 16];
+        m.read_exact(GuestVa(0), &mut bytes).unwrap();
+        assert_eq!(bytes[3..13], [0, 7, 7, 7, 7, 7, 7, 7, 7, 0]);
+        assert_eq!(version(&e), 1);
+    }
+}
+
+#[test]
+fn exact_copies_are_busy_under_a_lease_held_by_another_thread() {
+    for backend in [Backend::Model, Backend::Host] {
+        for read_lease in [true, false] {
+            let (m, a, b) = two_mappings(backend, Protection::ReadWrite);
+            let (held, taken) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let other = m.clone();
+            let mapping = b.mapping;
+            let owner = std::thread::spawn(move || {
+                let lease = if read_lease {
+                    other.lease_read(mapping)
+                } else {
+                    other.lease(mapping)
+                };
+                held.send(lease.is_ok()).unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            assert_eq!(taken.recv_timeout(Duration::from_secs(10)), Ok(true));
+            let mut bytes = [9; 2];
+            // Within the leased mapping, then across into it.
+            assert_eq!(m.write_exact(GuestVa(0x110), &[1]), Err(Error::Busy));
+            assert_eq!(m.write_exact(GuestVa(0x10f), &[1; 2]), Err(Error::Busy));
+            let reads = if read_lease { Ok(()) } else { Err(Error::Busy) };
+            assert_eq!(m.read_exact(GuestVa(0x110), &mut bytes[..1]), reads);
+            assert_eq!(m.read_exact(GuestVa(0x10f), &mut bytes), reads);
+            if !read_lease {
+                assert_eq!(bytes, [9; 2]);
+            }
+            // The other backing kept no reservation and was not written.
+            assert_eq!(version(&a), 0);
+            m.write_exact(GuestVa(0x10f), &[1]).unwrap();
+            release.send(()).unwrap();
+            owner.join().unwrap();
+            assert_eq!((version(&a), version(&b)), (1, 0));
+            m.write_exact(GuestVa(0x10f), &[1; 2]).unwrap();
+            assert_eq!((version(&a), version(&b)), (2, 1));
+        }
+    }
+}
+
+#[test]
+fn an_injected_copy_failure_releases_without_changing_versions() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, a, b) = two_mappings(backend, Protection::ReadWrite);
+        storage::FAIL.set("copy");
+        let mut bytes = [9; 2];
+        // One mapping, then two.
+        for (address, size) in [(0x100, 1), (0x10f, 2)] {
+            assert_eq!(
+                m.write_exact(GuestVa(address), &[1; 2][..size]),
+                Err(Error::Host(-123))
+            );
+            assert_eq!(
+                m.read_exact(GuestVa(address), &mut bytes[..size]),
+                Err(Error::Host(-123))
+            );
+            assert_eq!((version(&a), version(&b)), (0, 0));
+        }
+        storage::FAIL.set("");
+        assert_eq!(bytes, [9; 2]);
+        m.read_exact(GuestVa(0x10f), &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 2]);
+        m.write_exact(GuestVa(0x100), &[1]).unwrap();
+        m.write_exact(GuestVa(0x10f), &[1; 2]).unwrap();
+        assert_eq!((version(&a), version(&b)), (2, 1));
+    }
+}
+
+#[test]
+fn concurrent_exact_copies_never_tear_and_count_every_write() {
+    // Writers fill [0x100, 0x108) in the first mapping, or [0x108, 0x118)
+    // across both, with one value. A copy that tore would mix values.
+    const WITHIN: (u64, usize) = (0x100, 8);
+    const ACROSS: (u64, usize) = (0x108, 16);
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, a, b) = two_mappings(backend, Protection::ReadWrite);
+        let (done, finished) = mpsc::channel();
+        let (within, across) = std::thread::scope(|scope| {
+            let writers: Vec<_> = (1..=4u8)
+                .map(|value| {
+                    let m = &m;
+                    scope.spawn(move || {
+                        let (start, len) = if value % 2 == 0 { WITHIN } else { ACROSS };
+                        let mut written = 0;
+                        for _ in 0..200 {
+                            match m.write_exact(GuestVa(start), &vec![value; len]) {
+                                Ok(()) => written += 1,
+                                Err(e) => assert_eq!(e, Error::Busy),
+                            }
+                        }
+                        (start, written)
+                    })
+                })
+                .collect();
+            for reader in 0..4 {
+                let (m, done) = (&m, done.clone());
+                scope.spawn(move || {
+                    let (start, len) = [WITHIN, ACROSS, (0x100, 16)][reader % 3];
+                    for _ in 0..200 {
+                        let mut bytes = vec![0; len];
+                        match m.read_exact(GuestVa(start), &mut bytes) {
+                            // Only the whole first mapping holds two writes' bytes.
+                            Ok(()) if start == 0x100 && len == 16 => {
+                                for half in bytes.chunks(8) {
+                                    assert!(half.iter().all(|&v| v == half[0]), "{bytes:?}");
+                                }
+                            }
+                            Ok(()) => assert!(bytes.iter().all(|&v| v == bytes[0]), "{bytes:?}"),
+                            Err(e) => assert_eq!(e, Error::Busy),
+                        }
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                finished.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            writers.into_iter().map(|w| w.join().unwrap()).fold(
+                (0, 0),
+                |(within, across), (start, n)| {
+                    if start == WITHIN.0 {
+                        (within + n, across)
+                    } else {
+                        (within, across + n)
+                    }
+                },
+            )
+        });
+        assert_eq!(version(&a), within + across);
+        assert_eq!(version(&b), across);
+    }
+}
+
+#[test]
+fn exact_copies_check_permission_before_contention() {
+    for backend in [Backend::Model, Backend::Host] {
+        let (m, a, b) = two_mappings(backend, Protection::Read);
+        m.protect(a.mapping, Protection::None).unwrap();
+        // Leases don't check protection, so both backings can be busy here.
+        let (_first, _second) = (m.lease(a.mapping).unwrap(), m.lease(b.mapping).unwrap());
+        assert_eq!(m.write_exact(GuestVa(0x110), &[1]), Err(Error::Permission));
+        assert_eq!(
+            m.read_exact(GuestVa(0x100), &mut [0]),
+            Err(Error::Permission)
+        );
+        assert_eq!(
+            m.read_exact(GuestVa(0x10f), &mut [0; 2]),
+            Err(Error::Permission)
+        );
+        assert_eq!(m.read_exact(GuestVa(0x110), &mut [0]), Err(Error::Busy));
+    }
+}
+
+#[test]
+fn a_copy_in_progress_excludes_conflicting_access() {
+    for backend in [Backend::Model, Backend::Host] {
+        for (write, address, size) in [
+            (true, 0x100, 1),
+            (false, 0x100, 1),
+            (true, 0x10f, 2),
+            (false, 0x10f, 2),
+        ] {
+            let (m, a, _) = two_mappings(backend, Protection::ReadWrite);
+            // Holding the first view stops the copy after its reservation.
+            let copying = a.view.write().unwrap();
+            let (done, result) = mpsc::channel();
+            let other = m.clone();
+            let worker = std::thread::spawn(move || {
+                let copied = if write {
+                    other.write_exact(GuestVa(address), &[5; 2][..size])
+                } else {
+                    other.read_exact(GuestVa(address), &mut [0; 2][..size])
+                };
+                done.send(copied).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let access = a.backing.access.lock().unwrap();
+                if access.writer || access.readers != 0 {
+                    assert_eq!(
+                        (access.writer, access.readers),
+                        (write, usize::from(!write))
+                    );
+                    break;
+                }
+                drop(access);
+                assert!(Instant::now() < deadline, "the copy never reserved");
+                std::thread::yield_now();
+            }
+            assert_eq!(m.try_lease(a.mapping).err(), Some(Error::Busy));
+            assert_eq!(m.try_lease_read(a.mapping).is_ok(), !write);
+            assert_eq!(m.protect(a.mapping, Protection::Read), Err(Error::Busy));
+            assert_eq!(m.unmap(a.mapping), Err(Error::Busy));
+            drop(copying);
+            assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+            worker.join().unwrap();
+            assert_eq!(version(&a), u64::from(write));
+        }
+    }
+}
+
+#[test]
+fn an_exact_read_passes_a_wake_up_on_to_waiting_readers() {
+    for size in [1, 2] {
+        let (m, a, _) = two_mappings(Backend::Model, Protection::ReadWrite);
+        // A woken reader still counts as waiting until it locks the backing again.
+        a.backing.access.lock().unwrap().waiting_readers = 1;
+        m.read_exact(GuestVa(0x10f), &mut [0; 2][..size]).unwrap();
+        let mut access = a.backing.access.lock().unwrap();
+        // One when reserved, one more when released.
+        assert_eq!(access.notified, 2);
+        access.waiting_readers = 0;
+    }
+}
+
+/// Runs `copy` on another thread, so that a deadlock fails instead of hanging.
+fn bounded(m: &Memory, copy: fn(&Memory) -> Result<(), Error>) -> Result<(), Error> {
+    let (done, result) = mpsc::channel();
+    let m = m.clone();
+    std::thread::spawn(move || done.send(copy(&m)).unwrap());
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an exact copy deadlocked")
+}
+
+#[test]
+fn a_backing_aliased_around_another_is_reserved_once() {
+    for backend in [Backend::Model, Backend::Host] {
+        // [0, 8) and [16, 24) alias the first backing, around the second.
+        let m = Memory::with_backend(48, backend);
+        let (a, b) = (m.allocate(32).unwrap(), m.allocate(16).unwrap());
+        let at = |start| ByteRange::new(GuestVa(start), 8).unwrap();
+        let first = m.map(at(0), a, 0, Protection::ReadWrite).unwrap();
+        let second = m.map(at(8), b, 0, Protection::ReadWrite).unwrap();
+        m.map(at(16), a, 16, Protection::ReadWrite).unwrap();
+        let s = m.0.space.lock().unwrap();
+        let (a, b) = (
+            Memory::entry(&s, first).unwrap(),
+            Memory::entry(&s, second).unwrap(),
+        );
+        drop(s);
+        assert_eq!(bounded(&m, |m| m.write_exact(GuestVa(0), &[3; 24])), Ok(()));
+        assert_eq!((version(&a), version(&b)), (1, 1));
+        assert_eq!(
+            bounded(&m, |m| {
+                let mut bytes = [0; 24];
+                m.read_exact(GuestVa(0), &mut bytes)?;
+                assert_eq!(bytes, [3; 24]);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!((version(&a), version(&b)), (1, 1));
+    }
+}
+
+#[test]
+fn copies_reserve_backings_in_identity_order_not_address_order() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(64, backend);
+        let ids: Vec<_> = (0..4).map(|_| m.allocate(16).unwrap()).collect();
+        // Higher addresses get older, smaller backing identities.
+        for (i, &id) in ids.iter().rev().enumerate() {
+            let r = ByteRange::new(GuestVa(i as u64 * 16), 16).unwrap();
+            m.map(r, id, 0, Protection::ReadWrite).unwrap();
+        }
+        let order = {
+            let s = m.0.space.lock().unwrap();
+            s.views
+                .values()
+                .map(|v| match v {
+                    Slot::Ready(e) => e.backing.id,
+                    Slot::Pending(_) => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(order.windows(2).all(|w| w[0] > w[1]));
+        let (done, finished) = mpsc::channel();
+        for thread in 0..4u8 {
+            let (m, done) = (m.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut bytes = [0; 40];
+                for i in 0..200u64 {
+                    let start = GuestVa((i * 7 + u64::from(thread) * 5) % 24);
+                    let copied = if (i + u64::from(thread)) % 2 == 0 {
+                        m.write_exact(start, &[thread; 40])
+                    } else {
+                        m.read_exact(start, &mut bytes)
+                    };
+                    assert!(matches!(copied, Ok(()) | Err(Error::Busy)), "{copied:?}");
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("concurrent exact copies deadlocked");
+        }
+    }
+}

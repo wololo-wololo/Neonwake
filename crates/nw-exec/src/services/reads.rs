@@ -619,6 +619,7 @@ impl Reads {
         result: Result<(), Error>,
     ) -> Result<(usize, bool), Error> {
         let read = self.reads.get(&id).ok_or(Error::Host)?;
+        coordinator.check_completion(sealed, &read.token)?;
         let (address, done) = (read.call.address, read.done);
         let copied = match (&buffer, result) {
             (_, Err(error)) => Err(error),

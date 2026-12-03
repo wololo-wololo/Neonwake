@@ -168,9 +168,13 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// the byte it points to (both read only), call only those patched targets,
 /// and return with RSP restored.
 ///
-/// Polls. Every backward branch targets an earlier instruction start of the
-/// same function at the same stack depth and is preceded by a poll, and every
-/// import call is followed by one. A poll reads the flag byte through the cell;
+/// Polls. Every branch (Jcc or JMP) targets an instruction start of the same
+/// function at its own stack depth. Every back-edge (a target at or before
+/// the branch, including the branch itself) is preceded by a poll, and every
+/// import call is followed by one. Forward branches are not polled: the
+/// guest instructions in program order, without back-edges, form no cycle,
+/// so every cycle of the control-flow graph passes through a polled
+/// back-edge. A poll reads the flag byte through the cell;
 /// when it is nonzero it calls `nw_exec_poll`, and a nonzero result in R11
 /// returns from the function at once with RSP restored (`xor eax, eax; ret`),
 /// so no further guest instruction of that frame runs. A back-edge poll
@@ -249,34 +253,93 @@ fn slow_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>, align: bool, exit: usize
     out.extend_from_slice(&[0x31, 0xc0, 0xc3]);
 }
 
-/// Emits a safepoint poll, then the guest's backward conditional branch
-/// `condition` from the instruction at `at` (`length` bytes) to `target`.
-/// `starts` packs each earlier guest instruction start's translated offset
-/// and stack depth (see `NOT_START`), so the lookup is O(1).
-#[allow(clippy::too_many_arguments)]
-fn back_edge(
-    out: &mut Vec<u8>,
-    polls: &mut Vec<usize>,
-    starts: &[u16],
-    at: usize,
-    length: usize,
-    displacement: i64,
-    condition: u8,
-    stack: usize,
-) -> Result<(), Error> {
-    let target = (at + length) as i64 + displacement;
-    // Forward and out-of-function targets stay rejected, as before loops.
-    if target < 0 || target >= at as i64 {
-        return Err(Error::UnsupportedInstruction);
+/// An admitted guest branch: `Jcc` with its condition code, or `JMP`.
+#[derive(Clone, Copy)]
+enum Branch {
+    If(u8),
+    Always,
+}
+impl Branch {
+    /// Appends this branch's rel32 opcode, without the displacement.
+    fn opcode(self, out: &mut Vec<u8>) {
+        match self {
+            Self::If(condition) => out.extend_from_slice(&[0x0f, 0x80 | condition]),
+            Self::Always => out.push(0xe9),
+        }
     }
-    let start = starts[target as usize];
+}
+
+/// The translated offset of guest instruction start `target`, which must be
+/// at guest stack depth `stack`. `starts` packs each instruction start's
+/// translated offset and depth (see `NOT_START`), so this is O(1).
+fn resolve(starts: &[u16], target: usize, stack: usize) -> Result<usize, Error> {
+    let start = starts[target];
     if start == NOT_START {
         return Err(Error::Range);
     }
     if usize::from(start & 1) * 8 != stack {
         return Err(Error::Stack);
     }
-    let to = usize::from(start >> 1);
+    Ok(usize::from(start >> 1))
+}
+
+/// A forward branch's rel32, resolved once every instruction start is known.
+struct Forward {
+    /// Where the rel32 is in the translation.
+    offset: usize,
+    /// The guest instruction start it targets.
+    target: usize,
+    /// The branch's guest stack depth, which the target must have.
+    stack: usize,
+}
+
+/// The direct branch `tail` starts with, if any: its length, displacement
+/// and kind (`Jcc` or `JMP`, rel8 or rel32).
+fn direct_branch(tail: &[u8]) -> Option<(usize, i64, Branch)> {
+    let rel32 = |d: &[u8]| i32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+    match tail {
+        [0xeb, d, ..] => Some((2, *d as i8 as i64, Branch::Always)),
+        [opcode @ 0x70..=0x7f, d, ..] => Some((2, *d as i8 as i64, Branch::If(opcode & 15))),
+        [0xe9, d @ ..] if d.len() >= 4 => Some((5, rel32(d), Branch::Always)),
+        [0x0f, opcode @ 0x80..=0x8f, d @ ..] if d.len() >= 4 => {
+            Some((6, rel32(d), Branch::If(opcode & 15)))
+        }
+        _ => None,
+    }
+}
+
+/// Emits the guest branch `kind` from the instruction at `at` to guest
+/// offset `target`. A branch to an instruction start at or before itself (a
+/// back-edge, including a self-loop) is preceded by a safepoint poll and
+/// resolved at once. A forward branch cannot close a cycle, so it gets no
+/// poll: its rel32 is recorded in `forward` and resolved by `translate` once
+/// every start is known. Targets outside the function are rejected.
+#[allow(clippy::too_many_arguments)]
+fn branch(
+    out: &mut Vec<u8>,
+    polls: &mut Vec<usize>,
+    forward: &mut Vec<Forward>,
+    starts: &[u16],
+    at: usize,
+    target: i64,
+    kind: Branch,
+    stack: usize,
+) -> Result<(), Error> {
+    if target < 0 || target >= starts.len() as i64 {
+        return Err(Error::UnsupportedInstruction);
+    }
+    let target = target as usize;
+    if target > at {
+        kind.opcode(out);
+        forward.push(Forward {
+            offset: out.len(),
+            target,
+            stack,
+        });
+        out.extend_from_slice(&[0; 4]);
+        return Ok(());
+    }
+    let to = resolve(starts, target, stack)?;
     // Physical RSP here is entry RSP - RED_ZONE - stack; entry RSP is 8 mod 16.
     let cell = (RED_ZONE + stack + 8) as i32;
     // Fast path, flag-free: mov r11, rcx; mov rcx, [rsp+cell]; mov rcx, [rcx];
@@ -289,10 +352,11 @@ fn back_edge(
     // is 0 mod 16 at depth 0 and needs 8 more at depth 8 for the call.
     out.extend_from_slice(&[0x4c, 0x89, 0xd9, 0x9c]);
     slow_poll(out, polls, stack == 8, RED_ZONE + stack + 8);
-    // continue: popfq; mov r11, rcx. fast: mov rcx, r11; jcc rel32 target.
+    // continue: popfq; mov r11, rcx. fast: mov rcx, r11; jcc/jmp rel32 target.
     out.extend_from_slice(&[0x9d, 0x49, 0x89, 0xcb]);
     out[skip] = (out.len() - skip - 1) as u8;
-    out.extend_from_slice(&[0x4c, 0x89, 0xd9, 0x0f, 0x80 | condition]);
+    out.extend_from_slice(&[0x4c, 0x89, 0xd9]);
+    kind.opcode(out);
     let displacement = to as i64 - (out.len() + 4) as i64;
     out.extend_from_slice(&(displacement as i32).to_le_bytes());
     Ok(())
@@ -329,8 +393,10 @@ fn translate(
     let mut imports = Vec::new();
     let mut tls = Vec::new();
     let mut polls = Vec::new();
-    // O(B) index of instruction starts for backward-branch targets, two
-    // bytes per input byte.
+    // Forward branches to resolve at the end.
+    let mut forward = Vec::new();
+    // O(B) index of instruction starts for branch targets, two bytes per
+    // input byte.
     let mut starts = vec![NOT_START; bytes.len()];
     while at < bytes.len() {
         if out.len() > MAX_FUNCTION_BYTES * 8 - MAX_EXPANSION {
@@ -339,10 +405,39 @@ fn translate(
         // Fits: out.len() <= the cap minus MAX_EXPANSION (checked above).
         starts[at] = (out.len() as u16) << 1 | u16::from(stack == 8);
         let tail = &bytes[at..];
+        // Jcc and JMP, rel8 and rel32. Back-edges (including self-loops)
+        // are polled; forward branches need no poll (see `branch`).
+        if let Some((length, displacement, kind)) = direct_branch(tail) {
+            let target = (at + length) as i64 + displacement;
+            branch(
+                &mut out,
+                &mut polls,
+                &mut forward,
+                &starts,
+                at,
+                target,
+                kind,
+                stack,
+            )?;
+            at += length;
+            continue;
+        }
         let length;
         match tail {
             [0xc3] if stack == 0 => {
                 out.extend_from_slice(&[0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0, 0xc3]);
+                // Every instruction start is now known: resolve forward
+                // branches, O(1) each.
+                for Forward {
+                    offset,
+                    target,
+                    stack,
+                } in forward
+                {
+                    let to = resolve(&starts, target, stack)?;
+                    let displacement = to as i64 - (offset + 4) as i64;
+                    out[offset..offset + 4].copy_from_slice(&(displacement as i32).to_le_bytes());
+                }
                 return Ok(Translation {
                     bytes: out,
                     imports,
@@ -365,37 +460,6 @@ fn translate(
             // DEC of a volatile register (eax, ecx, edx, esi, edi), 32 or 64 bit.
             [0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 2,
             [0x48, 0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 3,
-            // The one admitted loop form: a backward Jcc rel8/rel32, polled.
-            [opcode @ 0x70..=0x7f, displacement, ..] => {
-                let displacement = *displacement as i8 as i64;
-                back_edge(
-                    &mut out,
-                    &mut polls,
-                    &starts,
-                    at,
-                    2,
-                    displacement,
-                    opcode & 15,
-                    stack,
-                )?;
-                at += 2;
-                continue;
-            }
-            [0x0f, opcode @ 0x80..=0x8f, a, b, c, d, ..] => {
-                let displacement = i32::from_le_bytes([*a, *b, *c, *d]) as i64;
-                back_edge(
-                    &mut out,
-                    &mut polls,
-                    &starts,
-                    at,
-                    6,
-                    displacement,
-                    opcode & 15,
-                    stack,
-                )?;
-                at += 6;
-                continue;
-            }
             [0x05, _, _, _, _, ..] => length = 5,
             // Only expose alignment, not a raw host stack pointer.
             [0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, ..] => length = 6,
@@ -471,6 +535,23 @@ fn translate(
             {
                 length = 5
             }
+            // An import call at a depth other than `IMPORT_DEPTH`.
+            [0xff, 0x15, _, _, _, _, ..] => return Err(Error::Stack),
+            // Typed refusals (#63): each form can run without bound and
+            // without reaching a poll. See `Unpolled` for each decision.
+            [0xe0..=0xe3, ..] | [0x67, 0xe3, ..] => {
+                return Err(Error::Unpolled(Unpolled::CounterBranch));
+            }
+            [0xe8, ..] => return Err(Error::Unpolled(Unpolled::Call)),
+            [0xff, modrm, ..] | [0x40..=0x4f, 0xff, modrm, ..]
+                if (2..=5).contains(&(modrm >> 3 & 7)) =>
+            {
+                return Err(Error::Unpolled(Unpolled::Indirect));
+            }
+            [0xf2 | 0xf3, 0xa4..=0xa7 | 0xaa..=0xaf, ..]
+            | [0xf2 | 0xf3, 0x40..=0x4f, 0xa4..=0xa7 | 0xaa..=0xaf, ..] => {
+                return Err(Error::Unpolled(Unpolled::RepString));
+            }
             _ => return Err(Error::UnsupportedInstruction),
         }
         out.extend_from_slice(&tail[..length]);
@@ -532,6 +613,116 @@ mod tests {
             assert_eq!(&out.bytes[end - 6..end - 4], &[0x0f, 0x85]);
             let rel = i32::from_le_bytes(out.bytes[end - 4..end].try_into().unwrap());
             assert_eq!(end as i64 + rel as i64, 13);
+        }
+    }
+    #[test]
+    fn jmp_back_edges_and_forward_branches_land_on_their_target_starts() {
+        // L: dec edi; jz E; jmp L; E: ret (short, then near).
+        for (jz, jmp) in [
+            (&[0x74, 2][..], &[0xeb, 0xfa][..]),
+            (&[0x0f, 0x84, 5, 0, 0, 0], &[0xe9, 0xf3, 0xff, 0xff, 0xff]),
+        ] {
+            let bytes = [&[0xff, 0xcf][..], jz, jmp, &[0xc3]].concat();
+            let out = translate(&bytes, GuestVa(0x10000), |_, _| Ok(0)).unwrap();
+            // Prologue (8), DEC (2), then JZ rel32 (6): unpolled.
+            assert_eq!(&out.bytes[8..12], &[0xff, 0xcf, 0x0f, 0x84]);
+            // The JMP's poll starts at 16; one poll, the same as a Jcc's.
+            assert_eq!(out.polls, [16 + 23 + 2]);
+            // Poll and JMP rel32: 64 bytes, then the epilogue at 80.
+            assert_eq!(out.bytes.len(), 80 + 9);
+            let rel = |at: usize| i32::from_le_bytes(out.bytes[at..at + 4].try_into().unwrap());
+            assert_eq!(16 + rel(12) as i64, 80);
+            assert_eq!(out.bytes[75], 0xe9);
+            assert_eq!(80 + rel(76) as i64, 8);
+        }
+        // A self-loop jumps back to its own poll.
+        let out = translate(&[0xeb, 0xfe, 0xc3], GuestVa(0x10000), |_, _| Ok(0)).unwrap();
+        assert_eq!(out.bytes.len(), 8 + 64 + 9);
+        let rel = i32::from_le_bytes(out.bytes[68..72].try_into().unwrap());
+        assert_eq!((out.bytes[67], 72 + rel as i64), (0xe9, 8));
+    }
+
+    /// Every encoding form `translate` accepts, with the decoder's instruction
+    /// lengths. The alignment query is one audited unit of two instructions.
+    fn accepted() -> Vec<(Vec<u8>, Vec<u16>)> {
+        let mut forms: Vec<(Vec<u8>, Vec<u16>)> = vec![
+            (vec![0x90], vec![1]),
+            (vec![0x05, 1, 2, 3, 4], vec![5]),
+            (vec![0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f], vec![3, 3]),
+        ];
+        for opcode in [0xb8, 0xb9, 0xba, 0xbe, 0xbf] {
+            forms.push((vec![opcode, 1, 2, 3, 4], vec![5]));
+        }
+        for opcode in [0xb8, 0xb9] {
+            forms.push((vec![0x41, opcode, 1, 2, 3, 4], vec![6]));
+        }
+        for operand in [0xf8, 0xf0, 0xd0, 0xc7, 0xc6] {
+            forms.push((vec![0x48, 0x89, operand], vec![3]));
+        }
+        for operand in [0xf8, 0xf0, 0xd0, 0xc8] {
+            forms.push((vec![0x48, 0x01, operand], vec![3]));
+        }
+        for operand in [0xc0, 0xc8] {
+            forms.push((vec![0x4c, 0x01, operand], vec![3]));
+        }
+        for operand in [0xc0, 0xd0] {
+            forms.push((vec![0x48, 0x83, operand, 0x7f], vec![4]));
+        }
+        for offset in -64i32..=-8 {
+            let mut bytes = vec![0x64, 0x48, 0x8b, 0x04, 0x25];
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            forms.push((bytes, vec![9]));
+        }
+        for op in [0x89, 0x8b] {
+            for displacement in -128i8..=-8 {
+                forms.push((vec![0x48, op, 0x44, 0x24, displacement as u8], vec![5]));
+            }
+        }
+        for register in 0..8u8 {
+            let operand = 0xc0 | register << 3 | register;
+            forms.push((vec![0x66, 0x0f, 0xef, operand], vec![4]));
+            forms.push((vec![0x66, 0x45, 0x0f, 0xef, operand], vec![5]));
+        }
+        forms
+    }
+
+    #[test]
+    fn decoder_agrees_with_every_accepted_encoding() {
+        use crate::decode::{Flow, Traits, decode};
+        let address = GuestVa(0x10000);
+        let mut cases = accepted();
+        // The stack adjustments and import call need a balanced frame.
+        cases.push((
+            vec![
+                0x48, 0x83, 0xec, 8, 0xff, 0x15, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x83, 0xc4, 8,
+            ],
+            vec![4, 6, 4],
+        ));
+        for (bytes, lengths) in &mut cases {
+            bytes.push(0xc3);
+            lengths.push(1);
+        }
+        assert_eq!(cases.len(), 3 + 5 + 2 + 5 + 4 + 2 + 2 + 57 + 242 + 16 + 1);
+        for (bytes, lengths) in &cases {
+            let mut slots = Vec::new();
+            translate(bytes, address, |slot, _ret| {
+                slots.push(slot);
+                Ok(0)
+            })
+            .unwrap_or_else(|e| panic!("{bytes:02x?}: {e:?}"));
+            let decoded = decode(address, bytes).unwrap();
+            let got: Vec<u16> = decoded.iter().map(|d| d.length).collect();
+            assert_eq!(&got, lengths, "{bytes:02x?}");
+            assert_eq!(decoded.last().unwrap().flow, Flow::Return(0));
+            // The decoder resolves the same import slot the auditor pinned.
+            let rips: Vec<GuestVa> = decoded
+                .iter()
+                .filter(|d| d.flow == Flow::IndirectCall)
+                .filter_map(|d| d.rip)
+                .collect();
+            assert_eq!(rips, slots, "{bytes:02x?}");
+            let tls = bytes[0] == 0x64;
+            assert_eq!(decoded[0].traits.contains(Traits::SEGMENT), tls);
         }
     }
 }
