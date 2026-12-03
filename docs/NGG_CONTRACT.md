@@ -497,7 +497,7 @@ flow; its arguments are taken from the workgroup's first invocation.
      `regs`) other than `1COMP`. Because: §4 defines `exp prim` only for the one-dword
      form. Mesa uses `2COMP` only for per-primitive layer, viewport or rate
      (`M:src/amd/vulkan/radv_shader.c:1608-1615`), which item 8 already rejects.
-9. **Topology.** Accept `OUTPRIM_TYPE` 0–2. Reject `RECTLIST` (3); mesh has no rectangle
+9. **Topology.** Accept `OUTPRIM_TYPE` 0–2 (0, points, is refused in the first slice; item 8). Reject `RECTLIST` (3); mesh has no rectangle
    primitive.
    - **Decision:** reject `POLY_MODE ≠ 0` on this path. Edge flags cannot be honoured.
 10. **Provoking vertex.**
