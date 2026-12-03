@@ -612,6 +612,9 @@ impl Reads {
             }
             self.seeks_ready.remove(index);
             let (token, posix) = self.seeks.remove(&id).ok_or(Error::Host)?;
+            // Revalidate before the errno write, as `copy` does before its
+            // copy: a session cancelled since the seek ran writes nothing.
+            coordinator.check_completion(sealed, &token)?;
             let answer = errno::answer(coordinator, sealed, posix, result)?;
             coordinator
                 .complete(sealed, token, SIZE.reply(answer))

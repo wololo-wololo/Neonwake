@@ -608,7 +608,8 @@ answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
 the declared result width, with the four-byte code written to the calling
 thread's errno word (`ErrnoLocation`). Success never writes errno. A read or
 seek that blocks keeps the caller's errno word and writes it when it
-completes, in the epoch that answers it (`errno::answer`). The five form one
+completes, in the epoch that answers it (`errno::answer`), after revalidating
+the wait like any partial copy, so a cancelled call writes no errno. The five form one
 catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
 authored 16-byte record, and no layout is invented. Binding a console import
 to these services is still the private requirement matrix's decision; this

@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 const DATA: u64 = 0x10000;
 const STACK: u64 = DATA + 0xf00;
-/// The errno word every attached test thread is given.
+/// The errno word of the first guest of `Driver::guests`; guest `i` gets
+/// the word `8 * i` bytes below, so each thread owns its own.
 const ERRNO: u64 = DATA + 0xef8;
 const ROM: u64 = 0x20000;
 const HOLE: u64 = 0x30000;
@@ -202,6 +203,8 @@ struct Guest {
     participant: Participant<ModelPort>,
     /// Its guest thread: the tag of its end in `Dispatcher::exited`.
     thread: Handle,
+    /// Its errno word.
+    errno: u64,
 }
 impl Guest {
     fn call(&mut self, service: Service, args: &[u64]) -> Result<i64, Error> {
@@ -302,16 +305,18 @@ impl Driver {
     }
     /// Admits and attaches `count` guests before any of them calls.
     fn guests(&mut self, count: usize) -> Vec<Guest> {
-        (0..count)
-            .map(|_| {
+        (0..count as u64)
+            .map(|i| {
                 let participant = self.coordinator.enter().unwrap();
+                let errno = ERRNO - 8 * i;
                 let thread = self
                     .dispatcher
-                    .attach(participant.id(), GuestVa(ERRNO), false)
+                    .attach(participant.id(), GuestVa(errno), false)
                     .unwrap();
                 Guest {
                     participant,
                     thread,
+                    errno,
                 }
             })
             .collect()
@@ -2006,10 +2011,10 @@ impl Guest {
     /// Resets the errno word, calls, and returns (RAX, errno word).
     fn posix(&mut self, service: Service, args: &[u64]) -> (i64, u64) {
         self.participant
-            .write(GuestVa(ERRNO), &ERRNO_SENTINEL.to_le_bytes())
+            .write(GuestVa(self.errno), &ERRNO_SENTINEL.to_le_bytes())
             .unwrap();
         let rax = self.call(service, args).unwrap();
-        (rax, self.word(ERRNO))
+        (rax, self.word(self.errno))
     }
     /// [`Self::posix`] for an open of `path`.
     fn posix_open(&mut self, service: Service, path: &[u8], flags: u64) -> (i64, u64) {
@@ -2142,8 +2147,10 @@ fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
     let s_step = step.clone();
     d.dispatcher.hold_reads(true);
     let done = d.finished.load(Ordering::SeqCst);
+    // Each thread has its own errno word: the seeker's error leaves the
+    // reader's alone.
     let read = d.spawn(reader, move |g| {
-        g.call(Service::PosixRead, &[fd, BUF, HALF])
+        g.posix(Service::PosixRead, &[fd, BUF, HALF])
     });
     let seek = d.spawn(seeker, move |g| {
         await_step(g, &s_step, 1)?;
@@ -2162,7 +2169,7 @@ fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
     assert_eq!(d.dispatcher.reads_in_flight(), 1);
     d.dispatcher.hold_reads(false);
     d.run(done + 2).unwrap();
-    assert_eq!(read.join().unwrap(), Ok(HALF as i64));
+    assert_eq!(read.join().unwrap(), (HALF as i64, ERRNO_SENTINEL));
     // The read moved the offset to HALF; the failed seek left it there.
     assert_eq!(
         seek.join().unwrap(),
@@ -2172,4 +2179,55 @@ fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
         ))
     );
     assert_eq!(d.end(), 0);
+}
+
+#[test]
+fn a_posix_seek_answered_after_cancellation_writes_no_errno() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut d, b"/app/sub/big.bin");
+    let [reader, seeker]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
+    let errno = seeker.errno;
+    let step = Arc::new(AtomicUsize::new(0));
+    let s_step = step.clone();
+    d.dispatcher.hold_reads(true);
+    // The seek's blocking epoch releases the read, which ends there and
+    // runs the failing seek; its answer waits for the next epoch.
+    d.dispatcher.read_hooks().release_on_seek = true;
+    let read = d.spawn(reader, move |g| g.call(Service::FileRead, &[fd, BUF, 4096]));
+    let seek = d.spawn(seeker, move |g| {
+        await_step(g, &s_step, 1)?;
+        let sentinel = ERRNO_SENTINEL.to_le_bytes();
+        g.participant.write(GuestVa(g.errno), &sentinel).unwrap();
+        g.call(Service::PosixLseek, &[fd, u64::MAX, SEEK_SET as u64])
+    });
+    d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
+        .unwrap();
+    while !d.dispatcher.slice_landed() {
+        thread::yield_now();
+    }
+    step.store(1, Ordering::SeqCst);
+    d.run_while(|d| d.dispatcher.seeks_waiting() == 0).unwrap();
+    assert_eq!(d.dispatcher.seeks_waiting(), 1);
+    // A host cancel lands after `complete_ready` checked the session and
+    // before the seek is answered (modelled by pumping the reads directly):
+    // its token is rejected and the errno word is never written.
+    let quiesced = d.coordinator.quiesce(LONG).unwrap();
+    let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    d.coordinator.cancel();
+    let dispatcher = &mut d.dispatcher;
+    let pumped = dispatcher
+        .reads
+        .pump(&mut dispatcher.files, &d.coordinator, &mut sealed);
+    assert_eq!(pumped.map_err(|e| e.1), Err(Error::Cancelled));
+    d.coordinator
+        .abort(sealed, Error::Cancelled)
+        .map_err(|e| e.1)
+        .unwrap();
+    assert_eq!(seek.join().unwrap(), Err(Error::Cancelled));
+    // The reader was answered before the cancellation, or is cancelled.
+    let _ = read.join().unwrap();
+    d.dispatcher.drain().unwrap();
+    let mut word = [0; 8];
+    d.memory.read_exact(GuestVa(errno), &mut word).unwrap();
+    assert_eq!(u64::from_le_bytes(word), ERRNO_SENTINEL);
 }
