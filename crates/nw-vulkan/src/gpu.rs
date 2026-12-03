@@ -127,7 +127,7 @@ pub struct Buffer {
 pub struct Features {
     /// Lets a pipeline require a subgroup size (guest waves).
     pub subgroup_size_control: bool,
-    /// Lets a compute pipeline require full subgroups (guest waves).
+    /// Lets a compute, mesh or task stage require full subgroups.
     pub compute_full_subgroups: bool,
     pub shader_int64: bool,
     /// Lets a module zero-initialize workgroup memory (guest LDS).
@@ -149,6 +149,9 @@ pub struct Features {
     /// `RequireFullQuadsKHR` (guest pixel quads as waves). The caller must
     /// also pass `VK_KHR_shader_quad_control` in the extensions.
     pub quad_control: bool,
+    /// Lets a pipeline have mesh stages. The caller must also pass
+    /// `VK_EXT_mesh_shader` in the extensions.
+    pub mesh_shader: bool,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -306,8 +309,9 @@ impl Gpu {
     /// feature `optional` requests, and that `extensions` holds
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
     /// reconvergence, `VK_KHR_fragment_shader_barycentric` if it requests
-    /// fragment barycentrics and `VK_KHR_shader_quad_control` if it requests
-    /// quad control. Unsupported presentation extensions are an error.
+    /// fragment barycentrics, `VK_KHR_shader_quad_control` if it requests
+    /// quad control, and `VK_EXT_mesh_shader` if it requests mesh shaders.
+    /// Unsupported presentation extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
@@ -382,6 +386,11 @@ impl Gpu {
             vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default().shader_quad_control(true);
         if optional.quad_control {
             info = info.push_next(&mut quad_control);
+        }
+        // Task shaders are not used, so only `meshShader` is enabled.
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+        if optional.mesh_shader {
+            info = info.push_next(&mut mesh);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.

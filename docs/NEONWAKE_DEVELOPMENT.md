@@ -66,18 +66,22 @@ cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
 
 See [replay fixtures](REPLAY_FIXTURES.md) for the fixture format, report and exit codes.
 
-`neonwake vulkan-info` lists each Vulkan device's features, limits, subgroup properties
-and selected formats as JSON. It creates no logical device and runs no GPU work. Exit
-code 0 means at least one device meets the proposed base profile. Exit code 3 means
-none does, or Vulkan is unavailable. Neither result is evidence of title compatibility.
+`neonwake vulkan-info` lists each Vulkan device's features, limits, subgroup properties,
+selected formats and, under `mesh`, its `VK_EXT_mesh_shader` features and limits (or
+`null` without the extension) as JSON. It creates no logical device and runs no GPU
+work. Exit code 0 means at least one device meets the proposed base profile. Exit code
+3 means none does, or Vulkan is unavailable. Neither result is evidence of title
+compatibility.
 
-`neonwake vulkan-check` runs three host-authored checks on every supported device and
+`neonwake vulkan-check` runs four host-authored checks on every supported device and
 compares every output byte with values worked out on the CPU:
 
 - `buffer-round-trip` copies 64 KiB from host memory to device-local memory and back.
 - `compute-sentinel` also transforms each word with a compute shader.
 - `offscreen-triangle` draws to a 64x64 image. No pixel center is on an edge, so every
   pixel has one correct value.
+- `offscreen-mesh` draws the same image with one mesh workgroup (see
+  [mesh shaders](#mesh-shaders)). Its first triangle is culled and must leave no pixel.
 
 These checks test the backend, not guest shader translation. The command needs the
 Khronos validation layer, for example from the Vulkan SDK. It requests core and
@@ -108,7 +112,89 @@ support `VK_EXT_swapchain_maintenance1` with its feature enabled. That capabilit
 checked before any object is created, so a device without it is reported as `untested`
 with `UnsupportedPresentation`, unless validation reported a message. It is never a
 pass. On a hybrid laptop, for example, the integrated GPU may lack it while the
-discrete GPU presents.
+discrete GPU presents. In the same way, `offscreen-mesh` is `untested` with
+`UnsupportedMesh(...)`, naming the failing constraint, on a device the mesh gate
+rejects.
+
+### Mesh shaders
+
+Guest NGG programs that use LDS and barriers (issue #88) will run as Vulkan mesh
+shaders. `nw_vulkan::mesh` holds the device side:
+
+- The profile (`Details::mesh`) records `meshShader`, `taskShader` and every
+  `VkPhysicalDeviceMeshShaderPropertiesEXT` limit, queried only when the device has
+  `VK_EXT_mesh_shader`. The features list adds `computeFullSubgroups`, `meshShader` and
+  `taskShader`; subgroup sizes, stages and operations and `shaderMaximalReconvergence`
+  were already recorded.
+- `mesh::check(profile, requirements)` returns `Ok` or the first failing constraint as
+  a `mesh::Rejection`, whose text names it, such as
+  `maxMeshOutputVertices 128 < required 256`. In order: Vulkan 1.3,
+  `VK_EXT_mesh_shader`, `meshShader`, `maxMeshWorkGroupSize[0..3]`,
+  `maxMeshWorkGroupInvocations`, `maxMeshOutputVertices`, `maxMeshOutputPrimitives`,
+  `maxMeshOutputComponents`, `maxMeshSharedMemorySize`,
+  `maxMeshPayloadAndSharedMemorySize`, `shaderZeroInitializeWorkgroupMemory` when the
+  module zero-initializes workgroup memory (lowered guest LDS does, like the compute
+  path), `maxMeshOutputMemorySize`,
+  `maxMeshPayloadAndOutputMemorySize`; with a required subgroup size,
+  `subgroupSizeControl`, `MESH` in `requiredSubgroupSizeStages`, a power of two in the
+  device's range and `maxComputeWorkgroupSubgroups` (which Vulkan also applies to mesh
+  stages); with full subgroups, `computeFullSubgroups` and an X size that is a multiple
+  of the required subgroup size, or of `maxSubgroupSize` without one; with subgroup
+  operations, `MESH` in the supported stages and every operation; then
+  `shaderMaximalReconvergence`. Output memory pads the vertex and primitive counts to
+  the device's granularities, then multiplies by the caller's per-element bytes. The
+  check reads only the profile, in O(1). Without a required size it uses
+  `maxSubgroupSize`, because SPIR-V 1.6 modules may run with a varying subgroup size,
+  and a multiple of the maximum is also one of the default size.
+- `maxMeshWorkGroupCount` and `maxMeshWorkGroupTotalCount` limit the workgroups of one
+  draw, not a pipeline, so the gate does not check them. The draw path must split
+  draws that exceed them.
+- On the RTX 4070 Ti SUPER, the Paired shape at subgroup size 32 (128 invocations, 256 vertices
+  and primitives) has 32768 output bytes, or 128 bytes per vertex and primitive pair.
+  `CullPrimitiveEXT` takes 16 of them, which leaves 112 per vertex: `Position` and six
+  params. More exports need a smaller guest subgroup.
+- `meshShader`, `computeFullSubgroups` and, when requested,
+  `shaderZeroInitializeWorkgroupMemory` are enabled at device creation only when a
+  caller asks, after the gate accepted the device; other checks never enable them.
+  Mesh pipelines have mesh and fragment stages, no vertex input or input assembly, and
+  dynamic rendering; the mesh stage can require a subgroup size and full subgroups.
+
+`offscreen-mesh` uses `shaders/mesh.mesh`: 32 invocations exchange the vertices and the
+output counts through workgroup memory behind a barrier, call `SetMeshOutputsEXT` once
+from uniform control flow (6 vertices and 2 triangles, fewer than the launched
+invocations), and write triangle indices and `CullPrimitiveEXT` on the first
+triangle. The visible triangle is last, so output counts that drop a primitive fail.
+A subgroup ballot moves the vertices off the target unless every subgroup is full. The pipeline requires subgroup size 32 (or the device maximum if lower), full
+subgroups and maximal reconvergence. A unit test parses the committed SPIR-V for one
+barrier before one `OpSetMeshOutputsEXT`, two workgroup variables, the cull built-in,
+maximal reconvergence and the counts the gate is given. The shader is compiled with
+`--target-spv=spv1.4` added to the usual command, so its workgroup size is a literal
+`LocalSize`; the SPIR-V 1.6 default emits `LocalSizeId`, which needs `maintenance4`.
+
+Hardware run, 2026-12-03: Windows 11 x64, NVIDIA GeForce RTX 4070 Ti SUPER (vendor `0x10de`,
+device `0x2705`), driver 621.24 (raw `2605056000`), Vulkan API 1.4.357, Khronos
+validation from Vulkan SDK 1.4.363.0 with `VK_LOADER_LAYERS_DISABLE=~implicit~`.
+`offscreen-mesh` passed with zero validation messages, as did the other checks and
+probes. Recorded mesh limits: `maxMeshWorkGroupInvocations` 128,
+`maxMeshWorkGroupSize` [128, 128, 128], `maxMeshOutputVertices` 256,
+`maxMeshOutputPrimitives` 256, `maxMeshOutputComponents` 128,
+`maxMeshSharedMemorySize` 28672, `maxMeshPayloadAndSharedMemorySize` 28672,
+`maxMeshOutputMemorySize` 32768, `maxMeshPayloadAndOutputMemorySize` 48128,
+`maxMeshOutputLayers` 2048, output granularity 32 vertices and 32 primitives,
+`maxPreferredMeshWorkGroupInvocations` 32, `maxMeshWorkGroupTotalCount` 4194304,
+`maxMeshWorkGroupCount` [4194304, 65535, 65535], `prefersLocalInvocationVertexOutput`
+and `prefersLocalInvocationPrimitiveOutput` false, `prefersCompactVertexOutput` false,
+`prefersCompactPrimitiveOutput` true; `taskShader` supported; subgroup size 32 only, with
+every stage, `MESH` included, in the supported and required-size stages. The same run
+reported an AMD device without `VK_EXT_mesh_shader` as `untested` with
+`UnsupportedMesh(Extension("VK_EXT_mesh_shader"))`, and its other checks passed.
+
+Not tested on hardware: a device whose subgroups can be partial (the RTX 4070 Ti SUPER runs 32
+invocations as one full subgroup either way, so dropping the full-subgroups flag is not
+caught there), dropping the required subgroup size (the device's minimum and maximum
+are both 32, so the size is 32 either way), a race on the workgroup memory (one
+subgroup on this device), task
+shaders, and guest NGG programs, which have no lowering yet.
 
 **Failure paths.** After proving that validation is on, the GPU tests make the first
 memory allocation, the submission or the fence wait of the copy check fail with an

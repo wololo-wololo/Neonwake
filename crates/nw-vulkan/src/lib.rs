@@ -5,6 +5,7 @@
 mod check;
 mod gpu;
 pub mod guest;
+pub mod mesh;
 mod messages;
 #[cfg(windows)]
 mod present;
@@ -71,6 +72,8 @@ pub enum Error {
     UnsupportedWave,
     /// Guest inputs do not match the module's interface.
     GuestInterface,
+    /// The device fails a requirement of the mesh path, named by the rejection.
+    UnsupportedMesh(mesh::Rejection),
     Vulkan(vk::Result),
 }
 
@@ -116,9 +119,8 @@ pub struct Details {
     /// are always available in the fragment stage, which is all Quad-wave
     /// needs.
     pub quad_operations_in_all_stages: bool,
-    /// `VK_EXT_mesh_shader` limits, when the device has the extension.
-    /// Recorded for the NGG mesh path (#88); nothing uses them yet.
-    pub mesh: Option<MeshLimits>,
+    /// `VK_EXT_mesh_shader` features and limits, when the device has the extension.
+    pub mesh: Option<mesh::MeshProfile>,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared_memory: u32,
     pub min_storage_buffer_alignment: u64,
@@ -126,15 +128,6 @@ pub struct Details {
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
     uuid: DeviceUuid,
-}
-
-/// Mesh-shader limits from `VkPhysicalDeviceMeshShaderPropertiesEXT`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MeshLimits {
-    pub max_workgroup_invocations: u32,
-    pub max_output_vertices: u32,
-    pub max_output_primitives: u32,
-    pub max_shared_memory: u32,
 }
 
 impl Details {
@@ -510,6 +503,7 @@ impl Context {
                 has_quad_control && quad_control.shader_quad_control == vk::TRUE,
             ),
             ("meshShader", has_mesh && mesh.mesh_shader == vk::TRUE),
+            ("taskShader", has_mesh && mesh.task_shader == vk::TRUE),
             (
                 "vertexPipelineStoresAndAtomics",
                 core.vertex_pipeline_stores_and_atomics == vk::TRUE,
@@ -562,12 +556,7 @@ impl Context {
             max_workgroup_invocations: limits.max_compute_work_group_invocations,
             quad_operations_in_all_stages: properties11.subgroup_quad_operations_in_all_stages
                 == vk::TRUE,
-            mesh: has_mesh.then_some(MeshLimits {
-                max_workgroup_invocations: mesh_properties.max_mesh_work_group_invocations,
-                max_output_vertices: mesh_properties.max_mesh_output_vertices,
-                max_output_primitives: mesh_properties.max_mesh_output_primitives,
-                max_shared_memory: mesh_properties.max_mesh_shared_memory_size,
-            }),
+            mesh: has_mesh.then(|| mesh::MeshProfile::new(&mesh, &mesh_properties)),
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_compute_shared_memory: limits.max_compute_shared_memory_size,
             min_storage_buffer_alignment: limits.min_storage_buffer_offset_alignment,

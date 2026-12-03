@@ -10,9 +10,9 @@ use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
 
 use crate::check::{
-    COPY_WRITE, EXTENT, HOST_READ, Rendering, SHADER_WRITE, compute_pipeline, graphics_pipeline,
-    pipeline_layout, record_dispatch, record_rendering, same_device, shader, storage_set,
-    storage_set_layout, target,
+    COPY_WRITE, EXTENT, Geometry, HOST_READ, Rendering, SHADER_WRITE, compute_pipeline,
+    graphics_pipeline, pipeline_layout, record_dispatch, record_rendering, same_device, shader,
+    storage_set, storage_set_layout, target,
 };
 use crate::gpu::{Buffer, Features, Gpu};
 use crate::messages::Messages;
@@ -735,8 +735,11 @@ unsafe fn draw(
         graphics_pipeline(
             gpu,
             layout,
-            (shaders[0], shaders[1]),
-            &vk::PipelineVertexInputStateCreateInfo::default(),
+            Geometry::Vertex(
+                shaders[0],
+                &vk::PipelineVertexInputStateCreateInfo::default(),
+            ),
+            shaders[1],
             &formats,
         )
     }?;
@@ -770,6 +773,7 @@ unsafe fn draw(
                 sets: Some((layout, &sets)),
                 targets: &images,
                 clear,
+                mesh: None,
             },
             (readback, 0),
             None,
