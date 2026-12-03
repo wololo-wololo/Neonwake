@@ -595,3 +595,56 @@ fn entry_owned_main_initializes_once_after_dependencies() {
         }
     }
 }
+
+#[test]
+fn independent_report_constructor_failure_keeps_completed_prefix_and_local_counters() {
+    use nw_exec::{
+        init::{self, State},
+        machine::Phase,
+    };
+    let mut code = vec![0x90; 160];
+    let add = |value| {
+        [
+            0x64, 0x48, 0x83, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, value, 0xc3,
+        ]
+    };
+    code[..11].copy_from_slice(&add(100));
+    code[64..75].copy_from_slice(&add(1));
+    code[96..99].copy_from_slice(&[0x90, 0x0f, 0x0b]);
+    code[128..139].copy_from_slice(&add(10));
+    for native in [false, true] {
+        let s = setup(&code, native, 1);
+        let mut life = make_lifecycle(&s, &[128, 96, 64]);
+        let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+        let tp = t.entry().tp;
+        let failure = t
+            .run_initialized_reported(&s.machine, &mut life, [0; 6], 100)
+            .unwrap_err();
+        assert!(
+            matches!(failure.error,init::Error::Failed(f) if f.call.module==1 && f.call.target==GuestVa(s.pc.0+96) && f.error==Error::UnsupportedInstruction)
+        );
+        let execution = failure.execution.unwrap();
+        assert_eq!(
+            (
+                execution.phase,
+                execution.pc,
+                execution.steps,
+                execution.budget_used
+            ),
+            (Phase::Decode, GuestVa(s.pc.0 + 97), 1, 2)
+        );
+        assert_eq!(life.completed(), [2]);
+        assert!(matches!(life.state(), State::InitFailed(_)));
+        let mut bytes = [0; 8];
+        let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
+        let mut sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
+        s.coordinator
+            .service(&mut sealed, |access| {
+                access.read(GuestVa(tp.0 - 16), &mut bytes)
+            })
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), 43);
+        s.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        close(&s);
+    }
+}

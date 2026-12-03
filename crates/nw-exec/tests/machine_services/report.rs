@@ -134,3 +134,101 @@ fn reported_session_keeps_entry_instruction_failure_after_worker_retirement() {
         s.done(Some(Error::UnsupportedInstruction));
     }
 }
+
+#[test]
+fn independent_report_keeps_child_identity_and_guest_failure_over_root_cancellation() {
+    let services = [
+        Service::EventCreate,
+        Service::ThreadCreate,
+        Service::EventWait,
+        Service::EventSignal,
+        Service::ThreadJoin,
+    ];
+    for native in [false, true] {
+        let s = Setup::new(native, 2, services.len(), &[0; 24], |base, data, _| {
+            let mut a = Code::default();
+            a.begin();
+            a.imm(7, data + 16);
+            a.imm(6, 0);
+            a.imm(2, 0);
+            a.call(0);
+            a.load_rax(data + 16);
+            a.emit(&[0x48, 0x89, 0xc6]);
+            a.imm(7, base + 256);
+            a.imm(2, 0);
+            a.call(1);
+            a.save_rax(data + 8);
+            a.load_rax(data + 16);
+            a.emit(&[0x48, 0x89, 0xc7]);
+            a.call(3);
+            a.load_rax(data + 8);
+            a.emit(&[0x48, 0x89, 0xc7]);
+            a.imm(6, data);
+            a.call(4);
+            a.end();
+            a.at(256);
+            a.begin();
+            a.imm(6, u64::MAX);
+            a.call(2);
+            a.emit(&[0x0f, 0x0b]);
+            a
+        });
+        let failure = run_machine_session_reported(
+            &s.machine,
+            &s.coordinator,
+            s.dispatcher(&services, false),
+            &s.pool,
+            &s.entry(),
+            RUN,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.cause,
+            StartupError::Execution(Error::UnsupportedInstruction)
+        );
+        let guest = failure.execution.unwrap();
+        assert_eq!(guest.thread, s.word(8));
+        assert_ne!(guest.thread, 0);
+        assert_eq!(guest.failure.pc, GuestVa(s.base + 279));
+        assert_eq!(guest.failure.phase, Phase::Decode);
+        assert_eq!((guest.failure.steps, guest.failure.budget_used), (4, 6));
+        assert_eq!(s.word(0), 0);
+        s.done(Some(Error::UnsupportedInstruction));
+    }
+}
+
+#[test]
+fn independent_report_host_timeout_has_no_cleanup_pc() {
+    let services = [Service::EventCreate, Service::EventWait];
+    for native in [false, true] {
+        let s = Setup::new(native, 1, services.len(), &[0; 8], |_, data, _| {
+            let mut a = Code::default();
+            a.begin();
+            a.imm(7, data);
+            a.imm(6, 0);
+            a.imm(2, 0);
+            a.call(0);
+            a.load_rax(data);
+            a.emit(&[0x48, 0x89, 0xc7]);
+            a.imm(6, u64::MAX);
+            a.call(1);
+            a.end();
+            a
+        });
+        let failure = run_machine_session_reported(
+            &s.machine,
+            &s.coordinator,
+            s.dispatcher(&services, false),
+            &s.pool,
+            &s.entry(),
+            RunLimits {
+                timeout: Duration::from_millis(10),
+                ..RUN
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.cause, StartupError::Execution(Error::Limit));
+        assert_eq!(failure.execution, None);
+        s.done(None);
+    }
+}
