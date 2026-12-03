@@ -2,6 +2,8 @@
 
 Research and implementation plan, 3 December 2026. Relates to #16/#66.
 Baseline #98 (`ea6e3f2c`); #65 linking and #8 shaders are separate work.
+The later [TCB and argument evidence update](STARTUP_TCB_ARGUMENT_EVIDENCE.md)
+records the remaining profile gates against #113.
 
 ## Evidence and decisions before implementation
 
