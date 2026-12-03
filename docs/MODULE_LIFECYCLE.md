@@ -155,13 +155,15 @@ That is authored evidence of bounded behaviour, not a title result.
 
 - Decision: one family per lifecycle service, because family completeness
   must not force a provider for an import a title never makes (enforced by
-  `every_family_is_admitted_only_complete_in_one_scope`).
+  `each_module_lifecycle_service_is_a_family_of_its_own`).
 - Decision: the identifier is decoded as u32, because bits above the declared
   width are undefined in System V and the clang caller convention extends a
   narrower type to 32 bits (enforced by `the_identifier_is_the_low_32_bits`).
-- Decision: image services are refused before decoding, because reading guest
-  paths or argument vectors for an operation that always refuses only adds
-  fault paths (enforced by `image_lifecycle_stops_the_run`).
+- Decision: image services are refused before decoding, because the
+  operation always refuses and reads no argument, so it needs no guest
+  access. The six words are raw integers, so decoding them could not fault
+  either: placement is not observable, and `image_lifecycle_stops_the_run`
+  enforces only the refusal, its operation and its stop code.
 - Decision: a refusal is a terminal host stop, never a guest status, because
   no console code for these failures is proven (enforced by
   `undeclared_identifiers_stop_the_run` and

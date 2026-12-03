@@ -497,3 +497,17 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         Err(Error::Ownership)
     ));
 }
+
+#[test]
+fn each_module_lifecycle_service_is_a_family_of_its_own() {
+    // docs/MODULE_LIFECYCLE.md: a title may import any one lifecycle service
+    // without the others, so each family is exactly that one service.
+    for s in [
+        Service::SystemModuleLoad,
+        Service::SystemModuleUnload,
+        Service::ImageLoadStart,
+        Service::ImageStopUnload,
+    ] {
+        assert_eq!(complete(s), bit(s).unwrap(), "{s:?}");
+    }
+}

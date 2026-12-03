@@ -831,12 +831,14 @@ impl Dispatcher {
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
         let answer = match service {
-            Service::ImageLoadStart | Service::ImageStopUnload => {
-                let image = match service {
-                    Service::ImageLoadStart => Image::LoadStart,
-                    _ => Image::StopUnload,
-                };
-                return Err(Error::ModuleLifecycle(self.modules.image(image)));
+            // Refused without entering guest access: no argument is read.
+            Service::ImageLoadStart => {
+                return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
+            }
+            Service::ImageStopUnload => {
+                return Err(Error::ModuleLifecycle(
+                    self.modules.image(Image::StopUnload),
+                ));
             }
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock

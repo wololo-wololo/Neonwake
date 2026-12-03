@@ -120,7 +120,9 @@ fn the_identifier_is_the_low_32_bits() {
     s.done(None);
 }
 
-fn refused(calls: &[(u32, u64)], ids: &[u32], expected: Refusal, completed: u64) {
+/// `code` is the stop's stable report code, spelled out so a remapped
+/// `Error::code` fails here.
+fn refused(calls: &[(u32, u64)], ids: &[u32], expected: Refusal, code: &str, completed: u64) {
     for native in [false, true] {
         let s = Setup::new(native, 1, SERVICES.len(), &[0xa5; 0x400], program(calls));
         let failure = run_machine_session_reported(
@@ -133,6 +135,7 @@ fn refused(calls: &[(u32, u64)], ids: &[u32], expected: Refusal, completed: u64)
         )
         .unwrap_err();
         let error = Error::ModuleLifecycle(expected);
+        assert_eq!(error.code(), code);
         assert_eq!(failure.cause, StartupError::Execution(error));
         // A host service stop invents no guest PC.
         assert_eq!(failure.execution, None);
@@ -157,6 +160,7 @@ fn undeclared_identifiers_stop_the_run() {
             reason: Reason::Unqualified,
             id: 4,
         },
+        "module-unqualified",
         1,
     );
     // With no table attached, nothing is qualified.
@@ -180,6 +184,7 @@ fn unbalanced_release_stops_instead_of_retiring() {
             reason: Reason::Retirement,
             id: 3,
         },
+        "module-retirement-refused",
         2,
     );
 }
@@ -198,6 +203,7 @@ fn image_lifecycle_stops_the_run() {
                 reason: Reason::ImageLifecycle,
                 id: 0,
             },
+            "module-image-lifecycle-unsupported",
             1,
         );
     }
