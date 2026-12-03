@@ -1,11 +1,13 @@
 //! Initializer/finalizer lifecycle: a pure order planner and a one-call-at-a-time
 //! state machine over a caller trait. See docs/INIT_LIFECYCLE.md.
 //!
-//! Planning reads DT_PREINIT_ARRAY/DT_INIT_ARRAY/DT_FINI_ARRAY entries from
+//! Planning reads loader-owned DT_PREINIT_ARRAY/DT_INIT_ARRAY/DT_FINI_ARRAY entries from
 //! relocated guest memory through checked `nw-memory` reads, never from the
 //! loader's pre-relocation `Initialization::values`. Nothing runs until every
-//! target of every phase has been read and admitted. Initializer side effects
-//! are not rolled back: a failure records its call and stops.
+//! loader-owned target has been read and admitted. Explicit CRT-owned preinit
+//! spans are retained without reading their slots; actual guest reads and calls
+//! are checked during execution. Initializer side effects are not rolled back:
+//! a failure records its call and stops.
 #![forbid(unsafe_code)]
 
 use nw_loader::container::dynamic::{Initialization, MAX_ARRAY_ENTRIES, MAX_PROCESS_ARRAY_ENTRIES};
@@ -125,7 +127,7 @@ pub enum Error {
     /// Not reachable from main through dependencies. Preloading is not
     /// supported in the first profile.
     Unreachable { module: usize },
-    /// Unknown or repeated record tag, or a preinit array outside main.
+    /// Unknown/repeated record tag, or shared preinit without explicit ownership.
     Record { module: usize },
     /// Misaligned or overflowing array, or an overflowing DT_INIT/DT_FINI.
     Address { module: usize, phase: Phase },

@@ -90,11 +90,11 @@ unreadable ranges return `Memory { module, phase, error }`. DT_INIT/DT_FINI targ
 are `bias + address`, checked for overflow. Array entries are absolute relocated
 addresses.
 
-`admit` is asked about every target of every phase, fini included, before the first
+`admit` is asked about every loader-owned target, fini included, before the first
 call. An unadmitted target returns `Unadmitted(call)`, and nothing has run.
 
 **Snapshot limit.** rtld reads each array entry when it calls it. This planner
-reads every preinit, init **and fini** array once, after relocation and before any
+reads every loader-owned preinit, init **and fini** array once, after relocation and before any
 constructor runs. A constructor write to any init or fini array, in its own module
 or another, is therefore not observed.
 
@@ -102,7 +102,13 @@ Other rejections, all before ordering or reading: caps (`Limit`); not exactly on
 main (`MainModule`); dependency out of range (`Dependency`); unknown or repeated
 record tag, more than five records, or a preinit array outside main (`Record`). The
 gABI allows DT_PREINIT_ARRAY only in executables. rtld ignores it in other objects,
-but this profile rejects it.
+but the default profile rejects it. The explicit `Lifecycle::with_ownership`
+policy can delegate selected shared preinit spans to their retained DT_INIT.
+It checks and records the exact relocated aligned span and initializer, without
+reading slots or pre-admitting their targets. Canonical execution checks actual
+CRT reads/calls; the policy itself proves no mapped coverage or execution.
+See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). Other arrays and main ownership
+retain their separate rules.
 
 ## State machine
 
@@ -242,12 +248,13 @@ a walk rooted at position 0 instead of main.
   returning the recorded state". A typed refusal cannot be mistaken for a second
   successful run, and `state()` still reports the recorded outcome. Tested by
   `reentry_duplicate_and_out_of_order_runs_are_refused`.
-- DT_PREINIT_ARRAY outside main rejects, as rtld runs preinit only for the main
-  object (`records_must_be_known_unique_and_preinit_only_in_main`).
+- DT_PREINIT_ARRAY outside main rejects by default, as rtld runs preinit only for
+  main (`records_must_be_known_unique_and_preinit_only_in_main`). Explicit
+  companion CRT ownership is the separate policy described above.
 - A module whose initializers fail part-way is not finalized, because its
   state is unknown and fini code may assume a completed init
   (`failure_records_the_phase_and_fini_runs_only_for_completed_modules`).
-- Every array is snapshotted before the first call, so a constructor that
+- Every loader-owned array is snapshotted before the first call, so a constructor that
   writes an array cannot change what runs
   (`phases_follow_rtld_order_and_arrays_come_from_memory`).
 - The step API is the primitive, and admission is a predicate separate from the
