@@ -412,3 +412,17 @@ Known limits of this slice, to resolve in those slices:
   until the frames retire — because a guest write to live translated code
   is self-modifying code, which stays rejected. #64's `begin` must return
   `Memory(Busy)` for a writable alias of a pinned backing.
+- **Import request and reply.** Decision: `Request { import, args, rsp }`
+  and `Reply::Return { rax, rdx }` are the import interface, and stack
+  arguments are read through checked service access — because the SysV
+  psABI puts the seventh and later integer arguments at `[rsp + 8]`, so
+  carrying `rsp` avoids copying an unbounded argument block. Spawn, callback
+  and floating-point values are added as new `Reply`/`Request` fields, not
+  new paths.
+- **`MemoryPort::check`.** Decision: #64's port implements `check` with the
+  same resolver as its copies, copying nothing — because a multi-output
+  service must validate every destination before writing any. `check` does
+  not see contention, so a copy that fails after a landed write is terminal.
+- **Wait rejoin.** Decision: driver-side `complete`, rejoining at the next
+  `resume`, replaces the design note's `admit_wait` — because a participant
+  never readmits itself, so rejoining cannot bypass quiescence.
