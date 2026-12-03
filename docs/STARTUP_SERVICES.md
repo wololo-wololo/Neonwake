@@ -1132,6 +1132,23 @@ exits its participant, frees its slot and reports
 `resume` refuses an epoch whose creators are unanswered (`OutOfOrder`), so
 a driver that forgets `start_threads` fails loudly.
 
+**Host-started threads: driver order.** A driver that starts guest
+threads itself (the main thread, or any thread an authored driver
+starts with `attach_created`) must enter and attach every one of them
+before any of them runs, and report a thread's end (`exited`) before
+attaching another host-started thread on its slot. `Coordinator::enter`
+is `Busy` as soon as any participant has posted a call (admission
+closes so quiescence stays bounded), and `attach` is `Busy` on a slot
+whose previous thread's end is still unreported. Threads the guest
+creates go through `ThreadCreate` and `start_threads` (a reserved slot),
+which need neither. The test drivers follow this order: `threads_tests`
+starts main bodies only when the driver first runs, `dispatch_tests`
+admits all guests before spawning any, and `nw-exec-probe` attaches
+every thread before starting it. Proved by
+`attach_waits_for_the_previous_end_on_its_slot_to_be_reported`; a CI
+failure (`enter` refused while an earlier main had parked) showed the
+order matters.
+
 **Exit protocol.** A thread ends by returning from its entry or with
 `ThreadExit`. Once its key destructors have run (below), that service
 replies `Reply::Exit { value }`: the native
