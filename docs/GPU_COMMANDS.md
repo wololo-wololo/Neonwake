@@ -282,10 +282,13 @@ following §9.12. Keying on it at worst compiles one extra variant.
 
 ### Mesh lowering policy (`check_mesh`)
 
-The stage reaches the compiler as `module_cache::Lowering::Mesh { ngg: NggModule }`.
-The key holds only the module part: keying on the subgroup limits would compile
-identical modules twice. `ModuleCache::module` runs `check_mesh`, then fails with
-`Error::MeshNotImplemented` until #88's lowering exists, and caches nothing.
+The stage reaches the compiler as `module_cache::Lowering::Mesh { ngg, mesh }`.
+The key holds the module part and the mesh lowering only: keying on the subgroup
+limits would compile identical modules twice. `ModuleCache::module` runs
+`check_mesh`, then `check_mesh_lowering`, and caches nothing for a refused request
+(see
+[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native) for the
+lowering and its slice-1 refusals).
 
 `check_mesh` first requires the request to match the stage:
 
@@ -298,7 +301,8 @@ It then rejects, as `Error::MeshPolicy { field, value }`:
 
 - `GS_FAST_LAUNCH` = 1 (§2.3);
 - `GS_W32_EN` = 1 (§9.2);
-- `OUTPRIM_TYPE` = `RECTLIST` (§9.9);
+- `OUTPRIM_TYPE` = `RECTLIST` (§9.9), and, in slice 1 of the lowering, point lists
+  (`PA_SU_POINT_SIZE` = 0: the point-size register is not decoded);
 - `POLY_MODE` ≠ fill (§9.9);
 - `LINE_STIPPLE_ENABLE` (§9.10);
 - `PRIM_EXPORT_COUNT` ≠ 0 (§9.8);

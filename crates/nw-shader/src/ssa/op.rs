@@ -402,6 +402,16 @@ pub enum SystemValue {
     /// VGPR `n - 256` otherwise. A module that still reads it after
     /// optimisation is rejected.
     Unprovided(u16),
+    /// NGG (geometry stage, mesh lowering): `gs_tg_info`, the subgroup's
+    /// input vertex and primitive totals that s2 holds at launch
+    /// (`docs/NGG_CONTRACT.md` §1). Uniform in the subgroup.
+    GsTgInfo,
+    /// NGG: `merged_wave_info`, this wave's counts, index and the wave
+    /// count, which s3 holds at launch (contract §1). Uniform in the wave.
+    MergedWaveInfo,
+    /// NGG: launch VGPR `vN`, 0 to 8 (contract §2): the GS part in v0-v4,
+    /// the ES part in v5-v8.
+    NggVgpr(u8),
 }
 
 /// An IR operation. `args` conventions are documented per variant; `exec`

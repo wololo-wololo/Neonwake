@@ -96,6 +96,8 @@ pub mod stages {
     pub const VERTEX: u32 = 0x1;
     pub const FRAGMENT: u32 = 0x10;
     pub const COMPUTE: u32 = 0x20;
+    /// `VK_SHADER_STAGE_MESH_BIT_EXT`.
+    pub const MESH: u32 = 0x80;
 }
 
 /// Raw `VkSubgroupFeatureFlags` bits.
@@ -258,6 +260,17 @@ fn workgroup_failures(size: [u32; 3], device: &DeviceWaves) -> Vec<Constraint> {
 /// Every constraint `lowering` fails on `device`, apart from the workgroup
 /// limits.
 fn failures(lowering: WaveLowering, device: &DeviceWaves) -> Vec<Constraint> {
+    stage_failures(lowering, stages::COMPUTE, device)
+}
+
+/// [`failures`] with `stage` ([`stages`]) as the stage a `Native` or
+/// `Paired` lowering runs in: compute, or mesh for NGG programs
+/// ([`crate::mesh::select_mesh`]).
+pub(crate) fn stage_failures(
+    lowering: WaveLowering,
+    stage: u32,
+    device: &DeviceWaves,
+) -> Vec<Constraint> {
     let mut failed = Vec::new();
     let mut need = |ok: bool, constraint| {
         if !ok {
@@ -266,7 +279,7 @@ fn failures(lowering: WaveLowering, device: &DeviceWaves) -> Vec<Constraint> {
     };
     let (stage, operations) = match lowering {
         WaveLowering::Native { .. } | WaveLowering::Paired => {
-            (stages::COMPUTE, operations::BASIC | operations::BALLOT)
+            (stage, operations::BASIC | operations::BALLOT)
         }
         WaveLowering::QuadWave => (stages::FRAGMENT, operations::BASIC | operations::QUAD),
         WaveLowering::LaneWave => return failed,

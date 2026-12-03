@@ -13,7 +13,11 @@ fn source_varying(op: Op) -> bool {
     match op {
         Op::LaneId | Op::Shuffle | Op::InverseBallot | Op::InterpParam { .. } => true,
         Op::SystemValue(s) => match s {
-            SystemValue::WorkgroupId(_) | SystemValue::SubgroupId | SystemValue::Custom(_) => false,
+            SystemValue::WorkgroupId(_)
+            | SystemValue::SubgroupId
+            | SystemValue::Custom(_)
+            | SystemValue::GsTgInfo
+            | SystemValue::MergedWaveInfo => false,
             // An SGPR is the wave's; a VGPR the lane's.
             SystemValue::Unprovided(reg) => reg >= 256,
             _ => true,

@@ -4416,3 +4416,6 @@ pub mod vertex_waves {
         Ok(m.exports)
     }
 }
+
+/// Authored NGG primitive-shader fixtures for the mesh lowering (#88).
+pub mod ngg;

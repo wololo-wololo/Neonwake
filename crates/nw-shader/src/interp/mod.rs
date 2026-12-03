@@ -180,6 +180,9 @@ pub struct Machine<'a> {
     pub interp: Option<Box<dyn Fn(u8, u8, InterpParam, u32) -> f32 + 'a>>,
     pub images: Option<Box<dyn ImageHandler + 'a>>,
     pub messages: Vec<(u16, u32)>,
+    /// For each of [`Self::messages`], the export instructions the wave
+    /// had executed before it (whatever EXEC held).
+    pub message_exports: Vec<usize>,
     pub step_limit: u64,
     pub barriers: u32,
     /// Lanes that hold a thread (`0..present`; default all lanes). The
@@ -313,6 +316,7 @@ impl<'a> Machine<'a> {
             interp: None,
             images: None,
             messages: Vec::new(),
+            message_exports: Vec::new(),
             step_limit: 50_000_000,
             barriers: 0,
             present: None,
@@ -1278,6 +1282,7 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
                 self.m
                     .messages
                     .push((message, m0.first().map_or(0, |x| x[0] as u32)));
+                self.m.message_exports.push(self.m.exports.len());
             }
             Op::Phi | Op::Const(_) | Op::Undef => {}
             op => {

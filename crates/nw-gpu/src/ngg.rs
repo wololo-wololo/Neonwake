@@ -266,24 +266,9 @@ impl NggRegisters {
     }
 }
 
-/// A guest wave's lane count, from `VGT_SHADER_STAGES_EN.GS_W32_EN`.
-///
-/// Join point: #89 adds the same type as `crate::waves::WaveSize`; once it
-/// merges, this one is replaced by a re-export.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WaveSize {
-    Wave32,
-    Wave64,
-}
-
-impl WaveSize {
-    pub const fn lanes(self) -> u32 {
-        match self {
-            Self::Wave32 => 32,
-            Self::Wave64 => 64,
-        }
-    }
-}
+/// A guest wave's lane count, from `VGT_SHADER_STAGES_EN.GS_W32_EN`: #89's
+/// type, re-exported so NGG callers need one import.
+pub use crate::waves::WaveSize;
 
 /// `PRIMGEN_PASSTHRU_EN` and `PRIMGEN_PASSTHRU_NO_MSG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -4,7 +4,7 @@
 //!
 //! A module is a pure function of the code bytes, the translation options and
 //! the lowering (stage, workgroup size and LDS, or the module part of a
-//! draw's NGG stage). The cache keeps, per code
+//! draw's NGG stage with its mesh lowering). The cache keeps, per code
 //! address, the code [`Snapshot`] and the variants (options and lowerings)
 //! compiled from it, and reuses them while the snapshot is current: same
 //! mapping, unchanged backing version. After a write, an alias write or a
@@ -26,12 +26,13 @@
 use crate::hash::HashMap;
 use crate::ir_types::{Program, VCC_HI, VCC_LO};
 use crate::memory::{self, Snapshot};
+use crate::mesh::{MeshLowering, MeshShape};
 use crate::resources::{ResourcePlanError, ScalarValueGraph, ShaderResourcePlan, ShaderStage};
 use crate::spirv::{self, Module};
 use crate::ssa::Stage;
 use crate::translate::{FloatMode, InputValue, TranslateOptions};
 use crate::wave::WaveLowering;
-use nw_gpu::ngg::{ExportFormat, NggModule, OutputPrimitive, PolygonMode, WaveSize};
+use nw_gpu::ngg::{ExportFormat, NggModule, OutputPrimitive, PolygonMode, PositionSpace, WaveSize};
 use nw_memory::{ByteRange, Mapping, Memory};
 use std::sync::Arc;
 
@@ -50,13 +51,17 @@ pub enum Lowering {
     Vertex,
     Pixel,
     /// An NGG primitive shader lowered to a mesh shader (#88), keyed on the
-    /// module part of the draw's decoded stage (contract §9.12). Subgroup
-    /// limits and the input primitive type only shape the subgroups the host
-    /// forms, so they are not in the key. Not implemented yet:
-    /// [`ModuleCache::module`] runs [`check_mesh`], then fails with
-    /// [`Error::MeshNotImplemented`].
+    /// module part of the draw's decoded stage (contract §9.12) and the
+    /// mesh lowering: the wave lowering (`Native` with its host subgroup
+    /// size) and the waves per subgroup, which fix the mesh local size
+    /// `[W, waves, 1]`, the declared output limits and `T_max = waves * W`.
+    /// Subgroup limits and the input primitive type only shape the
+    /// subgroups the host forms, so they are not in the key.
+    /// [`ModuleCache::module`] runs [`check_mesh`] and
+    /// [`check_mesh_lowering`] first.
     Mesh {
         ngg: NggModule,
+        mesh: MeshLowering,
     },
 }
 
@@ -106,13 +111,20 @@ pub enum Error {
         registers: u8,
     },
     /// A decoded NGG field outside what the mesh lowering supports (contract
-    /// v1 policy); `field` names it.
+    /// v1 policy); `field` names it, or the undecoded register its lowering
+    /// needs (`PA_SU_POINT_SIZE`, value 0, for a point list).
     MeshPolicy {
         field: &'static str,
         value: u32,
     },
-    /// The mesh lowering of NGG programs is not implemented (#88).
-    MeshNotImplemented,
+    /// A mesh request whose initial registers or EXEC are not the NGG launch
+    /// of [`TranslateOptions::ngg`]: user data at s8, s2/s3, v0..v8.
+    NggLaunch,
+    /// A wave lowering the mesh emitter does not implement: only `Native`
+    /// with the stage's wave size is; `Paired` is #8's WP3.
+    MeshLowering(WaveLowering),
+    /// A wave count per subgroup outside `1..=256 / W`.
+    MeshWaves(u32),
 }
 
 struct Variant {
@@ -266,7 +278,7 @@ impl ModuleCache {
 /// The resource plan of `program` translated with `options`: its stage, and
 /// its dense user data in consecutive SGPRs from one base register and
 /// ending before VCC. The base is s0 for compute and pixel launches and s8
-/// for a passthrough NGG launch
+/// for a mesh or passthrough NGG launch
 /// ([`TranslateOptions::ngg_passthrough`](crate::translate::TranslateOptions::ngg_passthrough)).
 /// Entry EXEC words unknown to the host cannot supply a descriptor or prune
 /// a branch.
@@ -326,7 +338,8 @@ fn lower(
     options: &TranslateOptions,
     lowering: Lowering,
 ) -> Result<Lowered, Error> {
-    // The one match on the lowering: a mesh request fails before compiling.
+    // The one match on the lowering: a mesh request is checked before
+    // compiling.
     let emit: Box<dyn Fn(&crate::ssa::Function, &ShaderResourcePlan) -> _> = match lowering {
         Lowering::Compute {
             local_size,
@@ -337,9 +350,10 @@ fn lower(
         }),
         Lowering::Vertex => Box::new(spirv::emit_vertex),
         Lowering::Pixel => Box::new(spirv::emit_pixel),
-        Lowering::Mesh { ngg } => {
+        Lowering::Mesh { ngg, mesh } => {
             check_mesh(options, &ngg)?;
-            return Err(Error::MeshNotImplemented);
+            let shape = check_mesh_lowering(&ngg, mesh)?;
+            Box::new(move |function, plan| spirv::emit_mesh(function, plan, shape))
         }
     };
     let compiled = memory::compile(source, options).map_err(Error::Memory)?;
@@ -352,13 +366,17 @@ fn lower(
 ///
 /// First the request must match the stage: a geometry translation in the
 /// stage's wave size and float mode, reading no more user SGPRs than the
-/// stage loads. Then the stage must be inside the mesh lowering's v1 policy
+/// stage loads, with the launch registers of [`TranslateOptions::ngg`].
+/// Then the stage must be inside the mesh lowering's v1 policy
 /// (`docs/NGG_CONTRACT.md` §2.3, §9.2, §9.8-9.10; §9.8 includes
 /// `VS_HALF_PACK`, `IDX0_EXPORT_FORMAT` other than 1COMP and the
 /// `PA_CL_VTE_CNTL` shapes). The decoder
 /// (`nw_gpu::ngg`) rejects only reserved, invalid or unmodelled hardware
 /// state; this policy rejects what decodes but has no lowering yet, so it can
 /// widen as the lowering grows.
+/// The register a lowering of point lists needs (`check_mesh`).
+const POINT_SIZE: &str = "PA_SU_POINT_SIZE";
+
 pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Error> {
     if options.stage != Stage::Geometry {
         return Err(Error::NggStage(options.stage));
@@ -417,8 +435,56 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
         }
     }
     // §9.8: Mesa's clip and window shapes only.
-    if ngg.transform.position_space().is_none() {
+    let Some(space) = ngg.transform.position_space() else {
         return policy("PA_CL_VTE_CNTL", 0);
+    };
+    // Slice 1 of the lowering: pos0 in clip space and per-vertex params.
+    // Each other output needs its own lowering and fixture (§9.8).
+    if space == PositionSpace::Window {
+        return policy("PA_CL_VTE_CNTL", 0x300);
+    }
+    // A point's size comes from PA_SU_POINT_SIZE, which is not decoded: a
+    // mesh point without a PointSize write has an undefined size, and a
+    // constant 1.0 would fake the guest's.
+    if ngg.output == OutputPrimitive::PointList {
+        return policy(POINT_SIZE, 0);
+    }
+    // A mesh vertex is its Position: without pos0 every primitive is culled.
+    if exports.positions[0] != ExportFormat::FourComponents {
+        return policy("POS0_EXPORT_FORMAT", exports.positions[0] as u32);
+    }
+    for (k, field) in [
+        "POS1_EXPORT_FORMAT",
+        "POS2_EXPORT_FORMAT",
+        "POS3_EXPORT_FORMAT",
+        "POS4_EXPORT_FORMAT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let format = exports.positions[k + 1];
+        if format != ExportFormat::None {
+            return policy(field, format as u32);
+        }
+    }
+    for (value, field) in [
+        (u32::from(outputs.clip_distances), "CLIP_DIST_ENA"),
+        (u32::from(outputs.cull_distances), "CULL_DIST_ENA"),
+        (u32::from(outputs.point_size), "USE_VTX_POINT_SIZE"),
+        (u32::from(outputs.kill_flag), "USE_VTX_KILL_FLAG"),
+        (u32::from(outputs.misc_vector), "VS_OUT_MISC_VEC_ENA"),
+        (
+            u32::from(outputs.clip_cull_vectors[0]),
+            "VS_OUT_CCDIST0_VEC_ENA",
+        ),
+        (
+            u32::from(outputs.clip_cull_vectors[1]),
+            "VS_OUT_CCDIST1_VEC_ENA",
+        ),
+    ] {
+        if value != 0 {
+            return policy(field, value);
+        }
     }
 
     if options.wave_size != ngg.wave.lanes() {
@@ -449,13 +515,79 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
             registers: ngg.user_sgprs,
         });
     }
+    // The mesh entry supplies exactly the hardware's launch registers.
+    let launch = TranslateOptions::ngg(ngg);
+    if options.sgprs != launch.sgprs
+        || options.vgprs != launch.vgprs
+        || options.initial_exec != launch.initial_exec
+    {
+        return Err(Error::NggLaunch);
+    }
     Ok(())
+}
+
+/// Whether the mesh emitter implements `mesh` for `ngg`, which passed
+/// [`check_mesh`], and the shape it emits. O(1).
+///
+/// Only `Native` with the stage's wave size is implemented; `Paired` (#8's
+/// WP3) and the graphics lowerings fail with [`Error::MeshLowering`]. The
+/// waves per subgroup must keep `T_max = waves * W` within 256 threads
+/// (contract §6).
+pub fn check_mesh_lowering(ngg: &NggModule, mesh: MeshLowering) -> Result<MeshShape, Error> {
+    let lanes = ngg.wave.lanes();
+    if mesh.wave != (WaveLowering::Native { subgroup: lanes }) {
+        return Err(Error::MeshLowering(mesh.wave));
+    }
+    if mesh.local_size(lanes).is_none() {
+        return Err(Error::MeshWaves(mesh.waves));
+    }
+    MeshShape::new(ngg, mesh).ok_or(match ngg.output {
+        OutputPrimitive::PointList => Error::MeshPolicy {
+            field: POINT_SIZE,
+            value: 0,
+        },
+        _ => Error::MeshPolicy {
+            field: "OUTPRIM_TYPE",
+            value: 3,
+        },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nw_memory::{GuestVa, Protection};
+
+    #[test]
+    fn public_plan_accepts_mesh_and_passthrough_user_data_at_s8() {
+        let bytes = crate::testing::asm::S_ENDPGM.to_le_bytes();
+        let code = crate::program::CodeSlice::new(0, &bytes);
+        for stage in [Stage::Geometry, Stage::Vertex] {
+            let mut options = TranslateOptions::with_user_data(64, stage, 0);
+            options.sgprs = vec![(8, InputValue::UserData(0)), (9, InputValue::UserData(1))];
+            let (program, _) = crate::program::decode_segment(&code, 0, Some(4), false).unwrap();
+            assert!(plan(program, &options).is_ok(), "stage {stage:?}");
+        }
+    }
+
+    #[test]
+    fn public_plan_rejects_wrapping_user_data_indices() {
+        // Both NGG paths use s8 as the first user SGPR. A malformed second
+        // index must fail before any resource graph is built, never wrap to s7.
+        for stage in [Stage::Geometry, Stage::Vertex] {
+            for index in [u32::MAX, u32::MAX - 7, 128] {
+                let mut options = TranslateOptions::with_user_data(64, stage, 0);
+                options.sgprs = vec![
+                    (8, InputValue::UserData(0)),
+                    (7, InputValue::UserData(index)),
+                ];
+                assert!(matches!(
+                    plan(Program::new(0, Vec::new()), &options),
+                    Err(Error::UserDataLayout)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn failed_compilations_do_not_retain_sources() {
