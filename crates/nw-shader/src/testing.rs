@@ -2985,3 +2985,6 @@ pub mod graphics_programs {
         Ok(m.exports)
     }
 }
+
+/// Authored NGG primitive-shader fixtures for the mesh lowering (#88).
+pub mod ngg;

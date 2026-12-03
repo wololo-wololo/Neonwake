@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Lowering of verified SSA to SPIR-V 1.6 for Vulkan 1.3 compute, vertex and
-//! fragment stages.
+//! Lowering of verified SSA to SPIR-V 1.6 for Vulkan 1.3 compute, vertex,
+//! fragment and mesh (NGG geometry, [`emit_mesh`]) stages.
 //!
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
@@ -36,11 +36,13 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod mesh;
 mod soft_float;
 mod words;
 
 use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
+use crate::mesh::{LaunchLayout, MeshRequirements, MeshShape};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
     Access, AtomicOp, BufferAttr, BufferData, ExportAttr, FCmp, Function, ICmp, InterpParam, Merge,
@@ -84,6 +86,20 @@ pub mod status {
     /// state the host does not model, so the write was not performed (the
     /// interpreter's `Machine::absent_access`). Loads are performed.
     pub const ABSENT_ACCESS: u32 = 64;
+    /// Mesh: the subgroup's GS_ALLOC_REQ was invalid, so every primitive of
+    /// the workgroup is culled (`docs/NGG_CONTRACT.md` §9.4): a second
+    /// request, counts above the subgroup's threads, no vertices with
+    /// primitives, or no request without `PRIMGEN_PASSTHRU_NO_MSG`. The
+    /// guest hardware hangs or misbehaves there; this is a diagnostic.
+    pub const MESH_ALLOCATION: u32 = 128;
+    /// Mesh: a primitive named a vertex slot at or past the allocated
+    /// vertices. It is culled instead of reading whatever the slot holds
+    /// (contract §9.7).
+    pub const MESH_INDEX: u32 = 256;
+    /// Mesh: the launch record's thread count T does not need exactly the
+    /// module's waves (`(waves - 1) * W < T <= waves * W`), so the record
+    /// was formed for another module; every primitive is culled.
+    pub const MESH_LAUNCH: u32 = 512;
 }
 
 /// Loop iterations one invocation may start, over all loops, before it returns
@@ -203,6 +219,20 @@ pub struct Interface {
     /// Bytes of zero-initialized workgroup memory the module declares for
     /// LDS (`shaderZeroInitializeWorkgroupMemory`); 0 if it uses none.
     pub lds_bytes: u32,
+    /// A mesh module's lowering and launch buffer; `None` for other stages.
+    pub mesh: Option<MeshInterface>,
+}
+
+/// What the host must know to run a mesh module ([`emit_mesh`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshInterface {
+    pub shape: MeshShape,
+    /// `T_max`: declared `OutputVertices` and `OutputPrimitivesEXT`.
+    pub max_threads: u32,
+    /// The binding of the launch buffer (after the plan buffers), whose
+    /// record `WorkgroupId.x` the workgroup reads.
+    pub launch_binding: u32,
+    pub layout: LaunchLayout,
 }
 
 impl Interface {
@@ -231,6 +261,30 @@ impl Interface {
 
     pub fn control_words(&self) -> u32 {
         self.table_word(self.table_words)
+    }
+
+    /// What a mesh module's pipeline needs from the device, for the Vulkan
+    /// mesh gate (`nw_vulkan::mesh::check`, #92); `None` for other stages.
+    pub fn mesh_requirements(&self) -> Option<MeshRequirements> {
+        let mesh = self.mesh?;
+        let params = self.params.count_ones();
+        let mut operations = crate::wave::operations::BASIC | crate::wave::operations::BALLOT;
+        if self.shuffle {
+            operations |= crate::wave::operations::SHUFFLE;
+        }
+        Some(MeshRequirements {
+            local_size: self.host_local_size,
+            output_vertices: mesh.max_threads,
+            output_primitives: mesh.max_threads,
+            output_components: 4 * params,
+            vertex_output_bytes: 16 * (1 + params),
+            primitive_output_bytes: 4,
+            shared_memory_bytes: self.lds_bytes + 4 * (mesh::ALLOCATION_WORDS + mesh.max_threads),
+            subgroup_size: self.wave_lowering.and_then(WaveLowering::required_subgroup),
+            full_subgroups: true,
+            subgroup_operations: operations,
+            maximal_reconvergence: true,
+        })
     }
 }
 
@@ -307,14 +361,59 @@ pub fn emit_compute_lowered(
     {
         return Err(Error::WaveLowering(wave));
     }
-    emit(function, plan, Stage::Compute, local_size, lds_bytes)
+    emit(function, plan, Stage::Compute, local_size, lds_bytes, None)
+}
+
+/// Lowers a geometry (NGG) `function`, translated with
+/// [`crate::translate::TranslateOptions::ngg`], to a `VK_EXT_mesh_shader`
+/// module of `shape` (#88; [`crate::mesh`], `docs/SHADER_COMPILER.md`).
+/// Only `Native` with the function's wave size is implemented; another
+/// lowering fails with [`Error::WaveLowering`]. The workgroup is `[W,
+/// waves, 1]`, one full subgroup of the required size W per guest wave;
+/// its launch values come from the launch buffer
+/// ([`MeshInterface::launch_binding`]). LDS, `s_barrier`, lane operations
+/// and partial waves are lowered as for compute. Every guest exit returns
+/// to one epilogue after a final workgroup barrier.
+///
+/// O(v + b) time and memory for v values and b blocks, as
+/// [`emit_compute`], plus O(p) for p exported parameters; the epilogue is a
+/// constant number of instructions (three corners at most).
+pub fn emit_mesh(
+    function: &Function,
+    plan: &ShaderResourcePlan,
+    shape: MeshShape,
+) -> Result<Module, Error> {
+    let wave = shape.lowering.wave;
+    if function.stage != Stage::Geometry {
+        return Err(Error::Stage(function.stage));
+    }
+    if shape.lds_bytes > MAX_LDS_BYTES {
+        return Err(Error::LdsSize(shape.lds_bytes));
+    }
+    if shape.lowering.local_size(function.wave_size).is_none() {
+        return Err(Error::WaveLowering(wave));
+    }
+    let threads = shape.lowering.max_threads(function.wave_size);
+    // A subgroup's T is per workgroup, so every module may run a partial
+    // last wave.
+    if !function.partial_waves {
+        return Err(Error::PartialWave { threads });
+    }
+    emit(
+        function,
+        plan,
+        Stage::Geometry,
+        [threads, 1, 1],
+        shape.lds_bytes,
+        Some(shape),
+    )
 }
 
 /// Lowers a vertex `function` as [`emit_compute`] does, to a vertex module.
 /// `exp pos0` writes the position and `exp paramN` the `u32x4` output at
 /// location n: a pixel module's attribute n reads it.
 pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Vertex, [1; 3], 0)
+    emit(function, plan, Stage::Vertex, [1; 3], 0, None)
 }
 
 /// Lowers a pixel `function` as [`emit_compute`] does, to a fragment module.
@@ -323,7 +422,7 @@ pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Mod
 /// invocation whose EXEC is off at its last valid-mask export is demoted:
 /// it writes no target. A path missing a valid-mask or `done` export fails.
 pub fn emit_pixel(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Pixel, [1; 3], 0)
+    emit(function, plan, Stage::Pixel, [1; 3], 0, None)
 }
 
 fn emit(
@@ -332,6 +431,7 @@ fn emit(
     stage: Stage,
     local_size: [u32; 3],
     lds_bytes: u32,
+    mesh: Option<MeshShape>,
 ) -> Result<Module, Error> {
     if function.stage != stage {
         return Err(Error::Stage(function.stage));
@@ -374,7 +474,12 @@ fn emit(
     let Some(threads) = invocations.filter(|&n| n <= MAX_WORKGROUP_INVOCATIONS) else {
         return Err(Error::LocalSize);
     };
-    let host_local_size = if stage == Stage::Compute {
+    let host_local_size = if let Some(shape) = mesh {
+        shape
+            .lowering
+            .local_size(function.wave_size)
+            .ok_or(Error::LocalSize)?
+    } else if stage == Stage::Compute {
         let lowering = WaveLowering::Native {
             subgroup: function.wave_size,
         };
@@ -418,6 +523,9 @@ fn emit(
                 Op::Export(e) => match stage {
                     Stage::Vertex if e.target == 12 => exports_done |= e.done,
                     Stage::Vertex => params |= 1 << (e.target - 32),
+                    Stage::Geometry if (32..64).contains(&e.target) => {
+                        params |= 1 << (e.target - 32)
+                    }
                     Stage::Pixel => {
                         if e.target < 8 {
                             targets |= 1 << e.target;
@@ -449,9 +557,12 @@ fn emit(
     let interface = Interface {
         stage,
         wave_size: function.wave_size,
-        wave_lowering: (stage == Stage::Compute).then_some(WaveLowering::Native {
-            subgroup: function.wave_size,
-        }),
+        wave_lowering: match mesh {
+            Some(shape) => Some(shape.lowering.wave),
+            None => (stage == Stage::Compute).then_some(WaveLowering::Native {
+                subgroup: function.wave_size,
+            }),
+        },
         local_size,
         host_local_size,
         params,
@@ -466,6 +577,15 @@ fn emit(
         denorm_preserve32: false,
         table_words: 0,
         lds_bytes: 0,
+        mesh: mesh.map(|shape| MeshInterface {
+            shape,
+            max_threads: shape.lowering.max_threads(function.wave_size),
+            launch_binding: FIRST_BUFFER_BINDING + buffers,
+            layout: LaunchLayout {
+                wave_size: function.wave_size,
+                waves: shape.lowering.waves,
+            },
+        }),
     };
     let mut emitter = Emitter::new(function, interface, bindings, slots);
     emitter.lds_words = lds_bytes / 4;
@@ -557,6 +677,8 @@ struct Emitter<'f> {
     valid_mask_written: u32,
     /// Pixel: whether the last VM export had EXEC set.
     alive: u32,
+    /// A mesh module's own variables ([`emit_mesh`]).
+    mesh: Option<mesh::MeshState>,
 }
 
 impl<'f> Emitter<'f> {
@@ -600,6 +722,7 @@ impl<'f> Emitter<'f> {
             export_done: 0,
             valid_mask_written: 0,
             alive: 0,
+            mesh: None,
         }
     }
 
@@ -1135,20 +1258,24 @@ impl<'f> Emitter<'f> {
         self.start_block(entry);
         let u32_type = self.ty(Type::U32)?;
         let status_pointer = self.pointer(storage::FUNCTION, u32_type)?;
-        self.status = self.fresh();
         let zero = self.u32(0)?;
-        inst(
-            &mut self.body,
-            op::VARIABLE,
-            &[status_pointer, self.status, storage::FUNCTION, zero],
-        );
+        // A mesh module's status is private: `main` flushes it after the
+        // guest function returns.
+        if self.mesh.is_none() {
+            self.status = self.fresh();
+            inst(
+                &mut self.body,
+                op::VARIABLE,
+                &[status_pointer, self.status, storage::FUNCTION, zero],
+            );
+        }
         self.iterations = self.fresh();
         inst(
             &mut self.body,
             op::VARIABLE,
             &[status_pointer, self.iterations, storage::FUNCTION, zero],
         );
-        if self.interface.stage != Stage::Compute {
+        if matches!(self.interface.stage, Stage::Vertex | Stage::Pixel) {
             let bool_type = self.ty(Type::BOOL)?;
             let pointer = self.pointer(storage::FUNCTION, bool_type)?;
             let false_id = self.constant(Type::BOOL, 0)?;
@@ -1182,7 +1309,27 @@ impl<'f> Emitter<'f> {
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
         let wave_size = self.u32(self.interface.wave_size)?;
-        let bad = if self.interface.stage == Stage::Compute {
+        let bad = if self.mesh.is_some() {
+            // As compute, with the guest thread, its presence and the
+            // workgroup's launch record from the launch buffer.
+            let launch = self.mesh_launch()?;
+            let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
+            let zero = self.u32(0)?;
+            let none = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &[zero, zero, zero])?;
+            self.builtins = Some(Builtins {
+                lane,
+                launched: None,
+                compute: Some(ComputeBuiltins {
+                    local_id: none,
+                    workgroup_id,
+                    global_id: none,
+                    local_index: launch.thread,
+                    wave: launch.wave,
+                    present: launch.present,
+                }),
+            });
+            self.icmp(op::I_NOT_EQUAL, size, wave_size)?
+        } else if self.interface.stage == Stage::Compute {
             // Full subgroups of the required size W, with X = W and
             // ceil(T / W) of them, so the pair (SubgroupId,
             // SubgroupLocalInvocationId) is a dense index of the
@@ -1275,7 +1422,8 @@ impl<'f> Emitter<'f> {
         };
         let present = compute.present;
         let threads: u32 = self.interface.local_size.iter().product();
-        if threads.is_multiple_of(self.interface.wave_size) {
+        // A mesh subgroup's T is known only at run time.
+        if self.mesh.is_none() && threads.is_multiple_of(self.interface.wave_size) {
             return Ok(exec);
         }
         let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[present])?;
@@ -1309,14 +1457,25 @@ impl<'f> Emitter<'f> {
             let id = self.storage_buffer(FIRST_BUFFER_BINDING + i, true)?;
             self.buffers.push(id);
         }
+        if let Some(mesh) = self.interface.mesh {
+            self.capabilities.insert(capability::MESH_SHADING_EXT);
+            self.mesh_declare(mesh.shape, mesh.launch_binding)?;
+        }
 
         let void = self.type_key(TypeKey::Void)?;
         let function_type = self.type_key(TypeKey::Function)?;
         let main = self.fresh();
+        // A mesh module runs the guest program as a function of its own,
+        // which every exit returns from, and its epilogue in `main`.
+        let guest = if self.mesh.is_some() {
+            self.fresh()
+        } else {
+            main
+        };
         inst(
             &mut self.body,
             op::FUNCTION,
-            &[void, main, words::CONTROL_NONE, function_type],
+            &[void, guest, words::CONTROL_NONE, function_type],
         );
         self.prologue()?;
         for &block in &self.f.order {
@@ -1326,6 +1485,9 @@ impl<'f> Emitter<'f> {
             self.body[position] = self.end_labels[pred as usize];
         }
         inst(&mut self.body, op::FUNCTION_END, &[]);
+        if self.mesh.is_some() {
+            self.mesh_main(main, guest)?;
+        }
 
         if self.next > words::MAX_ID_BOUND {
             return Err(Error::TooLarge);
@@ -1348,6 +1510,13 @@ impl<'f> Emitter<'f> {
                 &words::string("SPV_KHR_fragment_shader_barycentric"),
             );
         }
+        if self.mesh.is_some() {
+            inst(
+                &mut header,
+                op::EXTENSION,
+                &words::string("SPV_EXT_mesh_shader"),
+            );
+        }
         header.extend(imports);
         inst(
             &mut header,
@@ -1357,6 +1526,7 @@ impl<'f> Emitter<'f> {
         let model = match self.interface.stage {
             Stage::Vertex => words::EXECUTION_MODEL_VERTEX,
             Stage::Pixel => words::EXECUTION_MODEL_FRAGMENT,
+            Stage::Geometry => words::EXECUTION_MODEL_MESH_EXT,
             _ => words::EXECUTION_MODEL_GL_COMPUTE,
         };
         let mut entry = vec![model, main];
@@ -1367,13 +1537,30 @@ impl<'f> Emitter<'f> {
         }
         inst(&mut header, op::ENTRY_POINT, &entry);
         match self.interface.stage {
-            Stage::Compute => {
+            Stage::Compute | Stage::Geometry => {
                 let [x, y, z] = self.interface.host_local_size;
                 inst(
                     &mut header,
                     op::EXECUTION_MODE,
                     &[main, words::EXECUTION_MODE_LOCAL_SIZE, x, y, z],
                 );
+                if let Some(mesh) = self.interface.mesh {
+                    let n = mesh.max_threads;
+                    let primitive = match mesh.shape.primitive {
+                        crate::mesh::MeshPrimitive::Points => words::EXECUTION_MODE_OUTPUT_POINTS,
+                        crate::mesh::MeshPrimitive::Lines => words::EXECUTION_MODE_OUTPUT_LINES_EXT,
+                        crate::mesh::MeshPrimitive::Triangles => {
+                            words::EXECUTION_MODE_OUTPUT_TRIANGLES_EXT
+                        }
+                    };
+                    for mode in [
+                        &[main, words::EXECUTION_MODE_OUTPUT_VERTICES, n][..],
+                        &[main, words::EXECUTION_MODE_OUTPUT_PRIMITIVES_EXT, n],
+                        &[main, primitive],
+                    ] {
+                        inst(&mut header, op::EXECUTION_MODE, mode);
+                    }
+                }
             }
             Stage::Pixel => inst(
                 &mut header,
@@ -1483,8 +1670,14 @@ impl<'f> Emitter<'f> {
         Ok(())
     }
 
-    /// Flushes this invocation's status to the control word and returns.
+    /// Flushes this invocation's status to the control word and returns. A
+    /// mesh module's guest function only returns: `main` runs the epilogue
+    /// and flushes the status.
     fn exit(&mut self) -> Result<(), Error> {
+        if self.mesh.is_some() {
+            inst(&mut self.body, op::RETURN, &[]);
+            return Ok(());
+        }
         if self.interface.stage != Stage::Compute {
             self.require_export(self.export_done)?;
         }
@@ -1512,6 +1705,23 @@ impl<'f> Emitter<'f> {
             };
             self.flag(missing, status::UNDEFINED)?;
         }
+        self.flush_status()?;
+        // A pixel whose last VM export had EXEC off writes no target.
+        if let Some(alive) = alive {
+            let killed = self.emit(op::LOGICAL_NOT, Type::BOOL, &[alive])?;
+            self.capabilities
+                .insert(capability::DEMOTE_TO_HELPER_INVOCATION);
+            self.guarded(killed, |e| {
+                inst(&mut e.body, op::DEMOTE_TO_HELPER_INVOCATION, &[]);
+                Ok(())
+            })?;
+        }
+        inst(&mut self.body, op::RETURN, &[]);
+        Ok(())
+    }
+
+    /// ORs this invocation's status, if not zero, into the control word.
+    fn flush_status(&mut self) -> Result<(), Error> {
         let u32_type = self.ty(Type::U32)?;
         let status = self.fresh();
         self.emit_to(op::LOAD, u32_type, status, &[self.status]);
@@ -1528,19 +1738,7 @@ impl<'f> Emitter<'f> {
                 &[pointer, scope, semantics, status],
             )?;
             Ok(())
-        })?;
-        // A pixel whose last VM export had EXEC off writes no target.
-        if let Some(alive) = alive {
-            let killed = self.emit(op::LOGICAL_NOT, Type::BOOL, &[alive])?;
-            self.capabilities
-                .insert(capability::DEMOTE_TO_HELPER_INVOCATION);
-            self.guarded(killed, |e| {
-                inst(&mut e.body, op::DEMOTE_TO_HELPER_INVOCATION, &[]);
-                Ok(())
-            })?;
-        }
-        inst(&mut self.body, op::RETURN, &[]);
-        Ok(())
+        })
     }
 
     /// An invocation reaching an exit without a required export fails.
@@ -2004,7 +2202,15 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
             Op::SystemValue(s) if t == Type::U32 => {
-                if self.interface.stage != Stage::Compute {
+                if matches!(
+                    s,
+                    SystemValue::GsTgInfo | SystemValue::MergedWaveInfo | SystemValue::NggVgpr(_)
+                ) {
+                    let value = self.mesh_system_value(s)?;
+                    self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
+                    return Ok(());
+                }
+                if !matches!(self.interface.stage, Stage::Compute | Stage::Geometry) {
                     let value = self.graphics_system_value(s)?;
                     self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
                     return Ok(());
@@ -2068,7 +2274,9 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
             }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
+            Op::Export(attr) if self.mesh.is_some() => self.mesh_export(attr, &args)?,
             Op::Export(attr) => self.export(attr, &args)?,
+            Op::SendMessage { .. } if self.mesh.is_some() => self.mesh_allocate(args[0])?,
             Op::InterpParam { attr, chan, param } => self.interp_param(id, attr, chan, param)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
@@ -3230,25 +3438,34 @@ fn dwords(n: u8) -> Type {
 /// barycentrics, f32 attribute parameters and uncompressed color (or null)
 /// exports in a pixel module.
 fn stage_supports(stage: Stage, op: Op) -> bool {
+    // A mesh workgroup is shaped as a compute one: every lane of its waves
+    // exists, and the waves share LDS and barriers.
+    let workgroup = matches!(stage, Stage::Compute | Stage::Geometry);
     let compute = stage == Stage::Compute;
+    let geometry = stage == Stage::Geometry;
     match op {
         // Graphics subgroup packing is implementation-dependent. The lane
         // optimizer can remove EXEC/VCC mask operations whose results only
         // depend on the current invocation. Reject operations it leaves.
-        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => compute,
+        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => workgroup,
         Op::LdsLoad { .. }
         | Op::LdsStore { .. }
         | Op::LdsAtomic { .. }
         | Op::LdsAppend { .. }
         | Op::Barrier
-        | Op::SubgroupLdsBarrier => compute,
+        | Op::SubgroupLdsBarrier => workgroup,
+        // The mesh lowering's only message (contract §3).
+        Op::SendMessage { message } => geometry && message == crate::mesh::GS_ALLOC_REQ,
         Op::SystemValue(value) => match value {
             SystemValue::LocalInvocationId(_)
             | SystemValue::WorkgroupId(_)
             | SystemValue::GlobalInvocationId(_)
-            | SystemValue::LocalInvocationIndex
-            | SystemValue::SubgroupId
-            | SystemValue::LanePresent => compute,
+            | SystemValue::LocalInvocationIndex => compute,
+            SystemValue::SubgroupId | SystemValue::LanePresent => workgroup,
+            SystemValue::GsTgInfo | SystemValue::MergedWaveInfo => geometry,
+            SystemValue::NggVgpr(k) => {
+                geometry && k < crate::translate::TranslateOptions::NGG_LAUNCH_VGPRS
+            }
             SystemValue::VertexIndex | SystemValue::InstanceIndex => stage == Stage::Vertex,
             SystemValue::FragCoord(c) => stage == Stage::Pixel && c < 4,
             SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,
@@ -3256,6 +3473,15 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
         },
         // Partly enabled exports would leave components Vulkan calls
         // undefined.
+        // Mesh: pos0 and params in full, `exp prim` with its one component.
+        Op::Export(e) if geometry => {
+            !e.compressed
+                && match e.target {
+                    12 | 32..64 => e.enable == 0xF,
+                    20 => e.enable & 1 != 0,
+                    _ => false,
+                }
+        }
         Op::Export(e) => {
             !e.compressed
                 && (e.enable == 0xF || e.target == 9)
@@ -3337,6 +3563,7 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
                 && matches!(a, [Type::U32, Type::U32, Type::U32, Type::U32, x] if x.is_bool())
         }
         Op::InterpParam { .. } => t == Type::F32 && a.is_empty(),
+        Op::SendMessage { .. } => t == Type::Void && a == [Type::U32],
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],

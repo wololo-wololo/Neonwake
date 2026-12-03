@@ -401,6 +401,43 @@ impl TranslateOptions {
     }
 }
 
+impl TranslateOptions {
+    /// First user-data SGPR of an NGG (merged ES/GS) program: s0-s7 are
+    /// system SGPRs (`docs/NGG_CONTRACT.md` §1).
+    pub const NGG_USER_SGPR: u8 = 8;
+    /// Launch VGPRs of an NGG program: v0-v4 (GS part) and v5-v8 (ES part),
+    /// contract §2.
+    pub const NGG_LAUNCH_VGPRS: u8 = 9;
+
+    /// An NGG primitive shader of `module`'s stage, for the mesh lowering
+    /// (#88): a geometry translation in the stage's wave size and float
+    /// mode, with `module.user_sgprs` user-data SGPRs from s8, `gs_tg_info`
+    /// in s2, `merged_wave_info` in s3 and the launch VGPRs v0-v8
+    /// ([`SystemValue::GsTgInfo`], [`SystemValue::MergedWaveInfo`],
+    /// [`SystemValue::NggVgpr`]). EXEC starts as the lanes that hold one of
+    /// the subgroup's threads ([`InitialExec::Present`], #8's partial-wave
+    /// model). s0-s1 and s4-s7 are not modelled (contract §1: a driver
+    /// pointer, the tess and scratch offsets); like any register without an
+    /// input they read 0. `shared_vgpr_blocks` is `Some(0)`; a caller
+    /// translating guest work sets it from `SPI_SHADER_PGM_RSRC2_GS`.
+    pub fn ngg(module: &nw_gpu::ngg::NggModule) -> Self {
+        let mut options = Self::with_user_data(module.wave.lanes(), Stage::Geometry, 0);
+        options.sgprs = (0..module.user_sgprs)
+            .map(|i| (Self::NGG_USER_SGPR + i, InputValue::UserData(i.into())))
+            .chain([
+                (2, InputValue::System(SystemValue::GsTgInfo)),
+                (3, InputValue::System(SystemValue::MergedWaveInfo)),
+            ])
+            .collect();
+        options.vgprs = (0..Self::NGG_LAUNCH_VGPRS)
+            .map(|k| (u16::from(k), InputValue::System(SystemValue::NggVgpr(k))))
+            .collect();
+        options.initial_exec = InitialExec::Present;
+        options.float_mode = FloatMode::from(module.float);
+        options
+    }
+}
+
 /// Which f32 denormals an instruction flushes (bit 0 inputs, bit 1
 /// results). With FLOAT_MODE[5:4] = 0: arithmetic, min/max, rounding and
 /// the fused multiply-adds flush both; compares and conversions from f32
@@ -745,9 +782,10 @@ pub fn translate_structured(
             reason,
         });
     }
-    // Only compute waves have absent lanes (docs/WAVE_LOWERING.md).
+    // Only compute waves and NGG subgroups lowered to mesh workgroups have
+    // absent lanes (docs/WAVE_LOWERING.md, docs/SHADER_COMPILER.md).
     let partial_waves = options.initial_exec == InitialExec::Present;
-    if partial_waves && options.stage != Stage::Compute {
+    if partial_waves && !matches!(options.stage, Stage::Compute | Stage::Geometry) {
         return Err(TranslateError::Unsupported {
             pc: 0,
             opcode: "initial EXEC".into(),

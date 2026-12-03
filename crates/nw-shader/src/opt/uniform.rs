@@ -14,7 +14,11 @@ fn source_varying(op: Op) -> bool {
         Op::LaneId | Op::Shuffle | Op::InverseBallot | Op::InterpParam { .. } => true,
         Op::SystemValue(s) => !matches!(
             s,
-            SystemValue::WorkgroupId(_) | SystemValue::SubgroupId | SystemValue::Custom(_)
+            SystemValue::WorkgroupId(_)
+                | SystemValue::SubgroupId
+                | SystemValue::Custom(_)
+                | SystemValue::GsTgInfo
+                | SystemValue::MergedWaveInfo
         ),
         Op::BufferLoad { .. }
         | Op::BufferAtomic { .. }

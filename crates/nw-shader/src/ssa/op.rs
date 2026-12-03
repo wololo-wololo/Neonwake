@@ -392,6 +392,16 @@ pub enum SystemValue {
     /// Value of an SGPR whose meaning the caller defines (e.g. a
     /// hardware-generated SGPR such as the compute TG_SIZE word).
     Custom(u32),
+    /// NGG (geometry stage, mesh lowering): `gs_tg_info`, the subgroup's
+    /// input vertex and primitive totals that s2 holds at launch
+    /// (`docs/NGG_CONTRACT.md` §1). Uniform in the subgroup.
+    GsTgInfo,
+    /// NGG: `merged_wave_info`, this wave's counts, index and the wave
+    /// count, which s3 holds at launch (contract §1). Uniform in the wave.
+    MergedWaveInfo,
+    /// NGG: launch VGPR `vN`, 0 to 8 (contract §2): the GS part in v0-v4,
+    /// the ES part in v5-v8.
+    NggVgpr(u8),
 }
 
 /// An IR operation. `args` conventions are documented per variant; `exec`

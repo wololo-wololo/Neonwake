@@ -12,7 +12,8 @@ use nw_gpu::ngg::{
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory, Protection};
 use nw_shader::{
     memory::{self, Snapshot},
-    module_cache::{Error, Lowering, ModuleCache, ModuleCacheStatistics},
+    mesh::MeshLowering,
+    module_cache::{Error, Lowering, ModuleCache, ModuleCacheStatistics, check_mesh_lowering},
     spirv,
     ssa::Stage,
     testing::{asm::*, int_programs::store, raw_buffer_descriptor},
@@ -579,12 +580,25 @@ fn ngg() -> NggStage {
     NggStage::decode(&r).unwrap()
 }
 
-/// A geometry translation matching [`ngg`].
-fn geometry(wave: u32) -> TranslateOptions {
-    TranslateOptions::with_user_data(wave, Stage::Geometry, 8)
+/// The NGG translation of `module` in `wave` lanes.
+fn geometry(module: &NggModule, wave: u32) -> TranslateOptions {
+    let mut options = TranslateOptions::ngg(module);
+    options.wave_size = wave;
+    options
 }
 
-/// The error of a mesh request for `module` with `options`.
+/// Paired: a lowering the policy and launch checks run before refusing.
+const PAIRED: MeshLowering = MeshLowering {
+    wave: WaveLowering::Paired,
+    waves: 1,
+};
+
+/// What a request that passes every check but the lowering fails with.
+const PAIRED_ERROR: Error = Error::MeshLowering(WaveLowering::Paired);
+
+/// The error of a mesh request for `module` with `options`, lowered
+/// [`PAIRED`]: a request that passes every other check fails with
+/// [`PAIRED_ERROR`].
 fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
     let code = program(7);
     let (mem, mapping) = fixture(&code);
@@ -595,7 +609,10 @@ fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
             mapping,
             mapping.range(),
             options,
-            Lowering::Mesh { ngg: module },
+            Lowering::Mesh {
+                ngg: module,
+                mesh: PAIRED,
+            },
         )
         .err();
     // A refused request caches nothing.
@@ -604,8 +621,8 @@ fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
     error
 }
 
-/// A mesh request must match the stage's translation, then is refused: the
-/// lowering does not exist yet.
+/// A mesh request must match the stage's translation and launch, then its
+/// lowering is checked: only Native wave64 with 1..=4 waves is implemented.
 #[test]
 fn mesh_requests_are_checked_and_refused() {
     let module = ngg().module;
@@ -614,7 +631,7 @@ fn mesh_requests_are_checked_and_refused() {
         Some(Error::NggStage(Stage::Compute))
     );
     assert_eq!(
-        mesh_error(&geometry(32), module),
+        mesh_error(&geometry(&module, 32), module),
         Some(Error::NggWaveSize {
             options: 32,
             registers: 64
@@ -640,7 +657,7 @@ fn mesh_requests_are_checked_and_refused() {
             ..registers
         },
     ] {
-        let mut request = geometry(64);
+        let mut request = geometry(&module, 64);
         request.float_mode = options;
         assert_eq!(
             mesh_error(&request, module),
@@ -649,9 +666,9 @@ fn mesh_requests_are_checked_and_refused() {
     }
     let mut float = module;
     float.float.ieee = true;
-    let mut request = geometry(64);
-    request.float_mode.ieee = true;
-    assert_eq!(mesh_error(&request, float), Some(Error::MeshNotImplemented));
+    let request = geometry(&float, 64);
+    assert!(request.float_mode.ieee);
+    assert_eq!(mesh_error(&request, float), Some(PAIRED_ERROR));
     // At most the user SGPRs RSRC2_GS loads.
     assert_eq!(
         mesh_error(
@@ -663,14 +680,51 @@ fn mesh_requests_are_checked_and_refused() {
             registers: 8
         })
     );
+    // Anything but the NGG launch registers.
     for user in [0, 8] {
         assert_eq!(
             mesh_error(
                 &TranslateOptions::with_user_data(64, Stage::Geometry, user),
                 module
             ),
-            Some(Error::MeshNotImplemented)
+            Some(Error::NggLaunch)
         );
+    }
+    let launch = geometry(&module, 64);
+    let mut changes = vec![launch.clone(); 4];
+    changes[0].sgprs.pop();
+    changes[1].vgprs.pop();
+    changes[2].sgprs.swap(0, 1);
+    changes[3].initial_exec = InitialExec::All;
+    for options in changes {
+        assert_ne!(options, launch);
+        assert_eq!(mesh_error(&options, module), Some(Error::NggLaunch));
+    }
+    assert_eq!(mesh_error(&launch, module), Some(PAIRED_ERROR));
+    // Only Native with the stage's wave size, and 1..=4 waves of 64.
+    let native = |subgroup, waves| MeshLowering {
+        wave: WaveLowering::Native { subgroup },
+        waves,
+    };
+    for (mesh, error) in [
+        (
+            native(32, 1),
+            Error::MeshLowering(WaveLowering::Native { subgroup: 32 }),
+        ),
+        (
+            MeshLowering {
+                wave: WaveLowering::LaneWave,
+                waves: 1,
+            },
+            Error::MeshLowering(WaveLowering::LaneWave),
+        ),
+        (native(64, 0), Error::MeshWaves(0)),
+        (native(64, 5), Error::MeshWaves(5)),
+    ] {
+        assert_eq!(check_mesh_lowering(&module, mesh), Err(error), "{mesh:?}");
+    }
+    for waves in 1..=4 {
+        assert!(check_mesh_lowering(&module, native(64, waves)).is_ok());
     }
 }
 
@@ -683,7 +737,7 @@ fn mesh_policy_rejections_name_their_field() {
         let mut module = base;
         change(&mut module);
         assert_eq!(
-            mesh_error(&geometry(64), module),
+            mesh_error(&geometry(&module, 64), module),
             Some(Error::MeshPolicy { field, value }),
             "{field}"
         );
@@ -738,13 +792,62 @@ fn mesh_policy_rejections_name_their_field() {
     rejected(&|m| m.outputs.line_width = true, "USE_VTX_LINE_WIDTH", 1);
     rejected(&|m| m.transform.w0_fmt = false, "PA_CL_VTE_CNTL", 0);
     rejected(&|m| m.transform.offset[1] = false, "PA_CL_VTE_CNTL", 0);
+    // Slice 1: clip-space pos0 and parameters only.
+    rejected(
+        &|m| {
+            m.transform = VertexTransform {
+                scale: [false; 3],
+                offset: [false; 3],
+                xy_fmt: true,
+                z_fmt: true,
+                w0_fmt: false,
+            }
+        },
+        "PA_CL_VTE_CNTL",
+        0x300,
+    );
+    rejected(
+        &|m| m.exports.positions[0] = ExportFormat::None,
+        "POS0_EXPORT_FORMAT",
+        0,
+    );
+    for (k, field) in [
+        "POS1_EXPORT_FORMAT",
+        "POS2_EXPORT_FORMAT",
+        "POS3_EXPORT_FORMAT",
+        "POS4_EXPORT_FORMAT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rejected(
+            &|m| m.exports.positions[k + 1] = ExportFormat::FourComponents,
+            field,
+            4,
+        );
+    }
+    rejected(&|m| m.outputs.clip_distances = 0x81, "CLIP_DIST_ENA", 0x81);
+    rejected(&|m| m.outputs.cull_distances = 2, "CULL_DIST_ENA", 2);
+    rejected(&|m| m.outputs.point_size = true, "USE_VTX_POINT_SIZE", 1);
+    rejected(&|m| m.outputs.kill_flag = true, "USE_VTX_KILL_FLAG", 1);
+    rejected(&|m| m.outputs.misc_vector = true, "VS_OUT_MISC_VEC_ENA", 1);
+    rejected(
+        &|m| m.outputs.clip_cull_vectors[0] = true,
+        "VS_OUT_CCDIST0_VEC_ENA",
+        1,
+    );
+    rejected(
+        &|m| m.outputs.clip_cull_vectors[1] = true,
+        "VS_OUT_CCDIST1_VEC_ENA",
+        1,
+    );
 
     let accepted = |change: &dyn Fn(&mut NggModule)| {
         let mut module = base;
         change(&mut module);
         assert_eq!(
-            mesh_error(&geometry(64), module),
-            Some(Error::MeshNotImplemented)
+            mesh_error(&geometry(&module, 64), module),
+            Some(PAIRED_ERROR)
         );
     };
     accepted(&|_| {});
@@ -752,31 +855,27 @@ fn mesh_policy_rejections_name_their_field() {
     accepted(&|m| m.output = OutputPrimitive::PointList);
     accepted(&|m| m.output = OutputPrimitive::LineStrip);
     accepted(&|m| m.passthrough = Passthrough::NoMessage);
-    accepted(&|m| m.exports.positions = [ExportFormat::FourComponents; 5]);
-    accepted(&|m| m.exports.positions = [ExportFormat::None; 5]);
-    accepted(&|m| {
-        m.outputs.point_size = true;
-        m.outputs.kill_flag = true;
-        m.outputs.clip_distances = 0xFF;
-    });
-    accepted(&|m| {
-        m.transform = VertexTransform {
-            scale: [false; 3],
-            offset: [false; 3],
-            xy_fmt: true,
-            z_fmt: true,
-            w0_fmt: false,
-        }
-    });
+    accepted(&|m| m.passthrough = Passthrough::On);
+    accepted(&|m| m.exports.param_count_minus_one = 7);
+    accepted(&|m| m.exports.no_param_export = true);
 }
 
-/// The cache keys mesh variants on the module part of the stage only: what
-/// the subgroup former consumes can't split variants, and every module
-/// field can.
+/// The cache keys mesh variants on the module part of the stage and the
+/// mesh lowering only: what the subgroup former consumes can't split
+/// variants, and every module field, the wave lowering and the waves per
+/// subgroup (which fix the host subgroup size, the local size, the output
+/// limits and T_max) can.
 #[test]
 fn the_mesh_key_is_the_module_part_of_the_stage() {
     let base = ngg();
-    let key = |stage: NggStage| Lowering::Mesh { ngg: stage.module };
+    let native = MeshLowering {
+        wave: WaveLowering::Native { subgroup: 64 },
+        waves: 2,
+    };
+    let key = |stage: NggStage| Lowering::Mesh {
+        ngg: stage.module,
+        mesh: native,
+    };
     // Former and draw fields: the same key.
     let former = [
         NggStage {
@@ -845,10 +944,77 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
         change(&mut stage.module);
         keys.push(key(stage));
     }
+    for mesh in [
+        MeshLowering { waves: 1, ..native },
+        MeshLowering { waves: 4, ..native },
+        PAIRED,
+        MeshLowering {
+            wave: WaveLowering::Native { subgroup: 32 },
+            ..native
+        },
+    ] {
+        keys.push(Lowering::Mesh {
+            ngg: base.module,
+            mesh,
+        });
+    }
     keys.extend([LOCAL, Lowering::Vertex, Lowering::Pixel]);
     for (i, a) in keys.iter().enumerate() {
         for (j, b) in keys.iter().enumerate() {
             assert_eq!(a == b, i == j, "{a:?} {b:?}");
         }
     }
+}
+
+/// A Native mesh request compiles through the cache, keyed by its waves:
+/// the same request hits, another wave count is another variant of the
+/// same code.
+#[test]
+fn native_mesh_requests_compile_and_are_cached_per_lowering() {
+    use nw_shader::testing::ngg;
+    let module = ngg::module(
+        OutputPrimitive::TriStrip,
+        ProvokingVertex::First,
+        Passthrough::Off,
+    );
+    let code = ngg::program(false);
+    let (mem, mapping) = fixture(&code);
+    let mut options = TranslateOptions::ngg(&module);
+    options.strict_mode_writes = true;
+    let mut cache = ModuleCache::new();
+    let request = |cache: &mut ModuleCache, waves| {
+        cache
+            .module(
+                &mem,
+                mapping,
+                mapping.range(),
+                &options,
+                Lowering::Mesh {
+                    ngg: module,
+                    mesh: MeshLowering {
+                        wave: WaveLowering::Native { subgroup: 64 },
+                        waves,
+                    },
+                },
+            )
+            .unwrap()
+    };
+    let two = request(&mut cache, 2);
+    let interface = two.module.interface();
+    assert_eq!(interface.stage, Stage::Geometry);
+    // The guest workgroup is T_max threads; the host one W x waves.
+    assert_eq!(interface.local_size, [128, 1, 1]);
+    assert_eq!(
+        interface.mesh_requirements().unwrap().local_size,
+        [64, 2, 1]
+    );
+    assert_eq!(interface.mesh.unwrap().max_threads, 128);
+    // User data from s8: six words.
+    assert_eq!(interface.user_data_words, 6);
+    assert!(Arc::ptr_eq(&two, &request(&mut cache, 2)));
+    let four = request(&mut cache, 4);
+    assert!(!Arc::ptr_eq(&two, &four));
+    let requirements = four.module.interface().mesh_requirements().unwrap();
+    assert_eq!(requirements.local_size, [64, 4, 1]);
+    assert_eq!(cache.statistics(), stats(1, 0, 2, 0));
 }

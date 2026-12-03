@@ -33,6 +33,7 @@ pub mod op {
     pub const CONSTANT_NULL: u16 = 46;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
+    pub const FUNCTION_CALL: u16 = 57;
     pub const VARIABLE: u16 = 59;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
@@ -94,6 +95,7 @@ pub mod op {
     pub const BIT_COUNT: u16 = 205;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_LOAD: u16 = 227;
+    pub const ATOMIC_STORE: u16 = 228;
     pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const ATOMIC_I_SUB: u16 = 235;
@@ -110,6 +112,7 @@ pub mod op {
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
     pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+    pub const SET_MESH_OUTPUTS_EXT: u16 = 5295;
 }
 
 /// GLSL.std.450 instruction numbers.
@@ -137,6 +140,7 @@ pub mod capability {
     pub const ROUNDING_MODE_RTE: u32 = 4467;
     pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
     pub const DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
+    pub const MESH_SHADING_EXT: u32 = 5283;
 }
 
 pub mod decoration {
@@ -150,6 +154,7 @@ pub mod decoration {
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
     pub const PER_VERTEX_KHR: u32 = 5285;
+    pub const PER_PRIMITIVE_EXT: u32 = 5271;
 }
 
 pub mod builtin {
@@ -165,12 +170,17 @@ pub mod builtin {
     pub const INSTANCE_INDEX: u32 = 43;
     pub const BARY_COORD_KHR: u32 = 5286;
     pub const BARY_COORD_NO_PERSP_KHR: u32 = 5287;
+    pub const PRIMITIVE_POINT_INDICES_EXT: u32 = 5294;
+    pub const PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
+    pub const PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
+    pub const CULL_PRIMITIVE_EXT: u32 = 5299;
 }
 
 pub mod storage {
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;
+    pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const STORAGE_BUFFER: u32 = 12;
 }
@@ -178,6 +188,12 @@ pub mod storage {
 pub const EXECUTION_MODEL_VERTEX: u32 = 0;
 pub const EXECUTION_MODEL_FRAGMENT: u32 = 4;
 pub const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXECUTION_MODEL_MESH_EXT: u32 = 5365;
+pub const EXECUTION_MODE_OUTPUT_VERTICES: u32 = 26;
+pub const EXECUTION_MODE_OUTPUT_POINTS: u32 = 27;
+pub const EXECUTION_MODE_OUTPUT_LINES_EXT: u32 = 5269;
+pub const EXECUTION_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+pub const EXECUTION_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 pub const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 pub const EXECUTION_MODE_DENORM_PRESERVE: u32 = 4459;
