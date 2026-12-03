@@ -1,5 +1,10 @@
 # Canonical CPU coordinator provider (#64)
 
+**Continuation, 3 December 2026:** [NATIVE_EXECUTION.md](NATIVE_EXECUTION.md)
+describes the implemented exact-native pointer provider and canonical scalar
+guest-stack executor. The checked-only statements below describe the earlier
+86a3c217 acceptance baseline, not the current complete API.
+
 This continues [the checked epoch primitive](CPU_EPOCHS.md) and follows the
 [recorded integration plan](CPU_PROVIDER_PLAN.md). It implements checked CPU
 ownership, service handoff, restricted topology refreeze and an actual Vulkan

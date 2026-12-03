@@ -25,10 +25,11 @@ impl NativeMappings {
         self.space.as_ref().map(|s| s.counts())
     }
     pub fn close(mut self) -> Result<(), Error> {
-        if let Some(space) = self.space.take() {
-            (*space)
-                .close()
-                .map_err(|e| self.memory.record_native_failure(e))?;
+        if let Some(space) = self.space.take()
+            && let Err(e) = (*space).close()
+        {
+            self.memory.close_admission();
+            return Err(self.memory.record_native_failure(e));
         }
         Ok(())
     }
