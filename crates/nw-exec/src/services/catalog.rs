@@ -31,7 +31,13 @@ pub struct Catalog {
     generation: u64,
     workspace: usize,
 }
-fn family(service: Service) -> u8 {
+/// The set of services one scope supplies: one bit per [`Service`]
+/// discriminant. Services past `Mask::BITS` do not build (see `fits`);
+/// widening this type is then the whole change.
+type Mask = u64;
+/// Number of abstract families [`family`] returns (0..FAMILIES).
+const FAMILIES: usize = 7;
+const fn family(service: Service) -> u8 {
     use Service::*;
     match service {
         FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => 0,
@@ -44,11 +50,40 @@ fn family(service: Service) -> u8 {
         CxaExitRegister | CxaExitFinalize => 6,
     }
 }
-fn complete(f: u8) -> u32 {
-    Service::ALL
-        .iter()
-        .filter(|s| family(**s) == f)
-        .fold(0, |bits, s| bits | (1 << *s as u32))
+/// Whether every service fits the mask and `Service::ALL` is dense in
+/// declaration order (so the largest discriminant is `ALL.len() - 1`).
+const fn fits(all: &[Service], bits: u32) -> bool {
+    let mut i = 0;
+    while i < all.len() {
+        if all[i] as usize != i || family(all[i]) as usize >= FAMILIES {
+            return false;
+        }
+        i += 1;
+    }
+    all.len() <= bits as usize
+}
+// Adding a service past `Mask::BITS` fails the build, not a shift.
+const _: () = assert!(
+    fits(&Service::ALL, Mask::BITS),
+    "Service::ALL must be dense and fit the catalog family Mask; widen Mask"
+);
+const fn bit(service: Service) -> Mask {
+    1 << service as u32
+}
+/// The exact service set of each family, built once at compile time.
+const COMPLETE: [Mask; FAMILIES] = {
+    let mut complete = [0; FAMILIES];
+    let mut i = 0;
+    while i < Service::ALL.len() {
+        let s = Service::ALL[i];
+        complete[family(s) as usize] |= bit(s);
+        i += 1;
+    }
+    complete
+};
+/// O(1).
+fn complete(f: u8) -> Mask {
+    COMPLETE[f as usize]
 }
 fn key(identity: Identity<'_>) -> ProviderKey<'_> {
     ProviderKey {
@@ -115,9 +150,9 @@ impl Catalog {
         while start < order.len() {
             let g = group(order[start]);
             let mut end = start;
-            let mut bits = 0;
+            let mut bits: Mask = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= 1 << handlers[order[end]].expect("checked handler") as u32;
+                bits |= bit(handlers[order[end]].expect("checked handler"));
                 end += 1;
             }
             if bits != complete(g.0) {
