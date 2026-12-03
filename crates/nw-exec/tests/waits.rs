@@ -4,7 +4,7 @@
 use nw_exec::Error;
 use nw_exec::coordinator::{
     AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, ModelPort, Participant, ParticipantId,
-    Reply, Request, Sealed, WaitToken,
+    Reply, Request, Sealed, ServiceAccess, WaitToken,
 };
 use nw_exec::services::waits::{
     Handle, Limits, Outcome, Timeout, Wait, WaitError, Waits, deadline, now,
@@ -89,6 +89,23 @@ fn out(slot: usize) -> u64 {
 fn value(rax: u64) -> Reply {
     Reply::Return { rax, rdx: 0 }
 }
+/// Copies a result to `address` (0 = none) through the lent access. A
+/// destination that fails `check` is the guest's fault and its code is
+/// EFAULT; a write that fails after a passed check is a host failure.
+fn copy_out(
+    access: &mut ServiceAccess<'_, ModelPort>,
+    address: u64,
+    result: u64,
+) -> Result<u64, Error> {
+    if address == 0 {
+        return Ok(result);
+    }
+    if access.check(GuestVa(address), 8, true).is_err() {
+        return Ok(EFAULT);
+    }
+    access.write(GuestVa(address), &result.to_le_bytes())?;
+    Ok(result)
+}
 
 /// One guest thread: its participant and its wait-table thread handle.
 struct Guest {
@@ -169,34 +186,44 @@ impl Driver {
         self.coordinator.seal(quiesced).map_err(|e| e.1).unwrap()
     }
     /// One sealed epoch: expire, serve every request, complete resolved
-    /// waits from earlier epochs, resume. Returns the completions.
+    /// waits from earlier epochs, resume. Returns the completions. A host
+    /// failure aborts the session, which wakes every participant.
     fn epoch(&mut self) -> usize {
         let mut sealed = self.seal();
         self.waits.expire(now(&self.clock).unwrap());
         let requests: Vec<_> = sealed.requests().collect();
+        let mut served = Ok(());
         for (id, request) in requests {
-            self.serve(&mut sealed, id, request);
+            served = served.and_then(|()| self.serve(&mut sealed, id, request));
         }
-        let done = self.complete(&mut sealed);
-        self.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
-        done
+        match served.and_then(|()| self.complete(&mut sealed)) {
+            Ok(done) => {
+                self.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+                done
+            }
+            Err(error) => {
+                self.coordinator
+                    .abort(sealed, error)
+                    .map_err(|e| e.1)
+                    .unwrap();
+                panic!("host failure: {error:?}");
+            }
+        }
     }
-    fn complete(&mut self, sealed: &mut Sealed) -> usize {
+    fn complete(&mut self, sealed: &mut Sealed) -> Result<usize, Error> {
         self.waits
             .complete_ready(&self.coordinator, sealed, |access, completion| {
                 // Revalidated and copied only now, in this epoch's service.
-                let result = code(completion.outcome);
-                let written = match completion.cookie {
-                    0 => Ok(()),
-                    address => access
-                        .check(GuestVa(address), 8, true)
-                        .and_then(|()| access.write(GuestVa(address), &result.to_le_bytes())),
-                };
-                Ok(value(if written.is_ok() { result } else { EFAULT }))
+                copy_out(access, completion.cookie, code(completion.outcome)).map(value)
             })
-            .unwrap()
+            .map_err(|(_, error)| error)
     }
-    fn serve(&mut self, sealed: &mut Sealed, id: ParticipantId, request: Request) {
+    fn serve(
+        &mut self,
+        sealed: &mut Sealed,
+        id: ParticipantId,
+        request: Request,
+    ) -> Result<(), Error> {
         let [raw, kind, amount, output, extra, caller] = request.args;
         let handle = Handle::from_raw(raw).ok_or(WaitError::InvalidHandle);
         let caller = Handle::from_raw(caller).unwrap();
@@ -229,41 +256,34 @@ impl Driver {
                     })
                 });
                 match started {
-                    Ok(None) => return,
-                    Ok(Some(outcome)) => {
-                        let result = code(outcome);
-                        let written = self.coordinator.service(sealed, |access| match output {
-                            0 => Ok(()),
-                            address => access.write(GuestVa(address), &result.to_le_bytes()),
-                        });
-                        Ok(if written.is_ok() { result } else { EFAULT })
-                    }
+                    Ok(None) => return Ok(()),
+                    Ok(Some(outcome)) => Ok(self
+                        .coordinator
+                        .service(sealed, |access| copy_out(access, output, code(outcome)))?),
                     Err(e) => Err(e),
                 }
             }
         };
         let rax = result.unwrap_or_else(error);
-        self.coordinator.respond(sealed, id, value(rax)).unwrap();
+        self.coordinator.respond(sealed, id, value(rax))
     }
-    /// Runs epochs until `count` guests have finished, under a time limit.
-    fn run(&mut self, count: usize) {
+    /// Runs epochs while `busy` holds, under a time limit.
+    fn run_while(&mut self, mut busy: impl FnMut(&Self) -> bool) {
         let limit = Instant::now() + LONG;
-        while self.finished.load(Ordering::SeqCst) < count {
+        while busy(self) {
             assert!(Instant::now() < limit, "driver timed out");
             if self.waits.has_ready() || self.coordinator.wait_for_request(ms(2)).unwrap() {
                 self.epoch();
             }
         }
+    }
+    /// Runs epochs until `count` guests have finished.
+    fn run(&mut self, count: usize) {
+        self.run_while(|d| d.finished.load(Ordering::SeqCst) < count);
     }
     /// Runs epochs until `count` waits are recorded and nothing is pending.
     fn run_until_waiting(&mut self, count: usize) {
-        let limit = Instant::now() + LONG;
-        while self.waits.waiting() < count || self.waits.has_ready() {
-            assert!(Instant::now() < limit, "driver timed out");
-            if self.waits.has_ready() || self.coordinator.wait_for_request(ms(2)).unwrap() {
-                self.epoch();
-            }
-        }
+        self.run_while(|d| d.waits.waiting() < count || d.waits.has_ready());
     }
     fn close(mut self) {
         let sealed = self.seal();
@@ -332,10 +352,10 @@ fn a_signal_served_after_the_block_in_the_same_epoch_completes_next_epoch() {
     let requests: Vec<_> = sealed.requests().collect();
     assert_eq!(requests.len(), 2);
     for (id, request) in requests {
-        d.serve(&mut sealed, id, request);
+        d.serve(&mut sealed, id, request).unwrap();
     }
     assert!(d.waits.has_ready());
-    assert_eq!(d.complete(&mut sealed), 0);
+    assert_eq!(d.complete(&mut sealed), Ok(0));
     d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
     assert_eq!(signalling.join().unwrap(), Ok(1));
     // No participant calls now; the resolved wait alone needs an epoch.
@@ -616,12 +636,68 @@ fn an_exiting_owner_abandons_its_mutex_and_hands_its_value_to_the_joiner() {
     d.run_until_waiting(3);
     let mut sealed = d.seal();
     assert_eq!(d.waits.signal(go), Ok(1));
-    assert_eq!(d.complete(&mut sealed), 1);
+    assert_eq!(d.complete(&mut sealed), Ok(1));
     d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
     d.run(3);
     // The exit woke the contender (abandoned) and the joiner (value).
     assert_eq!(owning.join().unwrap(), Ok((OK, OK, 2)));
     assert_eq!(contending.join().unwrap(), Ok((ABANDONED, ABANDONED)));
     assert_eq!(joining.join().unwrap(), Ok(77));
+    d.close();
+}
+
+#[test]
+fn a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits() {
+    let mut d = Driver::new(false);
+    let mutex = d.waits.mutex().unwrap();
+    let (first, second) = (
+        d.waits.event(Reset::Manual, false).unwrap(),
+        d.waits.event(Reset::Manual, false).unwrap(),
+    );
+    // a locks and holds the mutex until `first`, then unlocks.
+    let [a]: [Guest; 1] = d.guests(1).try_into().ok().unwrap();
+    let releasing = d.spawn(a, move |g| {
+        Ok::<_, Error>((
+            g.call(LOCK, [mutex.raw(), INFINITE, 0, 0, 0])?,
+            g.call(WAIT, [first.raw(), INFINITE, 0, 0, 0])?,
+            g.call(UNLOCK, [mutex.raw(), 0, 0, 0, 0])?,
+        ))
+    });
+    d.run_until_waiting(1);
+    // b queues first and receives it by handoff, holds it until `second`
+    // and exits; c queues behind b.
+    let [b]: [Guest; 1] = d.guests(1).try_into().ok().unwrap();
+    let exiting = d.spawn(b, move |g| {
+        Ok::<_, Error>((
+            g.call(LOCK, [mutex.raw(), INFINITE, 0, 0, 0])?,
+            g.call(WAIT, [second.raw(), INFINITE, 0, 0, 0])?,
+            g.call(EXIT, [0, 0, 0, 0, 5])?,
+        ))
+    });
+    d.run_until_waiting(2);
+    let [c]: [Guest; 1] = d.guests(1).try_into().ok().unwrap();
+    let contending = d.spawn(c, move |g| {
+        Ok::<_, Error>((
+            g.call(LOCK, [mutex.raw(), INFINITE, 0, 0, 0])?,
+            g.call(LOCK, [mutex.raw(), INFINITE, 0, 0, 0])?,
+        ))
+    });
+    d.run_until_waiting(3);
+    let mut sealed = d.seal();
+    assert_eq!(d.waits.signal(first), Ok(1));
+    assert_eq!(d.complete(&mut sealed), Ok(1));
+    d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    // a unlocks (handing off to b) and finishes; b then waits on `second`.
+    d.run_while(|d| {
+        d.finished.load(Ordering::SeqCst) < 1 || d.waits.waiting() < 2 || d.waits.has_ready()
+    });
+    assert_eq!(releasing.join().unwrap(), Ok((OK, OK, 1)));
+    let mut sealed = d.seal();
+    assert_eq!(d.waits.signal(second), Ok(1));
+    assert_eq!(d.complete(&mut sealed), Ok(1));
+    d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    d.run(3);
+    assert_eq!(exiting.join().unwrap(), Ok((OK, OK, 1)));
+    assert_eq!(contending.join().unwrap(), Ok((ABANDONED, ABANDONED)));
     d.close();
 }
