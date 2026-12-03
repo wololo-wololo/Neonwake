@@ -119,6 +119,22 @@ impl Quad {
             "absent-lane" => [0, id, id, id],
             "helper-absent" => [id, id, 4 * k as u32, k as u32],
             "wqm-export" => [id, x, y, id],
+            // A slot holds what its lane stored last: live pixels overwrote
+            // the first, helpers did not.
+            "lane-slots" => {
+                let slot = |j: usize| self.id(j) + if self.live[j] { 0x1000 } else { 0 };
+                [slot(k), slot(k ^ 1), x + y, self.x[k ^ 2] + self.y[k ^ 2]]
+            }
+            "spill-branch" => [
+                self.id(self.first_live()),
+                if self.condition() & 1 << k != 0 {
+                    0x99
+                } else {
+                    0x11
+                },
+                y,
+                x,
+            ],
             _ => panic!("no model for {program} (wave{wave})"),
         }
     }
@@ -192,8 +208,10 @@ fn a_spill_past_the_quad_leaves_no_lane_read() {
         .unwrap();
     for wave in [32, 64] {
         assert!(spill_lane(wave) >= 4);
-        let f = quad_waves::compile(&program, wave).unwrap();
-        assert!(!reads_past_the_quad(&f), "wave{wave}");
+        for program in [&program, &self::program("spill-branch")] {
+            let f = quad_waves::compile(program, wave).unwrap();
+            assert!(!reads_past_the_quad(&f), "{} wave{wave}", program.name);
+        }
     }
     // A read of an absent lane is kept.
     let absent = quad_waves::all()
@@ -335,5 +353,110 @@ fn a_pixel_function_must_start_with_the_live_pixels() {
             spirv::emit_pixel(&function, &plan).unwrap_err(),
             Error::PixelExec
         );
+    }
+}
+
+/// `addtid` offload in a pixel program becomes one private dword per lane
+/// and key: the module declares no workgroup memory and no barrier, and the
+/// function's LDS accesses are kept for the interpreter, which runs real LDS.
+#[test]
+fn pixel_addtid_slots_are_private() {
+    const VARIABLE: u16 = 59;
+    const CONTROL_BARRIER: u16 = 224;
+    const WORKGROUP: u32 = 4;
+    const FUNCTION: u32 = 7;
+    for wave in [32, 64] {
+        let p = program("lane-slots");
+        let f = quad_waves::compile(&p, wave).unwrap();
+        let lds = |load: bool| {
+            f.values
+                .iter()
+                .filter(|v| {
+                    v.block.is_some()
+                        && if load {
+                            matches!(v.op, Op::LdsLoad { .. })
+                        } else {
+                            matches!(v.op, Op::LdsStore { .. })
+                        }
+                })
+                .count()
+        };
+        assert_eq!((lds(true), lds(false)), (2, 3), "wave{wave}");
+        let module = quad_waves::module(&p, wave).unwrap();
+        assert_eq!(module.interface().lds_bytes, 0);
+        let code = instructions(&module);
+        assert!(
+            !code
+                .iter()
+                .any(|(o, args)| *o == VARIABLE && args[2] == WORKGROUP)
+        );
+        assert!(!code.iter().any(|(o, _)| *o == CONTROL_BARRIER));
+        // The status, the loop counter, three pixel flags, a written flag
+        // for target 0 and the two slots.
+        let function_variables = code
+            .iter()
+            .filter(|(o, args)| *o == VARIABLE && args[2] == FUNCTION)
+            .count();
+        assert_eq!(function_variables, 8, "wave{wave}");
+    }
+}
+
+/// Pixel LDS that per-lane slots would not reproduce is rejected with the
+/// reason, never lowered. Loaded values are exported, so that none is dead.
+#[test]
+fn pixel_lds_that_slots_cannot_hold_is_rejected() {
+    use nw_shader::testing::asm::*;
+    use quad_waves::{SLOT_BASE, addtid, module_of, wrapped};
+    let m0 = |value: u32| [s_mov_b32(M0, LITERAL), value];
+    let reason = |wave: u32, body: Vec<u32>| match module_of(&wrapped(wave, &body), wave) {
+        Ok(_) => "lowered".to_string(),
+        Err(e) => e,
+    };
+    for wave in [32, 64] {
+        let wave_bytes = 4 * wave;
+        let mut body = m0(SLOT_BASE).to_vec();
+        body.extend(addtid(true, 4, 0));
+        body.extend(addtid(true, 4, wave_bytes));
+        body.extend(addtid(false, 4, 0));
+        assert_eq!(reason(wave, body), "lowered", "wave{wave}: a wave apart");
+        let cases: [(&str, Vec<u32>); 5] = [
+            ("closer than one wave", {
+                let mut b = m0(SLOT_BASE).to_vec();
+                b.extend(addtid(true, 4, 0));
+                b.extend(addtid(false, 4, wave_bytes - 4));
+                b
+            }),
+            ("past 64 KiB", {
+                let mut b = m0(0x1_0000 - wave_bytes + 4).to_vec();
+                b.extend(addtid(true, 4, 0));
+                b
+            }),
+            ("not a constant plus a lane term", {
+                // M0 from a pixel's value.
+                let mut b = vec![vop1(0x02, 20, vgpr(4)), s_mov_b32(M0, 20)];
+                b.extend(addtid(true, 4, 0));
+                b
+            }),
+            ("not a constant plus a lane term", {
+                // ds_write_b32 at a per-pixel address.
+                ds(0x0D, 0, 4, 4, 0, 0, 0)
+            }),
+            ("other than one dword", {
+                // ds_read_b64 v[4:5] at 4 bytes per lane, exported.
+                let mut b = vec![vop2(0x1A, 5, inline_u32(2), 4)];
+                b.extend(ds(0x76, 4, 5, 0, 0, 0, 0));
+                b
+            }),
+        ];
+        for (expected, body) in cases {
+            let got = reason(wave, body);
+            assert!(
+                got.starts_with("LaneSlots(") && got.contains(expected),
+                "wave{wave}: {expected}: {got}"
+            );
+        }
+        // LDS atomics stay compute-only.
+        let got = reason(wave, ds(0x00, 0, 4, 4, 0, 0, 0)); // ds_add_u32
+        assert!(got.contains("lds_atomic"), "wave{wave}: {got}");
     }
 }

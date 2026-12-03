@@ -640,8 +640,8 @@ not lowered as `QuadWave` fails with `Error::GuestInterface`.
 `nw_vulkan::gpu::Features` gains `quad_control`.
 
 **Not in WP4b.**
-- Buffer accesses with `addtid` (the lane id added to the address, as scratch uses):
-  WP4c lowers them to private memory.
+- LDS accesses with `addtid` (`ds_write_addtid_b32` / `ds_read_addtid_b32`, VGPR
+  offload): WP4c lowers them to private memory.
 - Scalar memory loads in pixel modules: graphics modules bind no guest memory yet.
 - Implicit-LOD sampling: graphics modules bind no images yet.
 - Depth exports, sample-rate shading, variable rate shading and ordered pixel
@@ -709,6 +709,82 @@ the fragment coordinate, so a helper's inputs are known:
 - The interpreter oracle runs one four-lane `Machine` per quad: O(q * n) time for q
   quads and n executed values.
 - No new optimizer pass.
+
+## Work package 4c (WP4c): `addtid` lane slots
+
+Compilers offload VGPRs to LDS with `ds_write_addtid_b32` and `ds_read_addtid_b32`.
+Lane `i` of the guest wave accesses the dword at `K + 4i`, where the key `K` is
+`M0[15:0]` plus the instruction's offset, so each lane stores and reloads its own value.
+The translator already lowers both to `LdsLoad` / `LdsStore` at that address.
+
+**Compute.** Nothing changes. LDS is the workgroup's memory, and under `Paired` the
+`LaneId` of slot `s` is guest lane `j + 32s`, so the guest lane addresses the dword.
+The new `addtid` fixture checks this on the interpreter and on the device.
+
+**Pixel (`QuadWave`).** A quad is its own guest wave. It has no LDS to share with the
+other quads of the guest's pixel wave, so the emitter gives each key one private dword
+per invocation (`spirv/lane_slots.rs`):
+
+| Rule | Why |
+|---|---|
+| Every `LdsLoad` / `LdsStore` reads or writes one dword at `K + 4 * LaneId`, with `K` a constant after optimization. The address is evaluated over constants, `LaneId`, `IAdd`, `IMul` and `Shl` by constants. | Each lane then touches only its own dword at that key. |
+| Two different keys are at least `4 * wave_size` bytes apart. | On the guest the whole wave (64 or 32 lanes) touches `K .. K + 4 * wave_size`; closer keys would let one lane read another lane's dword. |
+| The last key's range ends within 64 KiB. | The range a guest workgroup can address. |
+| No LDS atomics, `ds_append`/`ds_consume` or workgroup barriers. | They stay compute-only (`Error::Unsupported`). |
+
+Anything else fails with `Error::LaneSlots` and the reason; no pixel LDS is lowered
+another way.
+
+- **Variables.** Each key is a function-storage `u32` variable declared in the entry
+  block, zero-initialised as the interpreter's LDS starts. A load reads it in every lane,
+  as an `LdsLoad` does, and the result is merged by EXEC as before. A store writes it
+  where the lane's EXEC bit is set. No workgroup memory is declared
+  (`Interface::lds_bytes` stays 0), and the subgroup LDS barriers that
+  `insert_lds_barriers` placed emit nothing.
+- **Helpers.** A helper's store takes effect in its own slot, as on the guest, so a
+  reloaded value that feeds a derivative carries the helper's value. Such a store is
+  not a `HELPER_WRITE`: it has no effect outside the invocation.
+- **Oracle.** The function keeps its `LdsLoad` / `LdsStore`, so the interpreter runs real
+  LDS for the quad's four-lane wave; only the emitter maps them to slots. A slot read
+  before any store reads 0 in both. On the guest that read is undefined, and it is not
+  reported.
+
+**SGPR spills past the quad.** Spills to lanes 4 and up are forwarded by the optimizer
+(WP4b). The new `spill-branch` fixture keeps the reload behind a quad-divergent `if`
+that clobbers the scalar, and no lane read is left.
+
+### WP4c tests
+
+- `quad_waves` gains two programs, run like the others on the interpreter (5 quads, 15
+  helper patterns, wave32 and wave64, against closed-form models) and on the device:
+  - **lane-slots**: in whole-quad mode every lane stores its id at key `0x40` and x + y
+    one wave of dwords further; the live pixels then overwrite their first slot. After
+    the registers are cleared, whole-quad mode reloads both slots and reads the
+    horizontal neighbour's first slot and the vertical neighbour's second with DPP
+    (derivative operands). A helper neighbour's slot holds what the helper stored.
+  - **spill-branch**: an SGPR spilled to lane 37 (wave64) or 21 (wave32) and reloaded
+    after a quad-divergent `if`.
+- `pixel_addtid_slots_are_private`: the lane-slots function keeps two `LdsLoad` and three
+  `LdsStore`; its module declares no workgroup variable, no control barrier and two slot
+  variables.
+- `pixel_lds_that_slots_cannot_hold_is_rejected`, at wave32 and wave64:
+  - keys exactly one wave apart are lowered;
+  - keys closer than that, a range past 64 KiB, M0 from a pixel's value, a `ds_write_b32`
+    at a per-pixel address and a `ds_read_b64` each fail with `Error::LaneSlots`;
+  - an LDS atomic fails with `Error::Unsupported`.
+- `stages_reject_operations_of_other_stages`: a pixel `ds_read_b32` at a per-pixel
+  address is `Error::LaneSlots`; LDS in a vertex module stays `Error::Unsupported`.
+- `paired_waves::addtid` (wave64, two waves, 1 KiB of LDS): two keys per wave, a masked
+  overwrite of lanes 0, 31, 32 and 63, reloads of both slots, and `ds_read_b32` of lane
+  `63 - l`'s first slot and lane `l ^ 32`'s second. It runs on the interpreter, through
+  spirv-val, and on the device as `Paired`.
+
+### WP4c costs
+
+- Planning: O(v + k log k) for v values and k distinct keys; the address walk is depth-
+  bounded (16).
+- Emission: one variable per key; a load is one `OpLoad`, a store a guarded `OpStore`.
+  No barriers. Each pixel invocation holds k extra private dwords.
 
 ## Validation (WP1)
 

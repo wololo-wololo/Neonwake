@@ -1703,6 +1703,62 @@ pub mod paired_waves {
         p
     }
 
+    /// `ds_write_addtid_b32` / `ds_read_addtid_b32` (M0 + offset + 4 *
+    /// lane) at two keys per wave, M0 being the wave's 256 bytes and the
+    /// second key 512 bytes further: lane l stores its input and l + 1000,
+    /// lanes 0, 31, 32 and 63 then overwrite their first slot with 0x55.
+    /// Each lane reloads both, and reads lane 63 - l's first slot and lane
+    /// l ^ 32's second with `ds_read_b32`, so the guest lane, not the host
+    /// invocation, must address each slot.
+    pub fn addtid() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 8, inline_u32(64), 0)); // v_and_b32 v8, 64, v0
+        code.push(vop2(0x1A, 8, inline_u32(2), 8)); // v_lshlrev_b32 v8, 2, v8: the wave's bytes
+        code.push(vop1(0x02, 20, vgpr(8))); // v_readfirstlane_b32 s20, v8
+        code.push(s_mov_b32(M0, 20));
+        code.extend(ds(0xB0, 0, 0, 2, 0, 0, 0)); // ds_write_addtid_b32 v2
+        code.extend([vop2(0x25, 6, LITERAL, 5), 1000]); // v_add_nc_u32 v6, 1000, v5
+        code.extend(ds(0xB0, 0, 0, 6, 0, 0, 2)); // ds_write_addtid_b32 v6 offset:512
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x8000_0001]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0001]);
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), 0x55]);
+        code.extend(ds(0xB0, 0, 0, 7, 0, 0, 0)); // ds_write_addtid_b32 v7
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(ds(0xB1, 13, 0, 0, 0, 0, 0)); // ds_read_addtid_b32 v13
+        code.extend(ds(0xB1, 14, 0, 0, 0, 0, 2)); // ds_read_addtid_b32 v14 offset:512
+        code.push(vop2(0x26, 16, inline_u32(63), 5)); // v_sub_nc_u32 v16, 63, v5
+        code.push(vop2(0x1A, 16, inline_u32(2), 16)); // v_lshlrev_b32 v16, 2, v16
+        code.push(vop2(0x25, 16, vgpr(16), 8)); // v_add_nc_u32 v16, v16, v8
+        code.extend(ds(0x36, 15, 16, 0, 0, 0, 0)); // ds_read_b32 v15, v16
+        code.push(vop2(0x1D, 17, inline_u32(32), 5)); // v_xor_b32 v17, 32, v5
+        code.push(vop2(0x1A, 17, inline_u32(2), 17)); // v_lshlrev_b32 v17, 2, v17
+        code.push(vop2(0x25, 17, vgpr(17), 8)); // v_add_nc_u32 v17, v17, v8
+        code.extend(ds(0x36, 18, 17, 0, 0, 0, 2)); // ds_read_b32 v18, v17 offset:512
+        for (area, reg) in [13, 14, 15, 18].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("addtid", code, 1024, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let first = |l: usize| {
+                if matches!(l, 0 | 31 | 32 | 63) {
+                    0x55
+                } else {
+                    input[l]
+                }
+            };
+            Some(match area {
+                0 => first(lane),
+                1 => lane as u32 + 1000,
+                2 => first(63 - lane),
+                _ => (lane ^ 32) as u32 + 1000,
+            })
+        });
+        p
+    }
+
     pub fn all() -> Vec<PartialProgram> {
         vec![
             ballots(),
@@ -1712,6 +1768,7 @@ pub mod paired_waves {
             swizzles(),
             shared_dword(),
             split_exec(),
+            addtid(),
         ]
     }
 }
@@ -3454,7 +3511,7 @@ pub mod quad_waves {
     }
 
     /// Every quad program.
-    pub fn all() -> [QuadProgram; 9] {
+    pub fn all() -> [QuadProgram; 11] {
         use crate::spirv::status::ABSENT_LANE;
         [
             QuadProgram {
@@ -3500,6 +3557,16 @@ pub mod quad_waves {
             QuadProgram {
                 name: "wqm-export",
                 code: wqm_export,
+                status: 0,
+            },
+            QuadProgram {
+                name: "lane-slots",
+                code: lane_slots,
+                status: 0,
+            },
+            QuadProgram {
+                name: "spill-branch",
+                code: spill_branch,
                 status: 0,
             },
         ]
@@ -3804,6 +3871,78 @@ pub mod quad_waves {
         code
     }
 
+    /// The M0 base of [`lane_slots`]' LDS keys.
+    pub const SLOT_BASE: u32 = 0x40;
+
+    /// `ds_write_addtid_b32 data` / `ds_read_addtid_b32 vdst` at M0 +
+    /// `offset`: lane i's dword at M0 + offset + 4i.
+    pub fn addtid(write: bool, reg: u32, offset: u32) -> Vec<u32> {
+        let (lo, hi) = (offset & 0xFF, offset >> 8);
+        if write {
+            ds(0xB0, 0, 0, reg, 0, lo, hi)
+        } else {
+            ds(0xB1, reg, 0, 0, 0, lo, hi)
+        }
+    }
+
+    /// VGPR offload to LDS (`addtid`), as compilers spill per-lane values:
+    /// in whole-quad mode each lane stores its id at key `SLOT_BASE` and
+    /// x + y one wave of dwords further; the live pixels then overwrite
+    /// their first slot with id + 0x1000. After the registers are cleared,
+    /// whole-quad mode reloads both and reads the horizontal neighbour's
+    /// first slot and the vertical neighbour's second (derivative
+    /// operands): a helper's slot holds what the helper stored.
+    pub fn lane_slots(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let second = 4 * wave;
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, 12, EXEC_LO));
+        code.extend([s_mov_b32(M0, LITERAL), SLOT_BASE]);
+        code.extend(addtid(true, 4, 0));
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.extend(addtid(true, 5, second));
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend([vop2(0x25, 6, LITERAL, 4), 0x1000]); // v_add_nc_u32 v6, 0x1000, v4
+        code.extend(addtid(true, 6, 0));
+        code.push(sop1(m.mov, EXEC_LO, 12));
+        code.push(vop1(OP_V_MOV_B32, 5, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.extend(addtid(false, 7, 0));
+        code.extend(quad_mov(8, 7, [1, 0, 3, 2], true));
+        code.extend(addtid(false, 9, second));
+        code.extend(quad_mov(10, 9, [2, 3, 0, 1], true));
+        code.extend(epilogue(wave, [7, 8, 9, 10]));
+        code
+    }
+
+    /// [`spill`] with a quad-divergent `if` between the spill and its
+    /// reload, which clobbers the scalar: the first live pixel's id comes
+    /// back, and v6 is 0x99 where [`condition`] holds, else 0x11.
+    pub fn spill_branch(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.push(vop1(0x02, 12, vgpr(4))); // v_readfirstlane_b32 s12, v4
+        let lane = inline_u32(spill_lane(wave));
+        code.extend(vop3(0x361, 40, 12, lane, 0)); // v_writelane_b32 v40, s12, lane
+        code.push(s_mov_b32(12, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0x11)));
+        code.extend(condition());
+        code.push(sop1(m.and_saveexec, 20, VCC_LO));
+        let then = [
+            vop1(OP_V_MOV_B32, 6, LITERAL),
+            0x99,
+            s_mov_b32(13, inline_u32(0)),
+        ];
+        code.push(branch(SOPP_CBRANCH_EXECZ, then.len() as i32));
+        code.extend(then);
+        code.push(sop1(m.mov, EXEC_LO, 20));
+        code.extend(vop3(0x360, 13, vgpr(40), lane, 0)); // v_readlane_b32 s13, v40, lane
+        code.push(vop1(OP_V_MOV_B32, 7, 13));
+        code.extend(epilogue(wave, [7, 6, 3, 2]));
+        code
+    }
+
     /// Pixel options: v0 and v1 are the fragment coordinate's x and y, and
     /// EXEC starts with the pixels that are not helpers.
     pub fn options(wave: u32) -> TranslateOptions {
@@ -3822,9 +3961,22 @@ pub mod quad_waves {
 
     /// `program`'s pixel module for `wave`.
     pub fn module(program: &QuadProgram, wave: u32) -> Result<crate::spirv::Module, String> {
-        let (function, plan) =
-            compile_planned(&(program.code)(wave), CODE_ADDRESS, &options(wave))?;
+        module_of(&(program.code)(wave), wave)
+    }
+
+    /// The pixel module of `code` for `wave`.
+    pub fn module_of(code: &[u32], wave: u32) -> Result<crate::spirv::Module, String> {
+        let (function, plan) = compile_planned(code, CODE_ADDRESS, &options(wave))?;
         crate::spirv::emit_pixel(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// `body` between the quad prologue (v2 = x, v3 = y, v4 = the id, in
+    /// whole-quad mode, the live mask in s10) and an export of v4.
+    pub fn wrapped(wave: u32, body: &[u32]) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend_from_slice(body);
+        code.extend(epilogue(wave, [4; 4]));
+        code
     }
 
     /// The pixel of quad lane `lane` in the quad whose top-left pixel is

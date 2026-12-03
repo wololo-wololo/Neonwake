@@ -36,6 +36,7 @@
 //! cannot serve sets a status bit instead of being dropped, so a run whose
 //! status is not zero has not executed the guest program.
 
+mod lane_slots;
 mod soft_float;
 mod words;
 
@@ -157,6 +158,10 @@ pub enum Error {
     /// ([`Function::live_pixel_exec`]): its helpers would take part in
     /// ballots, lane reads and EXEC counts.
     PixelExec,
+    /// Pixel LDS that per-lane private slots cannot hold (the reason): only
+    /// one-dword loads and stores at a constant plus 4 bytes per lane, with
+    /// keys a wave of dwords apart (`ds_{read,write}_addtid_b32`).
+    LaneSlots(&'static str),
 }
 
 /// `exp prim`, export target 20 (GFX10+).
@@ -456,6 +461,11 @@ fn emit(
     if stage == Stage::Pixel && !function.live_pixel_exec {
         return Err(Error::PixelExec);
     }
+    let lane_slots = if stage == Stage::Pixel {
+        Some(lane_slots::plan(function).map_err(Error::LaneSlots)?)
+    } else {
+        None
+    };
     if function.one_lane && lowering != Some(WaveLowering::LaneWave) {
         return Err(Error::Invalid(
             "a function optimised for one-lane waves under another lowering".into(),
@@ -563,6 +573,7 @@ fn emit(
     };
     let mut emitter = Emitter::new(function, interface, bindings, slots);
     emitter.lds_words = lds_bytes / 4;
+    emitter.lane_slots = lane_slots;
     if lowering == Some(WaveLowering::Paired) {
         emitter.lanes_per_host = 2;
         // A per-lane memory write is made by every lane, so once per slot,
@@ -678,6 +689,10 @@ struct Emitter<'f> {
     /// `Paired`: slot 1's id of each varying value (0 until first used);
     /// slot 0 keeps `1 + v.0`.
     second: Vec<u32>,
+    /// Pixel: the private slot of each LDS access, and each slot's
+    /// function variable once the prologue declares it.
+    lane_slots: Option<lane_slots::LaneSlots>,
+    slot_variables: Vec<u32>,
 }
 
 impl<'f> Emitter<'f> {
@@ -725,6 +740,8 @@ impl<'f> Emitter<'f> {
             slot: 0,
             varying: Vec::new(),
             second: Vec::new(),
+            lane_slots: None,
+            slot_variables: Vec::new(),
         }
     }
 
@@ -1337,6 +1354,19 @@ impl<'f> Emitter<'f> {
             if self.interface.stage == Stage::Pixel {
                 self.valid_mask_written = flag(self);
                 self.alive = flag(self);
+                // Each LDS key's dword of this lane, zero as the
+                // interpreter's LDS starts.
+                let keys = self.lane_slots.as_ref().map_or(0, |s| s.keys.len());
+                let slot_pointer = self.pointer(storage::FUNCTION, u32_type)?;
+                for _ in 0..keys {
+                    let id = self.fresh();
+                    inst(
+                        &mut self.body,
+                        op::VARIABLE,
+                        &[slot_pointer, id, storage::FUNCTION, zero],
+                    );
+                    self.slot_variables.push(id);
+                }
             }
             let f = self.f;
             for &block in &f.order {
@@ -2059,10 +2089,15 @@ impl<'f> Emitter<'f> {
         // Every per-lane memory write's last operand is its EXEC bit. Loads
         // have no side effect: an absent lane loads what its registers
         // address, as on the hardware.
-        if matches!(
-            data.op,
-            Op::BufferStore { .. } | Op::LdsStore { .. } | Op::LdsAtomic { .. }
-        ) && let Some(exec) = args.last_mut()
+        // A pixel lane's LDS slot is its own private storage, which helper
+        // invocations write as the guest's helpers write LDS.
+        let private = self.lane_slots.is_some() && matches!(data.op, Op::LdsStore { .. });
+        if !private
+            && matches!(
+                data.op,
+                Op::BufferStore { .. } | Op::LdsStore { .. } | Op::LdsAtomic { .. }
+            )
+            && let Some(exec) = args.last_mut()
         {
             *exec = self.present_exec(*exec)?;
         }
@@ -2437,6 +2472,18 @@ impl<'f> Emitter<'f> {
             Op::ScalarLoad { pc, dword } | Op::ScalarBufferLoad { pc, dword } => {
                 self.scalar_load(v, pc, dword, &args)?
             }
+            Op::LdsLoad { .. } if self.lane_slots.is_some() => {
+                let variable = self.slot_variable(v);
+                self.emit_to(op::LOAD, type_id, id, &[variable]);
+            }
+            Op::LdsStore { .. } if self.lane_slots.is_some() => {
+                let variable = self.slot_variable(v);
+                let (data, exec) = (args[1], args[2]);
+                self.guarded(exec, |e| {
+                    inst(&mut e.body, op::STORE, &[variable, data]);
+                    Ok(())
+                })?;
+            }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
             Op::LdsAtomic { .. } => unreachable!("`value` emits LDS atomics for every slot"),
@@ -2453,6 +2500,8 @@ impl<'f> Emitter<'f> {
             Op::Export(attr) if attr.target == PRIM_TARGET => {}
             Op::Export(attr) => self.export(attr, &args)?,
             Op::InterpParam { attr, chan, param } => self.interp_param(id, attr, chan, param)?,
+            // Private slots need no ordering with other lanes.
+            Op::SubgroupLdsBarrier if self.lane_slots.is_some() => {}
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
         }
@@ -2860,6 +2909,12 @@ impl<'f> Emitter<'f> {
     }
 
     // ---- LDS ----
+
+    /// The private variable of pixel LDS access `v`'s slot.
+    fn slot_variable(&self, v: Value) -> u32 {
+        let slots = self.lane_slots.as_ref().expect("pixel lane slots");
+        self.slot_variables[slots.slot[&v]]
+    }
 
     /// The workgroup array holding the dispatch's LDS, declared on first use
     /// and zero-initialized, as the interpreter's LDS starts.
@@ -3809,12 +3864,11 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
         }
         // The host allocates a vertex's output space itself.
         Op::SendMessage { message } => stage == Stage::Vertex && message == GS_ALLOC_REQ,
-        Op::LdsLoad { .. }
-        | Op::LdsStore { .. }
-        | Op::LdsAtomic { .. }
-        | Op::LdsAppend { .. }
-        | Op::Barrier
-        | Op::SubgroupLdsBarrier => compute,
+        // Pixel: per-lane private slots (`lane_slots`).
+        Op::LdsLoad { .. } | Op::LdsStore { .. } | Op::SubgroupLdsBarrier => {
+            matches!(stage, Stage::Compute | Stage::Pixel)
+        }
+        Op::LdsAtomic { .. } | Op::LdsAppend { .. } | Op::Barrier => compute,
         Op::SystemValue(value) => match value {
             SystemValue::LocalInvocationId(_)
             | SystemValue::WorkgroupId(_)

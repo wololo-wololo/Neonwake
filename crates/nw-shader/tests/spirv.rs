@@ -915,11 +915,19 @@ fn stages_reject_operations_of_other_stages() {
     far.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
     far.push(S_ENDPGM);
     unsupported(&far, Stage::Pixel);
-    // LDS in a pixel module: ds_read_b32 v1, v0, exported.
+    // LDS in a pixel module other than per-lane slots: ds_read_b32 v1, v0,
+    // exported. Pixel LDS is only `addtid` offload (`quad_waves`).
     let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
     code.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
     code.push(S_ENDPGM);
-    unsupported(&code, Stage::Pixel);
+    let (function, plan) = compile_stage(&code, 32, Stage::Pixel);
+    let result = spirv::emit_pixel(&function, &plan);
+    assert!(matches!(result, Err(Error::LaneSlots(_))), "{result:?}");
+    // LDS in a vertex module.
+    let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
+    code.extend(exp(12, 0xF, [1, 1, 1, 1], true, false));
+    code.push(S_ENDPGM);
+    unsupported(&code, Stage::Vertex);
     // A compute module from a vertex function, and the reverse.
     let (function, plan) = compile_stage(&graphics_programs::vertex(), 32, Stage::Vertex);
     assert!(matches!(
