@@ -417,6 +417,7 @@ unsafe fn run(
         )
     }?;
     let created_in = begin.elapsed();
+    drop(code);
     let commands = gpu.begin()?;
     // SAFETY: `commands` is recording outside rendering, by `begin`. The
     // pipeline came from `gpu` with one binding per buffer and no push
@@ -697,6 +698,7 @@ unsafe fn draw(
         )
     }?;
     let created_in = begin.elapsed();
+    drop(code);
     let mut sets = Vec::with_capacity(2);
     for (&set_layout, &buffer) in set_layouts.iter().zip(&buffers) {
         // SAFETY: each layout has one binding, from `storage_set_layout`, and
