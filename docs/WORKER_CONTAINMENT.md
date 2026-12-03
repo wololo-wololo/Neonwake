@@ -25,6 +25,15 @@ This process lifecycle boundary does not provide filesystem or network
 isolation. [Process thread attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
 [Job limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
 
+`InitializeProcThreadAttributeList` reports the required buffer size before
+initialization. Microsoft's process-start example uses the process heap for
+this opaque storage, and `HeapAlloc` specifies 16-byte alignment on x64. The
+Rust-owned `AlignedStorage` array matches that alignment and rounds its size up
+to cover the reported bytes. It retains the buffer at a stable address through
+attribute deletion. [Attribute list sizing](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-initializeprocthreadattributelist)
+[Microsoft process-start example](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session#preparing-for-creation-of-the-child-process)
+[Heap alignment](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc#remarks)
+
 ## Output and terminal status
 
 Each output uses a distinct local single-instance byte pipe. Only the reader is
@@ -48,7 +57,8 @@ Windows image creation, OS scheduling, and uncancellable I/O have no hard
 real-time guarantee. [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)
 
 Treat the result as a completed worker protocol only after an ordinary exit,
-expected status, complete capture and validation of the expected record.
+expected status, and validation of the expected record. For a protocol carried
+as a single stdout record, require closure and zero discarded stdout bytes.
 This layer carries no guest progress, result classification or executable-file
 admission policy. Authored probe modes keep their existing fatal exit codes.
 
