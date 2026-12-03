@@ -1325,7 +1325,9 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        let result = (state.tcb.check(address, out.len() as u64, false))
+        let result = state
+            .tcb
+            .check(address, out.len() as u64, false)
             .map_err(Error::from)
             .and_then(|()| state.port.read(self.epoch, address, out));
         self.copied(&mut state, result, false)
@@ -1345,12 +1347,11 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
-        let result = match guard {
-            true => state.tcb.check(address, bytes.len() as u64, true),
-            false => Ok(()),
-        }
-        .map_err(Error::from)
-        .and_then(|()| state.port.write(self.epoch, address, bytes));
+        let tcb = if guard { state.tcb } else { TcbGuard::NONE };
+        let result = tcb
+            .check(address, bytes.len() as u64, true)
+            .map_err(Error::from)
+            .and_then(|()| state.port.write(self.epoch, address, bytes));
         self.copied(&mut state, result, true)
     }
     fn copied(
@@ -1370,11 +1371,15 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
     }
     /// Validates an access without copying ([`MemoryPort::check`]). Check
     /// every output first, then write, so a service writes all or nothing.
+    /// Refuses the bound pool's unproven TCB/DTV words exactly as
+    /// [`Self::read`] and [`Self::write`] do, so a checked output cannot
+    /// fail its later write on them.
     pub fn check(&self, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         let state = self.inner.lock();
         if state.phase != Phase::Service {
             return Err(Error::Closed);
         }
+        state.tcb.check(address, len as u64, write)?;
         state.port.check(self.epoch, address, len, write)
     }
 }

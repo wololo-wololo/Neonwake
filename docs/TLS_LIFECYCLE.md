@@ -127,9 +127,12 @@ pointer. The static TLS service, errno word and stacks lie outside the extent.
 
 Service copies through guest pointers are checked the same way. Starting a
 pool thread binds the pool's guard to its coordinator with `bind_pool`.
-Session roots and created threads are started this way. A second, different pool is `StaleCapability`.
-`ServiceAccess::read`/`write` then refuse an overlap before copying, so a
-guest cannot pass a TCB word to an output parameter or an input buffer. Only
+Session roots and created threads are started this way. A second, different
+pool is `StaleCapability`. `ServiceAccess::read`/`write` then refuse an
+overlap before copying, so a guest cannot pass a TCB word to an output
+parameter or an input buffer. `ServiceAccess::check` refuses the same words,
+so a service that checks every output before writing never leaves a partial
+result on them. Only
 the pool's own block write (`write_block`) fills those words. An `Entry`
 built without a pool (the fixture page or authored registers) carries
 `TcbGuard::NONE`, because no emulator-written TCB exists there. The same

@@ -106,9 +106,9 @@ fn an_unproven_word_in_a_constructor_prevents_the_entry() {
     }
 }
 
-/// A service copying through a guest pointer is refused on the same words,
-/// before any byte moves, while a reserved thread's own block write still
-/// fills them.
+/// A service copying or checking a guest pointer is refused on the same
+/// words, before any byte moves, while a reserved thread's own block write
+/// still fills them.
 #[test]
 fn service_copies_refuse_unproven_words_and_created_blocks_still_start() {
     for native in [false, true] {
@@ -135,11 +135,18 @@ fn service_copies_refuse_unproven_words_and_created_blocks_still_start() {
                     a.read(GuestVa(tp - 4), &mut word).map(|()| 0),
                     a.write(GuestVa(tp + 16), &[1; 8]).map(|()| 0),
                     a.write(GuestVa(tp), &[1; 8]).map(|()| 0),
+                    // A service checks outputs before writing any: the check
+                    // refuses what the write would, so no partial result.
+                    a.check(GuestVa(tp), 8, false).map(|()| 1),
+                    a.check(GuestVa(tp), 8, true).map(|()| 0),
+                    a.check(GuestVa(tp + 16), 8, false).map(|()| 0),
+                    a.check(GuestVa(tp - 16), 8, true).map(|()| 2),
                     a.write(GuestVa(tp - 16), &7u64.to_le_bytes()).map(|()| 7),
                 ])
             })
             .unwrap();
-        assert_eq!(copies, [Ok(tp), tls, tls, tls, tls, Ok(7)]);
+        let expected = [Ok(tp), tls, tls, tls, tls, Ok(1), tls, tls, Ok(2), Ok(7)];
+        assert_eq!(copies, expected);
         let created =
             GuestThread::start_reserved(&s.coordinator, &mut sealed, &s.pool, &request(s.pc), 2)
                 .unwrap();
