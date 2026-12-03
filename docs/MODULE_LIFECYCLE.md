@@ -2,9 +2,29 @@
 
 Part of #67, launch gate L1. `nw_exec::services::modules` separates two kinds of
 module lifecycle request that a title can import, and qualifies only the one
-that the existing linked image can already answer. No console import is bound
-by this slice, and no `Service` is added yet: the dispatcher wiring follows in
-a separate change once the service family mask can take new variants.
+that the existing linked image can already answer. No console import is bound:
+mapping exact imports and identifiers to these services is the private
+requirement matrix's job.
+
+## Services
+
+Each service is its own catalog family, so a title may import any one of them
+without the others.
+
+| Service | Signature | Result |
+| --- | --- | --- |
+| `SystemModuleLoad` | `(u32 identifier) -> i32` | 0 after `SystemModules::load`; otherwise the run stops. |
+| `SystemModuleUnload` | `(u32 identifier) -> i32` | 0 after `SystemModules::unload`; otherwise the run stops. |
+| `ImageLoadStart` | six raw words `(u64, u64, u64, u32, u64, u64) -> i32` | Always stops the run; no argument is decoded. |
+| `ImageStopUnload` | six raw words `(i32, u64, u64, u32, u64, u64) -> i32` | Always stops the run; no argument is decoded. |
+
+The identifier is the low 32 bits of RDI; higher bits are undefined in System V
+and ignored. A refusal ends the run with `Error::ModuleLifecycle(Refusal)`, the
+session's primary cause, and never reaches the guest as a status code. As for
+every host service stop, the session report invents no guest PC.
+`Dispatcher::attach_system_modules(&Catalog, SystemModules)` accepts one table,
+only from the catalog that issued it (`DispatchError::ModuleTable` otherwise).
+Until a table is attached, every identifier is unqualified.
 
 ## Two operation classes
 
@@ -56,9 +76,9 @@ lifecycle excludes dynamic load and unload. These requests stop the run.
 - **Evidence.** Every refusal is returned, and the first one is retained
   (`first_stop`) with its operation, reason and the raw identifier (zero for
   image operations). Later refusals never replace it. No refusal is a guest
-  error code: the dispatcher change will end the run with it, preserving the
-  existing import-phase failure report (logical PC and import token; see
-  [startup failure reports](STARTUP_FAILURE_REPORTS.md)).
+  error code: the dispatcher ends the run with it as the session's primary
+  cause (see [startup failure reports](STARTUP_FAILURE_REPORTS.md); host
+  service stops carry no invented guest PC).
 
 ## Research
 
@@ -67,9 +87,9 @@ target provider or version, describe a system-module activation call that
 takes a narrow unsigned identifier and returns a 32-bit status, with zero for
 success, and separate path-based image load/start and handle-based
 stop/unload calls with argument vectors, flags, options and a result pointer.
-Nothing is copied from them. The argument width and status convention will be
-declared by the `Service` signatures in the dispatcher change and remain
-subject to private confirmation for each bound import.
+Nothing is copied from them. The argument width and status convention are
+declared by the `Service` signatures above and remain subject to private
+confirmation for each bound import.
 
 FreeBSD's runtime linker (BSD-licensed, used as a reference for semantics, not
 code) counts references per loaded object and unloads an object only when its
@@ -113,10 +133,27 @@ That is authored evidence of bounded behaviour, not a title result.
 
 ## Limits
 
-- No `Service`, dispatcher handler or console binding exists yet.
+- No console binding exists. Each bound import's argument width and status
+  convention still needs private confirmation.
 - Identifiers that map to supplied guest images (rather than catalog
   providers) are not qualified: their initializers already ran through the
   startup lifecycle, but activation of a guest image needs its own evidence.
 - Whether the target calls any lifecycle import before its first frame is not
   established by this change; it needs a private run.
 - Dynamic TLS, image unload and finalizer order stay refused.
+
+## Dispatcher decisions
+
+- Decision: one family per lifecycle service, because family completeness
+  must not force a provider for an import a title never makes (enforced by
+  `every_family_is_admitted_only_complete_in_one_scope`).
+- Decision: the identifier is decoded as u32, because bits above the declared
+  width are undefined in System V and the clang caller convention extends a
+  narrower type to 32 bits (enforced by `the_identifier_is_the_low_32_bits`).
+- Decision: image services are refused before decoding, because reading guest
+  paths or argument vectors for an operation that always refuses only adds
+  fault paths (enforced by `image_lifecycle_stops_the_run`).
+- Decision: a refusal is a terminal host stop, never a guest status, because
+  no console code for these failures is proven (enforced by
+  `undeclared_identifiers_stop_the_run` and
+  `unbalanced_release_stops_instead_of_retiring`).
