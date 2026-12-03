@@ -112,7 +112,7 @@ fn participant_imports_are_coordinator_requests_repeat_100_times() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains(
-        "imports passed rounds=100 exact=2 loop=20x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 one-way=1 fixture-rdx=0"
+        "imports passed rounds=100 exact=2 loop=20x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 reuse=20 spaces=2 one-way=1 fixture-rdx=0"
     ));
 }
 

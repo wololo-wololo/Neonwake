@@ -665,7 +665,9 @@ mod driver {
 /// (RAX and RDX); a loop of imports across many epochs with a second
 /// participant; a blocked import completed in a later epoch while another
 /// participant runs; abort, cancel and close while parked or blocked; no
-/// guest callbacks; and stack failures that post no request.
+/// guest callbacks; stack failures that post no request; a stack reused at
+/// once after its run's exit is observed; and one stack address shared by
+/// runs of two coordinators.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
     use driver::{epoch, with_runs, word};
@@ -717,6 +719,16 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         0,
         Protection::Read,
     )?;
+    // A second address space with the same stack window, for a second
+    // coordinator.
+    let other = Memory::with_backend(1 << 20, Backend::Model);
+    let other_backing = other.allocate(4096)?;
+    other.map(
+        ByteRange::new(GuestVa(0x20000), 4096)?,
+        other_backing,
+        0,
+        Protection::ReadWrite,
+    )?;
     let stacks = [GuestVa(0x20ff8), GuestVa(0x21ff8)];
     let rsp = |stack: GuestVa| GuestVa(stack.0 - 16);
     let start = || {
@@ -730,6 +742,7 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         ensure(coordinator.failure().is_none())
     };
     const LOOP: u64 = 20;
+    const REUSE: usize = 20;
     const RAX: u64 = 0x1234_5678_0000_0000;
     const RDX: u64 = 0x9abc;
     let args = [
@@ -993,6 +1006,85 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         sorted.sort_by_key(|r| r.is_ok());
         ensure(sorted == [Err(Error::Stack), Ok(RAX + RDX)])?;
         close(&coordinator)?;
+        // The claim is released before the participant exits: a driver that
+        // observes the exit (an empty roster) starts the next run on the
+        // same stack at once, from its own thread, and never gets `Stack`.
+        let coordinator = start()?;
+        for _ in 0..REUSE {
+            let runs = vec![(entry, args, coordinator.enter()?, stacks[0])];
+            let (next, results) = with_runs(&runtime, &coordinator, runs, || {
+                loop {
+                    let quiesced = coordinator.quiesce(driver::LONG)?;
+                    let exited = quiesced.roster() == 0;
+                    let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1)?;
+                    let requests: Vec<_> = sealed.requests().collect();
+                    for (id, _) in requests {
+                        coordinator.respond(
+                            &mut sealed,
+                            id,
+                            Reply::Return { rax: RAX, rdx: RDX },
+                        )?;
+                    }
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                    if exited {
+                        break;
+                    }
+                }
+                let next = coordinator.enter()?;
+                Ok(runtime.run_participant(leaf, [1, 0, 0, 0, 0, 0], &[], next, stacks[0]))
+            })?;
+            ensure(results == [Ok(RAX + RDX)] && next == Ok(8))?;
+        }
+        close(&coordinator)?;
+        // Claims are per address space: runs of two coordinators use the
+        // same stack address at the same time (both requests are posted
+        // before either is answered), and neither is `Stack`.
+        let coordinators = [
+            start()?,
+            Coordinator::start(
+                ModelPort::new(other.clone()),
+                AddressMode::CheckedTranslated,
+            )?,
+        ];
+        let participants = [coordinators[0].enter()?, coordinators[1].enter()?];
+        let (served, results) = std::thread::scope(|scope| {
+            let workers = participants.map(|participant| {
+                let runtime = &runtime;
+                scope.spawn(move || {
+                    runtime.run_participant(entry, args, &[], participant, stacks[0])
+                })
+            });
+            let drive = || {
+                let mut sealed = [epoch(&coordinators[0])?, epoch(&coordinators[1])?];
+                let mut served = Vec::new();
+                for (coordinator, sealed) in coordinators.iter().zip(&mut sealed) {
+                    let requests: Vec<_> = sealed.requests().collect();
+                    for (id, request) in requests {
+                        served.push(request);
+                        let reply = Reply::Return { rax: RAX, rdx: RDX };
+                        coordinator.respond(sealed, id, reply)?;
+                    }
+                }
+                for (coordinator, sealed) in coordinators.iter().zip(sealed) {
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                }
+                Ok::<_, Error>(served)
+            };
+            let served = drive();
+            if served.is_err() {
+                coordinators.iter().for_each(|c| c.cancel());
+            }
+            let results = workers.map(|w| w.join().map_err(|_| Error::Thread));
+            Ok::<_, Error>((served?, results))
+        })?;
+        let request = Request {
+            import: ids[0],
+            args,
+            rsp: rsp(stacks[0]),
+        };
+        ensure(served == [request; 2])?;
+        ensure(results == [Ok(Ok(RAX + RDX)), Ok(Ok(RAX + RDX))])?;
+        coordinators.iter().try_for_each(close)?;
         // The frame copy is one-way: a service that overwrites the copied
         // seventh argument does not change the guest's own stack slot.
         let coordinator = start()?;
@@ -1020,7 +1112,7 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
     println!(
-        "imports passed rounds={rounds} exact=2 loop={LOOP}x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 one-way=1 fixture-rdx=0"
+        "imports passed rounds={rounds} exact=2 loop={LOOP}x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 reuse={REUSE} spaces=2 one-way=1 fixture-rdx=0"
     );
     eprintln!("loop epochs: {loop_epochs}");
     Ok(())

@@ -1008,6 +1008,8 @@ pub(crate) trait Safepoint: Send {
     fn safepoint(&mut self) -> Result<(), Error>;
     fn call(&mut self, request: Request) -> Result<Reply, Error>;
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
+    /// The coordinator's process-unique id: one guest address space.
+    fn coordinator(&self) -> u64;
     fn exit(self: Box<Self>);
 }
 impl<P: MemoryPort> Safepoint for Participant<P> {
@@ -1022,6 +1024,9 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         Participant::write(self, address, bytes)
+    }
+    fn coordinator(&self) -> u64 {
+        self.inner.id
     }
     fn exit(self: Box<Self>) {
         Participant::exit(*self)

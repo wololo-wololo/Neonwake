@@ -214,8 +214,16 @@ pub(crate) const IMPORT_DEPTH: usize = 8;
 /// and the translation lowers RSP by `RED_ZONE`).
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) const IMPORT_SLOT: usize = RED_ZONE + 8;
-// The stub's offset and the guard below are proved only for depth 8.
-const _: () = assert!(IMPORT_DEPTH == 8 && IMPORT_SLOT == 136);
+/// Whether an import call is admitted at guest stack depth `depth`: the
+/// translation's only import guard.
+const fn import_admitted(depth: usize) -> bool {
+    depth == IMPORT_DEPTH
+}
+// The stub's offset and the guard are proved only for depth 8: changing
+// `IMPORT_DEPTH` or `IMPORT_SLOT`, or admitting any other depth through
+// `import_admitted`, fails to build.
+const _: () =
+    assert!(IMPORT_DEPTH == 8 && IMPORT_SLOT == 136 && import_admitted(8) && !import_admitted(0));
 /// `starts` packs `translated offset << 1 | (depth == 8)` into a `u16`, with
 /// `NOT_START` for bytes that do not begin an instruction.
 const NOT_START: u16 = u16::MAX;
@@ -435,7 +443,7 @@ fn translate(
                 continue;
             }
             // RIP-relative call through a loader-resolved, pinned import slot.
-            [0xff, 0x15, a, b, c, d, ..] if stack == IMPORT_DEPTH => {
+            [0xff, 0x15, a, b, c, d, ..] if import_admitted(stack) => {
                 let next = address.0.checked_add(at as u64 + 6).ok_or(Error::Range)?;
                 let slot = next
                     .checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as i64)
