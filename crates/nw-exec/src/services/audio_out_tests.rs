@@ -10,6 +10,8 @@ struct Device {
     granules: Vec<Vec<u8>>,
     played: u64,
     lost: bool,
+    /// Refuse `queue` only, while `played` still answers.
+    refuse_queue: bool,
     /// Report this instead of `played` (a broken device).
     bogus: Option<u64>,
     closed: bool,
@@ -50,7 +52,7 @@ impl Sink for Manual {
 impl Stream for ManualStream {
     fn queue(&mut self, granule: &[u8]) -> Result<(), DeviceError> {
         let mut d = self.0.lock().unwrap();
-        if d.lost {
+        if d.lost || d.refuse_queue {
             return Err(DeviceError::Lost);
         }
         // The port must never exceed the depth it opened with.
@@ -328,8 +330,13 @@ fn queue_failure_is_eio() {
     let mut r = rig(2);
     let f = stereo(256);
     let h = r.ports.open(f).unwrap();
-    r.device(0).lock().unwrap().lost = true;
+    r.device(0).lock().unwrap().refuse_queue = true;
     assert_eq!(r.out(h, Some(&granule(f, 1)), 0), Err(Errno::EIO));
+    // A failed queue fails the port even if the device later recovers.
+    r.device(0).lock().unwrap().refuse_queue = false;
+    assert_eq!(r.out(h, Some(&granule(f, 2)), 0), Err(Errno::EIO));
+    assert_eq!(r.out(h, None, 0), Err(Errno::EIO));
+    assert!(r.device(0).lock().unwrap().granules.is_empty());
 }
 
 #[test]
