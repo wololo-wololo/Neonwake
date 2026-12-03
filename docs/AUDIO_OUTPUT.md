@@ -82,7 +82,11 @@ completion event. It advances `played` only over buffers the device has
 marked done, in submission order, and then calls the wake hook. Dropping the
 stream resets the device (which returns every buffer), joins the thread, and
 unprepares the buffers before closing, so no buffer is freed while the
-device holds it.
+device holds it. The device refuses to close while it still holds a
+buffer; if the reset did not return them all (a failed device), the ring and
+the event are leaked rather than freed (checked by
+`dropping_with_queued_buffers_closes_the_device`, which also shows a normal
+reset returns every buffer).
 
 The host sink admits only mono and stereo, because the format itself fixes
 their speaker positions. 8-channel output is EOPNOTSUPP until its channel

@@ -46,6 +46,11 @@ pub const MAX_DEPTH: usize = 8;
 /// The largest granule in bytes.
 pub const MAX_GRANULE: usize = 64 * 1024;
 
+/// Streams whose device refused to close, so their buffers were leaked
+/// rather than freed. Tests check a normal teardown leaks nothing.
+#[cfg(test)]
+static LEAKED: AtomicU64 = AtomicU64::new(0);
+
 /// Align the header so its `dwFlags` field is 4-byte aligned for atomics:
 /// it is at byte 24 of the packed 48-byte record on x86-64.
 #[repr(C, align(8))]
@@ -287,7 +292,8 @@ impl WaveOut {
 impl Drop for WaveOut {
     fn drop(&mut self) {
         self.ring.stop.store(true, Ordering::Release);
-        // SAFETY: the device is open; reset returns every buffer to us.
+        // SAFETY: the device handle is open and ours. Reset asks the device
+        // to return every buffer; whether it did is checked by the close.
         unsafe { waveOutReset(self.device) };
         // SAFETY: the event is open; it wakes the completion thread.
         unsafe { SetEvent(self.event) };
@@ -295,19 +301,28 @@ impl Drop for WaveOut {
             let _ = thread.join();
         }
         for header in &self.ring.headers {
-            // SAFETY: every buffer has been returned by the reset and the
-            // completion thread has ended, so the device and no thread use
-            // the header. Unpreparing an unprepared header is refused
-            // harmlessly by the API.
+            // SAFETY: the completion thread has ended, so no thread of ours
+            // uses the header, and it is still pinned in the ring. The API
+            // refuses (WAVERR_STILLPLAYING) a header the device still holds
+            // and leaves it untouched; an unprepared header is a no-op.
             unsafe {
                 waveOutUnprepareHeader(self.device, header.0.get(), size_of::<WAVEHDR>() as u32)
             };
         }
-        // SAFETY: no buffer is outstanding; the handles are ours.
-        unsafe {
-            waveOutClose(self.device);
-            CloseHandle(self.event);
+        // SAFETY: the device handle is open and ours. The close fails, and
+        // leaves the device open, while any written buffer is unreturned.
+        if unsafe { waveOutClose(self.device) } != MMSYSERR_NOERROR {
+            // The reset did not return every buffer (for example a failed
+            // device), so the device may still write the ring or signal the
+            // event. Leak both rather than free memory it may use.
+            #[cfg(test)]
+            LEAKED.fetch_add(1, Ordering::Relaxed);
+            std::mem::forget(Arc::clone(&self.ring));
+            return;
         }
+        // SAFETY: the device is closed, so nothing signals the event any
+        // more, and the completion thread that waited on it has ended.
+        unsafe { CloseHandle(self.event) };
     }
 }
 
@@ -426,5 +441,24 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(out.played(), 35);
+        drop(out);
+        assert_eq!(LEAKED.load(Ordering::Relaxed), 0);
+    }
+
+    /// Dropping a stream while the device holds unplayed buffers returns
+    /// them through the reset, so the device closes and nothing leaks.
+    #[test]
+    #[ignore = "needs a host audio output device"]
+    fn dropping_with_queued_buffers_closes_the_device() {
+        let granule = 2048 * 4;
+        let silence = vec![0u8; granule];
+        for _ in 0..4 {
+            let mut out =
+                WaveOut::open(2, Encoding::S16, 48_000, granule, 2, Arc::new(|| {})).unwrap();
+            out.write(&silence).unwrap();
+            out.write(&silence).unwrap();
+            drop(out);
+        }
+        assert_eq!(LEAKED.load(Ordering::Relaxed), 0);
     }
 }
