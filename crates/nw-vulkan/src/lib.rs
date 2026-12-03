@@ -5,7 +5,6 @@
 mod check;
 mod gpu;
 pub mod guest;
-#[cfg(test)]
 mod host_import;
 mod messages;
 #[cfg(windows)]

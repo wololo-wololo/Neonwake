@@ -23,6 +23,8 @@ const IMPORT_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Call {
     Allocate,
+    /// Binding a buffer to successfully imported host memory.
+    BindHost,
     /// The flush in `upload`.
     Flush,
     /// The invalidate in `download`.
@@ -307,7 +309,16 @@ impl Gpu {
         optional: Features,
     ) -> Result<Self, Error> {
         let presentation = extensions.contains(&ash::ext::swapchain_maintenance1::NAME);
-        let host_import = extensions.contains(&ash::ext::external_memory_host::NAME);
+        let host_alignment = if extensions.contains(&ash::ext::external_memory_host::NAME) {
+            // SAFETY: physical belongs to context and supports Vulkan 1.3,
+            // as required above. The query checks the extension and buffer.
+            Some(
+                unsafe { crate::host_import::support(&context, physical) }
+                    .map_err(|_| Error::NoMemoryType)?,
+            )
+        } else {
+            None
+        };
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
         if presentation {
             // SAFETY: physical belongs to the live instance.
@@ -379,19 +390,6 @@ impl Gpu {
         // SAFETY: physical belongs to this live context.
         let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
         let atom_size = limits.non_coherent_atom_size;
-        let mut host_properties = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-        if host_import {
-            let mut query =
-                vk::PhysicalDeviceProperties2::default().push_next(&mut host_properties);
-            // SAFETY: physical belongs to this live Vulkan 1.3 context, and
-            // supports the extension whose property structure is chained, by
-            // the precondition on `extensions`.
-            unsafe {
-                context
-                    .instance
-                    .get_physical_device_properties2(physical, &mut query)
-            };
-        }
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
@@ -424,12 +422,12 @@ impl Gpu {
             closed: false,
             context: ManuallyDrop::new(context),
         };
-        if host_import {
+        if let Some(alignment) = host_alignment {
             let functions =
                 ash::ext::external_memory_host::Device::new(&gpu.context.instance, &gpu.device);
             gpu.host = Some((
                 functions.fp().get_memory_host_pointer_properties_ext,
-                host_properties.min_imported_host_pointer_alignment,
+                alignment,
             ));
         }
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
@@ -573,13 +571,15 @@ impl Gpu {
     }
 
     /// Imports `len` bytes of host memory at `address` as a transfer-source
-    /// buffer bound at offset 0 of its own allocation.
+    /// buffer bound at offset 0 of its own allocation. Returns the flags of
+    /// the allocated memory type. On failure it releases every new object
+    /// before returning, so no reference to the mapping remains.
     ///
     /// # Errors
     ///
     /// - `NoMemoryType`: the extension is not enabled; `address` or `len` is
     ///   not a nonzero multiple of `minImportedHostPointerAlignment`; the
-    ///   buffer needs more than `len` bytes; or no memory type that the driver
+    ///   buffer needs more than `len` bytes or a dedicated allocation; or no memory type that the driver
     ///   reports for the address is both allowed by the buffer and
     ///   `HOST_VISIBLE | HOST_COHERENT`. Coherence is needed because the host
     ///   writes through another mapping and never flushes this one.
@@ -589,9 +589,8 @@ impl Gpu {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that host-allocation handles are importable for
-    /// a transfer-source buffer on this device, and that `address` is a
-    /// mapping of ordinary host memory readable for `len` bytes. It must stay
+    /// The caller must ensure that `address` is a mapping of ordinary host
+    /// memory readable for `len` bytes. It must stay
     /// mapped, and unwritten, until this buffer's memory is freed: when its
     /// batch is retired after completion, or when `self` is destroyed. If
     /// completion is unknown, `self` leaks the memory, so the mapping must be
@@ -604,7 +603,7 @@ impl Gpu {
         &mut self,
         address: std::ptr::NonNull<u8>,
         len: usize,
-    ) -> Result<Buffer, Error> {
+    ) -> Result<(Buffer, vk::MemoryPropertyFlags), Error> {
         let (properties, alignment) = self.host.ok_or(Error::NoMemoryType)?;
         if len == 0
             || !(address.as_ptr().addr() as u64).is_multiple_of(alignment)
@@ -639,89 +638,76 @@ impl Gpu {
             .push_next(&mut external);
         // SAFETY: as in `buffer`; the chained structure names the handle type
         // its memory is imported with, as binding it requires, and the
-        // precondition makes that type importable for this usage.
+        // support check in `new` makes that type importable for this usage.
         let handle = unsafe { self.device.create_buffer(&info, None) }?;
+        let checkpoint = self.checkpoint();
         // SAFETY: `own` needs a new, unowned child, which `handle` is.
         unsafe { self.own(Object::Buffer(handle)) };
-        // SAFETY: a live buffer of this device, just created.
-        let needs = unsafe { self.device.get_buffer_memory_requirements(handle) };
-        if needs.size > len as u64 {
-            return Err(Error::NoMemoryType);
-        }
-        let index = memory_type(
-            &self.memory,
-            needs.memory_type_bits & host.memory_type_bits,
-            IMPORT_MEMORY,
-        )
-        .ok_or(Error::NoMemoryType)?;
-        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-            .handle_type(kind)
-            .host_pointer(address.as_ptr().cast());
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(len as u64)
-            .memory_type_index(index)
-            .push_next(&mut import);
-        injected(Call::Allocate)?;
-        // SAFETY: `vkAllocateMemory` with an imported host pointer needs an
-        // aligned pointer and size (checked above), a memory type the driver
-        // reported for this pointer and the buffer allows (checked above),
-        // and a pointer that stays valid for the memory's lifetime (the
-        // caller's obligation).
-        let memory = unsafe { self.device.allocate_memory(&info, None) }?;
-        let device_local = self.memory.memory_types[index as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        // SAFETY: new uniquely owned allocation with its exact size/type metadata.
-        unsafe {
-            self.own(Object::Memory {
-                handle: memory,
-                bytes: len as u64,
-                device_local,
-            })
-        };
-        // SAFETY: `vkBindBufferMemory` needs an unbound buffer and memory of
-        // an allowed type with enough space at an aligned offset: the type is
-        // allowed, `needs.size <= len`, and 0 is aligned.
-        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }?;
-        self.usage.imported_bytes = self.usage.imported_bytes.saturating_add(len as u64);
-        Ok(Buffer {
-            handle,
-            memory,
-            size: len,
-            allocation_size: len as u64,
-        })
-    }
-
-    /// The property flags of the memory type an import at `address` would
-    /// use, for reports. `None` without the extension or a usable type.
-    /// Unlike `import`, this ignores the buffer's own memory-type bits.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::import`], for `address`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the #111 host-import measurement imports")
-    )]
-    pub unsafe fn host_memory_flags(
-        &self,
-        address: std::ptr::NonNull<u8>,
-    ) -> Option<vk::MemoryPropertyFlags> {
-        let (properties, _) = self.host?;
-        let mut host = vk::MemoryHostPointerPropertiesEXT::default();
-        // SAFETY: as in `import`.
-        unsafe {
-            properties(
-                self.device.handle(),
-                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
-                address.as_ptr().cast(),
-                &mut host,
+        let result = (|| {
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            let query = vk::BufferMemoryRequirementsInfo2::default().buffer(handle);
+            // SAFETY: a live buffer of this device, just created, and a
+            // correctly typed, exclusively borrowed output chain.
+            unsafe {
+                self.device
+                    .get_buffer_memory_requirements2(&query, &mut requirements)
+            };
+            let needs = requirements.memory_requirements;
+            if needs.size > len as u64 || dedicated.requires_dedicated_allocation == vk::TRUE {
+                return Err(Error::NoMemoryType);
+            }
+            let index = memory_type(
+                &self.memory,
+                needs.memory_type_bits & host.memory_type_bits,
+                IMPORT_MEMORY,
             )
+            .ok_or(Error::NoMemoryType)?;
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(kind)
+                .host_pointer(address.as_ptr().cast());
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(len as u64)
+                .memory_type_index(index)
+                .push_next(&mut import);
+            injected(Call::Allocate)?;
+            // SAFETY: the pointer and size meet import alignment, the type
+            // is allowed for both buffer and pointer, and the caller keeps
+            // the mapping valid for the lifetime of the imported allocation.
+            let memory = unsafe { self.device.allocate_memory(&info, None) }?;
+            let flags = self.memory.memory_types[index as usize].property_flags;
+            // SAFETY: new uniquely owned allocation with exact size and type.
+            unsafe {
+                self.own(Object::Memory {
+                    handle: memory,
+                    bytes: len as u64,
+                    device_local: flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                })
+            };
+            injected(Call::BindHost)?;
+            // SAFETY: an unbound buffer and memory of an allowed type with
+            // enough space at offset zero, using its advertised handle type.
+            unsafe { self.device.bind_buffer_memory(handle, memory, 0) }?;
+            self.usage.imported_bytes = self.usage.imported_bytes.saturating_add(len as u64);
+            Ok((
+                Buffer {
+                    handle,
+                    memory,
+                    size: len,
+                    allocation_size: len as u64,
+                },
+                flags,
+            ))
+        })();
+        if result.is_err() {
+            while self.objects.len() > checkpoint {
+                let object = self.objects.pop().expect("new import object");
+                // SAFETY: only the new buffer and its allocation, which
+                // were never used in a command, were added after checkpoint.
+                unsafe { self.destroy_object(object) };
+            }
         }
-        .result()
-        .ok()?;
-        let index = memory_type(&self.memory, host.memory_type_bits, IMPORT_MEMORY)?;
-        Some(self.memory.memory_types[index as usize].property_flags)
+        result
     }
 
     /// Returns a new primary command buffer that is recording for one use.

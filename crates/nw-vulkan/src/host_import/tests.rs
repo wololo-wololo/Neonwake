@@ -2,9 +2,10 @@
 //! Authored byte patterns only.
 
 use super::*;
-use crate::gpu::{Features, Gpu, Object};
+use crate::gpu::{Buffer, Call, FAULT, Fault, Features, Gpu, Object};
 use crate::schedule_driver::{copy, end};
-use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use nw_memory::{ByteRange, GuestVa, HostImport, Memory, Protection};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use vk::{
     AccessFlags2 as Flags, BufferUsageFlags as Usage, MemoryPropertyFlags as Properties,
@@ -42,7 +43,8 @@ struct Sample {
     resident: f64,
     reads: [f64; READS],
     cpu_bytes: u64,
-    bus_bytes: u64,
+    host_source_bytes: u64,
+    import_flags: Option<Properties>,
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -78,6 +80,23 @@ impl<T> Drop for Retained<T> {
     fn drop(&mut self) {
         if let Some(value) = self.0.take() {
             std::mem::forget(value);
+        }
+    }
+}
+
+/// Imports a window with its read reservation already retained. On an error
+/// the primitive has destroyed all partial Vulkan objects before returning.
+fn import_window(gpu: &mut Gpu, window: HostImport) -> (Retained<HostImport>, Buffer, Properties) {
+    let window = Retained(Some(window));
+    let live = window.0.as_ref().unwrap();
+    // SAFETY: this retained mapping is a host-allocation window that stays
+    // valid and unwritten until its batch retires,
+    // and is leaked if anything panics with dependent objects still live.
+    match unsafe { gpu.import(live.address(), live.len()) } {
+        Ok((buffer, flags)) => (window, buffer, flags),
+        Err(error) => {
+            window.release();
+            panic!("host import failed: {error:?}");
         }
     }
 }
@@ -151,8 +170,8 @@ fn iteration(
     alignment: usize,
     (queries, mask): (vk::QueryPool, u64),
     id: u64,
-    cached: Option<(crate::gpu::Buffer, usize)>,
-    persistent: crate::gpu::Buffer,
+    cached: Option<(Buffer, usize, Properties)>,
+    persistent: Option<Buffer>,
 ) -> Sample {
     let len = range.len() as usize;
     let checkpoint = gpu.checkpoint();
@@ -160,6 +179,7 @@ fn iteration(
     let lease = memory.try_lease_read(mapping).unwrap();
     let (_, version) = lease.backing_version().unwrap();
     let mut import = Retained(None);
+    let mut import_flags = None;
     // The buffer reads come from, the offset in it, and how it gets there.
     let (source, offset, staging) = match path {
         Path::Upload => {
@@ -184,6 +204,7 @@ fn iteration(
             (local, 0, Some((staging, 0)))
         }
         Path::PersistentStaging => {
+            let persistent = persistent.unwrap();
             let mut bytes = vec![0; len];
             lease.read(range.start(), &mut bytes).unwrap();
             // SAFETY: the persistent staging buffer is host-visible, unmapped,
@@ -201,7 +222,8 @@ fn iteration(
             (local, 0, Some((persistent, 0)))
         }
         Path::CachedImportCopy => {
-            let (imported, offset) = cached.unwrap();
+            let (imported, offset, flags) = cached.unwrap();
+            import_flags = Some(flags);
             // SAFETY: nonzero size, mandatory usages.
             let local = unsafe {
                 gpu.buffer(
@@ -215,14 +237,10 @@ fn iteration(
         }
         Path::ImportCopy | Path::ImportDirect => {
             let window = lease.host_import(range, alignment, version).unwrap();
-            // SAFETY: `support` found host allocations importable for a
-            // transfer-source buffer. The window maps canonical storage,
-            // stays mapped and unwritten (its own read reservation) until it
-            // is released below, after this batch has completed and been
-            // retired, and is leaked instead if anything panics first.
-            let imported = unsafe { gpu.import(window.address(), window.len()) }.unwrap();
             let offset = window.offset();
-            import = Retained(Some(window));
+            let (window, imported, flags) = import_window(gpu, window);
+            import = window;
+            import_flags = Some(flags);
             if path == Path::ImportDirect {
                 (imported, offset, None)
             } else {
@@ -356,11 +374,12 @@ fn iteration(
         } else {
             0
         },
-        bus_bytes: if path == Path::ImportDirect {
+        host_source_bytes: if path == Path::ImportDirect {
             READS as u64 * bytes
         } else {
             bytes
         },
+        import_flags,
     }
 }
 
@@ -382,6 +401,7 @@ fn measure_upload_against_host_import() {
             Skip::NoDevice(crate::Error::UnsupportedDevice)
         );
     }
+    let mut measured = 0;
     for index in 0..count {
         let validated = measure(true, index);
         let unvalidated = measure(false, index);
@@ -390,7 +410,70 @@ fn measure_upload_against_host_import() {
             validated || !unvalidated,
             "device {index}: validation unavailable"
         );
+        measured += usize::from(validated && unvalidated);
     }
+    assert!(
+        measured > 0,
+        "no device measured a host import with validation"
+    );
+}
+
+#[test]
+fn dedicated_only_buffers_are_ineligible_for_host_import() {
+    let imported = vk::ExternalMemoryFeatureFlags::IMPORTABLE;
+    assert!(importable(imported));
+    assert!(!importable(
+        imported | vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY
+    ));
+    assert!(!importable(vk::ExternalMemoryFeatureFlags::EXPORTABLE));
+}
+
+#[test]
+#[ignore = "requires Vulkan, validation and VK_EXT_external_memory_host"]
+fn failed_import_rolls_back_buffer_and_memory_before_releasing_its_window() {
+    let (mut gpu, alignment, _, _) = open(true, 0).unwrap_or_else(|skip| panic!("{skip}"));
+    let messages = gpu.context().messages();
+    let memory = Memory::new(1 << 20);
+    let backing = memory.allocate(MAX_ALIGNMENT as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x1000_0000), MAX_ALIGNMENT).unwrap();
+    let mapping = memory
+        .map(range, backing, 0, Protection::ReadWrite)
+        .unwrap();
+    let lease = memory.try_lease_read(mapping).unwrap();
+    let (_, version) = lease.backing_version().unwrap();
+    let window = Retained(Some(
+        lease
+            .host_import(range, alignment as usize, version)
+            .unwrap(),
+    ));
+    drop(lease);
+    let live = window.0.as_ref().unwrap();
+    let checkpoint = gpu.checkpoint();
+    let before = gpu.allocation_usage();
+    for call in [Call::Allocate, Call::BindHost] {
+        let fault = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        FAULT.set(Some(Fault::Call(call, fault)));
+        // SAFETY: this live read-only window has its own reservation. It
+        // outlives the GPU allocation and is leaked on a failing assertion.
+        let result = unsafe { gpu.import(live.address(), live.len()) };
+        assert!(matches!(result, Err(error) if error == fault.into()));
+        assert_eq!(FAULT.take(), None, "{call:?} was not reached");
+        assert_eq!(gpu.checkpoint(), checkpoint);
+        let after = gpu.allocation_usage();
+        assert_eq!(after.allocations, before.allocations);
+        assert_eq!(after.allocated_bytes, before.allocated_bytes);
+        assert_eq!(after.imported_bytes, before.imported_bytes);
+    }
+
+    // SAFETY: as above. The earlier failed calls freed their partial objects
+    // and a successful allocation is kept until `finish` below.
+    let (_, flags) = unsafe { gpu.import(live.address(), live.len()) }.unwrap();
+    assert!(flags.contains(Properties::HOST_VISIBLE | Properties::HOST_COHERENT));
+    assert_eq!(gpu.allocation_usage().imported_bytes, live.len() as u64);
+    gpu.finish().unwrap();
+    window.release();
+    assert!(memory.try_lease(mapping).is_ok());
+    assert!(messages.is_empty());
 }
 
 /// Whether the device was measured; a skip prints its reason.
@@ -413,7 +496,7 @@ fn measure(validate: bool, index: usize) -> bool {
     let memory = Memory::new(64 << 20);
     println!("alignment={alignment} timestamp_period_ns={period}");
     println!(
-        "class,bytes,path,prepare_us,teardown_us,resident_us,first_read_us,later_read_us,cpu_copy_bytes,bus_bytes"
+        "class,bytes,path,prepare_us,teardown_us,resident_us,first_read_us,later_read_us,cpu_copy_bytes,host_source_bytes,import_memory_flags"
     );
     let classes = [
         ("constant", 256usize),
@@ -435,42 +518,42 @@ fn measure(validate: bool, index: usize) -> bool {
         let bytes: Vec<u8> = (0..size).map(pattern).collect();
         memory.write_exact(GuestVa(base), &bytes).unwrap();
         let range = ByteRange::new(GuestVa(base + 256), len as u64).unwrap();
-        let window = memory.try_lease_read(mapping).unwrap();
-        let (_, version) = window.backing_version().unwrap();
-        let window = window
-            .host_import(range, alignment as usize, version)
-            .unwrap();
-        // SAFETY: the window is live and aligned, as `import` needs.
-        let flags = unsafe { gpu.host_memory_flags(window.address()) };
-        drop(window);
-        // The cached import: its own batch, retired before its window drops.
-        let cache_id = (n as u64 + 1) << 32;
-        let mut id = cache_id;
-        let checkpoint = gpu.checkpoint();
-        let lease = memory.try_lease_read(mapping).unwrap();
-        let (_, version) = lease.backing_version().unwrap();
-        let window = Retained(Some(
-            lease
-                .host_import(range, alignment as usize, version)
-                .unwrap(),
-        ));
-        drop(lease);
-        let live = window.0.as_ref().unwrap();
-        // SAFETY: as in `iteration`; the window outlives the retirement below,
-        // and is leaked if anything panics first.
-        let imported = unsafe { gpu.import(live.address(), live.len()) }.unwrap();
-        // SAFETY: nonzero size, mandatory usage.
-        let persistent =
-            unsafe { gpu.buffer(len, Usage::TRANSFER_SRC, Properties::HOST_VISIBLE) }.unwrap();
-        gpu.seal(checkpoint, cache_id).unwrap();
-        let cached = Some((imported, live.offset()));
+        let mut id = (n as u64 + 1) << 32;
         for path in [
-            Path::CachedImportCopy,
             Path::Upload,
             Path::ImportCopy,
             Path::ImportDirect,
+            Path::CachedImportCopy,
             Path::PersistentStaging,
         ] {
+            // Only the path using a persistent resource holds it. In
+            // particular, never import a backing already imported by the cache.
+            let resource_id = id;
+            let checkpoint = gpu.checkpoint();
+            let (cached, window) = if path == Path::CachedImportCopy {
+                let lease = memory.try_lease_read(mapping).unwrap();
+                let (_, version) = lease.backing_version().unwrap();
+                let window = lease
+                    .host_import(range, alignment as usize, version)
+                    .unwrap();
+                let offset = window.offset();
+                let (window, buffer, flags) = import_window(&mut gpu, window);
+                (Some((buffer, offset, flags)), Some(window))
+            } else {
+                (None, None)
+            };
+            let persistent = if path == Path::PersistentStaging {
+                // SAFETY: nonzero size, mandatory usage.
+                Some(
+                    unsafe { gpu.buffer(len, Usage::TRANSFER_SRC, Properties::HOST_VISIBLE) }
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            if cached.is_some() || persistent.is_some() {
+                gpu.seal(checkpoint, resource_id).unwrap();
+            }
             let samples: Vec<_> = (0..ITERATIONS)
                 .map(|_| {
                     id += 1;
@@ -490,22 +573,33 @@ fn measure(validate: bool, index: usize) -> bool {
                 .skip(WARMUP)
                 .collect();
             let us = |f: &dyn Fn(&Sample) -> f64| median(samples.iter().map(f).collect()) / 1e3;
+            let flags = samples
+                .iter()
+                .filter_map(|s| s.import_flags.map(|f| f.as_raw()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|f| format!("{f:#x}"))
+                .collect::<Vec<_>>()
+                .join("|");
             println!(
-                "{class},{len},{path:?},{:.1},{:.1},{:.1},{:.1},{:.1},{},{}",
+                "{class},{len},{path:?},{:.1},{:.1},{:.1},{:.1},{:.1},{},{},{}",
                 us(&|s| s.prepare.as_nanos() as f64),
                 us(&|s| s.teardown.as_nanos() as f64),
                 us(&|s| s.resident * period),
                 us(&|s| s.reads[0] * period),
                 us(&|s| s.reads[1..].iter().sum::<f64>() / (READS - 1) as f64 * period),
                 samples[0].cpu_bytes,
-                samples[0].bus_bytes,
+                samples[0].host_source_bytes,
+                flags,
             );
+            // SAFETY: every submission using this resource has completed.
+            unsafe { gpu.retire(resource_id) };
+            if let Some(window) = window {
+                window.release();
+            }
         }
-        // SAFETY: every submission using the cached import has completed.
-        unsafe { gpu.retire(cache_id) };
-        window.release();
-        println!("memory_type_flags={:#x}", flags.map_or(0, |f| f.as_raw()));
     }
+    gpu.finish().unwrap();
     assert_eq!(messages.take(), Vec::<String>::new());
     true
 }

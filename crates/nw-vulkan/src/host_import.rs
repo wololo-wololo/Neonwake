@@ -16,7 +16,8 @@ pub(crate) const IMPORT_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::TRAN
 pub enum Unsupported {
     /// The device lacks `VK_EXT_external_memory_host`.
     Extension,
-    /// Host-allocation handles are not importable for a transfer-source buffer.
+    /// Host-allocation handles cannot back a transfer source without a
+    /// dedicated allocation, which host imports prohibit.
     Buffer,
     /// `minImportedHostPointerAlignment` is not a power of two, or exceeds the
     /// 64 KiB that canonical backings' OS windows can be aligned to.
@@ -26,6 +27,11 @@ pub enum Unsupported {
 /// Largest import alignment a canonical backing window can meet: the Windows
 /// allocation granularity, and at least the Linux page size.
 pub(crate) const MAX_ALIGNMENT: u64 = 64 * 1024;
+
+fn importable(features: vk::ExternalMemoryFeatureFlags) -> bool {
+    features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+}
 
 /// `minImportedHostPointerAlignment` if the device can import host-allocation
 /// memory as a transfer-source buffer.
@@ -62,11 +68,7 @@ pub(crate) unsafe fn support(
             .instance
             .get_physical_device_external_buffer_properties(physical, &info, &mut external)
     };
-    if !external
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-    {
+    if !importable(external.external_memory_properties.external_memory_features) {
         return Err(Unsupported::Buffer);
     }
     let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
