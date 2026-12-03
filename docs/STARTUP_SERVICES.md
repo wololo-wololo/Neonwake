@@ -125,7 +125,8 @@ overflow and never saturates, and an infinite guest timeout must reach the
 kernel wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time
 to a monotonic deadline once. Before a wall origin is set it is `NotStarted`,
 never an implied zero offset. A wall time that has already passed becomes the
-current instant. Readings take `&self`. Only the bootstrap mutates the start
+current instant. `rdtscp()` returns the `Tsc` reading and `TSC_AUX` (0) for a
+translated `RDTSCP`. Readings take `&self`. Only the bootstrap mutates the start
 mark and the wall offset. All clock operations are O(1).
 
 ## Evidence
@@ -196,24 +197,58 @@ They are caught now. CI and contributor review are still required.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
   other crates' tests. It is a dev-dependency feature only.
 
-## Decisions needing wololo's agreement
+## Decisions made, and why
 
-- **[WOLOLO/#65]** Weak imports with no provider are blocked and never bound to
-  null. ELF would resolve them to zero, but #62 leaves weak policy unverified. A
-  provider author can register a `DiagnosticTrap` to allow one explicitly. This
-  is not equivalent to ELF null resolution. A trap binding gives the weak symbol
-  a non-null address, so guest code that guards a call with `if (&sym)` takes
-  the call path and stops at the trap, where an ELF null would skip it. Choosing
-  between a trap and a null binding is part of #65's weak policy.
-- **[WOLOLO/#65]** Versions match exactly. A compatibility range needs #65's
-  version policy first.
-- **[WOLOLO/#65]** Unreferenced undefined symbols are still required (see Limits).
-- **[WOLOLO]** Absolute wall-clock waits are converted to a monotonic deadline
-  once, at wait start, and later `set_wall` calls do not move them. POSIX
-  realtime waits would follow the change. The alternative is to reject absolute
-  wall waits in v1.
-- **[WOLOLO/#63]** The virtual TSC assumes #63 translates `RDTSC`/`RDTSCP` into a
-  `Tsc` read. Native pass-through needs an invariant host TSC reported as
-  `tsc_hz`. The `TSC_AUX` value is still open.
-- **[WOLOLO/#65]** Undefined `STT_NOTYPE` imports are treated as functions for
-  provider binding. Object, TLS and other kinds still block.
+- **Weak imports with no provider are blocked, never bound to null.** Decision:
+  block, with an explicit `DiagnosticTrap` as the only opt-in — because #62
+  leaves weak policy unverified and a silent null binding would change guest
+  control flow without evidence. A trap is not ELF null resolution: it gives
+  the symbol a non-null address, so guest code that guards a call with
+  `if (&sym)` takes the call path and stops at the trap, where an ELF null would
+  skip it. That stop is visible, which is the fail-closed outcome. #65's weak
+  policy may add null binding later as a per-import choice backed by evidence.
+  Implemented: `classify` in `services/preflight.rs` binds a trap only for a
+  weak import; tests `weak_imports_may_bind_a_trap_but_never_an_invented_null`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+- **Versions match exactly.** Decision: exact match — because no
+  version-compatibility data exists, and a range would accept an unverified ABI.
+  A range needs #65's version policy and evidence first. Implemented: the
+  registry key includes both versions; test
+  `versions_match_exactly_in_both_namespaces`.
+- **Unreferenced undefined symbols are still required** (see Limits). Decision:
+  required — because relocation counts do not show runtime lookup, so
+  `relocation_uses == 0` does not prove a symbol is unused. Implemented:
+  `preflight` never reads `relocation_uses`; test
+  `real_report_blocks_missing_required_and_non_function_imports` asserts zero
+  uses for both blocked imports.
+- **Absolute wall-clock waits are converted to a monotonic deadline once, at
+  wait start; later `set_wall` calls do not move them.** Decision: convert once,
+  rather than follow wall changes (POSIX) or reject absolute waits — because it
+  keeps every deadline in the one monotonic domain the kernel waits on, needs no
+  rescan of waiters on `set_wall`, and only the bootstrap sets the wall offset,
+  so no startup wait can observe the difference. Rejecting would block guests
+  that use absolute timed waits for no gain. Implemented:
+  `GuestClock::wall_deadline`; test
+  `wall_changes_never_move_monotonic_time_or_deadlines`.
+- **The virtual TSC is read through #63's translator.** Decision: #63 translates
+  `RDTSC`/`RDTSCP` into a `Tsc` read; native pass-through is not used — because
+  the guest must see exactly `tsc_hz` ticks per monotonic second, which the host
+  TSC does not guarantee. `RDTSCP` returns `TSC_AUX` = 0 in ECX — because the
+  coordinator models no guest CPU placement, 0 is a valid CPU number, and the
+  host value would expose host CPU layout and vary between runs. Implemented:
+  `clock::TSC_AUX` and `GuestClock::rdtscp` in `nw-kernel`; test
+  `tsc_and_reported_frequency_agree_by_construction`. The translator's
+  `RDTSC`/`RDTSCP` lowering calls these; it lands with the #63 native import
+  path.
+- **Undefined `STT_NOTYPE` imports are treated as functions for provider
+  binding.** Decision: function — because assemblers and linkers commonly emit
+  undefined references as `STT_NOTYPE`, and a provider binding is a function
+  entry. Object, TLS and other kinds still block, since they need data
+  placement. Implemented: `STT_NOTYPE`/`STT_FUNC` check in `classify`; tests
+  `guest_supplied_definitions_and_linkage_failures_are_not_service_bindings`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+
+The new code of this revision was mutation-checked and restored exactly:
+`TSC_AUX` 1, `rdtscp` reading monotonic nanoseconds instead of ticks, and
+preflight skipping unreferenced imports each failed a test. The earlier
+decisions are covered by the mutation list in Evidence.
