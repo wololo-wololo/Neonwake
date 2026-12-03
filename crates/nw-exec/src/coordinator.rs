@@ -268,7 +268,7 @@ struct State<P> {
     /// most one per slot queue (its participant is not `Sync`).
     sleeping: [Option<Thread>; MAX_PARTICIPANTS],
     /// Normally the one driver thread; `Coordinator` is `Sync`, so any
-    /// number. Keeps its capacity, so waits do not allocate after the first.
+    /// number. Starts with room for one, so a single driver never allocates.
     sleeping_driver: Vec<Thread>,
 }
 impl<P> State<P> {
@@ -577,7 +577,7 @@ impl<P: MemoryPort> Coordinator<P> {
                     cancelled: false,
                     notified: false,
                     sleeping: std::array::from_fn(|_| None),
-                    sleeping_driver: Vec::new(),
+                    sleeping_driver: Vec::with_capacity(1),
                 }),
                 driver: Generation::new(),
                 slots: std::array::from_fn(|_| Generation::new()),
@@ -2163,6 +2163,49 @@ mod tests {
         drop(tokens);
     }
 
+    /// `Coordinator` is `Sync`: two host threads asleep in
+    /// `wait_for_request` both wake when one participant parks.
+    #[test]
+    fn every_sleeping_driver_thread_wakes() {
+        let coordinator = std::sync::Arc::new(
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+        );
+        let mut participant = coordinator.enter().unwrap();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let coordinator = coordinator.clone();
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let wakeup = coordinator.wait_for_request(LONG);
+                    (wakeup, started.elapsed())
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + LONG;
+        while coordinator.inner.lock().sleeping_driver.len() < 2 {
+            assert!(Instant::now() < deadline, "the waiters never slept");
+            std::thread::yield_now();
+        }
+        let caller = std::thread::spawn(move || {
+            let result = participant.call(call(0));
+            participant.exit();
+            result
+        });
+        for waiter in waiters {
+            let (wakeup, took) = waiter.join().unwrap();
+            assert_eq!(wakeup, Ok(Wakeup::Request));
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
+        let mut sealed = sealed_now(&coordinator);
+        let (id, _) = sealed.requests().next().unwrap();
+        let reply = Reply::Return { rax: 1, rdx: 0 };
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        assert_eq!(caller.join().unwrap(), Ok(reply));
+        let sealed = sealed_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    }
+
     /// A notification that lands before the driver waits, while it spins or
     /// while it is parked is never lost.
     #[test]
@@ -2185,8 +2228,13 @@ mod tests {
         });
         for round in 0..ROUNDS {
             barrier.wait();
+            let started = Instant::now();
             let wakeup = coordinator.wait_for_request(Duration::from_secs(5));
             assert_eq!(wakeup, Ok(Wakeup::Notified), "round {round}");
+            // A lost wake still returns `Notified` at the deadline, because
+            // the flag is read first: only the time shows it.
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
         }
         sender.join().unwrap();
     }

@@ -7,6 +7,7 @@ use nw_exec::coordinator::{
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1281,17 +1282,31 @@ fn sixty_four_participants_under_random_traffic_lose_no_wakeup() {
             });
         }
         drop(done);
+        // Another host thread notifies every few microseconds, so a driver
+        // wait always has a wake coming: one that outlasts a second was lost.
+        let stop = Arc::new(AtomicBool::new(false));
+        let pinger = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut rng = Rng::new(round, 254);
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..rng.below(20_000) {
+                        std::hint::spin_loop();
+                    }
+                    notifier.notify();
+                }
+            })
+        };
         let mut rng = Rng::new(round, 255);
         let mut tokens: Vec<(WaitToken, Request, u64)> = Vec::new();
         let last = EPOCHS / 2 + rng.below(EPOCHS / 2);
         let ending = rng.below(4);
         for epoch in 0..=last {
-            if rng.below(4) == 0 {
-                notifier.notify();
-            }
             if rng.below(2) == 0 {
-                let wait = Duration::from_micros(rng.below(200));
-                coordinator.wait_for_request(wait).unwrap();
+                let started = Instant::now();
+                coordinator.wait_for_request(LONG).unwrap();
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
             }
             if epoch == last && ending == 0 {
                 coordinator.cancel(); // in the CPU phase, participants running
@@ -1340,6 +1355,8 @@ fn sixty_four_participants_under_random_traffic_lose_no_wakeup() {
                 "round {round}: {result:?}"
             );
         }
+        stop.store(true, Ordering::Relaxed);
+        pinger.join().unwrap();
         drop(tokens);
     }
 }
