@@ -757,6 +757,9 @@ mod posix_clock;
 #[path = "machine_services/report.rs"]
 mod execution_report;
 
+#[path = "machine_services/startup_integration.rs"]
+mod startup_integration;
+
 #[path = "machine_services/static_tls.rs"]
 mod static_tls;
 
