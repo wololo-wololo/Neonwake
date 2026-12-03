@@ -69,6 +69,12 @@ struct Record {
     /// which runs no key destructors (FreeBSD `exit`); only its
     /// `ThreadExit` runs them.
     main: bool,
+    /// The teardown hook this exit still has to call: taken from
+    /// [`Threads::hook`] when the exit begins, cleared when it is called.
+    hook_due: Option<GuestVa>,
+    /// This thread's end must go through its exit protocol, because a hook
+    /// was registered while it lived: an end that skipped it is refused.
+    armed: bool,
 }
 
 pub(super) struct Threads {
@@ -78,6 +84,8 @@ pub(super) struct Threads {
     records: BTreeMap<Handle, Record>,
     pub(super) keys: Keys,
     pub(super) pending: Vec<Pending>,
+    /// The process-wide thread teardown hook (`ThreadExitHookSet`).
+    pub(super) hook: Option<GuestVa>,
 }
 
 /// A wait-table error that a thread operation cannot cause: a driver bug.
@@ -92,6 +100,7 @@ impl Threads {
             records: BTreeMap::new(),
             keys: Keys::new(),
             pending: Vec::new(),
+            hook: None,
         }
     }
 
@@ -140,6 +149,8 @@ impl Threads {
                 tls: None,
                 exit: None,
                 main: false,
+                hook_due: None,
+                armed: self.hook.is_some(),
             },
         );
     }
@@ -218,16 +229,38 @@ impl Threads {
     pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         Ok(self.record(participant)?.main)
     }
+    /// Whether the calling participant is the main thread while a
+    /// teardown hook is registered. O(log T).
+    pub(super) fn hooked_main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        Ok(self.hook.is_some() && self.main(participant)?)
+    }
+    /// Arms every bound thread whose exit has not begun: `call_at_exit`
+    /// answers whether its slot could still be given an exit call.
+    /// O(P log T) for P participant slots.
+    pub(super) fn arm(
+        &mut self,
+        mut call_at_exit: impl FnMut(ParticipantId) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        for thread in self.by_slot.iter().flatten() {
+            let record = self.records.get_mut(thread).ok_or(Error::Host)?;
+            if record.exit.is_none() && !record.armed {
+                record.armed = call_at_exit(record.slot)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn begin_exit(
         &mut self,
         participant: ParticipantId,
         value: u64,
     ) -> Result<Reply, Error> {
+        let hook = self.hook;
         let record = self.record(participant)?;
         if record.exit.is_some() {
             return Err(Error::ExitInDestructor);
         }
         record.exit = Some((value, Cleanup::default()));
+        record.hook_due = hook;
         self.unwind(participant)
     }
     /// The next step of the calling thread's exit, after its previous
@@ -240,6 +273,14 @@ impl Threads {
         let thread = self.caller(participant)?;
         let record = self.records.get_mut(&thread).ok_or(Error::Host)?;
         let (value, cleanup) = record.exit.as_mut().ok_or(Error::Host)?;
+        // The hook (C++ thread-local cleanup) precedes key destructors, as
+        // libthr runs `__cxa_thread_call_dtors` before its key cleanup.
+        if let Some(hook) = record.hook_due.take() {
+            return Ok(Reply::Callback {
+                entry: hook,
+                args: [0; 6],
+            });
+        }
         Ok(match self.keys.next(&mut record.values, cleanup) {
             Some((destructor, key_value)) => Reply::Callback {
                 entry: GuestVa(destructor),
@@ -328,6 +369,12 @@ impl Threads {
         value: u64,
     ) -> Result<usize, Error> {
         let record = self.records.get(&thread).ok_or(Error::Host)?;
+        // With a hook registered, an end that skipped the exit protocol (the
+        // main thread's process exit, or an unarmed authored thread) is an
+        // unproven teardown path: refused before anything changes.
+        if record.armed && record.exit.is_none() {
+            return Err(Error::UnsupportedProfile);
+        }
         // The main thread's end without `ThreadExit` is process exit:
         // its values are dropped with no destructor call.
         let due = self.keys.due(&record.values).filter(|_| !record.main);

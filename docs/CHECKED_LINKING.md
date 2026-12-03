@@ -62,7 +62,8 @@ TLS IDs are minted by that exact plan, not derived from supplied-module ordinals
 
 The concrete service catalog requires implemented status, a matching handler and
 exact signature. Complete abstract families must use one module/library/version
-scope: files; events; mutexes; and the combined threads/keys/errno family. Mixed
+scope: files; events; mutexes; the combined threads/keys/errno family; and the
+separate thread teardown hook ([THREAD_EXIT_HOOK.md](THREAD_EXIT_HOOK.md)). Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a
