@@ -10,8 +10,8 @@ What it proves: coordinator behavior (roster, safepoints, quiescence, import
 phase transfers, capability ordering and terminal failures) over a model port
 built on real `nw-memory` ownership. What it does not prove: native placement,
 native execution under an epoch, version sealing of in-place native writes,
-GPU handoff or target-title fit. Those gates stay open until #64's provider and
-the joint decisions below are accepted.
+GPU handoff or target-title fit. Those gates stay open until #64's provider
+implements the port below and passes its tests.
 
 ## Decisions
 
@@ -81,8 +81,11 @@ host FS/GS changes and guest unwinding.
   profile only; the OS worker stack is not canonical guest stack storage.
 - **TLS.** The thread pointer is a guest address held in the participant's
   context, and FS-relative operands become checked accesses at
-  `tp + displacement`. No host FS/GS register is read or changed. The
-  TCB/DTV/static block layout waits for the joint #63/#64/#66 decision.
+  `tp + displacement`. No host FS/GS register is read or changed.
+  Decision: the coordinator treats `tp` as an opaque guest address and does
+  not depend on the TCB/DTV/static block layout — because a checked
+  `tp + displacement` access is correct for any layout; #66 owns the layout
+  (`TlsLayout`) and hands the coordinator only `tp`.
 
 ## Interface
 
@@ -183,7 +186,10 @@ real `nw-memory` ownership:
   With backing-wide ownership, code and data sharing a backing therefore
   block each other until the pins are released.
 - `Coordinator::start` consumes the port, including on Busy; a retry builds
-  a new port. Whether #64's `start` should hand the port back is open.
+  a new port. Decision: #64's native port follows the same rule — because
+  a failed `begin` is all or nothing, so the port holds no ownership worth
+  keeping, and handing it back would add a second, half-started port state
+  to every port method's phase check.
 
 A model result is never native evidence, never a successful target fallback
 and never a GPU completion.
@@ -258,26 +264,48 @@ it.
 Known limits of this slice, to resolve in those slices:
 
 - The frozen space blocks `Memory::map` for the whole session, so thread
-  stacks, TLS blocks and heap cannot be mapped after start. Either a bounded
-  thread-slot pool is mapped before freezing, or #64 adds a quiesce, unfreeze,
-  edit and refreeze transition with stale-capability rejection.
+  stacks, TLS blocks and heap cannot be mapped after start. Decision: a
+  bounded thread-slot pool mapped before freezing is the first gate (#66's
+  `ThreadPool`) — because it needs no new `nw-memory` API and its 64 slots
+  match the participant limit. A quiesce, unfreeze, edit and refreeze
+  transition is #64's later extension for heap/VM growth; it must require a
+  `Sealed` epoch and reject every capability of the old space as stale.
 - A blocking import keeps every participant parked until it is answered, and
   `resume` requires every request to be answered. A guest wait on another
   guest thread therefore needs a blocked state outside the roster, so the
   other participants can run while the waiter holds no memory access.
 - `Request` carries only the six argument registers. #67 needs the import
   identity and a typed reply (value, block, spawn, callback).
-- Every import stops all participants, O(P + B) per call. Services that touch
-  no guest memory (clock reads) are a candidate fast path, only with a joint
-  ownership decision and after correctness is shown.
+- Every import stops all participants, O(P + B) per call. Decision: no fast
+  path in this profile, clock reads included — because one stop rule keeps
+  every service ordered against guest memory, and no measurement yet shows
+  the stop cost matters. A later fast path is a #63 change for services
+  declared memory-free, taken only when a benchmark shows the need; it lends
+  no memory, so #64's port is unaffected.
 
-## Decisions to agree with #64
+## Decisions at the #64 boundary
 
-- [ ] Port trait shape and identities as above; who implements the native port
-  (in `nw-exec` over `nw-memory` APIs, or in `nw-memory`).
-- [ ] CheckedTranslated first; ExactNative only after the representability
-  planner.
-- [ ] Single driver owns phase changes; imports are parked requests.
-- [ ] Busy on resume keeps the seal; timeout and lost participants are terminal
-  and retain ownership.
-- [ ] Writable aliases of pinned code block epoch start until the frames retire.
+- **Port shape.** Decision: the `MemoryPort` trait, identities and phase
+  errors above are the interface, and #64's native port implements it in
+  `nw-exec` as an adapter over `nw-memory` APIs — because the trait lives in
+  `nw-exec`, which depends on `nw-memory`, so an implementation in
+  `nw-memory` would create a dependency cycle; `ModelPort` already sits
+  there. #64 owns the `nw-memory` primitives the adapter calls (placement
+  planner, native views, sealing).
+- **Address mode.** Decision: CheckedTranslated first; ExactNative only
+  after #64's representability planner proves identity placement — because
+  CheckedTranslated works for every layout, and a failed proof must never
+  widen guest access. #64's planner must report a proof or a reason, never
+  a host bias.
+- **Phase ownership.** Decision: a single driver owns every phase change,
+  and imports are parked requests — because it gives one total order of
+  epochs for sealing and no reentrant host call holds guest memory.
+- **Busy and terminal failures.** Decision: Busy on resume hands the seal
+  back; a quiescence timeout and a lost participant are terminal and retain
+  ownership — because a participant that did not stop may still write, so
+  releasing its backings could publish torn bytes. #64's port must keep
+  ownership on these paths until `Memory::shutdown`.
+- **Code pins.** Decision: writable aliases of pinned code block epoch start
+  until the frames retire — because a guest write to live translated code
+  is self-modifying code, which stays rejected. #64's `begin` must return
+  `Memory(Busy)` for a writable alias of a pinned backing.
