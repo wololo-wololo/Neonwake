@@ -256,6 +256,21 @@ Layout on GFX10/10.3 (`prerast:755-776`; edge-bit mask `M:src/amd/common/ac_shad
 Offsets are MMIO byte addresses (context registers from `0x28000`, uconfig from
 `0x30000`, SH from `0xB000`).
 
+**Registers a draw never wrote.** After `CLEAR_STATE`, context registers hold the
+clear-state buffer's values. Drivers skip writes that equal the tracked value:
+`radeon_opt_set_context_reg` → `radeon_opt_set_reg`
+(`M:src/gallium/drivers/radeonsi/si_build_pm4.h:71-79, 221-222`). radeonsi seeds its
+tracker with the clear-state values (`M:src/gallium/drivers/radeonsi/si_gfx_cs.c:272-376`).
+For example, `PA_SU_SC_MODE_CNTL` = `0x4`, while `PA_CL_VTE_CNTL`,
+`VGT_SHADER_STAGES_EN`, `GE_NGG_SUBGRP_CNTL`, `PA_CL_NGG_CNTL` and
+`VGT_PRIMITIVEID_EN` are 0.
+
+- **Decision:** the register decoder starts every context from these GFX10.3
+  clear-state values. Because: an unwritten register is not "unknown" on the guest; it
+  holds the clear-state value, and a driver that skips redundant writes relies on that.
+- The guest's clear-state buffer contents are **unverified** until #19 captures them
+  (§10).
+
 Bounds from Mesa's sizing (`M:src/amd/common/ac_shader_util.c`; [inference: driver
 policy that matches the 9-bit count fields, not a hardware document]):
 
@@ -278,8 +293,9 @@ LDS bounds the counts per program (`:1366-1468`). The guest's LDS size is
   - **Decision:** the host former may choose any slot assignment, with or without
     reuse, within the limits. Guest programs see only `merged_wave_info`, `gs_tg_info`
     and the connectivity fields, so a correct program cannot depend on the pattern
-    [inference]. When the program's `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE = 1`,
-    the former gives each primitive's provoking vertex its own slot.
+    [inference]. `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE` is both a cache-key field
+    (§9.12) and a former input: when it is 1, the former also gives each primitive's
+    provoking vertex its own slot.
 - **Provoking vertex.** It is the first vertex of the `exp prim` order, or the last when
   `PROVOKING_VTX_LAST = 1`. Mesa reorders strip triangles so the provoking vertex stays
   correct (`ngg_gs:285-301`).
@@ -432,6 +448,20 @@ flow; its arguments are taken from the workgroup's first invocation.
      `SPI_VS_OUT_CONFIG.PRIM_EXPORT_COUNT ≠ 0` (per-primitive params) in v1. Because:
      Mesa's GFX10.3 path uses only the uncompressed 4-component form (§5), and nothing
      else has a fixture.
+   - **Decision:** reject `SPI_VS_OUT_CONFIG.VS_HALF_PACK = 1` (`0x0286C4` [6]; `regs`).
+     Because: no Mesa driver sets it (the field appears only in the register JSON) and
+     only unpacked per-vertex params have a fixture.
+   - **Decision:** reject `PA_CL_VTE_CNTL` (`0x028818`; `regs`) values other than
+     Mesa's two NGG shapes (`si_state:1657-1664`):
+     - Clip: `0x43F`, the six `VPORT_*_ENA` bits [5:0] plus `VTX_W0_FMT` [10];
+     - Window: `0x300`, `VTX_XY_FMT` [8] plus `VTX_Z_FMT` [9].
+
+     Because: only those two have a defined meaning for the lowering (clip-space
+     position with viewport transform, or pre-transformed window coordinates).
+   - **Decision:** reject `SPI_SHADER_IDX_FORMAT.IDX0_EXPORT_FORMAT` (`0x028708` [3:0];
+     `regs`) other than `1COMP`. Because: §4 defines `exp prim` only for the one-dword
+     form. Mesa uses `2COMP` only for per-primitive layer, viewport or rate
+     (`M:src/amd/vulkan/radv_shader.c:1608-1615`), which item 8 already rejects.
 9. **Topology.** Accept `OUTPRIM_TYPE` 0–2. Reject `RECTLIST` (3); mesh has no rectangle
    primitive.
    - **Decision:** reject `POLY_MODE ≠ 0` on this path. Edge flags cannot be honoured.
@@ -452,7 +482,11 @@ flow; its arguments are taken from the workgroup's first invocation.
 12. **Cache key** adds:
     - `PRIMGEN_PASSTHRU_EN`, `PRIMGEN_PASSTHRU_NO_MSG`, `GS_FAST_LAUNCH`, `GS_W32_EN`;
     - both VGPR component counts, `LDS_SIZE`, `OUTPRIM_TYPE`, `PROVOKING_VTX_LAST`, the
-      provoking-reuse bit;
+      provoking-reuse bit (`NGG_DISABLE_PROVOK_REUSE`, §7);
+    - `VGT_PRIMITIVEID_EN.PRIMITIVEID_EN` and `PA_CL_NGG_CNTL.INDEX_BUF_EDGE_FLAG_ENA`.
+      Together with the component counts, they decide what v2 (primitive id) and v3
+      (edge flags) hold, so they are module-key fields. The v3 role of
+      `INDEX_BUF_EDGE_FLAG_ENA` is [inference from the field name];
     - the `PA_CL_VS_OUT_CNTL` fields used, and T_max;
     - the split-program code hashes, and #88's lowering fields.
 
@@ -469,6 +503,8 @@ flow; its arguments are taken from the workgroup's first invocation.
   request, or a missing request outside no-message mode. All are diagnosed and culled
   (§9.4), based on Mesa's hang notes, not a hardware document.
 - Whether ended waves leave the `s_barrier` count (§9.6).
+- The guest's clear-state buffer contents (§6). The decoder uses Mesa's GFX10.3 values
+  until #19 captures confirm them, in aggregate only.
 - RDNA2 ISA document citations for `s_lshr_b64`, `s_barrier` and the export formats.
   They are taken here from LLVM and Mesa; add the ISA section numbers when the PDF is
   reachable.
