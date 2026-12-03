@@ -107,7 +107,7 @@ synchronization validation and asserts identical bytes on every path and zero
 messages. The second pass runs without the layer, which inflates CPU times. Each
 row is the median of 20 iterations, after 4 warm-up iterations. Every iteration
 makes `len` bytes, starting 256 bytes into a 64 KiB-aligned guest mapping,
-resident by one path. The device then reads them four times with
+available for device reads by one path. The device then reads them four times with
 `vkCmdCopyBuffer` into a device-local buffer, timed with timestamps. The last copy
 is read back and compared with the authored pattern.
 
@@ -120,12 +120,16 @@ is read back and compared with the authored pattern.
   read.
 - **CachedImportCopy:** ImportCopy with the import made once. This is the best
   case for a cache of imports. The harness imports only during this path's
-  own samples, avoiding concurrent imports of the same host pages.
+  own samples, avoiding concurrent imports of the same host pages that can
+  fail or affect measurements on some implementations.
 - **PersistentStaging:** Upload into one staging buffer that is reused. This is
   the best case for a staging ring (#13).
 
 Preparation covers taking the lease and preparing a device source. Teardown
-covers retiring the batch and releasing the lease and import. The report also
+covers retiring the batch and releasing the lease and import. The
+`resident_us` column times the device copy into device-local memory, or the
+empty timestamp interval for direct reads. It does not measure physical
+residency. The report also
 counts CPU copy bytes and logical bytes the device reads from host-backed
 memory. The latter is `len` for the one staging or import copy and `4 * len`
 for direct import reads. These counts do not measure physical PCIe traffic.
