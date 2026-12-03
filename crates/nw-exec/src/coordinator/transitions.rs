@@ -26,8 +26,9 @@ impl<P: MemoryPort> Coordinator<P> {
     /// executable ones. The crate's direct-memory provider is the only
     /// caller and enforces that ownership. Refuses with `UnsupportedProfile`
     /// before any change when the port lends pointers or retains native
-    /// views across a seal, and with `Busy` while lent access is out or a
-    /// participant is running, readmitted or lost. The callback runs outside
+    /// views across a seal, with `OutOfOrder` while service access is lent
+    /// (the phase is not sealed), and with `Busy` while a participant is
+    /// running, readmitted or lost. The callback runs outside
     /// the coordinator lock and must not wait for guest progress. A callback
     /// `Err` or a failed refreeze is terminal, as for `refreeze`: a callback
     /// that can fail cleanly returns its own rolled-back outcome inside `Ok`.

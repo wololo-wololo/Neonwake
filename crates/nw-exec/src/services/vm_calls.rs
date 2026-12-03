@@ -128,8 +128,10 @@ fn placement(hint: u64, fixed: bool, align: u64, strict_hint: bool) -> Refused<O
         });
     }
     if fixed {
+        // EINVAL for newer SDKs, placed anywhere for older ones: the
+        // answer depends on a version this provider does not know.
         if hint == 0 {
-            return Err(EINVAL);
+            return Err(Refusal::Unsupported);
         }
         if !aligned(hint, align) {
             return Err(Refusal::Unsupported);
@@ -221,16 +223,22 @@ pub(super) fn serve<P: MemoryPort + 'static>(
     match plan {
         Plan::Answer(answer) => Ok(answer.unwrap_or_else(code)),
         Plan::Change { change, out } => {
-            // The output stays writable through the change: refuse one that
-            // touches it rather than undo a committed change.
-            let refused = out.and_then(|(at, _)| {
-                match coordinator.service(sealed, |access| access.check(GuestVa(at), 8, true)) {
-                    Err(error) => Some(error),
-                    Ok(()) => vm
-                        .touches(&change, at, at.saturating_add(8))
-                        .then_some(Error::UnsupportedProfile),
-                }
-            });
+            // Foreign mappings in the arena or a full table stop the
+            // session; the output stays writable through the change, so one
+            // the change touches is refused rather than undone afterwards.
+            let refused = match vm.audit(Some(&change)) {
+                Err(error) => Some(Error::Memory(error)),
+                Ok(Err(Refusal::Limit)) => Some(Error::Limit),
+                Ok(Err(_)) => Some(Error::UnsupportedProfile),
+                Ok(Ok(())) => out.and_then(|(at, _)| {
+                    match coordinator.service(sealed, |access| access.check(GuestVa(at), 8, true)) {
+                        Err(error) => Some(error),
+                        Ok(()) => vm
+                            .touches(&change, at, at.saturating_add(8))
+                            .then_some(Error::UnsupportedProfile),
+                    }
+                }),
+            };
             if let Some(error) = refused {
                 // The session ends; still free a backing made for the change.
                 let _ = vm.abandon(change);
@@ -332,6 +340,7 @@ fn plan<P: MemoryPort + 'static>(
             };
             let hint = slot(at)?;
             (|| {
+                let (fixed, no_overwrite, no_coalesce) = map_flags(flags as u32)?;
                 if len == 0
                     || !aligned(len, PAGE)
                     || (phys as i64) < 0
@@ -341,7 +350,6 @@ fn plan<P: MemoryPort + 'static>(
                     return Err(EINVAL);
                 }
                 let align = alignment(align)?;
-                let (fixed, no_overwrite, no_coalesce) = map_flags(flags as u32)?;
                 let prot = map_prot(prot as u32, true)?;
                 let target = placement(hint, fixed, align, true)?;
                 // Pages outside one allocation: EACCES or ENOMEM, unmeasured.
@@ -349,6 +357,11 @@ fn plan<P: MemoryPort + 'static>(
                 let current = allocation.mtype;
                 // -1 keeps the type; retyping every alias is unmeasured.
                 if mtype.is_some_and(|t| t != u32::MAX && t != current) {
+                    return Err(Refusal::Unsupported);
+                }
+                // A second mapping of mapped pages succeeds on one console
+                // report and is EBUSY without an aliasing call in emulators.
+                if vm.aliases(phys, len) {
                     return Err(Refusal::Unsupported);
                 }
                 let area = Area::new(len, Kind::Direct { phys }, prot, current, no_coalesce);
@@ -373,7 +386,10 @@ fn plan<P: MemoryPort + 'static>(
             })();
             match planned {
                 Err(refusal) => Err(refusal),
-                Ok((target, prot, no_overwrite, no_coalesce)) => match vm.create_flexible(len)? {
+                Ok((target, prot, no_overwrite, no_coalesce)) => match vm.create_flexible(
+                    len,
+                    target.map_or(0, |at| vm.flexible_in(at, at.saturating_add(len))),
+                )? {
                     Err(refusal) => Err(refusal),
                     Ok(backing) => {
                         let kind = Kind::Flexible { backing, offset: 0 };
@@ -518,6 +534,10 @@ fn query<P: MemoryPort + 'static>(
     }
     if size != QUERY_INFO_LEN || !vm.in_arena(addr, addr + 1) {
         return Ok(Err(Refusal::Unsupported));
+    }
+    // A hole is only a hole if no other owner mapped into the arena.
+    if let Err(refusal) = vm.audit(None)? {
+        return Ok(Err(refusal));
     }
     let Some((start, area)) = vm.query(addr, flags & QUERY_FIND_NEXT != 0) else {
         // With find-next, a later area could still lie above the arena.

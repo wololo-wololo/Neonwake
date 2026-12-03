@@ -100,7 +100,7 @@ pub enum Service {
     DirectAllocate,
     /// `(len, alignment, type, phys out) -> int`: the whole direct space (#131).
     DirectAllocateMain,
-    /// `(phys start, len) -> int`; unmaps every alias first (#131).
+    /// `(phys start, len) -> int`: one whole unmapped allocation (#131).
     DirectRelease,
     /// `() -> the direct (physical) space size` (#131).
     DirectSize,

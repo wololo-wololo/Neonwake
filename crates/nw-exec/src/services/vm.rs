@@ -142,6 +142,9 @@ pub struct Change {
     insert: Vec<(u64, Area)>,
     /// A flexible backing created for this change; freed if it fails.
     created: Option<BackingId>,
+    /// The guest range whose contents, backing or protection may change.
+    /// Parts of split areas outside it are re-mapped identically.
+    span: (u64, u64),
 }
 
 /// Canonical CPU access for a guest protection: write implies read, GPU bits
@@ -384,6 +387,7 @@ impl Vm {
             }
             None => self.find_hole(area.len, alignment).ok_or(Refusal::Limit)?,
         };
+        change.span = (at, at + area.len);
         change.insert.push((at, area));
         self.check_count(&change)?;
         Ok((at, change))
@@ -429,7 +433,10 @@ impl Vm {
         if !self.in_arena(start, end) {
             return Err(Refusal::Unsupported);
         }
-        let mut change = Change::default();
+        let mut change = Change {
+            span: (start, end),
+            ..Change::default()
+        };
         for (s, a) in self.overlapping(start, end) {
             self.trim(&mut change, s, a, start, end, None);
         }
@@ -453,7 +460,10 @@ impl Vm {
         if !self.in_arena(start, end) {
             return Err(Refusal::Unsupported);
         }
-        let mut change = Change::default();
+        let mut change = Change {
+            span: (start, end),
+            ..Change::default()
+        };
         for (s, a) in self.overlapping(start, end) {
             match a.kind {
                 Kind::Reserved => return Err(Refusal::Unsupported),
@@ -471,14 +481,18 @@ impl Vm {
         Ok(change)
     }
 
-    /// Creates the zero-filled backing of a flexible mapping of `len` bytes.
-    /// Above the budget is `Unsupported`: the console's error there is not
-    /// established. Past the host cap on held backings is `Limit`. Attach it
-    /// to the planned change with [`Self::attach`], or free it with
-    /// [`Self::discard_flexible`].
-    pub fn create_flexible(&mut self, len: u64) -> Result<Refused<BackingId>, nw_memory::Error> {
-        if self
-            .flexible_used
+    /// Creates the zero-filled backing of a flexible mapping of `len` bytes
+    /// that replaces `replaced` mapped flexible bytes ([`Self::flexible_in`]
+    /// of a fixed target). Above the budget afterwards is `Unsupported`: the
+    /// console's error there is not established. Past the host cap on held
+    /// backings is `Limit`. Attach it to the planned change with
+    /// [`Self::attach`], or free it with [`Self::discard_flexible`].
+    pub fn create_flexible(
+        &mut self,
+        len: u64,
+        replaced: u64,
+    ) -> Result<Refused<BackingId>, nw_memory::Error> {
+        if (self.flexible_used - replaced.min(self.flexible_used))
             .checked_add(len)
             .is_none_or(|used| used > self.config.flexible_size)
         {
@@ -548,15 +562,71 @@ impl Vm {
             || change.insert.iter().any(|(_, a)| a.kind != Kind::Reserved)
     }
 
-    /// Whether any guest range the change removes or inserts overlaps
-    /// `[start, end)`.
+    /// Whether the guest range the change alters overlaps `[start, end)`.
+    /// Unchanged parts of split areas keep their backing, offset and
+    /// protection, so bytes there stay accessible through the change.
     pub fn touches(&self, change: &Change, start: u64, end: u64) -> bool {
-        let hit = |s: u64, len: u64| s < end && s + len > start;
-        change
-            .remove
-            .iter()
-            .any(|s| self.areas.get(s).is_some_and(|a| hit(*s, a.len)))
-            || change.insert.iter().any(|(s, a)| hit(*s, a.len))
+        let (from, to) = change.span;
+        from < end && to > start && from < to
+    }
+
+    /// Checks the canonical table against this `Vm` before a change: every
+    /// mapping in the arena must be one of its own areas' aliases (another
+    /// owner could have mapped there after construction), and the table
+    /// after `change` must fit the frozen-epoch bound
+    /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). A foreign mapping is
+    /// `Unsupported`; overflow is `Limit`. O(M log N) for M mappings.
+    pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
+        let table = self
+            .memory
+            .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)?;
+        let (arena, end) = (self.config.arena.0, self.arena_end());
+        for entry in table.entries() {
+            let range = entry.mapping.range();
+            let start = range.start().0;
+            if start < end && start + range.len() > arena {
+                let ours = self
+                    .areas
+                    .get(&start)
+                    .is_some_and(|a| a.mapping == Some(entry.mapping));
+                if !ours {
+                    return Ok(Err(Refusal::Unsupported));
+                }
+            }
+        }
+        if let Some(change) = change {
+            let removed = change
+                .remove
+                .iter()
+                .filter(|s| self.areas.get(s).is_some_and(|a| a.mapping.is_some()))
+                .count();
+            let inserted = change
+                .insert
+                .iter()
+                .filter(|(_, a)| a.kind != Kind::Reserved)
+                .count();
+            if table.entries().len() - removed + inserted > nw_memory::MAX_CPU_EPOCH_MAPPINGS {
+                return Ok(Err(Refusal::Limit));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Flexible bytes mapped in `[start, end)`. O(log N + k).
+    pub fn flexible_in(&self, start: u64, end: u64) -> u64 {
+        self.overlapping(start, end)
+            .filter(|(_, a)| matches!(a.kind, Kind::Flexible { .. }))
+            .map(|(s, a)| (s + a.len).min(end) - s.max(start))
+            .sum()
+    }
+
+    /// Whether any mapped direct area already maps a physical page of
+    /// `[phys, phys + len)`. O(N).
+    pub fn aliases(&self, phys: u64, len: u64) -> bool {
+        self.areas.values().any(|a| match a.kind {
+            Kind::Direct { phys: p } => p < phys + len && p + a.len > phys,
+            _ => false,
+        })
     }
 
     /// Applies `change` to canonical memory: unmaps every removed alias, maps

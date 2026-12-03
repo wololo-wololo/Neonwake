@@ -92,10 +92,12 @@ impl Setup {
 }
 
 /// Data page words: 0x00 physical offset, 0x08 reservation, 0x10 and 0x18
-/// the two aliases, 0x20 flexible mapping, 0x100.. call results, 0x180..
-/// values read through aliases, 0x200 the query record, 0x300 a name.
+/// the first and second mapping, 0x20 flexible mapping, 0x100.. call
+/// results, 0x180 the value read back, 0x200 the query record, 0x300 a name.
+/// The second mapping of the same physical pages reads what the first
+/// wrote: one canonical backing outlives its mappings until release.
 #[test]
-fn guest_allocates_maps_two_aliases_queries_unmaps_and_releases_one_backing() {
+fn guest_allocates_maps_remaps_queries_unmaps_and_releases_one_backing() {
     let mut initial = vec![0; 0x308];
     initial[0x300..0x305].copy_from_slice(b"heap\0");
     let s = Setup::new(false, 1, SERVICES.len(), &initial, |base, data, _| {
@@ -122,18 +124,20 @@ fn guest_allocates_maps_two_aliases_queries_unmaps_and_releases_one_backing() {
         code.reg(9, 0);
         code.call(id(Service::DirectMap));
         code.save_rax(r(3));
-        // A second alias of the upper half, typed -1 (keep), anywhere.
-        code.service(
-            Service::DirectMapTyped,
-            &[data + 0x18, 0x8000, u64::MAX, 0x13, 0, 0x8000, 0],
-            r(4),
-        );
-        // Write through the first alias, read through the second.
+        // Write through the first mapping, then unmap it and the rest of
+        // the reservation.
         code.load_rax(data + 0x10);
         code.emit(&[0x48, 0x89, 0xc1]); // mov rcx,rax
         code.imm(0, 0x1122_3344_5566_7788);
         code.emit(&[0x48, 0x89, 0x81]); // mov [rcx+0xc000],rax
         code.emit(&0xc000u32.to_le_bytes());
+        code.service(Service::MemoryUnmap, &[arena, 0x20000], r(4));
+        // Map the upper half again, typed -1 (keep), anywhere; read it.
+        code.service(
+            Service::DirectMapTyped,
+            &[data + 0x18, 0x8000, u64::MAX, 0x13, 0, 0x8000, 0],
+            r(5),
+        );
         code.load_rax(data + 0x18);
         code.emit(&[0x48, 0x8b, 0x80]); // mov rax,[rax+0x4000]
         code.emit(&0x4000u32.to_le_bytes());
@@ -144,10 +148,14 @@ fn guest_allocates_maps_two_aliases_queries_unmaps_and_releases_one_backing() {
         code.reg(2, data + 0x200);
         code.reg(1, QUERY_INFO_LEN);
         code.call(id(Service::VirtualQuery));
-        code.save_rax(r(5));
-        // Read-only first alias, then unmap both and release the backing.
-        code.service(Service::MemoryProtect, &[arena, 0x10000, 0x1], r(6));
-        code.service(Service::MemoryUnmap, &[arena, 0x20000], r(7));
+        code.save_rax(r(6));
+        // Read-only, then unmap and release the backing.
+        code.load_rax(data + 0x18);
+        code.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
+        code.reg(6, 0x8000);
+        code.reg(2, 0x1);
+        code.call(id(Service::MemoryProtect));
+        code.save_rax(r(7));
         code.load_rax(data + 0x18);
         code.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
         code.reg(6, 0x8000);
@@ -205,14 +213,14 @@ fn guest_allocates_maps_two_aliases_queries_unmaps_and_releases_one_backing() {
     );
     assert_eq!(s.word(0), 0, "lowest physical offset");
     assert_eq!(s.word(8), arena, "reservation at the lowest hole");
-    assert_eq!(s.word(0x18), arena + 0x20000, "second alias after it");
+    assert_eq!(s.word(0x18), arena, "second mapping at the freed hole");
     assert_eq!(s.word(0x180), 0x1122_3344_5566_7788, "one backing");
     let mut record = [0u8; QUERY_INFO_LEN as usize];
     s.read(0x200, &mut record);
     let field = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
     assert_eq!(
         (field(0), field(8), field(16)),
-        (arena + 0x20000, arena + 0x28000, 0x8000)
+        (arena, arena + 0x8000, 0x8000)
     );
     assert_eq!(&record[24..33], &[0x13, 0, 0, 0, 3, 0, 0, 0, 0x12]);
     assert_eq!(&record[33..38], b"anon\0");
@@ -238,7 +246,7 @@ fn guest_allocates_maps_two_aliases_queries_unmaps_and_releases_one_backing() {
 #[test]
 fn unqualified_calls_stop_the_session_before_any_change() {
     type Case = fn(u64, u64, &mut Code);
-    let cases: [(&str, Case); 9] = [
+    let cases: [(&str, Case); 10] = [
         ("unqualified map flag", |_, data, c| {
             c.service(
                 Service::FlexibleMap,
@@ -259,7 +267,7 @@ fn unqualified_calls_stop_the_session_before_any_change() {
         ("release never allocated", |_, data, c| {
             c.service(Service::DirectRelease, &[0, VM_PAGE], data + 0x100)
         }),
-        ("map a stale physical range", |_, data, c| {
+        ("map a never-allocated physical range", |_, data, c| {
             c.service(
                 Service::DirectMap,
                 &[data + 8, VM_PAGE, 3, 0, 0, 0],
@@ -275,6 +283,14 @@ fn unqualified_calls_stop_the_session_before_any_change() {
             c.service(
                 Service::VirtualReserve,
                 &[data + 8, VM_PAGE, 0, 0],
+                data + 0x100,
+            )
+        }),
+        ("fixed map with a null address", |_, data, c| {
+            let fixed = u64::from(MAP_FIXED);
+            c.service(
+                Service::VirtualReserve,
+                &[data + 8, VM_PAGE, fixed, 0],
                 data + 0x100,
             )
         }),
@@ -528,5 +544,91 @@ fn native_refusal_frees_the_flexible_backing() {
     assert_eq!(s.memory_session(s.vm()), Err(Error::UnsupportedProfile));
     assert_eq!((s.word(0x100), s.word(0x108)), (0, 0));
     assert_eq!(s.memory.allocated_bytes().unwrap(), before);
+    s.done(Some(Error::UnsupportedProfile));
+}
+
+/// Typed maps keep the allocation's memory type: asking for another type
+/// would retype every alias, which is unmeasured, so the session stops with
+/// the allocation unmapped.
+#[test]
+fn typed_map_with_another_memory_type_stops_the_session() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        let fixed = u64::from(MAP_FIXED);
+        let mut code = Code::default();
+        code.begin();
+        code.service(
+            Service::DirectAllocateMain,
+            &[VM_PAGE, 0, 3, data],
+            data + 0x100,
+        );
+        code.store(data + 8, base + ARENA_OFFSET);
+        code.service(
+            Service::DirectMapTyped,
+            &[data + 8, VM_PAGE, 4, 3, fixed, 0, 0],
+            data + 0x108,
+        );
+        code.store(data + 0x110, 1);
+        code.end();
+        code
+    });
+    let mappings = s.memory.snapshot_mappings(64).unwrap().entries().len();
+    assert_eq!(s.memory_session(s.vm()), Err(Error::UnsupportedProfile));
+    assert_eq!((s.word(0x100), s.word(0x108), s.word(0x110)), (0, 0, 0));
+    assert_eq!(s.word(8), s.base + ARENA_OFFSET, "no address written");
+    assert_eq!(
+        s.memory.snapshot_mappings(64).unwrap().entries().len(),
+        mappings
+    );
+    s.done(Some(Error::UnsupportedProfile));
+}
+
+/// A second mapping of pages that are already mapped succeeds in one public
+/// console report and is EBUSY without an aliasing call in emulators: the
+/// session stops with the first mapping and its bytes intact.
+#[test]
+fn second_mapping_of_mapped_pages_stops_the_session() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        let arena = base + ARENA_OFFSET;
+        let fixed = u64::from(MAP_FIXED);
+        let mut code = Code::default();
+        code.begin();
+        code.service(
+            Service::DirectAllocateMain,
+            &[0x8000, 0, 3, data],
+            data + 0x100,
+        );
+        code.store(data + 8, arena);
+        code.service(
+            Service::DirectMap,
+            &[data + 8, 0x8000, 3, fixed, 0, 0],
+            data + 0x108,
+        );
+        code.store(arena + VM_PAGE, 0x99);
+        code.store(data + 0x10, arena + 0x10000);
+        code.service(
+            Service::DirectMap,
+            &[data + 0x10, VM_PAGE, 3, fixed, VM_PAGE, 0],
+            data + 0x110,
+        );
+        code.store(data + 0x118, 1);
+        code.end();
+        code
+    });
+    assert_eq!(s.memory_session(s.vm()), Err(Error::UnsupportedProfile));
+    assert_eq!(
+        (s.word(0x100), s.word(0x108), s.word(0x110), s.word(0x118)),
+        (0, 0, 0, 0)
+    );
+    let arena = s.base + ARENA_OFFSET;
+    assert_eq!(s.word(0x10), arena + 0x10000, "no address written");
+    let mut word = [0; 8];
+    s.memory
+        .read_exact(GuestVa(arena + VM_PAGE), &mut word)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(word), 0x99);
+    assert_eq!(
+        s.memory.read_exact(GuestVa(arena + 0x10000), &mut word),
+        Err(nw_memory::Error::OutOfBounds)
+    );
     s.done(Some(Error::UnsupportedProfile));
 }

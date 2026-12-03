@@ -43,7 +43,7 @@ fn alignment_and_placement_follow_the_qualified_rules() {
     let at = 0x10_0000_0000;
     assert_eq!(placement(0, false, PAGE, true), Ok(None));
     assert_eq!(placement(at, true, 0x10000, true), Ok(Some(at)));
-    assert_eq!(placement(0, true, PAGE, true), Err(EINVAL));
+    assert_eq!(placement(0, true, PAGE, true), Err(UNSUPPORTED));
     assert_eq!(placement(at + 0x100, true, PAGE, false), Err(EINVAL));
     assert_eq!(placement(at + 0x100, false, PAGE, true), Err(EINVAL));
     assert_eq!(placement(at + 0x100, false, PAGE, false), Err(UNSUPPORTED));

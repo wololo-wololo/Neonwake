@@ -182,7 +182,7 @@ fn partial_unmap_and_protect_split_areas_and_keep_bytes() {
 #[test]
 fn flexible_budget_is_charged_per_mapped_byte_and_backing_freed_when_unmapped() {
     let mut vm = vm();
-    let backing = vm.create_flexible(2 * MIB).unwrap().unwrap();
+    let backing = vm.create_flexible(2 * MIB, 0).unwrap().unwrap();
     let kind = Kind::Flexible { backing, offset: 0 };
     let area = Area::new(2 * MIB, kind, PROT_CPU_READ | PROT_CPU_WRITE, 0, false);
     let (at, mut change) = vm.plan_place(None, area, PAGE, false).unwrap();
@@ -190,7 +190,7 @@ fn flexible_budget_is_charged_per_mapped_byte_and_backing_freed_when_unmapped() 
     apply(&mut vm, change);
     assert_eq!(vm.flexible_used(), 2 * MIB);
     assert_eq!(
-        vm.create_flexible(2 * MIB + PAGE).unwrap(),
+        vm.create_flexible(2 * MIB + PAGE, 0).unwrap(),
         Err(Refusal::Unsupported)
     );
     let change = vm.plan_unmap(at, at + MIB).unwrap();
@@ -200,10 +200,10 @@ fn flexible_budget_is_charged_per_mapped_byte_and_backing_freed_when_unmapped() 
     assert_eq!(vm.memory().allocated_bytes().unwrap(), 2 * MIB as usize);
     // Held backings are capped at twice the budget even when the guest
     // budget would allow more: the session stops instead.
-    let b = vm.create_flexible(3 * MIB).unwrap().unwrap();
-    let c = vm.create_flexible(3 * MIB).unwrap().unwrap();
+    let b = vm.create_flexible(3 * MIB, 0).unwrap().unwrap();
+    let c = vm.create_flexible(3 * MIB, 0).unwrap().unwrap();
     assert_eq!(vm.flexible_held(), 8 * MIB);
-    assert_eq!(vm.create_flexible(PAGE).unwrap(), Err(Refusal::Limit));
+    assert_eq!(vm.create_flexible(PAGE, 0).unwrap(), Err(Refusal::Limit));
     vm.discard_flexible(b).unwrap();
     vm.discard_flexible(c).unwrap();
     assert_eq!(vm.flexible_held(), 2 * MIB);
@@ -274,6 +274,14 @@ fn failed_apply_restores_every_alias_and_area() {
     assert_eq!(table.entries().len(), 2);
     drop(table);
     vm.memory().unmap(blocker).unwrap();
+    // The restored areas hold their fresh mapping handles: later edits work.
+    let change = vm
+        .plan_protect(at, at + 0x10000, PROT_CPU_READ, None)
+        .unwrap();
+    apply(&mut vm, change);
+    let change = vm.plan_unmap(at, at + 0x10000).unwrap();
+    apply(&mut vm, change);
+    assert_eq!(vm.memory().snapshot_mappings(8).unwrap().entries().len(), 0);
 }
 
 #[test]
@@ -402,4 +410,124 @@ fn adjacent_contiguous_direct_areas_are_mergeable_unless_both_refuse() {
         [a, b, c, d, e, f].map(merge),
         [true, true, false, true, true, false]
     );
+}
+
+#[test]
+fn host_caps_stop_with_limit_before_any_change() {
+    // Areas: reservations are cheap, so fill the table with them.
+    let mut big = config();
+    big.arena_len = (MAX_AREAS as u64 + 1) * PAGE;
+    let mut vm = Vm::new(Memory::with_backend(128 << 20, Backend::Model), big).unwrap();
+    for _ in 0..MAX_AREAS {
+        let area = Area::new(PAGE, Kind::Reserved, 0, 0, false);
+        let (_, change) = vm.plan_place(None, area, PAGE, false).unwrap();
+        apply(&mut vm, change);
+    }
+    let area = Area::new(PAGE, Kind::Reserved, 0, 0, false);
+    assert_eq!(
+        vm.plan_place(None, area, PAGE, false).err(),
+        Some(Refusal::Limit)
+    );
+    // Replacing one area exactly keeps the count, so it is still admitted.
+    let at = ARENA + 16 * PAGE;
+    let area = Area::new(PAGE, Kind::Reserved, 0, 0, false);
+    assert!(vm.plan_place(Some(at), area, PAGE, false).is_ok());
+    // A full arena: no hole for a non-fixed placement.
+    let mut vm = self::vm();
+    let area = Area::new(ARENA_LEN, Kind::Reserved, 0, 0, false);
+    let (_, change) = vm.plan_place(None, area, PAGE, false).unwrap();
+    apply(&mut vm, change);
+    let area = Area::new(PAGE, Kind::Reserved, 0, 0, false);
+    assert_eq!(
+        vm.plan_place(None, area, PAGE, false).err(),
+        Some(Refusal::Limit)
+    );
+    // Allocations.
+    for _ in 0..MAX_ALLOCATIONS {
+        vm.allocate(0, 64 * MIB, PAGE, PAGE, 0).unwrap().unwrap();
+    }
+    let bytes = vm.memory().allocated_bytes().unwrap();
+    assert_eq!(
+        vm.allocate(0, 64 * MIB, PAGE, PAGE, 0).unwrap(),
+        Err(Refusal::Limit)
+    );
+    assert_eq!(vm.memory().allocated_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn audit_refuses_foreign_arena_mappings_and_a_full_mapping_table() {
+    let mut vm = vm();
+    let phys = vm.allocate(0, MIB, 0x10000, PAGE, 0).unwrap().unwrap();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let at = place(&mut vm, None, direct(phys, PAGE, rw));
+    assert_eq!(vm.audit(None), Ok(Ok(())));
+    // Another owner maps into the arena after construction.
+    let foreign = vm.memory().allocate(PAGE as usize).unwrap();
+    let range = ByteRange::new(GuestVa(at + 4 * PAGE), PAGE).unwrap();
+    let blocker = vm
+        .memory()
+        .map(range, foreign, 0, Protection::Read)
+        .unwrap();
+    assert_eq!(vm.audit(None), Ok(Err(Refusal::Unsupported)));
+    vm.memory().unmap(blocker).unwrap();
+    // Mappings outside the arena are not ours to judge, but count.
+    let mut outside = Vec::new();
+    for i in 0..nw_memory::MAX_CPU_EPOCH_MAPPINGS as u64 - 1 {
+        let range = ByteRange::new(GuestVa(ARENA + ARENA_LEN + i * PAGE), PAGE).unwrap();
+        outside.push(
+            vm.memory()
+                .map(range, foreign, 0, Protection::Read)
+                .unwrap(),
+        );
+    }
+    assert_eq!(vm.audit(None), Ok(Ok(())));
+    let (_, change) = vm
+        .plan_place(None, direct(phys + PAGE, PAGE, rw), PAGE, false)
+        .unwrap();
+    assert_eq!(vm.audit(Some(&change)), Ok(Err(Refusal::Limit)));
+    // Replacing a mapping with one keeps the count.
+    let (_, change) = vm
+        .plan_place(Some(at), direct(phys + PAGE, PAGE, rw), PAGE, false)
+        .unwrap();
+    assert_eq!(vm.audit(Some(&change)), Ok(Ok(())));
+    for m in outside {
+        vm.memory().unmap(m).unwrap();
+    }
+}
+
+#[test]
+fn spans_aliases_and_replaced_flexible_bytes() {
+    let mut vm = vm();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let backing = vm.create_flexible(4 * PAGE, 0).unwrap().unwrap();
+    let kind = Kind::Flexible { backing, offset: 0 };
+    let (at, mut change) = vm
+        .plan_place(None, Area::new(4 * PAGE, kind, rw, 0, false), PAGE, false)
+        .unwrap();
+    Vm::attach(&mut change, backing);
+    apply(&mut vm, change);
+    // Replacing one page of a split area changes only that page.
+    let change = vm
+        .plan_protect(at + PAGE, at + 2 * PAGE, PROT_CPU_READ, None)
+        .unwrap();
+    assert!(!vm.touches(&change, at, at + 8));
+    assert!(vm.touches(&change, at + PAGE + 8, at + PAGE + 16));
+    assert!(!vm.touches(&change, at + 2 * PAGE, at + 2 * PAGE + 8));
+    assert_eq!(vm.flexible_in(at + PAGE, at + 3 * PAGE), 2 * PAGE);
+    assert_eq!(vm.flexible_in(at - PAGE, at + PAGE), PAGE);
+    // The budget (4 MiB) counts bytes a fixed map replaces as freed.
+    let used = vm.flexible_used();
+    let room = 4 * MIB - used;
+    assert_eq!(
+        vm.create_flexible(room + PAGE, 0).unwrap(),
+        Err(Refusal::Unsupported)
+    );
+    let b = vm.create_flexible(room + PAGE, PAGE).unwrap().unwrap();
+    vm.discard_flexible(b).unwrap();
+    // Direct pages mapped once are detected as aliases.
+    let phys = vm.allocate(0, MIB, 0x10000, PAGE, 0).unwrap().unwrap();
+    place(&mut vm, None, direct(phys + PAGE, PAGE, rw));
+    assert!(vm.aliases(phys, 2 * PAGE));
+    assert!(!vm.aliases(phys, PAGE));
+    assert!(!vm.aliases(phys + 2 * PAGE, 2 * PAGE));
 }
