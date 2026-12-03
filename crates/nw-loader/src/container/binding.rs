@@ -84,7 +84,14 @@ mod tests {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Resolution {
     Null,
-    Definition { module: usize, symbol: usize },
+    Definition {
+        module: usize,
+        symbol: usize,
+    },
+    Service {
+        slot: usize,
+        entry: nw_memory::GuestVa,
+    },
     Blocked(Blocker),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,5 +167,45 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
     }
     pub(in crate::container) fn into_resolutions(self) -> Vec<Resolution> {
         self.resolutions
+    }
+    pub(in crate::container) fn bind_services<R: super::sparse::linked::services::Resolver>(
+        &mut self,
+        resolver: &R,
+        range: Option<nw_memory::ByteRange>,
+        tokens: &mut [Option<R::Token>],
+    ) -> Result<(), super::sparse::linked::services::Error> {
+        use super::{
+            linkage::NamespaceFamily,
+            sparse::linked::services::{ENTRY_STRIDE, Error},
+        };
+        for (binding, req) in self.resolutions.iter_mut().zip(self.report.symbols()) {
+            if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) {
+                continue;
+            }
+            let Some(identity) = req.identity else {
+                continue;
+            };
+            if identity.family != NamespaceFamily::Newer || !matches!(req.source.kind, 0 | 2) {
+                continue;
+            }
+            let Some(token) = resolver.find(identity)? else {
+                continue;
+            };
+            let slot = resolver.index(token)?;
+            let stored = tokens.get_mut(slot).ok_or(Error::Identity)?;
+            if stored.is_some_and(|previous| previous != token) {
+                return Err(Error::Identity);
+            }
+            let range = range.ok_or(Error::Layout)?;
+            if slot as u64 >= range.len() / ENTRY_STRIDE {
+                return Err(Error::Identity);
+            }
+            *stored = Some(token);
+            *binding = Resolution::Service {
+                slot,
+                entry: nw_memory::GuestVa(range.start().0 + slot as u64 * ENTRY_STRIDE),
+            };
+        }
+        Ok(())
     }
 }

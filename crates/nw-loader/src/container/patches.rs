@@ -14,6 +14,7 @@ pub enum Error {
     Overflow,
     Overlap,
     Arithmetic(relocation::Error),
+    ServiceAddend,
 }
 pub struct Patch {
     pub(in crate::container) address: GuestVa,
@@ -134,26 +135,33 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                         .resolutions()
                         .get(first + record.symbol as usize)
                         .ok_or(Error::UnresolvedSymbol)?;
-                    let Resolution::Definition { module, symbol } = *resolution else {
-                        return Err(Error::UnresolvedSymbol);
-                    };
-                    let owner = &report.plan().modules()[module];
-                    let symbol = &owner.metadata().symbols()[symbol];
-                    if symbol.kind == 6 {
-                        return Err(Error::TlsRequired);
-                    }
-                    Some(if symbol.section == 0xfff1 {
-                        Value::Absolute(symbol.value)
+                    if let Resolution::Service { entry, .. } = resolution {
+                        if matches!(record.kind, 1 | 7) && record.addend != 0 {
+                            return Err(Error::ServiceAddend);
+                        }
+                        Some(Value::Address(entry.0))
                     } else {
-                        Value::Address(
-                            owner
-                                .layout()
-                                .placement()
-                                .bias
-                                .checked_add(symbol.value)
-                                .ok_or(Error::Overflow)?,
-                        )
-                    })
+                        let Resolution::Definition { module, symbol } = *resolution else {
+                            return Err(Error::UnresolvedSymbol);
+                        };
+                        let owner = &report.plan().modules()[module];
+                        let symbol = &owner.metadata().symbols()[symbol];
+                        if symbol.kind == 6 {
+                            return Err(Error::TlsRequired);
+                        }
+                        Some(if symbol.section == 0xfff1 {
+                            Value::Absolute(symbol.value)
+                        } else {
+                            Value::Address(
+                                owner
+                                    .layout()
+                                    .placement()
+                                    .bias
+                                    .checked_add(symbol.value)
+                                    .ok_or(Error::Overflow)?,
+                            )
+                        })
+                    }
                 };
                 if let Some(bytes) = relocation::calculate(record.kind, bias, symbol, record.addend)
                     .map_err(Error::Arithmetic)?

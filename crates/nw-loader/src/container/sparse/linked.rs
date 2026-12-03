@@ -5,6 +5,7 @@ use super::{MaterializedSegment, SparseProcessPlan, UnlinkedStorageImage};
 use crate::container::{binding, linkage, patches};
 use nw_memory::{ByteRange, CleanupFailure, GuestVa, Memory, Protection};
 use std::{cell::RefCell, ops::Range};
+pub mod services;
 pub mod tls;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,6 +15,7 @@ pub enum Error {
     Binding(binding::Error),
     Patches(patches::Error),
     Tls(tls::Error),
+    Services(services::Error),
     MissingDependency,
     UninterpretedAttributes,
     Limit,
@@ -70,14 +72,18 @@ pub struct Usage {
 }
 /// Storage and original metadata are retained, including all unresolved startup
 /// obligations. There is deliberately no conversion to an execution capability.
-pub struct DiagnosticLinkedImage<'a, A = tls::NoTls> {
+pub struct DiagnosticLinkedImage<'a, A = tls::NoTls, R: services::Resolver = services::NoServices> {
     storage: UnlinkedStorageImage<'a>,
     usage: Usage,
     adapter: A,
     templates: Vec<tls::Template>,
     bindings: Vec<binding::Resolution>,
+    services: R,
+    service_layout: services::Layout,
+    service_range: Option<ByteRange>,
+    service_tokens: Vec<Option<R::Token>>,
 }
-impl<A> DiagnosticLinkedImage<'_, A> {
+impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     pub fn memory(&self) -> &Memory {
         self.storage.memory()
     }
@@ -101,6 +107,28 @@ impl<A> DiagnosticLinkedImage<'_, A> {
     pub fn bindings(&self) -> &[binding::Resolution] {
         &self.bindings
     }
+    pub fn service_range(&self) -> Option<ByteRange> {
+        self.service_range
+    }
+    pub fn service_layout(&self) -> &services::Layout {
+        &self.service_layout
+    }
+    pub fn service_target(&self, address: GuestVa) -> Option<services::Target<'_, R>> {
+        let range = self.service_range?;
+        let delta = address.0.checked_sub(range.start().0)?;
+        if delta >= range.len() || !delta.is_multiple_of(services::ENTRY_STRIDE) {
+            return None;
+        }
+        let token = self
+            .service_tokens
+            .get((delta / services::ENTRY_STRIDE) as usize)
+            .copied()
+            .flatten()?;
+        Some(services::Target {
+            owner: &self.services,
+            token,
+        })
+    }
     /// A custom safe extension is not proof of guest/console TLS compatibility.
     pub fn extension_gate(&self) -> tls::Gate {
         tls::Gate::PolicyUnverified
@@ -112,7 +140,7 @@ impl<A> DiagnosticLinkedImage<'_, A> {
         self.storage.close()
     }
 }
-impl<A> std::fmt::Debug for DiagnosticLinkedImage<'_, A> {
+impl<A, R: services::Resolver> std::fmt::Debug for DiagnosticLinkedImage<'_, A, R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DiagnosticLinkedImage")
             .field("usage", &self.usage)
@@ -158,9 +186,36 @@ impl<'a> SparseProcessPlan<'a> {
     fn link_tls_with<A: tls::Resolver>(
         self,
         limits: Limits,
-        mut adapter: A,
+        adapter: A,
         phase: impl FnMut(&'static str) -> Result<(), Error>,
     ) -> Result<DiagnosticLinkedImage<'a, A>, BuildError> {
+        self.link_adapters_with(
+            limits,
+            adapter,
+            services::NoServices,
+            services::unused_layout(),
+            phase,
+        )
+    }
+    /// Eager diagnostic binding with retained exact TLS and service owners.
+    /// Service entries are layout-reserved guest tokens, not executable mappings.
+    pub fn link_diagnostic_with_services<A: tls::Resolver, R: services::Resolver>(
+        self,
+        limits: Limits,
+        adapter: A,
+        services: R,
+        layout: services::Layout,
+    ) -> Result<DiagnosticLinkedImage<'a, A, R>, BuildError> {
+        self.link_adapters_with(limits, adapter, services, layout, |_| Ok(()))
+    }
+    fn link_adapters_with<A: tls::Resolver, R: services::Resolver>(
+        self,
+        limits: Limits,
+        mut adapter: A,
+        services: R,
+        service_layout: services::Layout,
+        phase: impl FnMut(&'static str) -> Result<(), Error>,
+    ) -> Result<DiagnosticLinkedImage<'a, A, R>, BuildError> {
         let defaults = Limits::default();
         let limits = Limits {
             workspace: limits.workspace.min(defaults.workspace),
@@ -172,6 +227,32 @@ impl<'a> SparseProcessPlan<'a> {
             ..Usage::default()
         };
         charge(&mut usage.workspace_bound, 0, limits.workspace)?;
+        let slots = services.slots();
+        if slots > services::MAX_ENTRIES {
+            return Err(Error::Services(services::Error::Limit).into());
+        }
+        charge(
+            &mut usage.workspace_bound,
+            services.workspace_bound(),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            service_layout.workspace(),
+            limits.workspace,
+        )?;
+        charge(
+            &mut usage.workspace_bound,
+            slots
+                .checked_mul(size_of::<Option<R::Token>>())
+                .ok_or(Error::Limit)?,
+            limits.workspace,
+        )?;
+        let service_range = service_layout
+            .range(slots, &self)
+            .map_err(Error::Services)?;
+        let mut service_tokens = reserve(slots)?;
+        service_tokens.resize(slots, None);
         let report = linkage::LinkageReport::new(
             &self,
             linkage::Limits {
@@ -185,11 +266,12 @@ impl<'a> SparseProcessPlan<'a> {
             report.usage().workspace_peak,
             limits.workspace,
         )?;
-        if report
-            .dependencies()
-            .iter()
-            .any(|d| d.outcome != linkage::Outcome::ExactCandidate)
-        {
+        services.check_guests(&report).map_err(Error::Services)?;
+        if report.dependencies().iter().any(|d| {
+            d.outcome != linkage::Outcome::ExactCandidate
+                && !(d.outcome == linkage::Outcome::MissingProvider
+                    && services.supplies(&report.declarations()[d.declaration_index]))
+        }) {
             return Err(Error::MissingDependency.into());
         }
         if self
@@ -208,7 +290,11 @@ impl<'a> SparseProcessPlan<'a> {
             report.symbols().len() * size_of::<binding::Resolution>(),
             limits.workspace,
         )?;
-        let bindings = binding::BindingPlan::strict_diagnostic(&report).map_err(Error::Binding)?;
+        let mut bindings =
+            binding::BindingPlan::strict_diagnostic(&report).map_err(Error::Binding)?;
+        bindings
+            .bind_services(&services, service_range, &mut service_tokens)
+            .map_err(Error::Services)?;
         let relocations: usize = self
             .modules
             .iter()
@@ -431,6 +517,10 @@ impl<'a> SparseProcessPlan<'a> {
             adapter,
             templates,
             bindings,
+            services,
+            service_layout,
+            service_range,
+            service_tokens,
         })
     }
 }

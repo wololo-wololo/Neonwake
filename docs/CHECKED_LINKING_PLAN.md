@@ -152,3 +152,23 @@ checks. Admit only kinds 17/18 additionally in the inspector, require nonzero
 STT_TLS symbols, retain PLT and writable eight-byte extent checks, and keep every
 other TLS form unsupported. This explicitly supersedes the first arithmetic
 slice's decision to leave 17/18 inspection unchanged.
+
+## Service adapter implementation decision
+
+The diagnostic service path will own an immutable Registry plus concrete Service
+catalog, verify implemented status and exact signatures before any guest storage,
+and reject mixed guest/catalog candidates. Require complete declared abstract
+object families (files, events, mutexes, threads, keys, errno) within one exact
+module/library/version scope; this is a conservative diagnostic policy, not an
+inference that console ABIs follow those groups. Dependency coverage is a separate
+explicit manifest, checked even for zero-use imports, never inferred from one
+matching function. Unknown ABI families cannot be synthesized from a NID.
+
+Loader-owned service entry slots are guest dispatch tokens, not host pointers or
+executable code. A supplied layout must reserve them against LOAD pages and
+explicit future stack/TLS/other regions. The image retains that layout and the
+exact catalog owner. Catalog tokens carry a fresh generation and reject use with
+another catalog; equal providers in one catalog use the same entry slot. Runtime
+translation of these tokens and future layout admission remain explicit gates.
+No public custom resolver trait can claim console/ABI readiness by implementation
+alone; all extension-produced diagnostic images retain the unverified policy gate.
