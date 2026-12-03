@@ -877,11 +877,12 @@ mod tests {
     #[test]
     fn public_plan_accepts_mesh_and_passthrough_user_data_at_s8() {
         let bytes = crate::testing::asm::S_ENDPGM.to_le_bytes();
-        let code = crate::program::CodeSlice::new(0, &bytes);
+        let code = crate::program::CodeSlice::new(0x1000, &bytes);
         for stage in [Stage::Geometry, Stage::Vertex] {
             let mut options = TranslateOptions::with_user_data(64, stage, 0);
             options.sgprs = vec![(8, InputValue::UserData(0)), (9, InputValue::UserData(1))];
-            let (program, _) = crate::program::decode_segment(&code, 0, Some(4), false).unwrap();
+            let (program, _) =
+                crate::program::decode_segment(&code, code.base, Some(4), false).unwrap();
             assert!(plan(program, &options).is_ok(), "stage {stage:?}");
         }
     }
