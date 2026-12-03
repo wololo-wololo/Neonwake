@@ -646,6 +646,9 @@ mod report {
         assert_ne!(s[3].definition, Definition::Undefined);
         assert_ne!(s[3].outcome, Outcome::Definition);
         assert_eq!(s[4].outcome, Outcome::MissingProvider);
+        // ImplementAA and UntypedAAAA have no relocation: an unreferenced
+        // undefined symbol with an implemented provider is still bound.
+        assert_eq!((s[4].relocation_uses, s[5].relocation_uses), (0, 0));
         let r = registry();
         let bound = preflight(&r, &report).unwrap();
         assert_eq!(

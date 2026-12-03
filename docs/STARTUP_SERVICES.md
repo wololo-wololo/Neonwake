@@ -229,7 +229,8 @@ kernel wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time
 to a monotonic deadline once. Before a wall origin is set it is `NotStarted`,
 never an implied zero offset. A wall time that has already passed becomes the
 current instant. `rdtscp()` returns the `Tsc` reading and `TSC_AUX` (0) for a
-translated `RDTSCP`. Readings take `&self`. Only the bootstrap mutates the start
+translated `RDTSCP`; a translated `RDPID` returns the same `TSC_AUX`. Readings
+take `&self`. Only the bootstrap mutates the start
 mark and the wall offset. All clock operations are O(1).
 
 ## Evidence
@@ -440,7 +441,9 @@ exactly.
   `relocation_uses == 0` does not prove a symbol is unused. Implemented:
   `preflight` never reads `relocation_uses`; test
   `real_report_blocks_missing_required_and_non_function_imports` asserts zero
-  uses for both blocked imports.
+  uses for both blocked imports, and
+  `real_report_binds_services_and_skips_guest_and_defined_symbols` asserts zero
+  uses for two imports that are still bound to implemented providers.
 - **Absolute wall-clock waits are converted to a monotonic deadline once, at
   wait start; later `set_wall` calls do not move them.** Decision: convert once,
   rather than follow wall changes (POSIX) or reject absolute waits — because it
@@ -455,11 +458,13 @@ exactly.
   the guest must see exactly `tsc_hz` ticks per monotonic second, which the host
   TSC does not guarantee. `RDTSCP` returns `TSC_AUX` = 0 in ECX — because the
   coordinator models no guest CPU placement, 0 is a valid CPU number, and the
-  host value would expose host CPU layout and vary between runs. Implemented:
-  `clock::TSC_AUX` and `GuestClock::rdtscp` in `nw-kernel`; test
+  host value would expose host CPU layout and vary between runs. `RDPID`
+  reads the same `TSC_AUX` MSR, so #63 must translate it to the same constant,
+  never pass it through. Implemented: `clock::TSC_AUX` and
+  `GuestClock::rdtscp` in `nw-kernel`; test
   `tsc_and_reported_frequency_agree_by_construction`. The translator's
-  `RDTSC`/`RDTSCP` lowering calls these; it lands with the #63 native import
-  path.
+  `RDTSC`/`RDTSCP`/`RDPID` lowering uses these; it lands with the #63 native
+  import path.
 - **Undefined `STT_NOTYPE` imports are treated as functions for provider
   binding.** Decision: function — because assemblers and linkers commonly emit
   undefined references as `STT_NOTYPE`, and a provider binding is a function
