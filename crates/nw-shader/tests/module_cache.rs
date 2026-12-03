@@ -5,8 +5,9 @@
 //! changed code evicts and recompiles. Descriptors are not part of a module.
 
 use nw_gpu::ngg::{
-    InputPrimitive, NggStage, OutputPrimitive, Passthrough, PositionSpace, ProvokingVertex,
-    SubgroupLimits, WaveSize,
+    ExportFormat, InputPrimitive, NggModule, NggRegister, NggRegisters, NggStage, OutputPrimitive,
+    Passthrough, PolygonMode, PolygonType, ProvokingVertex, SubgroupLimits, VertexTransform,
+    WaveSize,
 };
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory, Protection};
 use nw_shader::{
@@ -424,127 +425,243 @@ fn a_different_range_at_the_address_is_new_code() {
     assert_eq!(cache.len(), 1);
 }
 
-/// A wave64 NGG stage, as `nw_gpu::ngg` decodes one.
+/// A wave64 NGG stage as Mesa programs one, decoded by `nw_gpu::ngg`: 8 user
+/// SGPRs, the default float mode, clip-space positions in pos0.
 fn ngg() -> NggStage {
-    NggStage {
-        wave: WaveSize::Wave64,
-        lds_bytes: 4096,
-        vgprs: 64,
-        user_sgprs: 8,
-        es_vgpr_components: 1,
-        gs_vgpr_components: 1,
-        geometry_shader: false,
-        fast_launch: false,
-        passthrough: Passthrough::Off,
-        limits: SubgroupLimits {
-            vertices: 128,
-            primitives: 64,
-            instanced_primitives: 64,
-            output_vertices: 128,
-            amplification: 1,
-            threads: 0,
-            group_primitives: 64,
-            group_vertices: 128,
-            break_at_instance_end: false,
-        },
-        input: InputPrimitive::TriList,
-        output: OutputPrimitive::TriStrip,
-        provoking: ProvokingVertex::First,
-        position: PositionSpace::Clip,
+    use NggRegister as R;
+    let mut r = NggRegisters::default();
+    for (register, value) in [
+        (R::SpiShaderPgmRsrc1Gs, 7 | 0xC0 << 12 | 1 << 21 | 1 << 29),
+        (R::SpiShaderPgmRsrc2Gs, 8 << 1 | 3 << 16 | 8 << 19),
+        (R::SpiShaderPgmLoEs, 0x10),
+        (R::SpiShaderPgmHiEs, 0),
+        (R::VgtShaderStagesEn, 2 << 3 | 1 << 13),
+        (R::GeCntl, 64 | 128 << 9),
+        (R::GeNggSubgrpCntl, 1),
+        (R::GeMaxOutputPerSubgroup, 128),
+        (R::VgtGsOnchipCntl, 128 | 64 << 11 | 64 << 22),
+        (R::VgtPrimitiveType, 4),
+        (R::VgtGsOutPrimType, 2),
+        (R::VgtPrimitiveidEn, 0),
+        (R::PaClVteCntl, 0x3F | 1 << 10),
+        (R::PaSuScModeCntl, 0),
+        (R::PaScModeCntl0, 0),
+        (R::PaClVsOutCntl, 0),
+        (R::PaClNggCntl, 0),
+        (R::SpiVsOutConfig, 1 << 1),
+        (R::SpiShaderPosFormat, 4),
+        (R::SpiShaderIdxFormat, 1),
+    ] {
+        r.set(register, value);
     }
+    NggStage::decode(&r).unwrap()
 }
 
-/// A mesh request is checked against its NGG stage, then refused: the
-/// lowering does not exist yet, and nothing is cached.
-#[test]
-fn mesh_requests_are_checked_and_refused() {
+/// A geometry translation matching [`ngg`].
+fn geometry(wave: u32) -> TranslateOptions {
+    TranslateOptions::with_user_data(wave, Stage::Geometry, 8)
+}
+
+/// The error of a mesh request for `module` with `options`.
+fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
     let code = program(7);
     let (mem, mapping) = fixture(&code);
-    let range = mapping.range();
     let mut cache = ModuleCache::new();
-    let mesh = Lowering::Mesh { ngg: ngg() };
-    let mut request = |options: &TranslateOptions, lowering| {
-        cache.module(&mem, mapping, range, options, lowering).err()
-    };
+    let error = cache
+        .module(
+            &mem,
+            mapping,
+            mapping.range(),
+            options,
+            Lowering::Mesh { ngg: module },
+        )
+        .err();
+    // A refused request caches nothing.
+    assert!(cache.is_empty());
+    assert_eq!(cache.statistics(), stats(0, 0, 0, 0));
+    error
+}
+
+/// A mesh request must match the stage's translation, then is refused: the
+/// lowering does not exist yet.
+#[test]
+fn mesh_requests_are_checked_and_refused() {
+    let module = ngg().module;
     assert_eq!(
-        request(&TranslateOptions::compute(64, 8), mesh),
+        mesh_error(&TranslateOptions::compute(64, 8), module),
         Some(Error::NggStage(Stage::Compute))
     );
-    let geometry = |wave| TranslateOptions::with_user_data(wave, Stage::Geometry, 8);
     assert_eq!(
-        request(&geometry(32), mesh),
+        mesh_error(&geometry(32), module),
         Some(Error::NggWaveSize {
             options: 32,
             registers: 64
         })
     );
-    assert_eq!(
-        request(&geometry(64), mesh),
-        Some(Error::MeshNotImplemented)
-    );
-    let wave32 = Lowering::Mesh {
-        ngg: NggStage {
-            wave: WaveSize::Wave32,
-            ..ngg()
+    // RSRC1_GS float controls must be the translation's.
+    let registers = FloatMode::default();
+    for options in [
+        FloatMode {
+            mode: 0xF0,
+            ..registers
         },
-    };
+        FloatMode {
+            dx10_clamp: false,
+            ..registers
+        },
+        FloatMode {
+            ieee: true,
+            ..registers
+        },
+        FloatMode {
+            fp16_overflow: true,
+            ..registers
+        },
+    ] {
+        let mut request = geometry(64);
+        request.float_mode = options;
+        assert_eq!(
+            mesh_error(&request, module),
+            Some(Error::NggFloatMode { options, registers })
+        );
+    }
+    let mut float = module;
+    float.float.ieee = true;
+    let mut request = geometry(64);
+    request.float_mode.ieee = true;
+    assert_eq!(mesh_error(&request, float), Some(Error::MeshNotImplemented));
+    // At most the user SGPRs RSRC2_GS loads.
     assert_eq!(
-        request(&geometry(64), wave32),
-        Some(Error::NggWaveSize {
-            options: 64,
-            registers: 32
+        mesh_error(
+            &TranslateOptions::with_user_data(64, Stage::Geometry, 9),
+            module
+        ),
+        Some(Error::NggUserData {
+            options: 9,
+            registers: 8
         })
     );
-    assert_eq!(
-        request(&geometry(32), wave32),
-        Some(Error::MeshNotImplemented)
-    );
-    assert!(cache.is_empty());
-    assert_eq!(cache.statistics(), stats(0, 0, 0, 0));
+    for user in [0, 8] {
+        assert_eq!(
+            mesh_error(
+                &TranslateOptions::with_user_data(64, Stage::Geometry, user),
+                module
+            ),
+            Some(Error::MeshNotImplemented)
+        );
+    }
 }
 
-/// Every field of the NGG stage selects a distinct lowering, the key the
-/// cache compares variants by.
+/// The mesh lowering's v1 policy rejects each unsupported decoded field by
+/// name; the supported alternatives pass.
 #[test]
-fn each_ngg_field_is_part_of_the_lowering_key() {
+fn mesh_policy_rejections_name_their_field() {
+    let base = ngg().module;
+    let rejected = |change: &dyn Fn(&mut NggModule), field, value| {
+        let mut module = base;
+        change(&mut module);
+        assert_eq!(
+            mesh_error(&geometry(64), module),
+            Some(Error::MeshPolicy { field, value }),
+            "{field}"
+        );
+    };
+    rejected(&|m| m.fast_launch = true, "GS_FAST_LAUNCH", 1);
+    rejected(&|m| m.wave = WaveSize::Wave32, "GS_W32_EN", 1);
+    rejected(&|m| m.output = OutputPrimitive::RectList, "OUTPRIM_TYPE", 3);
+    rejected(
+        &|m| {
+            m.polygon_mode = PolygonMode::Dual {
+                front: PolygonType::Lines,
+                back: PolygonType::Triangles,
+            }
+        },
+        "POLY_MODE",
+        1,
+    );
+    rejected(&|m| m.line_stipple = true, "LINE_STIPPLE_ENABLE", 1);
+    rejected(&|m| m.exports.primitive_params = 2, "PRIM_EXPORT_COUNT", 2);
+    rejected(&|m| m.exports.half_pack = true, "VS_HALF_PACK", 1);
+    for (format, value) in [
+        (ExportFormat::OneComponent, 1),
+        (ExportFormat::TwoComponents, 2),
+        (ExportFormat::FourCompressed, 3),
+    ] {
+        rejected(
+            &|m| m.exports.positions[3] = format,
+            "POS_EXPORT_FORMAT",
+            value,
+        );
+    }
+    rejected(
+        &|m| m.outputs.render_target_index = true,
+        "USE_VTX_RENDER_TARGET_INDX",
+        1,
+    );
+    rejected(
+        &|m| m.outputs.viewport_index = true,
+        "USE_VTX_VIEWPORT_INDX",
+        1,
+    );
+    rejected(&|m| m.outputs.edge_flag = true, "USE_VTX_EDGE_FLAG", 1);
+    rejected(&|m| m.outputs.vrs_rate = true, "USE_VTX_VRS_RATE", 1);
+    rejected(&|m| m.outputs.line_width = true, "USE_VTX_LINE_WIDTH", 1);
+    rejected(&|m| m.transform.w0_fmt = false, "PA_CL_VTE_CNTL", 0);
+    rejected(&|m| m.transform.offset[1] = false, "PA_CL_VTE_CNTL", 0);
+
+    let accepted = |change: &dyn Fn(&mut NggModule)| {
+        let mut module = base;
+        change(&mut module);
+        assert_eq!(
+            mesh_error(&geometry(64), module),
+            Some(Error::MeshNotImplemented)
+        );
+    };
+    accepted(&|_| {});
+    accepted(&|m| m.provoking = ProvokingVertex::Last);
+    accepted(&|m| m.output = OutputPrimitive::PointList);
+    accepted(&|m| m.output = OutputPrimitive::LineStrip);
+    accepted(&|m| m.passthrough = Passthrough::NoMessage);
+    accepted(&|m| m.exports.positions = [ExportFormat::FourComponents; 5]);
+    accepted(&|m| m.exports.positions = [ExportFormat::None; 5]);
+    accepted(&|m| {
+        m.outputs.point_size = true;
+        m.outputs.kill_flag = true;
+        m.outputs.clip_distances = 0xFF;
+    });
+    accepted(&|m| {
+        m.transform = VertexTransform {
+            scale: [false; 3],
+            offset: [false; 3],
+            xy_fmt: true,
+            z_fmt: true,
+            w0_fmt: false,
+        }
+    });
+}
+
+/// The cache keys mesh variants on the module part of the stage only: what
+/// the subgroup former consumes can't split variants, and every module
+/// field can.
+#[test]
+fn the_mesh_key_is_the_module_part_of_the_stage() {
     let base = ngg();
-    let limits = base.limits;
-    let changed = [
+    let key = |stage: NggStage| Lowering::Mesh { ngg: stage.module };
+    // Former and draw fields: the same key.
+    let former = [
         NggStage {
-            wave: WaveSize::Wave32,
+            program: 0x2000,
             ..base
         },
+        NggStage { vgprs: 64, ..base },
         NggStage {
-            lds_bytes: 4608,
-            ..base
-        },
-        NggStage { vgprs: 68, ..base },
-        NggStage {
-            user_sgprs: 9,
-            ..base
-        },
-        NggStage {
-            es_vgpr_components: 2,
-            ..base
-        },
-        NggStage {
-            gs_vgpr_components: 2,
-            ..base
-        },
-        NggStage {
-            geometry_shader: true,
-            ..base
-        },
-        NggStage {
-            fast_launch: true,
-            ..base
-        },
-        NggStage {
-            passthrough: Passthrough::On,
-            ..base
-        },
-        NggStage {
-            passthrough: Passthrough::NoMessage,
+            limits: SubgroupLimits {
+                vertices: 96,
+                primitives: 32,
+                group_primitives: 32,
+                break_at_instance_end: true,
+                ..base.limits
+            },
             ..base
         },
         NggStage {
@@ -552,66 +669,55 @@ fn each_ngg_field_is_part_of_the_lowering_key() {
             ..base
         },
         NggStage {
-            output: OutputPrimitive::LineStrip,
+            primitive_id: true,
+            primitive_id_no_reset: true,
             ..base
         },
         NggStage {
-            provoking: ProvokingVertex::Last,
-            ..base
-        },
-        NggStage {
-            position: PositionSpace::Window,
+            vertex_reuse_off: true,
+            index_buffer_edge_flags: true,
+            vertex_reuse_depth: 14,
             ..base
         },
     ];
-    let changed_limits = [
-        SubgroupLimits {
-            vertices: 127,
-            ..limits
+    for stage in former {
+        assert_ne!(stage, base);
+        assert_eq!(key(stage), key(base));
+    }
+    // Each module field: a distinct key.
+    let changes: [&dyn Fn(&mut NggModule); 17] = [
+        &|m| m.wave = WaveSize::Wave32,
+        &|m| m.fast_launch = true,
+        &|m| m.passthrough = Passthrough::On,
+        &|m| m.lds_bytes += 512,
+        &|m| m.user_sgprs += 1,
+        &|m| m.es_vgpr_components = 0,
+        &|m| m.gs_vgpr_components = 2,
+        &|m| m.float.mode = 0xF0,
+        &|m| m.output = OutputPrimitive::LineStrip,
+        &|m| m.provoking = ProvokingVertex::Last,
+        &|m| m.provoking_reuse_disabled = true,
+        &|m| m.outputs.clip_distances = 1,
+        &|m| m.exports.param_count_minus_one = 0,
+        &|m| m.exports.index = ExportFormat::TwoComponents,
+        &|m| m.transform.w0_fmt = false,
+        &|m| {
+            m.polygon_mode = PolygonMode::Dual {
+                front: PolygonType::Points,
+                back: PolygonType::Points,
+            }
         },
-        SubgroupLimits {
-            primitives: 63,
-            ..limits
-        },
-        SubgroupLimits {
-            instanced_primitives: 65,
-            ..limits
-        },
-        SubgroupLimits {
-            output_vertices: 127,
-            ..limits
-        },
-        SubgroupLimits {
-            amplification: 2,
-            ..limits
-        },
-        SubgroupLimits {
-            threads: 1,
-            ..limits
-        },
-        SubgroupLimits {
-            group_primitives: 63,
-            ..limits
-        },
-        SubgroupLimits {
-            group_vertices: 127,
-            ..limits
-        },
-        SubgroupLimits {
-            break_at_instance_end: true,
-            ..limits
-        },
-    ]
-    .map(|limits| NggStage { limits, ..base });
-    let mut lowerings: Vec<Lowering> = [base]
-        .into_iter()
-        .chain(changed)
-        .chain(changed_limits)
-        .map(|ngg| Lowering::Mesh { ngg })
-        .collect();
-    lowerings.extend([LOCAL, Lowering::Vertex, Lowering::Pixel]);
-    for (i, a) in lowerings.iter().enumerate() {
-        for (j, b) in lowerings.iter().enumerate() {
+        &|m| m.line_stipple = true,
+    ];
+    let mut keys = vec![key(base)];
+    for change in changes {
+        let mut stage = base;
+        change(&mut stage.module);
+        keys.push(key(stage));
+    }
+    keys.extend([LOCAL, Lowering::Vertex, Lowering::Pixel]);
+    for (i, a) in keys.iter().enumerate() {
+        for (j, b) in keys.iter().enumerate() {
             assert_eq!(a == b, i == j, "{a:?} {b:?}");
         }
     }
