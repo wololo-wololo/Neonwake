@@ -120,9 +120,12 @@ impl From<Error> for End {
 }
 type Body = Arc<dyn Fn(&mut Guest, u64) -> Result<u64, End> + Send + Sync>;
 
-/// A scripted guest thread: imports through its participant.
+/// A scripted guest thread: imports through its participant. A callback
+/// runs the body registered at its entry, as the native runtime would run
+/// the guest function there.
 struct Guest {
     participant: Participant<ModelPort>,
+    bodies: Arc<BTreeMap<u64, Body>>,
 }
 impl Guest {
     fn call(&mut self, service: Service, args: &[u64]) -> Result<i64, End> {
@@ -133,9 +136,33 @@ impl Guest {
             args: regs,
             rsp: GuestVa(STACK),
         };
-        match self.participant.call(request)? {
+        let reply = self.participant.call(request)?;
+        match self.follow(reply)? {
             Reply::Return { rax, .. } => Ok(rax as i64),
             Reply::Exit { value } => Err(End::Exit(value)),
+            Reply::Callback { .. } => Err(End::Fail(Error::Host)),
+        }
+    }
+    /// Runs callbacks until an answer that is not one (`runtime::follow`).
+    fn follow(&mut self, mut reply: Reply) -> Result<Reply, End> {
+        while let Reply::Callback { entry, args } = reply {
+            let body = self.bodies.get(&entry.0).cloned();
+            let body = body.ok_or(End::Fail(Error::MissingFunction))?;
+            let rax = body(self, args[0])?;
+            reply = self.participant.returned(rax)?;
+        }
+        Ok(reply)
+    }
+    /// The end of a body: the exit calls the native runtime makes
+    /// (`runtime::end`), then the thread's value.
+    fn end(&mut self, result: Result<u64, End>) -> Result<u64, End> {
+        let value = result?;
+        let Some(reply) = self.participant.exiting(value)? else {
+            return Ok(value);
+        };
+        match self.follow(reply)? {
+            Reply::Exit { value } => Ok(value),
+            _ => Err(End::Fail(Error::OutOfOrder)),
         }
     }
     fn word(&mut self, at: u64) -> Result<u64, End> {
@@ -181,6 +208,7 @@ struct Launch {
     participant: Participant<ModelPort>,
     block: ThreadBlock,
     body: Body,
+    bodies: Arc<BTreeMap<u64, Body>>,
     arg: u64,
     tag: u64,
 }
@@ -210,7 +238,7 @@ struct Driver {
     pool: Arc<Mutex<ThreadPool>>,
     memory: Memory,
     _kernel: Kernel,
-    bodies: BTreeMap<u64, Body>,
+    bodies: Arc<BTreeMap<u64, Body>>,
     launches: Vec<Launch>,
     exits: (Sender<Exit>, Receiver<Exit>),
     workers: Vec<JoinHandle<()>>,
@@ -256,11 +284,16 @@ fn launch(
             participant,
             block,
             body,
+            bodies,
             arg,
             tag,
         } = launch;
-        let mut guest = Guest { participant };
-        let result = outcome(body(&mut guest, arg));
+        let mut guest = Guest {
+            participant,
+            bodies,
+        };
+        let result = body(&mut guest, arg);
+        let result = outcome(guest.end(result));
         guest.participant.exit();
         pool.lock().unwrap().release(&block).unwrap();
         let _ = exits.send((tag, result));
@@ -327,7 +360,7 @@ impl Driver {
             pool: Arc::new(Mutex::new(pool)),
             memory,
             _kernel: kernel,
-            bodies: BTreeMap::new(),
+            bodies: Arc::new(BTreeMap::new()),
             launches: Vec::new(),
             exits: channel(),
             workers: Vec::new(),
@@ -343,7 +376,7 @@ impl Driver {
         entry: u64,
         f: impl Fn(&mut Guest, u64) -> Result<u64, End> + Send + Sync + 'static,
     ) {
-        self.bodies.insert(entry, Arc::new(f));
+        Arc::make_mut(&mut self.bodies).insert(entry, Arc::new(f));
     }
     fn standard_bodies(&mut self) {
         self.body(E_RET, |_, arg| Ok(arg * 3 + 1));
@@ -445,12 +478,17 @@ impl Driver {
         let pool = self.pool.clone();
         let notifier = self.coordinator.notifier();
         let started = self.started.clone();
+        let bodies = self.bodies.clone();
         let worker = thread::spawn(move || {
             while !started.load(Ordering::SeqCst) {
                 thread::yield_now();
             }
-            let mut guest = Guest { participant };
+            let mut guest = Guest {
+                participant,
+                bodies,
+            };
             let result = body(&mut guest);
+            let result = guest.end(result);
             guest.participant.exit();
             pool.lock().unwrap().release(&block).unwrap();
             notifier.notify();
@@ -500,6 +538,7 @@ impl Driver {
                             participant,
                             block,
                             body,
+                            bodies: bodies.clone(),
                             arg: spawn.arg,
                             tag: spawn.handle,
                         });
@@ -540,12 +579,12 @@ impl Driver {
         let mut sealed = self.coordinator.seal(quiesced).map_err(|e| e.1)?;
         let now = now(self.dispatcher.clock()).unwrap();
         self.dispatcher.waits().expire(now);
-        let requests: Vec<_> = sealed.requests().collect();
+        let calls: Vec<_> = sealed.calls().collect();
         let mut served = Ok(());
-        for (id, request) in requests {
+        for (id, call) in calls {
             served = served.and_then(|()| {
                 self.dispatcher
-                    .serve(&self.coordinator, &mut sealed, id, request)
+                    .answer(&self.coordinator, &mut sealed, id, call)
             });
         }
         let served = served
@@ -903,7 +942,7 @@ fn key_values_are_per_thread_and_keys_follow_libthr_limits() {
 }
 
 #[test]
-fn key_destructors_that_would_run_stop_the_session_and_others_do_not() {
+fn exits_that_need_no_destructor_call_are_clean() {
     // Exits that need no destructor call are clean.
     let mut d = Driver::new(Limits::DEFAULT);
     let gate = d.gate();
@@ -937,26 +976,140 @@ fn key_destructors_that_would_run_stop_the_session_and_others_do_not() {
     .unwrap();
     d.finish(main).unwrap();
     d.close_clean();
+}
 
-    // A thread exits holding a value under a key with a destructor: the
-    // destructor cannot run, so the session ends instead of skipping it.
-    let mut d = Driver::new(Limits::DEFAULT);
-    let main = d.main(|g| {
-        let key = g.call(Service::KeyCreate, &[0xd0d0])? as u64;
-        let h = g.create(E_SET, key | 3 << 32, 0)? as u64;
-        g.join(h, OUT)?;
-        Ok(0)
+/// Destructor bodies: each logs `(entry, value, its key's value as it sees
+/// it)`; D2 sets its key again while the value is below 0x24, D3 always
+/// does, and D4 calls `ThreadExit`. Keys 1 to 4 have D1 to D4.
+const E_D1: u64 = 0x5000_1100;
+const E_D2: u64 = 0x5000_1200;
+const E_D3: u64 = 0x5000_1300;
+const E_D4: u64 = 0x5000_1400;
+/// arg 0/1: sets key 2 then key 1, then returns 0x55 / calls ThreadExit
+/// with 0x77; arg 3/4: sets that key only, then returns 0x55.
+const E_SETS: u64 = 0x5000_1500;
+type Log = Arc<Mutex<Vec<(u64, u64, i64)>>>;
+
+fn destructors(d: &mut Driver) -> Log {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    for (key, entry) in [E_D1, E_D2, E_D3, E_D4].into_iter().enumerate() {
+        let key = key as u64 + 1;
+        let log = log.clone();
+        d.body(entry, move |g, value| {
+            let seen = g.call(Service::KeyGetValue, &[key])?;
+            log.lock().unwrap().push((entry, value, seen));
+            let again = match entry {
+                E_D2 => value < 0x24,
+                E_D3 => true,
+                _ => false,
+            };
+            if again {
+                assert_eq!(g.call(Service::KeySetValue, &[key, value + 1])?, 0);
+            }
+            if entry == E_D4 {
+                g.call(Service::ThreadExit, &[0xdead])?;
+            }
+            Ok(0)
+        });
+    }
+    d.body(E_SETS, |g, arg| {
+        if arg >= 3 {
+            assert_eq!(g.call(Service::KeySetValue, &[arg, 0x30])?, 0);
+            return Ok(0x55);
+        }
+        assert_eq!(g.call(Service::KeySetValue, &[2, 0x22])?, 0);
+        assert_eq!(g.call(Service::KeySetValue, &[1, 0x11])?, 0);
+        if arg == 1 {
+            g.call(Service::ThreadExit, &[0x77])?;
+        }
+        Ok(0x55)
     });
+    log
+}
+
+/// Creates keys 1 to 4 with D1 to D4, then runs `E_SETS` with `arg` and
+/// joins it: its value.
+fn run_sets(g: &mut Guest, arg: u64) -> Result<u64, End> {
+    for (key, entry) in [E_D1, E_D2, E_D3, E_D4].into_iter().enumerate() {
+        assert_eq!(g.call(Service::KeyCreate, &[entry])?, key as i64 + 1);
+    }
+    let h = g.create(E_SETS, arg, 0)? as u64;
+    assert_eq!(g.join(h, OUT)?, 0);
+    g.word(OUT)
+}
+
+#[test]
+fn key_destructors_run_as_callbacks_on_the_exiting_thread() {
+    // A return and a ThreadExit both run the destructors on the exiting
+    // thread, in key order (key 1 before key 2, although set after it),
+    // each value cleared before its call; D2 sets its key again twice, so
+    // it runs in passes 1 to 3; then the joiner gets the exit value.
+    for (arg, value) in [(0, 0x55), (1, 0x77)] {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let log = destructors(&mut d);
+        let main = d.main(move |g| run_sets(g, arg));
+        assert_eq!(d.finish(main).unwrap(), value);
+        d.close_clean();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                (E_D1, 0x11, 0),
+                (E_D2, 0x22, 0),
+                (E_D2, 0x23, 0),
+                (E_D2, 0x24, 0)
+            ]
+        );
+    }
+    // A destructor that always sets its key again runs once per pass, four
+    // times; the value left after the last pass is dropped.
+    let mut d = Driver::new(Limits::DEFAULT);
+    let log = destructors(&mut d);
+    let main = d.main(|g| run_sets(g, 3));
+    assert_eq!(d.finish(main).unwrap(), 0x55);
+    d.close_clean();
+    let calls: Vec<_> = (0x30..0x34).map(|v| (E_D3, v, 0)).collect();
+    assert_eq!(*log.lock().unwrap(), calls);
+    // `pthread_exit` inside a destructor: libthr panics, so the session
+    // ends with ExitInDestructor.
+    let mut d = Driver::new(Limits::DEFAULT);
+    let log = destructors(&mut d);
+    let main = d.main(|g| run_sets(g, 4));
     let ran = d.run_while(|_| !main.worker.is_finished());
-    assert_eq!(ran, Err(Error::KeyDestructor(0xd0d0)));
-    assert_eq!(d.coordinator.failure(), Some(Error::KeyDestructor(0xd0d0)));
-    // The refusal changed nothing: the thread is still live.
-    assert_eq!(d.dispatcher.threads(), 2);
+    assert_eq!(ran, Err(Error::ExitInDestructor));
+    assert_eq!(d.coordinator.failure(), Some(Error::ExitInDestructor));
+    assert_eq!(*log.lock().unwrap(), [(E_D4, 0x30, 0)]);
     assert!(matches!(
         main.worker.join().unwrap(),
         Err(End::Fail(Error::Closed))
     ));
     d.join_workers();
+}
+
+/// FreeBSD: the main thread's return is process exit (`exit`), which runs
+/// no key destructors; only its `pthread_exit` runs them.
+#[test]
+fn the_main_threads_return_runs_no_destructors_but_its_thread_exit_does() {
+    for (exit, expected) in [(false, Ok(0x66)), (true, Err(0x67))] {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let log = destructors(&mut d);
+        let main = d.main(move |g| {
+            assert_eq!(g.call(Service::KeyCreate, &[E_D1])?, 1);
+            assert_eq!(g.call(Service::KeySetValue, &[1, 0x11])?, 0);
+            if exit {
+                g.call(Service::ThreadExit, &[0x67])?;
+            }
+            Ok(0x66)
+        });
+        let ended = match d.finish(main) {
+            Ok(value) => Ok(value),
+            Err(End::Exit(value)) => Err(value),
+            Err(End::Fail(error)) => panic!("{error:?}"),
+        };
+        assert_eq!(ended, expected);
+        d.close_clean();
+        let calls = if exit { vec![(E_D1, 0x11, 0)] } else { vec![] };
+        assert_eq!(*log.lock().unwrap(), calls);
+    }
 }
 
 #[test]
@@ -1064,7 +1217,12 @@ fn cancel_before_start_drains_pending_creates_without_launching_threads() {
     let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
     let (id, request) = sealed.requests().next().unwrap();
     d.dispatcher
-        .serve(&d.coordinator, &mut sealed, id, request)
+        .answer(
+            &d.coordinator,
+            &mut sealed,
+            id,
+            crate::coordinator::Call::Import(request),
+        )
         .unwrap();
     assert!(d.dispatcher.has_spawns());
     assert_eq!(d.dispatcher.threads(), 1);
@@ -1176,9 +1334,9 @@ fn a_create_is_answered_only_by_start_threads() {
     while !d.coordinator.wait_for_request(LONG).unwrap().is_request() {}
     let quiesced = d.coordinator.quiesce(LONG).unwrap();
     let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
-    let (id, request) = sealed.requests().next().unwrap();
+    let (id, call) = sealed.calls().next().unwrap();
     d.dispatcher
-        .serve(&d.coordinator, &mut sealed, id, request)
+        .answer(&d.coordinator, &mut sealed, id, call)
         .unwrap();
     assert!(d.dispatcher.has_spawns());
     // A foreign session must neither invoke a write-capable start nor
@@ -1244,10 +1402,10 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     let mut threads = Threads::new();
     let slot = |i| ParticipantId::for_test(i);
     let a = threads
-        .attach(&mut waits, slot(0), GuestVa(0x80), true)
+        .attach(&mut waits, slot(0), GuestVa(0x80), true, false)
         .unwrap();
     assert_eq!(
-        threads.attach(&mut waits, slot(0), GuestVa(0x80), true),
+        threads.attach(&mut waits, slot(0), GuestVa(0x80), true, false),
         Err(WaitError::Busy)
     );
     assert_eq!(threads.caller(slot(0)), Ok(a));
@@ -1280,7 +1438,7 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     assert_eq!(threads.live(), 0);
     // A guest fault is returned for the driver to abort with.
     let c = threads
-        .attach(&mut waits, slot(2), GuestVa(0x90), false)
+        .attach(&mut waits, slot(2), GuestVa(0x90), false, false)
         .unwrap();
     let fault = Error::Memory(MemoryError::Permission);
     assert_eq!(threads.exited(&mut waits, c.raw(), Err(fault)), Err(fault));
@@ -1292,7 +1450,7 @@ fn a_refused_key_destructor_changes_nothing() {
     let mut threads = Threads::new();
     let slot = ParticipantId::for_test(3);
     let thread = threads
-        .attach(&mut waits, slot, GuestVa(0x80), true)
+        .attach(&mut waits, slot, GuestVa(0x80), true, false)
         .unwrap();
     let key = threads.keys.create(0xd0).unwrap();
     assert_eq!(threads.set(slot, key, 9), Ok(Ok(0)));

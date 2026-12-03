@@ -122,7 +122,7 @@ impl Guest {
         };
         match self.participant.call(request)? {
             Reply::Return { rax, .. } => Ok(rax),
-            Reply::Exit { .. } => Err(Error::Host),
+            Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
         }
     }
     fn read(&mut self, address: u64) -> Result<u64, Error> {

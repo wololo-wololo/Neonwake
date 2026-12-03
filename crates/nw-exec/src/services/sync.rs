@@ -78,9 +78,10 @@ impl Objects {
         participant: ParticipantId,
         errno: GuestVa,
         joinable: bool,
+        main: bool,
     ) -> Result<Handle, WaitError> {
         self.threads
-            .attach(&mut self.waits, participant, errno, joinable)
+            .attach(&mut self.waits, participant, errno, joinable, main)
     }
     fn caller(&self, participant: ParticipantId) -> Result<Handle, Error> {
         self.threads.caller(participant)

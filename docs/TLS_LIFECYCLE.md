@@ -733,8 +733,10 @@ after the restructuring).
 - TLS loads are 8-byte, `fs:[-64..=-8]` only (the #17 translator); `fs:0` and
   stores are not admitted yet. A TLS store, once admitted, must update or
   clear the cache.
-- No callbacks into guest code, no `Reply::Spawn`; thread creation from a
-  guest import is #67's dispatcher.
+- Guest callbacks (`Reply::Callback`, EXECUTION_COORDINATOR.md) run on the
+  participant's host stack below its frames, like the frame copy; nested
+  entries on the guest stack wait for #64. No `Reply::Spawn`; thread
+  creation from a guest import is #67's dispatcher.
 - Threads beyond the pool need #64's refreeze (see the pool decision).
 - The benchmark covers one machine under load from other builds.
 - Linux builds without the `thread` module (no native runtime).

@@ -188,7 +188,7 @@ impl Guest {
         };
         match self.participant.call(request)? {
             Reply::Return { rax, .. } => Ok(rax as i64),
-            Reply::Exit { .. } => Err(Error::Host),
+            Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
         }
     }
     /// Writes a NUL-terminated path at DATA and returns its address.
@@ -309,12 +309,12 @@ impl Driver {
         self.epochs += 1;
         let now = super::super::waits::now(self.dispatcher.clock()).unwrap();
         self.dispatcher.waits().expire(now);
-        let requests: Vec<_> = sealed.requests().collect();
+        let calls: Vec<_> = sealed.calls().collect();
         let mut served = Ok(());
-        for (id, request) in requests {
+        for (id, call) in calls {
             served = served.and_then(|()| {
                 self.dispatcher
-                    .serve(&self.coordinator, &mut sealed, id, request)
+                    .answer(&self.coordinator, &mut sealed, id, call)
             });
         }
         let served = served.and_then(|()| {
@@ -1913,4 +1913,38 @@ fn an_empty_dispatcher_rejects_another_session_before_pumping() {
     );
     other.coordinator.close(sealed).map_err(|e| e.1).unwrap();
     assert_eq!(origin.end(), 0);
+}
+
+#[test]
+fn exit_answers_are_bound_to_the_dispatchers_coordinator() {
+    let mut owner = Driver::new(false);
+    let mut foreign = Driver::new(false);
+    let guest = owner.guests(1).pop().unwrap();
+    let id = guest.participant.id();
+    let stopped = foreign.coordinator.quiesce(LONG).unwrap();
+    let mut sealed = foreign.coordinator.seal(stopped).map_err(|e| e.1).unwrap();
+    for call in [Call::Exiting { value: 91 }, Call::Returned { rax: 17 }] {
+        assert_eq!(
+            owner
+                .dispatcher
+                .answer(&foreign.coordinator, &mut sealed, id, call),
+            Err(Error::StaleCapability)
+        );
+        assert_eq!(
+            owner
+                .dispatcher
+                .answer(&owner.coordinator, &mut sealed, id, call),
+            Err(Error::StaleCapability)
+        );
+    }
+    // Neither the failed begin-exit nor unwind consumed the owning thread's state.
+    assert_eq!(
+        owner.dispatcher.sync.threads.begin_exit(id, 42),
+        Ok(Reply::Exit { value: 42 })
+    );
+    guest.participant.exit();
+    owner.dispatcher.exited(guest.thread.raw(), Ok(42)).unwrap();
+    foreign.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    owner.end();
+    foreign.end();
 }

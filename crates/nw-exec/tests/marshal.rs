@@ -232,7 +232,7 @@ fn results_extend_by_width_and_signedness() {
             assert_eq!(rdx, 0);
             rax
         }
-        Reply::Exit { .. } => panic!("a result is a return"),
+        Reply::Exit { .. } | Reply::Callback { .. } => panic!("a result is a return"),
     };
     let garbage = 0xdead_beef_0000_0000;
     assert_eq!(rax(narrow(Width::W32, true), garbage | 0xffff_fff2), EFAULT);

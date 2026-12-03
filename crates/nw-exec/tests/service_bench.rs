@@ -730,7 +730,12 @@ impl Driver {
         for &(id, request) in pending[..count].iter().flatten() {
             let serving = Instant::now();
             self.dispatcher
-                .serve(&self.coordinator, &mut sealed, id, request)
+                .answer(
+                    &self.coordinator,
+                    &mut sealed,
+                    id,
+                    nw_exec::coordinator::Call::Import(request),
+                )
                 .unwrap();
             if self.serving.len() < self.serving.capacity() {
                 self.serving.push(nanos(serving.elapsed()));

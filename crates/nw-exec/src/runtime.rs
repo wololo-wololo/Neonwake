@@ -219,7 +219,14 @@ impl Runtime {
     /// guest's stack slot). The copy is one-way: a service write to it is not
     /// seen by the guest. The reply's RAX and RDX are the guest's on return.
     /// An `Err` from the call or the copy ends the run with that error.
-    /// Guest callbacks are not available: a reply cannot call guest code.
+    /// A [`Reply::Callback`] runs its guest function on this thread, below
+    /// the import's frames, and posts its RAX ([`Participant::returned`]);
+    /// the answer continues the import (see `follow`). The callback's own
+    /// imports write the same frame copy, so a service that needs the
+    /// pending import's stack words reads them when first served. A run
+    /// whose end was asked for ([`crate::coordinator::Coordinator::call_at_exit`])
+    /// posts [`Participant::exiting`] after the entry returns and runs the
+    /// callbacks of the answer before the participant exits.
     ///
     /// The frame's canonical backing bytes must not overlap any live native
     /// participant frame, including aliases and runs of other runtimes or
@@ -506,23 +513,19 @@ impl Runtime {
                         None => native::invoke(code.address(), args, poll_cell),
                     }
                 };
+                // Exit callbacks run before the state is taken: their
+                // imports, polls and TLS loads need it.
+                let ended = end(value, entry);
                 // Dropping the state exits the participant.
-                let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
-                if state.cancel.load(Ordering::Acquire) {
-                    return Err(Error::Cancelled);
+                let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
+                match ended {
+                    // A thread-exit answer ended the guest frames on
+                    // purpose: there is no return target to check.
+                    Err(Error::Exited) if !state.cancel.load(Ordering::Acquire) => {
+                        state.exited.ok_or(Error::Host)
+                    }
+                    ended => ended,
                 }
-                // A thread-exit answer ended the guest frames on purpose:
-                // there is no return target to check.
-                if let (Some(Error::Exited), Some(value)) = (state.error, state.exited) {
-                    return Ok(value);
-                }
-                if let Some(error) = state.error {
-                    return Err(error);
-                }
-                if let Some(entry) = entry {
-                    returned(&entry, &mut state)?;
-                }
-                Ok(value)
             })
         };
         // A guest thread runs on the calling thread unless that thread is
@@ -771,21 +774,117 @@ fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
         let reply = participant.call(request);
         // The call parked: a sealed epoch may have written guest TLS.
         state.tls_cache = [None; TLS_CACHE];
-        match reply? {
-            Reply::Return { rax, rdx } => Ok(Some((rax, rdx))),
-            // The caller's thread ends: the sticky error leaves every guest
-            // frame at the poll after this import, and the run reports the
-            // value.
-            Reply::Exit { value } => {
-                state.exited = Some(value);
-                Err(Error::Exited)
-            }
-        }
+        reply.map(Some)
     })?;
-    match reply {
-        Some(pair) => Ok(pair),
-        // Outside the borrow: a fixture callback runs guest code.
-        None => dispatch(args[0], args[1], args[2]).map(|rax| (rax, 0)),
+    // Outside the borrow: a fixture callback runs guest code, and so do the
+    // callbacks a participant's reply asks for.
+    let Some(reply) = reply else {
+        return dispatch(args[0], args[1], args[2]).map(|rax| (rax, 0));
+    };
+    match follow(reply)? {
+        Reply::Return { rax, rdx } => Ok((rax, rdx)),
+        // The caller's thread ends: the sticky error leaves every guest
+        // frame at the poll after this import, and the run reports the
+        // value.
+        Reply::Exit { value } => STATE.with(|cell| {
+            let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+            state.as_mut().ok_or(Error::Reentry)?.exited = Some(value);
+            Err(Error::Exited)
+        }),
+        Reply::Callback { .. } => Err(Error::Host),
+    }
+}
+
+/// Runs the guest callbacks that a participant's `reply` asks for, on this
+/// thread and below the current guest frames, and returns the first answer
+/// that is not a callback. Each [`Reply::Callback`] calls its entry (a
+/// translated function of this runtime, else [`Error::MissingFunction`])
+/// with its six arguments and the run's poll cell, so its loops poll and
+/// park like any guest code and its imports are ordinary participant calls
+/// (which may nest callbacks, up to the coordinator's
+/// [`crate::coordinator::MAX_CALLBACK_DEPTH`]). Its RAX is then posted with
+/// [`Participant::returned`], whose answer is the next step. A sticky
+/// error raised inside a callback (cancellation, a closed session, a
+/// fault, a thread exit) ends the sequence with that error before anything
+/// is posted. O(1) per callback beyond the callback itself and the
+/// coordinator round trip; no allocation.
+fn follow(mut reply: Reply) -> Result<Reply, Error> {
+    while let Reply::Callback { entry, args } = reply {
+        let (address, poll) = STATE.with(|cell| {
+            let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+            let state = state.as_mut().ok_or(Error::Reentry)?;
+            if let Some(error) = state.error {
+                return Err(error);
+            }
+            let address = *state.callbacks.get(&entry).ok_or(Error::MissingFunction)?;
+            Ok((address, &*state.poll as *const AtomicPtr<AtomicBool> as u64))
+        })?;
+        // SAFETY: `invoke` needs `address` to be a `Code` holding a patched
+        // translation that stays live until the call returns, and `poll` a
+        // live poll cell. `address` came from `State::callbacks`, so by its
+        // invariant it is a `Runtime::code` entry of a `Runtime` borrowed
+        // while `State` is set. `State` is set here: it was read above, and
+        // only `execute`, which is still waiting for the guest code (or the
+        // end of the run) that called this, clears it. For the same reason
+        // `poll`, the address of `State::poll`, is a live poll cell stored to
+        // only by this thread.
+        let rax = unsafe { native::invoke(address, args, poll) };
+        reply = STATE.with(|cell| {
+            let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+            let state = state.as_mut().ok_or(Error::Reentry)?;
+            if let Some(error) = state.error {
+                return Err(error);
+            }
+            let participant = state
+                .participant
+                .as_mut()
+                .and_then(|guest| guest.participant.as_mut())
+                .ok_or(Error::Reentry)?;
+            let reply = participant.returned(rax);
+            // The post parked: a sealed epoch may have written guest TLS.
+            state.tls_cache = [None; TLS_CACHE];
+            reply
+        })?;
+    }
+    Ok(reply)
+}
+
+/// The end of a run's guest code, with the run state still set, so exit
+/// callbacks can run: the run's own cancellation, then a sticky error,
+/// then a guest thread's return target (`returned`). A participant run
+/// whose end was asked for ([`crate::coordinator::Coordinator::call_at_exit`])
+/// then posts [`Participant::exiting`] and follows the answer: callbacks
+/// on this thread, until `Exit` gives the run's value. A `Return` there is
+/// [`Error::OutOfOrder`]. Without that request it is O(1) beyond
+/// `returned` (one coordinator lock).
+fn end(value: u64, entry: Option<Entry>) -> Result<u64, Error> {
+    let reply = STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+        let state = state.as_mut().ok_or(Error::Reentry)?;
+        if state.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        if let Some(entry) = entry {
+            returned(&entry, state)?;
+        }
+        let Some(participant) = state
+            .participant
+            .as_mut()
+            .and_then(|guest| guest.participant.as_mut())
+        else {
+            return Ok(None);
+        };
+        let reply = participant.exiting(value);
+        state.tls_cache = [None; TLS_CACHE];
+        reply
+    })?;
+    match reply.map(follow).transpose()? {
+        None => Ok(value),
+        Some(Reply::Exit { value }) => Ok(value),
+        Some(_) => Err(Error::OutOfOrder),
     }
 }
 

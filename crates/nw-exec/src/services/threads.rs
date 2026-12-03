@@ -11,10 +11,10 @@
 //! ends through [`Threads::exited`], keyed by its handle: a participant slot
 //! may already run another thread when an exit arrives.
 use super::errno::Errno;
-use super::keys::{Keys, Values};
+use super::keys::{Cleanup, Keys, Values};
 use super::waits::{Handle, Kind, WaitError, Waits};
 use crate::Error;
-use crate::coordinator::{MAX_PARTICIPANTS, ParticipantId};
+use crate::coordinator::{MAX_PARTICIPANTS, ParticipantId, Reply};
 use nw_memory::GuestVa;
 use std::collections::BTreeMap;
 
@@ -61,6 +61,13 @@ struct Record {
     slot: ParticipantId,
     errno: GuestVa,
     values: Values,
+    /// Set once the thread's exit began (`ThreadExit` or `Call::Exiting`):
+    /// its exit value and where its key destructors stand.
+    exit: Option<(u64, Cleanup)>,
+    /// The process main thread: its return from the entry is process exit,
+    /// which runs no key destructors (FreeBSD `exit`); only its
+    /// `ThreadExit` runs them.
+    main: bool,
 }
 
 pub(super) struct Threads {
@@ -87,22 +94,26 @@ impl Threads {
         }
     }
 
-    /// Gives `participant` a new guest thread with `errno` as its errno
-    /// word (the main thread, started by the host). `Busy` if the slot
-    /// already runs a live thread; `Limit` at the object cap.
-    /// O(log N + log T).
+    /// Gives `participant` a new guest thread, started by the host, with
+    /// `errno` as its errno word; `main` marks the process main thread
+    /// (see `Record::main`). `Busy` if the slot already runs a live
+    /// thread; `Limit` at the object cap. O(log N + log T).
     pub(super) fn attach<T>(
         &mut self,
         waits: &mut Waits<T>,
         participant: ParticipantId,
         errno: GuestVa,
         joinable: bool,
+        main: bool,
     ) -> Result<Handle, WaitError> {
         if self.by_slot[participant.index()].is_some() {
             return Err(WaitError::Busy);
         }
         let thread = waits.thread()?;
         self.adopt(thread, participant, errno, joinable);
+        if let Some(record) = self.records.get_mut(&thread) {
+            record.main = main;
+        }
         Ok(thread)
     }
     /// Binds a thread object to the participant that runs it. A slot still
@@ -125,6 +136,8 @@ impl Threads {
                 slot: participant,
                 errno,
                 values: Values::default(),
+                exit: None,
+                main: false,
             },
         );
     }
@@ -163,6 +176,46 @@ impl Threads {
         let thread = self.caller(participant)?;
         let record = self.records.get_mut(&thread).ok_or(Error::Host)?;
         Ok(self.keys.set(&mut record.values, key, value).map(|()| 0))
+    }
+    /// Begins the calling thread's exit with `value` (a `ThreadExit` call,
+    /// or the end of its entry, `Call::Exiting`) and returns its first
+    /// step ([`Self::unwind`]). A thread whose exit already began is
+    /// [`Error::ExitInDestructor`]: libthr panics when `pthread_exit` is
+    /// called from a destructor, and the driver aborts with it. O(log T)
+    /// plus the step.
+    /// Whether the calling participant runs the process main thread. O(log T).
+    pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        Ok(self.record(participant)?.main)
+    }
+    pub(super) fn begin_exit(
+        &mut self,
+        participant: ParticipantId,
+        value: u64,
+    ) -> Result<Reply, Error> {
+        let record = self.record(participant)?;
+        if record.exit.is_some() {
+            return Err(Error::ExitInDestructor);
+        }
+        record.exit = Some((value, Cleanup::default()));
+        self.unwind(participant)
+    }
+    /// The next step of the calling thread's exit, after its previous
+    /// destructor returned (`Call::Returned`): the next key destructor as a
+    /// guest callback on the exiting thread, `destructor(value)` with the
+    /// value already cleared ([`Keys::next`]), or `Exit` with the exit
+    /// value once none is left. A thread whose exit has not begun is a
+    /// driver bug (`Host`). O(log T + KEYS_MAX).
+    pub(super) fn unwind(&mut self, participant: ParticipantId) -> Result<Reply, Error> {
+        let thread = self.caller(participant)?;
+        let record = self.records.get_mut(&thread).ok_or(Error::Host)?;
+        let (value, cleanup) = record.exit.as_mut().ok_or(Error::Host)?;
+        Ok(match self.keys.next(&mut record.values, cleanup) {
+            Some((destructor, key_value)) => Reply::Callback {
+                entry: GuestVa(destructor),
+                args: [key_value, 0, 0, 0, 0, 0],
+            },
+            None => Reply::Exit { value: *value },
+        })
     }
     /// `KeyGetValue` for the calling thread. O(log T).
     pub(super) fn get(&mut self, participant: ParticipantId, key: i64) -> Result<u64, Error> {
@@ -229,13 +282,14 @@ impl Threads {
         }
     }
 
-    /// Records a thread's exit. A key destructor that would have to run is
-    /// [`Error::KeyDestructor`] (no guest callbacks exist in participant
-    /// runs yet), found before anything changes, so the refusal leaves the
-    /// thread as it was. Otherwise its key values are cleared, then
+    /// Records a thread's exit. Its key destructors ran before this, as
+    /// callbacks of its exit ([`Self::begin_exit`]); one still due means
+    /// the end bypassed them, which is [`Error::KeyDestructor`], found
+    /// before anything changes, so the refusal leaves the thread as it was.
+    /// Otherwise its remaining values (none with a call due) are dropped,
     /// `Waits::exit` abandons its mutexes and hands `value` to a joiner,
     /// and a detached thread is released. Returns the waiters woken.
-    /// O(log T + KEYS_MAX x ITERATIONS) plus `Waits::exit`.
+    /// O(log T + KEYS_MAX) plus `Waits::exit`.
     fn finish<T>(
         &mut self,
         waits: &mut Waits<T>,
@@ -243,13 +297,13 @@ impl Threads {
         value: u64,
     ) -> Result<usize, Error> {
         let record = self.records.get(&thread).ok_or(Error::Host)?;
-        if let Some(destructor) = self.keys.due(&record.values) {
+        // The main thread's end without `ThreadExit` is process exit:
+        // its values are dropped with no destructor call.
+        let due = self.keys.due(&record.values).filter(|_| !record.main);
+        if let Some(destructor) = due {
             return Err(Error::KeyDestructor(destructor));
         }
-        let mut record = self.forget(thread).ok_or(Error::Host)?;
-        self.keys.exit(&mut record.values, |destructor, _| {
-            Err(Error::KeyDestructor(destructor))
-        })?;
+        let record = self.forget(thread).ok_or(Error::Host)?;
         let woken = waits.exit(thread, value).map_err(host)?;
         if !record.joinable && waits.kind(thread).is_some() {
             waits.close(thread).map_err(host)?;

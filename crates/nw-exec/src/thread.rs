@@ -202,6 +202,12 @@ impl<P: MemoryPort + 'static> Safepoint for GuestThread<P> {
     fn call(&mut self, request: Request) -> Result<Reply, Error> {
         self.participant.call(request)
     }
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        self.participant.returned(rax)
+    }
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        self.participant.exiting(value)
+    }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         self.participant.write(address, bytes)
     }
