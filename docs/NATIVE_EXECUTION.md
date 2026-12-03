@@ -130,9 +130,12 @@ used exactly A reservations, A maps and 3A protections through initial masking,
 activation and revocation. Windows used A additional splits for 4KiB extents and
 zero for the other sizes. Reserved VA was A times 64KiB, 64KiB or 1MiB respectively;
 the canonical backing stayed one allocation of the selected size. Single-sample
-placement times ranged from 10 to 404 microseconds; activation, full write/read
-through opposite aliases and revocation ranged from 10 to 838 microseconds.
-These are diagnostic observations, not a throughput guarantee.
+placement times (including backing/metadata allocation) ranged from 10 to 404
+microseconds. Activation, full write/read through the first/last alias and
+revocation ranged from 10 to 838 microseconds; that timer also includes allocating
+and initializing two probe buffers and checking their equality. With one alias,
+the first and last alias are the same. These are diagnostic observations, not a
+throughput guarantee.
 
 The instrumented actual-GPU oracle measured:
 
