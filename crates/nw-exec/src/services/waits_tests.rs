@@ -159,27 +159,24 @@ fn caps_are_checked_before_anything_blocks() {
     let mut w: Table = Waits::new(Limits {
         objects: 5,
         waiters: 2,
-        per_object: 1,
     });
     let t = threads(&mut w, 3);
     let e = w.event(Reset::Auto, false).unwrap();
     let f = w.event(Reset::Auto, false).unwrap();
     assert_eq!(w.mutex(), Err(WaitError::Limit));
     assert_eq!(wait(&mut w, t[0], Wait::Event(e), None, 0), Ok(None));
-    assert_eq!(
-        now_or_never(&mut w, t[1], Wait::Event(e), None),
-        Err(WaitError::Limit)
-    );
-    assert_eq!(wait(&mut w, t[1], Wait::Event(f), None, 1), Ok(None));
-    assert_eq!(
-        now_or_never(&mut w, t[2], Wait::Sleep, Some(ms(99))),
-        Err(WaitError::Limit)
-    );
-    assert_eq!(w.waiting(), 2);
+    assert_eq!(wait(&mut w, t[1], Wait::Event(e), None, 1), Ok(None));
+    for on in [Wait::Event(f), Wait::Sleep] {
+        assert_eq!(
+            now_or_never(&mut w, t[2], on, Some(ms(99))),
+            Err(WaitError::Limit)
+        );
+    }
+    assert_eq!((w.waiting(), w.next_deadline()), (2, None));
     // Freed capacity is reusable.
     assert_eq!(w.signal(e), Ok(1));
     assert_eq!(done(&mut w), [(0, Outcome::Signaled)]);
-    assert_eq!(wait(&mut w, t[2], Wait::Event(e), None, 2), Ok(None));
+    assert_eq!(wait(&mut w, t[2], Wait::Event(f), None, 2), Ok(None));
 }
 
 #[test]
@@ -388,7 +385,7 @@ fn a_resolved_wait_is_handed_over_exactly_once() {
             }
         },
     );
-    assert_eq!((refused, &seen[..]), (Err("refused"), &[1][..]));
+    assert_eq!((refused, &seen[..]), (Err((0, "refused")), &[1][..]));
     assert_eq!(
         done(&mut w),
         [
@@ -491,4 +488,29 @@ fn deadlines_convert_wall_time_once_and_reject_overflow() {
     services.advance(ms(1)).unwrap();
     assert_eq!(w.expire(now(&clock).unwrap()), 1);
     assert_eq!(done(&mut w), [(1, Outcome::Slept)]);
+}
+
+#[test]
+fn a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits() {
+    let mut w = table();
+    let [a, b, c] = threads(&mut w, 3)[..] else {
+        unreachable!()
+    };
+    let m = w.mutex().unwrap();
+    assert_eq!(
+        now_or_never(&mut w, a, Wait::Lock(m), None),
+        Ok(Some(Outcome::Acquired))
+    );
+    assert_eq!(wait(&mut w, b, Wait::Lock(m), None, 1), Ok(None));
+    assert_eq!(w.unlock(m, a), Ok(true));
+    assert_eq!(done(&mut w), [(1, Outcome::Acquired)]);
+    assert_eq!(wait(&mut w, c, Wait::Lock(m), None, 2), Ok(None));
+    // b got the mutex by handoff, so its exit must abandon it.
+    assert_eq!(w.exit(b, 0), Ok(1));
+    assert_eq!(done(&mut w), [(2, Outcome::Abandoned)]);
+    assert_eq!(
+        now_or_never(&mut w, a, Wait::Lock(m), None),
+        Ok(Some(Outcome::Abandoned))
+    );
+    assert_eq!(w.close(m), Ok(0));
 }

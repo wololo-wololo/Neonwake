@@ -27,13 +27,11 @@ pub const MAX_WAITERS: usize = MAX_PARTICIPANTS;
 pub struct Limits {
     pub objects: usize,
     pub waiters: usize,
-    pub per_object: usize,
 }
 impl Limits {
     pub const DEFAULT: Self = Self {
         objects: MAX_OBJECTS,
         waiters: MAX_WAITERS,
-        per_object: MAX_WAITERS,
     };
 }
 
@@ -124,8 +122,6 @@ pub struct Completion {
     /// Driver data recorded with the wait (for example an output address,
     /// revalidated at completion). The table never interprets it.
     pub cookie: u64,
-    /// The monotonic deadline the wait had, for remaining-time results.
-    pub deadline: Option<Duration>,
 }
 
 enum Object {
@@ -145,19 +141,14 @@ enum Object {
         joined: bool,
     },
 }
-struct Entry {
-    object: Object,
-    /// Pending waiters queued on this object.
-    waiters: usize,
-}
 struct Waiter<T> {
     thread: Handle,
     on: Wait,
     deadline: Option<Duration>,
     cookie: u64,
     token: T,
-    /// Set once, when the wait is resolved; it then sits in `ready`.
-    outcome: Option<Outcome>,
+    /// Set once, when the wait is resolved; its outcome then sits in `ready`.
+    resolved: bool,
 }
 
 /// The driver-side wait table. `T` is the parked participant's token:
@@ -168,14 +159,16 @@ pub struct Waits<T> {
     limits: Limits,
     next_handle: u64,
     next_waiter: u64,
-    objects: BTreeMap<Handle, Entry>,
+    objects: BTreeMap<Handle, Object>,
     waiters: BTreeMap<u64, Waiter<T>>,
     /// Pending waiters per object, in arrival order (FIFO wake order).
     queue: BTreeSet<(Handle, u64)>,
     /// Pending deadlines, earliest first.
     deadlines: BTreeSet<(Duration, u64)>,
-    /// Resolved waiters in resolution order, awaiting completion.
-    ready: VecDeque<u64>,
+    /// Resolved waiters and their outcomes in resolution order, awaiting
+    /// completion. The outcome is stored only here, so completion never
+    /// has to invent one.
+    ready: VecDeque<(u64, Outcome)>,
     /// (thread, mutex) for every owned mutex, so an exit visits only its own.
     owned: BTreeSet<(Handle, Handle)>,
 }
@@ -220,10 +213,10 @@ impl<T> Waits<T> {
         }
         let handle = Handle::from_raw(self.next_handle).ok_or(WaitError::Overflow)?;
         self.next_handle = self.next_handle.checked_add(1).ok_or(WaitError::Overflow)?;
-        self.objects.insert(handle, Entry { object, waiters: 0 });
+        self.objects.insert(handle, object);
         Ok(handle)
     }
-    fn entry(&mut self, handle: Handle) -> Result<&mut Entry, WaitError> {
+    fn entry(&mut self, handle: Handle) -> Result<&mut Object, WaitError> {
         self.objects
             .get_mut(&handle)
             .ok_or(WaitError::InvalidHandle)
@@ -234,7 +227,7 @@ impl<T> Waits<T> {
     /// and stays unsignalled, or stores the signal if nobody waits (repeated
     /// signals coalesce). O(log N + k log W) for k woken.
     pub fn signal(&mut self, event: Handle) -> Result<usize, WaitError> {
-        let Object::Event { reset, signaled } = &mut self.entry(event)?.object else {
+        let Object::Event { reset, signaled } = &mut *self.entry(event)? else {
             return Err(WaitError::WrongKind);
         };
         if *reset == Reset::Manual {
@@ -247,7 +240,7 @@ impl<T> Waits<T> {
                 Ok(1)
             }
             None => {
-                if let Object::Event { signaled, .. } = &mut self.entry(event)?.object {
+                if let Object::Event { signaled, .. } = &mut *self.entry(event)? {
                     *signaled = true;
                 }
                 Ok(0)
@@ -256,7 +249,7 @@ impl<T> Waits<T> {
     }
     /// O(log N).
     pub fn reset(&mut self, event: Handle) -> Result<(), WaitError> {
-        match &mut self.entry(event)?.object {
+        match &mut *self.entry(event)? {
             Object::Event { signaled, .. } => {
                 *signaled = false;
                 Ok(())
@@ -268,7 +261,7 @@ impl<T> Waits<T> {
     /// which owns it from now on (exactly one owner at any time). Returns
     /// whether a waiter was woken. O(log N + log W).
     pub fn unlock(&mut self, mutex: Handle, caller: Handle) -> Result<bool, WaitError> {
-        let Object::Mutex { owner, .. } = &self.entry(mutex)?.object else {
+        let Object::Mutex { owner, .. } = &*self.entry(mutex)? else {
             return Err(WaitError::WrongKind);
         };
         if *owner != Some(caller) {
@@ -279,7 +272,7 @@ impl<T> Waits<T> {
         if let Some((_, thread)) = next {
             self.owned.insert((thread, mutex));
         }
-        if let Object::Mutex { owner, .. } = &mut self.entry(mutex)?.object {
+        if let Object::Mutex { owner, .. } = &mut *self.entry(mutex)? {
             *owner = next.map(|(_, thread)| thread);
         }
         if let Some((id, _)) = next {
@@ -293,7 +286,7 @@ impl<T> Waits<T> {
     /// with a pending wait cannot exit (`Busy`). Returns the waiters woken.
     /// O(log N + m (log N + k log W)) for m owned mutexes.
     pub fn exit(&mut self, thread: Handle, value: u64) -> Result<usize, WaitError> {
-        match &mut self.entry(thread)?.object {
+        match &mut *self.entry(thread)? {
             Object::Thread { exit: Some(_), .. } => return Err(WaitError::InvalidHandle),
             Object::Thread { waiting: true, .. } => return Err(WaitError::Busy),
             Object::Thread { exit, .. } => *exit = Some(value),
@@ -306,11 +299,7 @@ impl<T> Waits<T> {
             .next()
         {
             self.owned.remove(&(thread, mutex));
-            if let Some(Entry {
-                object: Object::Mutex { owner, abandoned },
-                ..
-            }) = self.objects.get_mut(&mutex)
-            {
+            if let Some(Object::Mutex { owner, abandoned }) = self.objects.get_mut(&mutex) {
                 *owner = None;
                 *abandoned = true;
             }
@@ -328,7 +317,7 @@ impl<T> Waits<T> {
     /// exited thread that was never joined is reaped. Returns the waiters
     /// woken. O(log N + k log W).
     pub fn close(&mut self, handle: Handle) -> Result<usize, WaitError> {
-        match self.entry(handle)?.object {
+        match *self.entry(handle)? {
             Object::Event { .. } => {}
             Object::Mutex { owner: Some(_), .. } | Object::Thread { exit: None, .. } => {
                 return Err(WaitError::Busy);
@@ -357,7 +346,7 @@ impl<T> Waits<T> {
         cookie: u64,
         block: impl FnOnce() -> Result<T, Error>,
     ) -> Result<Option<Outcome>, WaitError> {
-        match self.entry(caller)?.object {
+        match *self.entry(caller)? {
             Object::Thread { exit: Some(_), .. } => return Err(WaitError::InvalidHandle),
             Object::Thread { waiting: true, .. } => return Err(WaitError::Busy),
             Object::Thread { .. } => {}
@@ -377,11 +366,6 @@ impl<T> Waits<T> {
             return Err(WaitError::Limit);
         }
         let target = on.target();
-        if let Some(target) = target
-            && self.entry(target)?.waiters >= self.limits.per_object
-        {
-            return Err(WaitError::Limit);
-        }
         let id = self.next_waiter;
         let next = id.checked_add(1).ok_or(WaitError::Overflow)?;
         let token = block().map_err(WaitError::Block)?;
@@ -394,21 +378,19 @@ impl<T> Waits<T> {
                 deadline,
                 cookie,
                 token,
-                outcome: None,
+                resolved: false,
             },
         );
         if let Some(target) = target {
             self.queue.insert((target, id));
-            let entry = self.entry(target)?;
-            entry.waiters += 1;
-            if let (Wait::Join(_), Object::Thread { joined, .. }) = (on, &mut entry.object) {
+            if let (Wait::Join(_), Object::Thread { joined, .. }) = (on, self.entry(target)?) {
                 *joined = true;
             }
         }
         if let Some(deadline) = deadline {
             self.deadlines.insert((deadline, id));
         }
-        if let Object::Thread { waiting, .. } = &mut self.entry(caller)?.object {
+        if let Object::Thread { waiting, .. } = &mut *self.entry(caller)? {
             *waiting = true;
         }
         Ok(None)
@@ -426,7 +408,7 @@ impl<T> Waits<T> {
             .objects
             .get_mut(&target)
             .ok_or(WaitError::InvalidHandle)?;
-        match (on, &mut entry.object) {
+        match (on, entry) {
             (Wait::Event(_), Object::Event { reset, signaled }) => {
                 if !*signaled {
                     return Ok(None);
@@ -485,7 +467,7 @@ impl<T> Waits<T> {
         expired
     }
     /// The earliest pending deadline: when the driver must next seal an epoch
-    /// to expire waits. O(1) amortized (BTreeSet first).
+    /// to expire waits. O(log W).
     pub fn next_deadline(&self) -> Option<Duration> {
         self.deadlines.first().map(|&(deadline, _)| deadline)
     }
@@ -500,38 +482,39 @@ impl<T> Waits<T> {
     }
 
     /// Hands every resolved waiter not refused by `skip` to `finish`, in
-    /// resolution order. A waiter `finish` refuses (handing its token back)
-    /// stays first in line and the error is returned; skipped ones stay in
+    /// resolution order, and returns how many completed. A waiter `finish`
+    /// refuses (handing its token back) stays first in line and the error is
+    /// returned with the count completed before it; skipped ones stay in
     /// order. Each resolved waiter is handed over until one `finish` succeeds,
-    /// and never again. O(R) per call for R resolved, plus O(R) per refusal.
+    /// and never again. O(R log W) map work for R resolved, plus O(F) queue
+    /// removal per completion for F skipped waiters ahead of it.
     pub fn complete_with<E>(
         &mut self,
         skip: impl Fn(&T) -> bool,
         mut finish: impl FnMut(T, Completion) -> Result<(), (T, E)>,
-    ) -> Result<usize, E> {
+    ) -> Result<usize, (usize, E)> {
         let mut index = 0;
         let mut done = 0;
-        while let Some(&id) = self.ready.get(index) {
+        while let Some(&(id, outcome)) = self.ready.get(index) {
             if self.waiters.get(&id).is_some_and(|w| skip(&w.token)) {
                 index += 1;
                 continue;
             }
             self.ready.remove(index);
+            // Every ready id keeps its waiter until it completes or is drained.
             let Some(mut waiter) = self.waiters.remove(&id) else {
+                debug_assert!(false, "resolved wait without a waiter");
                 continue;
             };
             let completion = Completion {
                 thread: waiter.thread,
-                outcome: waiter.outcome.unwrap_or(Outcome::Timeout),
+                outcome,
                 cookie: waiter.cookie,
-                deadline: waiter.deadline,
             };
             match finish(waiter.token, completion) {
                 Ok(()) => {
-                    if let Some(Entry {
-                        object: Object::Thread { waiting, .. },
-                        ..
-                    }) = self.objects.get_mut(&completion.thread)
+                    if let Some(Object::Thread { waiting, .. }) =
+                        self.objects.get_mut(&completion.thread)
                     {
                         *waiting = false;
                     }
@@ -540,8 +523,8 @@ impl<T> Waits<T> {
                 Err((token, error)) => {
                     waiter.token = token;
                     self.waiters.insert(id, waiter);
-                    self.ready.insert(index, id);
-                    return Err(error);
+                    self.ready.insert(index, (id, outcome));
+                    return Err((done, error));
                 }
             }
         }
@@ -556,11 +539,10 @@ impl<T> Waits<T> {
         self.queue.clear();
         self.deadlines.clear();
         self.ready.clear();
-        for entry in self.objects.values_mut() {
-            entry.waiters = 0;
+        for object in self.objects.values_mut() {
             if let Object::Thread {
                 waiting, joined, ..
-            } = &mut entry.object
+            } = object
             {
                 *waiting = false;
                 *joined = false;
@@ -580,8 +562,11 @@ impl<T> Waits<T> {
     }
     fn wake_all(&mut self, target: Handle, outcome: Outcome) -> usize {
         let mut woken = 0;
-        while let Some(id) = self.first(target) {
-            self.wake(id, outcome);
+        // `wake` removes each entry it resolves; an entry it cannot resolve
+        // would be stale, and stopping there can never spin.
+        while let Some(id) = self.first(target)
+            && self.wake(id, outcome)
+        {
             woken += 1;
         }
         woken
@@ -593,43 +578,49 @@ impl<T> Waits<T> {
         let Some(waiter) = self.waiters.get_mut(&id) else {
             return false;
         };
-        if waiter.outcome.is_some() {
+        if waiter.resolved {
             return false;
         }
-        waiter.outcome = Some(outcome);
+        waiter.resolved = true;
         let (target, deadline, on) = (waiter.on.target(), waiter.deadline, waiter.on);
         if let Some(deadline) = deadline {
             self.deadlines.remove(&(deadline, id));
         }
         if let Some(target) = target {
             self.queue.remove(&(target, id));
-            if let Some(entry) = self.objects.get_mut(&target) {
-                entry.waiters -= 1;
-                if let (Wait::Join(_), Object::Thread { joined, .. }) = (on, &mut entry.object) {
-                    *joined = false;
-                }
+            if let (Wait::Join(_), Some(Object::Thread { joined, .. })) =
+                (on, self.objects.get_mut(&target))
+            {
+                *joined = false;
             }
         }
-        self.ready.push_back(id);
+        self.ready.push_back((id, outcome));
         true
     }
 }
 
 impl Waits<WaitToken> {
     /// Completes every resolved wait whose participant was blocked before
-    /// this sealed epoch, in resolution order. For each, `reply` runs in its
-    /// own [`Coordinator::service`] call (revalidate with `check`, then copy
-    /// results) and its reply goes to [`Coordinator::complete`]. Waits
-    /// blocked in this epoch cannot complete yet; they stay resolved for the
-    /// next epoch (see [`Waits::has_ready`]). On an error the failed wait
-    /// keeps its token and the error is returned: after `Cancelled` or
-    /// `Closed`, call [`Waits::drain`]. O(R + P) plus the services.
+    /// this sealed epoch, in resolution order, and returns how many. For
+    /// each, `reply` runs in its own [`Coordinator::service`] call and its
+    /// reply goes to [`Coordinator::complete`]. `reply` revalidates the
+    /// result destination with `check` and turns a guest fault (a destination
+    /// that is no longer mapped or writable) into a guest error code in its
+    /// `Ok` reply; it must not return `Err` for that. `Err` from `reply` is a
+    /// host failure (for example a copy that failed after a passed check):
+    /// completion stops there, the error comes back with the count done so
+    /// far, and the driver ends the session with [`Coordinator::abort`].
+    /// Waits blocked in this epoch cannot complete yet; they stay resolved
+    /// for the next epoch (see [`Waits::has_ready`]). A refused wait keeps its
+    /// token; after `Cancelled` or `Closed`, call [`Waits::drain`].
+    /// O(P + R log W) plus the services; queue removal is bounded by the at
+    /// most `MAX_PARTICIPANTS` waits skipped in this epoch.
     pub fn complete_ready<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
         mut reply: impl FnMut(&mut ServiceAccess<'_, P>, Completion) -> Result<Reply, Error>,
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, (usize, Error)> {
         // A participant with a request in this epoch was blocked in it.
         let fresh = sealed
             .requests()
