@@ -9,6 +9,9 @@ mod native;
 mod runtime;
 pub mod services;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod thread;
+pub mod tls;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
 
 pub use audit::{Function, Plan, audit};
@@ -49,12 +52,27 @@ pub enum Error {
     ParticipantLost,
     /// The session failed or was closed.
     Closed,
+    /// A guest thread's TLS block, slot or entry frame failed (#66). Never
+    /// `tls::Error::Memory`: guest-memory failures are [`Error::Memory`].
+    Tls(tls::Error),
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
         Self::Memory(value)
     }
 }
+/// A guest-memory failure is [`Error::Memory`] whichever layer saw it, so a
+/// caller matches one variant: pool and entry writes through a participant
+/// and the pool's own checked arithmetic on guest ranges look the same.
+impl From<tls::Error> for Error {
+    fn from(value: tls::Error) -> Self {
+        match value {
+            tls::Error::Memory(error) => Self::Memory(error),
+            other => Self::Tls(other),
+        }
+    }
+}
+
 impl Error {
     pub fn code(self) -> &'static str {
         match self {
@@ -78,6 +96,31 @@ impl Error {
             Self::QuiescenceTimeout => "quiescence-timeout",
             Self::ParticipantLost => "participant-lost",
             Self::Closed => "closed",
+            Self::Tls(error) => error.code(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, tls};
+
+    #[test]
+    fn tls_memory_errors_are_memory_errors() {
+        let memory = nw_memory::Error::Overflow;
+        assert_eq!(
+            Error::from(tls::Error::Memory(memory)),
+            Error::Memory(memory)
+        );
+        assert_eq!(
+            Error::from(tls::Error::Exhausted),
+            Error::Tls(tls::Error::Exhausted)
+        );
+        // The pool's own range check, through the same conversion a guest
+        // thread's start uses.
+        let range = nw_memory::ByteRange::new(nw_memory::GuestVa(u64::MAX), 16)
+            .map_err(tls::Error::from)
+            .map_err(Error::from);
+        assert!(matches!(range, Err(Error::Memory(_))));
     }
 }

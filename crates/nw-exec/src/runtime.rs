@@ -1,11 +1,14 @@
+use crate::audit::Site;
+use crate::coordinator::{ImportId, MemoryPort, Participant, Reply, Request, Safepoint};
+use crate::tls::Entry;
 use crate::{Error, Plan, native};
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
 
@@ -15,33 +18,151 @@ const TLS_BASE: u64 = 0x60000000;
 const TLS_WINDOW_BYTES: u64 = 64 * 4096;
 const TLS_WINDOWS: u64 = (crate::SERVICE.0 - TLS_BASE) / TLS_WINDOW_BYTES;
 
+/// A flag that is always set. Poll cells point at it in diagnostic runs that
+/// take every poll's slow path, and after a sticky error, so the next poll of
+/// the run leaves the guest frame.
+static SET: AtomicBool = AtomicBool::new(true);
+
+/// What the inserted safepoint polls of one run consult.
+enum Stop {
+    /// The run's cancellation flag.
+    Cancel,
+    /// Every poll takes the slow path and continues (preservation checks).
+    Forced,
+    /// The coordinator's stop request and `Participant::safepoint`.
+    Participant(Guest),
+}
+
+/// Where a run's TLS comes from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// The #17 fixture page, mapped per run and filled with this template.
+    Fixture(&'a [u8]),
+    /// A guest thread's own block and entry (#66).
+    Thread(Entry),
+}
+
+/// What a run's FS-relative loads read.
+#[derive(Clone, Copy)]
+enum Tls {
+    /// The fixture page's start; the virtual thread pointer is 64 bytes on.
+    Fixture(GuestVa),
+    /// A guest thread pointer: loads read `tp + displacement` through the
+    /// participant (checked, in its epoch).
+    Thread(GuestVa),
+}
+
+/// The participant a run executes as. It exits on every path, including runs
+/// that fail before entering guest code: no guest code runs once this is
+/// dropped, so its stop is always proved and it is never left lost.
+struct Guest {
+    participant: Option<Box<dyn Safepoint>>,
+    /// The guest RSP at every import entry of the run (entry RSP - 16): the
+    /// guest frame's visible words are published there before each request.
+    rsp: GuestVa,
+    /// The run's claim on its stack, once taken.
+    claim: Option<StackClaim>,
+}
+impl Drop for Guest {
+    fn drop(&mut self) {
+        // The stack is free before the exit is visible, so a driver that
+        // observes the exit can start the next run on it at once.
+        drop(self.claim.take());
+        if let Some(participant) = self.participant.take() {
+            participant.exit();
+        }
+    }
+}
+
 pub struct Runtime {
     // Safety invariant: each `Code` holds a `Translation` from `audit` with
-    // every import slot patched to `nw_exec_service` and every TLS slot to
-    // `native::tls_address()`, as the `Translation` invariant requires.
+    // every import slot patched to `native::import_address()`, every TLS slot to
+    // `native::tls_address()` and every poll slot to `native::poll_address()`,
+    // as the `Translation` invariant requires.
     code: BTreeMap<GuestVa, native::Code>,
     // Safety invariant: maps each `code` key to that entry's `Code::address`.
     // Built once; each run shares it instead of rebuilding it.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
+    /// The plan's import call sites, shared by every run.
+    sites: Arc<[Site]>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
     slots: AtomicU64,
     /// The TLS window that last mapped; a hint, not a reservation.
     tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
+    polls: Arc<AtomicU64>,
+    /// (coordinator id, guest stack) of live participant runs (at most 64,
+    /// one per slot).
+    stacks: Arc<Mutex<BTreeSet<(u64, u64)>>>,
 }
+
+/// A live participant run's claim on its guest stack in its coordinator's
+/// address space; a second concurrent run with the same stack and
+/// coordinator is [`Error::Stack`]. Released on drop.
+struct StackClaim {
+    stacks: Arc<Mutex<BTreeSet<(u64, u64)>>>,
+    key: (u64, u64),
+}
+impl StackClaim {
+    fn new(stacks: &Arc<Mutex<BTreeSet<(u64, u64)>>>, key: (u64, u64)) -> Result<Self, Error> {
+        let mut set = stacks.lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(key) {
+            return Err(Error::Stack);
+        }
+        Ok(Self {
+            stacks: stacks.clone(),
+            key,
+        })
+    }
+}
+impl Drop for StackClaim {
+    fn drop(&mut self) {
+        let mut set = self.stacks.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+    }
+}
+
 struct State {
     memory: Memory,
-    tls: GuestVa,
+    tls: Tls,
     // Safety invariant: every value is `Code::address` of a `Runtime::code`
     // entry, and that `Runtime` is borrowed for as long as this `State` is set.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
+    sites: Arc<[Site]>,
     cancel: Arc<AtomicBool>,
     depth: usize,
     error: Option<Error>,
     calls: Arc<AtomicU64>,
+    polls: Arc<AtomicU64>,
+    participant: Option<Guest>,
+    // The run's poll cell, passed to guest code as the seventh entry argument.
+    // Safety invariant: it always holds the address of an `AtomicBool` that
+    // stays live while this `State` is set: `SET`, the run's `cancel` (an
+    // `Arc` this `State` owns) or the stop flag of `participant` (behind the
+    // coordinator's `Arc`, which the participant owns). It is boxed, so its
+    // address is stable, and only this worker thread stores to it.
+    poll: Box<AtomicPtr<AtomicBool>>,
+    /// A guest thread's TLS words by displacement (`offset + 64`), read in
+    /// the current CPU epoch. Cleared whenever the participant may have
+    /// parked (after an import, after a slow poll), because only a sealed
+    /// epoch's services can change guest TLS and sealing parks every
+    /// running participant; inside one epoch no admitted instruction or
+    /// other participant writes it.
+    tls_cache: [Option<u64>; TLS_CACHE],
 }
+/// One entry per admitted FS displacement, -64 to -8.
+const TLS_CACHE: usize = 57;
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+
+/// Clears this thread's run state if a run on the calling thread unwinds
+/// before taking it, so a later run on the same thread is not `Reentry`.
+struct ClearState;
+impl Drop for ClearState {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|cell| cell.try_borrow_mut().map(|mut state| state.take()));
+    }
+}
 
 impl Runtime {
     pub fn new(mut plan: Plan) -> Result<Self, Error> {
@@ -51,31 +172,43 @@ impl Runtime {
                 translation.bytes[offset..offset + 8]
                     .copy_from_slice(&(native::tls_address() as u64).to_le_bytes());
             }
+            for &offset in &translation.polls {
+                translation.bytes[offset..offset + 8]
+                    .copy_from_slice(&(native::poll_address() as u64).to_le_bytes());
+            }
             for &offset in &translation.imports {
                 translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
+                    .copy_from_slice(&(native::import_address() as u64).to_le_bytes());
             }
             // Establishes the `code` invariant: the translation is now patched.
             let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
             code.insert(address, native);
         }
         let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
+        let sites = plan.sites.as_slice().into();
         Ok(Self {
             code,
             callbacks,
+            sites,
             plan,
             slots: AtomicU64::new(0),
             tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
+            polls: Arc::new(AtomicU64::new(0)),
+            stacks: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
     pub fn import_calls(&self) -> u64 {
         self.calls.load(Ordering::Acquire)
     }
+    /// Inserted polls that took their slow path (a stop flag was set).
+    pub fn safepoint_polls(&self) -> u64 {
+        self.polls.load(Ordering::Acquire)
+    }
     /// Checks Windows nonvolatiles around the host call wrapper. Runs on a worker
     /// with the same TLS, import and cancellation context as [`Self::run`].
     pub fn check_host_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        self.check(entry, [0; 6], &[], 0)
+        self.check(entry, [0; 6], &[], 0, Stop::Cancel)
     }
     /// Dedicated OS thread/guarded stack, canonical per-thread TLS, finite audited
     /// guest code and cooperative cancellation. A parent process must still enforce
@@ -87,13 +220,147 @@ impl Runtime {
         template: &[u8],
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, Error> {
-        self.run_checked(entry, args, template, cancel, None)
+        let source = Source::Fixture(template);
+        self.run_checked(entry, args, source, cancel, None, Stop::Cancel)
+    }
+    /// The [`ImportId`] that requests of import calls through `slot` carry.
+    /// O(log I) for I import slots.
+    pub fn import_id(&self, slot: GuestVa) -> Option<ImportId> {
+        self.plan.import_id(slot)
+    }
+    /// Runs `entry` as the guest thread of `participant`. Inserted polls read
+    /// the coordinator's stop request and call [`Participant::safepoint`]; an
+    /// error there (cancelled, closed) leaves the guest code and is the result.
+    ///
+    /// Every import call is [`Participant::call`] with
+    /// `Request { import, args, rsp }`: the call slot's [`ImportId`], the six
+    /// argument registers and the guest RSP at import entry, `stack - 16`.
+    /// `stack` is the guest entry RSP (8 mod 16), in a writable mapping of the
+    /// participant's port that covers `[stack - 16, stack)`. In this fixture
+    /// profile the guest frame itself lives on the worker's host stack, so
+    /// before each request the run copies the frame's visible words there
+    /// with [`Participant::write`]: `[rsp]` is the guest return address (the
+    /// instruction after the call) and `[rsp + 8]` the seventh argument (the
+    /// guest's stack slot). The copy is one-way: a service write to it is not
+    /// seen by the guest. The reply's RAX and RDX are the guest's on return.
+    /// An `Err` from the call or the copy ends the run with that error.
+    /// Guest callbacks are not available: a reply cannot call guest code.
+    ///
+    /// `stack` must be distinct for each concurrent run in one address space
+    /// (each run's frame copy lives there): a second live participant run of
+    /// this runtime with the same `stack` and the same coordinator is
+    /// [`Error::Stack`]; runs of different coordinators (separate address
+    /// spaces) may share a stack address. The claim is released before the
+    /// participant exits. It is checked before entry with one 16-byte
+    /// [`Participant::write`] (O(1)), so an unmapped or read-only stack fails
+    /// before any guest code runs, even in a run that makes no import. A
+    /// misaligned `stack` is [`Error::Stack`]. The participant exits when the
+    /// run ends, including when it fails before entering guest code.
+    pub fn run_participant<P: MemoryPort + 'static>(
+        &self,
+        entry: GuestVa,
+        args: [u64; 6],
+        template: &[u8],
+        participant: Participant<P>,
+        stack: GuestVa,
+    ) -> Result<u64, Error> {
+        let guest = self.guest(Box::new(participant), stack)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.run_checked(
+            entry,
+            args,
+            Source::Fixture(template),
+            cancel,
+            None,
+            Stop::Participant(guest),
+        )
+    }
+    /// Runs a guest thread's prepared call entry as `participant`, like
+    /// [`Self::run_participant`] with `entry.rsp` as the stack, but with the
+    /// thread's own TLS: an FS-relative load reads `entry.tp + displacement`
+    /// through [`Participant::read`] (a checked access in the participant's
+    /// epoch) the first time in each CPU epoch, then from a per-run cache
+    /// that is cleared whenever the participant may have parked (after every
+    /// import and every slow poll), and no fixture TLS page is mapped. The
+    /// native frame lives on the calling thread's host stack (the #17
+    /// profile cannot execute on a guest-memory stack), and the run uses the
+    /// calling thread itself unless it is already running guest code; the
+    /// canonical guest stack holds the entry's return target at
+    /// `[entry.rsp]` and the import frame copy below it. A clean native
+    /// return is the guest's return only if [`Entry::is_return`] accepts the
+    /// target read back from `[entry.rsp]`; see `returned` for why the stack
+    /// is balanced by construction. Any other target is [`Error::Stack`]. A
+    /// process entry (no return target) is [`Error::UnsupportedProfile`].
+    /// The participant exits on every path. O(1) beyond
+    /// [`Self::run_participant`]: one 8-byte read at return.
+    pub fn run_entry<P: MemoryPort + 'static>(
+        &self,
+        entry: &Entry,
+        participant: Participant<P>,
+    ) -> Result<u64, Error> {
+        self.run_thread(entry, Box::new(participant))
+    }
+    /// [`Self::run_entry`] for any participant view (a guest thread, whose
+    /// exit also returns its pool slot).
+    pub(crate) fn run_thread(
+        &self,
+        entry: &Entry,
+        participant: Box<dyn Safepoint>,
+    ) -> Result<u64, Error> {
+        if entry.return_to.is_none() {
+            participant.exit();
+            return Err(Error::UnsupportedProfile);
+        }
+        let guest = self.guest(participant, entry.rsp)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.run_checked(
+            entry.pc,
+            entry.args,
+            Source::Thread(*entry),
+            cancel,
+            None,
+            Stop::Participant(guest),
+        )
+    }
+    /// Checks and claims `stack` for one participant run. On failure the
+    /// returned error drops the guest, which exits the participant.
+    fn guest(&self, participant: Box<dyn Safepoint>, stack: GuestVa) -> Result<Guest, Error> {
+        let rsp = stack.0.checked_sub(16).map(GuestVa);
+        let mut guest = Guest {
+            participant: Some(participant),
+            rsp: rsp.unwrap_or(GuestVa(0)),
+            claim: None,
+        };
+        if stack.0 % 16 != 8 || rsp.is_none() {
+            return Err(Error::Stack);
+        }
+        if let Some(participant) = guest.participant.as_mut() {
+            // One run per stack and address space at a time, O(log R) for R
+            // live participant runs.
+            let key = (participant.coordinator(), stack.0);
+            guest.claim = Some(StackClaim::new(&self.stacks, key)?);
+            participant.write(guest.rsp, &[0; 16])?;
+        }
+        Ok(guest)
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
-        self.check(entry, [2, 25, callback.0, 0, 0, 0], &[], 1)
+        self.check(entry, [2, 25, callback.0, 0, 0, 0], &[], 1, Stop::Cancel)
     }
     pub fn check_tls_preservation(&self, entry: GuestVa) -> Result<(), Error> {
-        self.check(entry, [0; 6], &42u64.to_le_bytes(), 2)
+        self.check(entry, [0; 6], &42u64.to_le_bytes(), 2, Stop::Cancel)
+    }
+    /// Runs the sentinel harness with every inserted poll taking its slow
+    /// path, then its fast path: `flags` in modes 0 and 2 (host nonvolatiles,
+    /// RDI, RSI, all XMM) and `arguments` in mode 0 (arguments 1 to 6, so RCX
+    /// is 4). Each must return 42.
+    pub fn check_poll_preservation(&self, flags: GuestVa, arguments: GuestVa) -> Result<(), Error> {
+        for forced in [true, false] {
+            let stop = || if forced { Stop::Forced } else { Stop::Cancel };
+            self.check(flags, [0; 6], &[], 0, stop())?;
+            self.check(flags, [0; 6], &[], 2, stop())?;
+            self.check(arguments, [0; 6], &[], 0, stop())?;
+        }
+        Ok(())
     }
     /// Runs the sentinel harness in `mode` (see `native::sentinels`). Any
     /// service error or cancellation is reported before the sentinel result.
@@ -103,9 +370,11 @@ impl Runtime {
         args: [u64; 6],
         template: &[u8],
         mode: u64,
+        stop: Stop,
     ) -> Result<(), Error> {
         let cancel = Arc::new(AtomicBool::new(false));
-        match self.run_checked(entry, args, template, cancel, Some(mode))? {
+        let source = Source::Fixture(template);
+        match self.run_checked(entry, args, source, cancel, Some(mode), stop)? {
             0 => Ok(()),
             _ => Err(Error::Host),
         }
@@ -115,14 +384,22 @@ impl Runtime {
         &self,
         entry: GuestVa,
         args: [u64; 6],
-        template: &[u8],
+        source: Source,
         cancel: Arc<AtomicBool>,
         sentinels: Option<u64>,
+        stop: Stop,
     ) -> Result<u64, Error> {
-        if template.len() > 64 {
-            return Err(Error::Limit);
-        }
+        let template = match source {
+            Source::Fixture(template) if template.len() > 64 => return Err(Error::Limit),
+            Source::Fixture(template) => template,
+            Source::Thread(_) => &[],
+        };
         let code = self.code.get(&entry).ok_or(Error::MissingFunction)?;
+        // A guest thread brings its own TLS block: no fixture page or slot.
+        if let Source::Thread(thread) = source {
+            let tls = Tls::Thread(thread.tp);
+            return self.execute(code, args, tls, Some(thread), cancel, sentinels, stop);
+        }
         let old = self
             .slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
@@ -177,59 +454,115 @@ impl Runtime {
             if !template.is_empty() {
                 memory.write_exact(tls, template)?;
             }
-            let callbacks = self.callbacks.clone();
-            std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new()
-                    .name("guest-fixture".into())
-                    .stack_size(1 << 20)
-                    .spawn_scoped(scope, move || {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(Error::Cancelled);
-                        }
-                        STATE.with(|cell| {
-                            if cell.borrow().is_some() {
-                                return Err(Error::Reentry);
-                            }
-                            *cell.borrow_mut() = Some(State {
-                                memory: memory.clone(),
-                                tls,
-                                callbacks,
-                                cancel,
-                                depth: 0,
-                                error: None,
-                                calls: self.calls.clone(),
-                            });
-                            // SAFETY: `invoke` and `sentinels` need `code.address()`
-                            // to be a `Code` holding a patched translation that stays
-                            // live until the call returns. `code` is a `self.code`
-                            // entry, so the `code` invariant gives the first part.
-                            // `self` is borrowed until this scoped thread is joined,
-                            // and closing a `Code` needs the `Runtime` by value.
-                            let value = unsafe {
-                                match sentinels {
-                                    Some(mode) => native::sentinels(code.address(), args[2], mode),
-                                    None => native::invoke(code.address(), args),
-                                }
-                            };
-                            let state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
-                            if state.cancel.load(Ordering::Acquire) {
-                                return Err(Error::Cancelled);
-                            }
-                            match state.error {
-                                Some(error) => Err(error),
-                                None => Ok(value),
-                            }
-                        })
-                    })
-                    .map_err(|_| Error::Thread)?;
-                worker.join().map_err(|_| Error::Thread)?
-            })
+            self.execute(code, args, Tls::Fixture(tls), None, cancel, sentinels, stop)
         })();
         // Cleanup failures invalidate success. No source leases are dropped until
         // the worker and every synchronous callback has finished.
         memory.unmap(mapping)?;
         memory.free(backing)?;
         result
+    }
+    /// Runs translated `code` with the run state set: a guest thread on the
+    /// calling thread (when it is not already running guest code), anything
+    /// else on a scoped 1 MiB worker.
+    /// `entry` is a guest thread's entry: its return target is checked at
+    /// `[entry.rsp]` before the participant exits.
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &self,
+        code: &native::Code,
+        args: [u64; 6],
+        tls: Tls,
+        entry: Option<Entry>,
+        cancel: Arc<AtomicBool>,
+        sentinels: Option<u64>,
+        stop: Stop,
+    ) -> Result<u64, Error> {
+        let memory = &self.plan.memory;
+        let callbacks = self.callbacks.clone();
+        let body = move || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            STATE.with(|cell| {
+                if cell.borrow().is_some() {
+                    return Err(Error::Reentry);
+                }
+                let (participant, flag) = match stop {
+                    Stop::Cancel => (None, Arc::as_ptr(&cancel)),
+                    Stop::Forced => (None, &SET as *const AtomicBool),
+                    Stop::Participant(guest) => {
+                        let flag = guest
+                            .participant
+                            .as_ref()
+                            .map(|p| p.stop_flag() as *const _);
+                        (Some(guest), flag.ok_or(Error::Reentry)?)
+                    }
+                };
+                let poll = Box::new(AtomicPtr::new(flag.cast_mut()));
+                // The boxed cell's address; moving the box into the
+                // state does not move the cell.
+                let poll_cell = &*poll as *const AtomicPtr<AtomicBool> as u64;
+                *cell.borrow_mut() = Some(State {
+                    memory: memory.clone(),
+                    tls,
+                    callbacks,
+                    sites: self.sites.clone(),
+                    cancel,
+                    depth: 0,
+                    error: None,
+                    calls: self.calls.clone(),
+                    polls: self.polls.clone(),
+                    participant,
+                    poll,
+                    tls_cache: [None; TLS_CACHE],
+                });
+                // SAFETY: `invoke` and `sentinels` need `code.address()`
+                // to be a `Code` holding a patched translation that stays
+                // live until the call returns. `code` is a `self.code`
+                // entry, so the `code` invariant gives the first part.
+                // `self` is borrowed until this call returns (inline)
+                // or this scoped thread is joined, and closing a `Code`
+                // needs the `Runtime` by value.
+                // They also need `poll_cell` to be a poll cell live until the
+                // call returns: it is `State::poll`, whose invariant
+                // holds while `State` is set, and only the `take`
+                // below, after the call, clears it.
+                let value = unsafe {
+                    match sentinels {
+                        Some(mode) => native::sentinels(code.address(), args[2], mode, poll_cell),
+                        None => native::invoke(code.address(), args, poll_cell),
+                    }
+                };
+                // Dropping the state exits the participant.
+                let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
+                if state.cancel.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(error) = state.error {
+                    return Err(error);
+                }
+                if let Some(entry) = entry {
+                    returned(&entry, &mut state)?;
+                }
+                Ok(value)
+            })
+        };
+        // A guest thread runs on the calling thread unless that thread is
+        // already running guest code: no extra worker per thread. Fixture
+        // runs keep their dedicated worker (and its fixed stack size).
+        if entry.is_some() && STATE.with(|cell| cell.borrow().is_none()) {
+            let _clear = ClearState;
+            return body();
+        }
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("guest-fixture".into())
+                .stack_size(1 << 20)
+                .spawn_scoped(scope, body)
+                .map_err(|_| Error::Thread)?;
+            worker.join().map_err(|_| Error::Thread)?
+        })
     }
     pub fn close(self) -> Result<(), Error> {
         let Self { code, plan, .. } = self;
@@ -248,9 +581,14 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
     // Release the TLS borrow before entering a native callback. Callback depth
     // limits recursion independently of input, including indirect service calls.
     if operation == 2 {
-        let address = STATE.with(|cell| {
+        let (address, poll) = STATE.with(|cell| {
             let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
             let state = state.as_mut().ok_or(Error::Reentry)?;
+            // A sticky error (for example a failed TLS load) ends the run's
+            // services: no import has effects after it.
+            if let Some(error) = state.error {
+                return Err(error);
+            }
             if state.cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -262,15 +600,16 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 .get(&GuestVa(y))
                 .ok_or(Error::MissingFunction)?;
             state.depth = 1;
-            Ok(address)
+            Ok((address, &*state.poll as *const AtomicPtr<AtomicBool> as u64))
         })?;
         // SAFETY: `invoke` needs `address` to be a `Code` holding a patched
         // translation that stays live until the call returns. `address` came
         // from `State::callbacks`, so by its invariant it is a `Runtime::code`
         // entry of a `Runtime` borrowed while `State` is set. `State` is set
         // here: it was read above and only the outer `run_checked` call, which
-        // is still waiting for this call, clears it.
-        let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0]) };
+        // is still waiting for this call, clears it. For the same reason
+        // `poll`, the address of `State::poll`, is a live poll cell.
+        let value = unsafe { native::invoke(address, [x, 0, 0, 0, 0, 0], poll) };
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 state.depth = 0;
@@ -281,19 +620,26 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
     STATE.with(|cell| {
         let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
         let state = state.as_mut().ok_or(Error::Reentry)?;
+        if let Some(error) = state.error {
+            return Err(error);
+        }
         if state.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        let tls = match state.tls {
+            Tls::Fixture(tls) => tls,
+            Tls::Thread(tp) => return thread_tls(state, tp, operation, x),
+        };
         let read = |address| {
             let mut bytes = [0; 8];
             state.memory.read_exact(address, &mut bytes)?;
             Ok::<_, Error>(u64::from_le_bytes(bytes))
         };
         match operation {
-            0 => read(state.tls),
+            0 => read(tls),
             1 => {
-                let value = read(state.tls)?.checked_add(x).ok_or(Error::Range)?;
-                state.memory.write_exact(state.tls, &value.to_le_bytes())?;
+                let value = read(tls)?.checked_add(x).ok_or(Error::Range)?;
+                state.memory.write_exact(tls, &value.to_le_bytes())?;
                 Ok(value)
             }
             3 => {
@@ -309,17 +655,79 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 }
                 Err(Error::Cancelled)
             }
-            7 => read(GuestVa(state.tls.0 + 8)), // zero-fill evidence
+            7 => read(GuestVa(tls.0 + 8)), // zero-fill evidence
             8 => {
                 let offset = x as i64;
                 if !(-64..=-8).contains(&offset) {
                     return Err(Error::Range);
                 }
-                read(GuestVa(state.tls.0 + (offset + 64) as u64))
+                read(GuestVa(tls.0 + (offset + 64) as u64))
             }
             _ => Err(Error::MissingImport),
         }
     })
+}
+
+/// A guest thread's FS-relative load (operation 8, the only service a
+/// guest-thread run reaches here: its imports are coordinator requests):
+/// the 8-byte word at `tp + offset`. The first load of a displacement in a
+/// CPU epoch reads it through the participant (a checked access in the
+/// epoch, under the coordinator lock); later loads in the same epoch use
+/// `State::tls_cache` and take no lock. O(1), plus the port read on a miss.
+fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Result<u64, Error> {
+    let offset = offset as i64;
+    if operation != 8 {
+        return Err(Error::MissingImport);
+    }
+    if !(-64..=-8).contains(&offset) {
+        return Err(Error::Range);
+    }
+    let slot = (offset + 64) as usize;
+    if let Some(word) = state.tls_cache[slot] {
+        return Ok(word);
+    }
+    let word = read_tls(state, tp, offset)?;
+    state.tls_cache[slot] = Some(word);
+    Ok(word)
+}
+fn read_tls(state: &mut State, tp: GuestVa, offset: i64) -> Result<u64, Error> {
+    let address = tp.0.checked_add_signed(offset).ok_or(Error::Range)?;
+    let participant = state
+        .participant
+        .as_mut()
+        .and_then(|guest| guest.participant.as_mut())
+        .ok_or(Error::Reentry)?;
+    let mut bytes = [0; 8];
+    participant.read(GuestVa(address), &mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Whether a guest thread's clean native return is its entry's return: the
+/// target is the word at `[entry.rsp]` on the canonical guest stack, read
+/// through the participant before it exits. A target other than the
+/// entry's sentinel is [`Error::Stack`]. O(1).
+///
+/// The stack balance is not observed here: the guest's RSP is a host value
+/// in this profile, and `audit` admits `RET` only at stack depth 0, so a
+/// native return always leaves the guest stack where the entry put it. The
+/// `rsp_after` passed is therefore `entry.rsp + 8` by that translator
+/// invariant, and [`crate::tls::Error::UnbalancedReturn`] cannot arise on
+/// this path; it stays in the call so a bridge that does observe RSP (#63's
+/// derived-code dispatch) uses the same check.
+fn returned(entry: &Entry, state: &mut State) -> Result<(), Error> {
+    let participant = state
+        .participant
+        .as_mut()
+        .and_then(|guest| guest.participant.as_mut())
+        .ok_or(Error::Reentry)?;
+    let mut bytes = [0; 8];
+    participant.read(entry.rsp, &mut bytes)?;
+    let target = GuestVa(u64::from_le_bytes(bytes));
+    let after = entry.rsp.0.checked_add(8).ok_or(Error::Stack)?;
+    match entry.is_return(target, GuestVa(after))? {
+        true => Ok(()),
+        false => Err(Error::Stack),
+    }
 }
 
 // SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
@@ -340,14 +748,146 @@ extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u6
     match result {
         Ok(value) => value,
         Err(error) => {
-            STATE.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut()
-                    && let Some(state) = state.as_mut()
-                {
-                    state.error.get_or_insert(error);
-                }
-            });
+            fail(error);
             0 // error is sticky and run returns Err, never a successful zero result
+        }
+    }
+}
+
+/// An import's guest-visible result. `repr(C)` with two `u64`s, so a SysV
+/// return places it in RAX and RDX.
+#[repr(C)]
+struct Pair {
+    rax: u64,
+    rdx: u64,
+}
+
+/// An import call (`nw_exec_import_entry`). A fixture run serves it on this
+/// thread (`dispatch`, which may call a guest callback); RDX is then 0. A
+/// participant run posts it to the driver as a request and returns the
+/// reply. O(1) on this side, with no allocation: one site-table index, one
+/// 16-byte participant write and the participant's call (the coordinator's
+/// costs, plus the wait while parked or blocked).
+fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
+    let reply = STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+        let state = state.as_mut().ok_or(Error::Reentry)?;
+        state.calls.fetch_add(1, Ordering::Release);
+        let Some(guest) = state.participant.as_mut() else {
+            return Ok(None);
+        };
+        // A sticky error ends the run's services: no request after it.
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        let site = *state.sites.get(site as usize).ok_or(Error::Host)?;
+        let participant = guest.participant.as_mut().ok_or(Error::Reentry)?;
+        let mut frame = [0; 16];
+        frame[..8].copy_from_slice(&site.ret.0.to_le_bytes());
+        frame[8..].copy_from_slice(&stack.to_le_bytes());
+        participant.write(guest.rsp, &frame)?;
+        let request = Request {
+            import: site.import,
+            args,
+            rsp: guest.rsp,
+        };
+        let reply = participant.call(request);
+        // The call parked: a sealed epoch may have written guest TLS.
+        state.tls_cache = [None; TLS_CACHE];
+        match reply? {
+            Reply::Return { rax, rdx } => Ok(Some((rax, rdx))),
+        }
+    })?;
+    match reply {
+        Some(pair) => Ok(pair),
+        // Outside the borrow: a fixture callback runs guest code.
+        None => dispatch(args[0], args[1], args[2]).map(|rax| (rax, 0)),
+    }
+}
+
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_import` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. `nw_exec_import_entry` calls it with this SysV signature
+// and takes the `Pair` from RAX:RDX.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "sysv64" fn nw_exec_import(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    stack: u64,
+    site: u64,
+) -> Pair {
+    // A panic must not unwind into guest frames: it becomes a sticky error.
+    let result = std::panic::catch_unwind(|| import([a, b, c, d, e, f], stack, site))
+        .unwrap_or(Err(Error::ImportPanic));
+    match result {
+        Ok((rax, rdx)) => Pair { rax, rdx },
+        Err(error) => {
+            fail(error);
+            // The poll after the call leaves the frame; run returns the error.
+            Pair { rax: 0, rdx: 0 }
+        }
+    }
+}
+
+/// Records the run's first error; `run` then returns it.
+fn fail(error: Error) {
+    STATE.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+        {
+            state.error.get_or_insert(error);
+            // Every later poll of this run takes its slow path and leaves.
+            state
+                .poll
+                .store((&SET as *const AtomicBool).cast_mut(), Ordering::Release);
+        }
+    });
+}
+
+/// The slow path of an inserted poll. O(1) unless the participant parks.
+fn poll() -> Result<(), Error> {
+    STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+        let state = state.as_mut().ok_or(Error::Reentry)?;
+        state.polls.fetch_add(1, Ordering::Release);
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        if state.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let parked = match state
+            .participant
+            .as_mut()
+            .and_then(|guest| guest.participant.as_mut())
+        {
+            Some(participant) => participant.safepoint(),
+            None => Ok(()),
+        };
+        // A slow poll may have parked through a sealed epoch.
+        state.tls_cache = [None; TLS_CACHE];
+        parked
+    })
+}
+
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_safepoint` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. `nw_exec_poll` calls it with this SysV signature.
+#[unsafe(no_mangle)]
+extern "sysv64" fn nw_exec_safepoint() -> u64 {
+    // A panic must not unwind into guest frames: it becomes a sticky error.
+    match std::panic::catch_unwind(poll).unwrap_or(Err(Error::ImportPanic)) {
+        Ok(()) => 0,
+        Err(error) => {
+            fail(error);
+            1 // the poll leaves the guest frame; run returns the error
         }
     }
 }
