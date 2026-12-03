@@ -170,6 +170,23 @@ fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
             assert_eq!([lanes[3], lanes[4]], [0, 0]);
         }
         assert!(used.iter().all(|&u| u), "every slot is used");
+        // NGG_DISABLE_PROVOK_REUSE: each provoking slot is referenced by
+        // exactly one primitive, once.
+        if stage.module.provoking_reuse_disabled || options.unique_provoking {
+            let at = match stage.module.provoking {
+                ProvokingVertex::First => 0,
+                ProvokingVertex::Last => n - 1,
+            };
+            let mut uses = vec![0u32; v as usize];
+            for prim in &g.primitives {
+                for &s in &prim[..n] {
+                    uses[usize::from(s)] += 1;
+                }
+            }
+            for prim in &g.primitives {
+                assert_eq!(uses[usize::from(prim[at])], 1, "provoking slot shared");
+            }
+        }
         if stage.vertex_reuse_off {
             assert_eq!(v as usize, p as usize * n, "no slot is shared");
         }
@@ -798,11 +815,17 @@ fn unsupported_stages_and_types_are_named() {
             Some(SubgroupError::Stage { field, value })
         );
     }
-    // Without primitive ids, DISABLE_RESET_ON_EOI changes nothing.
+    // Without primitive ids in v2 (PRIMITIVEID_EN off, or v2 not loaded),
+    // DISABLE_RESET_ON_EOI changes nothing.
     let mut s = base;
     s.primitive_id_no_reset = true;
     s.module.primitive_id = false;
     assert!(run(&s, draw, OPTIONS).is_ok());
+    s.module.primitive_id = true;
+    s.module.gs_vgpr_components = 1;
+    assert!(run(&s, draw, OPTIONS).is_ok());
+    s.module.gs_vgpr_components = 2;
+    assert!(run(&s, draw, OPTIONS).is_err());
     let mut s = base;
     s.module.output = OutputPrimitive::LineStrip;
     assert_eq!(
@@ -862,9 +885,10 @@ fn random_draws_match_the_reference() {
         s.module.gs_vgpr_components = rng.below(4) as u8;
         s.module.es_vgpr_components = rng.below(4) as u8;
         s.vertex_reuse_off = rng.below(4) == 0;
+        s.module.provoking_reuse_disabled = rng.below(3) == 0;
         let options = FormOptions {
             max_threads: 3 + rng.below(300) as u16,
-            unique_provoking: rng.below(3) == 0,
+            unique_provoking: false,
         };
         // Index ranges from heavy reuse to all distinct.
         let bits = 2 + rng.below(16);
@@ -909,7 +933,8 @@ fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, 
     let l = &s.limits;
     let n = corners(s);
     let at = if last { n - 1 } else { 0 };
-    let own = |j: usize| s.vertex_reuse_off || (options.unique_provoking && j == at);
+    let unique = s.module.provoking_reuse_disabled;
+    let own = |j: usize| s.vertex_reuse_off || (unique && j == at);
     let v_lim = usize::from(
         l.vertices
             .min(l.group_vertices)
@@ -925,7 +950,7 @@ fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, 
     let reusable = |g: &Subgroup| {
         let mut owned = vec![s.vertex_reuse_off; g.vertices.len()];
         for p in &g.primitives {
-            if options.unique_provoking {
+            if unique {
                 owned[usize::from(p[at])] = true;
             }
         }

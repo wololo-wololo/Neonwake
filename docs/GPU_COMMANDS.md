@@ -390,8 +390,13 @@ strips, and triangle fans. All other types are rejected by name
 wave32 and fast launch (also policy in `check_mesh`, but the former cannot
 form them), `PRIM_AMP_FACTOR` ≠ 1, `INDEX_BUF_EDGE_FLAG_ENA` (contract
 §2.1 marks the v3 edge-flag encoding as an inference), and
-`DISABLE_RESET_ON_EOI` together with `PRIMITIVEID_EN` (ids would continue
-across instances, but subgroups are formed per instance). `subgroups`
+`DISABLE_RESET_ON_EOI` when the program receives primitive ids
+(`PRIMITIVEID_EN` and `GS_VGPR_COMP_CNT` ≥ 2). EOI is read as end of
+instance [inference: it matches `BREAK_WAVE_AT_EOI` and Vulkan's
+per-instance `PrimitiveId` reset]. Contract §7's wording ("across draws")
+is being corrected. Ids would then continue across instances, while
+subgroups are formed per instance. Rejecting is safe under either reading.
+`subgroups`
 rejects an output type that isn't the input's class, an index slice that is
 too short, and limits that cannot hold one primitive. `GS_EN` without fast
 launch is rejected by the decoder.

@@ -96,8 +96,13 @@ impl Former {
     /// - `PRIM_AMP_FACTOR` ≠ 1 (an NGG VS, §6);
     /// - `INDEX_BUF_EDGE_FLAG_ENA`: the edge flags' v3 encoding is an
     ///   inference in the contract (§2.1);
-    /// - `DISABLE_RESET_ON_EOI` with `PRIMITIVEID_EN`: primitive ids would
-    ///   continue across instances, and subgroups are formed per instance.
+    /// - `DISABLE_RESET_ON_EOI` when the program receives primitive ids
+    ///   (`PRIMITIVEID_EN` and `GS_VGPR_COMP_CNT` ≥ 2). EOI is read as end
+    ///   of instance [inference: it matches `BREAK_WAVE_AT_EOI` and Vulkan's
+    ///   per-instance `PrimitiveId` reset; contract §7's "across draws" is
+    ///   being corrected]. Ids would then continue across instances, while
+    ///   subgroups are formed per instance. Rejecting is safe under either
+    ///   reading: a set bit that changes the ids is never emulated wrongly.
     pub fn new(stage: &NggStage) -> Result<Self, SubgroupError> {
         let reject = |field, value| Err(SubgroupError::Stage { field, value });
         let module = &stage.module;
@@ -113,7 +118,7 @@ impl Former {
         if module.index_buffer_edge_flags {
             return reject("INDEX_BUF_EDGE_FLAG_ENA", 1);
         }
-        if module.primitive_id && stage.primitive_id_no_reset {
+        if module.primitive_id && module.gs_vgpr_components >= 2 && stage.primitive_id_no_reset {
             return reject("DISABLE_RESET_ON_EOI", 1);
         }
         Ok(Self {
