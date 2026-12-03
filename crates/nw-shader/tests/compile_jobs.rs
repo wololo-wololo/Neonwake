@@ -181,6 +181,13 @@ fn joined_requests_receive_one_module_then_hit() {
         let stats = cache.statistics();
         assert_eq!((stats.started, stats.joined), (1, THREADS as u64 - 1));
         assert_eq!((stats.cache.hits, stats.cache.revalidated), (1, 1));
+        // New bytes evict the retained module and compile again.
+        mem.write_exact(GuestVa(CODE), &program(9)).unwrap();
+        let changed = request(&cache, &mem, mapping, local(32)).wait().unwrap();
+        assert!(!Arc::ptr_eq(&changed, &lowered));
+        assert_eq!(changed.module.words(), expected(&mem, mapping, local(32)));
+        let stats = cache.statistics();
+        assert_eq!((stats.started, stats.cache.evicted), (2, 1));
     }
 }
 
@@ -270,6 +277,11 @@ fn shutdown_fails_queued_jobs_and_new_requests() {
     assert_eq!(cache.jobs(), 0);
     // Modules already handed out stay valid.
     assert_eq!(retained.module.words(), expected(&mem, mapping, local(32)));
+    // Shutdown is reported before any memory access: an unmapped range
+    // still fails with `ShutDown`, not a capture error.
+    mem.unmap(mapping).unwrap();
+    let unmapped = request(&cache, &mem, mapping, local(32));
+    assert_eq!(unmapped.wait().err(), Some(JobError::ShutDown));
 }
 
 /// Shutdown racing many waiters: every requester of a job gets the same
