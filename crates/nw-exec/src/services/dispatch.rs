@@ -436,13 +436,15 @@ impl Dispatcher {
     /// errors (no such entry, a rejected entry request) are EINVAL; either
     /// way the new handle is released. Any other error is a host failure,
     /// returned for `Coordinator::abort`. O(T log N) plus the starts for T
-    /// threads.
+    /// threads. Validates the dispatcher's session and sealed epoch before
+    /// taking pending creates or invoking `start`, including an empty batch.
     pub fn start_threads<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
         mut start: impl FnMut(&mut Sealed, Spawn) -> Result<Started, Error>,
     ) -> Result<usize, Error> {
+        coordinator.check_service(sealed, &self.owner)?;
         let reply = Service::ThreadCreate.signature().ret;
         let pending = std::mem::take(&mut self.sync.threads.pending);
         let count = pending.len();
