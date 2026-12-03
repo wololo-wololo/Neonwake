@@ -437,7 +437,9 @@ impl<P: Send> Notify for Inner<P> {
     fn notify(&self) {
         let mut state = self.lock();
         state.notified = true;
-        self.changed.notify_all();
+        // Bumps the generation too: a driver spinning with the lock
+        // released would otherwise sleep with this notification pending.
+        Inner::notify(self);
     }
 }
 

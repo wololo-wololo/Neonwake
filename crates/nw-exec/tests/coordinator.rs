@@ -1089,6 +1089,33 @@ fn a_notification_wakes_the_driver_and_is_not_lost_before_the_wait() {
     sender.join().unwrap();
 }
 
+/// A notification sent while the driver spins (its lock released, before
+/// it sleeps) wakes it too: without a generation bump the driver went to
+/// sleep with the notification pending until its timeout.
+#[test]
+fn a_notification_during_the_wait_spin_is_not_lost() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let notifier = coordinator.notifier();
+    let barrier = Arc::new(Barrier::new(2));
+    let (remote, gate) = (notifier.clone(), barrier.clone());
+    let rounds = 2000;
+    let sender = thread::spawn(move || {
+        for _ in 0..rounds {
+            gate.wait();
+            remote.notify();
+        }
+    });
+    let started = Instant::now();
+    for _ in 0..rounds {
+        barrier.wait();
+        assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+    }
+    // Each wakeup takes microseconds; one lost one alone takes LONG.
+    assert!(started.elapsed() < LONG, "{:?}", started.elapsed());
+    sender.join().unwrap();
+}
+
 #[test]
 fn a_request_wins_over_a_pending_notification_which_stays() {
     let memory = memory();
