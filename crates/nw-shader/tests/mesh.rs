@@ -460,7 +460,7 @@ fn unsupported_programs_and_shapes_are_rejected() {
         lower_code(&[S_ENDPGM], &big, 1).err(),
         Some(format!("{:?}", Error::LdsSize(MAX_LDS_BYTES + 512)))
     );
-    for waves in [0, 5] {
+    for waves in [0, 5, 1 << 26, (1 << 26) + 1, u32::MAX] {
         assert_eq!(
             lower_code(&[S_ENDPGM], &module, waves).err(),
             Some(format!(
@@ -487,5 +487,34 @@ fn unsupported_programs_and_shapes_are_rejected() {
         let mut other = module;
         other.output = output;
         assert!(MeshShape::new(&other, native(1)).is_none());
+    }
+}
+
+#[test]
+fn allocation_requires_both_counts_to_be_zero_together() {
+    for (vertices, primitives) in [(0, 0), (0, 40), (40, 0), (40, 40)] {
+        let fixture = ngg::Fixture {
+            name: format!("allocation-{vertices}-{primitives}"),
+            module: ngg::module(
+                OutputPrimitive::TriStrip,
+                ProvokingVertex::First,
+                Passthrough::Off,
+            ),
+            subgroup: ngg::list(40, 40, 3, false),
+            knobs: ngg::Knobs {
+                requests: 1,
+                vertex_delta: 40 - vertices,
+                primitive_delta: 40 - primitives,
+                ..ngg::Knobs::default()
+            },
+        };
+        let module = lower(&fixture, 1).unwrap();
+        let output = evaluate(&module, &fixture, 1, &[0]).unwrap();
+        let want = if (vertices == 0) != (primitives == 0) {
+            status::MESH_ALLOCATION
+        } else {
+            0
+        };
+        assert_eq!(output.status, want, "{}", fixture.name);
     }
 }

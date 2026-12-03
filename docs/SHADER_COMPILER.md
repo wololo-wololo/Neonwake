@@ -658,7 +658,7 @@ of which returns, called once from `main`:
 **Diagnostics.** Status bits name what the guest did wrong, and the workgroup's
 primitives are culled instead of drawing garbage: `MESH_ALLOCATION` (a second
 request, no request without `PRIMGEN_PASSTHRU_NO_MSG`, counts above T,
-primitives without vertices, or a request after an export of the same wave),
+exactly one zero count, or a request after an export of the same wave),
 `MESH_INDEX` (a live primitive naming a vertex at or
 past V), `MESH_LAUNCH` (a record whose T does not need exactly the module's
 waves), `UNDEFINED` (an allocated vertex without its pos0 or parameter export),

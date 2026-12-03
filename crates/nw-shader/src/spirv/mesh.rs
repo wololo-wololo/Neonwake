@@ -472,8 +472,14 @@ impl Emitter<'_> {
             bad = self.emit(op::LOGICAL_OR, Type::BOOL, &[bad, condition])?;
         }
         let no_vertices = self.icmp(op::I_EQUAL, vertices, zero)?;
-        let some_primitives = self.icmp(op::I_NOT_EQUAL, primitives, zero)?;
-        let empty = self.and(no_vertices, some_primitives)?;
+        // The hardware requires both counts to be zero when either is
+        // zero (Mesa ac_nir_ngg_alloc_vertices_and_primitives, contract §3).
+        let no_primitives = self.icmp(op::I_EQUAL, primitives, zero)?;
+        let empty = self.emit(
+            op::LOGICAL_NOT_EQUAL,
+            Type::BOOL,
+            &[no_vertices, no_primitives],
+        )?;
         let bad_allocation = self.emit(op::LOGICAL_OR, Type::BOOL, &[bad, empty])?;
         self.flag(bad_allocation, status::MESH_ALLOCATION)?;
         // A record whose T does not need exactly this module's waves.

@@ -57,7 +57,7 @@ impl MeshLowering {
                 if subgroup == wave_size
                     && matches!(wave_size, 32 | 64)
                     && self.waves >= 1
-                    && self.waves * wave_size <= MAX_THREADS =>
+                    && self.waves <= MAX_THREADS / wave_size =>
             {
                 Some([subgroup, self.waves, 1])
             }

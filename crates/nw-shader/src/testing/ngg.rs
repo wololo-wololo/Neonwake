@@ -479,7 +479,7 @@ impl Fixture {
             || requests == 0 && !implicit
             || vertices > threads
             || primitives > threads
-            || vertices == 0 && primitives != 0;
+            || (vertices == 0) != (primitives == 0);
         let mut status = 0;
         if alloc_bad {
             status |= crate::spirv::status::MESH_ALLOCATION;
@@ -694,7 +694,7 @@ pub fn finish(fixture: &Fixture, runs: &WaveRuns, waves: u32) -> MeshOutput {
         || requests.is_empty() && !implicit
         || vertices > threads
         || primitives > threads
-        || vertices == 0 && primitives != 0;
+        || (vertices == 0) != (primitives == 0);
     let launch_bad = threads > max || threads <= max - WAVE;
     if alloc_bad {
         status |= crate::spirv::status::MESH_ALLOCATION;
