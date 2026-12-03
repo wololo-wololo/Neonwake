@@ -678,6 +678,8 @@ mod tests {
             // Weak counts beyond the symbol limit.
             (90, 4),
             (98, 4),
+            // More proven-absent rows than preflight weak rows.
+            (96, 1),
             (106, 4),
         ] {
             let mut bad = good;
