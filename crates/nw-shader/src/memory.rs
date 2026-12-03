@@ -91,10 +91,18 @@ impl Snapshot {
     /// Revalidate the original mapping (including read permission) and backing.
     /// Conservatively invalidates on any write to the same canonical backing.
     pub fn is_current(&self, memory: &Memory) -> Result<bool, Error> {
-        let lease = memory.lease_read(self.identity.mapping)?;
-        lease.read(self.identity.range.start(), &mut [0u8; 1])?;
+        self.identity.is_current(memory)
+    }
+}
+
+impl Identity {
+    /// Whether bytes captured with this identity are still current: see
+    /// [`Snapshot::is_current`]. Takes the same shared read lease.
+    pub fn is_current(&self, memory: &Memory) -> Result<bool, Error> {
+        let lease = memory.lease_read(self.mapping)?;
+        lease.read(self.range.start(), &mut [0u8; 1])?;
         let current = lease.backing_version()?;
-        Ok(current == (self.identity.backing, self.identity.version))
+        Ok(current == (self.backing, self.version))
     }
 }
 

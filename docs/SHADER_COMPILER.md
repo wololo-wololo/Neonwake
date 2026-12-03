@@ -135,6 +135,31 @@ capacity times the compiler-bounded source, module and plan sizes; this is not a
 physical-residency measurement. The cache is in memory only, and a persistent one
 would also need the compiler version and device capabilities in its key.
 
+**Compile jobs.** `compile_jobs::SharedModuleCache` shares a `ModuleCache` between
+threads (#15). `request` returns a `Ticket`: ready at once for a retained, current
+module, else a handle on the one compile job of its key (code bytes and range,
+options, lowering). Concurrent requests for a key join that job, and every
+requester receives the same module or the same `JobError`; `poll` reports
+`Ready`, `Pending` or `Failed` without blocking, and `wait` never returns a
+placeholder. A fixed pool of workers runs queued jobs in the background, so a
+request made early progresses before its wait; a waiter whose job is still queued
+runs it itself, so a wait never queues behind other jobs (zero workers run every
+job on the first waiter). A job compiles the bytes its requesters captured; a
+request that captures other bytes is another job. The result is retained only if
+the job's snapshot is still current after compiling, otherwise it counts as stale
+and is not published. Dropping a ticket withdraws it, and a queued job without
+requesters is cancelled. `shutdown` (and drop) fails new requests and queued jobs
+with `ShutDown`, releases retained modules and joins the workers; a running job
+still delivers its result. A compiler panic fails its job with `Panicked`. One
+mutex guards all state, with a condition variable per job and one for the
+workers; memory leases and compilation never run under it, so there is no lock
+order to follow and a held memory lease cannot stall the cache. A current hit
+takes O(k * o) under the lock plus one lease; otherwise a request captures in
+O(n) outside it and takes O(n + (k + j) * o + j * n) under it for j pending jobs
+at the address. A finished job wakes only its own requesters. Retention keeps
+the `ModuleCache` capacity; jobs are held only while a ticket or a runner needs
+them.
+
 ## SPIR-V lowering
 
 `spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
