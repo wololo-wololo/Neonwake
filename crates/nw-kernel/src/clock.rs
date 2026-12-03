@@ -6,9 +6,11 @@ use std::{num::NonZeroU64, time::Duration};
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
-/// The `TSC_AUX` value a translated `RDTSCP` returns in ECX. No guest CPU
-/// placement is modeled, 0 is a valid CPU number, and the host value would
-/// expose host CPU layout and vary between runs.
+/// The `TSC_AUX` value a translated `RDTSCP` returns in ECX and a translated
+/// `RDPID` returns in its destination register: both read the same MSR, so #63
+/// must lower both to this constant. No guest CPU placement is modeled, 0 is a
+/// valid CPU number, and the host value would expose host CPU layout and vary
+/// between runs.
 pub const TSC_AUX: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
