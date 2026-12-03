@@ -73,9 +73,10 @@ first-stop host failure, enforced by
 ## Costs
 
 For P <= 32 open ports and B <= 64 KiB granule bytes: `open`, `close` and
-`granule_bytes` are O(log P); `output` is O(log P + B) with at most one
-fallible B-byte allocation, only when it blocks; `progress`, `drain` and
-`has_pending` are O(P). Retained memory is at most one granule per port
+`granule_bytes` are O(log P); `output` is O(log P + B), and only a port's
+first block makes a fallible B-byte allocation (the port keeps that copy
+buffer for later blocks); `progress` and `drain` are O(P) and `has_pending`
+is O(1). Retained memory is at most one granule per port
 (2 MiB at the caps) plus what the device buffers (`depth` granules).
 
 ## Decisions
