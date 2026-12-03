@@ -1262,7 +1262,12 @@ pub fn check_devices() -> CheckRun {
 /// Creates every authored pipeline on the device at `index` through a cache
 /// loaded from `path`, then saves the cache back to `path`. Validation messages,
 /// including teardown's, are added to `messages`.
-fn cache_pass(
+///
+/// # Safety
+///
+/// `path` must satisfy [`Gpu::load_pipeline_cache`]'s provenance and local
+/// file trust requirements.
+unsafe fn cache_pass(
     expected: &[Profile],
     index: usize,
     path: &Path,
@@ -1285,7 +1290,9 @@ fn cache_pass(
         // Vulkan 1.3 with every feature `Gpu::new` always enables; `family` is
         // one of its graphics and compute families.
         let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
-        let load = gpu.load_pipeline_cache(path)?;
+        // SAFETY: the caller guarantees the cache file's provenance and
+        // protection from untrusted writers.
+        let load = unsafe { gpu.load_pipeline_cache(path) }?;
         let compute: [(&[u8], u32, u32); 4] = [
             (include_bytes!("../shaders/sentinel.comp.spv"), 1, 0),
             (include_bytes!("../shaders/schedule.comp.spv"), 1, 16),
@@ -1316,11 +1323,28 @@ fn cache_pass(
 /// loaded from `path` (normally missing, so cold), which is then saved, then
 /// on a new device through the saved cache (warm). Both passes create the same
 /// six authored pipelines with validation on, so the times include the layer.
-pub fn measure_pipeline_cache(index: usize, path: &Path) -> Result<CacheMeasurement, Error> {
+///
+/// # Safety
+///
+/// Any file loaded from `path` whose checks pass must contain the exact
+/// opaque payload produced by an earlier call to `vkGetPipelineCacheData`.
+/// Use a local cache path protected from untrusted writers throughout both
+/// passes. File compatibility checks do not prove driver provenance.
+///
+/// ```compile_fail
+/// nw_vulkan::measure_pipeline_cache(0, std::path::Path::new("cache.bin"));
+/// ```
+pub unsafe fn measure_pipeline_cache(index: usize, path: &Path) -> Result<CacheMeasurement, Error> {
     let expected = profiles(true)?;
+    prove_validation(&expected, &mut Vec::new())?;
     let mut messages = Vec::new();
-    let (cold_load, cold, saved_bytes) = cache_pass(&expected, index, path, &mut messages)?;
-    let (warm_load, warm, _) = cache_pass(&expected, index, path, &mut messages)?;
+    // SAFETY: the caller guarantees the existing file's provenance and
+    // protection from untrusted writers.
+    let (cold_load, cold, saved_bytes) =
+        unsafe { cache_pass(&expected, index, path, &mut messages) }?;
+    // SAFETY: the first pass saved this cache directly from Vulkan. The
+    // caller guarantees the file remains protected for the second pass.
+    let (warm_load, warm, _) = unsafe { cache_pass(&expected, index, path, &mut messages) }?;
     Ok(CacheMeasurement {
         cold_load,
         cold,
@@ -1571,37 +1595,25 @@ mod tests {
     }
 
     /// Cold and warm pipeline creation through the host cache, on every
-    /// supported device. Skips with a typed reason when none is available.
+    /// supported device. Requires active validation and at least one device.
     #[test]
     #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
     fn warm_pipeline_cache_hits_and_validation_is_clean() {
-        let expected = match profiles(true) {
-            Ok(expected) => expected,
-            Err(reason) => return eprintln!("skipped: {reason:?}"),
-        };
+        let expected = profiles(true).unwrap();
         let supported: Vec<_> = (0..expected.len())
             .filter(|&index| expected[index].is_supported())
             .collect();
-        if supported.is_empty() {
-            return eprintln!("skipped: {:?}", Error::UnsupportedDevice);
-        }
+        assert!(!supported.is_empty(), "no supported device");
         for index in supported {
-            let dir = std::env::temp_dir().join(format!(
-                "nw-pipeline-cache-gpu-{}-{index}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = crate::pipeline_cache::scratch("gpu");
             let path = dir.join("cache.bin");
-            let _ = std::fs::remove_file(&path);
-            let run = measure_pipeline_cache(index, &path).unwrap();
+            // SAFETY: the test reserves a fresh directory in the operator's
+            // trusted local temp directory. The cache file is absent, then
+            // written only by this measurement with exact Vulkan bytes.
+            let run = unsafe { measure_pipeline_cache(index, &path) }.unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
             println!("device {index}: {run:?}");
             assert_eq!(run.messages, Vec::<String>::new(), "validation messages");
-            if run.warm.with_feedback < run.warm.created {
-                // Feedback is optional, so hits can't be checked here.
-                eprintln!("device {index}: hits skipped: no creation feedback");
-                continue;
-            }
             assert_eq!(run.cold_load, Load::Missing);
             assert_eq!(run.cold.created, 6);
             assert_eq!(run.cold.cache_hits, 0, "an empty cache can't hit");
@@ -1613,7 +1625,11 @@ mod tests {
                 }
             );
             assert_eq!(run.warm.created, 6);
-            assert_eq!(run.warm.cache_hits, 6, "every warm pipeline hits");
+            if run.warm.with_feedback == run.warm.created {
+                assert_eq!(run.warm.cache_hits, 6, "every warm pipeline hits");
+            } else {
+                eprintln!("device {index}: hits skipped: incomplete creation feedback");
+            }
         }
     }
 
@@ -1627,20 +1643,17 @@ mod tests {
             DEVICE_AT, DRIVER_AT, HEADER, Identity, Rejected, UUID_AT, VENDOR_AT, encode,
         };
 
-        let expected = match profiles(true) {
-            Ok(expected) => expected,
-            Err(reason) => return eprintln!("skipped: {reason:?}"),
-        };
-        let Some(index) = (0..expected.len()).find(|&i| expected[i].is_supported()) else {
-            return eprintln!("skipped: {:?}", Error::UnsupportedDevice);
-        };
-        let dir =
-            std::env::temp_dir().join(format!("nw-pipeline-cache-stale-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let expected = profiles(true).unwrap();
+        let index = (0..expected.len())
+            .find(|&i| expected[i].is_supported())
+            .expect("no supported device");
+        prove_validation(&expected, &mut Vec::new()).unwrap();
+        let dir = crate::pipeline_cache::scratch("stale");
         let path = dir.join("cache.bin");
-        let _ = std::fs::remove_file(&path);
         let mut messages = Vec::new();
-        cache_pass(&expected, index, &path, &mut messages).unwrap();
+        // SAFETY: this test owns a fresh directory under the operator's
+        // trusted local temp directory. Only the test writes the cache.
+        unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
         let blob = std::fs::read(&path).unwrap();
         let word = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
         let stale = Identity {
@@ -1651,20 +1664,27 @@ mod tests {
         };
         std::fs::write(&path, encode(&stale, &blob[HEADER..])).unwrap();
 
-        let (load, stats, _) = cache_pass(&expected, index, &path, &mut messages).unwrap();
+        // SAFETY: this test's file contains the exact prior Vulkan payload.
+        // Only the application header was changed.
+        let (load, stats, _) =
+            unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
         assert_eq!(load, Load::Refused(Rejected::DriverVersion));
-        if stats.with_feedback < stats.created {
-            std::fs::remove_dir_all(&dir).unwrap();
-            return eprintln!("hits skipped: no creation feedback");
-        }
         assert_eq!(
             stats.cache_hits, 0,
             "the refused blob never reached the driver"
         );
-        let (load, stats, _) = cache_pass(&expected, index, &path, &mut messages).unwrap();
+        // SAFETY: this test still owns the file and the preceding pass
+        // replaced it with a fresh Vulkan cache.
+        let (load, stats, _) =
+            unsafe { cache_pass(&expected, index, &path, &mut messages) }.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(load, Load::Warm { .. }), "replaced: {load:?}");
-        assert_eq!(stats.cache_hits, stats.created);
+        assert_eq!(stats.created, 6);
+        if stats.with_feedback == stats.created {
+            assert_eq!(stats.cache_hits, stats.created);
+        } else {
+            eprintln!("hits skipped: incomplete creation feedback");
+        }
         assert_eq!(messages, Vec::<String>::new());
     }
 }

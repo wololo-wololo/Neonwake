@@ -447,8 +447,9 @@ impl Gpu {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `data` is empty or passed
-    /// [`pipeline_cache::decode`] for this device. The caller owns the result.
+    /// Nonempty `data` must be the exact bytes returned by
+    /// `vkGetPipelineCacheData` for a compatible device. The caller owns the
+    /// returned handle.
     unsafe fn create_cache(&self, data: &[u8]) -> Result<vk::PipelineCache, Error> {
         let info = cache_info(data);
         // SAFETY: `vkCreatePipelineCache` needs a live device, the
@@ -487,16 +488,23 @@ impl Gpu {
         self.pipelines
     }
 
-    /// Merges the blob saved at `path` into the pipeline cache if it passes
-    /// every check of [`pipeline_cache::decode`]. A refused blob never reaches
-    /// the driver. O(n) in the file's size.
-    pub fn load_pipeline_cache(&mut self, path: &Path) -> Result<Load, Error> {
+    /// Merges a trusted local pipeline cache file after checking its
+    /// compatibility and checksum. O(n) in the file's size.
+    ///
+    /// # Safety
+    ///
+    /// Any payload that passes the file checks must be the exact bytes
+    /// returned by an earlier `vkGetPipelineCacheData` call. Supply a
+    /// driver-produced cache path protected from untrusted writers. The
+    /// format checks alone cannot establish opaque payload provenance.
+    pub unsafe fn load_pipeline_cache(&mut self, path: &Path) -> Result<Load, Error> {
         let payload = match pipeline_cache::read(&self.identity, path)? {
             None => return Ok(Load::Missing),
             Some(Err(reason)) => return Ok(Load::Refused(reason)),
             Some(Ok(payload)) => payload,
         };
-        // SAFETY: `payload` passed `decode` for this device.
+        // SAFETY: the caller guarantees the opaque payload's provenance.
+        // `read` verified its length and matched its device and driver.
         let loaded = unsafe { self.create_cache(&payload) }?;
         // SAFETY: `vkMergePipelineCaches` needs live caches of this device, a
         // destination not among the sources, and, as both are externally
@@ -516,17 +524,27 @@ impl Gpu {
     /// Saves the pipeline cache to `path` atomically, replacing any earlier or
     /// refused blob, and returns the driver blob's size. O(n) in that size.
     pub fn save_pipeline_cache(&mut self, path: &Path) -> Result<usize, Error> {
-        // SAFETY: `vkGetPipelineCacheData` needs a live cache and, as it is
-        // externally synchronized, no concurrent use; the field invariant and
-        // `&mut self` give both. ash queries the size, then the data.
-        let payload = unsafe { self.device.get_pipeline_cache_data(self.cache) }?;
-        let blob = pipeline_cache::encode(&self.identity, &payload);
-        // A file that every later load would refuse is not worth writing.
-        if blob.len() as u64 > pipeline_cache::MAX_BLOB {
-            return Err(Error::CacheFile(std::io::ErrorKind::FileTooLarge));
-        }
+        let query = self.device.fp_v1_0().get_pipeline_cache_data;
+        let device = self.device.handle();
+        let mut size = 0;
+        // SAFETY: this live cache belongs to `device`; `&mut self` excludes
+        // other users. A null data pointer requests only the size.
+        unsafe { query(device, self.cache, &mut size, ptr::null_mut()) }.result()?;
+        let total = pipeline_cache::checked_save_size(size)?;
+        let mut blob = Vec::new();
+        blob.try_reserve_exact(total)
+            .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        blob.resize(total, 0);
+        let payload = &mut blob[pipeline_cache::HEADER..];
+        // SAFETY: same cache and exclusive access as above. The initialized
+        // buffer has `size` writable bytes and lives through the call.
+        unsafe { query(device, self.cache, &mut size, payload.as_mut_ptr().cast()) }.result()?;
+        blob.truncate(pipeline_cache::HEADER + size);
+        pipeline_cache::check_vulkan_header(&self.identity, &blob[pipeline_cache::HEADER..])
+            .map_err(|_| Error::CacheFile(std::io::ErrorKind::InvalidData))?;
+        pipeline_cache::write_header(&self.identity, &mut blob);
         pipeline_cache::write_atomically(path, &blob)?;
-        Ok(payload.len())
+        Ok(size)
     }
 
     /// # Safety-usable invariant

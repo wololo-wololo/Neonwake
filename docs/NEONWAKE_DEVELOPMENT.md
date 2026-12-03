@@ -187,18 +187,24 @@ cargo test -p nw-shader --locked --test spirv -- --include-ignored
 Every device the backend creates owns one `VkPipelineCache`, created with
 `VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT` and used only through
 `&mut Gpu`. It is destroyed after every pipeline and before the device.
-The device's owner can load it from and save it to a file it names. The file holds
+The device's owner can save it and load it from a trusted local file protected
+from untrusted writers. Vulkan requires the exact bytes produced by
+`vkGetPipelineCacheData`, so loading and measuring from a file require the
+caller to guarantee payload provenance. The file holds
 the driver's blob behind a header with a format version, the device's vendor ID, device ID,
 driver version and `pipelineCacheUUID`, the blob's length and a 64-bit FNV-1a
-checksum. A blob is merged into the cache only if all of these match and the
+checksum for detecting accidental changes. A trusted blob is merged into the cache only if all of these match and the
 driver's own `VkPipelineCacheHeaderVersionOne` names the same device. Anything
 else is refused with a `Rejected` reason, never reaches the driver, and is
 replaced by the next save. Saves write a new file and rename it over the old one.
-Loading and saving are linear in the blob's size, which is capped at 256 MiB.
+On Unix an error syncing the directory means the replacement was published
+and its durability could not be confirmed. Loading and saving are linear in
+the file size, which is capped at 256 MiB including the wrapper header.
 `measure_pipeline_cache` creates six authored pipelines cold, saves the cache, then
 creates them again on a new device through the loaded cache. Its GPU test
-requires every warm pipeline to report a hit in creation feedback, and no
-validation message. A driver's own shader cache can make the cold pass fast
+requires every warm pipeline to report a hit when creation feedback is
+available. It proves validation is active and requires clean creation and
+teardown. A driver's own shader cache can make the cold pass fast
 too, so cold numbers are only cold the first time an executable runs.
 
 Compiled shaders are committed next to their GLSL source, so building does not need

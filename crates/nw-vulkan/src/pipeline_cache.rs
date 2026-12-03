@@ -1,11 +1,12 @@
 //! Host pipeline cache persistence: a checked file format around the driver's
 //! `vkGetPipelineCacheData` blob.
 //!
-//! A stored blob is handed to the driver only if its own header, length and
-//! checksum are intact, it was saved on a device with the same vendor, device,
-//! driver version and `pipelineCacheUUID`, and the driver's own
-//! `VkPipelineCacheHeaderVersionOne` agrees. Anything else is refused with a
-//! [`Rejected`] reason and replaced by the next save.
+//! Trusted local cache files are checked for length, checksum and compatibility
+//! before loading. The stored vendor, device, driver version and
+//! `pipelineCacheUUID` must match, and the driver's own
+//! `VkPipelineCacheHeaderVersionOne` must agree. These checks detect accidental
+//! corruption and stale files. Callers must establish that any accepted opaque
+//! payload came from the driver. Failed checks report a [`Rejected`] reason.
 //!
 //! Loading and saving are O(n) time and memory in the blob's size n, which is
 //! capped at [`MAX_BLOB`]. Identity checks are O(1).
@@ -36,8 +37,7 @@ const LENGTH_AT: usize = UUID_AT + vk::UUID_SIZE;
 /// Where the checksum is stored. It covers every byte before it and the
 /// payload after it.
 const CHECKSUM_AT: usize = HEADER - 8;
-/// Larger files are refused without being read: the driver blob for a whole
-/// title is expected to be tens of MiB at most.
+/// Maximum total file size, including the wrapper header.
 pub const MAX_BLOB: u64 = 256 << 20;
 /// `sizeof(VkPipelineCacheHeaderVersionOne)`.
 const VULKAN_HEADER: usize = 16 + vk::UUID_SIZE;
@@ -70,11 +70,11 @@ pub enum Rejected {
 /// What loading a cache file did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Load {
-    /// No file: the cache starts empty.
+    /// No file; the in-memory cache was left unchanged.
     Missing,
     /// The blob passed every check and was merged into the cache.
     Warm { bytes: usize },
-    /// The blob was refused, and the cache starts empty.
+    /// The blob was refused, and the in-memory cache was left unchanged.
     Refused(Rejected),
 }
 
@@ -118,19 +118,25 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
 
-/// Wraps a driver blob in our header. O(n).
+/// Writes the wrapper before the driver payload at offset `HEADER`. O(n).
+pub(crate) fn write_header(identity: &Identity, blob: &mut [u8]) {
+    let (header, payload) = blob.split_at_mut(HEADER);
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..VENDOR_AT].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header[VENDOR_AT..DEVICE_AT].copy_from_slice(&identity.vendor.to_le_bytes());
+    header[DEVICE_AT..DRIVER_AT].copy_from_slice(&identity.device.to_le_bytes());
+    header[DRIVER_AT..UUID_AT].copy_from_slice(&identity.driver.to_le_bytes());
+    header[UUID_AT..LENGTH_AT].copy_from_slice(&identity.uuid);
+    header[LENGTH_AT..CHECKSUM_AT].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    let sum = checksum([&header[..CHECKSUM_AT], payload]);
+    header[CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[cfg(test)]
 pub(crate) fn encode(identity: &Identity, payload: &[u8]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(HEADER + payload.len());
-    blob.extend_from_slice(&MAGIC);
-    blob.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    blob.extend_from_slice(&identity.vendor.to_le_bytes());
-    blob.extend_from_slice(&identity.device.to_le_bytes());
-    blob.extend_from_slice(&identity.driver.to_le_bytes());
-    blob.extend_from_slice(&identity.uuid);
-    blob.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    let sum = checksum([&blob, payload]);
-    blob.extend_from_slice(&sum.to_le_bytes());
+    let mut blob = vec![0; HEADER];
     blob.extend_from_slice(payload);
+    write_header(identity, &mut blob);
     blob
 }
 
@@ -184,7 +190,7 @@ pub(crate) fn decode<'a>(identity: &Identity, blob: &'a [u8]) -> Result<&'a [u8]
 /// `pipelineCacheUUID`. `VUID-VkPipelineCacheHeaderVersionOne-headerSize-04967`
 /// requires `headerSize` to be exactly 32 for this version; a different layout
 /// would come with a different `headerVersion`, which is refused.
-fn check_vulkan_header(identity: &Identity, payload: &[u8]) -> Result<(), Rejected> {
+pub(crate) fn check_vulkan_header(identity: &Identity, payload: &[u8]) -> Result<(), Rejected> {
     if payload.len() < VULKAN_HEADER {
         return Err(Rejected::VulkanHeader);
     }
@@ -200,6 +206,17 @@ fn check_vulkan_header(identity: &Identity, payload: &[u8]) -> Result<(), Reject
         return Err(Rejected::VulkanHeaderDevice);
     }
     Ok(())
+}
+
+/// Reject an oversized driver export before allocating its buffer.
+pub(crate) fn checked_save_size(payload_size: usize) -> Result<usize, Error> {
+    if payload_size > MAX_BLOB as usize - HEADER {
+        return Err(Error::CacheFile(io::ErrorKind::FileTooLarge));
+    }
+    if payload_size < VULKAN_HEADER {
+        return Err(Error::CacheFile(io::ErrorKind::InvalidData));
+    }
+    Ok(HEADER + payload_size)
 }
 
 fn io_error(error: io::Error) -> Error {
@@ -244,6 +261,23 @@ fn read_capped(
 /// it unique between processes.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) fn scratch(name: &str) -> PathBuf {
+    for _ in 0..32 {
+        let dir = std::env::temp_dir().join(format!(
+            "nw-pipeline-cache-{}-{name}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("could not create cache test directory: {error}"),
+        }
+    }
+    panic!("could not reserve a unique cache test directory");
+}
+
 fn temporary_path(path: &Path) -> Result<PathBuf, Error> {
     let mut name = path
         .file_name()
@@ -256,34 +290,45 @@ fn temporary_path(path: &Path) -> Result<PathBuf, Error> {
 
 /// Replaces `path` with `bytes` atomically: the bytes are written and flushed
 /// to a new file in the same directory, which is then renamed over `path`. A
-/// reader sees the old file or the new one, never a mix, and a failed save
-/// leaves the old file and no temporary file. A process killed between the
-/// write and the rename can leave a `<name>.<pid>.<n>.tmp` file behind. O(n).
+/// reader sees the old file or the new one. A failure before replacement
+/// leaves the old file in place, and cleanup attempts to remove this
+/// operation's temporary file. A process killed before the rename can leave
+/// a `<name>.<pid>.<n>.tmp` file behind. O(n).
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let temporary = temporary_path(path)?;
+    write_and_replace(path, &temporary, bytes)
+}
+
+fn write_and_replace(path: &Path, temporary: &Path, bytes: &[u8]) -> Result<(), Error> {
+    // A collision belongs to another operation. Cleanup starts only after
+    // we successfully create our file.
+    let mut file = fs::File::create_new(temporary).map_err(io_error)?;
     let result = (|| {
-        let mut file = fs::File::create_new(&temporary).map_err(io_error)?;
         file.write_all(bytes).map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         drop(file);
         crate::gpu::injected(crate::gpu::Call::CacheRename)
             .map_err(|_| Error::CacheFile(io::ErrorKind::Other))?;
-        fs::rename(&temporary, path).map_err(io_error)?;
-        // On Unix the rename is only durable once its directory is synced.
-        // Windows has no portable equivalent; see the limits in the docs.
-        #[cfg(unix)]
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(io_error)?;
-        }
+        fs::rename(temporary, path).map_err(io_error)?;
         Ok(())
     })();
-    if result.is_err() {
-        // Best effort: the error being returned is the one that matters.
-        let _ = fs::remove_file(&temporary);
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(error);
     }
-    result
+    // On Unix the rename is only durable once its directory is synced.
+    // A sync error occurs after publishing the replacement.
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| Error::CacheFileDirectorySync(error.kind()))?;
+    }
+    Ok(())
 }
 
 /// Pipeline creation through one device's cache.
@@ -339,18 +384,6 @@ mod tests {
         blob.extend_from_slice(&identity.uuid);
         blob.extend_from_slice(b"authored opaque driver data");
         blob
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nw-pipeline-cache-{}-{name}-{}",
-            std::process::id(),
-            TEMPORARY.fetch_add(1, Ordering::Relaxed)
-        ));
-        // A failed run with a reused process id may have left one behind.
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -511,6 +544,38 @@ mod tests {
             .collect();
         assert_eq!(names, ["cache.bin"]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn colliding_temporary_file_is_never_removed() {
+        let dir = scratch("collision");
+        let path = dir.join("cache.bin");
+        let temporary = dir.join("foreign.tmp");
+        fs::write(&path, b"old cache").unwrap();
+        fs::write(&temporary, b"other writer's data").unwrap();
+        assert_eq!(
+            write_and_replace(&path, &temporary, b"replacement"),
+            Err(Error::CacheFile(io::ErrorKind::AlreadyExists))
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old cache");
+        assert_eq!(fs::read(&temporary).unwrap(), b"other writer's data");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_allocation_is_bounded_including_the_wrapper() {
+        assert_eq!(
+            checked_save_size(VULKAN_HEADER - 1),
+            Err(Error::CacheFile(io::ErrorKind::InvalidData))
+        );
+        let cap = MAX_BLOB as usize;
+        assert_eq!(checked_save_size(cap - HEADER), Ok(cap));
+        for size in [cap - HEADER + 1, usize::MAX] {
+            assert_eq!(
+                checked_save_size(size),
+                Err(Error::CacheFile(io::ErrorKind::FileTooLarge))
+            );
+        }
     }
 
     #[test]

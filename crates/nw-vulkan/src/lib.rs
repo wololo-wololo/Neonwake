@@ -70,6 +70,8 @@ pub enum Error {
     UnsupportedWave,
     /// A pipeline cache file could not be read or written.
     CacheFile(std::io::ErrorKind),
+    /// The cache replacement was published, but directory sync failed.
+    CacheFileDirectorySync(std::io::ErrorKind),
     /// Guest inputs do not match the module's interface.
     GuestInterface,
     Vulkan(vk::Result),
