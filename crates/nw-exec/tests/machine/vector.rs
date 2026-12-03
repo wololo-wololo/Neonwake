@@ -18,7 +18,9 @@ fn vex(opcode: u8, destination: usize, lhs: usize, rhs: usize) -> [u8; 5] {
     [
         0xc4,
         (if destination < 8 { 0x80 } else { 0 }) | 0x40 | (if rhs < 8 { 0x20 } else { 0 }) | 1,
-        ((!lhs & 15) << 3) as u8,
+        // W is ignored for these codes. Exercise both settings, including
+        // extended registers, without choosing a host vector instruction.
+        (((!lhs & 15) << 3) | if destination & 1 != 0 { 0x80 } else { 0 }) as u8,
         opcode,
         (0xc0 | ((destination & 7) << 3) | (rhs & 7)) as u8,
     ]
@@ -171,6 +173,7 @@ fn vector_unsupported_encodings_are_not_admitted_by_mnemonic() {
         &[0xc5, 0xf0, 0x10, 0xc0],             // reserved VMOVUPS vvvv
         &[0xf0, 0xc5, 0xf8, 0x11, 0x07],       // LOCK
         &[0xc5, 0xf8, 0x28, 0xc0],             // VMOVAPS
+        &[0xc5, 0xf8, 0x10],                   // truncated operand
     ] {
         let s = setup(code, false, &[]);
         let mut p = s.c.enter().unwrap();
@@ -184,6 +187,32 @@ fn vector_unsupported_encodings_are_not_admitted_by_mnemonic() {
         assert_eq!(r, before);
         p.exit();
         close(&s);
+    }
+}
+
+#[test]
+fn scalar_instruction_exits_preserve_vector_and_segment_state() {
+    for native in [false, true] {
+        for code in [
+            &[0x90][..],                  // NOP
+            &[0x48, 0x01, 0xc8],          // ADD RAX,RCX
+            &[0xc1, 0xe0, 0],             // SHL EAX,0 early return
+            &[0xf0, 0x48, 0x83, 0x07, 1], // LOCK ADD [RDI],1 early return
+        ] {
+            let s = setup(code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            let mut r = registers(&s);
+            r.gpr[7] = s.base + 0x10000;
+            r.fs = s.base + 0x10000;
+            r.gs = s.base + 0x30000;
+            let before = r;
+            s.machine.step(&mut p, &mut r).unwrap();
+            assert_eq!(r.rip, s.base + code.len() as u64);
+            assert_eq!(r.ymm, before.ymm);
+            assert_eq!((r.fs, r.gs), (before.fs, before.gs));
+            p.exit();
+            close(&s);
+        }
     }
 }
 
