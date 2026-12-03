@@ -218,6 +218,13 @@ struct Driver {
     ended: Vec<Exit>,
     /// The errno word of every thread started, by handle.
     errnos: BTreeMap<u64, u64>,
+    /// Set when the driver first runs ([`Self::start`]); main bodies wait
+    /// for it. Every main is admitted and attached before any of them
+    /// runs: a main that ran early could park (a posted call closes
+    /// admission, so the next `enter` is `Busy`) or end and free its
+    /// slot while its end is unreported (the next `attach` there is
+    /// `Busy`, its documented contract).
+    started: Arc<AtomicBool>,
 }
 
 fn request(entry: u64, arg: u64) -> EntryRequest<'static> {
@@ -326,6 +333,7 @@ impl Driver {
             workers: Vec::new(),
             ended: Vec::new(),
             errnos: BTreeMap::new(),
+            started: Arc::new(AtomicBool::new(false)),
         };
         driver.standard_bodies();
         driver
@@ -415,6 +423,10 @@ impl Driver {
         joinable: bool,
         body: impl FnOnce(&mut Guest) -> Result<u64, End> + Send + 'static,
     ) -> Main {
+        assert!(
+            !self.started.load(Ordering::SeqCst),
+            "admit every main before the driver starts"
+        );
         let mut participant = self.coordinator.enter().unwrap();
         let (block, _) = self
             .pool
@@ -432,7 +444,11 @@ impl Driver {
             .raw();
         let pool = self.pool.clone();
         let notifier = self.coordinator.notifier();
+        let started = self.started.clone();
         let worker = thread::spawn(move || {
+            while !started.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
             let mut guest = Guest { participant };
             let result = body(&mut guest);
             guest.participant.exit();
@@ -572,8 +588,13 @@ impl Driver {
         }
         Ok(())
     }
+    /// Lets the admitted main bodies run (see `started`).
+    fn start(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
     /// The driver loop while `busy` holds, under a time limit.
     fn run_while(&mut self, mut busy: impl FnMut(&mut Self) -> bool) -> Result<(), Error> {
+        self.start();
         let limit = Instant::now() + LONG;
         loop {
             self.take_exits()?;
@@ -1066,6 +1087,7 @@ fn a_thread_ended_by_a_fault_ends_the_process() {
 fn a_create_is_answered_only_by_start_threads() {
     let mut d = Driver::new(Limits::DEFAULT);
     let main = d.main(|g| g.create(E_RET, 0, 0).map(|h| h as u64));
+    d.start();
     while !d.coordinator.wait_for_request(LONG).unwrap().is_request() {}
     let quiesced = d.coordinator.quiesce(LONG).unwrap();
     let mut sealed = d.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
@@ -1175,21 +1197,11 @@ fn a_refused_key_destructor_changes_nothing() {
 #[test]
 fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
     let mut d = Driver::new(Limits::DEFAULT);
-    // Main 1 ends only once main 2 is entered and attached. Otherwise it
-    // could end first, main 2 would get its slot while main 1's end
-    // (reported below, on purpose) is still due, and `attach` would refuse
-    // that slot with `Busy`, as documented (a CI failure under load). The
-    // gate is host-only: an import would park main 1 and close admission
-    // to main 2.
-    let (go, started, ended) = (d.gate(), d.gate(), d.gate());
-    let open = go.clone();
-    let first = d.main_with(true, move |_| {
-        while !open.load(Ordering::SeqCst) {
-            thread::yield_now();
-        }
-        Ok(7)
-    });
+    // Main 1 ends at once, but only after main 2 is admitted too (the
+    // driver starts main bodies when it first runs).
+    let first = d.main_with(true, |_| Ok(7));
     let one = first.thread;
+    let (started, ended) = (d.gate(), d.gate());
     let (s, e) = (started.clone(), ended.clone());
     let second = d.main(move |g| {
         g.wait_for(&s)?;
@@ -1201,7 +1213,6 @@ fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
         assert_eq!(g.word(OUT)?, created);
         Ok(0)
     });
-    go.store(true, Ordering::SeqCst);
     d.run_while(|_| !first.worker.is_finished()).unwrap();
     started.store(true, Ordering::SeqCst);
     d.run_while(|d| d.errnos.is_empty()).unwrap();
