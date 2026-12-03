@@ -40,8 +40,6 @@ pub enum Error {
     Overflow,
     /// Non-power-of-two alignment. 0 means 1, as in ELF.
     Alignment,
-    /// `p_vaddr % p_align != 0`; rejected in the first profile.
-    Misaligned,
     /// Initialized bytes exceed memory bytes.
     TemplateSize,
     /// The TCB/DTV layout parameter is inconsistent.
@@ -81,7 +79,6 @@ impl Error {
             Self::Limit => "tls-limit",
             Self::Overflow => "tls-overflow",
             Self::Alignment => "tls-alignment",
-            Self::Misaligned => "tls-misaligned-template",
             Self::TemplateSize => "tls-template-size",
             Self::Layout => "tls-layout",
             Self::Relocation => "tls-relocation-range",
@@ -145,24 +142,42 @@ impl TlsLayout {
 }
 
 /// The x86-64 TLS relocation kinds (SysV psABI) whose values this plan
-/// computes. Every other kind is not a static TLS relocation.
+/// computes: the general/local-dynamic pair (16, 17) and the initial-exec
+/// static offset (18).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TlsRelocation {
-    /// `R_X86_64_DTPMOD64` (16): the module's DTPMOD value.
+    /// `R_X86_64_DTPMOD64` (16, general/local dynamic): the module's DTPMOD
+    /// value, added to the word in place.
     DtpMod64,
-    /// `R_X86_64_DTPOFF64` (17): offset within the module's block.
+    /// `R_X86_64_DTPOFF64` (17, general/local dynamic): offset within the
+    /// module's block, added to the word in place.
     DtpOff64,
-    /// `R_X86_64_TPOFF64` (18): offset from tp, negative in Variant II.
+    /// `R_X86_64_TPOFF64` (18, initial exec): offset from tp, negative in
+    /// Variant II; replaces the word in place.
     TpOff64,
 }
-impl TlsRelocation {
-    /// O(1). `None` for every kind that is not 16, 17 or 18.
-    pub fn from_kind(kind: u32) -> Option<Self> {
+
+/// How a relocation kind relates to TLS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsKind {
+    /// A kind [`StaticTlsPlan::relocation_value`] computes.
+    Supported(TlsRelocation),
+    /// Another psABI TLS kind (19-23 and 34-36: `TLSGD`, `TLSLD`, `DTPOFF32`,
+    /// `GOTTPOFF`, `TPOFF32` and the TLSDESC family). The linker must reject
+    /// it; it is never treated as an ordinary relocation.
+    Unsupported,
+    /// Not a TLS relocation.
+    NotTls,
+}
+impl TlsKind {
+    /// O(1).
+    pub fn of(kind: u32) -> Self {
         match kind {
-            16 => Some(Self::DtpMod64),
-            17 => Some(Self::DtpOff64),
-            18 => Some(Self::TpOff64),
-            _ => None,
+            16 => Self::Supported(TlsRelocation::DtpMod64),
+            17 => Self::Supported(TlsRelocation::DtpOff64),
+            18 => Self::Supported(TlsRelocation::TpOff64),
+            19..=23 | 34..=36 => Self::Unsupported,
+            _ => Self::NotTls,
         }
     }
 }
@@ -259,13 +274,16 @@ impl StaticTlsPlan {
             if tls.initialized_bytes > tls.memory_bytes {
                 return Err(Error::TemplateSize);
             }
-            if !tls.address.is_multiple_of(align) {
-                return Err(Error::Misaligned);
-            }
             let end = offset
                 .checked_add(tls.memory_bytes)
                 .ok_or(Error::Overflow)?;
-            offset = round_up(end, align)?;
+            // FreeBSD amd64 `calculate_tls_offset`: the smallest offset >= end
+            // with (-offset) % align == p_vaddr % align, so a block keeps its
+            // image's misalignment. Only the low bits of end + p_vaddr matter.
+            let residue = end.wrapping_add(tls.address) & (align - 1);
+            offset = end
+                .checked_add(align.wrapping_sub(residue) & (align - 1))
+                .ok_or(Error::Overflow)?;
             if offset > caps.static_bytes {
                 return Err(Error::Limit);
             }
@@ -333,29 +351,33 @@ impl StaticTlsPlan {
         let slot = self.slot(id)?;
         Ok((slot.init, slot.memory))
     }
-    /// The 64-bit word a TLS relocation stores, for a symbol at `value` bytes
-    /// into module `id`'s block plus `addend`. O(1). As FreeBSD rtld amd64:
-    /// DTPMOD64 is the module index, DTPOFF64 is `value + addend`
-    /// (`TLS_DTV_OFFSET` 0) and TPOFF64 is `value + addend - tp_offset`, two's
-    /// complement. `value + addend` must lie in `[0, memory_bytes]`, else
-    /// `Relocation`; a stale `id` is `StaleModule`.
+    /// The 64-bit word a TLS relocation stores at a target that holds
+    /// `in_place`, for a symbol at `value` bytes into module `id`'s block plus
+    /// `addend`. O(1). As FreeBSD rtld amd64 `reloc_non_plt`: DTPMOD64 adds
+    /// the module index to the word and DTPOFF64 adds `value + addend`
+    /// (`TLS_DTV_OFFSET` 0), both with rtld's unsigned wraparound; TPOFF64
+    /// replaces the word with `value + addend - tp_offset`, two's complement.
+    /// Where rtld would compute an offset outside the block, this rejects:
+    /// `value + addend` must lie in `[0, memory_bytes]`, else `Relocation`. A
+    /// stale `id` is `StaleModule`.
     pub fn relocation_value(
         &self,
         kind: TlsRelocation,
         id: TlsModuleId,
         value: u64,
         addend: i64,
+        in_place: u64,
     ) -> Result<u64, Error> {
         let slot = self.slot(id)?;
         if kind == TlsRelocation::DtpMod64 {
-            return Ok(u64::from(id.index));
+            return Ok(in_place.wrapping_add(u64::from(id.index)));
         }
         let offset = value
             .checked_add_signed(addend)
             .filter(|&o| o <= slot.memory)
             .ok_or(Error::Relocation)?;
         Ok(match kind {
-            TlsRelocation::DtpOff64 => offset,
+            TlsRelocation::DtpOff64 => in_place.wrapping_add(offset),
             // offset <= memory <= tp_offset, so this is the negative distance.
             _ => offset.wrapping_sub(slot.tp_offset),
         })

@@ -15,12 +15,17 @@ checked PT_TLS descriptors (`Metadata::tls()`); it does not define its own. The
 module is `#![forbid(unsafe_code)]` and never touches memory.
 
 Offsets follow the public x86-64 ELF TLS Variant II rule (static blocks below the
-thread pointer `tp`, TCB at `tp`). The code was written from that rule; no donor
-code was copied, and FreeBSD rtld was not re-checked for this slice:
+thread pointer `tp`, TCB at `tp`). The code was written from that rule and checked
+against FreeBSD rtld amd64 `calculate_tls_offset`; no donor code was copied:
 
-- `off_1 = round_up(mem_1, align_1)`, `off_{m+1} = round_up(off_m + mem_{m+1}, align_{m+1})`;
+- `off_m` is the smallest offset `>= off_{m-1} + mem_m` (with `off_0 = 0`) such that
+  `(off_m + p_vaddr_m) % align_m == 0`. For an aligned image this is
+  `round_up(off_{m-1} + mem_m, align_m)`; for a misaligned one the block keeps the
+  image's residue, `(tp - off_m) % align_m == p_vaddr_m % align_m`, as rtld's
+  `res -= (res + tlspoffset) & (align - 1)` does;
 - module m's block is `[tp - off_m, tp - off_m + mem_m)`;
-- `tp` is aligned to the largest module and TCB alignment, so every block is aligned;
+- `tp` is aligned to the largest module and TCB alignment, so every block has its
+  image's alignment residue;
 - static TLS bytes = `round_up(off_K, alignment)`, which is also `tp`'s offset in a
   thread block. A thread block is `[static TLS | TCB | DTV]`.
 
@@ -31,13 +36,18 @@ past the plan returns `StaleModule`. No lookup scans modules.
 
 Rejections, all before any allocation: caps above their hard bounds or exceeded
 (`Limit`); non-power-of-two alignment (`Alignment`); `init > mem`
-(`TemplateSize`); `p_vaddr % p_align != 0` (`Misaligned`); arithmetic overflow
-(`Overflow`); inconsistent TCB layout (`Layout`). Nothing is clamped.
+(`TemplateSize`); arithmetic overflow (`Overflow`); inconsistent TCB layout
+(`Layout`). Nothing is clamped.
 
-**First-profile decisions:** `p_vaddr % p_align != 0` rejects. FreeBSD's
-`tls_init_offset` handling of a misaligned first byte is a later slice if a module
-needs it. `p_align` 0 is treated as 1: ELF defines both as "no constraint", so this
-normalizes rather than reinterprets. Non-power-of-two alignment still rejects.
+**First-profile decisions:** a misaligned image (`p_vaddr % p_align != 0`) is placed
+as FreeBSD rtld places it, not rejected — because valid ELF allows it and rtld's
+offset term keeps the image's residue, so guest code that relies on it sees the same
+addresses. Implemented in `StaticTlsPlan::new`; tests
+`misaligned_images_follow_rtld_calculate_tls_offset` and the oracle test, which now
+generates misaligned images. rtld uses `p_offset`, which ELF requires to be congruent
+to `p_vaddr` modulo `p_align`; the loader's descriptor carries `p_vaddr`. `p_align` 0
+is treated as 1: ELF defines both as "no constraint", so this normalizes rather than
+reinterprets. Non-power-of-two alignment still rejects.
 
 ### `TlsLayout`: a parameter with a decided first-profile value
 
@@ -187,8 +197,8 @@ Unit tests in `crates/nw-exec/src/tls/tests.rs` and `tls/pool/tests.rs`:
   zero-memory module, empty plan, no-DTV layout, every rejection (including
   `tcb_align` below 16, which would otherwise leave `tp % 8 == 3`), caps checked
   before work, stale/forged ids, and 20,000 generated inputs compared with an
-  independent u128 ceiling-division oracle (reaching acceptance and all five
-  descriptor rejections);
+  independent u128 oracle (reaching acceptance, more than 300 plans with misaligned
+  images, and all four descriptor rejections);
 - pool, each on the Model and Host backends: exact template bytes, zero tails,
   padding, `tp % 16 == 0`, self-pointer and every DTV word, with offsets recomputed
   from the descriptors rather than taken from the plan or the pool's image; 2, 3, 17 and 64 host threads writing their TLS and stacks concurrently with
@@ -209,7 +219,8 @@ The pool tests (including the 64-thread isolation test) passed 100 consecutive r
 in debug and 100 in release on Windows. Eighteen deliberate breaks were each caught
 and then restored exactly: skipped block rewrite on reuse, no module-id generation
 check, wrong offset formula order, no rollback, missing upper guard gap, publishing
-before the write, accepting misaligned descriptors, accepting a stale thread token,
+before the write, accepting misaligned descriptors (a rejection since replaced by
+rtld placement), accepting a stale thread token,
 skipping the guard-gap check, skipping the final static-size rounding, the gap
 check's lower boundary (`<= start` to `< start`), its upper boundary (`< end` to
 `<= end`), DTV entries off by one, a missing DTV max-index word, dropping the
@@ -224,22 +235,30 @@ Failure injection wraps the memory service in the test only, through a private
 - Templates are supplied by the caller. Snapshotting relocated template bytes from
   canonical memory, all-or-fail, is the slice shared with #65; until then tests use
   authored templates with no relocations inside them.
-- TLS relocations are computed here and applied by #65. **Decision:** DTPMOD
-  value = `TlsModuleId::index`; kinds 16, 17 and 18 (DTPMOD64, DTPOFF64,
-  TPOFF64) are the static TLS kinds; DTPOFF64 = `value + addend` and TPOFF64 =
-  `value + addend - tp_offset` (FreeBSD rtld amd64, `TLS_DTV_OFFSET` 0); a
-  target outside the module's block rejects with `Relocation`; templates are
-  snapshotted after relocation and before the first thread — because the
-  index is already the 1-based module number rtld uses, and relocations can
-  write into the TLS init image, so a snapshot taken before them would start
-  threads with unrelocated bytes. Implemented: `TlsRelocation::from_kind` and
-  `StaticTlsPlan::relocation_value` (tests
-  `tls_relocation_kinds_are_exactly_16_17_and_18`,
-  `tls_relocation_values_follow_rtld_amd64`); `ThreadPool::new` copies the
-  templates into its block image once, so every thread starts from the bytes
-  passed at creation. Interface for #65: the loader's linkage report counts
-  kinds 17 and 18 as TLS (it counts only 16 today), its relocator stores
-  `relocation_value` for each, and it finishes before `ThreadPool::new`.
+- TLS relocations are computed here and applied by #65. **Decision:** the
+  supported kinds are the general/local-dynamic pair DTPMOD64 (16) and DTPOFF64
+  (17) and the initial-exec offset TPOFF64 (18). As FreeBSD rtld amd64
+  `reloc_non_plt`: DTPMOD64 adds `TlsModuleId::index` to the word in place and
+  DTPOFF64 adds `value + addend` (`TLS_DTV_OFFSET` 0), both with rtld's unsigned
+  wraparound; TPOFF64 replaces the word with `value + addend - tp_offset`. Where
+  rtld would silently compute an offset outside the block, a target outside
+  `[0, memory_bytes]` rejects with `Relocation`. Every other psABI TLS kind
+  (19-23, including DTPOFF32 and TPOFF32, and the TLSDESC family 34-36) is
+  `TlsKind::Unsupported`, a typed outcome distinct from `NotTls`, so the linker
+  rejects it instead of treating it as an ordinary relocation. Templates are
+  snapshotted after relocation and before the first thread — because the index
+  is already the 1-based module number rtld uses, and relocations can write into
+  the TLS init image, so a snapshot taken before them would start threads with
+  unrelocated bytes. Implemented: `TlsKind::of` and
+  `StaticTlsPlan::relocation_value(kind, id, value, addend, in_place)` (tests
+  `tls_relocation_kinds_are_supported_unsupported_or_not_tls`,
+  `tls_relocation_values_follow_rtld_amd64`, which includes nonzero and
+  wrapping in-place words); `ThreadPool::new` copies the templates into its
+  block image once, so every thread starts from the bytes passed at creation.
+  Interface for #65: the loader's linkage report classifies kinds with
+  `TlsKind::of` semantics (it counts only 16 today) and blocks `Unsupported`, its
+  relocator stores `relocation_value` for each supported kind with the word it
+  read in place, and it finishes before `ThreadPool::new`.
 - Dynamic TLS (modules loaded after threads start, `__tls_get_addr` growth) is not
   supported; a later slice must reject it before publication.
 - A reused slot's stack is not cleared on start: that would cost O(stack) per start.
@@ -267,18 +286,28 @@ Failure injection wraps the memory service in the test only, through a private
    transition.** The pool needs no new `nw-memory` API and matches the 64-slot
    roster; mapping and freeze state are `nw-memory`'s. Implemented by
    `ThreadPool`; `slot_and_budget_exhaustion_start_no_thread`.
-3. **TLS relocations: DTPMOD = `TlsModuleId::index`; kinds 16/17/18 with rtld
-   amd64 values; out-of-block targets reject; templates snapshotted after
-   relocation, before the first thread.** Relocations may write into the init
-   image (above). Implemented by `TlsRelocation` and `relocation_value`, tested by
-   `tls_relocation_kinds_are_exactly_16_17_and_18` and
+3. **TLS relocations: kinds 16/17 (general/local dynamic) and 18 (initial exec)
+   with rtld amd64 values, DTPMOD64/DTPOFF64 added to the in-place word and
+   TPOFF64 replacing it; other TLS kinds a typed `Unsupported`; out-of-block
+   targets reject; templates snapshotted after relocation, before the first
+   thread.** This matches rtld, and relocations may write into the init image
+   (above). Implemented by `TlsKind`, `TlsRelocation` and `relocation_value`,
+   tested by `tls_relocation_kinds_are_supported_unsupported_or_not_tls` and
    `tls_relocation_values_follow_rtld_amd64`; applying them is #65's.
+4. **Misaligned TLS images are placed with rtld's `calculate_tls_offset` rule,
+   not rejected.** Valid ELF allows them and the block keeps the image's
+   residue. Implemented in `StaticTlsPlan::new`; tests
+   `misaligned_images_follow_rtld_calculate_tls_offset` and
+   `planner_matches_independent_oracle_on_generated_inputs`.
 
-Also decided in this slice: reject `p_vaddr % p_align != 0`; treat `p_align` 0 as
+Also decided in this slice: treat `p_align` 0 as
 1; `tcb_align` at least 16; one backing per thread block and one per stack; 16 KiB
 guard minimum; reject the fixture TLS range; caps above.
 
 Each new behaviour was mutation-checked and restored exactly: TCB size 24 to
 32, DTV word 8 to 16, kind 17 unclassified, DTPMOD off by one, TPOFF64 sign
 flipped, and the block-range check widened to `tp_offset`. Every mutation
-failed at least one test.
+failed at least one test. The review revision was checked the same way: the
+in-place word ignored for DTPMOD64 or DTPOFF64, added for TPOFF64, kind 21 or 36
+treated as not TLS, and the offset residue computed without `p_vaddr` or with
+its sign flipped; each was caught and the source restored exactly.
