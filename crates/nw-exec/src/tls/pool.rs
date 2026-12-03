@@ -21,12 +21,16 @@ const MAX_TABLE: usize = 1 << 16;
 pub const ERRNO_BYTES: u64 = WORD;
 
 /// The offset of the errno word in a slot's block backing, and the backing's
-/// size: `[static TLS | TCB | DTV | padding to 8 | errno word]`. O(1).
+/// page-rounded size: `[static TLS | TCB | DTV | padding | errno | page padding]`.
+/// The owned mapping and start image cover whole guest pages for native aliases. O(1).
 pub(crate) fn thread_bytes(plan: &StaticTlsPlan) -> Result<(u64, u64), Error> {
     let errno = round_up(plan.block_bytes(), WORD)?;
     Ok((
         errno,
-        errno.checked_add(ERRNO_BYTES).ok_or(Error::Overflow)?,
+        round_up(
+            errno.checked_add(ERRNO_BYTES).ok_or(Error::Overflow)?,
+            LAYOUT_PAGE,
+        )?,
     ))
 }
 

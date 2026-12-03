@@ -691,7 +691,6 @@ impl Sealed {
 impl<P: MemoryPort> Coordinator<P> {
     /// Checks canonical address-space identity without admitting a participant
     /// or changing the epoch. O(1) for ModelPort; matching VAs do not suffice.
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
         let state = self.inner.lock();
         state.live()?;
