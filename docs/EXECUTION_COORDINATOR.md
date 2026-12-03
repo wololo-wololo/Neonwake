@@ -373,15 +373,21 @@ decision for each (#63):
 | Backward `JMP` (rel8/rel32) | Polled, same sequence, ending `JMP rel32` | Compilers emit it for `for (;;)` and rotated loops, and a thread's event loop (`L: call import; jmp L`) has no other back-edge. Same fast path, measured at the same cost (below) |
 | Self-loop (`Jcc`/`JMP` to itself) | Polled: the branch jumps back to its own poll | A spin-until-stopped (`jmp $`) is the shortest unbounded loop; refusing it would buy nothing, since the generic poll already bounds it |
 | Forward `Jcc`/`JMP` | Admitted without a poll | It cannot close a cycle: every cycle passes through a back-edge, which polls. Needed to leave a `JMP` loop. One rel32 branch, no cost |
-| `LOOP`, `LOOPE`, `LOOPNE`, `JRCXZ`/`JECXZ` | Refused: `Unpolled::CounterBranch` | Mainstream x86-64 compilers do not emit them for ordinary code, so there is no first-boot need. If a target needs them they translate flag-free (`lea rcx, [rcx-1]; jrcxz`) behind the same poll |
-| Indirect `CALL`/`JMP` (register or memory, near or far; an import-shaped call at a depth other than 8) | Refused: `Unpolled::Indirect` | Its target is not proved to be an admitted instruction start. Admission needs the derived-code dispatch table, which polls before dispatch |
-| Direct `CALL rel32` (intra-image) | Refused: `Unpolled::Call` | It permits recursion, which no back-edge bounds, and the callee's frame and return address are not modeled. Admission needs a poll at the callee entry (or the call) plus that frame model |
+| `LOOP`, `LOOPE`, `LOOPNE`, `JRCXZ`/`JECXZ` | Refused: `Unpolled::CounterBranch` | Mainstream x86-64 compilers do not emit them for ordinary code, so there is no first-boot need. If a target needs them, each becomes a short flag-free sequence behind the same poll: `LOOP` is `lea rcx, [rcx-1]; jrcxz skip; jmp target; skip:`, and `LOOPE`/`LOOPNE` also test ZF (`jrcxz skip; jz`/`jnz target`) |
+| Indirect `CALL`/`JMP` (register or memory, near or far) | Refused: `Unpolled::Indirect` | Its target is not proved to be an admitted instruction start. Admission needs the derived-code dispatch table, which polls before dispatch |
+| Direct `CALL rel32` (intra-image) | Refused: `Unpolled::Call` | It permits recursion, which no back-edge bounds, and the callee's frame and return address are not modeled. Admission needs a poll at the callee entry plus that frame model (see below) |
 | `REP`/`REPNE` string instructions | Refused: `Unpolled::RepString` | One instruction runs up to 2^64 iterations with no instruction boundary to poll at, through raw guest pointers. Admission needs a checked, chunked translation with a poll per chunk |
 | Long-running import (a wait) | A stop point already: the participant parks with its request, and a blocked wait leaves the roster (see Phases) | No guest code runs during it |
 | Callback (fixture `Runtime::run`) | Depth one; its loops are polled like any other | Participant runs have no callbacks |
 
-The typed reasons are diagnostics for the common encodings of these forms
-(with or without REX, `67 E3`, `F2`/`F3` before or after REX). Safety does
+An import-shaped call (`call [rip+disp32]`) at a guest stack depth other
+than 8 is `Stack`, like any other wrong-depth form.
+
+The typed reasons are diagnostics for the common encodings of these forms:
+indirect forms with or without a REX prefix, `67 E3`, and string
+instructions with `F2`/`F3` directly before the opcode or before a REX
+prefix (`F3 REX A4..AF`; a REX byte before `F3` is not a REX prefix of the
+instruction and stays untyped, as do `66`-prefixed forms). Safety does
 not depend on them: the auditor is a whitelist, so any other encoding is
 still refused, as `UnsupportedInstruction`.
 
@@ -500,9 +506,10 @@ conditional self-loop and `jmp $`):
 | Proof | Result |
 | --- | --- |
 | Counted loops (rel8/rel32, depth 0/8) return 3n for n = 1, 1,000, 1,000,000, with a `jnz` back-edge and with a `jmp` back-edge and forward `jz` exit | Exact, and each `jmp` loop equals its `jnz` twin; no slow poll taken |
+| A `JMP` taken with ZF set: a back-edge (`add rax, 3; dec edi; js E; jmp L`, returns 9) and a forward `JMP` (returns 0) | Exact, so a `JMP` translated as a ZF-conditional branch fails |
 | Every poll takes the slow path, then every poll takes the fast path: Windows nonvolatiles and all 16 XMM (mode 0), RDI/RSI/all XMM, RAX and CF (mode 2), the six SysV argument registers including RCX (mode 0, arguments 1 to 6). Once with `jnz` back-edges, once with `jmp` back-edges and a conditional self-loop that is not taken | Preserved on both paths; exactly 9 slow polls each. The helper deliberately clobbers every volatile register before calling Rust, so a missing restore fails deterministically |
 | An entered loop (seen through an import before the loop) is cancelled, at depth 0 and 8, every form | `Cancelled`, exactly one slow poll |
-| A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed, every form | Exactly one slow poll per stop; `Cancelled`. Each quiesce completes within `WAIT` (30 s, enforced); the slowest observed over 100 rounds was 0.3 to 18 ms in six runs (debug and release, loaded machine), including the worker thread's start |
+| A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed, every form | Exactly one slow poll per stop; `Cancelled`. Each quiesce completes within `WAIT` (30 s, enforced); the slowest observed over 100 rounds depends on load: 0.1 to 18 ms across runs (0.10 to 0.15 ms in the independent review's runs, up to 18 ms on a machine shared with other builds), including the worker thread's start |
 | Cancel while running; close while parked | `Cancelled`; `Closed` |
 | An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
 | A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
@@ -520,7 +527,8 @@ directory and restored exactly (source unchanged afterwards), all caught:
 | Self-loops left unpolled | Unit test, growth test, probe |
 | Forward rel32 off by four | Unit test; probe faults (`0xE0170001`) |
 | Forward branch depth unchecked | `branches_to_same_depth_starts_...` (the `Stack` cases) |
-| `JMP` translated as `JNZ` | Unit test, growth test (the probe's fixtures always reach their `JMP` with ZF clear, so it passes there) |
+| `JMP` translated as `JNZ` | Unit test, growth test, probe (the ZF-set `JMP` cases) |
+| Import-shaped call at depth 0 typed `Indirect` instead of `Stack` | `unpolled_control_flow_is_refused_with_a_typed_reason` |
 | `JRCXZ`, far `JMP`, `CALL rel32`, REX `REP` string each left untyped | `unpolled_control_flow_is_refused_with_a_typed_reason` |
 
 ## Native participant imports
@@ -730,7 +738,13 @@ or cancelled session also fails the `call` that follows).
    `JMP`, self-loops; above). Counter branches, indirect transfers, direct
    calls and `REP` strings are refused with typed reasons; indirect
    transfers wait for the derived-code dispatch table, calls for a callee
-   entry poll and frame model.
+   entry poll and frame model. Recorded design for that step: poll at every
+   translated function entry, and in the dispatch table before every
+   indirect target, so recursion and indirect cycles each pass a poll. A
+   callee cannot find the poll cell at a fixed offset from its own entry
+   RSP (the caller's frame sits between), so this needs a new cell
+   convention: a pinned register reserved from guest code, or a per-thread
+   TLS cell the helpers already reach.
 3. Replace the model with #64's provider: native alias A write / B read and
    CPU -> real GPU -> CPU exact-byte and version tests. Model tests cannot close
    this gate. Phase drains use the scheduler's `poll`, not `finish`.
