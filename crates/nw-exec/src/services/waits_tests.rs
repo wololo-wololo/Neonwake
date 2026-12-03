@@ -514,3 +514,29 @@ fn a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits() {
     );
     assert_eq!(w.close(m), Ok(0));
 }
+
+#[test]
+fn a_refused_completion_keeps_what_the_wait_consumed() {
+    let mut w = table();
+    let [a, b] = threads(&mut w, 2)[..] else {
+        unreachable!()
+    };
+    let m = w.mutex().unwrap();
+    assert_eq!(
+        now_or_never(&mut w, a, Wait::Lock(m), None),
+        Ok(Some(Outcome::Acquired))
+    );
+    assert_eq!(wait(&mut w, b, Wait::Lock(m), None, 1), Ok(None));
+    assert_eq!(w.unlock(m, a), Ok(true));
+    // The driver's completion fails (as after a host copy failure): the
+    // handoff is not rolled back, and the wait stays resolved.
+    let refused = w.complete_with(|_| false, |token, _| Err((token, ())));
+    assert_eq!(refused, Err((0, ())));
+    assert_eq!(w.unlock(m, a), Err(WaitError::NotOwner));
+    assert_eq!(
+        now_or_never(&mut w, a, Wait::Lock(m), Some(ms(0))),
+        Ok(Some(Outcome::Timeout))
+    );
+    assert_eq!(done(&mut w), [(1, Outcome::Acquired)]);
+    assert_eq!(w.unlock(m, b), Ok(false));
+}
