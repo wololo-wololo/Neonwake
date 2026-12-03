@@ -371,7 +371,13 @@ impl Resolver for Catalog {
     /// coverage identity, or a SONAME that ELF or guest-needed coverage names).
     fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>) -> Result<GuestFacts<'r>, Error> {
         for req in report.symbols() {
-            if (req.definition != Definition::Undefined || req.outcome == Outcome::ExactCandidate)
+            // A supplied scope proving a weak reference absent is a guest
+            // authority too: a catalog implementing that identity conflicts.
+            let proven_absent =
+                req.outcome == Outcome::UnresolvedWeakPolicy && req.absence_scope.is_some();
+            if (req.definition != Definition::Undefined
+                || req.outcome == Outcome::ExactCandidate
+                || proven_absent)
                 && let Some(identity) = req.identity
                 && self.registry.find(key(identity)).is_ok()
             {

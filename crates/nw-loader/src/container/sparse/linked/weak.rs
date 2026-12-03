@@ -126,7 +126,8 @@ fn weak_function_absence_needs_one_exact_supplied_scope() {
     // Object and untyped weak references stay refused even when proven absent.
     for kind in [0u8, 1] {
         let a = importer(2, kind, vec![(6, 1)]);
-        let (resolution, _, absence, summary) = resolve(&pair(&a, &scope_only()), 1);
+        let buffers = pair(&a, &scope_only());
+        let (resolution, _, absence, summary) = resolve(&buffers, 1);
         assert_eq!(absence, Some(1));
         assert_eq!(
             resolution,
@@ -134,6 +135,15 @@ fn weak_function_absence_needs_one_exact_supplied_scope() {
             "{kind}"
         );
         assert_eq!(summary.blocked, 1);
+        // The aggregate summary keeps them unresolved, not absent.
+        let plan = checked(&buffers);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let summary = services::summarize(&report, &services::NoServices, &());
+        assert_eq!(
+            (summary.absent_weak_symbols, summary.unresolved_symbols),
+            (0, 1),
+            "{kind}"
+        );
     }
     // Unproven: no supplied scope, another module or library version, a
     // missing library scope, or two modules exporting the module scope.
@@ -156,6 +166,10 @@ fn weak_function_absence_needs_one_exact_supplied_scope() {
     let mut b = scope_only();
     b.names[1].3 = b"other".to_vec();
     unproven(pair(&a, &b), "library scope");
+    // The library scope exported twice by the module (two IDs) is not unique.
+    let mut b = scope_only();
+    b.names.push((LIB_OUT, 2, 7, b"library".to_vec()));
+    unproven(pair(&a, &b), "library scope twice");
     unproven(
         vec![
             bytes(&a, Role::Main),
@@ -270,5 +284,49 @@ fn admitted_attributes_link_and_are_retained() {
             attribute_index: 0,
             error: crate::container::attributes::Error::UnsupportedFlags,
         })
+    );
+}
+
+/// Implements every identity; a guest-proven absence beside it must conflict.
+struct Everything;
+impl services::Resolver for Everything {
+    type Token = ();
+    type Guests<'r> = ();
+    fn slots(&self) -> usize {
+        1
+    }
+    fn workspace_bound(&self) -> usize {
+        0
+    }
+    fn find(
+        &self,
+        _: crate::container::linkage::Identity<'_>,
+    ) -> Result<Option<()>, services::Error> {
+        Ok(Some(()))
+    }
+    fn index(&self, _: ()) -> Result<usize, services::Error> {
+        Ok(0)
+    }
+    fn check_guests<'r>(&'r self, _: &'r LinkageReport<'r>) -> Result<(), services::Error> {
+        Ok(())
+    }
+    fn supplies(&self, _: &(), _: &LinkageReport<'_>, _: usize) -> bool {
+        false
+    }
+}
+
+#[test]
+fn resolver_implementing_a_proven_absent_identity_conflicts() {
+    let a = importer(2, 2, vec![(6, 1)]);
+    let buffers = pair(&a, &scope_only());
+    let result = checked(&buffers).link_diagnostic_with_services(
+        Limits::default(),
+        tls::NoTls,
+        Everything,
+        services::unused_layout(),
+    );
+    assert_eq!(
+        result.err().unwrap().cause,
+        Error::Services(services::Error::Conflict)
     );
 }

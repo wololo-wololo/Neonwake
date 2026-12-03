@@ -240,6 +240,14 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             // service; a catalog lacking it never proves absence (stays blocked).
             let weak = *binding == Resolution::Blocked(Blocker::WeakPolicy)
                 && req.outcome == Outcome::UnresolvedWeakPolicy;
+            // Defense for any resolver: guest-proven absence and a resolver
+            // implementation of the same identity are conflicting authorities.
+            if *binding == Resolution::AbsentWeak
+                && let Some(identity) = req.identity
+                && resolver.find(identity)?.is_some()
+            {
+                return Err(Error::Conflict);
+            }
             if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider))
                 && !weak
             {

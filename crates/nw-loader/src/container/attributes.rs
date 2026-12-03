@@ -127,13 +127,17 @@ impl AttributePlan {
             }
         }
         libraries.sort_unstable();
+        // One flag per library declaration: a second record refuses at once.
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(libraries.len())
+            .map_err(|_| refuse(0, 0, Error::Allocation))?;
+        seen.resize(libraries.len(), false);
         let find = |module, kind, id| {
             let lo = libraries.partition_point(|&(m, k, i, _)| (m, k, i) < (module, kind, id));
             let hi = libraries.partition_point(|&(m, k, i, _)| (m, k, i) <= (module, kind, id));
-            &libraries[lo..hi]
+            lo..hi
         };
         for (module_index, m) in plan.modules().iter().enumerate() {
-            let first = admitted.len();
             for (attribute_index, a) in m.metadata().attributes().iter().enumerate() {
                 let refuse = |error| refuse(module_index, attribute_index, error);
                 let (kind, other, flags, declaration_kind) = match a.tag {
@@ -155,19 +159,24 @@ impl AttributePlan {
                     return Err(refuse(Error::ReservedBits));
                 }
                 let id = (a.value >> 48) as u16;
-                let declaration_index = match find(module_index, kind, id) {
-                    [(.., d)] => *d,
-                    [] if find(module_index, other, id).is_empty() => {
+                let range = find(module_index, kind, id);
+                let slot = match range.len() {
+                    1 => range.start,
+                    0 if find(module_index, other, id).is_empty() => {
                         return Err(refuse(Error::MissingLibrary));
                     }
-                    [] => return Err(refuse(Error::DirectionConflict)),
+                    0 => return Err(refuse(Error::DirectionConflict)),
                     _ => return Err(refuse(Error::AmbiguousLibrary)),
                 };
+                let declaration_index = libraries[slot].3;
                 if report.declarations()[declaration_index].family != NamespaceFamily::Newer {
                     return Err(refuse(Error::UnsupportedFamily));
                 }
                 if a.value as u16 != flags {
                     return Err(refuse(Error::UnsupportedFlags));
+                }
+                if std::mem::replace(&mut seen[slot], true) {
+                    return Err(refuse(Error::Duplicate));
                 }
                 admitted.push(Admitted {
                     module_index,
@@ -175,24 +184,6 @@ impl AttributePlan {
                     declaration_index,
                     kind: declaration_kind,
                 });
-            }
-            // One record per library: duplicates refuse at the later record.
-            let records = &mut admitted[first..];
-            let mut order: Vec<usize> = Vec::new();
-            order
-                .try_reserve_exact(records.len())
-                .map_err(|_| refuse(module_index, 0, Error::Allocation))?;
-            order.extend(0..records.len());
-            order.sort_unstable_by_key(|&i| (records[i].declaration_index, i));
-            if let Some(pair) = order
-                .windows(2)
-                .find(|p| records[p[0]].declaration_index == records[p[1]].declaration_index)
-            {
-                return Err(refuse(
-                    module_index,
-                    records[pair[1]].attribute_index,
-                    Error::Duplicate,
-                ));
             }
         }
         Ok(Self { admitted })
@@ -205,8 +196,9 @@ impl AttributePlan {
             .iter()
             .map(|m| m.metadata().attributes().len())
             .sum();
-        report.declarations().len() * size_of::<(usize, DeclarationKind, u16, usize)>()
-            + total * (size_of::<Admitted>() + size_of::<usize>())
+        report.declarations().len()
+            * (size_of::<(usize, DeclarationKind, u16, usize)>() + size_of::<bool>())
+            + total * size_of::<Admitted>()
     }
     pub fn admitted(&self) -> &[Admitted] {
         &self.admitted
@@ -364,9 +356,21 @@ mod tests {
             check(&[(EXPORT_LIBRARY, EXPORT)], &[]),
             refusal(0, 0, Error::DirectionConflict)
         );
-        // Two records for one library, even with equal values.
+        // Two records for one library, even with equal values, refuse at the
+        // second record, before a later record of another refused kind.
         assert_eq!(
             check(&[(IMPORT_LIBRARY, IMPORT), (IMPORT_LIBRARY, IMPORT)], &[]),
+            refusal(0, 1, Error::Duplicate)
+        );
+        assert_eq!(
+            check(
+                &[
+                    (IMPORT_LIBRARY, IMPORT),
+                    (IMPORT_LIBRARY, IMPORT),
+                    (0x6fff_fffb, 0)
+                ],
+                &[]
+            ),
             refusal(0, 1, Error::Duplicate)
         );
         // An earlier module's refusal is reported before a later module's.

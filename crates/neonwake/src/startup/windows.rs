@@ -188,7 +188,18 @@ impl AttributeGate {
         match self {
             Self::NotEvaluated => 0,
             Self::Admitted => 1,
-            Self::Refused(e) => 2 + Self::REFUSALS.iter().position(|&r| r == e).unwrap_or(0) as u8,
+            Self::Refused(e) => match e {
+                attributes::Error::UnsupportedTag => 2,
+                attributes::Error::ReservedBits => 3,
+                attributes::Error::UnsupportedFlags => 4,
+                attributes::Error::MissingLibrary => 5,
+                attributes::Error::DirectionConflict => 6,
+                attributes::Error::AmbiguousLibrary => 7,
+                attributes::Error::UnsupportedFamily => 8,
+                attributes::Error::Duplicate => 9,
+                attributes::Error::Limit => 10,
+                attributes::Error::Allocation => 11,
+            },
         }
     }
     fn from_code(code: u8) -> Option<Self> {
@@ -271,6 +282,7 @@ impl Record {
             || counts[10] > MAX_SYMBOLS - counts[6] - counts[7]
             // Weak-policy rows are unresolved, catalog-bound or proven absent.
             || counts[4] > counts[6] + counts[7] + counts[10]
+            || counts[10] > counts[4]
             || (!providers && (counts[5] != counts[2] || counts[7] != 0))
             || counts[8] > counts[3]
             || match attribute_gate {
@@ -573,6 +585,8 @@ fn attempt(
             _ => summarize(&report, &NoServices, &()),
         };
         record_summary(record, summary);
+        // From the summary, so it stays consistent with the unresolved count.
+        record.counts[10] = summary.absent_weak_symbols as u64;
         // Attribute and weak gates use the link's own classifiers but do not
         // depend on dependency coverage, so they are reported even when an
         // earlier gate refuses the link below.
@@ -587,8 +601,11 @@ fn attempt(
             let weak = bindings.weak_summary();
             let catalog = summary.weak_resolver_symbols;
             record.counts[9] = (weak.definitions + weak.candidates + catalog) as u64;
-            record.counts[10] = weak.absent as u64;
-            record.counts[11] = weak.blocked.saturating_sub(catalog) as u64;
+            // Catalog-bound weak rows are a subset of the strictly blocked ones.
+            record.counts[11] = weak
+                .blocked
+                .checked_sub(catalog)
+                .ok_or(Reason::PreflightInvariant)? as u64;
         }
     }
     match catalog {

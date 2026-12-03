@@ -58,6 +58,9 @@ identity in any version or kind, so the gABI value zero applies. No supplied
 scope, a different module or library version, a missing library scope or two
 modules exporting the module scope leave absence unproven. A service catalog is
 never absence evidence: a catalog that lacks the identity leaves the row refused.
+Guest-proven absence is itself a guest authority, so a catalog (or any resolver)
+that implements the same identity refuses the link as `services::Error::Conflict`
+in `check_guests` and again, defensively, in service binding.
 
 `PatchPlan` writes zero for `AbsentWeak` only through 64-bit (`R_X86_64_64`),
 GLOB_DAT and eager JUMP_SLOT relocations with addend zero; a nonzero addend
@@ -95,7 +98,8 @@ image, weak definitions for each binding and visibility, strong and weak
 references against global and weak candidates, proven absence (with and without
 supplied symbols), unproven scopes (none, other versions, missing library scope,
 two module scopes), weak object and untyped references, missing strong symbols,
-hidden same-identity definitions, absent-weak patches for each admitted kind and
+hidden same-identity definitions, a library scope exported twice, conflicting
+guest-absence and catalog authorities, absent-weak patches for each admitted kind and
 for nonzero addends, catalog binding of an implemented weak reference and refusal
 without one, and the `startup-check` record including gate reporting while the
 dependency gate refuses. Compiled mutation and review results are recorded with
