@@ -3,8 +3,8 @@
 use nw_exec::Error;
 use nw_exec::coordinator::{
     AddressMode, Call, Coordinator, ImportId, MAX_CALLBACK_DEPTH, MAX_PARTICIPANTS, MemoryPort,
-    ModelPort, Operation, Participant, PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken,
-    Wakeup,
+    ModelPort, Operation, Participant, ParticipantId, PortKind, QuiescedEpoch, Reply, Request,
+    Sealed, WaitToken, Wakeup,
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1106,13 +1106,12 @@ fn a_notification_during_the_wait_spin_is_not_lost() {
             remote.notify();
         }
     });
-    let started = Instant::now();
-    for _ in 0..rounds {
+    // Each wakeup takes microseconds; the first lost one times out.
+    for round in 0..rounds {
         barrier.wait();
-        assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+        let wake = coordinator.wait_for_request(Duration::from_secs(1));
+        assert_eq!(wake, Ok(Wakeup::Notified), "round {round}");
     }
-    // Each wakeup takes microseconds; one lost one alone takes LONG.
-    assert!(started.elapsed() < LONG, "{:?}", started.elapsed());
     sender.join().unwrap();
 }
 
@@ -1402,6 +1401,101 @@ fn exit_calls_are_opt_in_and_answered_only_by_callbacks_or_exit() {
     coordinator.close(sealed).map_err(|e| e.1).unwrap();
     assert_eq!(coordinator.failure(), None);
     other.close(foreign).map_err(|e| e.1).unwrap();
+}
+
+/// Drives epochs until `worker` ends, answering every call with `answer`.
+fn drive<T>(
+    coordinator: &Coordinator<ModelPort>,
+    worker: &JoinHandle<T>,
+    mut answer: impl FnMut(&mut Sealed, ParticipantId, Call) -> Reply,
+) {
+    while !worker.is_finished() {
+        let Ok(quiesced) = coordinator.quiesce(LONG) else {
+            break;
+        };
+        let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        let calls: Vec<_> = sealed.calls().collect();
+        for (id, call) in calls {
+            let reply = answer(&mut sealed, id, call);
+            coordinator.respond(&mut sealed, id, reply).unwrap();
+        }
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    }
+}
+
+/// A slot's next participant starts with no callback depth and no exit
+/// call, whatever its previous one ended inside.
+#[test]
+fn a_reused_slot_starts_without_callback_depth_or_exit_call() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let callback = |depth: u64| Reply::Callback {
+        entry: CODE,
+        args: [depth, 0, 0, 0, 0, 0],
+    };
+    let bound = u64::from(MAX_CALLBACK_DEPTH);
+    // 1: ends by Exit inside eight nested callbacks.
+    let mut guest = coordinator.enter().unwrap();
+    let slot = guest.id();
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        let reply = reply.and_then(|reply| follow(&mut guest, reply));
+        guest.exit();
+        reply
+    });
+    drive(&coordinator, &worker, |_, _, call| match call {
+        Call::Import(r) if r.import == ImportId(0) => callback(1),
+        Call::Import(r) if r.args[0] < bound => callback(r.args[0] + 1),
+        Call::Import(_) => Reply::Exit { value: 1 },
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(worker.join().unwrap(), Ok(Reply::Exit { value: 1 }));
+    // 2: ends after its exit call (Exiting answered by Exit).
+    let mut guest = coordinator.enter().unwrap();
+    assert_eq!(guest.id(), slot);
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        let exit = guest.exiting(2);
+        guest.exit();
+        (reply, exit)
+    });
+    drive(&coordinator, &worker, |sealed, id, call| match call {
+        Call::Import(_) => {
+            coordinator.call_at_exit(sealed, id).unwrap();
+            value(0)
+        }
+        Call::Exiting { value } => Reply::Exit { value },
+        other => panic!("{other:?}"),
+    });
+    let ended = (Ok(value(0)), Ok(Some(Reply::Exit { value: 2 })));
+    assert_eq!(worker.join().unwrap(), ended);
+    // 3: the same slot nests eight callbacks again, returns to its import
+    // (Return at depth 0 is allowed: not exit level), then its own exit
+    // call is posted once.
+    let mut guest = coordinator.enter().unwrap();
+    assert_eq!(guest.id(), slot);
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        let reply = reply.and_then(|reply| follow(&mut guest, reply));
+        let exit = guest.exiting(3);
+        guest.exit();
+        (reply, exit)
+    });
+    drive(&coordinator, &worker, |sealed, id, call| match call {
+        Call::Import(r) if r.import == ImportId(0) => {
+            coordinator.call_at_exit(sealed, id).unwrap();
+            callback(1)
+        }
+        Call::Import(r) if r.args[0] < bound => callback(r.args[0] + 1),
+        Call::Import(_) => value(100),
+        Call::Returned { rax } => value(rax + 1),
+        Call::Exiting { value } => Reply::Exit { value },
+    });
+    let ended = (Ok(value(108)), Ok(Some(Reply::Exit { value: 3 })));
+    assert_eq!(worker.join().unwrap(), ended);
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
 }
 
 #[test]
