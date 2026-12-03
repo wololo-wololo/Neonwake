@@ -30,7 +30,9 @@ pub use preflight::{
 };
 pub use reads::{ReadLimits, ReadPath};
 pub use session::{
-    InitializedEntry, RunLimits, StartupError, run_initialized_machine_session, run_machine_session,
+    GuestFailure, InitializedEntry, RunLimits, StartupError, StartupFailure,
+    run_initialized_machine_session, run_initialized_machine_session_reported, run_machine_session,
+    run_machine_session_reported,
 };
 pub use signature::{
     Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,

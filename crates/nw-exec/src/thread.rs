@@ -9,6 +9,7 @@
 //! error, cancellation, a failed start, a drop or a panic.
 #![forbid(unsafe_code)]
 mod initialized;
+pub use initialized::InitializationFailure;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,6 +35,24 @@ pub struct Exit {
     /// The guest's RAX on a return to the entry's sentinel, or why the
     /// thread ended.
     pub result: Result<u64, Error>,
+}
+
+/// A canonical thread exit retaining bounded execution evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportedExit {
+    pub tag: u64,
+    pub result: Result<crate::machine::Summary, crate::machine::Failure>,
+}
+impl ReportedExit {
+    fn into_exit(self) -> Exit {
+        Exit {
+            tag: self.tag,
+            result: self
+                .result
+                .map(|summary| summary.value)
+                .map_err(|failure| failure.error),
+        }
+    }
 }
 impl Exit {
     /// The join value for the owner's wait table (#67 `Waits::exit(handle,
@@ -198,12 +217,22 @@ impl<P: MemoryPort> GuestThread<P> {
     /// The instruction/transition budget is explicit. On every return, error or
     /// unwind the participant leaves before its pool slot becomes available.
     /// No pool lock is held while guest code or a service executes.
-    pub fn run_machine(mut self, machine: &crate::machine::Machine, budget: u64) -> Exit {
-        Exit {
+    pub fn run_machine(self, machine: &crate::machine::Machine, budget: u64) -> Exit {
+        self.run_machine_reported(machine, budget).into_exit()
+    }
+
+    /// Like [`Self::run_machine`], retaining call progress on failure. Slot and
+    /// participant retirement still complete before the result is returned.
+    pub fn run_machine_reported(
+        mut self,
+        machine: &crate::machine::Machine,
+        budget: u64,
+    ) -> ReportedExit {
+        ReportedExit {
             tag: self.tag,
             result: machine
-                .run_participant(&mut self.participant, self.entry, budget)
-                .map(|outcome| outcome.registers.gpr[0]),
+                .run_participant_reported(&mut self.participant, self.entry, budget)
+                .map(Into::into),
         }
     }
 

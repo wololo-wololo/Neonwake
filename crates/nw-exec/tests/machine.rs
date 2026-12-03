@@ -11,6 +11,8 @@ use std::{
 };
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0060_0000_0000);
 
+#[path = "machine/report.rs"]
+mod report;
 #[path = "machine/vector.rs"]
 mod vector;
 

@@ -409,13 +409,19 @@ fn actual_constructor_work_and_shared_budget_scale_at_three_sizes() {
                 let budget = 4 * count as u64 + 3 - u64::from(short);
                 let started = std::time::Instant::now();
                 let result = t
-                    .run_initialized(&s.machine, &mut life, [0; 6], budget)
+                    .run_initialized_reported(&s.machine, &mut life, [0; 6], budget)
                     .unwrap()
                     .result;
                 if short {
-                    assert_eq!(result, Err(Error::Limit));
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.error, Error::Limit);
+                    assert_eq!(failure.phase, nw_exec::machine::Phase::Budget);
+                    assert_eq!((failure.steps, failure.budget_used), (2, 2));
                 } else {
-                    assert_eq!(result, Ok(42 + count as u64));
+                    let summary = result.unwrap();
+                    assert_eq!(summary.value, 42 + count as u64);
+                    assert_eq!(summary.steps, 2 * count as u64 + 2);
+                    assert_eq!(summary.budget_used, budget);
                 }
                 assert_eq!(life.completed().len(), count);
                 eprintln!(

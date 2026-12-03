@@ -46,28 +46,39 @@ impl Machine {
         entry: Entry,
         budget: u64,
     ) -> Result<Outcome, Error> {
-        let mut running = Running(participant);
-        self.run_participant(&mut running.0, entry, budget)
+        self.run_reported(participant, entry, budget)
+            .map_err(|failure| failure.error)
     }
 
-    // The owning GuestThread or public run wrapper releases the participant on
-    // every path. Keep this borrow private so a failed run cannot be resumed by
-    // a caller while callback/exit state remains in the coordinator.
-    pub(crate) fn run_participant<P: MemoryPort>(
+    /// Like [`Self::run`], retaining the exact stopping phase and bounded
+    /// progress on failure. The participant leaves before this returns.
+    pub fn run_reported<P: MemoryPort>(
+        &self,
+        participant: Participant<P>,
+        entry: Entry,
+        budget: u64,
+    ) -> Result<Outcome, Failure> {
+        let mut running = Running(participant);
+        self.run_participant_reported(&mut running.0, entry, budget)
+    }
+
+    // Keep participant borrows private: a failed run cannot be resumed while
+    // its service/callback state remains in the coordinator.
+    pub(crate) fn run_participant_reported<P: MemoryPort>(
         &self,
         p: &mut Participant<P>,
         entry: Entry,
         budget: u64,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome, Failure> {
         self.execute(p, entry, budget, true)
     }
 
-    pub(crate) fn run_call<P: MemoryPort>(
+    pub(crate) fn run_call_reported<P: MemoryPort>(
         &self,
         p: &mut Participant<P>,
         entry: Entry,
         budget: u64,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome, Failure> {
         self.execute(p, entry, budget, false)
     }
 
@@ -77,112 +88,132 @@ impl Machine {
         entry: Entry,
         budget: u64,
         complete_thread: bool,
-    ) -> Result<Outcome, Error> {
-        p.check_memory(&self.memory)?;
-        let mut r = Registers {
-            rip: entry.pc.0,
-            fs: entry.tp.0,
-            ..Registers::default()
-        };
-        r.gpr[4] = entry.rsp.0;
-        r.set_args(entry.args);
-        let mut frames = Vec::<Continuation>::with_capacity(MAX_CALLBACK_DEPTH as usize);
-        let mut reply: Option<(Reply, Origin)> = None;
-        let mut steps = 0;
-        for budget_used in 1..=budget {
-            p.safepoint()?;
-            if let Some((answer, origin)) = reply.take() {
-                match answer {
-                    Reply::Exit { value } => {
-                        r.gpr[0] = value;
-                        return Ok(Outcome {
-                            registers: r,
-                            steps,
-                            budget_used,
-                            reason: StopReason::Exited,
-                        });
-                    }
-                    Reply::Return { rax, rdx } => {
-                        if matches!(origin, Origin::Exit) {
-                            return Err(Error::OutOfOrder);
+    ) -> Result<Outcome, Failure> {
+        let mut trace = report::Trace::start(entry.pc);
+        let result = (|| -> Result<Outcome, Error> {
+            p.check_memory(&self.memory)?;
+            let mut r = Registers {
+                rip: entry.pc.0,
+                fs: entry.tp.0,
+                ..Registers::default()
+            };
+            r.gpr[4] = entry.rsp.0;
+            r.set_args(entry.args);
+            let mut frames = Vec::<Continuation>::with_capacity(MAX_CALLBACK_DEPTH as usize);
+            let mut reply: Option<(Reply, Origin)> = None;
+            let mut steps = 0;
+            for budget_used in 1..=budget {
+                trace.budget_used = budget_used;
+                trace.pc = GuestVa(r.rip);
+                trace.phase = Phase::Safepoint;
+                p.safepoint()?;
+                if let Some((answer, origin)) = reply.take() {
+                    match answer {
+                        Reply::Exit { value } => {
+                            r.gpr[0] = value;
+                            return Ok(Outcome {
+                                registers: r,
+                                steps,
+                                budget_used,
+                                reason: StopReason::Exited,
+                            });
                         }
-                        // The service may have modified its return slot. Read
-                        // canonical bytes now; never restore an old frame copy.
-                        let mut bytes = [0; 8];
-                        p.read(guest_range(r.gpr[4], 8)?, &mut bytes)?;
-                        let target = u64::from_le_bytes(bytes);
-                        if target != RETURN_SENTINEL.0 {
-                            self.target(target)?;
+                        Reply::Return { rax, rdx } => {
+                            trace.phase = Phase::ServiceReply;
+                            if matches!(origin, Origin::Exit) {
+                                return Err(Error::OutOfOrder);
+                            }
+                            // The service may have modified its return slot. Read
+                            // canonical bytes now; never restore an old frame copy.
+                            let mut bytes = [0; 8];
+                            p.read(guest_range(r.gpr[4], 8)?, &mut bytes)?;
+                            let target = u64::from_le_bytes(bytes);
+                            if target != RETURN_SENTINEL.0 {
+                                self.target(target)?;
+                            }
+                            r.gpr[4] = r.gpr[4].checked_add(8).ok_or(Error::Stack)?;
+                            r.rip = target;
+                            r.gpr[0] = rax;
+                            r.gpr[2] = rdx;
                         }
-                        r.gpr[4] = r.gpr[4].checked_add(8).ok_or(Error::Stack)?;
-                        r.rip = target;
-                        r.gpr[0] = rax;
-                        r.gpr[2] = rdx;
-                    }
-                    Reply::Callback {
-                        entry: callback,
-                        args,
-                    } => {
-                        if frames.len() >= MAX_CALLBACK_DEPTH as usize {
-                            return Err(Error::CallbackDepth);
+                        Reply::Callback {
+                            entry: callback,
+                            args,
+                        } => {
+                            trace.phase = Phase::CallbackEntry;
+                            if frames.len() >= MAX_CALLBACK_DEPTH as usize {
+                                return Err(Error::CallbackDepth);
+                            }
+                            self.target(callback.0)?;
+                            // Preserve the suspended guest frame and its red zone.
+                            // Only the logical sentinel is written; host continuation
+                            // metadata stays in this bounded host Vec.
+                            let at = (r.gpr[4].checked_sub(128).ok_or(Error::Stack)? & !15)
+                                .checked_sub(8)
+                                .ok_or(Error::Stack)?;
+                            p.write(guest_range(at, 8)?, &RETURN_SENTINEL.0.to_le_bytes())?;
+                            frames.push(Continuation {
+                                saved: r,
+                                expected_rsp: at + 8,
+                                origin,
+                            });
+                            r.gpr[4] = at;
+                            r.rip = callback.0;
+                            r.set_args(args);
                         }
-                        self.target(callback.0)?;
-                        // Preserve the suspended guest frame and its red zone.
-                        // Only the logical sentinel is written; host continuation
-                        // metadata stays in this bounded host Vec.
-                        let at = (r.gpr[4].checked_sub(128).ok_or(Error::Stack)? & !15)
-                            .checked_sub(8)
-                            .ok_or(Error::Stack)?;
-                        p.write(guest_range(at, 8)?, &RETURN_SENTINEL.0.to_le_bytes())?;
-                        frames.push(Continuation {
-                            saved: r,
-                            expected_rsp: at + 8,
-                            origin,
-                        });
-                        r.gpr[4] = at;
-                        r.rip = callback.0;
-                        r.set_args(args);
                     }
                 }
-            }
-            if r.rip == RETURN_SENTINEL.0 {
-                if let Some(frame) = frames.pop() {
-                    if r.gpr[4] != frame.expected_rsp {
+                trace.pc = GuestVa(r.rip);
+                if r.rip == RETURN_SENTINEL.0 {
+                    if let Some(frame) = frames.pop() {
+                        trace.phase = Phase::CallbackReturn;
+                        if r.gpr[4] != frame.expected_rsp {
+                            return Err(Error::Stack);
+                        }
+                        let result = r.gpr[0];
+                        r = frame.saved;
+                        reply = Some((p.returned(result)?, frame.origin));
+                        continue;
+                    }
+                    trace.phase = Phase::EntryReturn;
+                    if !entry.is_return(GuestVa(r.rip), GuestVa(r.gpr[4]))? {
                         return Err(Error::Stack);
                     }
-                    let result = r.gpr[0];
-                    r = frame.saved;
-                    reply = Some((p.returned(result)?, frame.origin));
+                    trace.phase = Phase::ThreadExit;
+                    if complete_thread && let Some(answer) = p.exiting(r.gpr[0])? {
+                        reply = Some((answer, Origin::Exit));
+                        continue;
+                    }
+                    return Ok(Outcome {
+                        registers: r,
+                        steps,
+                        budget_used,
+                        reason: StopReason::Returned,
+                    });
+                }
+                if let Some(&import) = self.imports.get(&GuestVa(r.rip)) {
+                    trace.phase = Phase::Import;
+                    reply = Some((
+                        p.call(Request {
+                            import,
+                            args: r.args(),
+                            rsp: GuestVa(r.gpr[4]),
+                        })?,
+                        Origin::Import,
+                    ));
                     continue;
                 }
-                if !entry.is_return(GuestVa(r.rip), GuestVa(r.gpr[4]))? {
-                    return Err(Error::Stack);
-                }
-                if complete_thread && let Some(answer) = p.exiting(r.gpr[0])? {
-                    reply = Some((answer, Origin::Exit));
-                    continue;
-                }
-                return Ok(Outcome {
-                    registers: r,
-                    steps,
-                    budget_used,
-                    reason: StopReason::Returned,
-                });
+                self.step_reported(p, &mut r).map_err(|(phase, error)| {
+                    trace.phase = phase;
+                    error
+                })?;
+                steps += 1;
+                trace.steps = steps;
             }
-            if let Some(&import) = self.imports.get(&GuestVa(r.rip)) {
-                reply = Some((
-                    p.call(Request {
-                        import,
-                        args: r.args(),
-                        rsp: GuestVa(r.gpr[4]),
-                    })?,
-                    Origin::Import,
-                ));
-                continue;
-            }
-            self.step(p, &mut r)?;
-            steps += 1;
-        }
-        Err(Error::Limit)
+            trace.pc = GuestVa(r.rip);
+            trace.phase = Phase::Budget;
+            Err(Error::Limit)
+        })();
+        result.map_err(|error| trace.failure(error))
     }
 }

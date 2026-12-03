@@ -70,6 +70,46 @@ impl fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
+/// The guest worker whose canonical execution failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestFailure {
+    pub thread: u64,
+    pub failure: crate::machine::Failure,
+}
+
+/// The primary session failure and, when that cause is a guest execution
+/// failure, its bounded evidence. Host admission, scheduling and service
+/// failures do not invent a guest PC. Cleanup cancellation never replaces the
+/// primary cause with a later worker stop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartupFailure {
+    pub cause: StartupError,
+    pub execution: Option<GuestFailure>,
+}
+impl From<Error> for StartupFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            cause: error.into(),
+            execution: None,
+        }
+    }
+}
+impl StartupFailure {
+    fn execution_error(&self) -> Error {
+        self.cause.execution_error()
+    }
+}
+impl fmt::Display for StartupFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(out)
+    }
+}
+impl std::error::Error for StartupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 /// Run a prepared root entry and service its imports over canonical memory.
 ///
 /// The coordinator must be fresh and dedicated to this call. Its Machine,
@@ -89,6 +129,7 @@ pub fn run_machine_session(
     limits: RunLimits,
 ) -> Result<u64, Error> {
     run_session(machine, coordinator, dispatcher, pool, entry, limits, None)
+        .map(|summary| summary.value)
         .map_err(|error| error.execution_error())
 }
 
@@ -103,6 +144,42 @@ pub fn run_initialized_machine_session(
     startup: InitializedEntry<'_>,
     limits: RunLimits,
 ) -> Result<u64, StartupError> {
+    run_initialized_machine_session_reported(
+        machine,
+        coordinator,
+        dispatcher,
+        pool,
+        startup,
+        limits,
+    )
+    .map(|summary| summary.value)
+    .map_err(|failure| failure.cause)
+}
+
+/// Like [`run_machine_session`], retaining successful instruction counts or a
+/// primary failure with optional guest execution evidence.
+pub fn run_machine_session_reported(
+    machine: &Machine,
+    coordinator: &Coordinator<CheckedCanonicalPort>,
+    dispatcher: Dispatcher,
+    pool: &Arc<Mutex<ThreadPool>>,
+    entry: &EntryRequest<'_>,
+    limits: RunLimits,
+) -> Result<crate::machine::Summary, StartupFailure> {
+    run_session(machine, coordinator, dispatcher, pool, entry, limits, None)
+}
+
+/// Like [`run_initialized_machine_session`], preserving initializer identity and
+/// failed-call evidence through worker retirement. Successful totals include
+/// loader-owned initializers and root entry; child-thread work is separate.
+pub fn run_initialized_machine_session_reported(
+    machine: &Machine,
+    coordinator: &Coordinator<CheckedCanonicalPort>,
+    dispatcher: Dispatcher,
+    pool: &Arc<Mutex<ThreadPool>>,
+    startup: InitializedEntry<'_>,
+    limits: RunLimits,
+) -> Result<crate::machine::Summary, StartupFailure> {
     run_session(
         machine,
         coordinator,
@@ -124,7 +201,7 @@ fn run_session(
     entry: &EntryRequest<'_>,
     limits: RunLimits,
     initializers: Option<Initializers<'_>>,
-) -> Result<u64, StartupError> {
+) -> Result<crate::machine::Summary, StartupFailure> {
     let now = Instant::now();
     if limits.steps_per_thread == 0
         || limits.timeout.is_zero()
@@ -160,14 +237,14 @@ fn run_session(
         );
         let outcome = session
             .start(entry, &mut workers, initializers)
-            .map_err(StartupError::from)
+            .map_err(StartupFailure::from)
             .and_then(|root| session.drive(root, &mut workers));
         // Also wakes threads blocked in a wait, import or callback. Stop before
         // joining, including on an error during worker launch or normal return.
         drop(cancel);
         let reaped = workers.finish(&mut session.dispatcher);
         let result = outcome.and_then(|outcome| reaped.map(|()| outcome));
-        let reason = result.as_ref().err().map(StartupError::execution_error);
+        let reason = result.as_ref().err().map(StartupFailure::execution_error);
         let stopped = session.stop(reason);
         let closed = session.dispatcher.shutdown();
         result.and_then(|outcome| {
@@ -222,7 +299,7 @@ impl Session<'_> {
         &mut self,
         root: u64,
         workers: &mut Workers<'_, '_>,
-    ) -> Result<Option<u64>, StartupError> {
+    ) -> Result<Option<crate::machine::Summary>, StartupFailure> {
         loop {
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -364,7 +441,7 @@ impl Session<'_> {
 
 struct WorkerExit {
     tag: u64,
-    result: Result<u64, StartupError>,
+    result: Result<crate::machine::Summary, StartupFailure>,
 }
 
 impl WorkerExit {
@@ -374,7 +451,8 @@ impl WorkerExit {
             self.result
                 .as_ref()
                 .copied()
-                .map_err(StartupError::execution_error),
+                .map(|summary| summary.value)
+                .map_err(StartupFailure::execution_error),
         )
     }
 }
@@ -426,12 +504,24 @@ impl<'scope, 'env> Workers<'scope, 'env> {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     match initializers {
                         Some((lifecycle, args)) => guest
-                            .run_initialized(machine, lifecycle, args, budget)
-                            .map_err(StartupError::Initialization)?,
-                        None => guest.run_machine(machine, budget),
+                            .run_initialized_reported(machine, lifecycle, args, budget)
+                            .map_err(|failure| StartupFailure {
+                                cause: StartupError::Initialization(failure.error),
+                                execution: failure.execution.map(|failure| GuestFailure {
+                                    thread: tag,
+                                    failure,
+                                }),
+                            })?,
+                        None => guest.run_machine_reported(machine, budget),
                     }
                     .result
-                    .map_err(StartupError::Execution)
+                    .map_err(|failure| StartupFailure {
+                        cause: StartupError::Execution(failure.error),
+                        execution: Some(GuestFailure {
+                            thread: tag,
+                            failure,
+                        }),
+                    })
                 }))
                 .unwrap_or_else(|payload| {
                     // A panicking payload destructor must not skip the exit report.
@@ -450,7 +540,7 @@ impl<'scope, 'env> Workers<'scope, 'env> {
         &mut self,
         dispatcher: &mut Dispatcher,
         root: u64,
-    ) -> Result<Option<u64>, StartupError> {
+    ) -> Result<Option<crate::machine::Summary>, StartupFailure> {
         let mut root_value = None;
         while let Ok(exit) = self.exits.try_recv() {
             self.live
@@ -459,15 +549,16 @@ impl<'scope, 'env> Workers<'scope, 'env> {
                 .join()
                 .map_err(|_| Error::Thread)?;
             let reported = exit.report(dispatcher);
+            let failure = exit.result.as_ref().err().cloned();
             if exit.tag == root {
                 root_value = Some(exit.result?);
             }
-            reported?;
+            reported.map_err(|error| failure.unwrap_or_else(|| error.into()))?;
         }
         Ok(root_value)
     }
 
-    fn finish(&mut self, dispatcher: &mut Dispatcher) -> Result<(), StartupError> {
+    fn finish(&mut self, dispatcher: &mut Dispatcher) -> Result<(), StartupFailure> {
         let mut failure = None;
         for (_, join) in std::mem::take(&mut self.live) {
             if join.join().is_err() {

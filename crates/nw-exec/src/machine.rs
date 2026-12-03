@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod flags;
 mod ir;
+mod report;
 mod run;
 mod step;
 mod vector;
@@ -11,6 +12,7 @@ use crate::{
     coordinator::{Coordinator, ImportId, MemoryPort, Participant},
 };
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
+pub use report::{Failure, Phase, Summary};
 pub use run::{Outcome, StopReason};
 use std::collections::BTreeMap;
 
@@ -203,12 +205,14 @@ impl Machine {
             self.range(ip).map(|_| ())
         }
     }
-    fn decode(&self, ip: u64) -> Result<ir::Decoded, Error> {
-        let c = self.range(ip)?;
+    fn decode(&self, ip: u64) -> Result<ir::Decoded, (Phase, Error)> {
+        let c = self.range(ip).map_err(|error| (Phase::Fetch, error))?;
         let size = (c.range.start().0 + c.range.len() - ip).min(15) as usize;
         let mut bytes = [0; 15];
-        c.lease.read(GuestVa(ip), &mut bytes[..size])?;
-        ir::decode(ip, &bytes[..size])
+        c.lease
+            .read(GuestVa(ip), &mut bytes[..size])
+            .map_err(|error| (Phase::Fetch, error.into()))?;
+        ir::decode(ip, &bytes[..size]).map_err(|error| (Phase::Decode, error))
     }
     /// One instruction, committing registers only after its memory operation.
     /// Returns logical import/return events; no native callback or host PC leaks.
@@ -217,9 +221,18 @@ impl Machine {
         p: &mut Participant<P>,
         r: &mut Registers,
     ) -> Result<Event, Error> {
-        p.check_memory(&self.memory)?;
-        p.safepoint()?;
+        self.step_reported(p, r).map_err(|(_, error)| error)
+    }
+
+    fn step_reported<P: MemoryPort>(
+        &self,
+        p: &mut Participant<P>,
+        r: &mut Registers,
+    ) -> Result<Event, (Phase, Error)> {
+        p.check_memory(&self.memory)
+            .map_err(|error| (Phase::Admission, error))?;
+        p.safepoint().map_err(|error| (Phase::Safepoint, error))?;
         let instruction = self.decode(r.rip)?;
-        step::execute(self, p, r, instruction)
+        step::execute(self, p, r, instruction).map_err(|error| (Phase::Instruction, error))
     }
 }
