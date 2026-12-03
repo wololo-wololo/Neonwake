@@ -409,9 +409,12 @@ impl Audio {
         }
         Ok(0)
     }
-    /// Whether a sealed epoch has audio work: a device wake or an answer.
+    /// Whether a sealed epoch has audio work: an answer, or a device wake
+    /// while a caller is blocked. A wake with no blocked caller is kept
+    /// (only `complete` clears it), so a playing stream does not seal an
+    /// epoch per granule and a caller that blocks later still sees it. O(1).
     pub(super) fn has_ready(&self) -> bool {
-        self.woken.load(Ordering::Acquire) || !self.ready.is_empty()
+        !self.ready.is_empty() || (self.ports.has_pending() && self.woken.load(Ordering::Acquire))
     }
     /// Every blocked or answerable token, for session cancellation.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = WaitToken> + '_ {

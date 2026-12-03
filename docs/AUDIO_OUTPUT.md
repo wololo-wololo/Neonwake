@@ -56,7 +56,10 @@ them stops the session (`UnsupportedProfile`), never a guest success.
   read-only memory is a valid source), and copies it in one checked read
   into a 64 KiB scratch buffer that is reused by every call.
 - A full port blocks the caller (`Coordinator::block`). A stream's wake sets
-  a flag and notifies the driver, so `has_ready` seals an epoch, and
+  a flag and notifies the driver. While a caller is blocked, `has_ready`
+  then seals an epoch; a wake with no blocked caller is kept but seals
+  nothing, so a playing stream does not quiesce the guest once per granule
+  (`device_progress_without_a_blocked_caller_seals_no_epoch`). In the epoch,
   `complete_ready` collects device progress and answers ready callers with
   the output result. A caller that blocked in the current epoch is answered
   in the next one, because the coordinator does not complete a wait in the

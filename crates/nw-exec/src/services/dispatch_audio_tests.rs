@@ -234,6 +234,8 @@ fn without_device_progress_a_full_port_stays_blocked() {
     let until = Instant::now() + Duration::from_millis(50);
     d.run_while(|_| Instant::now() < until).unwrap();
     assert!(blocked(&mut d));
+    // A blocked caller alone is no driver work until the device wakes.
+    assert!(!d.dispatcher.has_ready());
     assert_eq!(device.lock().unwrap().granules.len(), 1);
     // Cancellation hands the blocked token back.
     assert_eq!(d.cancel(), 1);
@@ -308,4 +310,23 @@ fn room_within_the_blocking_epoch_is_answered_in_the_next() {
     });
     assert_eq!(r, Ok(vec![0; 8]));
     assert_eq!(device.lock().unwrap().granules.len(), 8);
+}
+
+/// Device progress with no blocked caller is not driver work: a playing
+/// stream must not seal (quiesce every guest thread) once per granule.
+#[test]
+fn device_progress_without_a_blocked_caller_seals_no_epoch() {
+    let device = Shared::default();
+    let mut d = audio_driver(Some(&device), 2);
+    let r = d.solo(|g| {
+        let h = g.raw(OPEN, &STEREO_S16).unwrap() as u64;
+        [g.raw(OUTPUT, &[h, BUF]), g.raw(OUTPUT, &[h, BUF])]
+    });
+    assert_eq!(r, [Ok(0), Ok(0)]);
+    assert!(!d.dispatcher.has_ready());
+    assert!(play(&device) && play(&device));
+    assert!(
+        !d.dispatcher.has_ready(),
+        "no caller waits for this progress"
+    );
 }
