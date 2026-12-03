@@ -225,6 +225,73 @@ decodes stages from authored PM4 streams, including across `CLEAR_STATE`. In
 `nw-shader`, `tests/module_cache.rs` checks the request and that every field
 makes a distinct key.
 
+## NGG subgroup formation
+
+`nw_gpu::ngg::subgroup` is the host side of the geometry engine for #88's
+mesh path (`docs/NGG_CONTRACT.md` §1, §2, §6, §7, §9.2 and §9.11).
+`Former::new` copies the formation fields out of an `NggStage`.
+`subgroups(&former, draw, max_threads)` then returns an iterator. For each
+input primitive of the draw, in order, it assigns ES vertex slots and packs
+the primitive into a subgroup. Each `Subgroup` holds its vertex ids, its
+primitives as slot triples, its instance and its first primitive id. It
+derives `gs_tg_info` (s2), the `merged_wave_info` (s3) of each wave, the
+`exp prim` value and the v0-v8 launch VGPRs of each thread.
+
+The draw is an index slice (8, 16 or 32 bits, little-endian, at least
+`count` indices) or an auto draw, plus an instance count. The restart value
+and `NGG_DISABLE_PROVOK_REUSE` are not decoded yet, so the caller passes
+them. Supported inputs are point, line and triangle lists, line and
+triangle strips, and triangle fans. All other types are rejected by name
+(`SubgroupError::Input`). So are wave32, fast launch, `GS_EN`,
+`PRIM_AMP_FACTOR` ≠ 1, an output type that isn't the input's class, an
+index slice that is too short, and limits that cannot hold one primitive.
+
+Decisions:
+
+- **Limits.** A subgroup holds V ≤ min(`ES_VERTS_PER_SUBGRP`,
+  `VERT_GRP_SIZE`, `MAX_VERTS_PER_SUBGROUP`, T_max) vertices and P ≤
+  min(`GS_PRIMS_PER_SUBGRP`, `PRIM_GRP_SIZE`, T_max) primitives, with T_max
+  capped at 256. Because: threads are max(V, P) for an NGG VS (contract §6),
+  so T ≤ T_max holds by construction. Packing is greedy. The primitive that
+  doesn't fit starts the next subgroup; none is dropped
+  (`vertex_limit_breaks_before_the_primitive_that_does_not_fit`,
+  `random_draws_match_the_reference`).
+- **Vertex order.** Strips and fans use Vulkan's per-mode vertex order. With
+  the first vertex provoking, triangle i of a strip is (i, i+1+i%2, i+2−i%2)
+  and of a fan (i+1, i+2, 0). With the last vertex provoking, they are
+  (i+i%2, i+1−i%2, i+2) and (0, i+1, i+2). Because: radv relies on the
+  hardware for provoking-vertex correctness, so the GE must present the
+  provoking vertex where `PROVOKING_VTX_LAST` reads it. Any order that keeps
+  that vertex and the winding rasterises the same [inference]. The mesh
+  lowering's rotation (contract §9.10) then works on this order
+  (`provoking_last_puts_the_provoking_vertex_last`).
+- **Restart** ends assembly for every type. An incomplete list primitive is
+  dropped. Primitive ids keep counting across restarts and start again at 0
+  for each instance, as Vulkan's `PrimitiveId` does
+  (`restart_ends_the_run_and_keeps_counting_ids`).
+- **Instances never share a subgroup.** Because: this is valid with or
+  without `BREAK_WAVE_AT_EOI`, and it keeps the reuse table per instance. A
+  draw whose first instance has no primitive forms nothing, so a huge
+  instance count with no primitives costs only one pass over the indices.
+- **Unloaded and unknown VGPRs are 0.** This covers registers above
+  `GS_VGPR_COMP_CNT` or `ES_VGPR_COMP_CNT`, the user VGPRs v6-v7, v3 (no GS
+  instancing; edge flags only matter in polygon mode, which the mesh path
+  rejects), v4 (adjacency only) and the `exp prim` edge and null bits.
+  `PRIMITIVEID_EN` is not decoded, so v2 holds the id whenever
+  `GS_VGPR_COMP_CNT` ≥ 2.
+- **Provoking reuse.** With `unique_provoking`, each primitive's provoking
+  vertex gets a new slot that never enters the reuse table
+  (`unique_provoking_gives_each_provoking_vertex_its_own_slot`).
+
+Costs: `Former::new` and `subgroups` are O(1). Iterating a draw is O(n · I)
+expected time for n indices and I instances. Memory is O(1) besides the
+subgroup being built, which holds at most 256 vertices and 256 primitives.
+Vertex reuse is a 512-entry linear-probe table with at most 256 live
+entries. A generation stamp clears it in O(1) per subgroup. A lookup is O(1)
+expected and at most 256 probes, so adversarial indices still cost O(n).
+The ignored `formation_throughput` test (release) measured about 15-16 ns
+per primitive on a triangle-list grid at 10K, 100K and 1M indices.
+
 ## Not done yet
 
 - Connecting decoded commands to synthetic replay, then to the runtime's

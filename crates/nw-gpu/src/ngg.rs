@@ -19,6 +19,8 @@
 
 use crate::decode::{Op, RegSpace};
 
+pub mod subgroup;
+
 /// The registers an NGG stage is decoded from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NggRegister {
