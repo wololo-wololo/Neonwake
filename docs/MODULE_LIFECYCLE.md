@@ -51,7 +51,7 @@ lifecycle excludes dynamic load and unload. These requests stop the run.
   referenced by the linked image's static bindings, which the linked image
   retains with its catalog, so they are never retired, and an unbalanced
   release is not guessed into a success or an error code.
-- **Images.** `image(ImageLoadStart | ImageStopUnload)` always refuses with
+- **Images.** `image(Image::LoadStart | Image::StopUnload)` always refuses with
   `ImageLifecycle`. No path or handle is read or retained.
 - **Evidence.** Every refusal is returned, and the first one is retained
   (`first_stop`) with its operation, reason and the raw identifier (zero for

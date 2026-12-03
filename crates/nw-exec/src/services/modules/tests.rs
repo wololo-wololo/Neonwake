@@ -126,11 +126,11 @@ fn activation_overflow_is_refused_without_wrapping() {
 fn image_lifecycle_is_always_refused() {
     let c = catalog();
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
-    for op in [Operation::ImageLoadStart, Operation::ImageStopUnload] {
-        assert_eq!(t.image(op), refusal(op, Reason::ImageLifecycle, 0));
-    }
-    for op in [Operation::SystemLoad, Operation::SystemUnload] {
-        assert_eq!(t.image(op), refusal(op, Reason::Unqualified, 0));
+    for (image, op) in [
+        (Image::LoadStart, Operation::ImageLoadStart),
+        (Image::StopUnload, Operation::ImageStopUnload),
+    ] {
+        assert_eq!(t.image(image), refusal(op, Reason::ImageLifecycle, 0));
     }
     // Image refusals change no activation.
     assert_eq!(t.activations(3), Some(0));
@@ -141,7 +141,7 @@ fn first_refusal_is_retained() {
     let c = catalog();
     let mut t = SystemModules::new(&c, &[entry(3, b"alpha")]).unwrap();
     t.load(3).unwrap();
-    let first = t.image(Operation::ImageLoadStart);
+    let first = t.image(Image::LoadStart);
     assert_eq!(t.first_stop(), Some(first));
     t.load(9).unwrap_err();
     t.unload(3).unwrap();
