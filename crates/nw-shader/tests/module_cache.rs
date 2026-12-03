@@ -12,6 +12,7 @@ use nw_shader::{
     ssa::Stage,
     testing::{asm::*, int_programs::store, raw_buffer_descriptor},
     translate::{FloatMode, InputValue, TranslateOptions},
+    wave::WaveLowering,
 };
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ const CODE: u64 = 0x1000;
 const LOCAL: Lowering = Lowering::Compute {
     local_size: [32, 1, 1],
     lds_bytes: 0,
+    wave: WaveLowering::Native { subgroup: 32 },
 };
 
 /// `v_mov_b32 v1, value`, stored through the output V# at s[4:7].
@@ -84,6 +86,7 @@ fn modules_are_reused_per_code_options_and_lowering() {
     let wide = Lowering::Compute {
         local_size: [64, 1, 1],
         lds_bytes: 0,
+        wave: WaveLowering::Native { subgroup: 32 },
     };
     let larger = cache
         .module(&mem, mapping, range, &options(), wide)
@@ -92,6 +95,112 @@ fn modules_are_reused_per_code_options_and_lowering() {
     assert_eq!(larger.module.interface().local_size, [64, 1, 1]);
     assert_eq!(cache.statistics(), stats(1, 0, 3, 0));
     assert_eq!(cache.len(), 3);
+}
+
+#[test]
+fn a_variant_never_serves_another_wave_lowering() {
+    let code = program(7);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let mut wave64 = options();
+    wave64.wave_size = 64;
+    let lowering = |wave| Lowering::Compute {
+        local_size: [64, 1, 1],
+        lds_bytes: 0,
+        wave,
+    };
+    let native = WaveLowering::Native { subgroup: 64 };
+    let mut cache = ModuleCache::new();
+    let first = cache
+        .module(&mem, mapping, range, &wave64, lowering(native))
+        .unwrap();
+    assert_eq!(first.module.interface().wave_lowering, Some(native));
+    // The same code and options under lowerings the emitter doesn't
+    // implement (or that don't fit the wave) fail; the native module is not
+    // returned for them, and nothing is retained.
+    for other in [
+        WaveLowering::Paired,
+        WaveLowering::Native { subgroup: 32 },
+        WaveLowering::QuadWave,
+        WaveLowering::LaneWave,
+    ] {
+        assert_eq!(
+            cache
+                .module(&mem, mapping, range, &wave64, lowering(other))
+                .unwrap_err(),
+            Error::Emit(spirv::Error::WaveLowering(other)),
+        );
+    }
+    assert_eq!(cache.len(), 1);
+    let again = cache
+        .module(&mem, mapping, range, &wave64, lowering(native))
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(cache.statistics(), stats(1, 0, 1, 0));
+    // Wave32 options with the wave32 lowering are a separate variant.
+    let narrow = cache
+        .module(
+            &mem,
+            mapping,
+            range,
+            &options(),
+            lowering(WaveLowering::Native { subgroup: 32 }),
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &narrow));
+    assert_eq!(
+        narrow.module.interface().wave_lowering,
+        Some(WaveLowering::Native { subgroup: 32 })
+    );
+    assert_eq!(cache.len(), 2);
+}
+
+#[test]
+fn wave_shared_vgprs_are_refused_before_any_module_exists() {
+    let code = program(7);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let mut cache = ModuleCache::new();
+    let cases = [
+        (64, Some(1), "1 wave-shared VGPR blocks in wave64"),
+        (64, Some(15), "15 wave-shared VGPR blocks in wave64"),
+        (32, Some(1), "1 wave-shared VGPR blocks in wave32"),
+        // Unknown is refused, never taken as 0.
+        (32, None, "unknown wave-shared VGPR count"),
+        (64, None, "unknown wave-shared VGPR count"),
+    ];
+    for (wave, blocks, expected) in cases {
+        let mut shared = options();
+        shared.wave_size = wave;
+        shared.shared_vgpr_blocks = blocks;
+        let error = cache
+            .module(
+                &mem,
+                mapping,
+                range,
+                &shared,
+                Lowering::Compute {
+                    local_size: [64, 1, 1],
+                    lds_bytes: 0,
+                    wave: WaveLowering::Native { subgroup: wave },
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Memory(memory::Error::Translate(
+                    nw_shader::translate::TranslateError::Unsupported { opcode, reason, .. }
+                )) if opcode == "SHARED_VGPR_CNT" && reason == expected
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(cache.is_empty());
+    // A known zero compiles.
+    let mut zero = options();
+    zero.shared_vgpr_blocks = Some(0);
+    assert!(cache.module(&mem, mapping, range, &zero, LOCAL).is_ok());
 }
 
 #[test]
@@ -320,6 +429,7 @@ fn partial_entry_exec_cannot_prune_resource_branches() {
     let lowering = Lowering::Compute {
         local_size: [1, 1, 1],
         lds_bytes: 0,
+        wave: WaveLowering::Native { subgroup: 32 },
     };
     let lowered = ModuleCache::new()
         .module(&mem, mapping, range, &options(), lowering)

@@ -29,6 +29,7 @@ use crate::resources::{ResourcePlanError, ScalarValueGraph, ShaderResourcePlan, 
 use crate::spirv::{self, Module};
 use crate::ssa::Stage;
 use crate::translate::{InputValue, TranslateOptions};
+use crate::wave::WaveLowering;
 use nw_memory::{ByteRange, Mapping, Memory};
 use std::sync::Arc;
 
@@ -38,6 +39,11 @@ pub enum Lowering {
     Compute {
         local_size: [u32; 3],
         lds_bytes: u32,
+        /// The device's selection ([`crate::wave::select`]). With the guest
+        /// wave size and local size (already in the key), it determines the
+        /// host subgroup and workgroup shape, so two devices that select
+        /// different lowerings never share a variant.
+        wave: WaveLowering,
     },
     Vertex,
     Pixel,
@@ -281,7 +287,8 @@ fn lower(
         Lowering::Compute {
             local_size,
             lds_bytes,
-        } => spirv::emit_compute(function, &plan, local_size, lds_bytes),
+            wave,
+        } => spirv::emit_compute_lowered(function, &plan, local_size, lds_bytes, wave),
         Lowering::Vertex => spirv::emit_vertex(function, &plan),
         Lowering::Pixel => spirv::emit_pixel(function, &plan),
     }
@@ -344,6 +351,7 @@ mod tests {
                         Lowering::Compute {
                             local_size: [32, 1, 1],
                             lds_bytes: 0,
+                            wave: WaveLowering::Native { subgroup: 32 },
                         },
                     )
                     .unwrap();

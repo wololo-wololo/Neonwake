@@ -46,6 +46,7 @@ use crate::ssa::{
     Access, AtomicOp, BufferAttr, BufferData, ExportAttr, FCmp, Function, ICmp, InterpParam, Merge,
     Op, Rounding, Scalar, Stage, SystemValue, Terminator, Type, Value,
 };
+use crate::wave::WaveLowering;
 use std::collections::{BTreeMap, BTreeSet};
 use words::{builtin, capability, decoration, glsl, inst, op, storage};
 
@@ -86,6 +87,8 @@ pub enum Error {
     /// The function's stage differs from the requested module stage.
     Stage(Stage),
     WaveSize(u32),
+    /// A wave lowering the emitter does not implement for the function.
+    WaveLowering(WaveLowering),
     /// A workgroup dimension is zero or the workgroup is too large.
     LocalSize,
     /// An operation outside the supported subset; `value` is its SSA number.
@@ -128,15 +131,22 @@ pub enum Error {
 }
 
 /// What the host must provide to run a module. A compute pipeline must
-/// request a subgroup size of `wave_size` (`VK_EXT_subgroup_size_control`,
-/// core in 1.3) and dispatch workgroups of `local_size`; a graphics stage
+/// request the subgroup size of its `wave_lowering`
+/// (`VK_EXT_subgroup_size_control`, core in 1.3; today always `wave_size`,
+/// as only `Native` is emitted) and dispatch workgroups of `local_size`; a graphics stage
 /// runs in subgroups of at most `wave_size` (a larger one sets
 /// [`status::WAVE_LAYOUT`]). Graphics operations that still depend on wave
 /// packing after translation are rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub stage: Stage,
+    /// The guest wave size.
     pub wave_size: u32,
+    /// Compute: how guest lanes map onto host invocations, which also gives
+    /// the subgroup size the pipeline must require
+    /// ([`WaveLowering::required_subgroup`]). `None` for graphics modules,
+    /// which still use the per-lane subset described above.
+    pub wave_lowering: Option<WaveLowering>,
     /// `[1, 1, 1]` for a graphics stage.
     pub local_size: [u32; 3],
     /// Vertex: the params it exports (bit n: `exp paramN`, a `u32x4` output
@@ -242,8 +252,32 @@ pub fn emit_compute(
     local_size: [u32; 3],
     lds_bytes: u32,
 ) -> Result<Module, Error> {
+    let wave = WaveLowering::Native {
+        subgroup: function.wave_size,
+    };
+    emit_compute_lowered(function, plan, local_size, lds_bytes, wave)
+}
+
+/// [`emit_compute`] with the wave lowering [`crate::wave::select`] chose.
+/// Only `Native` with the function's wave size is implemented; any other
+/// lowering fails with [`Error::WaveLowering`] instead of emitting a module
+/// shaped for another one.
+pub fn emit_compute_lowered(
+    function: &Function,
+    plan: &ShaderResourcePlan,
+    local_size: [u32; 3],
+    lds_bytes: u32,
+    wave: WaveLowering,
+) -> Result<Module, Error> {
     if lds_bytes > MAX_LDS_BYTES {
         return Err(Error::LdsSize(lds_bytes));
+    }
+    if wave
+        != (WaveLowering::Native {
+            subgroup: function.wave_size,
+        })
+    {
+        return Err(Error::WaveLowering(wave));
     }
     emit(function, plan, Stage::Compute, local_size, lds_bytes)
 }
@@ -378,6 +412,9 @@ fn emit(
     let interface = Interface {
         stage,
         wave_size: function.wave_size,
+        wave_lowering: (stage == Stage::Compute).then_some(WaveLowering::Native {
+            subgroup: function.wave_size,
+        }),
         local_size,
         params,
         targets,

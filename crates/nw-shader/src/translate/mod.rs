@@ -128,6 +128,16 @@ impl FloatMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslateOptions {
     pub wave_size: u32,
+    /// The stage's `SHARED_VGPR_CNT` (`COMPUTE_PGM_RSRC3` or
+    /// `SPI_SHADER_PGM_RSRC2_*`, see `nw_gpu::waves`): blocks of 8 VGPRs the
+    /// lanes of a wave share, or `None` when the register state is unknown
+    /// (`nw_gpu::decode::Op::Dispatch::shared_vgprs` is `None` when the
+    /// submission never wrote it). No lowering models shared VGPRs, so
+    /// translation refuses any nonzero count, and refuses `None` rather than
+    /// assume 0. The constructors set `Some(0)`: they describe authored
+    /// programs, which declare none. A caller translating guest work must set
+    /// this from the guest's register state.
+    pub shared_vgpr_blocks: Option<u8>,
     pub stage: Stage,
     /// Initial SGPR values.
     pub sgprs: Vec<(u8, InputValue)>,
@@ -314,6 +324,7 @@ impl TranslateOptions {
             .collect();
         TranslateOptions {
             wave_size,
+            shared_vgpr_blocks: Some(0),
             stage: Stage::Compute,
             sgprs,
             vgprs,
@@ -337,6 +348,7 @@ impl TranslateOptions {
             .collect();
         TranslateOptions {
             wave_size,
+            shared_vgpr_blocks: Some(0),
             stage,
             sgprs,
             vgprs: Vec::new(),
@@ -678,6 +690,24 @@ pub fn translate_structured(
         return Err(TranslateError::Invalid {
             pc: 0,
             reason: format!("wave size {}", options.wave_size),
+        });
+    }
+    // Wave32 may not declare shared VGPRs (LLVM AMDGPUUsage,
+    // COMPUTE_PGM_RSRC3), and no lowering models them in wave64
+    // (docs/WAVE_LOWERING.md). An unknown count is not taken as 0.
+    let shared = match options.shared_vgpr_blocks {
+        Some(0) => None,
+        Some(blocks) => Some(format!(
+            "{blocks} wave-shared VGPR blocks in wave{}",
+            options.wave_size
+        )),
+        None => Some("unknown wave-shared VGPR count".into()),
+    };
+    if let Some(reason) = shared {
+        return Err(TranslateError::Unsupported {
+            pc: 0,
+            opcode: "SHARED_VGPR_CNT".into(),
+            reason,
         });
     }
     let mut func = Function::new(options.wave_size, options.stage, program.address);

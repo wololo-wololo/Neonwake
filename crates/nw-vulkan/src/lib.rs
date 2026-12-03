@@ -107,6 +107,13 @@ pub struct Details {
     pub required_subgroup_stages: u32,
     /// Most subgroups one compute workgroup can have.
     pub max_workgroup_subgroups: u32,
+    /// `subgroupQuadOperationsInAllStages`. Recorded only: quad operations
+    /// are always available in the fragment stage, which is all Quad-wave
+    /// needs.
+    pub quad_operations_in_all_stages: bool,
+    /// `VK_EXT_mesh_shader` limits, when the device has the extension.
+    /// Recorded for the NGG mesh path (#88); nothing uses them yet.
+    pub mesh: Option<MeshLimits>,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared_memory: u32,
     pub min_storage_buffer_alignment: u64,
@@ -114,6 +121,36 @@ pub struct Details {
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
     uuid: DeviceUuid,
+}
+
+/// Mesh-shader limits from `VkPhysicalDeviceMeshShaderPropertiesEXT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshLimits {
+    pub max_workgroup_invocations: u32,
+    pub max_output_vertices: u32,
+    pub max_output_primitives: u32,
+    pub max_shared_memory: u32,
+}
+
+impl Details {
+    /// The facts [`nw_shader::wave::select`] reads. Stage and operation bits
+    /// are Vulkan's, which `nw_shader::wave` uses as well.
+    pub fn waves(&self) -> nw_shader::wave::DeviceWaves {
+        let feature = |name| self.features.iter().any(|&(n, on)| n == name && on);
+        nw_shader::wave::DeviceWaves {
+            min_subgroup_size: self.min_subgroup_size,
+            max_subgroup_size: self.max_subgroup_size,
+            subgroup_stages: self.subgroup_stages,
+            subgroup_operations: self.subgroup_operations,
+            required_subgroup_stages: self.required_subgroup_stages,
+            subgroup_size_control: feature("subgroupSizeControl"),
+            compute_full_subgroups: feature("computeFullSubgroups"),
+            maximal_reconvergence: feature("shaderMaximalReconvergence"),
+            quad_control: feature("shaderQuadControl"),
+            demote_to_helper: feature("shaderDemoteToHelperInvocation"),
+            fragment_stores_and_atomics: feature("fragmentStoresAndAtomics"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -356,8 +393,12 @@ impl Context {
         };
         let has_reconvergence = has(ash::khr::shader_maximal_reconvergence::NAME);
         let has_barycentric = has(ash::khr::fragment_shader_barycentric::NAME);
+        let has_quad_control = has(ash::khr::shader_quad_control::NAME);
+        let has_mesh = has(ash::ext::mesh_shader::NAME);
         let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+        let mut quad_control = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -369,11 +410,17 @@ impl Context {
         if has_barycentric {
             features = features.push_next(&mut barycentric);
         }
+        if has_quad_control {
+            features = features.push_next(&mut quad_control);
+        }
+        if has_mesh {
+            features = features.push_next(&mut mesh);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
         // available. The chain holds distinct, correctly typed structures that
-        // are exclusively borrowed for the call. The reconvergence and
-        // barycentric structures are chained only when the device has their
-        // extensions.
+        // are exclusively borrowed for the call. The reconvergence,
+        // barycentric, quad-control and mesh structures are chained only when
+        // the device has their extensions.
         unsafe {
             self.instance
                 .get_physical_device_features2(device, &mut features)
@@ -386,11 +433,16 @@ impl Context {
         let mut properties11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut mesh_properties = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut properties11)
             .push_next(&mut properties12)
             .push_next(&mut properties13);
-        // SAFETY: as above, with three distinct property structures.
+        if has_mesh {
+            properties = properties.push_next(&mut mesh_properties);
+        }
+        // SAFETY: as above, with distinct property structures; the mesh one
+        // only when the device has its extension.
         unsafe {
             self.instance
                 .get_physical_device_properties2(device, &mut properties)
@@ -430,7 +482,20 @@ impl Context {
                 "subgroupSizeControl",
                 features13.subgroup_size_control == vk::TRUE,
             ),
+            (
+                "computeFullSubgroups",
+                features13.compute_full_subgroups == vk::TRUE,
+            ),
+            (
+                "subgroupBroadcastDynamicId",
+                features12.subgroup_broadcast_dynamic_id == vk::TRUE,
+            ),
             ("shaderMaximalReconvergence", reconverges),
+            (
+                "shaderQuadControl",
+                has_quad_control && quad_control.shader_quad_control == vk::TRUE,
+            ),
+            ("meshShader", has_mesh && mesh.mesh_shader == vk::TRUE),
             (
                 "vertexPipelineStoresAndAtomics",
                 core.vertex_pipeline_stores_and_atomics == vk::TRUE,
@@ -479,6 +544,14 @@ impl Context {
             subgroup_operations: properties11.subgroup_supported_operations.as_raw(),
             required_subgroup_stages: properties13.required_subgroup_size_stages.as_raw(),
             max_workgroup_subgroups: properties13.max_compute_workgroup_subgroups,
+            quad_operations_in_all_stages: properties11.subgroup_quad_operations_in_all_stages
+                == vk::TRUE,
+            mesh: has_mesh.then_some(MeshLimits {
+                max_workgroup_invocations: mesh_properties.max_mesh_work_group_invocations,
+                max_output_vertices: mesh_properties.max_mesh_output_vertices,
+                max_output_primitives: mesh_properties.max_mesh_output_primitives,
+                max_shared_memory: mesh_properties.max_mesh_shared_memory_size,
+            }),
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_compute_shared_memory: limits.max_compute_shared_memory_size,
             min_storage_buffer_alignment: limits.min_storage_buffer_offset_alignment,
@@ -538,6 +611,8 @@ mod tests {
                 subgroup_operations: 0,
                 required_subgroup_stages: 0,
                 max_workgroup_subgroups: 0,
+                quad_operations_in_all_stages: false,
+                mesh: None,
                 max_storage_buffer_range: 0,
                 max_compute_shared_memory: 0,
                 min_storage_buffer_alignment: 0,

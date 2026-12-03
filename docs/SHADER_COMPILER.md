@@ -49,7 +49,7 @@ Compiling an older immutable snapshot is intentional and remains possible.
 
 `memory::compile` accepts at most 16,384 code-object dwords (64 KiB) and 1,024
 control-flow instructions. Extended computed-target programs are checked before
-each CFG build. It requires wave32 or wave64, strict MODE-write handling, all
+each CFG build. It requires wave32 or wave64, a known count of no wave-shared VGPRs (`shared_vgpr_blocks` is `Some(0)`), strict MODE-write handling, all
 modeled float rules, and no fast transcendental/native-FTZ/host-float shortcuts.
 Unsupported named instructions still fail during translation. SSA is verified
 before and after optimization. The returned `program` is the initially decoded
@@ -162,7 +162,10 @@ split.
 
 **Waves.** Each invocation runs one guest lane, so the host subgroup must be the
 guest wave. The pipeline requires a subgroup size equal to the wave size
-(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
+(`subgroupSizeControl`). That is the `Native` wave lowering. The module's
+`Interface::wave_lowering` records it, and `nw_shader::wave::select` decides per
+device which lowering a program needs (see [WAVE_LOWERING.md](WAVE_LOWERING.md)). A
+module runs only where its lowering is the one selected. The module's prologue compares the subgroup size, lane
 and subgroup numbers with the local invocation index. Host waves that don't match
 the guest layout set a status bit, as does a lane read from a lane the host didn't
 launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
@@ -537,10 +540,12 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
-NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
-on a device needs one whose subgroup size range includes 64. `neonwake
-vulkan-info` reports each device's `required_size_stage_bits`.
+reconvergence or `computeFullSubgroups`, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+The same happens where selection picks a lowering other than the module's.
+NVIDIA devices only have 32-lane subgroups, so selection picks `Paired` for wave64,
+which is not implemented yet, and they skip every wave64 case. Wave64 on a device
+needs one whose subgroup size range includes 64. `neonwake vulkan-info` reports each
+device's `required_size_stage_bits` and its wave-lowering row (`waves`).
 The float tests also skip a program on a device without the float controls it
 needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
 a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
