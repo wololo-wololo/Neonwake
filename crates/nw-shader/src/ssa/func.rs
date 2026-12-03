@@ -123,6 +123,25 @@ pub struct Function {
     /// holds: a back-end may compute the operations used by nothing but
     /// that arm under a branch (the result is the same either way).
     pub lazy_selects: crate::hash::HashSet<Value>,
+    /// Compute: translated with
+    /// [`InitialExec::Present`](crate::translate::InitialExec::Present), so
+    /// it runs correctly when a wave has absent lanes. Without it the
+    /// function assumes full waves (EXEC starts all ones), and the emitter
+    /// refuses a workgroup whose thread count is not a multiple of the wave
+    /// size.
+    pub partial_waves: bool,
+    /// Optimised for a wave whose only lane is lane 0
+    /// ([`crate::opt::lanes::single_lane`], vertex functions): its lane
+    /// operations were replaced by their lane-0 values, so it is valid only
+    /// in a one-lane wave. The interpreter and the emitter refuse it in any
+    /// other.
+    pub one_lane: bool,
+    /// Pixel: translated with
+    /// [`InitialExec::NotSystem(HelperInvocation)`](crate::translate::InitialExec::NotSystem),
+    /// so EXEC starts with the live pixels and helpers join only when the
+    /// guest enables them. The emitter refuses a pixel function without it:
+    /// its helpers would take part in ballots, lane reads and EXEC counts.
+    pub live_pixel_exec: bool,
     consts: HashMap<(Type, u64), Value>,
     undefs: HashMap<Type, Value>,
 }
@@ -138,6 +157,9 @@ impl Function {
             stage,
             code_address,
             lazy_selects: Default::default(),
+            partial_waves: false,
+            one_lane: false,
+            live_pixel_exec: false,
             consts: HashMap::default(),
             undefs: HashMap::default(),
         }

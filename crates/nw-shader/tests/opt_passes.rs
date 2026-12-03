@@ -224,3 +224,96 @@ fn lane_masks_project_to_predicates() {
         assert_eq!(o, s6 as u32 + 2 * s7 as u32, "lane {lane}");
     }
 }
+
+/// Wave64: the same projection word by word. Each 64-bit mask's low word is
+/// projected over the compares' low ballot words and its high word over
+/// their high ones, which CSE merges; a mask whose words are the constants 0
+/// and all ones becomes `lane >= 32`. No inverse ballot is left, and 64
+/// lanes (both words) match the expected values.
+#[test]
+fn wave64_lane_masks_project_word_by_word() {
+    let mut code = prologue();
+    code.push(vopc(0xC4, 256 + 2, 1)); // vcc = v2 > v1 (v_cmp_gt_u32)
+    code.extend(vop3(0xC1, 20, 256 + 2, inline_u32(20), 0)); // s[20:21] = v2 < 20
+    code.push(sop2(0x0F, 22, VCC_LO, 20)); // s[22:23] = vcc & s[20:21] (s_and_b64)
+    code.push(sop1(0x08, 24, 22)); // s[24:25] = ~s[22:23] (s_not_b64)
+    code.push(sop2(0x11, 24, 24, 20)); // s[24:25] |= s[20:21] (s_or_b64)
+    code.push(s_mov_b32(26, inline_u32(0)));
+    code.push(s_mov_b32(27, inline_neg(1))); // s[26:27] = lanes 32-63
+    code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
+    code.extend(vop3(0x101, 5, inline_u32(0), inline_u32(2), 24)); // v5 = s[24:25] ? 2 : 0
+    code.extend(vop3(0x101, 6, inline_u32(0), inline_u32(4), 26)); // v6 = s[26:27] ? 4 : 0
+    code.push(vop2(0x25, 3, 256 + 3, 5)); // v3 += v5
+    code.push(vop2(0x25, 3, 256 + 3, 6)); // v3 += v6
+    code.extend(store(3));
+    code.push(S_ENDPGM);
+    let t = IoTest::with_wave(&code, 64, 64, 64);
+    let f = t.run.compile(true).unwrap();
+    assert_eq!(count(&f, |o| o == Op::InverseBallot), 0, "{f}");
+    assert_eq!(count(&f, |o| o == Op::Ballot), 0, "{f}");
+    let input: Vec<u32> = (0..64).map(|i| i * 5).collect();
+    let out = t.run(&input).unwrap();
+    for (lane, (&x, &o)) in input.iter().zip(&out).enumerate() {
+        let (a, b) = (x > lane as u32 * 4, x < 20);
+        let s22 = a && b;
+        let s24 = !s22 || b;
+        let high = lane >= 32;
+        assert_eq!(
+            o,
+            s22 as u32 + 2 * s24 as u32 + 4 * high as u32,
+            "lane {lane}"
+        );
+    }
+}
+
+#[test]
+fn wave64_mask_words_project_from_their_own_word() {
+    let mut code = prologue();
+    code.push(vopc(0xC4, 256 + 2, 1)); // vcc = v2 > v1 (v_cmp_gt_u32)
+    code.extend(vop3(0xC1, 20, 256 + 2, inline_u32(20), 0)); // s[20:21] = v2 < 20
+    // Words of different arithmetic: s22 = vcc_lo & s20 (s_and_b32) and
+    // s23 = vcc_hi | s21 (s_or_b32), which fold leaves to projection.
+    code.push(sop2(0x0E, 22, VCC_LO, 20));
+    code.push(sop2(0x10, 23, VCC_HI, 21));
+    // Swapped words: lane l < 32 reads vcc's bit l + 32, and the reverse.
+    code.push(s_mov_b32(24, VCC_HI));
+    code.push(s_mov_b32(25, VCC_LO));
+    // s0 (the input address's low word, 0) == 0 picks vcc, word by word.
+    code.push(sopc(0x06, 0, inline_u32(0))); // s_cmp_eq_u32 s0, 0
+    code.push(sop2(0x0B, 26, VCC_LO, 20)); // s[26:27] = scc ? vcc : s[20:21] (s_cselect_b64)
+    code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
+    code.extend(vop3(0x101, 5, inline_u32(0), inline_u32(2), 24)); // v5 = s[24:25] ? 2 : 0
+    code.extend(vop3(0x101, 6, inline_u32(0), inline_u32(4), 26)); // v6 = s[26:27] ? 4 : 0
+    code.push(vop2(0x25, 3, 256 + 3, 5)); // v3 += v5
+    code.push(vop2(0x25, 3, 256 + 3, 6)); // v3 += v6
+    code.extend(store(3));
+    code.push(S_ENDPGM);
+    let t = IoTest::with_wave(&code, 64, 64, 64);
+    let f = t.run.compile(true).unwrap();
+    // The first and the selected masks project; the swapped one cannot, as
+    // its word 0 is a ballot's word 1.
+    assert_eq!(count(&f, |o| o == Op::InverseBallot), 1, "{f}");
+    let input: Vec<u32> = (0..64).map(|i| (i * 37 + 11) % 97 * 3).collect();
+    let a = |lane: usize| input[lane] > lane as u32 * 4;
+    let b = |lane: usize| input[lane] < 20;
+    let (mut differs, mut swapped_differs) = (false, false);
+    let out = t.run(&input).unwrap();
+    for (lane, &o) in out.iter().enumerate() {
+        let first = if lane < 32 {
+            a(lane) && b(lane)
+        } else {
+            a(lane) || b(lane)
+        };
+        let swapped = a(lane ^ 32);
+        differs |= first != (a(lane) && b(lane));
+        swapped_differs |= swapped != a(lane);
+        let selected = a(lane);
+        assert_eq!(
+            o,
+            first as u32 + 2 * swapped as u32 + 4 * selected as u32,
+            "lane {lane}"
+        );
+    }
+    // The input tells the words apart.
+    assert!(differs && swapped_differs);
+}

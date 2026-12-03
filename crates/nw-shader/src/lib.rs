@@ -29,6 +29,7 @@ pub mod ssa;
 mod stack;
 pub mod testing;
 pub mod translate;
+pub mod wave;
 
 pub use program::{
     CodeSlice, CodeSource, DecodeError, FUSED_CONTINUATION_ALIGNMENT, FusedLayout,

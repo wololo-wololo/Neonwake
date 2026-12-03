@@ -226,6 +226,16 @@ fn simplify(f: &Function, v: Value) -> Option<Simplified> {
             if inner.op == Op::Bitcast && f.ty(inner.args[0]) == ty {
                 return Some(Simplified::Value(inner.args[0]));
             }
+            // bitcast(construct(lo, hi): u32x2) to a 64-bit scalar of two
+            // constants (a 64-bit mask or shift operand built from words).
+            if inner.op == Op::Construct
+                && f.ty(a(0)) == Type::U32X2
+                && !ty.is_vector()
+                && ty.bits() == 64
+                && let (Some(lo), Some(hi)) = (f.as_const(inner.args[0]), f.as_const(inner.args[1]))
+            {
+                return Some(Simplified::Const(lo | hi << 32));
+            }
             None
         }
         Op::UConvert | Op::SConvert => {
@@ -265,6 +275,15 @@ fn simplify(f: &Function, v: Value) -> Option<Simplified> {
             // extract(bitcast(construct(lo, hi): u32x2 -> u64 -> u32x2))
             if inner.op == Op::Bitcast {
                 let src = inner.args[0];
+                // A word of a 64-bit constant.
+                if ty == Type::U32
+                    && f.ty(a(0)) == Type::U32X2
+                    && f.ty(src).bits() == 64
+                    && !f.ty(src).is_vector()
+                    && let Some(k) = f.as_const(src)
+                {
+                    return Some(Simplified::Const(k >> (32 * u32::from(i)) & 0xFFFF_FFFF));
+                }
                 if f.ty(src) == ty_vector_of(ty, f.ty(a(0))) {
                     let s = f.value(src);
                     if s.op == Op::Construct {
