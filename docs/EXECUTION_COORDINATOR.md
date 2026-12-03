@@ -1,5 +1,10 @@
 # CPU execution coordinator and #64 memory-port contract (#63)
 
+3 December 2026 continuation: [CPU_PROVIDER.md](CPU_PROVIDER.md) documents the
+real checked canonical port, restricted refreeze, uncached TLS and optional
+actual GPU phase. The original model evidence below remains model evidence;
+native pointers and general canonical guest-stack execution are still absent.
+
 Decision record and first implementation, 2 December 2026. This is the
 execution side of the [#63/#64 ownership proposal](https://github.com/wololo-wololo/Neonwake/issues/64#issuecomment-7359612985).
 It extends the [fixture execution boundary](EXECUTION_BOUNDARY.md) and the

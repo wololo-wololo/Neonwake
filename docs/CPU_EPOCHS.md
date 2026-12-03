@@ -5,6 +5,10 @@ It supplies checked ownership across every alias window of a backing. It does
 not expose native pointers, implement general CPU translation, prove native
 quiescence, or connect GPU completion. #64 remains open for those integrations.
 
+The [canonical coordinator provider](CPU_PROVIDER.md) now connects this primitive
+to checked CPU/service phases, restricted refreeze and actual GPU publication.
+Those integrations still do not supply native pointers or a general guest stack.
+
 ## Interface and ownership
 
 Create an `Arc<MappingSnapshot>` from the same `Memory`, then call
@@ -83,13 +87,12 @@ logs are ignored. No private input or target-title execution is involved.
 
 ## Integration boundary
 
-The coordinator adapter belongs in `nw-exec`; it should consume these primitives
-without reversing the dependency into `nw-memory`. Its checked provider must
-remain distinct from native evidence. Before broadening execution: provide a
-canonical guest stack for the chosen address mode, repair TLS caching for all
-admitted writers, retain live-code source exclusion, implement refreeze and tie
-CPU readmission to actual GPU publication and session health. Joao's unmerged
-coordinator/TLS branches require their own review and deliberate integration.
+The coordinator adapter now lives in `nw-exec`, without reversing the dependency
+into `nw-memory`. Checked evidence remains distinct from native evidence. The
+provider continuation preserves accepted coordinator/TLS/callback work, removes
+stale TLS caching, restricts refreeze to an empty roster and gates GPU handoff on
+actual publication and fresh session health. A general canonical guest stack,
+native lifetime/protection proofs and broader execution remain separate gates.
 
 #65 also needs a private linked-process builder with a total process memory budget
 that includes stacks/TLS/runtime demand; the current sparse materializer's budget

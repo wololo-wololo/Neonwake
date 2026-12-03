@@ -1,5 +1,10 @@
 # Static TLS plan, thread pool, entry context and guest threads (#66, slices 1-3 and 6)
 
+3 December 2026: guest-thread TLS loads now read canonical memory on every load,
+including between imports/polls. Another participant can write a TLS alias in
+the same epoch. Earlier per-epoch cache descriptions and cached-load timings
+below describe historical behavior; see [CPU_PROVIDER.md](CPU_PROVIDER.md).
+
 Implementation contract, 2 December 2026. This covers slices 1-3 and 6 of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure static TLS
 layout planner, a bounded pool of per-thread TLS blocks and guest stacks on
