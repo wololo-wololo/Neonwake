@@ -167,6 +167,8 @@ fn native_phase_masks_readonly_aliases_and_guards_fault_in_children() {
 fn partial_failures_clean_owned_pieces_and_preserve_secondary_errors() {
     for point in [
         "native_reserve",
+        // Linux reserves exact page extents; only Windows envelopes split here.
+        #[cfg(windows)]
         "native_split",
         "native_map",
         "native_initial_mask",
