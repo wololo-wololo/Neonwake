@@ -952,6 +952,23 @@ fn a_short_output_writes_and_rechecks_only_its_prefix() {
     assert_eq!(&peek(&later, A, 16)[..], b"0123456789\0\0\0\0\0\0");
 }
 
+/// A zero-length output at a non-null unmapped address touches no memory, at
+/// decode time and at write time.
+#[test]
+fn a_zero_length_output_at_a_hole_is_written_without_touching_memory() {
+    let space = space();
+    let outcome = serve(
+        model(&space),
+        request([HOLE, 0, 0, 0, 0, 0]),
+        |access, call| {
+            let args = decode(access, &sig(SHORT), call)?.unwrap();
+            assert_eq!(args.output_len(0), Some(0));
+            write_digits(access, &args, b"")
+        },
+    );
+    assert_eq!(outcome, ok(ret(0)));
+}
+
 #[test]
 fn a_null_output_given_bytes_is_a_host_failure() {
     const MAYBE: &[Arg] = &[Arg::Out {
