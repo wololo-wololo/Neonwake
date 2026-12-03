@@ -143,7 +143,7 @@ fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
                     assert_eq!(s, 0);
                 }
             }
-            let lanes = g.launch_vgprs(k as u32);
+            let lanes = g.launch_vgprs(k as u32, 0);
             let slot = |x: u32| x as u8;
             if passthrough {
                 let e = lanes[0];
@@ -172,82 +172,89 @@ fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
         }
         assert!(used.iter().all(|&u| u), "every slot is used");
         for t in 0..g.waves() * 64 {
-            let lanes = g.launch_vgprs(t);
+            let lanes = g.launch_vgprs(t, 0);
             if t >= p {
                 assert_eq!(lanes[..5], [0; 5]);
             }
             match g.vertices.get(t as usize) {
-                Some(&id) => assert_eq!([lanes[5], lanes[8]], [id, g.instance]),
+                Some(&id) => assert_eq!([lanes[5], lanes[8]], [id, 0]),
                 None => assert_eq!([lanes[5], lanes[8]], [0, 0]),
             }
             assert_eq!([lanes[6], lanes[7]], [0, 0]);
+            // Only the ES instance id depends on the instance.
+            let mut other = g.launch_vgprs(t, 0xDEAD_BEEF);
+            if t < v && stage.es_vgpr_components >= 3 {
+                assert_eq!(other[8], 0xDEAD_BEEF);
+                other[8] = 0;
+            }
+            assert_eq!(other, lanes);
         }
     }
 }
 
-/// (instance, primitive id, guest vertex ids) of every primitive.
-fn flatten(stage: &NggStage, groups: &[Subgroup]) -> Vec<(u32, u32, Vec<u32>)> {
+/// (primitive id, guest vertex ids) of every primitive of an instance.
+fn flatten(stage: &NggStage, groups: &[Subgroup]) -> Vec<(u32, Vec<u32>)> {
     let n = corners(stage);
     groups
         .iter()
         .flat_map(|g| {
-            g.primitives.iter().enumerate().map(move |(k, p)| {
-                let ids = p[..n].iter().map(|&s| g.vertices[usize::from(s)]).collect();
-                (g.instance, g.first_primitive_id + k as u32, ids)
+            g.primitives().iter().enumerate().map(move |(k, p)| {
+                let ids = p[..n]
+                    .iter()
+                    .map(|&s| g.vertices()[usize::from(s)])
+                    .collect();
+                (g.first_primitive_id() + k as u32, ids)
             })
         })
         .collect()
 }
 
-/// Vulkan's primitive formulas ("Primitive Topologies"), applied to each
-/// run between restarts. Independent of the streaming assembler.
+/// Vulkan's provoking-first primitive formulas ("Primitive Topologies"),
+/// applied to each run between restarts. Each tuple comes with the
+/// position in it of the vertex that provokes in last mode (v_{i+2} of a
+/// triangle, the second vertex of a line). In last mode the tuple is
+/// rotated cyclically to put that vertex last, which keeps the winding.
+/// Independent of the streaming assembler.
 fn reference(
     input: InputPrimitive,
     last: bool,
     indices: &[u32],
     restart: Option<u32>,
-    instances: u32,
-) -> Vec<(u32, u32, Vec<u32>)> {
-    let mut out = Vec::new();
-    for instance in 0..instances {
-        let mut prims: Vec<Vec<u32>> = Vec::new();
-        for r in indices.split(|&i| Some(i) == restart) {
-            let tris = r.len().saturating_sub(2);
-            match input {
-                InputPrimitive::PointList => prims.extend(r.iter().map(|&v| vec![v])),
-                InputPrimitive::LineList => {
-                    prims.extend(r.as_chunks::<2>().0.iter().map(|c| c.to_vec()))
-                }
-                InputPrimitive::LineStrip => prims.extend(r.windows(2).map(<[u32]>::to_vec)),
-                InputPrimitive::TriList => {
-                    prims.extend(r.as_chunks::<3>().0.iter().map(|c| c.to_vec()))
-                }
-                InputPrimitive::TriStrip => prims.extend((0..tris).map(|i| {
-                    let o = i % 2;
-                    if last {
-                        vec![r[i + o], r[i + 1 - o], r[i + 2]]
-                    } else {
-                        vec![r[i], r[i + 1 + o], r[i + 2 - o]]
-                    }
-                })),
-                InputPrimitive::TriFan => prims.extend((0..tris).map(|i| {
-                    if last {
-                        vec![r[0], r[i + 1], r[i + 2]]
-                    } else {
-                        vec![r[i + 1], r[i + 2], r[0]]
-                    }
-                })),
-                _ => unreachable!(),
+) -> Vec<(u32, Vec<u32>)> {
+    let mut prims: Vec<(Vec<u32>, usize)> = Vec::new();
+    for r in indices.split(|&i| Some(i) == restart) {
+        let tris = r.len().saturating_sub(2);
+        match input {
+            InputPrimitive::PointList => prims.extend(r.iter().map(|&v| (vec![v], 0))),
+            InputPrimitive::LineList => {
+                prims.extend(r.as_chunks::<2>().0.iter().map(|c| (c.to_vec(), 1)))
             }
+            InputPrimitive::LineStrip => prims.extend(r.windows(2).map(|w| (w.to_vec(), 1))),
+            InputPrimitive::TriList => {
+                prims.extend(r.as_chunks::<3>().0.iter().map(|c| (c.to_vec(), 2)))
+            }
+            InputPrimitive::TriStrip => prims.extend((0..tris).map(|i| {
+                let o = i % 2;
+                // r[i + 2] is at position 2 when i is even, 1 when odd.
+                (vec![r[i], r[i + 1 + o], r[i + 2 - o]], 2 - o)
+            })),
+            InputPrimitive::TriFan => {
+                prims.extend((0..tris).map(|i| (vec![r[i + 1], r[i + 2], r[0]], 1)))
+            }
+            _ => unreachable!(),
         }
-        out.extend(
-            prims
-                .into_iter()
-                .enumerate()
-                .map(|(id, p)| (instance, id as u32, p)),
-        );
     }
-    out
+    prims
+        .into_iter()
+        .enumerate()
+        .map(|(id, (mut p, at))| {
+            if last {
+                let n = p.len();
+                p.rotate_left((at + 1) % n);
+            }
+            (id as u32, p)
+        })
+        .collect()
 }
 
 #[test]
@@ -261,8 +268,11 @@ fn triangle_list_reuses_shared_vertices() {
     assert_eq!(g[0].gs_tg_info(), 4 << 12 | 2 << 22);
     assert_eq!(g[0].merged_wave_info(0), 4 | 2 << 8 | 1 << 28);
     // Thread 1: v0 = 2 | 1 << 16, v1 = 3, v2 = id 1; ES v5 = 11, v8 = 0.
-    assert_eq!(g[0].launch_vgprs(1), [2 | 1 << 16, 3, 1, 0, 0, 11, 0, 0, 0]);
-    assert_eq!(g[0].launch_vgprs(3), [0, 0, 0, 0, 0, 13, 0, 0, 0]);
+    assert_eq!(
+        g[0].launch_vgprs(1, 0),
+        [2 | 1 << 16, 3, 1, 0, 0, 11, 0, 0, 0]
+    );
+    assert_eq!(g[0].launch_vgprs(3, 0), [0, 0, 0, 0, 0, 13, 0, 0, 0]);
 }
 
 #[test]
@@ -279,25 +289,18 @@ fn strips_fans_and_lists_follow_vulkan_order() {
     let g = indexed16(&s, &[0, 1, 2, 3, 4], None);
     assert_eq!(
         flatten(&s, &g),
-        [
-            (0, 0, vec![0, 1, 2]),
-            (0, 1, vec![1, 3, 2]),
-            (0, 2, vec![2, 3, 4])
-        ]
+        [(0, vec![0, 1, 2]), (1, vec![1, 3, 2]), (2, vec![2, 3, 4])]
     );
     let s = stage(InputPrimitive::TriFan, 256, 256);
     let g = indexed16(&s, &[0, 1, 2, 3], None);
-    assert_eq!(
-        flatten(&s, &g),
-        [(0, 0, vec![1, 2, 0]), (0, 1, vec![2, 3, 0])]
-    );
+    assert_eq!(flatten(&s, &g), [(0, vec![1, 2, 0]), (1, vec![2, 3, 0])]);
     let s = stage(InputPrimitive::LineStrip, 256, 256);
     let g = indexed16(&s, &[7, 8, 9], None);
-    assert_eq!(flatten(&s, &g), [(0, 0, vec![7, 8]), (0, 1, vec![8, 9])]);
+    assert_eq!(flatten(&s, &g), [(0, vec![7, 8]), (1, vec![8, 9])]);
     assert_eq!(g[0].primitives, [[0, 1, 0], [1, 2, 0]]);
     let s = stage(InputPrimitive::LineList, 256, 256);
     let g = indexed16(&s, &[7, 8, 9], None);
-    assert_eq!(flatten(&s, &g), [(0, 0, vec![7, 8])]);
+    assert_eq!(flatten(&s, &g), [(0, vec![7, 8])]);
     let s = stage(InputPrimitive::PointList, 256, 256);
     let g = indexed16(&s, &[4, 4, 9], None);
     assert_eq!(g[0].vertices, [4, 9]);
@@ -309,16 +312,10 @@ fn provoking_last_puts_the_provoking_vertex_last() {
     let mut s = stage(InputPrimitive::TriStrip, 256, 256);
     s.provoking = ProvokingVertex::Last;
     let g = indexed16(&s, &[0, 1, 2, 3], None);
-    assert_eq!(
-        flatten(&s, &g),
-        [(0, 0, vec![0, 1, 2]), (0, 1, vec![2, 1, 3])]
-    );
+    assert_eq!(flatten(&s, &g), [(0, vec![0, 1, 2]), (1, vec![2, 1, 3])]);
     s.input = InputPrimitive::TriFan;
     let g = indexed16(&s, &[0, 1, 2, 3], None);
-    assert_eq!(
-        flatten(&s, &g),
-        [(0, 0, vec![0, 1, 2]), (0, 1, vec![0, 2, 3])]
-    );
+    assert_eq!(flatten(&s, &g), [(0, vec![0, 1, 2]), (1, vec![0, 2, 3])]);
 }
 
 #[test]
@@ -357,10 +354,7 @@ fn unique_provoking_gives_each_provoking_vertex_its_own_slot() {
         provoking_slots.dedup();
         assert_eq!(provoking_slots.len(), 3, "no two primitives share one");
         assert!(provoking_slots.iter().all(|s| !others.contains(s)));
-        assert_eq!(
-            flatten(&s, &g),
-            reference(s.input, at == 2, &indices, None, 1)
-        );
+        assert_eq!(flatten(&s, &g), reference(s.input, at == 2, &indices, None));
     }
 }
 
@@ -370,19 +364,15 @@ fn restart_ends_the_run_and_keeps_counting_ids() {
     let g = indexed16(&s, &[0, 1, 2, 3, R16, 4, 5, 6, R16, 7, 8], Some(R16));
     assert_eq!(
         flatten(&s, &g),
-        [
-            (0, 0, vec![0, 1, 2]),
-            (0, 1, vec![1, 3, 2]),
-            (0, 2, vec![4, 5, 6])
-        ]
+        [(0, vec![0, 1, 2]), (1, vec![1, 3, 2]), (2, vec![4, 5, 6])]
     );
     // A list drops the incomplete primitive before a restart.
     let s = stage(InputPrimitive::TriList, 256, 256);
     let g = indexed16(&s, &[0, 1, R16, 2, 3, 4], Some(R16));
-    assert_eq!(flatten(&s, &g), [(0, 0, vec![2, 3, 4])]);
+    assert_eq!(flatten(&s, &g), [(0, vec![2, 3, 4])]);
     // Without restart enabled the value is an ordinary index.
     let g = indexed16(&s, &[0, 1, R16], None);
-    assert_eq!(flatten(&s, &g), [(0, 0, vec![0, 1, R16])]);
+    assert_eq!(flatten(&s, &g), [(0, vec![0, 1, R16])]);
 }
 
 #[test]
@@ -542,24 +532,41 @@ fn more_primitives_than_vertices_launch_zero_vertex_waves() {
 }
 
 #[test]
-fn instances_restart_ids_and_never_share_a_subgroup() {
-    let s = stage(InputPrimitive::TriList, 256, 256);
+fn instances_are_a_dispatch_dimension() {
+    // A quad drawn u32::MAX times forms one subgroup, once: the cost does
+    // not depend on the instance count.
+    let s = stage(InputPrimitive::TriStrip, 256, 256);
+    let bytes = u16_bytes(&[0, 1, 2, 3]);
     let draw = DrawInput {
-        source: IndexSource::Auto,
-        count: 6,
-        instances: 3,
+        source: IndexSource::Indexed {
+            bytes: &bytes,
+            index: IndexType::U16,
+            restart: None,
+        },
+        count: 4,
+        instances: u32::MAX,
     };
-    let g = form(&s, draw, OPTIONS);
-    assert_eq!(g.len(), 3);
-    for (i, g) in g.iter().enumerate() {
-        assert_eq!((g.instance, g.first_primitive_id), (i as u32, 0));
-        assert_eq!(g.vertices, [0, 1, 2, 3, 4, 5]);
-        assert_eq!(g.launch_vgprs(5)[5..], [5, 0, 0, i as u32]);
-    }
+    let formed = run(&s, draw, OPTIONS).unwrap();
+    assert_eq!(formed.instances(), u32::MAX);
+    let g: Vec<_> = formed.collect();
+    check(&s, OPTIONS, &g);
+    assert_eq!(g.len(), 1);
     assert_eq!(
         flatten(&s, &g),
-        reference(s.input, false, &[0, 1, 2, 3, 4, 5], None, 3)
+        reference(s.input, false, &[0, 1, 2, 3], None)
     );
+    // Per instance: only v8 changes; primitive ids start at 0 in each.
+    for instance in [0, 1, 7, u32::MAX - 1] {
+        assert_eq!(
+            g[0].launch_vgprs(1, instance),
+            [1 | 3 << 16, 2, 1, 0, 0, 1, 0, 0, instance]
+        );
+        assert_eq!(
+            g[0].launch_vgprs(3, instance),
+            [0, 0, 0, 0, 0, 3, 0, 0, instance]
+        );
+        assert_eq!(g[0].launch_vgprs(4, instance), [0; 9]);
+    }
 }
 
 #[test]
@@ -598,17 +605,25 @@ fn es_and_gs_component_counts_zero_the_unloaded_vgprs() {
         instances: 2,
     };
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
-    assert_eq!(g[1].launch_vgprs(0), [1 << 16, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 0, 0, 0, 0, 0, 0, 0, 0]);
     s.gs_vgpr_components = 1;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
-    assert_eq!(g[1].launch_vgprs(0), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 0]);
+    // The instance id is loaded from ES_VGPR_COMP_CNT = 3.
+    s.es_vgpr_components = 3;
+    let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
+    assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 1]);
+    s.es_vgpr_components = 2;
     // The primitive id is loaded from GS_VGPR_COMP_CNT = 2.
     let draw = DrawInput { count: 6, ..draw };
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
-    assert_eq!(g[0].launch_vgprs(1)[2], 0);
+    assert_eq!(g[0].launch_vgprs(1, 0)[2], 0);
     s.gs_vgpr_components = 2;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
-    assert_eq!(g[0].launch_vgprs(1), [3 | 4 << 16, 5, 1, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        g[0].launch_vgprs(1, 0),
+        [3 | 4 << 16, 5, 1, 0, 0, 1, 0, 0, 0]
+    );
 }
 
 #[test]
@@ -617,7 +632,7 @@ fn passthrough_v0_is_the_export_value() {
     s.passthrough = Passthrough::NoMessage;
     let indices: Vec<u32> = (0..9).rev().collect();
     let g = indexed16(&s, &indices, None);
-    assert_eq!(g[0].launch_vgprs(2)[..3], [6 | 7 << 10 | 8 << 20, 0, 2]);
+    assert_eq!(g[0].launch_vgprs(2, 0)[..3], [6 | 7 << 10 | 8 << 20, 0, 2]);
     assert_eq!(g[0].export_primitive(2), Some(6 | 7 << 10 | 8 << 20));
     assert_eq!(g[0].export_primitive(3), None);
 }
@@ -656,10 +671,7 @@ fn index_sizes_are_little_endian() {
         count: 6,
         instances: 1,
     };
-    assert_eq!(
-        flatten(&s, &form(&s, draw, OPTIONS)),
-        [(0, 0, vec![2, 3, 4])]
-    );
+    assert_eq!(flatten(&s, &form(&s, draw, OPTIONS)), [(0, vec![2, 3, 4])]);
 }
 
 #[test]
@@ -819,7 +831,8 @@ fn random_draws_match_the_reference() {
                 }
             })
             .collect();
-        let instances = 1 + rng.below(3);
+        // The instance count only gates formation: 0 forms nothing.
+        let instances = [0, 1, u32::MAX][rng.below(3) as usize];
         let bytes = u16_bytes(&indices);
         let draw = DrawInput {
             source: IndexSource::Indexed {
@@ -831,16 +844,17 @@ fn random_draws_match_the_reference() {
             instances,
         };
         let g = form(&s, draw, options);
-        assert_eq!(
-            flatten(&s, &g),
-            reference(input, last, &indices, restart, instances),
-            "case {case}"
-        );
+        let expected = if instances == 0 {
+            Vec::new()
+        } else {
+            reference(input, last, &indices, restart)
+        };
+        assert_eq!(flatten(&s, &g), expected, "case {case}");
         check_greedy(&s, options, &g, last, case);
     }
 }
 
-/// A subgroup ends only at its instance's end or because the next
+/// A subgroup ends only at the end of the draw or because the next
 /// primitive did not fit; reusable slots never repeat a vertex.
 fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, case: usize) {
     let l = &s.limits;
@@ -882,7 +896,7 @@ fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, 
     }
     for pair in g.windows(2) {
         let (prev, next) = (&pair[0], &pair[1]);
-        if prev.instance != next.instance || prev.primitives.len() == p_lim {
+        if prev.primitives.len() == p_lim {
             continue;
         }
         let ids = reusable(prev);

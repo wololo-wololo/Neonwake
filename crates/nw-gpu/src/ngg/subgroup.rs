@@ -7,12 +7,18 @@
 //! `gs_tg_info` (s2) and `merged_wave_info` (s3) SGPRs and the v0-v8 launch
 //! VGPRs, laid out as `docs/NGG_CONTRACT.md` §1, §2 and §9.2 record.
 //!
-//! Cost: O(n) expected time over a draw of n indices per instance, O(1)
-//! memory besides the subgroup being built (at most 256 vertices and
+//! Subgroups are formed for one instance. Every instance reads the same
+//! indices, starts with an empty reuse table and restarts its primitive
+//! ids, so every instance has the same subgroups. The instance is therefore
+//! a dispatch dimension: each subgroup is launched once per instance, and
+//! [`Subgroup::launch_vgprs`] takes the instance id.
+//!
+//! Cost: O(n) expected time for n indices, whatever the instance count;
+//! O(1) memory besides the subgroup being built (at most 256 vertices and
 //! primitives). Vertex reuse uses a 512-entry linear-probe table cleared in
 //! O(1) per subgroup by a generation stamp. A lookup is O(1) expected and
-//! O(256) at worst (adversarial collisions), because at most 256 entries are
-//! live, so the worst case is still O(n) with a constant factor of 256.
+//! at most 256 probes (adversarial collisions), because at most 256 entries
+//! are live, so the worst case is still O(n) with a constant factor of 256.
 
 use super::{
     InputPrimitive, NggStage, OutputPrimitive, Passthrough, ProvokingVertex, SubgroupLimits,
@@ -31,10 +37,15 @@ pub enum IndexSource<'a> {
     /// No index buffer: the vertex id of the n-th vertex is n.
     Auto,
     /// `bytes` starts at the draw's first index and holds at least `count`
-    /// little-endian indices of `index` size. `restart` is the primitive
-    /// restart value compared with each raw index, or `None` when restart
-    /// is off. Nothing decodes `VGT_MULTI_PRIM_IB_RESET_EN`/`_INDX` yet, so
-    /// the caller passes it.
+    /// little-endian indices of `index` size.
+    ///
+    /// `restart` is the primitive restart value, or `None` when restart is
+    /// off. It is compared with each raw index, zero-extended to 32 bits, so
+    /// for 8- and 16-bit indices the caller passes the value already masked
+    /// to the index width (`VGT_MULTI_PRIM_IB_RESET_INDX & 0xFF` or
+    /// `& 0xFFFF`); a wider value never matches. Nothing decodes
+    /// `VGT_MULTI_PRIM_IB_RESET_EN`/`_INDX` yet, so this is the caller's
+    /// responsibility.
     Indexed {
         bytes: &'a [u8],
         index: IndexType,
@@ -42,12 +53,14 @@ pub enum IndexSource<'a> {
     },
 }
 
-/// One draw, per instance.
+/// One draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawInput<'a> {
     pub source: IndexSource<'a>,
     /// Vertices (indices) per instance.
     pub count: u32,
+    /// Instances to dispatch each subgroup for. 0 forms nothing; what the
+    /// guest hardware does with `NUM_INSTANCES = 0` is unverified.
     pub instances: u32,
 }
 
@@ -141,23 +154,34 @@ struct Launch {
     es_components: u8,
 }
 
-/// One subgroup: ES vertex slots, primitives as slot triples, and the
-/// launch inputs derived from them.
+/// One subgroup of an instance: ES vertex slots, primitives as slot
+/// triples, and the launch inputs derived from them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subgroup {
-    pub instance: u32,
-    /// The draw-relative primitive id of `primitives[0]`; the others follow
-    /// consecutively. Ids restart at 0 for each instance.
-    pub first_primitive_id: u32,
-    /// The guest vertex id (index value) of each ES slot, in slot order.
-    pub vertices: Vec<u32>,
-    /// Each primitive's vertex slots in assembly order; entries past the
-    /// primitive's vertex count are 0.
-    pub primitives: Vec<[u8; 3]>,
+    first_primitive_id: u32,
+    vertices: Vec<u32>,
+    primitives: Vec<[u8; 3]>,
     launch: Launch,
 }
 
 impl Subgroup {
+    /// The instance-relative primitive id of the first primitive; the
+    /// others follow consecutively.
+    pub fn first_primitive_id(&self) -> u32 {
+        self.first_primitive_id
+    }
+
+    /// The guest vertex id (index value) of each ES slot, in slot order.
+    pub fn vertices(&self) -> &[u32] {
+        &self.vertices
+    }
+
+    /// Each primitive's vertex slots in assembly order; entries past the
+    /// primitive's vertex count are 0.
+    pub fn primitives(&self) -> &[[u8; 3]] {
+        &self.primitives
+    }
+
     /// Threads launched: max(V, P), contract §6 (no geometry shader, so
     /// the outputs equal the inputs).
     pub fn threads(&self) -> u32 {
@@ -174,9 +198,11 @@ impl Subgroup {
         (self.vertices.len() as u32) << 12 | (self.primitives.len() as u32) << 22
     }
 
-    /// s3 of `wave`: its vertex and primitive counts, its index and the
-    /// wave count (contract §9.2). Waves past the last count 0 and 0.
+    /// s3 of wave `wave`, which must be below [`Self::waves`]: its vertex
+    /// and primitive counts, its index and the wave count (contract §9.2).
+    /// A later wave of a subgroup with P > V + 63 counts 0 vertices.
     pub fn merged_wave_info(&self, wave: u32) -> u32 {
+        debug_assert!(wave < self.waves(), "wave {wave} of {}", self.waves());
         let in_wave = |total: usize| {
             (total as u32)
                 .saturating_sub(wave.saturating_mul(WAVE))
@@ -192,18 +218,18 @@ impl Subgroup {
     /// 0, 10 and 20; edge flags and the null bit 0. Unused corners are 0.
     /// The passthrough v0 value. `None` past the last primitive.
     pub fn export_primitive(&self, p: usize) -> Option<u32> {
-        let [a, b, c] = *self.primitives.get(p)?;
-        Some(u32::from(a) | u32::from(b) << 10 | u32::from(c) << 20)
+        self.primitives.get(p).map(|&slots| pack_export(slots))
     }
 
-    /// Launch VGPRs v0-v8 of subgroup thread `thread` (contract §2, §9.2).
-    /// GS part, thread < P: v0 = vtx0 | vtx1 << 16 (or the passthrough
-    /// export), v1 = vtx2 (0 in passthrough), v2 = primitive id, v3 = 0
-    /// (no GS instancing; edge flags 0), v4 = 0 (adjacency only). ES part,
-    /// thread < V: v5 = vertex id, v6-v7 = 0, v8 = instance id. Registers
-    /// above `GS_VGPR_COMP_CNT` / `ES_VGPR_COMP_CNT`, and every register of a
-    /// thread past the counts, are 0.
-    pub fn launch_vgprs(&self, thread: u32) -> [u32; 9] {
+    /// Launch VGPRs v0-v8 of subgroup thread `thread` in instance
+    /// `instance` (contract §2, §9.2). GS part, thread < P: v0 = vtx0 |
+    /// vtx1 << 16 (or the passthrough export), v1 = vtx2 (0 in passthrough),
+    /// v2 = primitive id, v3 = 0 (no GS instancing; edge flags 0), v4 = 0
+    /// (adjacency only). ES part, thread < V: v5 = vertex id, v6-v7 = 0,
+    /// v8 = `instance`. Registers above `GS_VGPR_COMP_CNT` /
+    /// `ES_VGPR_COMP_CNT`, and every register of a thread past the counts,
+    /// are 0.
+    pub fn launch_vgprs(&self, thread: u32, instance: u32) -> [u32; 9] {
         let mut v = [0; 9];
         let t = thread as usize;
         let Launch {
@@ -212,14 +238,15 @@ impl Subgroup {
             es_components,
             ..
         } = self.launch;
-        if let Some(&[a, b, c]) = self.primitives.get(t) {
-            v[0] = if passthrough {
-                self.export_primitive(t).unwrap_or(0)
+        if let Some(&slots) = self.primitives.get(t) {
+            let [a, b, c] = slots;
+            if passthrough {
+                v[0] = pack_export(slots);
             } else {
-                u32::from(a) | u32::from(b) << 16
-            };
-            if gs_components >= 1 && !passthrough {
-                v[1] = u32::from(c);
+                v[0] = u32::from(a) | u32::from(b) << 16;
+                if gs_components >= 1 {
+                    v[1] = u32::from(c);
+                }
             }
             if gs_components >= 2 {
                 v[2] = self.first_primitive_id.wrapping_add(thread);
@@ -228,11 +255,16 @@ impl Subgroup {
         if let Some(&vertex) = self.vertices.get(t) {
             v[5] = vertex;
             if es_components >= 3 {
-                v[8] = self.instance;
+                v[8] = instance;
             }
         }
         v
     }
+}
+
+/// Slots in `exp prim` form (contract §4).
+fn pack_export([a, b, c]: [u8; 3]) -> u32 {
+    u32::from(a) | u32::from(b) << 10 | u32::from(c) << 20
 }
 
 /// An assembled input primitive.
@@ -242,8 +274,10 @@ struct Primitive {
     id: u32,
 }
 
-/// Primitive assembly for one run between restarts (Vulkan's vertex order
-/// for the provoking mode, see the decision in `docs/GPU_COMMANDS.md`).
+/// Primitive assembly for one run between restarts. The order is Vulkan's
+/// provoking-first order; with the last vertex provoking, that triple
+/// rotated cyclically so the provoking vertex is last (see the decision in
+/// `docs/GPU_COMMANDS.md`).
 #[derive(Clone, Copy, Debug)]
 struct Assembler {
     topology: Topology,
@@ -331,7 +365,7 @@ impl ReuseTable {
     /// The live entry for `key`, or the free index where it would go.
     fn probe(&self, key: u32) -> Result<u8, usize> {
         let mut i = (key.wrapping_mul(0x9E37_79B9) >> (32 - 9)) as usize;
-        loop {
+        for _ in 0..TABLE {
             let (k, stamp, slot) = self.entries[i];
             if stamp != self.stamp {
                 return Err(i);
@@ -341,6 +375,9 @@ impl ReuseTable {
             }
             i = (i + 1) & (TABLE - 1);
         }
+        // At most 256 of the 512 entries are live: a subgroup holds at most
+        // 256 vertices, and the table is cleared for each subgroup.
+        unreachable!("reuse table full")
     }
 
     fn insert(&mut self, at: usize, key: u32, slot: u8) {
@@ -358,7 +395,9 @@ enum Indices<'a> {
     },
 }
 
-/// The subgroups of a draw, in draw order. Built by [`subgroups`].
+/// The subgroups of one instance of a draw, in draw order. Built by
+/// [`subgroups`]; each is dispatched for every instance in
+/// `0..`[`Self::instances`].
 pub struct Subgroups<'a> {
     indices: Indices<'a>,
     count: u32,
@@ -370,16 +409,15 @@ pub struct Subgroups<'a> {
     primitive_limit: usize,
     assembler: Assembler,
     table: ReuseTable,
-    instance: u32,
-    /// The next index to read in this instance.
+    /// The next index to read.
     position: u32,
     primitive_id: u32,
     /// A primitive that did not fit the previous subgroup.
     pending: Option<Primitive>,
 }
 
-/// Validates the former and draw, and returns the draw's subgroups. O(1):
-/// formation happens as the iterator is consumed.
+/// Validates the former and draw, and returns the subgroups of one
+/// instance. O(1): formation happens as the iterator is consumed.
 ///
 /// `max_threads` is T_max: the most threads (and so output vertices and
 /// primitives) a host mesh workgroup takes for this program (contract
@@ -387,7 +425,7 @@ pub struct Subgroups<'a> {
 /// `VERT_GRP_SIZE`, `MAX_VERTS_PER_SUBGROUP`, T_max) vertices and P ≤ min(
 /// `GS_PRIMS_PER_SUBGRP`, `PRIM_GRP_SIZE`, T_max) primitives, so its thread
 /// count max(V, P) ≤ T_max and ≤ 256. A primitive that does not fit starts
-/// the next subgroup; none is dropped. Subgroups never span instances.
+/// the next subgroup; none is dropped.
 pub fn subgroups<'a>(
     stage: &Former,
     draw: DrawInput<'a>,
@@ -455,7 +493,8 @@ pub fn subgroups<'a>(
     let last = stage.provoking == ProvokingVertex::Last;
     Ok(Subgroups {
         indices,
-        count: draw.count,
+        // No instance, nothing to form.
+        count: if draw.instances == 0 { 0 } else { draw.count },
         instances: draw.instances,
         launch: Launch {
             passthrough: stage.passthrough,
@@ -475,7 +514,6 @@ pub fn subgroups<'a>(
             len: 0,
         },
         table: ReuseTable::new(),
-        instance: 0,
         position: 0,
         primitive_id: 0,
         pending: None,
@@ -483,7 +521,13 @@ pub fn subgroups<'a>(
 }
 
 impl Subgroups<'_> {
-    /// The next primitive of this instance, or `None` at its end. O(1)
+    /// The draw's instance count: the instance ids each subgroup is
+    /// dispatched for are `0..instances()`.
+    pub fn instances(&self) -> u32 {
+        self.instances
+    }
+
+    /// The next primitive, or `None` at the end of the indices. O(1)
     /// amortised per index read.
     fn next_primitive(&mut self) -> Option<Primitive> {
         while self.position < self.count {
@@ -570,7 +614,6 @@ impl Iterator for Subgroups<'_> {
 
     fn next(&mut self) -> Option<Subgroup> {
         let mut subgroup = Subgroup {
-            instance: self.instance,
             first_primitive_id: 0,
             vertices: Vec::with_capacity(self.vertex_limit),
             primitives: Vec::with_capacity(self.primitive_limit),
@@ -578,32 +621,8 @@ impl Iterator for Subgroups<'_> {
         };
         self.table.clear();
         loop {
-            if self.instance >= self.instances {
-                return None;
-            }
-            let primitive = match self.pending.take() {
-                Some(primitive) => primitive,
-                None => match self.next_primitive() {
-                    Some(primitive) => primitive,
-                    None => {
-                        // The instance ended. Every instance reads the same
-                        // indices, so one without primitives means all are.
-                        let empty = self.primitive_id == 0;
-                        self.instance = if empty {
-                            self.instances
-                        } else {
-                            self.instance + 1
-                        };
-                        self.position = 0;
-                        self.primitive_id = 0;
-                        self.assembler.restart();
-                        if !subgroup.primitives.is_empty() {
-                            return Some(subgroup);
-                        }
-                        subgroup.instance = self.instance;
-                        continue;
-                    }
-                },
+            let Some(primitive) = self.pending.take().or_else(|| self.next_primitive()) else {
+                return (!subgroup.primitives.is_empty()).then_some(subgroup);
             };
             if subgroup.primitives.is_empty() {
                 subgroup.first_primitive_id = primitive.id;
@@ -611,6 +630,10 @@ impl Iterator for Subgroups<'_> {
             if !self.try_add(&mut subgroup, primitive) {
                 // `subgroups` checked that one primitive fits an empty
                 // subgroup, so this one is not empty.
+                debug_assert!(
+                    !subgroup.primitives.is_empty(),
+                    "primitive fits no subgroup"
+                );
                 self.pending = Some(primitive);
                 return Some(subgroup);
             }
