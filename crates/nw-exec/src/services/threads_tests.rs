@@ -1802,6 +1802,10 @@ mod local {
             Some(Box::new(fixture)),
         ));
         let main = d.main(|g| {
+            g.put(REC, 0x1234)?;
+            assert_eq!(g.call(Service::UserList, &[REC])?, err(Errno::ENXIO));
+            assert_eq!(g.word(REC)?, 0x1234, "a refused list writes nothing");
+            assert_eq!(g.call(Service::InputOpen, &[0x52])?, err(Errno::ENXIO));
             assert_eq!(g.call(Service::UserInitialize, &[])?, 0);
             assert_eq!(g.call(Service::UserInitial, &[REC])?, 0);
             assert_eq!(bytes(g, 4)?, 0x7000_0051u32.to_le_bytes());
@@ -1832,6 +1836,10 @@ mod local {
                     u64::from_le_bytes(r[16..24].try_into().unwrap()),
                 ))
             };
+            // Handles are full 64-bit values: high bits name no handle.
+            let high = 1 | 1 << 32;
+            assert_eq!(g.call(Service::InputRead, &[high, REC])?, err(Errno::EBADF));
+            assert_eq!(g.call(Service::InputClose, &[high])?, err(Errno::EBADF));
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
             assert_eq!(record(g)?, (0, 0, 1), "disconnected before the step");
             // A refused destination does not consume a sample.

@@ -95,19 +95,20 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
-    /// `() -> 0`; EALREADY when repeated (#136).
+    /// `() -> 0` (#136). Errors: [`Local::user_init`].
     UserInitialize,
-    /// `(user id out, 4 bytes) -> 0`; ENOENT with no configured user.
+    /// `(user id out, 4 bytes) -> 0`. Errors: [`Local::initial_user`].
     UserInitial,
-    /// `(user list out, USER_LIST_LEN bytes) -> user count`.
+    /// `(user list out, USER_LIST_LEN bytes) -> user count`. Errors:
+    /// [`Local::user_list`].
     UserList,
-    /// `() -> 0`; ENODEV without a host input source.
+    /// `() -> 0`. Errors: [`Local::input_init`].
     InputInitialize,
-    /// `(user id) -> device handle`.
+    /// `(user id) -> device handle`. Errors: [`Local::open`].
     InputOpen,
-    /// `(handle) -> 0`.
+    /// `(handle) -> 0`. Errors: [`Local::close`].
     InputClose,
-    /// `(handle, state out, STATE_LEN bytes) -> 0`.
+    /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
     InputRead,
 }
 
@@ -1084,13 +1085,20 @@ impl Dispatcher {
             Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
             Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
             Service::InputRead => {
-                let now = self
-                    .sync
-                    .clock
-                    .read(nw_kernel::clock::Domain::Monotonic)
-                    .map_err(|_| Error::Host)?;
+                let clock = &self.sync.clock;
+                let now = || {
+                    clock
+                        .read(nw_kernel::clock::Domain::Monotonic)
+                        .map_err(|_| Error::Host)
+                };
                 match self.local.read(int(&args, 0)? as u64, now)? {
-                    Ok(record) => deliver(access, &args, &record),
+                    // Decode checked the record in this same service
+                    // access; a recheck fault now would lose a consumed
+                    // sample, so it ends the session instead.
+                    Ok(record) => match deliver(access, &args, &record)? {
+                        Ok(rax) => Ok(Ok(rax)),
+                        Err(_) => Err(Error::Host),
+                    },
                     Err(errno) => Ok(Err(errno)),
                 }
             }

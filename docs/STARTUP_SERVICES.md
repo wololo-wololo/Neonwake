@@ -1894,7 +1894,12 @@ complete in one scope, over the #132 `u64` family mask):
 | `InputRead` | handle (u64), state (`Out`, 32 bytes) | 0 |
 
 Outputs are non-null and checked before the provider runs, so a bad
-record is EFAULT and consumes no device sample. Errors are the negated
+record is EFAULT and consumes no device sample. Decode and the write
+share one service access, so the write-time recheck cannot fault; if it
+did after a sample was taken, the session ends rather than lose the
+sample. `InputOpen` does not need `UserInitialize`: the two families are
+independent, and it accepts any profile user id. The clock is read only
+for an open handle. Errors are the negated
 codes of the operation table below. `InputRead` stamps the guest
 monotonic clock. Every record below is
 Neonwake's own authored layout; the private requirement matrix maps a
