@@ -66,6 +66,11 @@ canonical backends:
 - Hook effects and ordering: no call before registration; then one call per
   later exit, on the exiting thread's TP and before its key destructor. Entry
   returns and `ThreadExit` are both covered. Join values are preserved.
+- Registration by a worker arms, through the coordinator, both the worker
+  itself (it runs the hook at its return) and the main thread blocked in its
+  join (its return is the refused main return).
+- A fault on an armed thread, before its exit or inside the hook, stays the
+  session's failure.
 - The main-return refusal happens before process callbacks run.
 - Null, second-registration, unadmitted and `ThreadExit`-in-hook refusals stop
   before the guest continues.
