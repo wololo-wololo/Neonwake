@@ -3,6 +3,7 @@
 mod epoch;
 mod finalize;
 pub use epoch::{CpuEpoch, MAX_CPU_EPOCH_MAPPINGS};
+pub mod native_plan;
 mod snapshot;
 mod storage;
 pub use finalize::{CleanupFailure, initial_storage_cost};
