@@ -43,7 +43,7 @@ const POOL: u64 = 0x1000_0000;
 const LONG: Duration = Duration::from_secs(20);
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-const NIDS: [&[u8]; 26] = [
+const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-00-",
     b"nid-svc-01-",
     b"nid-svc-02-",
@@ -70,6 +70,7 @@ const NIDS: [&[u8]; 26] = [
     b"nid-svc-23-",
     b"nid-svc-24-",
     b"nid-svc-25-",
+    b"nid-svc-26-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;

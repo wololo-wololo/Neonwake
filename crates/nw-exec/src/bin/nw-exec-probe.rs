@@ -1765,7 +1765,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
     let (looping, spinning) = (declarations[5].address.0, declarations[6].address.0);
 
     // Every service under a synthetic key; import id i is Service::ALL[i].
-    const NIDS: [&[u8]; 26] = [
+    const NIDS: [&[u8]; Service::ALL.len()] = [
         b"nid-cbk-00-",
         b"nid-cbk-01-",
         b"nid-cbk-02-",
@@ -1792,6 +1792,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         b"nid-cbk-23-",
         b"nid-cbk-24-",
         b"nid-cbk-25-",
+        b"nid-cbk-26-",
     ];
     let catalog: Vec<(ProviderKey<'static>, Service)> = NIDS
         .iter()

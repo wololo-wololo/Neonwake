@@ -6,6 +6,7 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
+use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
@@ -83,9 +84,11 @@ pub enum Service {
     KeyGetValue,
     /// `() -> the calling thread's errno word address`.
     ErrnoLocation,
+    /// FreeBSD amd64 POSIX clock subset: (clock id, timespec output) -> int.
+    PosixClockGettime,
 }
 
-const FD: Arg = Arg::Int {
+const I32: Arg = Arg::Int {
     width: Width::W32,
     signed: true,
 };
@@ -127,11 +130,6 @@ const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
 };
-/// FreeBSD `pthread_key_t` is an `int`.
-const KEY: Arg = Arg::Int {
-    width: Width::W32,
-    signed: true,
-};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -152,7 +150,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -179,6 +177,7 @@ impl Service {
         Self::KeySetValue,
         Self::KeyGetValue,
         Self::ErrnoLocation,
+        Self::PosixClockGettime,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -191,11 +190,11 @@ impl Service {
     pub fn signature(self) -> Signature {
         match self {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
-            Self::FileClose => signature(&[FD], STATUS),
-            Self::FileRead => signature(&[FD, DESTINATION, U64], SIZE),
-            Self::FilePread => signature(&[FD, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek => signature(&[FD, I64, FD], SIZE),
-            Self::FileStat => signature(&[FD, RECORD], STATUS),
+            Self::FileClose => signature(&[I32], STATUS),
+            Self::FileRead => signature(&[I32, DESTINATION, U64], SIZE),
+            Self::FilePread => signature(&[I32, DESTINATION, U64, I64], SIZE),
+            Self::FileSeek => signature(&[I32, I64, I32], SIZE),
+            Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
             Self::MutexCreate => signature(&[HANDLE_OUT], STATUS),
@@ -211,9 +210,11 @@ impl Service {
             Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
             Self::ThreadSelf | Self::ErrnoLocation => signature(&[], WORD),
             Self::KeyCreate => signature(&[U64], STATUS),
-            Self::KeyDelete => signature(&[KEY], STATUS),
-            Self::KeySetValue => signature(&[KEY, U64], STATUS),
-            Self::KeyGetValue => signature(&[KEY], WORD),
+            Self::KeyDelete => signature(&[I32], STATUS),
+            Self::KeySetValue => signature(&[I32, U64], STATUS),
+            Self::KeyGetValue => signature(&[I32], WORD),
+            // Decode the numeric VA first; clock selection precedes copy-out.
+            Self::PosixClockGettime => signature(&[I32, U64], STATUS),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -843,6 +844,18 @@ impl Dispatcher {
             Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
             Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
             Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
+            Service::PosixClockGettime => {
+                let id = int(&args, 0)? as i32;
+                let output = GuestVa(int(&args, 1)? as u64);
+                match clock::gettime(&self.sync.clock, access, id, output)? {
+                    Ok(()) => Ok(Ok(0)),
+                    Err(errno) => {
+                        let at = GuestVa(self.sync.threads.errno(participant)?);
+                        access.write(at, &errno.0.to_le_bytes())?;
+                        Ok(Ok(u64::MAX)) // POSIX -1 in the declared signed result width.
+                    }
+                }
+            }
             Service::EventWait
             | Service::MutexLock
             | Service::MutexTrylock
