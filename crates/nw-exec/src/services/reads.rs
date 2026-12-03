@@ -2,13 +2,16 @@
 //!
 //! A read too large to copy inside one sealed epoch blocks its caller with
 //! [`Coordinator::block`]. A small fixed pool of host threads reads it into
-//! pooled host buffers, one slice at a time, while guest code runs. Each
+//! pooled host buffers, up to two slices of one read at a time, while guest
+//! code runs, and signals the driver's [`Wake`] as each slice lands. Each
 //! later sealed epoch copies at most one slice's worth of bytes into guest
-//! memory (prefix semantics, see `files::copy_prefix`), queues the next
-//! slice, and completes the read with [`Coordinator::complete`] once it is
-//! whole, at the end of the file, or at the first unwritable byte.
+//! memory, in file order (prefix semantics, see `files::copy_prefix`),
+//! queues the next slice, and completes the read with
+//! [`Coordinator::complete`] once it is whole, at the end of the file, or at
+//! the first unwritable byte.
 use super::errno::Errno;
 use super::files::{Files, ReadCall, copy_prefix, fill};
+use super::wake::Wake;
 use super::{Ret, Width};
 use crate::Error;
 use crate::coordinator::{Coordinator, MemoryPort, Sealed, WaitToken};
@@ -51,14 +54,21 @@ const SIZE: Ret = Ret::Int {
     signed: true,
 };
 
+/// Slices of one read in the pool at once: the next slice is read while
+/// the current one waits for its epoch, so host I/O overlaps the copy.
+const DEPTH: u32 = 2;
+
 struct Job {
     id: u64,
     handle: FileHandle,
     offset: u64,
+    /// Empty, with capacity for `len`; the reader sizes it off the seal.
     buffer: Vec<u8>,
+    len: usize,
 }
 struct Finished {
     id: u64,
+    offset: u64,
     buffer: Vec<u8>,
     result: Result<(), Error>,
 }
@@ -71,6 +81,7 @@ struct PoolState {
 struct Shared {
     state: Mutex<PoolState>,
     work: Condvar,
+    wake: Arc<Wake>,
 }
 impl Shared {
     /// Every update leaves the queues valid, so a poisoned lock is usable.
@@ -85,10 +96,11 @@ struct Pool {
     threads: Vec<JoinHandle<()>>,
 }
 impl Pool {
-    fn new(services: &Services, workers: usize) -> Result<Self, Error> {
+    fn new(services: &Services, workers: usize, wake: Arc<Wake>) -> Result<Self, Error> {
         let shared = Arc::new(Shared {
             state: Mutex::new(PoolState::default()),
             work: Condvar::new(),
+            wake,
         });
         let mut pool = Self {
             shared,
@@ -142,12 +154,17 @@ fn work(shared: &Shared, services: &Services) {
             }
         };
         drop(state);
+        // Zeroing up to a slice of memory happens here, not in the seal.
+        job.buffer.resize(job.len, 0);
         let result = fill(services, job.handle, job.offset, &mut job.buffer);
         shared.lock().done.push_back(Finished {
             id: job.id,
+            offset: job.offset,
             buffer: job.buffer,
             result,
         });
+        // The driver may be blocked on the wake: a landed slice is work.
+        shared.wake.signal();
     }
 }
 
@@ -158,12 +175,24 @@ struct Read {
     start: u64,
     /// Bytes to copy: min(len, size - start).
     total: u64,
+    /// Bytes copied to the guest.
     done: u64,
+    /// Bytes handed to the pool.
+    submitted: u64,
+    /// Slices in the pool or awaiting their copy.
+    outstanding: u32,
+    /// Whether the read is in `pending`.
+    queued: bool,
+}
+impl Read {
+    fn wants_slice(&self) -> bool {
+        self.submitted < self.total && self.outstanding < DEPTH
+    }
 }
 
-/// A read id with its finished slice (`None`: nothing to copy) and the host
-/// read's result.
-type Slice = (u64, Option<Vec<u8>>, Result<(), Error>);
+/// A finished slice: read id, file offset, bytes (`None`: nothing to copy)
+/// and the host read's result.
+type Slice = (u64, u64, Option<Vec<u8>>, Result<(), Error>);
 
 /// The asynchronous reads of one dispatcher.
 pub(super) struct Reads {
@@ -171,10 +200,10 @@ pub(super) struct Reads {
     pool: Pool,
     next: u64,
     reads: BTreeMap<u64, Read>,
-    /// Reads that need their next slice submitted, in order.
+    /// Reads that can take another slice, in order.
     pending: VecDeque<u64>,
     /// Finished slices (or reads with nothing to copy) awaiting a sealed
-    /// epoch, in order.
+    /// epoch. A read's slices may land out of order; they copy in order.
     ready: VecDeque<Slice>,
     free: Vec<Vec<u8>>,
     allocated: usize,
@@ -183,13 +212,20 @@ pub(super) struct Reads {
     /// The most bytes one sealed epoch copied.
     #[cfg(test)]
     pub(super) max_copied: usize,
+    /// Tests hold copies to keep a read in flight at a chosen point.
+    #[cfg(test)]
+    pub(super) held: bool,
 }
 
 impl Reads {
-    pub(super) fn new(limits: ReadLimits, services: &Services) -> Result<Self, Error> {
+    pub(super) fn new(
+        limits: ReadLimits,
+        services: &Services,
+        wake: Arc<Wake>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             limits,
-            pool: Pool::new(services, limits.workers)?,
+            pool: Pool::new(services, limits.workers, wake)?,
             next: 0,
             reads: BTreeMap::new(),
             pending: VecDeque::new(),
@@ -200,6 +236,8 @@ impl Reads {
             slices: 0,
             #[cfg(test)]
             max_copied: 0,
+            #[cfg(test)]
+            held: false,
         })
     }
     pub(super) fn sync_max(&self) -> u64 {
@@ -209,9 +247,30 @@ impl Reads {
     pub(super) fn len(&self) -> usize {
         self.reads.len()
     }
-    /// Whether a sealed epoch has read work to finish.
+    /// Slices handed to the pool and not yet copied, over every read.
+    #[cfg(test)]
+    pub(super) fn outstanding(&self) -> u32 {
+        self.reads.values().map(|read| read.outstanding).sum()
+    }
+    /// Whether a sealed epoch has read work to do: a landed slice not yet
+    /// sorted, or a sorted one that can be copied or recycled now.
+    /// O(buffers).
     pub(super) fn has_ready(&self) -> bool {
-        !self.ready.is_empty() || self.pool.has_done()
+        #[cfg(test)]
+        if self.held {
+            return false;
+        }
+        self.pool.has_done()
+            || self
+                .ready
+                .iter()
+                .any(|slice| self.next_in_order(slice) != Some(false))
+    }
+    /// `None` for a slice of a read that ended (to recycle), else whether it
+    /// is the next one its read copies.
+    fn next_in_order(&self, (id, offset, buffer, _): &Slice) -> Option<bool> {
+        let read = self.reads.get(id)?;
+        Some(buffer.is_none() || *offset == read.start + read.done)
     }
 
     /// Starts a read whose caller is blocked with `token`. O(log R + log D).
@@ -227,6 +286,9 @@ impl Reads {
                 start: 0,
                 total: 0,
                 done: 0,
+                submitted: 0,
+                outstanding: 0,
+                queued: false,
             },
         );
         if let Some(start) = start {
@@ -234,7 +296,7 @@ impl Reads {
         }
         self.submit(files);
     }
-    /// Fixes a read's start offset and queues its first slice.
+    /// Fixes a read's start offset and queues its first slices.
     fn begin(&mut self, files: &Files, id: u64, start: u64) {
         let Some(read) = self.reads.get_mut(&id) else {
             return;
@@ -245,15 +307,27 @@ impl Reads {
             ..read.call
         });
         if read.total == 0 {
-            self.ready.push_back((id, None, Ok(())));
+            self.ready.push_back((id, start, None, Ok(())));
         } else {
+            read.queued = true;
             self.pending.push_back(id);
         }
     }
-    /// Hands pending slices to the pool while buffers are free.
+    /// Hands slices of pending reads to the pool, in order, while buffers
+    /// are free. O(slices submitted + reads dequeued).
     fn submit(&mut self, files: &Files) {
         while let Some(&id) = self.pending.front() {
-            let Some(read) = self.reads.get(&id) else {
+            let Some(read) = self.reads.get_mut(&id) else {
+                self.pending.pop_front();
+                continue;
+            };
+            if !read.wants_slice() {
+                read.queued = false;
+                self.pending.pop_front();
+                continue;
+            }
+            let Some(open) = files.files.get(&read.call.file) else {
+                read.queued = false;
                 self.pending.pop_front();
                 continue;
             };
@@ -269,71 +343,95 @@ impl Reads {
                 }
                 None => return,
             };
-            self.pending.pop_front();
-            let len = (read.total - read.done).min(self.limits.slice as u64) as usize;
+            let len = (read.total - read.submitted).min(self.limits.slice as u64) as usize;
             buffer.clear();
-            buffer.resize(len, 0);
-            let Some(open) = files.files.get(&read.call.file) else {
-                self.free.push(buffer);
-                continue;
-            };
+            let offset = read.start + read.submitted;
+            read.submitted += len as u64;
+            read.outstanding += 1;
             self.pool.submit(Job {
                 id,
                 handle: open.handle,
-                offset: read.start + read.done,
+                offset,
                 buffer,
+                len,
             });
         }
     }
+    /// Queues a read for more slices if it wants them and is not queued.
+    fn requeue(&mut self, id: u64) {
+        if let Some(read) = self.reads.get_mut(&id)
+            && !read.queued
+            && read.wants_slice()
+        {
+            read.queued = true;
+            self.pending.push_back(id);
+        }
+    }
 
-    /// In a sealed epoch: copies finished slices (at most `slice` bytes in
-    /// all), queues next slices and completes finished reads, in order.
-    /// A read blocked in this epoch waits for the next. Returns the reads
-    /// completed; a host failure (the source changed, a copy failed) comes
-    /// back with the count so far for `Coordinator::abort`. O(B + R log R)
-    /// for B bytes copied and R reads touched.
+    /// In a sealed epoch: copies finished slices in file order (at most
+    /// `slice` bytes in all), queues next slices and completes finished
+    /// reads. A read blocked in this epoch waits for the next. Returns the
+    /// reads completed; a host failure (the source changed, a copy failed)
+    /// comes back with the count so far for `Coordinator::abort`.
+    /// O(B + C * Q + R log R) for B bytes copied, C slices copied, Q <=
+    /// `buffers` + R slices ready and R reads touched.
     pub(super) fn pump<P: MemoryPort>(
         &mut self,
         files: &mut Files,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
     ) -> Result<usize, (usize, Error)> {
+        #[cfg(test)]
+        if self.held {
+            return Ok(0);
+        }
         for finished in self.pool.take_done() {
-            if self.reads.contains_key(&finished.id) {
-                self.ready
-                    .push_back((finished.id, Some(finished.buffer), finished.result));
-            } else {
-                self.free.push(finished.buffer);
-            }
+            self.ready.push_back((
+                finished.id,
+                finished.offset,
+                Some(finished.buffer),
+                finished.result,
+            ));
         }
         let fresh = sealed
             .requests()
             .fold(0u64, |set, (id, _)| set | 1 << id.index());
         let (mut index, mut copied, mut completed) = (0, 0, 0);
-        while let Some((id, buffer, _)) = self.ready.get(index) {
-            let Some(read) = self.reads.get(id) else {
-                index += 1;
-                continue;
-            };
-            let len = buffer.as_ref().map_or(0, Vec::len);
-            if fresh & 1 << read.token.participant().index() != 0 {
+        while let Some(slice) = self.ready.get(index) {
+            let (id, len) = (slice.0, slice.2.as_ref().map_or(0, Vec::len));
+            match self.next_in_order(slice) {
+                // A slice of a read that already ended: recycle its buffer.
+                None => {
+                    if let Some((_, _, Some(buffer), _)) = self.ready.remove(index) {
+                        self.free.push(buffer);
+                    }
+                    continue;
+                }
+                Some(false) => {
+                    index += 1;
+                    continue;
+                }
+                Some(true) => {}
+            }
+            if fresh & 1 << self.reads[&id].token.participant().index() != 0 {
                 index += 1;
                 continue;
             }
             if copied > 0 && copied + len > self.limits.slice {
                 break;
             }
-            let Some((id, buffer, result)) = self.ready.remove(index) else {
+            let Some((id, _, buffer, result)) = self.ready.remove(index) else {
                 break;
             };
-            let step = self.copy(files, coordinator, sealed, id, buffer, result);
-            match step {
+            match self.copy(files, coordinator, sealed, id, buffer, result) {
                 Ok((bytes, finished)) => {
                     copied += bytes;
                     completed += usize::from(finished);
                 }
                 Err(error) => return Err((completed, error)),
             }
+            // This copy may make a skipped slice next in its read.
+            index = 0;
         }
         #[cfg(test)]
         {
@@ -373,8 +471,9 @@ impl Reads {
         }
         let read = self.reads.get_mut(&id).ok_or(Error::Host)?;
         read.done += copied as u64;
+        read.outstanding = read.outstanding.saturating_sub(u32::from(len > 0));
         if copied == len && read.done < read.total {
-            self.pending.push_back(id);
+            self.requeue(id);
             return Ok((copied, false));
         }
         let read = self.reads.remove(&id).ok_or(Error::Host)?;
@@ -398,7 +497,7 @@ impl Reads {
     /// written after this. O(R + D).
     pub(super) fn drain(&mut self, files: &mut Files) -> Result<Vec<WaitToken>, Error> {
         self.pending.clear();
-        for (_, buffer, _) in self.ready.drain(..) {
+        for (_, _, buffer, _) in self.ready.drain(..) {
             if let Some(buffer) = buffer {
                 self.free.push(buffer);
             }

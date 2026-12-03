@@ -11,6 +11,7 @@ use super::files::{Files, PATH_MAX, Plan, STAT_LEN};
 use super::reads::{ReadLimits, Reads};
 use super::sync::{Objects, Step, finished};
 use super::waits::{Handle, Kind, Limits, WaitError, Waits};
+use super::wake::Wake;
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
     Width, decode,
@@ -21,6 +22,7 @@ use crate::coordinator::{
 };
 use nw_kernel::{GuestClock, Services};
 use std::fmt;
+use std::sync::Arc;
 
 /// An abstract startup service. Names are the repository's own; binding a
 /// console import to one is the private requirement matrix's decision.
@@ -210,6 +212,7 @@ pub struct Dispatcher {
     by_import: Box<[Option<Service>]>,
     files: Files,
     reads: Reads,
+    wake: Arc<Wake>,
     sync: Objects,
 }
 
@@ -277,9 +280,11 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
+        let wake = Arc::new(Wake::default());
         Ok(Self {
             by_import,
-            reads: Reads::new(reads, &files).map_err(|_| DispatchError::Thread)?,
+            reads: Reads::new(reads, &files, wake.clone()).map_err(|_| DispatchError::Thread)?,
+            wake,
             files: Files::new(files),
             sync: Objects::new(clock, limits),
         })
@@ -321,10 +326,28 @@ impl Dispatcher {
     pub(super) fn read_slices(&self) -> u64 {
         self.reads.slices
     }
+    /// Holds (or releases) every read copy, so a test can act while reads
+    /// are in flight.
+    #[cfg(test)]
+    pub(super) fn hold_reads(&mut self, held: bool) {
+        self.reads.held = held;
+    }
+    /// Read slices in the host pool or awaiting their copy.
+    #[cfg(test)]
+    pub(super) fn slices_outstanding(&self) -> u32 {
+        self.reads.outstanding()
+    }
     /// The most bytes one sealed epoch copied for reads.
     #[cfg(test)]
     pub(super) fn max_epoch_copy(&self) -> usize {
         self.reads.max_copied
+    }
+    /// The wake the host reader pool signals when a read slice lands.
+    /// While reads are in flight the driver blocks on it (with a
+    /// `RequestWatch` turning participant requests into signals) instead of
+    /// sleeping, and calls `Wake::epoch_done` after every epoch.
+    pub fn wake(&self) -> Arc<Wake> {
+        self.wake.clone()
     }
     /// Whether a sealed epoch has work even if no participant calls: a
     /// resolved wait or a finished read slice. The driver seals another

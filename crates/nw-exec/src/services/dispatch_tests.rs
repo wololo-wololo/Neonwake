@@ -6,7 +6,7 @@ use crate::coordinator::{AddressMode, ModelPort, Participant, Reply};
 use crate::services::files::*;
 use crate::services::preflight::{Import, STT_FUNC, check};
 use crate::services::sync::{INFINITE, RESET_AUTO, RESET_MANUAL};
-use crate::services::{ArgError, Fault};
+use crate::services::{ArgError, Fault, RequestWatch};
 use nw_kernel::Kernel;
 use nw_loader::container::linkage::Outcome as Linkage;
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
@@ -26,6 +26,9 @@ const HOLE: u64 = 0x30000;
 const BUF: u64 = 0x100000;
 const BUF_LEN: usize = (1 << 20) + (64 << 10);
 const LONG: Duration = Duration::from_secs(20);
+/// The longest the driver waits for a read slice before it looks again; a
+/// wait that reaches it counts in `Driver::timer_waits`.
+const READ_WAIT: Duration = Duration::from_millis(50);
 const SMALL: &[u8] = b"synthetic-bytes\n";
 const BIG_LEN: usize = (1 << 20) + 37;
 /// A large guest buffer, mapped only by the drivers that ask for it.
@@ -217,6 +220,10 @@ struct Driver {
     /// The longest sealed phase (seal to resume) so far, and the epochs.
     max_sealed: Duration,
     epochs: u64,
+    /// Waits for a read slice that ended by timeout instead of a wake.
+    timer_waits: u64,
+    wake: Arc<Wake>,
+    _watch: RequestWatch,
     _tree: Tree,
 }
 impl Driver {
@@ -242,15 +249,21 @@ impl Driver {
         .unwrap();
         let memory = memory(huge);
         let port = ModelPort::new(memory.clone());
-        let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated).unwrap();
+        let coordinator =
+            Arc::new(Coordinator::start(port, AddressMode::CheckedTranslated).unwrap());
+        let wake = dispatcher.wake();
+        let watch = RequestWatch::start(coordinator.clone(), wake.clone()).unwrap();
         Self {
-            coordinator: Arc::new(coordinator),
+            coordinator,
             dispatcher,
             kernel,
             memory,
             finished: Arc::new(AtomicUsize::new(0)),
             max_sealed: Duration::ZERO,
             epochs: 0,
+            timer_waits: 0,
+            wake,
+            _watch: watch,
             _tree: tree,
         }
     }
@@ -280,6 +293,12 @@ impl Driver {
     /// One sealed epoch: expire, serve, complete earlier waits, resume. A
     /// host failure aborts the session and is returned.
     fn epoch(&mut self) -> Result<(), Error> {
+        let result = self.epoch_inner();
+        // The request watch waits for this before it watches again.
+        self.wake.epoch_done();
+        result
+    }
+    fn epoch_inner(&mut self) -> Result<(), Error> {
         let quiesced = self.coordinator.quiesce(LONG)?;
         let mut sealed = self.coordinator.seal(quiesced).map_err(|e| e.1)?;
         let started = Instant::now();
@@ -315,15 +334,40 @@ impl Driver {
         let limit = Instant::now() + LONG;
         while busy(self) {
             assert!(Instant::now() < limit, "driver timed out");
-            if self.dispatcher.has_ready()
-                || self
+            // Read before looking for work, so a later signal is not lost.
+            let seen = self.wake.generation();
+            if self.dispatcher.has_ready() {
+                self.epoch()?;
+            } else if self.dispatcher.reads_in_flight() == 0 {
+                if self
                     .coordinator
                     .wait_for_request(Duration::from_millis(2))?
-            {
-                self.epoch()?;
+                {
+                    self.epoch()?;
+                }
+            } else {
+                // A slice landing, a participant request (through the
+                // watch) or the next wait deadline ends the wait.
+                let timeout = self.next_timeout(READ_WAIT);
+                if !self.wake.wait(seen, timeout) && timeout == READ_WAIT {
+                    self.timer_waits += 1;
+                }
+                if self.dispatcher.has_ready()
+                    || self.coordinator.wait_for_request(Duration::ZERO)?
+                {
+                    self.epoch()?;
+                }
             }
         }
         Ok(())
+    }
+    /// Time to the next wait deadline, at most `cap`.
+    fn next_timeout(&mut self, cap: Duration) -> Duration {
+        let now = super::super::waits::now(self.dispatcher.clock()).unwrap();
+        match self.dispatcher.waits().next_deadline() {
+            Some(deadline) => deadline.saturating_sub(now).min(cap),
+            None => cap,
+        }
     }
     fn run(&mut self, count: usize) -> Result<(), Error> {
         self.run_while(|d| d.finished.load(Ordering::SeqCst) < count)
@@ -361,6 +405,7 @@ impl Driver {
     fn close(&mut self) {
         let sealed = self.seal_idle();
         self.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        self.wake.epoch_done();
     }
     fn seal_idle(&self) -> Sealed {
         let quiesced = self.coordinator.quiesce(LONG).unwrap();
@@ -1241,6 +1286,7 @@ fn closing_a_descriptor_mid_read_keeps_the_file_until_the_read_ends() {
     let [reader, closer]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
     let step = Arc::new(AtomicUsize::new(0));
     let c_step = step.clone();
+    d.dispatcher.hold_reads(true);
     let read = d.spawn(reader, move |g| {
         g.call(Service::FileRead, &[fd, BUF, BUF_LEN as u64])
     });
@@ -1260,6 +1306,9 @@ fn closing_a_descriptor_mid_read_keeps_the_file_until_the_read_ends() {
     assert_eq!(d.dispatcher.open_files(), 0);
     assert_eq!(d.dispatcher.reads_in_flight(), 1);
     assert_eq!(d.kernel.services().open_files(), Ok(1));
+    // The held read has its next slice reading behind the current one.
+    assert_eq!(d.dispatcher.slices_outstanding(), 2);
+    d.dispatcher.hold_reads(false);
     let first = d.finished.load(Ordering::SeqCst);
     d.run(first + 1).unwrap();
     assert_eq!(read.join().unwrap(), Ok(BIG_LEN as i64));
@@ -1345,9 +1394,13 @@ fn a_small_read_waits_behind_a_read_at_the_same_offset() {
         let n = g.call(Service::FileRead, &[fd, DATA, 4096])?;
         Ok::<_, Error>((n, g.call(Service::FileSeek, &[fd, 0, SEEK_CUR as u64])?))
     });
+    d.dispatcher.hold_reads(true);
     d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
         .unwrap();
     step.store(1, Ordering::SeqCst);
+    // The small read queues behind the held one: two reads in flight.
+    d.run_while(|d| d.dispatcher.reads_in_flight() < 2).unwrap();
+    d.dispatcher.hold_reads(false);
     d.run(done + 2).unwrap();
     assert_eq!(a.join().unwrap(), Ok(HALF as i64));
     assert_eq!(b.join().unwrap(), Ok((4096, (HALF + 4096) as i64)));
@@ -1396,6 +1449,19 @@ fn concurrent_reads_share_one_slice_budget_per_epoch() {
     assert_eq!(d.dispatcher.max_epoch_copy(), SLICED.slice);
     d.end();
     assert_big(&d.memory, BUF, 2 * len as usize);
+}
+
+#[test]
+fn landed_slices_wake_the_driver_instead_of_a_timer() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let started = Instant::now();
+    let (n, _, _) = read_big(&mut d, BUF, BUF_LEN as u64);
+    assert_eq!(n, BIG_LEN as i64);
+    // 17 slices, each woken by its landing: no wait ran into its timeout.
+    assert_eq!(d.dispatcher.read_slices(), 17);
+    assert_eq!(d.timer_waits, 0);
+    // Generous for debug builds; a timer per slice alone is 17 x 50 ms.
+    assert!(started.elapsed() < Duration::from_millis(800));
 }
 
 /// A sparse file above 64 MiB with an 8-byte marker every MiB, mounted as
