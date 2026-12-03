@@ -7,6 +7,7 @@ mod gpu;
 pub mod guest;
 pub mod mesh;
 mod messages;
+pub mod pipeline_cache;
 #[cfg(windows)]
 mod present;
 pub mod residency;
@@ -19,7 +20,7 @@ use std::fmt;
 use ash::ext::{debug_utils, layer_settings};
 use ash::{Entry, Instance, vk};
 
-pub use check::{CheckResult, CheckRun, check_devices};
+pub use check::{CheckResult, CheckRun, check_devices, measure_pipeline_cache};
 use messages::Messages;
 #[cfg(windows)]
 pub use present::check_presentation;
@@ -70,6 +71,10 @@ pub enum Error {
     /// required to have the wave's size, or lack an operation or feature the
     /// module uses.
     UnsupportedWave,
+    /// A pipeline cache file could not be read or written.
+    CacheFile(std::io::ErrorKind),
+    /// The cache replacement was published, but directory sync failed.
+    CacheFileDirectorySync(std::io::ErrorKind),
     /// Guest inputs do not match the module's interface.
     GuestInterface,
     /// The device fails a requirement of the mesh path, named by the rejection.
@@ -462,6 +467,10 @@ impl Context {
             ("graphics-compute-queue", has_queue),
             ("synchronization2", features13.synchronization2 == vk::TRUE),
             ("dynamicRendering", features13.dynamic_rendering == vk::TRUE),
+            (
+                "pipelineCreationCacheControl",
+                features13.pipeline_creation_cache_control == vk::TRUE,
+            ),
             (
                 "timelineSemaphore",
                 features12.timeline_semaphore == vk::TRUE,

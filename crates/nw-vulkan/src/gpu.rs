@@ -2,10 +2,13 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::CStr;
+use std::path::Path;
 use std::ptr;
+use std::time::Duration;
 
 use ash::{Device, vk};
 
+use crate::pipeline_cache::{self, Identity, Load, PipelineStats};
 use crate::{Context, Error};
 
 pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
@@ -27,6 +30,8 @@ pub enum Call {
     Invalidate,
     Descriptor,
     Submitted,
+    /// The rename that publishes a saved pipeline cache file.
+    CacheRename,
 }
 
 #[cfg(test)]
@@ -168,6 +173,7 @@ pub enum Object {
         device_local: bool,
     },
     Pipeline(vk::Pipeline),
+    PipelineCache(vk::PipelineCache),
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
     Shader(vk::ShaderModule),
@@ -198,6 +204,7 @@ impl Object {
                 Self::Image(handle) => device.destroy_image(handle, None),
                 Self::Memory { handle, .. } => device.free_memory(handle, None),
                 Self::Pipeline(handle) => device.destroy_pipeline(handle, None),
+                Self::PipelineCache(handle) => device.destroy_pipeline_cache(handle, None),
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
                 Self::Shader(handle) => device.destroy_shader_module(handle, None),
@@ -223,6 +230,12 @@ pub struct Gpu {
     pool: vk::CommandPool,
     // Safety invariant: live, and owned by `objects`.
     fence: vk::Fence,
+    // Safety invariant: live, owned by `objects` and listed before every
+    // pipeline, created with `EXTERNALLY_SYNCHRONIZED`. Only used while `self`
+    // is mutably borrowed, which provides that synchronization.
+    cache: vk::PipelineCache,
+    identity: Identity,
+    pipelines: PipelineStats,
     // Safety invariant: live child of the instance in `context`, with
     // `synchronization2` and `dynamicRendering` enabled.
     device: Device,
@@ -303,7 +316,8 @@ impl Gpu {
     ///
     /// The caller must ensure that `physical` was enumerated from the instance
     /// in `context` and supports Vulkan 1.3, `synchronization2` and
-    /// `dynamicRendering`, `timelineSemaphore`, that `family` is one of its
+    /// `dynamicRendering`, `timelineSemaphore` and `pipelineCreationCacheControl`
+    /// (all part of the base profile), that `family` is one of its
     /// graphics and compute queue families, and that the instance enabled every
     /// extension that the device `extensions` depend on, that it supports every
     /// feature `optional` requests, and that `extensions` holds
@@ -356,7 +370,10 @@ impl Gpu {
             .subgroup_size_control(optional.subgroup_size_control)
             .compute_full_subgroups(optional.compute_full_subgroups)
             .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory)
-            .shader_demote_to_helper_invocation(optional.demote_to_helper);
+            .shader_demote_to_helper_invocation(optional.demote_to_helper)
+            // Required by Vulkan 1.3, and needed for an externally
+            // synchronized pipeline cache.
+            .pipeline_creation_cache_control(true);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(optional.shader_int64)
             .vertex_pipeline_stores_and_atomics(optional.graphics_stores)
@@ -400,7 +417,9 @@ impl Gpu {
                 .get_physical_device_memory_properties(physical)
         };
         // SAFETY: physical belongs to this live context.
-        let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+        let properties = unsafe { context.instance.get_physical_device_properties(physical) };
+        let identity = Identity::of(&properties);
+        let limits = properties.limits;
         let atom_size = limits.non_coherent_atom_size;
         // SAFETY: `vkCreateDevice` needs a live physical device, an existing
         // queue family with enough queues, and supported features. The
@@ -424,6 +443,9 @@ impl Gpu {
             observed: 0,
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
+            cache: vk::PipelineCache::null(),
+            identity,
+            pipelines: PipelineStats::default(),
             device,
             queue,
             memory,
@@ -455,7 +477,121 @@ impl Gpu {
         gpu.timeline = unsafe { gpu.device.create_semaphore(&info, None) }?;
         // SAFETY: new, uniquely owned child of this device.
         unsafe { gpu.own(Object::Semaphore(gpu.timeline)) };
+        // SAFETY: `create_cache` needs a live device with
+        // `pipelineCreationCacheControl`, enabled above, and no data.
+        gpu.cache = unsafe { gpu.create_cache(&[]) }?;
+        // SAFETY: as for the pool. No pipeline exists yet, so the cache is
+        // listed before every pipeline and destroyed after them.
+        unsafe { gpu.own(Object::PipelineCache(gpu.cache)) };
         Ok(gpu)
+    }
+
+    /// Creates an externally synchronized pipeline cache with `data`.
+    ///
+    /// # Safety
+    ///
+    /// Nonempty `data` must be the exact bytes returned by
+    /// `vkGetPipelineCacheData` for a compatible device. The caller owns the
+    /// returned handle.
+    unsafe fn create_cache(&self, data: &[u8]) -> Result<vk::PipelineCache, Error> {
+        self.ensure_open()?;
+        let info = cache_info(data);
+        // SAFETY: `vkCreatePipelineCache` needs a live device, the
+        // `pipelineCreationCacheControl` feature for this flag, which `new`
+        // enables, and initial data that is empty or came from
+        // `vkGetPipelineCacheData` with a matching header, which the
+        // precondition gives. `data` outlives the call.
+        Ok(unsafe { self.device.create_pipeline_cache(&info, None) }?)
+    }
+
+    /// The pipeline cache to pass to `vkCreate*Pipelines`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The cache is live until `self` is dropped. It was created externally
+    /// synchronized, so the caller must hold `&mut Gpu` for as long as it uses
+    /// the handle, not only for this call. `check::compute_pipeline` and
+    /// `check::graphics_pipeline`, the only users, take `&mut Gpu` for their
+    /// whole body. Each creation should be reported with
+    /// [`Self::created_pipeline`].
+    pub fn pipeline_cache(&mut self) -> Result<vk::PipelineCache, Error> {
+        self.ensure_open()?;
+        Ok(self.cache)
+    }
+
+    /// Records one pipeline creation through [`Self::pipeline_cache`].
+    pub fn created_pipeline(&mut self, feedback: vk::PipelineCreationFeedback, host: Duration) {
+        let valid = vk::PipelineCreationFeedbackFlags::VALID;
+        let hit = valid | vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
+        self.pipelines.created += 1;
+        self.pipelines.with_feedback += u32::from(feedback.flags.contains(valid));
+        self.pipelines.cache_hits += u32::from(feedback.flags.contains(hit));
+        self.pipelines.host += host;
+    }
+
+    pub fn pipeline_stats(&self) -> PipelineStats {
+        self.pipelines
+    }
+
+    /// Merges a trusted local pipeline cache file after checking its
+    /// compatibility and checksum. O(n) in the file's size.
+    ///
+    /// # Safety
+    ///
+    /// Any payload that passes the file checks must be the exact bytes
+    /// returned by an earlier `vkGetPipelineCacheData` call. Supply a
+    /// driver-produced cache path protected from untrusted writers. The
+    /// format checks alone cannot establish opaque payload provenance.
+    pub unsafe fn load_pipeline_cache(&mut self, path: &Path) -> Result<Load, Error> {
+        self.ensure_open()?;
+        let payload = match pipeline_cache::read(&self.identity, path)? {
+            None => return Ok(Load::Missing),
+            Some(Err(reason)) => return Ok(Load::Refused(reason)),
+            Some(Ok(payload)) => payload,
+        };
+        // SAFETY: the caller guarantees the opaque payload's provenance.
+        // `read` verified its length and matched its device and driver.
+        let loaded = unsafe { self.create_cache(&payload) }?;
+        // SAFETY: `vkMergePipelineCaches` needs live caches of this device, a
+        // destination not among the sources, and, as both are externally
+        // synchronized, no concurrent use of either. `loaded` is new and
+        // local, the field invariant gives `cache`, and `&mut self` excludes
+        // other users.
+        let merged = unsafe { self.device.merge_pipeline_caches(self.cache, &[loaded]) };
+        // SAFETY: `vkDestroyPipelineCache` needs a live cache that is not in
+        // use. `loaded` was only used by the merge above, which returned.
+        unsafe { self.device.destroy_pipeline_cache(loaded, None) };
+        merged?;
+        Ok(Load::Warm {
+            bytes: payload.len(),
+        })
+    }
+
+    /// Saves the pipeline cache to `path` atomically, replacing any earlier or
+    /// refused blob, and returns the driver blob's size. O(n) in that size.
+    pub fn save_pipeline_cache(&mut self, path: &Path) -> Result<usize, Error> {
+        self.ensure_open()?;
+        let query = self.device.fp_v1_0().get_pipeline_cache_data;
+        let device = self.device.handle();
+        let mut size = 0;
+        // SAFETY: this live cache belongs to `device`; `&mut self` excludes
+        // other users. A null data pointer requests only the size.
+        unsafe { query(device, self.cache, &mut size, ptr::null_mut()) }.result()?;
+        let total = pipeline_cache::checked_save_size(size)?;
+        let mut blob = Vec::new();
+        blob.try_reserve_exact(total)
+            .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        blob.resize(total, 0);
+        let payload = &mut blob[pipeline_cache::HEADER..];
+        // SAFETY: same cache and exclusive access as above. The initialized
+        // buffer has `size` writable bytes and lives through the call.
+        unsafe { query(device, self.cache, &mut size, payload.as_mut_ptr().cast()) }.result()?;
+        blob.truncate(pipeline_cache::HEADER + size);
+        pipeline_cache::check_vulkan_header(&self.identity, &blob[pipeline_cache::HEADER..])
+            .map_err(|_| Error::CacheFile(std::io::ErrorKind::InvalidData))?;
+        pipeline_cache::write_header(&self.identity, &mut blob);
+        pipeline_cache::write_atomically(path, &blob)?;
+        Ok(size)
     }
 
     /// # Safety-usable invariant
@@ -1023,6 +1159,14 @@ impl Gpu {
     }
 }
 
+/// The pipeline cache is externally synchronized: every use is through
+/// `&mut Gpu`, so the driver's internal locking would only add cost.
+fn cache_info(data: &[u8]) -> vk::PipelineCacheCreateInfo<'_> {
+    vk::PipelineCacheCreateInfo::default()
+        .flags(vk::PipelineCacheCreateFlags::EXTERNALLY_SYNCHRONIZED)
+        .initial_data(data)
+}
+
 fn mapped_range(buffer: Buffer, atom: u64) -> Result<vk::MappedMemoryRange<'static>, Error> {
     let (offset, size) =
         crate::schedule::atom_range(0, buffer.size as u64, buffer.allocation_size, atom)
@@ -1037,6 +1181,52 @@ fn mapped_range(buffer: Buffer, atom: u64) -> Result<vk::MappedMemoryRange<'stat
 mod tests {
     use super::*;
     use vk::MemoryPropertyFlags as Memory;
+
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn closed_owner_refuses_pipeline_cache_access() {
+        let context = Context::new(true, false).unwrap();
+        let (physical, family) = context
+            .devices()
+            .unwrap()
+            .into_iter()
+            .find_map(|physical| {
+                // SAFETY: this physical device was enumerated from context.
+                let profile = unsafe { context.profile(physical) };
+                if !profile.is_supported() {
+                    return None;
+                }
+                // SAFETY: same live physical device and context.
+                unsafe { context.graphics_compute_family(physical) }
+                    .map(|family| (physical, family))
+            })
+            .expect("supported Vulkan device");
+        let messages = context.messages();
+        // SAFETY: the supported profile and queue query establish the base
+        // Vulkan features and queue family. This requests no optional features.
+        let mut gpu =
+            unsafe { Gpu::new(context, physical, family, &[], Features::default()) }.unwrap();
+        gpu.finish().unwrap();
+
+        let directory = pipeline_cache::scratch("closed-owner");
+        let path = directory.join("cache.bin");
+        assert_eq!(gpu.pipeline_cache(), Err(Error::InvalidState));
+        // SAFETY: the path is initially absent in a new private test directory.
+        let load = unsafe { gpu.load_pipeline_cache(&path) };
+        assert_eq!(load, Err(Error::InvalidState));
+        assert_eq!(gpu.save_pipeline_cache(&path), Err(Error::InvalidState));
+        assert!(!path.exists());
+        std::fs::remove_dir(directory).unwrap();
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn pipeline_cache_is_externally_synchronized() {
+        let data = [1, 2, 3];
+        let info = cache_info(&data);
+        assert!(info.flags == vk::PipelineCacheCreateFlags::EXTERNALLY_SYNCHRONIZED);
+        assert_eq!(info.initial_data_size, 3);
+    }
 
     #[test]
     fn memory_type_honors_bits_flags_and_unsupported_types() {
