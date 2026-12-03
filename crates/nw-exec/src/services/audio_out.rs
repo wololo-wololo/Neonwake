@@ -1,0 +1,345 @@
+//! Audio output ports: the device-submission half of #137.
+//!
+//! A port is a guest handle to one opened host [`Stream`]. The guest submits
+//! whole granules (a fixed number of sample frames in the port's format); each
+//! is copied at the call, so the guest owns its buffer again once the call
+//! returns. A port holds at most `depth` granules that the device has not yet
+//! played. A submission into a full port blocks its caller until the device
+//! reports progress through [`Stream::played`]. There is no clock here:
+//! completion comes only from the device, never from elapsed time.
+//!
+//! Media decode is a separate contract and has no provider in this module.
+//! The format subset is the repository's own admitted subset (see
+//! docs/AUDIO_OUTPUT.md); binding a console import to these services is the
+//! private requirement matrix's decision.
+use super::errno::Errno;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The only admitted sample rate, in frames per second.
+pub const RATE: u32 = 48_000;
+/// Granule sizes are multiples of this many frames.
+pub const GRANULE_STEP: u32 = 256;
+/// The largest admitted granule, in frames.
+pub const GRANULE_MAX: u32 = 2048;
+/// The most ports open at once.
+pub const MAX_PORTS: usize = 32;
+/// The most unplayed granules one port may hold.
+pub const MAX_DEPTH: u32 = 8;
+
+/// One sample's encoding. Little-endian, interleaved by frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sample {
+    /// Signed 16-bit PCM.
+    S16,
+    /// IEEE-754 binary32 PCM.
+    F32,
+}
+impl Sample {
+    fn bytes(self) -> u32 {
+        match self {
+            Self::S16 => 2,
+            Self::F32 => 4,
+        }
+    }
+}
+
+/// A validated port format. The only constructor is [`Format::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    channels: u32,
+    sample: Sample,
+    granule: u32,
+    rate: u32,
+}
+impl Format {
+    /// Admits 1, 2 or 8 channels, a granule of 256 to 2048 frames in steps
+    /// of 256, and 48 kHz. Anything else is EINVAL, never rounded. O(1).
+    pub fn new(channels: u32, sample: Sample, granule: u32, rate: u32) -> Result<Self, Errno> {
+        let granule_ok =
+            (GRANULE_STEP..=GRANULE_MAX).contains(&granule) && granule.is_multiple_of(GRANULE_STEP);
+        if !matches!(channels, 1 | 2 | 8) || !granule_ok || rate != RATE {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            channels,
+            sample,
+            granule,
+            rate,
+        })
+    }
+    pub fn channels(self) -> u32 {
+        self.channels
+    }
+    pub fn sample(self) -> Sample {
+        self.sample
+    }
+    /// Frames per granule.
+    pub fn granule(self) -> u32 {
+        self.granule
+    }
+    pub fn rate(self) -> u32 {
+        self.rate
+    }
+    /// Bytes in one granule: at most 2048 * 8 * 4 = 64 KiB (`MAX_COPY`).
+    pub fn granule_bytes(self) -> usize {
+        (self.granule * self.channels * self.sample.bytes()) as usize
+    }
+}
+
+/// Why a host device refused or stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceError {
+    /// The device cannot play this format. It is never converted silently.
+    Unsupported,
+    /// The device failed or disappeared.
+    Lost,
+}
+impl DeviceError {
+    fn errno(self) -> Errno {
+        match self {
+            Self::Unsupported => Errno::EOPNOTSUPP,
+            Self::Lost => Errno::EIO,
+        }
+    }
+}
+
+/// Wakes the driver when a stream's `played` count may have moved. Called
+/// from any host thread, without locks the driver holds.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// A host audio device that opens streams.
+pub trait Sink {
+    /// Opens a stream for `format` that buffers at least `depth` granules.
+    /// The stream calls `wake` after its `played` count increases.
+    fn open(
+        &mut self,
+        format: Format,
+        depth: u32,
+        wake: Wake,
+    ) -> Result<Box<dyn Stream>, DeviceError>;
+}
+
+/// One opened device stream. Dropping it stops the device and discards
+/// granules it has not played.
+pub trait Stream: Send {
+    /// Takes a copy of one granule of exactly `granule_bytes()` bytes. Only
+    /// called while fewer than `depth` granules are unplayed.
+    fn queue(&mut self, granule: &[u8]) -> Result<(), DeviceError>;
+    /// How many queued granules the device has finished playing since the
+    /// stream opened. Monotonic and never above the number queued.
+    fn played(&self) -> Result<u64, DeviceError>;
+}
+
+/// A blocked caller and what it waits for.
+enum Pending<T> {
+    /// A granule copied at the call, queued once there is room.
+    Granule(T, Vec<u8>),
+    /// A drain: done once every queued granule has played.
+    Drain(T),
+}
+
+struct Port<T> {
+    format: Format,
+    stream: Box<dyn Stream>,
+    queued: u64,
+    /// Set by the first device failure; every later output is EIO.
+    failed: bool,
+    pending: Option<Pending<T>>,
+}
+impl<T> Port<T> {
+    /// Unplayed granules, or EIO (marking the port failed) if the device
+    /// failed or broke its monotonic contract.
+    fn unplayed(&mut self) -> Result<u64, Errno> {
+        if self.failed {
+            return Err(Errno::EIO);
+        }
+        match self.stream.played() {
+            Ok(played) if played <= self.queued => Ok(self.queued - played),
+            _ => {
+                self.failed = true;
+                Err(Errno::EIO)
+            }
+        }
+    }
+    fn queue(&mut self, bytes: &[u8]) -> Result<(), Errno> {
+        if let Err(e) = self.stream.queue(bytes) {
+            self.failed = true;
+            return Err(e.errno());
+        }
+        self.queued += 1;
+        Ok(())
+    }
+}
+
+/// The result of an output call that did not fail.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Queued (or drained) within the call.
+    Done,
+    /// The caller blocked; [`Ports::progress`] answers it later.
+    Blocked,
+}
+
+/// The audio output port table. `T` is the token of a blocked caller.
+pub struct Ports<T> {
+    sink: Box<dyn Sink>,
+    wake: Wake,
+    depth: u32,
+    ports: BTreeMap<u64, Port<T>>,
+    /// Handles start at 1 and are never reused.
+    next: u64,
+}
+impl<T> Ports<T> {
+    /// `depth` is 1 to MAX_DEPTH unplayed granules per port.
+    pub fn new(sink: Box<dyn Sink>, depth: u32, wake: Wake) -> Option<Self> {
+        (1..=MAX_DEPTH).contains(&depth).then(|| Self {
+            sink,
+            wake,
+            depth,
+            ports: BTreeMap::new(),
+            next: 1,
+        })
+    }
+    /// Opens a device stream and returns a new handle. EAGAIN at
+    /// MAX_PORTS, EOPNOTSUPP if the device refuses the format, EIO if it
+    /// fails. A refused open creates no handle. O(log P).
+    pub fn open(&mut self, format: Format) -> Result<u64, Errno> {
+        if self.ports.len() >= MAX_PORTS {
+            return Err(Errno::EAGAIN);
+        }
+        let stream = self
+            .sink
+            .open(format, self.depth, Arc::clone(&self.wake))
+            .map_err(DeviceError::errno)?;
+        let handle = self.next;
+        self.next += 1;
+        self.ports.insert(
+            handle,
+            Port {
+                format,
+                stream,
+                queued: 0,
+                failed: false,
+                pending: None,
+            },
+        );
+        Ok(handle)
+    }
+    /// The bytes one output on `handle` copies from the guest. EBADF for an
+    /// unknown or closed handle. O(log P).
+    pub fn granule_bytes(&self, handle: u64) -> Result<usize, Errno> {
+        self.ports
+            .get(&handle)
+            .map(|p| p.format.granule_bytes())
+            .ok_or(Errno::EBADF)
+    }
+    /// Submits one granule (`Some`, exactly `granule_bytes` long, else
+    /// EINVAL) or drains (`None`: done once everything queued has played).
+    /// A full port or an unfinished drain calls `block` and keeps the
+    /// caller's token (and a copy of its granule) until `progress`. EBADF
+    /// for a bad handle, EBUSY while another caller is blocked on the
+    /// port, EIO after a device failure, ENOMEM if the copy cannot be
+    /// allocated. O(log P + B) for B granule bytes.
+    pub fn output<E>(
+        &mut self,
+        handle: u64,
+        granule: Option<&[u8]>,
+        block: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Result<Step, Errno>, E> {
+        let depth = u64::from(self.depth);
+        let Some(port) = self.ports.get_mut(&handle) else {
+            return Ok(Err(Errno::EBADF));
+        };
+        if granule.is_some_and(|g| g.len() != port.format.granule_bytes()) {
+            return Ok(Err(Errno::EINVAL));
+        }
+        if port.pending.is_some() {
+            return Ok(Err(Errno::EBUSY));
+        }
+        let unplayed = match port.unplayed() {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
+        let pending = match granule {
+            None if unplayed == 0 => return Ok(Ok(Step::Done)),
+            Some(bytes) if unplayed < depth => return Ok(port.queue(bytes).map(|()| Step::Done)),
+            None => None,
+            Some(bytes) => {
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(bytes.len()).is_err() {
+                    return Ok(Err(Errno::ENOMEM));
+                }
+                copy.extend_from_slice(bytes);
+                Some(copy)
+            }
+        };
+        let token = block()?;
+        port.pending = Some(match pending {
+            Some(copy) => Pending::Granule(token, copy),
+            None => Pending::Drain(token),
+        });
+        Ok(Ok(Step::Blocked))
+    }
+    /// Closes a port and drops its stream. Returns the blocked caller's
+    /// token, if any, for the driver to answer ECANCELED. EBADF for a bad
+    /// handle. O(log P).
+    pub fn close(&mut self, handle: u64) -> Result<Option<T>, Errno> {
+        let port = self.ports.remove(&handle).ok_or(Errno::EBADF)?;
+        Ok(port.pending.map(Pending::token))
+    }
+    /// Whether any caller is blocked.
+    pub fn has_pending(&self) -> bool {
+        self.ports.values().any(|p| p.pending.is_some())
+    }
+    /// Answers every blocked caller the device has made room for: a
+    /// granule is queued then and answered `Ok`, a drain is answered `Ok`
+    /// once nothing is unplayed, and a device failure answers EIO. O(P)
+    /// for P <= MAX_PORTS open ports.
+    pub fn progress(&mut self, mut answer: impl FnMut(T, Result<(), Errno>)) {
+        let depth = u64::from(self.depth);
+        for port in self.ports.values_mut() {
+            let drain = match &port.pending {
+                None => continue,
+                Some(pending) => matches!(pending, Pending::Drain(_)),
+            };
+            let ready = match port.unplayed() {
+                Err(e) => Err(e),
+                Ok(0) => Ok(()),
+                Ok(n) if !drain && n < depth => Ok(()),
+                Ok(_) => continue,
+            };
+            let result = match port.pending.take() {
+                Some(Pending::Granule(token, bytes)) => {
+                    (token, ready.and_then(|()| port.queue(&bytes)))
+                }
+                Some(Pending::Drain(token)) => (token, ready),
+                None => continue,
+            };
+            answer(result.0, result.1);
+        }
+    }
+    /// Removes every blocked caller and returns their tokens, for session
+    /// cancellation. Ports stay open. O(P).
+    pub fn drain(&mut self) -> Vec<T> {
+        self.ports
+            .values_mut()
+            .filter_map(|p| p.pending.take().map(Pending::token))
+            .collect()
+    }
+    /// Open ports.
+    pub fn open_ports(&self) -> usize {
+        self.ports.len()
+    }
+}
+impl<T> Pending<T> {
+    fn token(self) -> T {
+        match self {
+            Self::Granule(token, _) | Self::Drain(token) => token,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "audio_out_tests.rs"]
+mod tests;

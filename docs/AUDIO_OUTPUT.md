@@ -1,0 +1,81 @@
+# Audio output ports (#137)
+
+`nw_exec::services::audio_out` is the device-submission half of #137: a
+port table over a host audio device. It does not decode media and has no
+media provider. It is not yet a `Service` and no import binds to it; the
+abstract services and their dispatcher wiring follow once the service family
+mask (#132) can take new variants. Binding a console import to them is the
+private requirement matrix's decision.
+
+## Contract
+
+- **Format.** `Format::new(channels, sample, granule, rate)` admits 1, 2 or
+  8 interleaved channels, signed 16-bit or binary32 little-endian samples, a
+  granule of 256 to 2048 frames in steps of 256, and 48 kHz. Everything else
+  is EINVAL, never rounded. One granule is at most 2048 x 8 x 4 = 64 KiB, so
+  the guest buffer fits one `MAX_COPY` checked copy.
+- **Open.** `Ports::open` opens a device `Stream` through the `Sink` and
+  returns a handle. Handles start at 1 and are never reused. A device that
+  cannot play the format is EOPNOTSUPP (no silent conversion or downmix), a
+  failed device is EIO, and more than `MAX_PORTS` (32) open ports is EAGAIN.
+  A refused open creates no handle and keeps no stream.
+- **Output.** `Ports::output(handle, Some(granule), block)` takes exactly
+  `granule_bytes()` bytes (else EINVAL). The granule is copied at the call,
+  so the guest owns its buffer again when the call returns. A port holds at
+  most `depth` (1 to 8) granules the device has not played. Below that the
+  granule is queued and the call is done; at it, the caller blocks with its
+  copied granule. `None` is a drain: done once every queued granule has
+  played. A second caller on a port that already has a blocked caller is
+  EBUSY. A bad or closed handle is EBADF.
+- **Completion.** `Ports::progress` answers blocked callers from the
+  device's `Stream::played` count only. The module has no clock: no amount
+  of polling or elapsed time completes a call without device progress. A
+  stream calls the `Wake` it was opened with after `played` grows, so the
+  driver can seal an epoch (the coordinator `Notifier`).
+- **Failure.** A device error from `queue` or `played`, or a `played` count
+  above the number queued, fails the port permanently: the blocked caller
+  and every later output are EIO. Nothing is dropped silently.
+- **Close.** `Ports::close` drops the stream, which stops the device and
+  discards unplayed granules, and returns the blocked caller's token for the
+  driver to answer ECANCELED, as a closed event's waiters are. `drain`
+  removes every blocked token for session cancellation and keeps the ports.
+
+## Costs
+
+For P <= 32 open ports and B <= 64 KiB granule bytes: `open`, `close` and
+`granule_bytes` are O(log P); `output` is O(log P + B) with at most one
+fallible B-byte allocation, only when it blocks; `progress`, `drain` and
+`has_pending` are O(P). Retained memory is at most one granule per port
+(2 MiB at the caps) plus what the device buffers (`depth` granules).
+
+## Decisions
+
+- Decision: copy the granule at the call, because the caller's buffer is
+  then never read after the call returns, whether it blocked or not (enforced
+  by `granules_are_copied_in_order_and_block_at_depth`).
+- Decision: completion comes only from the device's played count, because
+  a timer would report audio as played that no device played (enforced by
+  the same test's repeated `progress` with no device progress, and by
+  `device_thread_progress_wakes_driver`, run 100 times).
+- Decision: one blocked caller per port, EBUSY for a second, because an
+  unbounded per-port queue would let the guest grow host memory and its
+  order would be unspecified (enforced by the EBUSY assertions).
+- Decision: a device failure is permanent EIO for the port, because a lost
+  device's later reports cannot be trusted to account for granules it
+  dropped (enforced by `device_loss_is_eio_for_blocked_and_later_callers`
+  and `a_device_that_breaks_monotonicity_fails_the_port`).
+- Decision: only the format subset above, because those are the values the
+  public declaration leads describe; they are leads, not target evidence, so
+  every other value is refused rather than approximated
+  (`format_admits_exact_subset_only` covers every boundary).
+
+## Limits
+
+- No host device exists yet; tests use an authored manual device. A host
+  `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
+- The guest return values, handle encoding and error codes of the console
+  imports, the channel order of 8-channel output and whether output is
+  reached before the first screen are not established. They need private
+  target evidence and stay open in #137.
+- Media decode (compressed audio and video) has no provider and its imports
+  stay unsupported. It is a separate contract and keeps #137 open.

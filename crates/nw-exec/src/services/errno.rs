@@ -19,6 +19,8 @@ impl Errno {
     /// No such process: a thread handle that names no live or joinable
     /// thread.
     pub const ESRCH: Self = Self(3);
+    /// Input/output error: an audio output device failed or was lost.
+    pub const EIO: Self = Self(5);
     /// Bad file descriptor: unknown, closed or negative.
     pub const EBADF: Self = Self(9);
     /// Resource deadlock avoided: relocking an owned error-checking mutex,
