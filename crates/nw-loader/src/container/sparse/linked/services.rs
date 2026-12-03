@@ -106,10 +106,11 @@ pub fn summarize<R: Resolver>(
         {
             continue;
         }
-        // Mirrors BindingPlan::bind_services: only strong missing providers of
-        // the newer identity family with a function or object kind can bind.
+        // Mirrors BindingPlan::bind_services: only missing providers of the newer
+        // identity family with a function or object kind can bind. A weak import
+        // without a candidate is `UnresolvedWeakPolicy`, never `MissingProvider`,
+        // so no separate weak filter is needed here.
         let bound = req.outcome == Outcome::MissingProvider
-            && req.source.binding != 2
             && matches!(req.source.kind, 0 | 2)
             && req
                 .identity

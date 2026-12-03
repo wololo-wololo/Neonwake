@@ -91,7 +91,8 @@ manifest buffer for the short-lived worker process's lifetime.
 
 ### Syntax
 
-ASCII text. Lines end with LF; one CR immediately before LF is removed. Fields
+ASCII text. Lines end with LF; one CR immediately before LF is removed, and a CR
+anywhere else, including at the end of a final line without LF, refuses. Fields
 are separated by runs of spaces or tabs, and leading or trailing blanks are
 ignored. A line is blank, a whole-line comment whose first field starts with `#`,
 or one directive:

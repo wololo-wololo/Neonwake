@@ -213,6 +213,8 @@ impl Record {
             || counts[2] > linkage::MAX_DECLARATIONS as u64
             || counts[3] > MAX_INPUT
             || counts[4] > MAX_SYMBOLS
+            // Weak-policy rows are also unresolved symbol requirements.
+            || counts[4] > counts[6]
             || counts[5] > counts[2]
             || counts[6] > MAX_SYMBOLS
             || counts[7] > MAX_SYMBOLS - counts[6]
@@ -562,6 +564,8 @@ mod tests {
             // Unresolved and catalog-bound symbols exceed the symbol limit.
             (66, 4),
             (74, 4),
+            // More unresolved weak rows than unresolved symbol requirements.
+            (48, 6),
         ] {
             let mut bad = good;
             bad[index] = value;

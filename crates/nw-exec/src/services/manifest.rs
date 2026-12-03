@@ -70,14 +70,25 @@ impl std::error::Error for ManifestError {}
 fn refuse(line: usize, refusal: Refusal) -> ManifestError {
     ManifestError::Line { line, refusal }
 }
-/// Non-empty lines split on LF with one optional trailing CR removed, numbered
-/// from 1. A final LF does not start another line.
+/// Lines split on LF and numbered from 1; a final LF does not start another
+/// line. One CR immediately before an LF is removed. A CR at the end of a final
+/// line without LF is kept, so the encoding check refuses it.
 fn lines(text: &'static [u8]) -> impl Iterator<Item = (usize, &'static [u8])> {
     let body = text.strip_suffix(b"\n").unwrap_or(text);
+    let unterminated = body.len() == text.len();
+    let end = body.as_ptr_range().end;
     body.split(|&b| b == b'\n')
         .filter(move |_| !text.is_empty())
         .enumerate()
-        .map(|(i, line)| (i + 1, line.strip_suffix(b"\r").unwrap_or(line)))
+        .map(move |(i, line)| {
+            let last = line.as_ptr_range().end == end;
+            let line = if last && unterminated {
+                line
+            } else {
+                line.strip_suffix(b"\r").unwrap_or(line)
+            };
+            (i + 1, line)
+        })
 }
 fn tokens(line: &'static [u8]) -> impl Iterator<Item = &'static [u8]> {
     line.split(|&b| b == b' ' || b == b'\t')

@@ -65,7 +65,8 @@ reported by the link as `services-refused`.
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
 80-byte `NWSTART2` record with checked codes, a provider flag matching the request
-and bounded, mutually consistent counts. It never echoes arbitrary worker
+and bounded, mutually consistent counts (for example, uncovered records never
+exceed missing ones and weak rows never exceed unresolved symbol requirements). It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
 aggregate counts, provider mode (`none` or `manifest`), cleanup result and
 explicit zero guest instructions. Names,

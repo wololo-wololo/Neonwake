@@ -115,6 +115,14 @@ fn malformed_lines_refuse_with_their_line_number_only() {
         ),
         ("# caf\u{e9}\n".into(), 1, Refusal::Encoding),
         ("module a\r 0x1\n".into(), 1, Refusal::Encoding),
+        // A CR is accepted only immediately before LF, not at end of input.
+        ("module a 0x1\r".into(), 1, Refusal::Encoding),
+        (
+            "module a 0x1\r\nmodule b 0x1\r".into(),
+            2,
+            Refusal::Encoding,
+        ),
+        ("module a 0x1\r\r\n".into(), 1, Refusal::Encoding),
         ("module a 0x1\0\n".into(), 1, Refusal::Encoding),
         ("\n\nmodules a 0x1\n".into(), 3, Refusal::Directive),
         ("Module a 0x1\n".into(), 1, Refusal::Directive),
