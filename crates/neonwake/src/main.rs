@@ -84,8 +84,49 @@ fn details_json(details: &Details) -> String {
         details.non_coherent_atom_size
     );
     let missing = list(&details.missing, |name| quote(name));
+    let mesh = optional(details.mesh.as_ref(), mesh_json);
     format!(
-        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"limits":{limits},"formats":{formats}}}"#
+        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"limits":{limits},"formats":{formats},"mesh":{mesh}}}"#
+    )
+}
+
+/// `VK_EXT_mesh_shader` features and limits, with their Vulkan names.
+fn mesh_json(mesh: &nw_vulkan::mesh::MeshProfile) -> String {
+    let size = |s: [u32; 3]| format!("[{},{},{}]", s[0], s[1], s[2]);
+    format!(
+        concat!(
+            r#"{{"meshShader":{},"taskShader":{},"maxMeshWorkGroupTotalCount":{},"#,
+            r#""maxMeshWorkGroupCount":{},"maxMeshWorkGroupInvocations":{},"#,
+            r#""maxMeshWorkGroupSize":{},"maxMeshSharedMemorySize":{},"#,
+            r#""maxMeshPayloadAndSharedMemorySize":{},"maxMeshOutputMemorySize":{},"#,
+            r#""maxMeshPayloadAndOutputMemorySize":{},"maxMeshOutputComponents":{},"#,
+            r#""maxMeshOutputVertices":{},"maxMeshOutputPrimitives":{},"maxMeshOutputLayers":{},"#,
+            r#""meshOutputPerVertexGranularity":{},"meshOutputPerPrimitiveGranularity":{},"#,
+            r#""maxPreferredMeshWorkGroupInvocations":{},"#,
+            r#""prefersLocalInvocationVertexOutput":{},"prefersLocalInvocationPrimitiveOutput":{},"#,
+            r#""prefersCompactVertexOutput":{},"prefersCompactPrimitiveOutput":{}}}"#
+        ),
+        mesh.mesh_shader,
+        mesh.task_shader,
+        mesh.max_mesh_work_group_total_count,
+        size(mesh.max_mesh_work_group_count),
+        mesh.max_mesh_work_group_invocations,
+        size(mesh.max_mesh_work_group_size),
+        mesh.max_mesh_shared_memory_size,
+        mesh.max_mesh_payload_and_shared_memory_size,
+        mesh.max_mesh_output_memory_size,
+        mesh.max_mesh_payload_and_output_memory_size,
+        mesh.max_mesh_output_components,
+        mesh.max_mesh_output_vertices,
+        mesh.max_mesh_output_primitives,
+        mesh.max_mesh_output_layers,
+        mesh.mesh_output_per_vertex_granularity,
+        mesh.mesh_output_per_primitive_granularity,
+        mesh.max_preferred_mesh_work_group_invocations,
+        mesh.prefers_local_invocation_vertex_output,
+        mesh.prefers_local_invocation_primitive_output,
+        mesh.prefers_compact_vertex_output,
+        mesh.prefers_compact_primitive_output,
     )
 }
 

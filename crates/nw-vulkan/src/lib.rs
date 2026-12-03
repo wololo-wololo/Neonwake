@@ -5,6 +5,7 @@
 mod check;
 mod gpu;
 pub mod guest;
+pub mod mesh;
 mod messages;
 #[cfg(windows)]
 mod present;
@@ -69,6 +70,8 @@ pub enum Error {
     UnsupportedWave,
     /// Guest inputs do not match the module's interface.
     GuestInterface,
+    /// The device fails a requirement of the mesh path, named by the rejection.
+    UnsupportedMesh(mesh::Rejection),
     Vulkan(vk::Result),
 }
 
@@ -113,6 +116,8 @@ pub struct Details {
     pub non_coherent_atom_size: u64,
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
+    /// `None` if the device lacks `VK_EXT_mesh_shader`.
+    pub mesh: Option<mesh::MeshProfile>,
     uuid: DeviceUuid,
 }
 
@@ -356,6 +361,8 @@ impl Context {
         };
         let has_reconvergence = has(ash::khr::shader_maximal_reconvergence::NAME);
         let has_barycentric = has(ash::khr::fragment_shader_barycentric::NAME);
+        let has_mesh = has(ash::ext::mesh_shader::NAME);
+        let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -369,10 +376,13 @@ impl Context {
         if has_barycentric {
             features = features.push_next(&mut barycentric);
         }
+        if has_mesh {
+            features = features.push_next(&mut mesh_features);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
         // available. The chain holds distinct, correctly typed structures that
-        // are exclusively borrowed for the call. The reconvergence and
-        // barycentric structures are chained only when the device has their
+        // are exclusively borrowed for the call. The reconvergence, barycentric
+        // and mesh structures are chained only when the device has their
         // extensions.
         unsafe {
             self.instance
@@ -386,11 +396,16 @@ impl Context {
         let mut properties11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut mesh_properties = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut properties11)
             .push_next(&mut properties12)
             .push_next(&mut properties13);
-        // SAFETY: as above, with three distinct property structures.
+        if has_mesh {
+            properties = properties.push_next(&mut mesh_properties);
+        }
+        // SAFETY: as above, with distinct property structures, the mesh one
+        // only when the device has its extension.
         unsafe {
             self.instance
                 .get_physical_device_properties2(device, &mut properties)
@@ -429,6 +444,18 @@ impl Context {
             (
                 "subgroupSizeControl",
                 features13.subgroup_size_control == vk::TRUE,
+            ),
+            (
+                "computeFullSubgroups",
+                features13.compute_full_subgroups == vk::TRUE,
+            ),
+            (
+                "meshShader",
+                has_mesh && mesh_features.mesh_shader == vk::TRUE,
+            ),
+            (
+                "taskShader",
+                has_mesh && mesh_features.task_shader == vk::TRUE,
             ),
             ("shaderMaximalReconvergence", reconverges),
             (
@@ -495,6 +522,7 @@ impl Context {
                     (name, support.optimal_tiling_features.as_raw())
                 })
                 .collect(),
+            mesh: has_mesh.then(|| mesh::MeshProfile::new(&mesh_features, &mesh_properties)),
         }
     }
 }
@@ -543,6 +571,7 @@ mod tests {
                 min_storage_buffer_alignment: 0,
                 non_coherent_atom_size: 0,
                 formats: Vec::new(),
+                mesh: None,
             }),
         }
     }

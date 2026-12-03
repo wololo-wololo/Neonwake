@@ -6,7 +6,7 @@ use std::io::Cursor;
 use ash::vk;
 
 use crate::gpu::{Buffer, Features, Gpu, Object};
-use crate::{Context, Error, Profile, profiles};
+use crate::{Context, Error, Profile, mesh, profiles};
 
 const WORDS: u32 = 16 << 10;
 /// Must match `local_size_x` in `sentinel.comp`.
@@ -35,16 +35,18 @@ enum Check {
     Copy,
     Compute,
     Triangle,
+    Mesh,
 }
 
 impl Check {
-    const ALL: [Self; 3] = [Self::Copy, Self::Compute, Self::Triangle];
+    const ALL: [Self; 4] = [Self::Copy, Self::Compute, Self::Triangle, Self::Mesh];
 
     fn name(self) -> &'static str {
         match self {
             Self::Copy => "buffer-round-trip",
             Self::Compute => "compute-sentinel",
             Self::Triangle => "offscreen-triangle",
+            Self::Mesh => "offscreen-mesh",
         }
     }
 
@@ -57,7 +59,9 @@ impl Check {
                 .map(|(i, word)| word.wrapping_mul(3).wrapping_add(i) ^ 0xa5a5_a5a5)
                 .flat_map(u32::to_le_bytes)
                 .collect(),
-            Self::Triangle => (0..EXTENT)
+            // The mesh check's culled triangle must leave no pixel, so its
+            // image is the triangle check's.
+            Self::Triangle | Self::Mesh => (0..EXTENT)
                 .flat_map(|y| (0..EXTENT).map(move |x| x + 2 * y <= 62))
                 .flat_map(|covered| match covered {
                     true => [0xff, 0x00, 0x33, 0x99],
@@ -163,11 +167,15 @@ impl CheckResult {
 
     /// Whether this result counts as a test of the device. A device outside the
     /// base profile is untested. So is one that cleanly lacks the explicit
-    /// presentation-fence capability, which is checked before any object is
-    /// created. Validation messages make it a failure again.
+    /// presentation-fence capability or a mesh requirement, which are checked
+    /// before any object is created. Validation messages make it a failure
+    /// again.
     pub fn tested(&self) -> bool {
-        self.profile.is_supported()
-            && !(self.result == Err(Error::UnsupportedPresentation) && self.messages.is_empty())
+        let skipped = matches!(
+            self.result,
+            Err(Error::UnsupportedPresentation | Error::UnsupportedMesh(_))
+        );
+        self.profile.is_supported() && !(skipped && self.messages.is_empty())
     }
 }
 
@@ -562,31 +570,65 @@ pub(crate) unsafe fn triangle_pipeline(
     // `spirv-val`: they define `main`, have no resources, and the vertex
     // shader's inputs are those of `vertex_input`. The only fragment output
     // is a float color at location 0, which matches the `FORMAT` attachment.
-    unsafe { graphics_pipeline(gpu, layout, (vertex, fragment), &vertex_input, &[FORMAT]) }
+    unsafe {
+        graphics_pipeline(
+            gpu,
+            layout,
+            Geometry::Vertex(vertex, &vertex_input),
+            fragment,
+            &[FORMAT],
+        )
+    }
 }
 
-/// A graphics pipeline drawing triangle lists with `stages` (vertex, then
-/// fragment) to single-sampled color attachments of `formats`, `EXTENT` by
-/// `EXTENT` pixels, without blending, culling or depth.
+/// The stage before rasterization of a [`graphics_pipeline`].
+#[derive(Clone, Copy)]
+pub(crate) enum Geometry<'a> {
+    /// A vertex shader fed by this vertex input, drawing triangle lists.
+    Vertex(
+        vk::ShaderModule,
+        &'a vk::PipelineVertexInputStateCreateInfo<'a>,
+    ),
+    /// A mesh shader, with no vertex input or input assembly, requiring
+    /// `subgroup_size` and full subgroups when set.
+    Mesh {
+        module: vk::ShaderModule,
+        subgroup_size: Option<u32>,
+        full_subgroups: bool,
+    },
+}
+
+/// A graphics pipeline drawing with `geometry`, then `fragment`, to
+/// single-sampled color attachments of `formats`, `EXTENT` by `EXTENT` pixels,
+/// without blending, culling or depth.
 ///
 /// # Safety
 ///
 /// The caller must ensure that both modules are live children of `gpu`,
 /// valid for the device's enabled features, with entry points `main` of their
-/// stage whose interfaces match each other, `vertex_input` and, at location
-/// k, an output of the class of `formats[k]` (an integer format needs an
-/// integer output); that their resources are exactly those of `layout`, a
-/// live layout `gpu` owns; that each format supports color attachments; that
-/// there are at most `maxColorAttachments` formats and the interface between
-/// the stages fits the device's component limits; and that the pipeline is
-/// only used with dynamic rendering to such attachments.
+/// stage whose interfaces match each other, the vertex input if any and, at
+/// location k, an output of the class of `formats[k]` (an integer format
+/// needs an integer output); that their resources are exactly those of
+/// `layout`, a live layout `gpu` owns; that each format supports color
+/// attachments; that there are at most `maxColorAttachments` formats and the
+/// interface between the stages fits the device's component limits; and that
+/// the pipeline is only used with dynamic rendering to such attachments.
+///
+/// For [`Geometry::Mesh`], `gpu` must also have enabled `meshShader`, and the
+/// mesh module must be within the device's mesh limits. A required subgroup
+/// size needs `subgroupSizeControl` enabled, `MESH` in
+/// `requiredSubgroupSizeStages`, a power of two in the device's subgroup size
+/// range and a workgroup of at most `maxComputeWorkgroupSubgroups` subgroups
+/// of it. Full subgroups need `computeFullSubgroups` enabled and a workgroup
+/// X size that is a multiple of the required, or else default, subgroup size.
+/// [`crate::mesh::check`] checks all of these against the profile.
 ///
 /// If this succeeds, the pipeline is live until `gpu` is dropped.
 pub(crate) unsafe fn graphics_pipeline(
     gpu: &mut Gpu,
     layout: vk::PipelineLayout,
-    (vertex, fragment): (vk::ShaderModule, vk::ShaderModule),
-    vertex_input: &vk::PipelineVertexInputStateCreateInfo,
+    geometry: Geometry,
+    fragment: vk::ShaderModule,
     formats: &[vk::Format],
 ) -> Result<vk::Pipeline, Error> {
     let stage = |stage, module| {
@@ -595,10 +637,26 @@ pub(crate) unsafe fn graphics_pipeline(
             .module(module)
             .name(c"main")
     };
-    let stages = [
-        stage(vk::ShaderStageFlags::VERTEX, vertex),
-        stage(vk::ShaderStageFlags::FRAGMENT, fragment),
-    ];
+    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+    let first = match geometry {
+        Geometry::Vertex(vertex, _) => stage(vk::ShaderStageFlags::VERTEX, vertex),
+        Geometry::Mesh {
+            module,
+            subgroup_size,
+            full_subgroups,
+        } => {
+            let mut first = stage(vk::ShaderStageFlags::MESH_EXT, module);
+            if full_subgroups {
+                first = first.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if let Some(size) = subgroup_size {
+                required.required_subgroup_size = size;
+                first = first.push_next(&mut required);
+            }
+            first
+        }
+    };
+    let stages = [first, stage(vk::ShaderStageFlags::FRAGMENT, fragment)];
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewports = [vk::Viewport {
@@ -625,22 +683,29 @@ pub(crate) unsafe fn graphics_pipeline(
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     let mut rendering =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
-    let infos = [vk::GraphicsPipelineCreateInfo::default()
+    let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
-        .vertex_input_state(vertex_input)
-        .input_assembly_state(&assembly)
         .viewport_state(&viewport)
         .rasterization_state(&rasterization)
         .multisample_state(&multisample)
         .color_blend_state(&blend)
         .layout(layout)
-        .push_next(&mut rendering)];
+        .push_next(&mut rendering);
+    // Mesh pipelines have no vertex input or input assembly state.
+    let infos = [match geometry {
+        Geometry::Vertex(_, vertex_input) => info
+            .vertex_input_state(vertex_input)
+            .input_assembly_state(&assembly),
+        Geometry::Mesh { .. } => info,
+    }];
     // SAFETY: `vkCreateGraphicsPipelines` needs live objects, existing entry
     // points with matching interfaces, complete state within limits, and
     // `dynamicRendering`, as there is no render pass. The precondition gives
     // the modules, entry points, interfaces, layout, formats and their limits. The state
     // needs no optional feature, and `Gpu::device` enables dynamic rendering.
-    // All borrowed state outlives the call.
+    // A mesh stage's feature, subgroup size and full-subgroup requirements are
+    // the precondition's. All borrowed state, including `required`, outlives
+    // the call.
     let pipeline = single(unsafe {
         gpu.device()
             .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
@@ -773,6 +838,104 @@ unsafe fn record_triangle(
     unsafe { record_draw(gpu, commands, pipeline, readback, 0, None, None) }
 }
 
+/// What the mesh check's pipeline needs. Every output is counted as a whole
+/// location, 4 components of 4 bytes, which is the most it can occupy.
+///
+/// Decision: require a subgroup size of 32, or the device's maximum if lower,
+/// with full subgroups, because 32 invocations then form whole subgroups and
+/// the guest path will require a fixed host subgroup size the same way.
+fn mesh_requirements(profile: &Profile) -> mesh::Requirements {
+    let max = profile.details.as_ref().map_or(0, |d| d.max_subgroup_size);
+    mesh::Requirements {
+        // These match `mesh.mesh`, as a unit test checks.
+        local_size: [MESH_INVOCATIONS, 1, 1],
+        output_vertices: 6,
+        output_primitives: 2,
+        // `Position`, then `CullPrimitiveEXT`.
+        output_components: 8,
+        vertex_output_bytes: 16,
+        primitive_output_bytes: 16,
+        // `vec2 positions[6]` and `uvec2 counts`.
+        shared_memory_bytes: 56,
+        subgroup_size: Some(MESH_INVOCATIONS.min(max)),
+        full_subgroups: true,
+        subgroup_operations: (vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT)
+            .as_raw(),
+        maximal_reconvergence: true,
+    }
+}
+
+/// Must match `local_size_x` in `mesh.mesh`.
+const MESH_INVOCATIONS: u32 = 32;
+
+/// Records one mesh workgroup drawing to a new target, and a copy of its
+/// pixels to `readback`.
+///
+/// # Safety
+///
+/// As for [`record_triangle`]. `gpu` must also have enabled `meshShader`,
+/// `subgroupSizeControl`, `computeFullSubgroups` and maximal reconvergence,
+/// and [`mesh::check`] must have accepted `required`, from
+/// [`mesh_requirements`], for its device.
+unsafe fn record_mesh(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    readback: Buffer,
+    required: mesh::Requirements,
+) -> Result<(), Error> {
+    // SAFETY: no set layouts or push ranges are passed.
+    let layout = unsafe { pipeline_layout(gpu, &[], &[]) }?;
+    // SAFETY: both shaders were compiled for Vulkan 1.3 and passed `spirv-val`.
+    // The mesh shader needs `MeshShadingEXT`, `GroupNonUniformBallot` in the
+    // mesh stage and maximal reconvergence, which the precondition enables
+    // and the accepted requirements show the device supports.
+    let (module, fragment) = unsafe {
+        (
+            shader(gpu, include_bytes!("../shaders/mesh.mesh.spv"))?,
+            shader(gpu, include_bytes!("../shaders/triangle.frag.spv"))?,
+        )
+    };
+    let geometry = Geometry::Mesh {
+        module,
+        subgroup_size: required.subgroup_size,
+        full_subgroups: required.full_subgroups,
+    };
+    // SAFETY: both modules define `main` and have no resources. The mesh
+    // shader writes only `Position` and the fragment shader reads nothing.
+    // Its only output is a float color at location 0, matching the `FORMAT`
+    // attachment. `mesh::check` accepted `required`, which states the mesh
+    // shader's workgroup, outputs, shared memory, subgroup size and full
+    // subgroups, and the precondition enables the features they need.
+    let pipeline = unsafe { graphics_pipeline(gpu, layout, geometry, fragment, &[FORMAT]) }?;
+    let functions = ash::ext::mesh_shader::Device::new(&gpu.context().instance, gpu.device());
+    let (image, view) = target(gpu, FORMAT)?;
+    let clear = vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        },
+    };
+    // SAFETY: the preconditions give `commands` and `readback`. The pipeline
+    // was made with `Geometry::Mesh` for one `FORMAT` attachment and no
+    // descriptors, the target is new, and `functions` belong to `gpu`'s
+    // device, which enabled `VK_EXT_mesh_shader`.
+    unsafe {
+        record_rendering(
+            gpu,
+            commands,
+            Rendering {
+                pipeline,
+                sets: None,
+                targets: &[(image, view, FORMAT)],
+                clear,
+                mesh: Some(&functions),
+            },
+            (readback, 0),
+            None,
+            None,
+        )
+    }
+}
+
 /// # Safety
 /// As for record_triangle; output_offset addresses 64*64*4 valid output bytes.
 /// `pipeline` came from [`triangle_pipeline`] on `gpu`, with `fetched` set
@@ -809,6 +972,7 @@ pub(crate) unsafe fn record_draw(
                 sets: None,
                 targets: &[(image, view, FORMAT)],
                 clear,
+                mesh: None,
             },
             (readback, output_offset),
             vertices,
@@ -824,9 +988,12 @@ pub(crate) struct Rendering<'a> {
     pub sets: Option<(vk::PipelineLayout, &'a [vk::DescriptorSet])>,
     pub targets: &'a [(vk::Image, vk::ImageView, vk::Format)],
     pub clear: vk::ClearValue,
+    /// Present for a mesh pipeline, which is drawn with one workgroup.
+    pub mesh: Option<&'a ash::ext::mesh_shader::Device>,
 }
 
-/// Records a draw of three vertices with `rendering`, and copies of its
+/// Records a draw of three vertices, or with `mesh` one mesh workgroup, with
+/// `rendering`, and copies of its
 /// targets' pixels to `readback` from its offset: target k's tightly packed
 /// after the k targets before it.
 ///
@@ -848,7 +1015,10 @@ pub(crate) struct Rendering<'a> {
 ///   bound `VERTEX_BUFFER` with six initialized f32 values at its offset, and
 ///   `arguments`, if present, a validated `INDIRECT_BUFFER` with one draw of
 ///   at most three vertices, one instance, and an in-range first vertex,
-///   their producers' writes made visible to their consuming stages.
+///   their producers' writes made visible to their consuming stages;
+/// - `mesh`, if present, holds the functions of `gpu`'s device, `pipeline`
+///   was made with [`Geometry::Mesh`], and `vertices` and `arguments` are
+///   absent.
 pub(crate) unsafe fn record_rendering(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -864,6 +1034,7 @@ pub(crate) unsafe fn record_rendering(
         sets,
         targets,
         clear,
+        mesh,
     } = rendering;
     let to_color: Vec<_> = targets
         .iter()
@@ -960,7 +1131,10 @@ pub(crate) unsafe fn record_rendering(
         if let Some((buffer, offset)) = vertices {
             device.cmd_bind_vertex_buffers(commands, 0, &[buffer.handle], &[offset]);
         }
-        if let Some(buffer) = arguments {
+        if let Some(mesh) = mesh {
+            // One workgroup is within every group-count limit.
+            mesh.cmd_draw_mesh_tasks(commands, 1, 1, 1);
+        } else if let Some(buffer) = arguments {
             device.cmd_draw_indirect(commands, buffer.handle, 0, 1, 16);
         } else {
             device.cmd_draw(commands, 3, 1, 0, 0);
@@ -1068,7 +1242,9 @@ unsafe fn record_words(
 /// # Safety
 ///
 /// The caller must ensure that the arguments meet the requirements of
-/// [`Gpu::new`] and that `size` is the length of `check.expected()`.
+/// [`Gpu::new`] and that `size` is the length of `check.expected()`. `mesh`
+/// must be present exactly for [`Check::Mesh`], and [`mesh::check`] must have
+/// accepted it for this device.
 unsafe fn run(
     context: Context,
     physical: vk::PhysicalDevice,
@@ -1076,10 +1252,34 @@ unsafe fn run(
     check: Check,
     size: usize,
     probe: Option<Probe>,
+    mesh: Option<mesh::Requirements>,
 ) -> Result<Vec<u8>, Error> {
+    debug_assert_eq!(mesh.is_some(), check == Check::Mesh);
     let messages = context.messages();
-    // SAFETY: this function's preconditions include those of `Gpu::new`.
-    let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
+    // Mesh features are enabled only for the mesh check, whose gate found
+    // them supported, so other checks run on devices without them.
+    let (extensions, features): (&[&std::ffi::CStr], _) = match mesh {
+        Some(required) => (
+            &[
+                ash::ext::mesh_shader::NAME,
+                ash::khr::shader_maximal_reconvergence::NAME,
+            ],
+            Features {
+                mesh_shader: true,
+                subgroup_size_control: required.subgroup_size.is_some(),
+                full_subgroups: required.full_subgroups,
+                maximal_reconvergence: required.maximal_reconvergence,
+                ..Features::default()
+            },
+        ),
+        None => (&[], Features::default()),
+    };
+    // SAFETY: this function's preconditions include those of `Gpu::new`. With
+    // `mesh`, the accepted requirements show that the device has
+    // `VK_EXT_mesh_shader` and every feature requested, and maximal
+    // reconvergence, whose extension is listed. Neither extension needs an
+    // instance extension beyond Vulkan 1.3.
+    let mut gpu = unsafe { Gpu::new(context, physical, family, extensions, features) }?;
     // SAFETY: expected output is never empty, so `size` is not zero, and the
     // usage is one transfer flag.
     let readback = unsafe { gpu.buffer(size, Usage::TRANSFER_DST, Memory::HOST_VISIBLE) }?;
@@ -1087,11 +1287,13 @@ unsafe fn run(
     let compute = check == Check::Compute;
     // SAFETY: `commands` is recording outside rendering, by `begin`. `readback`
     // is new, with the required usage. By the precondition, its size is
-    // `EXTENT * EXTENT * 4` for the triangle and `WORDS * 4` otherwise. Nothing
-    // has been submitted, and nothing will be if `probe` is set.
+    // `EXTENT * EXTENT * 4` for the triangle and mesh and `WORDS * 4`
+    // otherwise. Nothing has been submitted, and nothing will be if `probe` is
+    // set. `mesh` was accepted, and `gpu` enabled what it needs above.
     unsafe {
-        match check {
-            Check::Triangle => record_triangle(&mut gpu, commands, readback)?,
+        match (check, mesh) {
+            (_, Some(required)) => record_mesh(&mut gpu, commands, readback, required)?,
+            (Check::Triangle, None) => record_triangle(&mut gpu, commands, readback)?,
             _ => record_words(&mut gpu, commands, readback, compute, probe)?,
         }
     }
@@ -1152,12 +1354,36 @@ fn check_device(
     let result = match family {
         Some(family) if profile.is_supported() => {
             let expected = check.expected();
-            // SAFETY: `physical` was enumerated from `context`. A supported
-            // profile means Vulkan 1.3 with `synchronization2` and
-            // `dynamicRendering`, and `family` came from this device's graphics
-            // and compute families. The size is `expected.len()`.
-            unsafe { run(context, physical, family, check, expected.len(), probe) }
-                .map(|output| output == expected)
+            // The mesh gate runs before any object is created.
+            let mesh = match check {
+                Check::Mesh => {
+                    let required = mesh_requirements(&profile);
+                    mesh::check(&profile, &required)
+                        .map(|()| Some(required))
+                        .map_err(Error::UnsupportedMesh)
+                }
+                _ => Ok(None),
+            };
+            mesh.and_then(|mesh| {
+                // SAFETY: `physical` was enumerated from `context`. A supported
+                // profile means Vulkan 1.3 with `synchronization2` and
+                // `dynamicRendering`, and `family` came from this device's
+                // graphics and compute families. The size is
+                // `expected.len()`, and `mesh` is present, and accepted, only
+                // for the mesh check.
+                unsafe {
+                    run(
+                        context,
+                        physical,
+                        family,
+                        check,
+                        expected.len(),
+                        probe,
+                        mesh,
+                    )
+                }
+            })
+            .map(|output| output == expected)
         }
         _ => Err(Error::UnsupportedDevice),
     };
@@ -1263,6 +1489,73 @@ mod tests {
         let covered = triangle.chunks(4).filter(|pixel| pixel[0] == 0xff);
         // Rows 0 to 31 cover 63, 61, ..., 1 pixels, which is 32 squared.
         assert_eq!(covered.count(), 1024);
+    }
+
+    /// The committed mesh module has the shape the check and issue #88 need:
+    /// workgroup memory, one barrier before the one `OpSetMeshOutputsEXT`,
+    /// culling, maximal reconvergence, and the output counts of
+    /// [`mesh_requirements`].
+    #[test]
+    fn mesh_module_matches_its_requirements() {
+        const EXECUTION_MODE: u32 = 16;
+        const VARIABLE: u32 = 59;
+        const MEMBER_DECORATE: u32 = 72;
+        const CONTROL_BARRIER: u32 = 224;
+        const SET_MESH_OUTPUTS: u32 = 5295;
+        const OUTPUT_VERTICES: u32 = 26;
+        const OUTPUT_PRIMITIVES: u32 = 5270;
+        const MAXIMALLY_RECONVERGES: u32 = 6023;
+        const WORKGROUP: u32 = 4;
+        const BUILT_IN: u32 = 11;
+        const CULL_PRIMITIVE: u32 = 5299;
+
+        let words =
+            ash::util::read_spv(&mut Cursor::new(include_bytes!("../shaders/mesh.mesh.spv")))
+                .unwrap();
+        let mut instructions = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            assert!(count > 0);
+            instructions.push((words[at] & 0xffff, &words[at + 1..at + count]));
+            at += count;
+        }
+        let position = |opcode| instructions.iter().position(|&(op, _)| op == opcode);
+        let count = |opcode| instructions.iter().filter(|&&(op, _)| op == opcode).count();
+        let mode = |mode| {
+            instructions
+                .iter()
+                .find(|&&(op, operands)| op == EXECUTION_MODE && operands[1] == mode)
+                .map(|&(_, operands)| operands[2..].to_vec())
+        };
+        let required = mesh_requirements(&crate::tests::profile(None));
+        assert_eq!(count(SET_MESH_OUTPUTS), 1);
+        assert_eq!(count(CONTROL_BARRIER), 1);
+        assert!(position(CONTROL_BARRIER) < position(SET_MESH_OUTPUTS));
+        let shared = instructions
+            .iter()
+            .filter(|&&(op, operands)| op == VARIABLE && operands[2] == WORKGROUP);
+        assert_eq!(shared.count(), 2);
+        assert!(instructions.iter().any(|&(op, operands)| {
+            op == MEMBER_DECORATE && operands[2..] == [BUILT_IN, CULL_PRIMITIVE]
+        }));
+        assert_eq!(mode(OUTPUT_VERTICES), Some(vec![required.output_vertices]));
+        assert_eq!(
+            mode(OUTPUT_PRIMITIVES),
+            Some(vec![required.output_primitives])
+        );
+        assert_eq!(mode(MAXIMALLY_RECONVERGES), Some(Vec::new()));
+        assert_eq!(required.local_size, [32, 1, 1]);
+        // No device: the size is 0 and the gate rejects it.
+        assert_eq!(required.subgroup_size, Some(0));
+    }
+
+    #[test]
+    fn mesh_rejection_is_untested_not_failed() {
+        let rejection = Error::UnsupportedMesh(mesh::Rejection::Feature("meshShader"));
+        assert!(!result(Err(rejection), &[]).tested());
+        assert!(result(Err(rejection), &["VUID-x"]).tested());
+        assert_eq!(Check::Mesh.expected(), Check::Triangle.expected());
     }
 
     fn result(result: Result<bool, Error>, messages: &[&str]) -> CheckResult {

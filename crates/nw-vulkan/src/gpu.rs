@@ -127,6 +127,11 @@ pub struct Features {
     /// interpolation). The caller must also pass
     /// `VK_KHR_fragment_shader_barycentric` in the extensions.
     pub fragment_barycentric: bool,
+    /// Lets a pipeline have mesh stages. The caller must also pass
+    /// `VK_EXT_mesh_shader` in the extensions.
+    pub mesh_shader: bool,
+    /// Lets a compute, mesh or task stage require full subgroups.
+    pub full_subgroups: bool,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -279,8 +284,9 @@ impl Gpu {
     /// extension that the device `extensions` depend on, that it supports every
     /// feature `optional` requests, and that `extensions` holds
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
-    /// reconvergence and `VK_KHR_fragment_shader_barycentric` if it requests
-    /// fragment barycentrics. Unsupported presentation extensions are an
+    /// reconvergence, `VK_KHR_fragment_shader_barycentric` if it requests
+    /// fragment barycentrics and `VK_EXT_mesh_shader` if it requests mesh
+    /// shaders. Unsupported presentation extensions are an
     /// error.
     pub unsafe fn new(
         context: Context,
@@ -324,6 +330,7 @@ impl Gpu {
             .synchronization2(true)
             .dynamic_rendering(true)
             .subgroup_size_control(optional.subgroup_size_control)
+            .compute_full_subgroups(optional.full_subgroups)
             .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory)
             .shader_demote_to_helper_invocation(optional.demote_to_helper);
         let core = vk::PhysicalDeviceFeatures::default()
@@ -350,6 +357,11 @@ impl Gpu {
             .fragment_shader_barycentric(true);
         if optional.fragment_barycentric {
             info = info.push_next(&mut barycentric);
+        }
+        // Task shaders are not used, so only `meshShader` is enabled.
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+        if optional.mesh_shader {
+            info = info.push_next(&mut mesh);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.
