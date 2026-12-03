@@ -124,9 +124,18 @@ touched, including another live thread's words. The error is
 `Error::Tls(tls::Error::UnprovenTcb)` (`tls-unproven-tcb-word`). This covers
 FS-relative operands and the same words reached through the loaded self
 pointer. The static TLS service, errno word and stacks lie outside the extent.
-An `Entry` built without a pool (the fixture page or authored registers)
-carries `TcbGuard::NONE`, because no emulator-written TCB exists there. The
-native fixture runtime already admits only FS displacements from -64 to -8.
+
+Service copies through guest pointers are checked the same way. Starting a
+pool thread binds the pool's guard to its coordinator with `bind_pool`.
+Session roots and created threads are started this way. A second, different pool is `StaleCapability`.
+`ServiceAccess::read`/`write` then refuse an overlap before copying, so a
+guest cannot pass a TCB word to an output parameter or an input buffer. Only
+the pool's own block write (`write_block`) fills those words. An `Entry`
+built without a pool (the fixture page or authored registers) carries
+`TcbGuard::NONE`, because no emulator-written TCB exists there. The same
+holds for `Machine::step` with authored `Registers`. The native fixture
+runtime does not use the guard: it admits only FS displacements from -64 to
+-8, which lie below tp.
 
 Admitting another word is a deliberate code change. It needs the evidence
 listed in [the TCB and argument evidence gates](STARTUP_TCB_ARGUMENT_EVIDENCE.md).
@@ -139,10 +148,12 @@ brute-force oracle. It covers the exact first profile, a wider TCB and a
 non-zero self word. The `initial_abi` Machine tests use both canonical
 backends to cover the self word, a static TLS read through it, the DTV and
 thread words, narrow, straddling and write accesses, created threads reading
-another thread's words, and a constructor refused before the entry. Cost:
-at most one division and five comparisons per guest memory access, with no
+another thread's words, service copies, a reserved thread's block write and
+a constructor refused before the entry. Cost: one division and a constant
+number of comparisons per guest memory access or service copy, with no
 allocation. The guard adds 40 bytes to each `Registers`, `Entry`,
-`ThreadBlock` and `ThreadPool`.
+`ThreadBlock`, `ThreadPool` and coordinator state. It also adds 40 bytes to
+the Machine's per-step scalar copy and each saved callback frame.
 
 ## Canonical execution update (3 December 2026)
 

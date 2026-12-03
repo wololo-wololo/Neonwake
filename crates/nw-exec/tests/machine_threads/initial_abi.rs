@@ -106,6 +106,56 @@ fn an_unproven_word_in_a_constructor_prevents_the_entry() {
     }
 }
 
+/// A service copying through a guest pointer is refused on the same words,
+/// before any byte moves, while a reserved thread's own block write still
+/// fills them.
+#[test]
+fn service_copies_refuse_unproven_words_and_created_blocks_still_start() {
+    for native in [false, true] {
+        let mut other = None;
+        let s = setup_before_start(&[0xc3], native, 2, &[], |memory, base| {
+            other = Some(pool(memory, base.0 + 0x80_0000, 1));
+        });
+        let other = other.unwrap();
+        let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
+        let mut sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
+        let t =
+            GuestThread::start_reserved(&s.coordinator, &mut sealed, &s.pool, &request(s.pc), 1)
+                .unwrap();
+        let tp = t.tp().0;
+        let tls = Err(Error::Tls(TlsError::UnprovenTcb));
+        let copies = s
+            .coordinator
+            .service(&mut sealed, |a| {
+                let mut word = [0; 8];
+                Ok([
+                    a.read(GuestVa(tp), &mut word)
+                        .map(|()| u64::from_le_bytes(word)),
+                    a.read(GuestVa(tp + 8), &mut word).map(|()| 0),
+                    a.read(GuestVa(tp - 4), &mut word).map(|()| 0),
+                    a.write(GuestVa(tp + 16), &[1; 8]).map(|()| 0),
+                    a.write(GuestVa(tp), &[1; 8]).map(|()| 0),
+                    a.write(GuestVa(tp - 16), &7u64.to_le_bytes()).map(|()| 7),
+                ])
+            })
+            .unwrap();
+        assert_eq!(copies, [Ok(tp), tls, tls, tls, tls, Ok(7)]);
+        let created =
+            GuestThread::start_reserved(&s.coordinator, &mut sealed, &s.pool, &request(s.pc), 2)
+                .unwrap();
+        // A second pool would bring other words: one guard per session.
+        assert!(matches!(
+            GuestThread::start_reserved(&s.coordinator, &mut sealed, &other, &request(s.pc), 3),
+            Err(Error::StaleCapability)
+        ));
+        s.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        assert_eq!(created.run_machine(&s.machine, 10).result, Ok(0));
+        assert_eq!(t.run_machine(&s.machine, 10).result, Ok(0));
+        close(&s);
+        other.lock().unwrap().close().unwrap();
+    }
+}
+
 /// The companion caller contract is unproven, so the runner must not derive
 /// constructor registers from the entry's argument block: a constructor sees
 /// exactly the supplied values (zero stays zero, never an envp pointer).

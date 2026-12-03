@@ -498,6 +498,10 @@ impl ThreadPool {
         release_regions(port, &mut self.regions).map_err(Error::from)
     }
 
+    /// The TCB/DTV words every block of this pool refuses ([`TcbGuard`]).
+    pub fn tcb(&self) -> TcbGuard {
+        self.tcb
+    }
     pub fn plan(&self) -> &StaticTlsPlan {
         &self.plan
     }

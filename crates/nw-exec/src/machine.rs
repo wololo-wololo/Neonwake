@@ -54,7 +54,9 @@ pub struct Registers {
     pub gs: u64,
     /// Not architectural: the thread pool's emulator-written TCB/DTV words,
     /// which every memory access refuses except a psABI self word read
-    /// ([`TcbGuard`]). Read-only like the segment bases.
+    /// ([`TcbGuard`]). Read-only like the segment bases. Runs take it from
+    /// their [`crate::tls::Entry`]; a caller of [`Machine::step`] with
+    /// authored registers supplies it (`Default` is [`TcbGuard::NONE`]).
     pub tcb: TcbGuard,
 }
 impl Default for Registers {
@@ -229,6 +231,8 @@ impl Machine {
     }
     /// One instruction, committing registers only after its memory operation.
     /// Returns logical import/return events; no native callback or host PC leaks.
+    /// An authored single-step entry point: the TCB guard is the supplied
+    /// `r.tcb`, so pooled-thread execution uses [`Self::run`] with an `Entry`.
     pub fn step<P: MemoryPort>(
         &self,
         p: &mut Participant<P>,
