@@ -6,6 +6,7 @@ use std::{fmt, ops::Range};
 
 pub mod dynamic;
 pub mod linkage;
+pub mod parameters;
 mod payload;
 mod programs;
 pub mod sparse;

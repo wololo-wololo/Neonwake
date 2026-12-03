@@ -95,7 +95,7 @@ impl Drop for Reservation {
         self.live.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
-pub(super) struct Bytes {
+pub(in crate::container) struct Bytes {
     pub data: Vec<u8>,
     pub reservation: Reservation,
 }
