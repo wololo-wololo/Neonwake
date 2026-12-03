@@ -34,6 +34,17 @@ pub const BUTTONS: [u16; 14] = [
     XINPUT_GAMEPAD_BACK,
 ];
 
+/// Every mask in [`BUTTONS`]; `read` clears all other bits.
+const KNOWN: u16 = {
+    let mut all = 0;
+    let mut i = 0;
+    while i < BUTTONS.len() {
+        all |= BUTTONS[i];
+        i += 1;
+    }
+    all
+};
+
 /// One connected gamepad's raw state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gamepad {
@@ -53,21 +64,35 @@ pub fn read(port: u8) -> io::Result<Option<Gamepad>> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut state = XINPUT_STATE::default();
-    // SAFETY: `state` is a live, writable, properly aligned XINPUT_STATE
-    // for the whole call, and `port` is a valid user index (< 4).
+    // SAFETY:
+    // Operation: the FFI call `XInputGetState(dwUserIndex, pState)`.
+    // Required contract (DEPENDENCY LEMMA, the documented Win32 XInput API as
+    // bound by the pinned `windows-sys`): `pState` points to an `XINPUT_STATE`
+    // the callee may write for the duration of the call; `dwUserIndex` is a
+    // user index (out-of-range ones are reported as an error code, not UB).
+    // The callee does not retain `pState` after it returns.
+    // Evidence:
+    // - TYPE FACT: `&mut state` coerces to a non-null, aligned `*mut
+    //   XINPUT_STATE` to a live, initialized local of exactly that `repr(C)`
+    //   type, valid for reads and writes of its whole size.
+    // - LOCAL FACT: the exclusive borrow lasts for the call, so no other
+    //   access path to `state` exists while the callee writes it.
+    // - LOCAL FACT: `port < PORTS` (4) was checked above and is not mutated.
+    // Postcondition: `state` holds plain integers only, so any bytes the
+    // callee wrote are valid for its fields; nothing outlives the call.
     let result = unsafe { XInputGetState(u32::from(port), &mut state) };
     match result {
         ERROR_SUCCESS => {
             let pad = state.Gamepad;
-            let known = BUTTONS.iter().fold(0, |all, b| all | b);
             Ok(Some(Gamepad {
-                buttons: pad.wButtons & known,
+                buttons: pad.wButtons & KNOWN,
                 triggers: [pad.bLeftTrigger, pad.bRightTrigger],
                 sticks: [pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY],
             }))
         }
         ERROR_DEVICE_NOT_CONNECTED => Ok(None),
-        code => Err(io::Error::from_raw_os_error(code as i32)),
+        // Win32 error codes are DWORDs; `io::Error` stores them bit-cast.
+        code => Err(io::Error::from_raw_os_error(code.cast_signed())),
     }
 }
 
@@ -83,6 +108,7 @@ mod tests {
             all | b
         });
         assert_eq!(all.count_ones(), 14);
+        assert_eq!(all, KNOWN);
     }
 
     /// Real host call; this machine may or may not have a gamepad, so only
@@ -91,7 +117,7 @@ mod tests {
     fn reads_every_port_and_refuses_others() {
         for port in 0..PORTS {
             if let Some(pad) = read(port).unwrap() {
-                assert_eq!(pad.buttons & !BUTTONS.iter().fold(0, |a, b| a | b), 0);
+                assert_eq!(pad.buttons & !KNOWN, 0);
             }
         }
         assert_eq!(read(PORTS).unwrap_err().kind(), io::ErrorKind::InvalidInput);

@@ -70,7 +70,9 @@ pub const NEUTRAL: Controls = Controls {
 /// What a source reports for one port at one read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
+    /// No device is connected at the port.
     Disconnected,
+    /// A device is connected; `focused` is whether the host window has focus.
     Connected { controls: Controls, focused: bool },
 }
 
@@ -84,6 +86,7 @@ pub trait Source: Send {
 /// Why a profile was refused. Redacted: input indexes only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileError {
+    /// More than [`USERS_MAX`] users.
     TooMany,
     /// A user id of 0 or `NO_USER`.
     User(usize),
@@ -307,6 +310,7 @@ pub struct Step {
 /// Why a fixture was refused. Redacted: step indexes only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixtureError {
+    /// More than [`FIXTURE_MAX`] steps.
     TooMany,
     /// A port at or above `PORTS`.
     Port(usize),
@@ -314,6 +318,7 @@ pub enum FixtureError {
     Buttons(usize),
     /// A step not strictly after the previous one in (port, at) order.
     Order(usize),
+    /// The step allocation failed.
     Allocation,
 }
 
