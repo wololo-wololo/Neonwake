@@ -392,28 +392,46 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
+    // A variant missing from ALL is not covered by `fits`: its bit past the
+    // width is refused, never wrapped onto another service's bit.
+    assert_eq!(bit_at(Mask::BITS - 1), Some(1 << (Mask::BITS - 1)));
+    assert_eq!(bit_at(Mask::BITS), None);
+    assert_eq!(bit_at(Mask::BITS + 1), None);
+    assert_eq!(bit_at(u32::MAX), None);
+}
+
+/// Every family leader, in declaration order.
+fn leaders() -> impl Iterator<Item = Service> {
+    Service::ALL.into_iter().filter(|s| family(*s) == *s)
 }
 
 #[test]
-fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
-    // The pre-#132 runtime fold, widened to u64 once ALL outgrew u32 (#134).
-    let old = |f: u8| -> u64 {
+fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
+    // The pre-#132 runtime fold, in the mask's width, is the oracle of the
+    // const table: each leader's entry is exactly its family, every other
+    // entry is empty, and the families partition `Service::ALL`.
+    let old = |f: Service| -> Mask {
         Service::ALL
             .iter()
             .filter(|s| family(**s) == f)
-            .fold(0, |bits, s| bits | (1u64 << *s as u32))
+            .fold(0, |bits, s| bits | (1 << *s as u32))
     };
     let mut union: Mask = 0;
-    for f in 0..FAMILIES as u8 {
-        assert_eq!(complete(f), Mask::from(old(f)), "family {f}");
-        assert_ne!(complete(f), 0, "family {f} is non-empty");
+    for f in Service::ALL {
+        assert_eq!(complete(f), old(f), "family {f:?}");
+        let leader = family(f) == f;
+        assert_eq!(complete(f) != 0, leader, "only {f:?}'s leader has a set");
+        if leader {
+            assert_ne!(complete(f) & bit(f).unwrap(), 0, "{f:?} leads itself");
+        }
         assert_eq!(union & complete(f), 0, "families are disjoint");
         union |= complete(f);
     }
     assert_eq!(union.count_ones() as usize, Service::ALL.len());
     for s in Service::ALL {
-        assert_eq!(bit(s).count_ones(), 1);
-        assert_ne!(complete(family(s)) & bit(s), 0);
+        let bit = bit(s).unwrap();
+        assert_eq!(bit.count_ones(), 1);
+        assert_ne!(complete(family(s)) & bit, 0);
     }
 }
 
@@ -452,20 +470,20 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
     };
     // Each family alone and complete admits; dropping any one member, or
     // splitting it across library versions, refuses with Ownership.
-    for f in 0..FAMILIES as u8 {
+    for f in leaders() {
         let members: Vec<Service> = Service::ALL
             .into_iter()
             .filter(|s| family(*s) == f)
             .collect();
         assert!(members.len() <= MEMBER_NIDS.len());
-        assert!(build(&members, false).is_ok(), "family {f} complete");
+        assert!(build(&members, false).is_ok(), "family {f:?} complete");
         for skip in 0..members.len() {
             let mut partial = members.clone();
             partial.remove(skip);
             if !partial.is_empty() {
                 assert!(
                     matches!(build(&partial, false), Err(Error::Ownership)),
-                    "family {f} without member {skip}"
+                    "family {f:?} without member {skip}"
                 );
             }
         }

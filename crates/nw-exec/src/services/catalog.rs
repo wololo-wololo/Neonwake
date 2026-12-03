@@ -35,60 +35,73 @@ pub struct Catalog {
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
 type Mask = u64;
-/// Number of abstract families [`family`] returns (0..FAMILIES).
-const FAMILIES: usize = 11;
-const fn family(service: Service) -> u8 {
+/// The abstract family of `service`, named by its leader: one of its own
+/// members, by convention the first declared. A new family is one new arm
+/// naming its own leader, so there is no family number to pick and two
+/// branches adding families cannot collide (`fits` checks the leader).
+const fn family(service: Service) -> Service {
     use Service::*;
     match service {
-        FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => 0,
-        EventCreate | EventSignal | EventWait | EventClose => 1,
-        MutexCreate | MutexLock | MutexTrylock | MutexUnlock | MutexClose => 2,
+        FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
+        EventCreate | EventSignal | EventWait | EventClose => EventCreate,
+        MutexCreate | MutexLock | MutexTrylock | MutexUnlock | MutexClose => MutexCreate,
         ThreadCreate | ThreadExit | ThreadJoin | ThreadDetach | ThreadSelf | KeyCreate
-        | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => 3,
-        PosixClockGettime => 4,
-        StaticTlsGetAddr => 5,
-        CxaExitRegister | CxaExitFinalize => 6,
+        | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => ThreadCreate,
+        PosixClockGettime => PosixClockGettime,
+        StaticTlsGetAddr => StaticTlsGetAddr,
+        CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         // Each lifecycle service is its own family: a title may import any
         // one of them without the others (docs/MODULE_LIFECYCLE.md).
-        SystemModuleLoad => 7,
-        SystemModuleUnload => 8,
-        ImageLoadStart => 9,
-        ImageStopUnload => 10,
+        SystemModuleLoad => SystemModuleLoad,
+        SystemModuleUnload => SystemModuleUnload,
+        ImageLoadStart => ImageLoadStart,
+        ImageStopUnload => ImageStopUnload,
     }
 }
-/// Whether every service fits the mask and `Service::ALL` is dense in
-/// declaration order (so the largest discriminant is `ALL.len() - 1`).
+/// Whether every service fits the mask, `Service::ALL` is dense in
+/// declaration order (so the largest discriminant is `ALL.len() - 1`), and
+/// every family's leader is a member of that same family.
 const fn fits(all: &[Service], bits: u32) -> bool {
     let mut i = 0;
     while i < all.len() {
-        if all[i] as usize != i || family(all[i]) as usize >= FAMILIES {
+        let leader = family(all[i]);
+        if all[i] as usize != i || family(leader) as usize != leader as usize {
             return false;
         }
         i += 1;
     }
     all.len() <= bits as usize
 }
-// Adding a service past `Mask::BITS` fails the build, not a shift.
+// Adding a service past `Mask::BITS`, or naming a family by a service
+// outside it, fails the build.
 const _: () = assert!(
     fits(&Service::ALL, Mask::BITS),
-    "Service::ALL must be dense and fit the catalog family Mask; widen Mask"
+    "Service::ALL must be dense and fit the catalog family Mask (widen Mask), \
+     and each family must be named by one of its own members"
 );
-const fn bit(service: Service) -> Mask {
-    1 << service as u32
+/// The bit of the service at `index`, or `None` past `Mask::BITS`. `fits`
+/// covers `Service::ALL` only, not a variant left out of it; a plain shift
+/// would wrap that one onto another service's bit in release builds.
+const fn bit_at(index: u32) -> Option<Mask> {
+    (1 as Mask).checked_shl(index)
 }
-/// The exact service set of each family, built once at compile time.
-const COMPLETE: [Mask; FAMILIES] = {
-    let mut complete = [0; FAMILIES];
+const fn bit(service: Service) -> Option<Mask> {
+    bit_at(service as u32)
+}
+/// The exact service set of each family, indexed by its leader's
+/// discriminant (other entries stay empty), built once at compile time.
+const COMPLETE: [Mask; Service::ALL.len()] = {
+    let mut complete = [0; Service::ALL.len()];
     let mut i = 0;
     while i < Service::ALL.len() {
         let s = Service::ALL[i];
-        complete[family(s) as usize] |= bit(s);
+        complete[family(s) as usize] |= bit(s).expect("fits");
         i += 1;
     }
     complete
 };
-/// O(1).
-fn complete(f: u8) -> Mask {
+/// The members of the family led by `f`. O(1).
+fn complete(f: Service) -> Mask {
     COMPLETE[f as usize]
 }
 fn key(identity: Identity<'_>) -> ProviderKey<'_> {
@@ -158,7 +171,7 @@ impl Catalog {
             let mut end = start;
             let mut bits: Mask = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= bit(handlers[order[end]].expect("checked handler"));
+                bits |= bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?;
                 end += 1;
             }
             if bits != complete(g.0) {
