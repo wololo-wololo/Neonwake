@@ -467,6 +467,15 @@ reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
 
 ## Guest threads: `nw_exec::thread::GuestThread` (slice 6)
 
+Before admission or any TLS/frame write, `GuestThread::start` requires the pool's
+canonical `Memory` identity to match the coordinator's port. `ModelPort` compares
+the shared address-space owner in O(1); clones match, independently created
+memories do not even when their guest VA layouts coincide. A mismatch is
+`StaleCapability`; ports that cannot prove identity default to
+`UnsupportedProfile`. Rejection consumes no participant or pool slot and cannot
+overwrite another address space's same-address TLS. This check grants no byte
+access: existing epoch leases and range/permission checks still govern writes.
+
 A guest thread is one pool slot (TLS block and guest stack) bound to one
 coordinator `Participant` and run on the native runtime (Windows x64 only,
 like `Runtime`). The module (`src/thread.rs`) is `#![forbid(unsafe_code)]`.

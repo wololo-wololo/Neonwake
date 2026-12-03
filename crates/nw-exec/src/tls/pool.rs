@@ -381,7 +381,7 @@ impl ThreadPool {
             .get(block.slot)
             .is_some_and(|slot| self.busy & (1 << block.slot) != 0 && slot.token == block.token)
     }
-    pub(super) fn memory(&self) -> &Memory {
+    pub(crate) fn memory(&self) -> &Memory {
         &self.memory
     }
 

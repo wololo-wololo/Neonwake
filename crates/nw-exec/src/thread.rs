@@ -65,7 +65,9 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     ///
     /// `request` must be an [`EntryKind::Call`](crate::tls::EntryKind::Call)
     /// entry for the native runtime ([`Runtime::run_entry`]). Errors:
-    /// admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
+    /// [`Error::StaleCapability`] when the pool belongs to another Memory
+    /// (checked before admission or writes), `UnsupportedProfile` when the port
+    /// cannot prove memory identity; admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
     /// participants, `Closed`/`Cancelled`), `Tls(Exhausted)` with every slot
     /// running, `Tls(..)` for an invalid request (including one rejected
     /// after the slot was taken), and the participant's write errors
@@ -82,8 +84,9 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         request: &EntryRequest,
         tag: u64,
     ) -> Result<Self, Error> {
-        let mut participant = coordinator.enter()?;
         let mut slots = lock(pool);
+        coordinator.check_memory(slots.memory())?;
+        let mut participant = coordinator.enter()?;
         let mut block = match slots.start_by(|at, bytes| participant.write(at, bytes)) {
             Ok(block) => block,
             Err(error) => {
