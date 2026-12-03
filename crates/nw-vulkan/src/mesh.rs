@@ -109,23 +109,29 @@ pub struct Requirements {
 impl Requirements {
     /// Output memory as the spec's mesh-output formula computes it: each
     /// count padded to the device's granularity, times its element size.
-    /// Computed in `u64`, so it cannot overflow.
+    /// Saturates at `u64::MAX` for oversized requirements, which remains above
+    /// every Vulkan `u32` output-memory limit.
     pub fn output_memory(&self, mesh: &MeshProfile) -> u64 {
         let padded = |count: u32, granularity: u32| {
             u64::from(count).next_multiple_of(u64::from(granularity.max(1)))
         };
-        padded(
+        let vertices = padded(
             self.output_vertices,
             mesh.mesh_output_per_vertex_granularity,
-        ) * u64::from(self.vertex_output_bytes)
-            + padded(
-                self.output_primitives,
-                mesh.mesh_output_per_primitive_granularity,
-            ) * u64::from(self.primitive_output_bytes)
+        )
+        .saturating_mul(u64::from(self.vertex_output_bytes));
+        let primitives = padded(
+            self.output_primitives,
+            mesh.mesh_output_per_primitive_granularity,
+        )
+        .saturating_mul(u64::from(self.primitive_output_bytes));
+        vertices.saturating_add(primitives)
     }
 
     fn invocations(&self) -> u64 {
-        self.local_size.iter().map(|&d| u64::from(d)).product()
+        self.local_size
+            .iter()
+            .fold(1_u64, |n, &d| n.saturating_mul(u64::from(d)))
     }
 }
 
@@ -139,6 +145,8 @@ pub enum Rejection {
     Extension(&'static str),
     /// The device lacks the named feature.
     Feature(&'static str),
+    /// A workgroup dimension must contain at least one invocation.
+    ZeroLocalSize { axis: usize },
     /// The named limit is below the requirement.
     Limit {
         name: &'static str,
@@ -162,6 +170,7 @@ impl fmt::Display for Rejection {
             Self::Vulkan13 => f.write_str("Vulkan 1.3 is not supported"),
             Self::Extension(name) => write!(f, "{name} is not supported"),
             Self::Feature(name) => write!(f, "{name} is not supported"),
+            Self::ZeroLocalSize { axis } => write!(f, "local size[{axis}] must be nonzero"),
             Self::Limit {
                 name,
                 device,
@@ -217,6 +226,9 @@ pub fn check(profile: &Profile, required: &Requirements) -> Result<(), Rejection
         return Err(Rejection::Feature("meshShader"));
     }
     let [x, y, z] = required.local_size;
+    if let Some(axis) = required.local_size.iter().position(|&size| size == 0) {
+        return Err(Rejection::ZeroLocalSize { axis });
+    }
     let [max_x, max_y, max_z] = mesh.max_mesh_work_group_size;
     limit("maxMeshWorkGroupSize[0]", max_x.into(), x.into())?;
     limit("maxMeshWorkGroupSize[1]", max_y.into(), y.into())?;
@@ -398,6 +410,46 @@ mod tests {
     #[test]
     fn the_paired_shape_at_subgroup_32_fits_the_recorded_device() {
         assert_eq!(check(&device(), &requirements()), Ok(()));
+    }
+
+    #[test]
+    fn oversized_invocation_count_never_wraps_or_panics() {
+        let mut required = requirements();
+        required.local_size = [u32::MAX; 3];
+        assert_eq!(required.invocations(), u64::MAX);
+    }
+
+    #[test]
+    fn oversized_output_memory_never_wraps_or_panics() {
+        let mut required = requirements();
+        required.output_vertices = u32::MAX;
+        required.output_primitives = u32::MAX;
+        required.vertex_output_bytes = u32::MAX;
+        required.primitive_output_bytes = u32::MAX;
+        assert_eq!(
+            required.output_memory(device().details.as_ref().unwrap().mesh.as_ref().unwrap()),
+            u64::MAX
+        );
+        let mut profile = device();
+        mesh(&mut profile).mesh_output_per_vertex_granularity = u32::MAX - 1;
+        required.output_primitives = 0;
+        assert_eq!(required.output_memory(mesh(&mut profile)), u64::MAX);
+        required.output_primitives = u32::MAX;
+        required.output_vertices = 0;
+        mesh(&mut profile).mesh_output_per_primitive_granularity = u32::MAX - 1;
+        assert_eq!(required.output_memory(mesh(&mut profile)), u64::MAX);
+    }
+
+    #[test]
+    fn zero_local_dimensions_are_rejected() {
+        for axis in 0..3 {
+            let mut required = requirements();
+            required.local_size[axis] = 0;
+            assert_eq!(
+                check(&device(), &required),
+                Err(Rejection::ZeroLocalSize { axis })
+            );
+        }
     }
 
     #[test]
