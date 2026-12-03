@@ -118,12 +118,21 @@ impl PoolCreateError {
             .as_ref()
             .map_or(0, |cleanup| cleanup.regions.len())
     }
-    /// Retry remaining releases without waiting. O(T) for T retained regions;
-    /// success means all construction resources were released. Failure keeps
+    /// Retry remaining releases without waiting. O(T) metadata traversal and
+    /// at most 2T unmap/free calls for T retained regions: tree operations add
+    /// O(T(log M + log B)) for M mappings/B backings, plus host release costs.
+    /// Success means all construction resources were released. Failure keeps
     /// the unfinished records for another attempt.
     pub fn retry_cleanup(&mut self) -> Result<(), Error> {
+        let Some(cleanup) = &self.cleanup else {
+            return Ok(());
+        };
+        let memory = cleanup.memory.clone();
+        self.retry_cleanup_with(&memory)
+    }
+    fn retry_cleanup_with(&mut self, port: &impl Port) -> Result<(), Error> {
         if let Some(cleanup) = &mut self.cleanup {
-            release_regions(&cleanup.memory, &mut cleanup.regions)?;
+            release_regions(port, &mut cleanup.regions)?;
             self.cleanup = None;
         }
         Ok(())
