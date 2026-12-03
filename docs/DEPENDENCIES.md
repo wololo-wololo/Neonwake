@@ -21,7 +21,7 @@ include the required licence notices in any binary release.
 | `libloading` | 0.8.9 | ISC | Used by `ash` to load Vulkan at run time |
 | `cfg-if` | 1.0.5 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` |
 | `smallvec` | 1.16.6 | MIT (offered as MIT OR Apache-2.0) | Small operand lists in `nw-shader`, pinned with `=` |
-| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush and worker fault calls in `nw-host`; presentation window in `nw-vulkan`; Windows only, pinned with `=` |
+| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush, worker fault and diagnostic worker supervisor calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
 | `iced-x86` | 1.21.0 | MIT | x86-64 instruction decoding behind `nw-exec`'s private decoder adapter (#63), pinned with `=` |
@@ -41,7 +41,14 @@ other crates' notices still need to be added before any binary release.
 - **`windows-sys` features:** `Win32_Foundation`, `Win32_Security` (a type needed by the
   mapping API), `Win32_System_Memory`, `Win32_System_SystemInformation`, and for
   executable memory and the fatal fault handler `Win32_System_Diagnostics_Debug`,
-  `Win32_System_Threading` and `Win32_System_Kernel`.
+  `Win32_System_Threading` and `Win32_System_Kernel`. The Windows diagnostic worker
+  supervisor (`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`) adds
+  `Win32_System_JobObjects` (the containing Job and its limits), `Win32_System_Pipes`
+  (local named output pipes), `Win32_Storage_FileSystem` (opening pipe and `NUL`
+  handles and `ReadFile`) and `Win32_System_IO` (the `OVERLAPPED` type in the pipe and
+  read signatures), and uses `Win32_System_Threading` for process creation, attribute
+  lists, resume, wait and termination. These are features of the same pinned
+  `windows-sys` 0.61.2; they add no package to `Cargo.lock`.
 - **`windows-sys` features in `nw-vulkan`:** `Win32_Foundation`, `Win32_Graphics_Gdi` (a
   type needed by the window class), `Win32_System_LibraryLoader` and
   `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.
