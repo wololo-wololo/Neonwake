@@ -1212,3 +1212,134 @@ fn reservations_count_toward_the_limit_and_need_a_sealed_epoch() {
     assert_eq!(coordinator.failure(), None);
     other.close(foreign).map_err(|e| e.1).unwrap();
 }
+
+/// A deterministic generator (xorshift64*) for the stress test below.
+struct Rng(u64);
+impl Rng {
+    fn new(round: u64, stream: u64) -> Self {
+        Self((round << 8 | stream).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// Targeted wakeups lose no wakeup: 64 participants make random import
+/// calls and safepoint polls and some exit early, while the driver answers
+/// each call at random with a reply or a block, completes earlier blocks at
+/// random, notifies itself, and ends every round with cancellation (in the
+/// CPU or sealed phase), close or abort. A readmitted participant that was
+/// never woken keeps `quiesce` waiting (bounded by LONG); a driver that was
+/// never woken does too; every reply is checked against its own caller.
+#[test]
+fn sixty_four_participants_under_random_traffic_lose_no_wakeup() {
+    const ROUNDS: u64 = 16;
+    const EPOCHS: u64 = 200;
+    let answer = |call: Request| value(call.args[0] ^ call.args[1]);
+    for round in 0..ROUNDS {
+        let coordinator = start(&memory());
+        let notifier = coordinator.notifier();
+        let guests: Vec<_> = (0..MAX_PARTICIPANTS)
+            .map(|_| coordinator.enter().unwrap())
+            .collect();
+        let (done, results) = mpsc::channel();
+        for (index, mut guest) in (0..).zip(guests) {
+            let done = done.clone();
+            thread::spawn(move || {
+                let mut rng = Rng::new(round, index);
+                let mut calls = 0u64;
+                let result = 'run: loop {
+                    match rng.below(256) {
+                        0 => break Ok(calls),
+                        1..160 => {
+                            let call = request(1, [rng.next(), index, 0, 0, 0, 0]);
+                            match guest.call(call) {
+                                Ok(reply) => {
+                                    assert_eq!(reply, answer(call), "slot {index}");
+                                    calls += 1;
+                                }
+                                Err(error) => break Err(error),
+                            }
+                        }
+                        _ => {
+                            for _ in 0..rng.below(64) {
+                                if let Err(error) = guest.safepoint() {
+                                    break 'run Err(error);
+                                }
+                            }
+                        }
+                    }
+                };
+                guest.exit();
+                done.send(result).unwrap();
+            });
+        }
+        drop(done);
+        let mut rng = Rng::new(round, 255);
+        let mut tokens: Vec<(WaitToken, Request, u64)> = Vec::new();
+        let last = EPOCHS / 2 + rng.below(EPOCHS / 2);
+        let ending = rng.below(4);
+        for epoch in 0..=last {
+            if rng.below(4) == 0 {
+                notifier.notify();
+            }
+            if rng.below(2) == 0 {
+                let wait = Duration::from_micros(rng.below(200));
+                coordinator.wait_for_request(wait).unwrap();
+            }
+            if epoch == last && ending == 0 {
+                coordinator.cancel(); // in the CPU phase, participants running
+            }
+            let mut sealed = seal_now(&coordinator);
+            if epoch == last {
+                match ending {
+                    0 => coordinator.close(sealed).map_err(|e| e.1).unwrap(),
+                    1 => {
+                        coordinator.cancel();
+                        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+                    }
+                    2 => coordinator.close(sealed).map_err(|e| e.1).unwrap(),
+                    _ => coordinator
+                        .abort(sealed, Error::Host)
+                        .map_err(|e| e.1)
+                        .unwrap(),
+                }
+                break;
+            }
+            for (id, call) in sealed.requests().collect::<Vec<_>>() {
+                if rng.below(4) == 0 {
+                    let token = coordinator.block(&mut sealed, id).unwrap();
+                    tokens.push((token, call, epoch));
+                } else {
+                    coordinator.respond(&mut sealed, id, answer(call)).unwrap();
+                }
+            }
+            let mut kept = Vec::new();
+            for (token, call, blocked) in tokens.drain(..) {
+                if blocked < epoch && rng.below(2) == 0 {
+                    let reply = answer(call);
+                    coordinator.complete(&mut sealed, token, reply).unwrap();
+                } else {
+                    kept.push((token, call, blocked));
+                }
+            }
+            tokens = kept;
+            coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        }
+        // Every participant ends: an early exit, or the round's ending.
+        for _ in 0..MAX_PARTICIPANTS {
+            let result = results.recv_timeout(LONG).expect("a participant hung");
+            assert!(
+                matches!(result, Ok(_) | Err(Error::Cancelled | Error::Closed)),
+                "round {round}: {result:?}"
+            );
+        }
+        drop(tokens);
+    }
+}
