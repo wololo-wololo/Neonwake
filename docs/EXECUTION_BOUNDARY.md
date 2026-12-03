@@ -203,9 +203,15 @@ that allocation until worker exit; it cannot produce successful cleanup evidence
 
 ## Remaining work before title boot
 
+The general CPU path (#63) starts with the [execution coordinator](EXECUTION_COORDINATOR.md):
+participant roster, safepoints, import phase transfers and the #64 memory-port contract.
+
 Console-specific containers/modules, complete required import services, broader
 instruction and data-pointer translation, ELF/console TLS metadata/relocations and
-module lifecycle still need their own validated profiles. Native unwinding, dynamic
+module lifecycle still need their own validated profiles. The
+[static TLS plan and thread pool](TLS_LIFECYCLE.md) are the first #66 slices.
+A bounded iced-x86 decoder adapter exists as an experiment that admits nothing;
+see [CPU_DECODER.md](CPU_DECODER.md). Native unwinding, dynamic
 code mutation and unconstrained guest callbacks are rejected. Integration with CPU
 services and guest GPU submission must preserve canonical ownership and ordered
 writeback; these tests do not establish GPU unified-memory coherence. Real title

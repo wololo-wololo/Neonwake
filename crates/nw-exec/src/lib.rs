@@ -1,12 +1,15 @@
 //! Audited, bounded Windows x64 fixture execution. Not a general native sandbox.
 //! See docs/EXECUTION_BOUNDARY.md for the supported instruction and ABI contract.
 mod audit;
+pub mod coordinator;
+mod decode;
 pub mod fixture;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
 pub mod services;
+pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
 
@@ -34,6 +37,20 @@ pub enum Error {
     ImportPanic,
     Cancelled,
     UnsupportedHost,
+    /// The address mode, layout or access form is outside the admitted profile.
+    UnsupportedProfile,
+    /// A capability from another coordinator or an earlier epoch/space.
+    StaleCapability,
+    /// An operation in the wrong phase, or a duplicate one.
+    OutOfOrder,
+    /// Admission is closed for now; a later deliberate attempt may succeed.
+    Busy,
+    /// Participants did not all acknowledge in time; the session is closed.
+    QuiescenceTimeout,
+    /// A participant ended without exiting; its stop is unproved.
+    ParticipantLost,
+    /// The session failed or was closed.
+    Closed,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -56,6 +73,13 @@ impl Error {
             Self::ImportPanic => "import-panic",
             Self::Cancelled => "cancelled",
             Self::UnsupportedHost => "unsupported-host",
+            Self::UnsupportedProfile => "unsupported-profile",
+            Self::StaleCapability => "stale-capability",
+            Self::OutOfOrder => "out-of-order",
+            Self::Busy => "busy",
+            Self::QuiescenceTimeout => "quiescence-timeout",
+            Self::ParticipantLost => "participant-lost",
+            Self::Closed => "closed",
         }
     }
 }
