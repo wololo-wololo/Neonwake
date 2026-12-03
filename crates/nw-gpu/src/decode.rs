@@ -978,6 +978,9 @@ impl Pass<'_, '_> {
                     state.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
                     state.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
                 ];
+                let shared_vgprs = state.compute_rsrc3.and_then(|value| {
+                    waves::shared_vgpr_blocks(RegSpace::Sh, waves::reg::COMPUTE_PGM_RSRC3, value)
+                });
                 self.shader_work = true;
                 self.stats.dispatches += 1;
                 self.key(Kind::Compute);
@@ -986,13 +989,7 @@ impl Pass<'_, '_> {
                     shader: GuestVa(u64::from(hi & 0xFF) << 40 | u64::from(lo) << 8),
                     threads,
                     wave32: initiator & initiator::CS_W32_EN != 0,
-                    shared_vgprs: state.compute_rsrc3.and_then(|value| {
-                        waves::shared_vgpr_blocks(
-                            RegSpace::Sh,
-                            waves::reg::COMPUTE_PGM_RSRC3,
-                            value,
-                        )
-                    }),
+                    shared_vgprs,
                 }
             }
             op::INDEX_TYPE => {

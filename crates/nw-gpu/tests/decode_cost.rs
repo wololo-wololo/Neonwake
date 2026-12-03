@@ -9,9 +9,9 @@
 //! Every fixture here is authored: register offsets and values are arbitrary
 //! and no captured command buffer is used.
 use nw_gpu::{
-    decode::{Decoded, Decoder, Error, Queue, Reason, RegSpace, decode, reg},
+    decode::{Decoded, Decoder, Error, Op, Queue, Reason, RegSpace, decode, reg},
     pm4::op,
-    type3_header,
+    type3_header, waves,
 };
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -306,10 +306,24 @@ fn random_submission(rng: &mut Rng, queue: Queue) -> (Vec<u32>, Vec<u32>) {
     (root, child)
 }
 
-/// FNV-1a over the debug form, which spells out every decoded field.
+/// FNV-1a over the debug form of fields present in the pre-#111 reference.
 fn digest(result: &Result<Decoded, Error>) -> u64 {
-    format!("{result:?}")
-        .bytes()
+    // The reference predates the shared-VGPR field. Preserve every other
+    // byte of the old representation. The same seed can write RSRC3.
+    let debug = format!("{result:?}");
+    let mut parts = debug.split(", shared_vgprs: ");
+    let first = parts.next().expect("debug text");
+    let rest = parts.map(|part| {
+        part.strip_prefix("None")
+            .or_else(|| {
+                part.strip_prefix("Some(")
+                    .and_then(|value| value.split_once(')').map(|(_, suffix)| suffix))
+            })
+            .expect("shared-VGPR Option in the debug representation")
+    });
+    std::iter::once(first)
+        .chain(rest)
+        .flat_map(str::bytes)
         .fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
         })
@@ -345,9 +359,8 @@ fn corpus_digest(results: impl Iterator<Item = Result<Decoded, Error>>) -> (u64,
     (combined, ok, failed)
 }
 
-/// The one-shot decoder's output on 2,000 random authored submissions is
-/// byte-for-byte what the decoder produced before #111 (digest recorded on
-/// that revision), including every strict failure.
+/// The legacy fields and strict failures from 2,000 authored submissions
+/// match the recorded pre-#111 decoder.
 #[test]
 fn output_matches_the_pre_111_decoder() {
     let m = memory();
@@ -392,6 +405,48 @@ fn reused_decoder_matches_one_shot_decoding() {
         }
     }
     assert!(keyed > 1000, "{keyed}");
+}
+
+#[test]
+fn shared_vgpr_state_survives_context_clear_and_resets_per_submission() {
+    let m = memory();
+    let mut reused = Decoder::new();
+    let register = waves::reg::COMPUTE_PGM_RSRC3;
+    for (raw, expected) in [
+        (Some(0), Some(0)),
+        (Some(0xFFFF_FFF5), Some(5)),
+        (None, None),
+    ] {
+        let mut words = Vec::new();
+        compute_state(&mut words);
+        if let Some(value) = raw {
+            set(&mut words, op::SET_SH_REG, register, &[value]);
+        }
+        packet(&mut words, op::CLEAR_STATE, &[0]);
+        packet(
+            &mut words,
+            op::DISPATCH_DIRECT,
+            &[1, 1, 1, INITIATOR | 1 << 15],
+        );
+        put(&m, BASE, &words);
+        let len = words.len() as u32;
+        let one_shot = decode(&m, Queue::Graphics, GuestVa(BASE), len).unwrap();
+        assert!(matches!(
+            &one_shot.commands.last().unwrap().op,
+            Op::Dispatch {
+                wave32: true,
+                shared_vgprs,
+                ..
+            } if *shared_vgprs == expected
+        ));
+        assert_eq!(
+            reused
+                .decode(&m, Queue::Graphics, GuestVa(BASE), len)
+                .unwrap(),
+            &one_shot
+        );
+        assert_eq!(reused.register(RegSpace::Sh, register), raw);
+    }
 }
 
 /// Linked buffers, one after another in the same mapping.
