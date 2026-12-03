@@ -18,6 +18,8 @@ Only public sources are used. All line numbers refer to these pinned versions:
 |---|---|---|
 | `M` | Mesa `mesa-25.2.0` (gitlab.freedesktop.org/mesa/mesa) | `0b97dcdd9424fce130054e1972a610b765644003` |
 | `L` | LLVM `llvmorg-20.1.0` (github.com/llvm/llvm-project) | `24a30daaa559829ad079f2ff7f73eb4e18095f88` |
+| `V` | Vulkan-Docs `v1.4.369` (github.com/KhronosGroup/Vulkan-Docs) | `33d3353757d83d6aca683120114fe74cc4eaf8fb` |
+| `S` | SPIRV-Registry (github.com/KhronosGroup/SPIRV-Registry) | `4850aa65be3d4089381edb757b4a309a77032085` |
 
 Abbreviations: `regs` = `M:src/amd/registers/gfx103.json`; `args` =
 `M:src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c`; `ngg` =
@@ -67,15 +69,14 @@ A merged ES/GS (NGG) program starts with 8 system SGPRs. User SGPRs start at s8
 | 20:12 | input vertices in the subgroup (9 bits, ≤ 256) | `args:217-218` |
 | 30:22 | input primitives in the subgroup (9 bits) | `args:220-221` |
 
-Mesa takes the GS_ALLOC_REQ counts from `gs_tg_info` (`ngg:1581-1590`).
-#8 §18.5 reports that the title's passthrough prologue takes them from fields at
-`merged_wave_info`'s bit positions. That is only equal to the subgroup totals when the
-subgroup has one wave [inference].
+Mesa takes the GS_ALLOC_REQ counts from `gs_tg_info` (`ngg:1581-1590`). The 69 mesh-path
+programs of #88 broadcast their counts through LDS instead (#8 §18.5).
 
-- **Decision:** the host synthesises s2 and s3 consistently for every wave. The
-  translator identifies the count source by register number (s2 or s3), not by name.
-  If GS_ALLOC_REQ's M0 is derived from s3, the host forms single-wave subgroups for
-  that program.
+- **Decision:** the former always fills s2 and s3 consistently for every wave, as the
+  hardware would. Subgroup shapes follow the guest's own decoded `GE_CNTL` /
+  `VGT_GS_ONCHIP_CNTL` / `GE_NGG_SUBGRP_CNTL` limits (§6). Because: whatever
+  subgroup assumption the guest program makes then holds by construction, with no
+  analysis of where the program reads its counts from.
 
 ## 2. Launch VGPRs
 
@@ -118,13 +119,16 @@ comment at `si_state:655-660`).
 | v7 | user VGPR (NGG); VS primitive id only on legacy VS | 2 |
 | v8 | instance id | 3 |
 
-- Mesa reads v5 as `vertex_id_zero_base` and adds the base vertex from an SGPR
-  (`args:385-389`). Whether the guest's vertex id already includes the base is
-  **unknown**; it comes from #19's draw decode, never from a guess.
+- Mesa reads v5 as `vertex_id_zero_base` (`args:385-389`). Whether the guest's vertex
+  id already includes the base vertex is **unknown**; it comes from #19's draw decode,
+  never from a guess.
 - A program reading instance id needs `ES_VGPR_COMP_CNT = 3` (`si_state:663-669`).
 - Field locations: `SPI_SHADER_PGM_RSRC1_GS` (`0x00B228`), `GS_VGPR_COMP_CNT` bits [30:29];
-  `SPI_SHADER_PGM_RSRC2_GS` (`0x00B22C`), `ES_VGPR_COMP_CNT` [17:16], `LDS_SIZE` [26:19],
-  `USER_SGPR` [5:1] (`regs`).
+  `SPI_SHADER_PGM_RSRC2_GS` (`0x00B22C`), `USER_SGPR` [5:1] with `USER_SGPR_MSB` [27]
+  as bit 5 of the count, `ES_VGPR_COMP_CNT` [17:16], `LDS_SIZE` [26:19] (`regs`).
+  `LDS_SIZE` is in 512-byte units (`lds_encode_granularity = 128 × 4` on GFX7+,
+  `M:src/amd/common/ac_gpu_info.c:1121`); GFX10.3 rounds the allocation to 1 KiB
+  (`:1122`).
 
 ### 2.3 Fast launch
 
@@ -151,7 +155,7 @@ comment at `si_state:655-660`).
 | Who sends | exactly one wave per subgroup; Mesa uses wave 0 | `prerast:848-852`; `ngg_gs:755-768` ("otherwise the HW hangs") |
 | Zero rule | if either count is 0, both must be 0; 0 vertices with primitives > 0 can hang | `prerast:851`; `ngg_gs:809-810`; `ngg_ms:657-659` |
 | Order | before any `exp pos/param/prim` of the subgroup | `ngg:461` (step 3 precedes the exports); `ngg_gs:812-824` [ordering stated by Mesa's structure, not a quoted rule] |
-| Bound | ≤ launched threads: one thread exports at most one vertex and one primitive | `M:src/amd/common/ac_shader_util.c:894-902` |
+| Bound | ≤ launched threads: one thread exports at most one vertex and one primitive [inference from Mesa's sizing comment] | `M:src/amd/common/ac_shader_util.c:894-902` |
 
 Some workarounds and features do not apply to GFX10.3:
 
@@ -168,19 +172,18 @@ LLVM selects `srl x, (and y, 63)` to `S_LSHR_B64` without the mask
 `L:llvm/lib/Target/AMDGPU/SOPInstructions.td:783-785`).
 
 - With n = 0 the shift is 64 & 63 = 0, and all lanes are enabled.
-- Mesa avoids the problem by building the mask with `s_bfe_u64 -1, n << 16`. Its size
-  field is 7 bits, so n = 0 and n = 64 are both exact
-  (`M:src/amd/compiler/instruction_selection/aco_isel_helpers.cpp:603-641`).
-- **Decision:** the translator gives `s_lshr_b64` the hardware semantics (mask the shift
-  to 6 bits). It does not special-case the idiom. A program whose count can be 0
-  therefore enables all lanes, as the hardware would, so the host's subgroup former must
-  never launch a wave whose `merged_wave_info` count is 0 when the program uses this
-  idiom.
-  - No wave is launched beyond the subgroup's thread count, so per-wave counts are
-    ≥ 1 for vertices.
-  - The primitive count of the last wave can still be 0. The issue's proof obligation
-    (1 ≤ n ≤ 64) is therefore checked per wave by the former, and a draw that cannot
-    satisfy it is formed differently or rejected.
+- Mesa avoids the problem in wave64 by building the mask with `s_bfe_u64 -1, n << 16`.
+  Its size field is 7 bits, so n = 0 and n = 64 are both exact; wave32 uses
+  `s_bfm_b64` (`M:src/amd/compiler/instruction_selection/aco_isel_helpers.cpp:603-641`).
+- Waves whose vertex or primitive count is 0 are normal: a subgroup launches
+  max(V, P, …) threads (`M:src/amd/common/ac_shader_util.c:904-909`; [inference: Mesa's
+  sizing rule, not a hardware statement]), so every wave
+  past ⌈V/64⌉ has a vertex count of 0 whenever P > V + 63, which vertex reuse makes
+  common.
+- **Decision:** the lowering emulates `s_lshr_b64` exactly (shift amount & 63), and the
+  former imposes no count constraint. Because: real hardware launches such waves, so a
+  program that is correct on hardware already handles n = 0, and exact semantics keep
+  it correct. No idiom recognition or proof obligation is needed on this path.
 
 ## 4. Primitive export (`exp prim`)
 
@@ -222,12 +225,20 @@ Layout on GFX10/10.3 (`prerast:755-776`; edge-bit mask `M:src/amd/common/ac_shad
 - Thread t's `pos`/`param` exports define output vertex t, for t < allocated vertices.
 - Exporting threads must be compact: no gaps (`ngg_gs:795-799`, "NGG hardware requires
   that the invocations that export vertices are packed").
-- Formats and count:
-  - `SPI_SHADER_POS_FORMAT` (`0x02870C`): 4 bits per pos export;
-  - `SPI_VS_OUT_CONFIG` (`0x0286C4`): `VS_EXPORT_COUNT` [5:1] = params − 1, `NO_PC_EXPORT` [7];
-  - `PA_CL_VS_OUT_CNTL` (`0x02881C`): bit 21 `VS_OUT_MISC_VEC_ENA` (misc vector in pos1),
-    bits 16–19 point size, edge flag, layer and viewport from it, bits 22–23 clip/cull
-    vectors (`regs`; `M:src/amd/vulkan/radv_shader.c:1628-1635`).
+- Formats and count (`regs` unless noted):
+  - `SPI_SHADER_POS_FORMAT` (`0x02870C`): 4 bits per pos export (`NONE=0`, `1COMP=1`,
+    `2COMP=2`, `4COMPRESS=3`, `4COMP=4`). Mesa always uses `4COMP` for written
+    positions (`si_state:1509-1515`).
+  - `SPI_VS_OUT_CONFIG` (`0x0286C4`): `VS_EXPORT_COUNT` [5:1] = params − 1,
+    `NO_PC_EXPORT` [7], `PRIM_EXPORT_COUNT` [12:8] (per-primitive parameters).
+  - `PA_CL_VS_OUT_CNTL` (`0x02881C`): `CLIP_DIST_ENA_0..7` [7:0], `CULL_DIST_ENA_0..7`
+    [15:8], `USE_VTX_POINT_SIZE` [16], `USE_VTX_EDGE_FLAG` [17],
+    `USE_VTX_RENDER_TARGET_INDX` [18], `USE_VTX_VIEWPORT_INDX` [19],
+    `USE_VTX_KILL_FLAG` [20], `VS_OUT_MISC_VEC_ENA` [21] (misc vector in pos1),
+    `VS_OUT_CCDIST0/1_VEC_ENA` [22]/[23] (clip/cull vectors), `USE_VTX_LINE_WIDTH` [27],
+    `USE_VTX_VRS_RATE` [28] (`M:src/amd/vulkan/radv_shader.c:1628-1635`).
+- Parameters on GFX10.3 are `exp param` exports. The attribute ring that replaces them
+  exists only on GFX11+ (`M:src/amd/common/ac_gpu_info.c:1629-1684`).
 
 ## 6. Subgroup limits
 
@@ -245,7 +256,8 @@ Layout on GFX10/10.3 (`prerast:755-776`; edge-bit mask `M:src/amd/common/ac_shad
 Offsets are MMIO byte addresses (context registers from `0x28000`, uconfig from
 `0x30000`, SH from `0xB000`).
 
-Hard bounds from Mesa's sizing (`M:src/amd/common/ac_shader_util.c`):
+Bounds from Mesa's sizing (`M:src/amd/common/ac_shader_util.c`; [inference: driver
+policy that matches the 9-bit count fields, not a hardware document]):
 
 - workgroup ≤ 256 threads (`:891-910`);
 - output vertices ≤ 256 (`:1490`);
@@ -295,10 +307,13 @@ Public precedent: Mesa compiles a merged stage in two parts when needed
 **Recognition and handling:**
 
 - **Decision:** a guest NGG program that leaves its code object through
-  `s_setpc_b64`/`s_swappc_b64` to a target that is constant for the draw (an immediate,
-  or user SGPRs resolved from #19's decoded state) is translated as one program. The
+  `s_setpc_b64`/`s_swappc_b64` is translated as one program when the target is constant
+  for the draw. Both instructions take an SGPR pair, so the target must be either an
+  `s_getpc_b64`-relative constant or user SGPRs resolved from #19's decoded state. The
   translator follows the target, keeps the live system SGPRs/VGPRs across the edge, and
-  adds both code hashes to the cache key.
+  hashes the reached code per draw into the cache key. Because: the system registers
+  are carried across the edge (Mesa's precedent above), so the parts only have meaning
+  together.
 - A target that is only known at run time is rejected like #7's computed calls.
 - The program-start register is whichever of `PGM_LO_ES`/`PGM_LO_GS` the NGG draw state
   uses. Mesa's choice is `PGM_LO_ES` [inference for the guest; confirm from #19 captures
@@ -306,9 +321,17 @@ Public precedent: Mesa compiles a merged stage in two parts when needed
 
 ## 9. Host mapping consequences (VK_EXT_mesh_shader)
 
+The SPIR-V rules that shape this section (`S:extensions/EXT/SPV_EXT_mesh_shader.asciidoc:176-179`):
+`OpSetMeshOutputsEXT` must be called before any `Output` variable is written; it is
+undefined if any invocation executes it more than once or under non-uniform control
+flow; its arguments are taken from the workgroup's first invocation.
+
 1. **One subgroup → one mesh workgroup.** Guest threads map with #8's Native/Paired
-   lowering. Host local size = ⌈T / wave⌉ × wave lanes (Native) or half that (Paired).
-   T ≤ 256 (§6), so the host needs at most 256 lanes Native or 128 invocations Paired.
+   lowering. Host local size = ⌈T / wave⌉ × wave lanes (Native) or half that (Paired),
+   with T ≤ 256 (§6).
+   - **Decision:** Native at 256 lanes is used only where `maxMeshWorkGroupInvocations`
+     allows it; otherwise Paired, or smaller subgroups. Because: the RTX 5090 allows
+     128 invocations (#8 part 3, §11), which Paired wave64 fills exactly.
 2. **Synthesised inputs.** Per wave w of a subgroup with V vertices and P primitives:
    - s3 = `min(max(V−64w,0),64)` | `min(max(P−64w,0),64) << 8` | `w << 24` | `waves << 28`,
      with bits 23:16 = 0 [inference: unused by NGG];
@@ -317,56 +340,121 @@ Public precedent: Mesa compiles a merged stage in two parts when needed
    - v0–v4 per §2.1, in the format `PRIMGEN_PASSTHRU_EN` selects; v5–v8 per §2.2.
 
    Uninitialised VGPRs (above `*_VGPR_COMP_CNT`) are given defined zeros.
-3. **GS_ALLOC_REQ** lowers to a store of M0[10:0] and M0[22:12] to workgroup memory.
+   - **Decision:** the formula is for wave64 and is keyed on `GS_W32_EN`; programs with
+     `GS_W32_EN = 1` are rejected by name for now. Because: all 160 vertex-side programs
+     in the census are wave64 (#88), and wave32 needs its own fixture.
+3. **Workgroup memory.** Host workgroup memory = `LDS_SIZE` × 512 B (§2.2) plus the
+   allocation words below.
+   - **Decision:** a program whose total exceeds `maxMeshSharedMemorySize`
+     (`V:chapters/limits.adoc:2445-2448`) is rejected, naming that limit. Guest LDS is
+     undefined at launch, so it is not zeroed. Invocation 0 initialises the allocation
+     words before one entry barrier.
+4. **GS_ALLOC_REQ** lowers to a store of M0[10:0] and M0[22:12] into the allocation
+   words, plus a "request seen" flag.
    - `s_sendmsg` is scalar. It runs whenever the wave reaches it, whatever EXEC holds
-     [inference from the scalar model]. Under Paired, emit it once per guest wave.
-   - A second request in one subgroup, counts above T, or vertices = 0 with
-     primitives > 0 set a status bit, and the subgroup is culled. The guest hardware
-     hangs or misbehaves there, so this is a diagnostic, not an emulation.
-4. **`OpSetMeshOutputsEXT`.**
+     [inference from the scalar model]. Under Paired, it is emitted once per guest wave.
+   - **Decision:** each of the following sets a diagnostic and culls the whole subgroup:
+     - a second request in one subgroup;
+     - counts above T;
+     - vertices = 0 with primitives > 0;
+     - an `exp` issued while the flag is clear (export before request).
+
+     Because: the guest hardware hangs or misbehaves there (§3), and culling the
+     subgroup is deterministic. This is a diagnostic, not an emulation.
+   - **Decision:** a subgroup that ends without a request uses (V_in, P_in) when
+     `PRIMGEN_PASSTHRU_NO_MSG = 1`. Otherwise it uses counts 0 plus a diagnostic.
+     Because: only the no-message mode defines the implicit allocation (§3).
+5. **`OpSetMeshOutputsEXT`.**
    - **Decision:** call it once at entry, in uniform control flow, with (T, T), instead
-     of at the end with the requested counts.
-   - Why: §3 bounds the request by T, and the call must precede every output write. An
-     early call lets exports write their outputs in place, with no shared-memory
-     buffering. Buffering at 256 vertices × (positions + parameters) would quickly
-     exceed `maxMeshSharedMemorySize`.
-   - Cost: up to T − P culled primitive slots per workgroup.
+     of at the end with the requested counts. Because:
+     - §3 bounds the request by T, and the call must precede every output write. An
+       early call lets exports write their outputs in place.
+     - Buffering exports in workgroup memory would compete with the guest's LDS for
+       `maxMeshSharedMemorySize`.
+   - Cost:
+     - up to T − P culled primitive slots and T − V unused vertex slots per workgroup;
+     - a larger declared output, which can lower occupancy.
    - This refines #88's "single call after the final barrier"; the counts still live in
      workgroup memory.
-5. **Primitive outputs.**
+   - Output memory is (n_v·4)·align(m_v, g_v) + (n_p·4)·align(m_p, g_p) bytes, for one
+     view (`V:chapters/VK_NV_mesh_shader/mesh.adoc:171-196`):
+     - n_v and n_p are the effective scalar per-vertex and per-primitive outputs. They
+       include built-ins (`Position`, `PointSize`, `ClipDistance`, `CullDistance`,
+       `CullPrimitiveEXT`) but not the primitive indices.
+     - m_v and m_p are `OutputVertices` / `OutputPrimitivesEXT`.
+     - g_v and g_p are `meshOutputPerVertexGranularity` / `meshOutputPerPrimitiveGranularity`.
+
+     It must not exceed `maxMeshOutputMemorySize`. The component count must not exceed
+     `maxMeshOutputComponents` (`V:chapters/limits.adoc:2454-2458, 2464-2466, 2479-2494`).
+   - **Decision:** the declared `OutputVertices` / `OutputPrimitivesEXT` value (T_max) is
+     derived per program from its export set and the device limits. The former only
+     forms subgroups with T ≤ T_max. If no valid subgroup fits, the program is rejected,
+     naming the limit. Because: the output size depends on the export set, and a
+     subgroup the outputs cannot hold must never be silently truncated.
+6. **Barriers and exits.**
+   - Each guest `s_barrier` → one `OpControlBarrier` (Workgroup scope). Under Paired, one
+     host barrier covers both guest lanes of an invocation.
+   - **Decision:** every guest exit branches to a single epilogue (the final barrier and
+     the primitive writes of item 7). A program with an `s_endpgm` that can precede a
+     later `s_barrier` is rejected with a named reason in v1. Because:
+     - AMD hardware drops ended waves from the barrier count [unverified: no public
+       document checked];
+     - Vulkan requires every invocation to reach each barrier;
+     - an emulation loop is not worth building until a program needs it.
+7. **Primitive outputs.**
    - Each thread keeps its last `exp prim` value in a private variable.
-   - Before the program ends, a workgroup barrier runs, then the thread that owns slot t
-     writes it once:
+   - After the final workgroup barrier, the thread that owns slot t writes it once:
      - indices from §4 (`PrimitiveTriangleIndicesEXT`, `…Line…` or `…Point…` by
        `OUTPRIM_TYPE`);
-     - `CullPrimitiveEXT` = bit 31, OR t ≥ allocated P, OR no `exp prim` from that
-       thread, OR any index ≥ allocated V.
-   - Mesa clamps out-of-range indices instead (`ngg_ms:791-797`); culling them is the
-     safer reading of undefined guest behaviour.
+     - `CullPrimitiveEXT` = bit 31, OR t ≥ allocated P, OR no `exp prim` from that thread,
+       OR any index ≥ allocated V, OR any of its vertices has a NaN position component,
+       OR (with `USE_VTX_KILL_FLAG`) any of its vertices is killed.
+   - The NaN term is there because the hardware culls primitives with a NaN position
+     (`prerast:831-833`), while Vulkan leaves them undefined.
+   - **Decision:** culling an out-of-range index is a deliberate, diagnosed deviation:
+     the hardware reads whatever the slot holds, and Mesa clamps the index
+     (`ngg_ms:791-797`). Because: neither result is defined guest behaviour, and a
+     culled primitive plus a diagnostic is deterministic and visible.
    - Culled slots get indices 0.
-6. **Vertex outputs.** `exp pos0` → `Position`; misc vector → `PointSize`; params →
-   per-vertex `Location` outputs, as in #8's passthrough path. They are written to
-   vertex slot t by the owning invocation.
-   - **Decision:** reject programs with `USE_VTX_RENDER_TARGET_INDX`,
-     `USE_VTX_VIEWPORT_INDX` or `USE_VTX_EDGE_FLAG`. Mesh layer and viewport are
-     per-primitive, and Vulkan has no edge flags. Each needs its own fixture before
-     support.
-7. **Topology.** Accept `OUTPRIM_TYPE` 0–2. Reject `RECTLIST` (3); mesh has no rectangle
+8. **Vertex outputs.** These are written to vertex slot t by the owning invocation.
+   - `exp pos0` → `Position`.
+   - Params → per-vertex `Location` outputs, as in #8's passthrough path.
+   - Clip and cull distances (`CLIP_DIST_ENA_*`, `CULL_DIST_ENA_*`,
+     `VS_OUT_CCDIST0/1_VEC_ENA`) → `ClipDistance` / `CullDistance`.
+   - `PointSize` is written only when `USE_VTX_POINT_SIZE` is set.
+   - **Decision:** reject the following by name. Mesh layer and viewport are
+     per-primitive, Vulkan has no edge flags, and the rate and width have no per-vertex
+     mesh equivalent; each needs its own fixture before support.
+     - `USE_VTX_RENDER_TARGET_INDX`, `USE_VTX_VIEWPORT_INDX`, `USE_VTX_EDGE_FLAG`;
+     - `USE_VTX_VRS_RATE`, `USE_VTX_LINE_WIDTH`.
+   - **Decision:** reject `SPI_SHADER_POS_FORMAT` values other than `4COMP` (or `NONE`
+     for an unwritten position), `exp param` with the compressed bit set, and
+     `SPI_VS_OUT_CONFIG.PRIM_EXPORT_COUNT ≠ 0` (per-primitive params) in v1. Because:
+     Mesa's GFX10.3 path uses only the uncompressed 4-component form (§5), and nothing
+     else has a fixture.
+9. **Topology.** Accept `OUTPRIM_TYPE` 0–2. Reject `RECTLIST` (3); mesh has no rectangle
    primitive.
    - **Decision:** reject `POLY_MODE ≠ 0` on this path. Edge flags cannot be honoured.
-8. **Provoking vertex.**
-   - **Decision:** when `PROVOKING_VTX_LAST = 1`, rotate each triangle's indices
-     cyclically, (a,b,c) → (c,a,b), so the provoking vertex comes first. Cyclic rotation
-     keeps the winding. Lines are swapped.
-   - This avoids depending on VK_EXT_provoking_vertex for mesh pipelines.
-9. **Subgroup formation** (host side).
-   - The former reads the index buffer and chooses V ≤ min(`ES_VERTS_PER_SUBGRP`,
-     `VERT_GRP_SIZE`, 256) and P ≤ min(`GS_PRIMS_PER_SUBGRP`, `PRIM_GRP_SIZE`).
-   - It also meets the device's mesh output limits.
-   - It may choose smaller subgroups (§7 decision). It never truncates silently.
-10. **Cache key** adds: `PRIMGEN_PASSTHRU_EN`, `GS_FAST_LAUNCH`, both VGPR component
-    counts, `OUTPRIM_TYPE`, `PROVOKING_VTX_LAST`, the provoking-reuse bit, the count
-    source (s2 or s3), the split-program target hashes, and #88's lowering fields.
+10. **Provoking vertex.**
+    - **Decision:** when `PROVOKING_VTX_LAST = 1`, rotate each triangle's indices
+      cyclically, (a,b,c) → (c,a,b), so the provoking vertex comes first, and swap line
+      endpoints. Because: cyclic rotation keeps the winding, and this avoids depending on
+      VK_EXT_provoking_vertex for mesh pipelines.
+    - Swapping endpoints reverses a line's stipple direction, so stippled lines
+      (`PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE`, `0x028A48` [2]; `regs`) are rejected on
+      this path.
+11. **Subgroup formation** (host side).
+    - The former reads the index buffer and chooses V ≤ min(`ES_VERTS_PER_SUBGRP`,
+      `VERT_GRP_SIZE`, 256) and P ≤ min(`GS_PRIMS_PER_SUBGRP`, `PRIM_GRP_SIZE`), the
+      guest's own decoded limits (§1 decision).
+    - It also keeps T ≤ T_max (item 5).
+    - It may choose smaller subgroups (§7 decision). It never truncates silently.
+12. **Cache key** adds:
+    - `PRIMGEN_PASSTHRU_EN`, `PRIMGEN_PASSTHRU_NO_MSG`, `GS_FAST_LAUNCH`, `GS_W32_EN`;
+    - both VGPR component counts, `LDS_SIZE`, `OUTPRIM_TYPE`, `PROVOKING_VTX_LAST`, the
+      provoking-reuse bit;
+    - the `PA_CL_VS_OUT_CNTL` fields used, and T_max;
+    - the split-program code hashes, and #88's lowering fields.
 
 ## 10. Remaining unknowns
 
@@ -377,8 +465,10 @@ Public precedent: Mesa compiles a merged stage in two parts when needed
   formations.
 - `merged_wave_info` [23:16] and `gs_tg_info` [11:0] contents under NGG. They are
   synthesised as 0. A program that reads them is reported.
-- The exact behaviour of an export issued before GS_ALLOC_REQ, or of a second request.
-  Both are treated as errors (§9.3), from Mesa's hang notes, not from a hardware
-  document.
-- RDNA2 ISA document citations for `s_lshr_b64` and the export formats. They are taken
-  here from LLVM and Mesa; add the ISA section numbers when the PDF is reachable.
+- The exact hardware behaviour of an export issued before GS_ALLOC_REQ, a second
+  request, or a missing request outside no-message mode. All are diagnosed and culled
+  (§9.4), based on Mesa's hang notes, not a hardware document.
+- Whether ended waves leave the `s_barrier` count (§9.6).
+- RDNA2 ISA document citations for `s_lshr_b64`, `s_barrier` and the export formats.
+  They are taken here from LLVM and Mesa; add the ISA section numbers when the PDF is
+  reachable.
