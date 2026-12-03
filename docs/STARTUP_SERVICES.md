@@ -1101,45 +1101,23 @@ cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --
 The suite prints one table per layer. This section keeps the ratios, the
 findings and one representative table. Rerun the suite for the full tables.
 
-**What a row reports.**
+**What a row reports.** Wall p50/p95/p99/max use nearest-rank percentiles;
+rows with fewer than 100 samples omit p95/p99. Very short operations are batched.
+Allocations/op counts alloc, alloc_zeroed and realloc process-wide.
 
-- **p50 / p95 / p99 / max** are nearest-rank percentiles and the maximum of
-  the row's latency samples. Rows with fewer than 100 samples print p95 and
-  p99 as `-`, because there they would be the maximum under another name.
-  Where one operation is too short to time alone (decode, clock reads), a
-  sample is the mean of 100 or 1,000.
-- **CPU/op** is process CPU time (user and kernel, every thread) over
-  operations. **CPU/wall** is that CPU time over the same wall time, so a
-  value near 1 means one busy core and 2 means two.
-- **Allocations/op** counts every `alloc`, `alloc_zeroed` and `realloc` in
-  the process. Context switches are reported on Linux only.
+Windows CPU/op is the raw `QueryProcessCycleTime` delta in **cycles/op**, net of
+one estimated counter-read cost, with spread reported when material. CPU/wall is
+`-`: the API does not guarantee a common, fixed frequency. The former thread
+busy-wait calibration and invariant-TSC claim were invalid; the converted CPU
+numbers and core-utilization conclusions have been withdrawn from the tables
+below. Their wall latency and allocation measurements are independent.
+See [Microsoft's cycle-counter contract](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime).
 
-**How CPU time is read.**
-
-- On Windows, `GetProcessTimes` advances in 15.625 ms ticks (measured), so
-  CPU time comes from `QueryProcessCycleTime`. Those cycles count the
-  invariant TSC, so they convert to time at its fixed rate, 3.797-3.798
-  cycles per ns here (the 3.8 GHz base clock). The rate is the highest of
-  five 10 ms busy waits timed with `QueryThreadCycleTime`, because
-  preemption can only make a wait show fewer cycles than the rate, never
-  more.
-- One `QueryProcessCycleTime` call costs 5-15 us of CPU, and the cost
-  depends on how many threads are live. So no fixed overhead is
-  subtracted. Each probe measures one read (the median of five) with the
-  threads live at that moment and subtracts that, and it keeps half the
-  spread of the five as the uncertainty. At the start of the registry
-  benchmark one read cost 10.6-11.6 us, with an uncertainty of 2.2-3.8 us.
-- Most rows put hundreds or thousands of operations under one probe pair,
-  so the uncertainty is under 1% of CPU/op. A cell where it exceeds 10% is
-  printed as `~value +/- uncertainty` and is noise-dominated. Only the
-  single-waiter event row qualifies: 8.5-11.1 us of CPU per wake, with an
-  uncertainty of 2.7-3.2 us.
-- On Linux, `getrusage(RUSAGE_SELF)` supplies CPU time and voluntary plus
-  involuntary switches. That path compiles and passes Clippy but was not
-  run. Windows reports switches only through a whole-system
-  `NtQuerySystemInformation` snapshot, so they are not reported there. The
-  OS calls are declared in the test file; no dependency is added. `Instant`
-  (QPC) ticks every 100 ns here.
+Linux uses `getrusage(RUSAGE_SELF)` CPU time (nanoseconds) and voluntary plus
+involuntary context switches; its CPU/wall ratio is time divided by time. Linux
+measurement execution is unverified here. Windows context switches are omitted.
+No dependency is added. Neither platform's process-wide counters isolate a single
+thread, and read-cost subtraction is an estimate, not exact per-operation accounting.
 
 **Machine and runs.** AMD Ryzen 5 7600 (6 cores, 12 threads), 31 GiB, on
 Windows 11 Pro 26300 with Rust 1.98.1, mains power and other desktop
@@ -1156,29 +1134,28 @@ given as a mean because `Instant` rounds it. No direct bridge exists yet.
 "In serve" is the work a direct bridge would still do, so the trap's own
 cost is the round-trip p50 minus that mean. 14,000 calls per row.
 
-| Import table | p50 | p95 | p99 | In serve (mean) | Trap overhead | CPU/op | CPU/wall | Allocations |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| I = 16 | 1.5 us | 2.0-2.3 us | 2.4-2.6 us | 118-136 ns | 1.36-1.38 us | 3.14-3.34 us | 1.98-1.99 | 5 |
-| I = 4,095 | 1.4-1.6 us | 2.1-2.2 us | 2.3-2.6 us | 120-130 ns | 1.27-1.47 us | 3.07-3.42 us | 1.98-1.99 | 5 |
-| I = 262,140 | 1.5-1.7 us | 2.0-2.2 us | 2.4-2.7 us | 117-133 ns | 1.37-1.57 us | 3.15-3.53 us | 1.96-1.99 | 5 |
+| Import table | p50 | p95 | p99 | In serve (mean) | Trap overhead | Allocations |
+| --- | --- | --- | --- | --- | --- | --- |
+| I = 16 | 1.5 us | 2.0-2.3 us | 2.4-2.6 us | 118-136 ns | 1.36-1.38 us | 5 |
+| I = 4,095 | 1.4-1.6 us | 2.1-2.2 us | 2.3-2.6 us | 120-130 ns | 1.27-1.47 us | 5 |
+| I = 262,140 | 1.5-1.7 us | 2.0-2.2 us | 2.4-2.7 us | 117-133 ns | 1.37-1.57 us | 5 |
 
 **Contended rows, five suites.** Event: W guests wait on one manual-reset
 event. The driver signals it between epochs with `Waits::signal`, the table
 operation `EventSignal` runs, because 64 waiters fill the participant cap.
 A sample is one waiter's latency from the signal to its return (31 runs).
-CPU runs from the signal to the last return and is given per waiter.
 Mutex: C guests start together at a barrier and each runs 50 `MutexLock` +
 `MutexUnlock` pairs (7 runs). Wall per pair is the barrier-to-last-guest
 time over all pairs; a latency sample is one pair, lock waiting included.
 
-| Row | `signal` p50 | Wall per pair | Latency p50 | p99 | CPU per wake or pair | CPU/wall |
-| --- | --- | --- | --- | --- | --- | --- |
-| Event, W = 1 | 0.8-0.9 us | | 9.4-10.8 us | (n = 31; max 15-24 us) | ~8.5-11.1 us (noise) | 0.79-1.04 |
-| Event, W = 8 | 1.2-1.4 us | | 31-38 us | 67-107 us | 25-33 us | 4.4-4.9 |
-| Event, W = 64 | 5.3-5.6 us | | 211-263 us | 567-745 us | 53-57 us | 8.1-8.6 |
-| Mutex, C = 1 | | 3.7-4.7 us | 3.1-4.1 us | 29-44 us | 7.7-9.1 us | 1.86-1.91 |
-| Mutex, C = 8 | | 6.2-18.8 us | 41-136 us | 298-386 us | 51-83 us | 4.6-6.9 |
-| Mutex, C = 64 | | 201-217 us | 13.1-13.9 ms | 16.5-18.9 ms | 625-657 us | 3.0-3.1 |
+| Row | `signal` p50 | Wall per pair | Latency p50 | p99 |
+| --- | --- | --- | --- | --- |
+| Event, W = 1 | 0.8-0.9 us | | 9.4-10.8 us | (n = 31; max 15-24 us) |
+| Event, W = 8 | 1.2-1.4 us | | 31-38 us | 67-107 us |
+| Event, W = 64 | 5.3-5.6 us | | 211-263 us | 567-745 us |
+| Mutex, C = 1 | | 3.7-4.7 us | 3.1-4.1 us | 29-44 us |
+| Mutex, C = 8 | | 6.2-18.8 us | 41-136 us | 298-386 us |
+| Mutex, C = 64 | | 201-217 us | 13.1-13.9 ms | 16.5-18.9 ms |
 
 The single-waiter wake p50 was 6.3-6.9 us when the probe took one counter
 read before the signal. It is 9.4-10.8 us now that the probe first takes
@@ -1198,9 +1175,9 @@ so it supports no finer claim.
 | String: O(L) copy, O(log max) checks | 15 / 255 / 4,095 B: 1 / 3 / 7 checked reads (from allocations), 279-288 ns / 778-805 ns / 2.44-2.50 us. | Verified |
 | Clock reads O(1) | 28.5-29.1 ns against 23.0 ns for host `Instant::now`; `Tsc` 36.0-36.5 ns for its u128 conversion. | Verified |
 | `signal` O(log N + k log W) | p50 0.8-0.9 / 1.2-1.4 / 5.3-5.6 us at k = W = 1 / 8 / 64: about x4 from 8 to 64, below k log W growth. | Consistent |
-| Contention: wake and lock cost against participants | Mutex 8 -> 64: wall per pair x11-35, CPU per pair x8-13. Event 8 -> 64: per-waiter CPU x1.6-2.3, last-waiter p99 x5-11. Superlinear in participants. It mixes `notify_all` wakeups, oversubscription (64 guest threads on 12 hardware threads) and the wait spin (see Findings). | Not a test of the coordinator's O(P) quiesce and resume loop; superlinear |
-| Reads of 64 KiB or less: O(n) in the sealed phase | p50 3.5-3.9 us at 4 KiB, 10.0-11.9 us at 64 KiB. | Verified |
-| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | 4 MiB 541-658 us, 64 MiB 6.5-7.2 ms: 16 times the data costs 10-13 times the total, because fixed costs weigh more at 4 MiB. The longest seal stays at 136-161 us for 4 or 19-23 epochs. | Verified |
+| Contention: wake and lock cost against participants | Not a test of the coordinator's O(P) quiesce and resume loop; superlinear |
+| Reads of 64 KiB or less: O(n) in the sealed phase | Verified |
+| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | Verified |
 
 ### Findings
 
@@ -1211,26 +1188,11 @@ gives the same ordinary call cost as before (4.87 us against 4.5-4.8 us).
 The earlier per-call tables included the driver's idle wait after the guest
 exits; this suite does not.
 
-- **A round trip keeps two cores busy (CPU/wall 1.96-1.99) because of the
-  host wait, not the coordinator.** The guest and the driver hand off and
-  never run user code at the same time. The wait std uses on Windows spins
-  for about 3-5 us before it sleeps. A handoff takes about 1.5 us, so the
-  thread that just handed off is still spinning when the work comes back.
-  A plain `Mutex` + `Condvar` ping-pong and a `park`/`unpark` ping-pong,
-  with no coordinator, show CPU/wall 1.92-2.01. With 10 us of work per
-  handoff the waiting side falls to 0.28 of wall time, about 5 us of spin
-  per handoff. The repro is a scratch program from the review of PR #83 and
-  is not in the repository.
-- **Coordinator wakeups: a known cost, fixed by per-participant wakeups
-  (next slice).** Every participant parks and resumes on one `Condvar` with
-  `notify_all`. Each park and each resume wakes every waiting participant
-  thread, not only the one whose slot changed, and each woken thread also
-  spins before it sleeps again. This is the contention rows' cost: 64
-  contenders spend 625-657 us of CPU per mutex pair against 51-83 us at 8,
-  and the last of 64 event waiters returns after 567-745 us (p99).
-  Per-participant wakeups wake only the participants whose state changed.
-  That cuts the number of threads that wake and spin. It does not cut the
-  spin per handoff, so a round trip will still show CPU/wall near 2.
+- **Contention needs direct measurement.** The current coordinator uses a
+  shared Condvar with notify_all. The wall-latency observations are consistent
+  with oversubscription and extra wakeups, but cannot attribute CPU time to
+  spinning or prove a busy-core count. Per-participant wakeups need their own
+  correctness and performance checks.
 - **Allocations come from the epoch, not from `signal`.** `Waits::signal`
   allocated 5-7 times in total over 31 signals, the amortized growth of
   the wait table's ready queue, so 0 per signal in steady state. Each wake
@@ -1275,21 +1237,9 @@ exits; this suite does not.
   reuses the allocation counter in `nw-shader/tests/structurize_memory.rs`
   and the repository's ignored measurement tests. It adds no dependency, no
   benchmark runs in CI, and service sources stay untouched.
-- **Decision: Windows CPU time from `QueryProcessCycleTime`, with the read
-  cost measured per probe.** `GetProcessTimes` moves in 15.625 ms steps.
-  The cycle counter is exact, but one read costs 5-15 us depending on the
-  live threads. A single constant measured once was off by several
-  microseconds for single-operation spans, so each probe measures the read
-  cost with the threads live at that moment. Rows put many operations
-  under one probe pair, and any cell the read noise could still move by
-  more than 10% is marked. Batching was the alternative for the
-  single-waiter event row, but a wake span must start at the signal and
-  end at the waiter's return, so that one row stays marked instead.
-- **Decision: no context-switch counts on Windows.** The only source is a
-  whole-system `NtQuerySystemInformation` snapshot, which costs far more
-  than the operations measured. CPU/wall shows how many cores were busy
-  (waking, spinning or working), but it cannot tell those apart; the
-  ping-pong repro separated the spin for the round trip.
+- **Decision: keep Windows cycle units and omit CPU/wall.** Report the
+  documented counter without a frequency calibration. Linux retains actual
+  getrusage CPU time. No Windows context-switch counts are collected.
 - **Decision: individual samples where an operation takes at least a
   microsecond, means of 100 or 1,000 below that.** `Instant` has 100 ns
   resolution.

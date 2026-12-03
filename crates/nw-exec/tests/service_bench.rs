@@ -1,7 +1,7 @@
 //! Startup-service benchmarks (#67 slice 8): registry and preflight scaling,
 //! dispatch round trips, marshalling per argument kind, guest clock reads,
 //! waits and file reads. Each row reports p50/p95/p99 latency, process CPU
-//! time per operation, context switches where the OS reports them cheaply,
+//! counters per operation (cycles on Windows, nanoseconds on Linux), context switches where the OS reports them cheaply,
 //! and heap allocations. Model port only. Every benchmark is ignored, so no
 //! benchmark runs in CI (the binary is still built). Run them one at a time
 //! in release (the counters are process-wide):
@@ -66,70 +66,25 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Process CPU time (user and kernel, every thread) and context switches.
+/// Process CPU counters (user and kernel, every thread) and context switches.
 /// No dependency: two OS calls each, declared here.
 mod host {
-    /// Windows: `GetProcessTimes` advances in 15.625 ms ticks, far coarser
-    /// than one benchmark batch, so CPU time comes from
-    /// `QueryProcessCycleTime` (user and kernel cycles of every thread),
-    /// converted once with cycles per nanosecond calibrated against
-    /// `QueryThreadCycleTime` over a busy wait. Context switches are not
-    /// available cheaply (only through a whole-system
-    /// `NtQuerySystemInformation` snapshot), so they are not reported.
+    /// Windows reports process cycles without converting them to time. The
+    /// API gives no fixed-frequency contract, so CPU/wall is unavailable.
     #[cfg(windows)]
     mod os {
-        use std::sync::OnceLock;
-        use std::time::{Duration, Instant};
-
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
-            fn GetCurrentThread() -> isize;
             fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
-            fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
         }
-        fn process_cycles() -> u64 {
+        pub fn cpu() -> Option<f64> {
             let mut cycles = 0;
-            // SAFETY: the pseudo-handle is always valid for this process and
-            // `cycles` is a live, writable u64.
+            // SAFETY: the pseudo-handle is valid for this process and `cycles`
+            // is an initialized, live, writable u64 for this synchronous call.
             let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
             assert_ne!(ok, 0, "QueryProcessCycleTime failed");
-            cycles
-        }
-        fn thread_cycles() -> u64 {
-            let mut cycles = 0;
-            // SAFETY: the pseudo-handle is always valid for this thread and
-            // `cycles` is a live, writable u64.
-            let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
-            assert_ne!(ok, 0, "QueryThreadCycleTime failed");
-            cycles
-        }
-        /// Cycles per nanosecond. Thread and process cycle times count the
-        /// invariant TSC, so this is its fixed rate (3.798 on the machine the
-        /// doc records, the 3.8 GHz base clock), not the momentary core
-        /// clock. A busy wait's cycles over its wall time can only fall
-        /// short of the rate, when the thread is preempted and the wall time
-        /// runs on without it, never exceed it, so the highest of five
-        /// 10 ms waits is the best estimate.
-        pub fn rate() -> f64 {
-            static RATE: OnceLock<f64> = OnceLock::new();
-            *RATE.get_or_init(|| {
-                (0..5)
-                    .map(|_| {
-                        let cycles = thread_cycles();
-                        let started = Instant::now();
-                        while started.elapsed() < Duration::from_millis(10) {}
-                        let ns = started.elapsed().as_nanos() as f64;
-                        (thread_cycles() - cycles) as f64 / ns
-                    })
-                    .fold(0.0, f64::max)
-            })
-        }
-        pub fn cpu_ns() -> Option<f64> {
-            // Calibrate (once) before reading, so the first probe does not
-            // count the calibration's busy wait.
-            let rate = rate();
-            Some(process_cycles() as f64 / rate)
+            Some(cycles as f64)
         }
         pub fn switches() -> Option<f64> {
             None
@@ -168,7 +123,7 @@ mod host {
             assert_eq!(ok, 0, "getrusage failed");
             usage
         }
-        pub fn cpu_ns() -> Option<f64> {
+        pub fn cpu() -> Option<f64> {
             let u = usage();
             let us = (u.user.sec + u.system.sec) * 1_000_000 + u.user.usec + u.system.usec;
             Some(us as f64 * 1e3)
@@ -180,16 +135,14 @@ mod host {
     }
     #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
     mod os {
-        pub fn cpu_ns() -> Option<f64> {
+        pub fn cpu() -> Option<f64> {
             None
         }
         pub fn switches() -> Option<f64> {
             None
         }
     }
-    #[cfg(windows)]
-    pub use os::rate;
-    pub use os::{cpu_ns, switches};
+    pub use os::{cpu, switches};
 }
 
 /// Counters at one instant, and what reading the CPU counter costs now.
@@ -199,7 +152,7 @@ struct Probe {
     cpu: Option<f64>,
     switches: Option<f64>,
     allocations: u64,
-    /// CPU time of one counter read, measured just before this probe with
+    /// CPU counter cost of one read, measured just before this probe with
     /// the threads that are live now (it depends on their number), and half
     /// the spread of those measurements.
     read_cpu: f64,
@@ -209,7 +162,7 @@ impl Probe {
     fn now() -> Self {
         let (read_cpu, read_noise) = Self::read_cost();
         let allocations = ALLOCATIONS.load(Ordering::Relaxed);
-        let cpu = host::cpu_ns();
+        let cpu = host::cpu();
         let switches = host::switches();
         Self {
             at: Instant::now(),
@@ -221,11 +174,10 @@ impl Probe {
         }
     }
     /// The median and half the range of five back-to-back counter reads.
-    /// On Windows one `QueryProcessCycleTime` costs 5-15 us, depending on
-    /// how many threads the process has.
+    /// Units match the platform counter; this is not a time calibration.
     fn read_cost() -> (f64, f64) {
         let mut reads: Vec<f64> = (0..5)
-            .filter_map(|_| Some(-host::cpu_ns()? + host::cpu_ns()?))
+            .filter_map(|_| Some(-host::cpu()? + host::cpu()?))
             .collect();
         if reads.is_empty() {
             return (0.0, 0.0);
@@ -233,12 +185,12 @@ impl Probe {
         reads.sort_by(f64::total_cmp);
         (reads[2], (reads[4] - reads[0]) / 2.0)
     }
-    /// What the process spent since this probe. CPU time is net of one
+    /// What the process spent since this probe. The CPU counter is net of one
     /// counter read (the end of the first read and the start of the
     /// second fall inside the span); `noise` carries its uncertainty.
     fn cost(self) -> Cost {
         let at = Instant::now();
-        let cpu = host::cpu_ns();
+        let cpu = host::cpu();
         let switches = host::switches();
         let allocations = ALLOCATIONS.load(Ordering::Relaxed);
         Cost {
@@ -306,9 +258,9 @@ impl Row {
         };
         let (per, noise) = (cpu / self.ops, self.cost.noise / self.ops);
         if noise > 0.1 * per {
-            format!("~{} +/- {}", time(per), time(noise))
+            format!("~{} +/- {}", cpu_units(per), cpu_units(noise))
         } else {
-            time(per)
+            cpu_units(per)
         }
     }
     fn print(&self, name: &str, extra: &[String]) {
@@ -332,7 +284,7 @@ impl Row {
             self.cpu(),
             self.cost
                 .cpu
-                .filter(|_| self.cost.wall > 0.0)
+                .filter(|_| !cfg!(windows) && self.cost.wall > 0.0)
                 .map_or("-".into(), |c| format!("{:.2}", c / self.cost.wall)),
             self.cost
                 .switches
@@ -367,6 +319,25 @@ fn time(ns: f64) -> String {
         format!("{ns:.1} ns")
     }
 }
+fn cpu_units(value: f64) -> String {
+    if cfg!(windows) {
+        format!("{value:.1} cycles")
+    } else {
+        time(value)
+    }
+}
+
+#[test]
+fn cpu_counter_reports_its_platform_unit() {
+    for value in [1.0, 1_000.0, 1_000_000.0] {
+        if cfg!(windows) {
+            assert_eq!(cpu_units(value), format!("{value:.1} cycles"));
+        } else {
+            assert_eq!(cpu_units(value), time(value));
+        }
+    }
+}
+
 fn nanos(d: Duration) -> f64 {
     d.as_nanos() as f64
 }
@@ -446,16 +417,11 @@ fn bench_registry_and_preflight() {
     header("Registry::new (per build)", "P");
     // Single operations are timed with `Instant` and probed once per row,
     // so the probe's own counter reads are spread over many operations.
-    #[cfg(windows)]
-    println!(
-        "| cycles per ns (QueryThreadCycleTime calibration) | {:.3} |",
-        host::rate()
-    );
     let (read, noise) = Probe::read_cost();
     println!(
         "| one CPU counter read, now | {} +/- {} |",
-        time(read),
-        time(noise)
+        cpu_units(read),
+        cpu_units(noise)
     );
     for p in [64, 512, 4096] {
         let list = providers(nids(p));
