@@ -338,11 +338,13 @@ the snapshot) and B accessible backings:
 
 `quiesce` waits at most its timeout (a timeout too large for the clock means
 no deadline). Every coordinator wait (the driver's and the participants')
-first releases the lock and spins up to 256 polls of a generation counter
-that each wakeup bumps under the lock (about 3.6 us of `PAUSE` on the
-benchmark machine), then sleeps on the condition variable; after the spin
-it re-locks and sleeps only if the generation has not moved, so no wakeup is
-lost, and callers re-check the state as after any wakeup. A parked or blocked participant's wait ends on readmission,
+waits on its own queue: the driver's, or its participant slot's (see
+"Targeted wakeups" below). It first releases the lock and spins up to 256
+polls of its queue's generation counter, which each wake of that queue
+bumps under the lock (about 3.6 us of `PAUSE` on the benchmark machine),
+then re-locks and, only if the generation has not moved, registers its
+thread and parks until it does; no wakeup is lost, and callers re-check the
+state as after any wakeup. A parked or blocked participant's wait ends on readmission,
 cancellation, close, failure or coordinator drop. No lock is held while a
 service closure runs or while a participant waits. A panic while the coordinator lock is held
 (a port bug) poisons it; the next locker, at the latest the coordinator's
@@ -383,6 +385,130 @@ its own stop flag every 10 ms. Proved by
 These mutations are each caught by those tests or by the #67 read tests:
 the flag is never set, the flag is never checked, and the flag is consumed
 without being reported.
+
+## Targeted wakeups (#63)
+
+The coordinator used to wake every waiter on every change (one condition
+variable, `notify_all`): a park, an exit, a resume or a notification woke
+all 64 participant threads and the driver, and each re-took the session
+lock to find nothing for it. The startup-service benchmarks (#83) measured
+the cost: a mutex lock + unlock pair at 64 contenders took about 160 us of
+wall time and 860 us of CPU, against a few microseconds at 8.
+
+Now each wait queue wakes alone. There are 65 queues: the driver's
+(`quiesce`, `wait_for_request`) and one per participant slot (a parked or
+blocked participant waiting for readmission). A queue is a generation
+counter, aligned to its own cache line, plus the threads registered to
+sleep on it, which live in the coordinator state under the session lock.
+
+Protocol (no lost wakeup):
+
+1. A waiter checks its condition and reads its queue's generation under the
+   session lock, then releases the lock and spins up to 256 polls of the
+   generation.
+2. If the generation has not moved, it re-locks. If it has still not moved,
+   it registers its thread under that lock and parks until the generation
+   moves (a deadline ends the park; a stray unpark only makes it look
+   again). On return it unregisters, and its caller re-checks the state.
+3. A waker publishes every state change a waiter checks under the session
+   lock and then, still under it, bumps the generation of exactly the
+   queues whose waiters check that change and takes their registered
+   threads. It unparks them under the lock or after unlocking (`resume`
+   unparks after, so a woken participant does not wait for the lock that
+   woke it). An unpark that comes before the waiter's `park` is kept as the
+   thread's park token.
+
+Either the waker's critical section comes before the waiter's (and the
+waiter's check saw the change), or after it (and the waker sees the
+generation the waiter read, bumps it, and finds the registration, or the
+waiter sees the bump before it registers).
+
+| Change | Checked by | Queue woken |
+| --- | --- | --- |
+| A participant parks (slot `Parked`, `running` - 1, stop set) | `quiesce`, `wait_for_request` | Driver |
+| A participant exits or is lost (`running`, `lost`) | `quiesce` | Driver |
+| `quiesce` sets stop | `wait_for_request` on another thread | Driver |
+| `Notifier::notify` sets `notified` | `wait_for_request` | Driver |
+| `resume` readmits a parked participant, or a blocked one whose wait was completed | That participant | Its slot |
+| Failure (including a poisoned lock and a dropped token), close, cancellation | Everyone (`live()`) | All 65 |
+
+`resume` wakes nobody else: a participant answered with `block` keeps
+waiting, a reserved participant is not waiting yet (its host thread starts
+it), and clearing stop satisfies no wait. `respond`, `block` and `complete`
+change only sealed-epoch bookkeeping and wake nobody.
+
+Decision: threads sleep with `std::thread::park`/`unpark`, not on a
+condition variable per slot, because on this host (Rust 1.98.1, Windows) a
+condition-variable waiter returns spuriously whenever the mutex it waits
+with is contended by other threads: a standalone probe counted 100,000 to
+150,000 wait returns in 300 ms with four threads locking that mutex, and 0
+for a parked thread. Every waiter shares the session mutex, so idle blocked
+participants kept waking anyway, and the wake-count test below failed 57 of
+100 runs with per-slot condition variables. With park it passes 100 of 100.
+
+Decision: the spin bound stays 256 polls per wait, now on the waiter's own
+queue. Paired runs of the participant import round trip (`nw-exec-probe
+bench`, n = 10,000) and of the mutex rows: no spin costs 4.4 to 5.3 us per
+import (against 0.92 to 1.01 us at 256), and 1,024 polls gives the same
+wall time as 256 but 28 to 31 us of CPU per mutex pair at 8 and 64
+contenders against 15 to 20 us.
+
+Decision: the driver queue keeps a list of sleepers, not one slot, because
+`Coordinator` is `Sync`: nothing stops two host threads from calling
+`wait_for_request` at once, and both must wake. The list keeps its
+capacity, so a wait allocates only the first time.
+
+Costs: a wake of one queue is O(1) plus one unpark; `resume` is O(P) as
+before, plus one unpark per readmitted participant; a terminal wake is
+O(P). A wait adds one registration (an `Arc` clone of the thread handle)
+only when it sleeps.
+
+Benchmarks (release, Windows x64, 12 logical processors, other agents'
+builds running; three runs alternating a build of the parent commit with
+this one, ranges over the runs; startup-service suite from #83, model
+port):
+
+| Row | Before | After |
+| --- | --- | --- |
+| Mutex lock + unlock, 1 contender: wall per pair; CPU per pair | 3.3 to 3.4 us; 6.1 to 6.6 us | 3.0 to 4.5 us; 5.9 to 10.3 us |
+| Mutex, 8 contenders: wall per pair; CPU per pair; p99 | 7.5 to 8.0 us; 61 to 65 us; 213 to 237 us | 4.7 to 8.5 us; 15 to 20 us; 72 to 185 us |
+| Mutex, 64 contenders: wall per pair; CPU per pair; p99 | 159 to 176 us; 859 to 916 us; 13 to 19 ms | 5.9 to 9.8 us; 17 to 20 us; 0.54 to 2.7 ms |
+| Event wake, 8 waiters: p50; CPU per wake | 22.5 to 23.7 us; 21 to 24 us | 17.9 to 22.7 us; 16 to 31 us |
+| Event wake, 64 waiters: p50; p99; CPU per wake | 225 to 302 us; 620 to 711 us; 54 to 63 us | 151 to 186 us; 357 to 700 us; 48 to 49 us |
+| Participant import round trip (`nw-exec-probe bench`), n = 1,000; n = 10,000 | 1,106 to 1,239 ns; 970 to 1,282 ns | 1,083 to 1,164 ns; 923 to 1,011 ns |
+
+The 64-contender mutex pair now costs about what the 8-contender one does:
+each pair is one epoch whose work (one grant) no longer pays for 64 thread
+wakeups. The upper ends of the "after" ranges come from one run disturbed
+by other load. The 64-waiter event wake still serializes 64 readmissions
+behind one session lock and one resume, which is the work itself.
+
+Evidence:
+
+| Proof | Test |
+| --- | --- |
+| Over 51 epochs a resume wakes only slot 0 (one wake per resume), never 63 blocked waiters (wake count and wait returns both 0); the driver gets exactly two wakes per epoch (slot 0's park and the quiesce); a notification wakes only the driver; a completion's resume wakes only its participant; cancellation wakes all 64 slots and the driver | `a_resume_wakes_only_the_participants_it_readmits` (unit, `cfg(test)` counters) |
+| 2,000 notifications timed to land before, during the spin of, or during the park of a waiting driver: each returns `Notified` | `notifications_racing_a_waiting_driver_are_never_lost` (unit) |
+| 64 participants, 16 seeded rounds of up to 200 epochs: random import calls, safepoint polls and early exits; random reply or block per call, random completion of earlier blocks, random notifications and short `wait_for_request`s; each round ends in cancellation (CPU or sealed phase), close or abort. Every reply reaches its own caller, every quiesce completes within 10 s, every participant ends within 10 s | `sixty_four_participants_under_random_traffic_lose_no_wakeup` |
+
+The coordinator unit tests and the `coordinator` and `waits` integration
+binaries were each run 100 times in debug and in release under a 120 s
+timeout per run: 100/100 passed in all six, no timeouts.
+
+Sixteen targeted mutations of the wait and wake paths, each built in a
+separate target directory and restored with `git checkout`; 14 caught: a
+park, an exit or a `quiesce` that does not wake the driver; a resume that
+does not bump a readmitted slot's generation, does not unpark it, wakes the
+wrong slot (slot + 1), or does not wake a completed blocked wait; a
+notification that does not wake the driver; cancellation, close or failure
+that wakes only the driver; a participant or the driver that parks without
+registering; and a resume that bumps generations after unlocking (publish
+after wake: caught by the stress test). Two survivors are narrow races, not
+equivalents: a notification published in a second critical section after
+its wake, and a wait that reads its generation just after unlocking. Each
+loses a wakeup only if the other thread's whole critical section fits in a
+window of a few instructions, while the woken thread takes microseconds to
+run; no test here widens that window.
 
 ## Native safepoint polls
 
@@ -754,9 +880,10 @@ Known limits of this slice, to resolve in those slices:
   The frame copy, slot-rank ids and missing callbacks are decisions above,
   each with its replacement. The benchmark measures the model port on one
   machine.
-- Coordinator waits wake every waiter (`notify_all`), and each waiter spins
-  up to 256 polls before sleeping. With many participants a per-slot wakeup
-  (one condition variable or generation per slot) is the scaling fix.
+- Coordinator wakeups are targeted (see "Targeted wakeups"), but every
+  coordinator operation still takes the one session lock, and every import
+  still stops every participant (next item), so 64 importing participants
+  serialize on that lock.
 - Every import stops all participants, O(P + B) per call. Services that touch
   no guest memory (clock reads) are a candidate fast path, only with a joint
   ownership decision and after correctness is shown.

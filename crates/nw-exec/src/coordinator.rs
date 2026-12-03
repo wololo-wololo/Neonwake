@@ -2163,8 +2163,8 @@ mod tests {
         drop(tokens);
     }
 
-    /// The publish-before-wake rule for the driver: a notification that
-    /// lands while the driver spins, re-locks or sleeps is never lost.
+    /// A notification that lands before the driver waits, while it spins or
+    /// while it is parked is never lost.
     #[test]
     fn notifications_racing_a_waiting_driver_are_never_lost() {
         const ROUNDS: u32 = 2000;
