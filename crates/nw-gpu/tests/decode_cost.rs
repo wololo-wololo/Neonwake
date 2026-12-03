@@ -802,14 +802,18 @@ fn decode_benchmark() {
             for _ in 0..runs {
                 let before = allocations();
                 let start = Instant::now();
+                // The one-shot output is dropped after timing, as in the
+                // pre-#111 benchmark: decode cost, not deallocation.
+                let mut one_shot = None;
                 if mode == "reused" {
                     std::hint::black_box(reused.decode(&m, Queue::Graphics, GuestVa(BASE), len))
                         .unwrap();
                 } else {
-                    std::hint::black_box(decode(&m, Queue::Graphics, GuestVa(BASE), len)).unwrap();
+                    one_shot = Some(decode(&m, Queue::Graphics, GuestVa(BASE), len).unwrap());
                 }
                 let elapsed = start.elapsed().as_nanos() as u64;
                 allocs = allocations() - before;
+                std::hint::black_box(one_shot);
                 times.push(elapsed);
             }
             times.sort_unstable();
@@ -836,5 +840,31 @@ fn decode_benchmark() {
                 },
             );
         }
+    }
+}
+
+/// Decision: one-shot `decode` can't return keys, so it builds no shadow
+/// register file and no key list. It allocates exactly one block less than a
+/// fresh `Decoder` (the shadow) and, on a frame, as many times as before #111.
+#[test]
+fn one_shot_decoding_builds_no_shadow() {
+    let m = memory();
+    let mut w = Vec::new();
+    packet(&mut w, op::NOP, &[]);
+    put(&m, BASE, &w);
+    let before = allocations();
+    decode(&m, Queue::Graphics, GuestVa(BASE), 1).unwrap();
+    let one_shot = allocations() - before;
+    let before = allocations();
+    Decoder::new()
+        .decode(&m, Queue::Graphics, GuestVa(BASE), 1)
+        .unwrap();
+    assert_eq!(one_shot + 1, allocations() - before);
+    for (draws, pre_111) in [(1_000, 32), (4_000, 36), (16_000, 40)] {
+        let f = frame(draws);
+        put(&m, BASE, &f.words);
+        let before = allocations();
+        decode(&m, Queue::Graphics, GuestVa(BASE), f.words.len() as u32).unwrap();
+        assert_eq!(allocations() - before, pre_111, "{draws} draws");
     }
 }

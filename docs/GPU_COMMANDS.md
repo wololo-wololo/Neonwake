@@ -12,7 +12,8 @@ GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 as `decode`, reusing its buffers between them. It also keeps a shadow register
 file, a pipeline key for each draw and dispatch, and per-submission counters
 (see "Shadow registers and pipeline keys" and "Decode cost" below). `decode`
-is a one-shot `Decoder`.
+is a one-shot `Decoder` without the shadow register file or keys, which it
+couldn't return.
 
 ## Supported subset
 
@@ -233,29 +234,26 @@ cargo test --release -p nw-gpu --test decode_cost -- --ignored --nocapture
 ```
 
 These measurements are CPU-only, on an AMD Ryzen 5 7600 under Windows 11, in
-release. Each value is the p50 of 500 decodes after 50 warm-up decodes. The
-pre-#111 decoder was built from the same benchmark with the earlier source, and
-the two binaries ran one after the other. Of three alternating runs, this table
-is the quietest. Other work was running on the host, and the slower runs were up
-to 1.5x slower.
+release. Each value is the p50 of 500 decodes after 50 warm-up decodes. A
+one-shot result is dropped after its time is taken, as in the pre-#111
+benchmark. The pre-#111 decoder was built from the same benchmark with the
+earlier source, and the two binaries ran one after the other, three times.
+This table is the last pair of runs. Other work was running on the host, and
+single runs varied by up to 1.5x.
 
-| Draws (packets) | Before: one-shot | After: reused `Decoder` | After: one-shot | Allocations per frame: before → reused |
+| Draws (packets) | Before: one-shot | After: one-shot | After: reused `Decoder` | Allocations per frame: before / one-shot / reused |
 | --- | --- | --- | --- | --- |
-| 1,000 (2,364) | 97 µs (97 ns/draw) | 62 µs (62 ns/draw) | 216 µs | 32 → 5 |
-| 4,000 (9,442) | 429 µs (107 ns/draw) | 244 µs (61 ns/draw) | 562 µs | 36 → 5 |
-| 16,000 (37,754) | 1,325 µs (83 ns/draw) | 1,021 µs (64 ns/draw) | 2,238 µs | 40 → 5 |
+| 1,000 (2,364) | 100 µs | 93 µs | 57 µs (57 ns/draw) | 32 / 32 / 5 |
+| 4,000 (9,442) | 373 µs | 334 µs | 229 µs (57 ns/draw) | 36 / 36 / 5 |
+| 16,000 (37,754) | 1,220 µs | 1,154 µs | 914 µs (57 ns/draw) | 40 / 40 / 5 |
 
-A reused `Decoder` costs about 26 ns per packet. It is faster than the old
-one-shot decoder while also shadowing every register and computing a key per
-draw, with 1.33 groups rehashed per draw in this frame. Its allocations per
-frame no longer grow with the frame. Without the keys, the same decoder took
-about 34 ns per draw on a previous revision; the keys roughly double that.
-
-One-shot `decode` is about 1.7–2.2x slower than before. Each call grows every
-buffer from empty, as before, and also allocates the shadow and the key list.
-Its extra time grows with the frame; first-touch page faults on the fresh
-buffers are the likely cause, but this hasn't been profiled. No runtime caller
-uses it, and per-frame callers keep a `Decoder`.
+One-shot `decode` keeps no shadow register file and no keys, which it couldn't
+return. It reads the compute registers it needs from a small per-submission
+array, as before #111. Its allocations equal the pre-#111 counts, asserted by
+`one_shot_decoding_builds_no_shadow`, and its time is at or below the old
+decoder's. A reused `Decoder` costs about 24 ns per packet, also shadowing
+every register and computing a key per draw, with 1.33 groups rehashed per draw
+in this frame. Its allocations per frame no longer grow with the frame.
 
 ## Evidence
 

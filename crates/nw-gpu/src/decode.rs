@@ -64,6 +64,8 @@ impl RegSpace {
     }
 }
 
+const COMPUTE_REGISTERS: Range<u32> = reg::COMPUTE_NUM_THREAD_X..reg::COMPUTE_PGM_HI + 1;
+
 /// Registers the decoder itself reads, as offsets in their space.
 pub mod reg {
     pub const COMPUTE_NUM_THREAD_X: u32 = 0x207;
@@ -325,10 +327,14 @@ impl Op {
 /// The returned IR is not a reservation for later execution; its caller must
 /// provide submission ordering and execution-time memory ownership separately.
 ///
-/// This is a one-shot [`Decoder`]. Decoding a stream of submissions with one
+/// This is a one-shot [`Decoder`] without a shadow register file or pipeline
+/// keys, which it couldn't return. Decoding a stream of submissions with one
 /// `Decoder` reuses its buffers instead.
 pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Result<Decoded, Error> {
-    let mut decoder = Decoder::new();
+    let mut decoder = Decoder {
+        regs: None,
+        ..Decoder::default_parts()
+    };
     decoder.decode(memory, queue, root, dwords)?;
     Ok(decoder.out)
 }
@@ -376,7 +382,8 @@ pub struct PipelineKey {
 /// Each submission starts from empty state, exactly as [`decode`] does: no
 /// register, index or instance state carries over from an earlier one.
 pub struct Decoder {
-    regs: Shadow,
+    /// `None` only inside one-shot [`decode`], which returns no keys.
+    regs: Option<Shadow>,
     /// Words of the buffer at each call level.
     words: [Vec<u32>; MAX_CALL_DEPTH + 1],
     /// Reused read buffer, so fetching doesn't allocate bytes per buffer.
@@ -396,7 +403,14 @@ impl Default for Decoder {
 impl Decoder {
     pub fn new() -> Self {
         Self {
-            regs: Shadow::new(),
+            regs: Some(Shadow::new()),
+            ..Self::default_parts()
+        }
+    }
+
+    fn default_parts() -> Self {
+        Self {
+            regs: None,
             words: Default::default(),
             scratch: Vec::new(),
             stack: Vec::new(),
@@ -449,8 +463,9 @@ impl Decoder {
     /// the submission didn't write it, `CLEAR_STATE` cleared it since, or the
     /// offset is outside the space.
     pub fn register(&self, space: RegSpace, offset: u32) -> Option<u32> {
+        let regs = self.regs.as_ref()?;
         (offset < space.bounds().1)
-            .then(|| self.regs.get(space, offset))
+            .then(|| regs.get(space, offset))
             .flatten()
     }
 
@@ -475,20 +490,42 @@ impl Decoder {
         out.data.clear();
         keys.clear();
         stack.clear();
-        regs.reset();
+        if let Some(regs) = regs {
+            regs.reset();
+        }
         *stats = Stats::default();
+        let memory = CommandMemory::new(memory).map_err(|reason| Error { at: None, reason })?;
+        // The pass owns the output, keys and counters while it runs, so the
+        // per-packet path reaches them without an extra indirection.
         let mut d = Pass {
-            memory: CommandMemory::new(memory).map_err(|reason| Error { at: None, reason })?,
+            memory,
             queue,
             fetched_dwords: 0,
             shader_work: false,
             scratch,
             state: State::default(),
-            regs,
-            out,
-            keys,
-            stats,
+            regs: regs.as_mut(),
+            out: std::mem::take(out),
+            keys: std::mem::take(keys),
+            stats: Stats::default(),
         };
+        let result = d.walk(words, stack, root, dwords);
+        *out = d.out;
+        *keys = d.keys;
+        *stats = d.stats;
+        result
+    }
+}
+
+impl Pass<'_, '_> {
+    fn walk(
+        &mut self,
+        words: &mut [Vec<u32>; MAX_CALL_DEPTH + 1],
+        stack: &mut Vec<Frame>,
+        root: GuestVa,
+        dwords: u32,
+    ) -> Result<(), Error> {
+        let d = self;
         let buffer = d
             .fetch(root.0, dwords, &mut words[0])
             .map_err(|reason| Error { at: None, reason })?;
@@ -573,10 +610,11 @@ struct Pass<'d, 'm> {
     shader_work: bool,
     scratch: &'d mut Vec<u8>,
     state: State,
-    regs: &'d mut Shadow,
-    out: &'d mut Decoded,
-    keys: &'d mut Vec<PipelineKey>,
-    stats: &'d mut Stats,
+    /// `None` in one-shot decoding, which keeps no shadow or keys.
+    regs: Option<&'d mut Shadow>,
+    out: Decoded,
+    keys: Vec<PipelineKey>,
+    stats: Stats,
 }
 
 /// Makes room for `additional` more items, counting a growth when `v` must
@@ -653,9 +691,12 @@ impl Pass<'_, '_> {
 
     /// Records the pipeline key of the draw or dispatch about to be pushed.
     fn key(&mut self, kind: Kind) {
-        let (key, rehashed) = self.regs.key(kind);
+        let Some(regs) = self.regs.as_deref_mut() else {
+            return;
+        };
+        let (key, rehashed) = regs.key(kind);
         self.stats.groups_rehashed += rehashed;
-        reserve(self.keys, 1, &mut self.stats.buffer_growths);
+        reserve(&mut self.keys, 1, &mut self.stats.buffer_growths);
         self.keys.push(PipelineKey {
             command: self.out.commands.len(),
             key,
@@ -727,9 +768,11 @@ mod initiator {
     pub const SUPPORTED: u32 = COMPUTE_SHADER_EN | FORCE_START_AT_000 | ORDER_MODE | CS_W32_EN;
 }
 
-/// Packet state other than registers, which live in the shadow.
 #[derive(Default)]
 struct State {
+    /// The SH registers the decoder reads, COMPUTE_NUM_THREAD_X through
+    /// COMPUTE_PGM_HI. The shadow register file, when kept, holds them too.
+    compute: [Option<u32>; COMPUTE_REGISTERS.end as usize - COMPUTE_REGISTERS.start as usize],
     index_type: Option<IndexType>,
     index_base: Option<u64>,
     index_count: Option<u32>,
@@ -738,17 +781,16 @@ struct State {
     indirect_base: [Option<u64>; 2],
 }
 
-impl Shadow {
-    /// An SH register the decoder reads.
-    fn sh(&self, offset: u32, what: &'static str) -> Result<u32, Reason> {
-        self.get(RegSpace::Sh, offset)
+impl State {
+    fn register(&self, offset: u32, what: &'static str) -> Result<u32, Reason> {
+        self.compute[(offset - COMPUTE_REGISTERS.start) as usize]
             .ok_or(Reason::MissingState { what })
     }
 
     /// One `COMPUTE_NUM_THREAD_*` value: a full group size of 1 to 65,535
     /// threads, with no partial group.
     fn threads(&self, offset: u32, what: &'static str, opcode: u32) -> Result<u32, Reason> {
-        let value = self.sh(offset, what)?;
+        let value = self.register(offset, what)?;
         let field = match value {
             0 => "zero threads",
             0x1_0000.. => "partial thread group",
@@ -818,8 +860,18 @@ impl Pass<'_, '_> {
                 if offset as usize + values.len() > size as usize {
                     return Err(Reason::RegisterRange { opcode });
                 }
-                for (register, &value) in (offset..).zip(values) {
-                    self.regs.write(space, register, value);
+                if space == RegSpace::Sh {
+                    for (register, &value) in (offset..).zip(values) {
+                        if COMPUTE_REGISTERS.contains(&register) {
+                            state.compute[(register - COMPUTE_REGISTERS.start) as usize] =
+                                Some(value);
+                        }
+                    }
+                }
+                if let Some(regs) = self.regs.as_deref_mut() {
+                    for (register, &value) in (offset..).zip(values) {
+                        regs.write(space, register, value);
+                    }
                 }
                 self.stats.register_writes += values.len() as u64;
                 Op::SetRegisters {
@@ -834,7 +886,9 @@ impl Pass<'_, '_> {
                 if p[0] != 0 {
                     return Err(unsupported("clear state command"));
                 }
-                self.regs.clear_context();
+                if let Some(regs) = self.regs.as_deref_mut() {
+                    regs.clear_context();
+                }
                 Op::ClearState
             }
             op::INDIRECT_BUFFER => {
@@ -909,13 +963,12 @@ impl Pass<'_, '_> {
                 if initiator & !initiator::SUPPORTED != 0 {
                     return Err(unsupported("dispatch initiator"));
                 }
-                let regs = &*self.regs;
-                let lo = regs.sh(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
-                let hi = regs.sh(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
+                let lo = state.register(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
+                let hi = state.register(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
                 let threads = [
-                    regs.threads(reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X", opcode)?,
-                    regs.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
-                    regs.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
+                    state.threads(reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X", opcode)?,
+                    state.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
+                    state.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
                 ];
                 self.shader_work = true;
                 self.stats.dispatches += 1;
