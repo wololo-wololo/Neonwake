@@ -4,6 +4,7 @@ mod epoch;
 mod finalize;
 pub use epoch::{CpuEpoch, CpuSeal, MAX_CPU_EPOCH_MAPPINGS, NativeMappings};
 pub mod native_plan;
+pub use nw_host::native::Counts as NativeCounts;
 mod snapshot;
 mod storage;
 pub use finalize::{CleanupFailure, initial_storage_cost};

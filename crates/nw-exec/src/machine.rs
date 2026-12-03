@@ -16,6 +16,19 @@ use std::collections::BTreeMap;
 pub const MAX_CODE_RANGES: usize = 4096;
 pub const MAX_IMAGE_BYTES: u64 = 64 << 20;
 
+fn guest_range(address: u64, len: usize) -> Result<GuestVa, Error> {
+    // The admitted guest user address profile is lower canonical 48-bit x86-64.
+    // Do not turn a noncanonical operand into a usable host/model address.
+    if address >= 1 << 47
+        || address
+            .checked_add(len as u64)
+            .is_none_or(|end| end > 1 << 47)
+    {
+        return Err(Error::Range);
+    }
+    Ok(GuestVa(address))
+}
+
 /// Architectural integer state. GPR order is RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
 /// R8..R15. FS/GS are logical guest bases, never host TLS or host pointers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +134,10 @@ impl Machine {
         }
         let mut code = Vec::with_capacity(ranges.len());
         for range in ranges {
+            guest_range(
+                range.start().0,
+                usize::try_from(range.len()).map_err(|_| Error::Limit)?,
+            )?;
             let mapping = memory.resolve(range)?;
             let lease = memory.try_lease_read(mapping)?;
             code.push(CodeRange { range, lease });

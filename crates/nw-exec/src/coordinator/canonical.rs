@@ -26,6 +26,12 @@ pub struct CheckedCanonicalPort {
 }
 
 impl CheckedCanonicalPort {
+    pub(super) fn native_counts(&self) -> Option<nw_memory::NativeCounts> {
+        match &self.state {
+            State::Active(epoch) => epoch.native_counts(),
+            _ => self.native.as_ref().and_then(|n| n.counts()),
+        }
+    }
     #[cfg(feature = "gpu")]
     pub(super) fn memory(&self) -> &Memory {
         &self.memory

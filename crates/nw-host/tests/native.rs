@@ -106,6 +106,62 @@ fn alias_and_size_growth_counts_actual_os_operations() {
     }
 }
 
+#[test]
+fn native_phase_masks_readonly_aliases_and_guards_fault_in_children() {
+    if let Some(case) = std::env::var_os("NW_NATIVE_FAULT_CHILD") {
+        #[cfg(windows)]
+        let _handler = nw_host::fault::FaultHandler::install().unwrap();
+        let b = Backing::new(8192).unwrap();
+        let a = address();
+        let mut s = NativeSpace::new(vec![
+            region(&b, a + 4096, 0, 8192, Protection::ReadWrite),
+            region(&b, a + 65536, 0, 8192, Protection::Read),
+        ])
+        .unwrap();
+        s.set_active(true).unwrap();
+        let target = match case.to_str().unwrap() {
+            "readonly" => a + 65536,
+            "sealed" => {
+                s.set_active(false).unwrap();
+                a + 4096
+            }
+            "gap" => a,
+            "cross-page" => a + 4096 + 8192 - 4,
+            _ => panic!("unknown diagnostic"),
+        };
+        // SAFETY: deliberately faulting single machine store in a disposable
+        // child, with no Rust reference into the OS ranges. The guard/readonly/
+        // phase-protected address must terminate this process; there is no
+        // recovery or retry and no parent backing is shared with this child.
+        unsafe {
+            std::arch::asm!("mov qword ptr [{address}], 1",address=in(reg)target,options(nostack));
+        }
+        panic!("native mask or guard unexpectedly permitted the store");
+    }
+    for case in ["readonly", "sealed", "gap", "cross-page"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_phase_masks_readonly_aliases_and_guards_fault_in_children",
+                "--nocapture",
+            ])
+            .env("NW_NATIVE_FAULT_CHILD", case)
+            .output()
+            .unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            output.status.code(),
+            Some((nw_host::fault::FATAL_EXIT_BASE | 1) as i32),
+            "{case}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(output.status.signal(), Some(libc::SIGSEGV), "{case}");
+        }
+    }
+}
+
 #[cfg(feature = "fault-injection")]
 #[test]
 fn partial_failures_clean_owned_pieces_and_preserve_secondary_errors() {

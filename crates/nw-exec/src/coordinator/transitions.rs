@@ -16,6 +16,10 @@ impl Drop for EditGuard<'_> {
 }
 
 impl Coordinator<CheckedCanonicalPort> {
+    /// Actual native reservation/map/protection syscall counts, not residency.
+    pub fn native_counts(&self) -> Option<nw_memory::NativeCounts> {
+        self.inner.lock().port.native_counts()
+    }
     /// Edit topology and freeze a fresh space while admission stays closed.
     ///
     /// Requires an empty participant roster (also no blocked/parked frames).

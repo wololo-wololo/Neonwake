@@ -231,7 +231,9 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         _ => return Err(Error::UnsupportedInstruction),
     };
     let count = i.op_count() as usize;
-    if count > 3 { return Err(Error::UnsupportedInstruction); }
+    if count > 3 {
+        return Err(Error::UnsupportedInstruction);
+    }
     let mut operands = [Operand::Imm(0); 3];
     if !matches!(op, Op::Ret(_) | Op::Nop | Op::Leave) {
         for n in 0..i.op_count() {

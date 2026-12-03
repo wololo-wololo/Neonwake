@@ -18,7 +18,7 @@ fn read<P: MemoryPort>(
 }
 fn load<P: MemoryPort>(p: &mut Participant<P>, address: u64, width: usize) -> Result<u64, Error> {
     let mut bytes = [0; 8];
-    p.read(GuestVa(address), &mut bytes[..width])?;
+    p.read(guest_range(address, width)?, &mut bytes[..width])?;
     Ok(u64::from_le_bytes(bytes))
 }
 fn write<P: MemoryPort>(
@@ -32,9 +32,10 @@ fn write<P: MemoryPort>(
             reg.set(r, value);
             Ok(())
         }
-        Operand::Memory { width, .. } => {
-            p.write(GuestVa(operand.address(r)?), &value.to_le_bytes()[..width])
-        }
+        Operand::Memory { width, .. } => p.write(
+            guest_range(operand.address(r)?, width)?,
+            &value.to_le_bytes()[..width],
+        ),
         _ => Err(Error::UnsupportedInstruction),
     }
 }
@@ -78,7 +79,7 @@ pub(super) fn execute<P: MemoryPort>(
         Op::Push => {
             let value = read(a, p, r)?; // PUSH RSP/memory uses old RSP.
             let at = r.gpr[4].checked_sub(8).ok_or(Error::Stack)?;
-            p.write(GuestVa(at), &value.to_le_bytes())?;
+            p.write(guest_range(at, 8)?, &value.to_le_bytes())?;
             next.gpr[4] = at;
         }
         Op::Pop => {
@@ -102,7 +103,7 @@ pub(super) fn execute<P: MemoryPort>(
                 m.target(target)?;
                 if matches!(i.op, Op::Call) {
                     let at = r.gpr[4].checked_sub(8).ok_or(Error::Stack)?;
-                    p.write(GuestVa(at), &i.next.to_le_bytes())?;
+                    p.write(guest_range(at, 8)?, &i.next.to_le_bytes())?;
                     next.gpr[4] = at;
                 }
                 next.rip = target;
@@ -126,6 +127,10 @@ pub(super) fn execute<P: MemoryPort>(
             let value = read(b, p, r)?;
             if condition(c, r.flags) {
                 write(a, p, &mut next, value)?;
+            } else if let Operand::Reg(destination) = a
+                && destination.width == 4
+            {
+                destination.set(&mut next, destination.get(r));
             }
         }
         Op::Exchange | Op::Xadd | Op::CompareExchange => {
@@ -141,15 +146,16 @@ pub(super) fn execute<P: MemoryPort>(
                     },
                 };
                 // Conservative indivisibility also for the unlocked forms.
-                p.atomic(GuestVa(a.address(r)?), width, op)?
+                p.atomic(guest_range(a.address(r)?, width)?, width, op)?
             } else {
                 let old = read(a, p, r)?;
                 let value = match i.op {
                     Op::Xadd => old.wrapping_add(value),
-                    Op::CompareExchange if old != r.gpr[0] & mask(width) => old,
                     _ => value,
                 };
-                write(a, p, &mut next, value)?;
+                if !matches!(i.op, Op::CompareExchange) || old == r.gpr[0] & mask(width) {
+                    write(a, p, &mut next, value)?;
+                }
                 old
             };
             match i.op {
@@ -182,7 +188,11 @@ pub(super) fn execute<P: MemoryPort>(
             let value = read(b, p, r)?;
             let (result, flags) = match i.op {
                 Op::Add if i.locked => {
-                    let old = p.atomic(GuestVa(a.address(r)?), width, AtomicOp::Add(value))?;
+                    let old = p.atomic(
+                        guest_range(a.address(r)?, width)?,
+                        width,
+                        AtomicOp::Add(value),
+                    )?;
                     let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
                     next.flags = flags;
                     *r = next;
@@ -221,6 +231,9 @@ pub(super) fn execute<P: MemoryPort>(
                 Op::Shl | Op::Shr | Op::Sar => {
                     let count = (value & if width == 8 { 63 } else { 31 }) as usize;
                     if count == 0 {
+                        // A 32-bit destination still zero-extends; a memory RMW
+                        // still requires writable access even with zero count.
+                        write(a, p, &mut next, old)?;
                         *r = next;
                         return Ok(event);
                     }

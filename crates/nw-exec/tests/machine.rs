@@ -289,3 +289,248 @@ fn indirect_control_flow_and_instruction_budget_use_logical_addresses() {
         close(&s);
     }
 }
+
+#[test]
+fn register_widths_sib_tls_and_lea_follow_guest_address_semantics() {
+    for native in [false, true] {
+        // mov ah,0x12; mov eax,0x87654321; lea eax,fs:[edi+esi*4+8];
+        // mov rax,fs:[rdi+8]
+        let s = setup(
+            &[
+                0xb4, 0x12, 0xb8, 0x21, 0x43, 0x65, 0x87, 0x64, 0x67, 0x8d, 0x44, 0xb7, 8, 0x64,
+                0x48, 0x8b, 0x47, 8,
+            ],
+            native,
+            &[],
+        );
+        let mut p = s.c.enter().unwrap();
+        let mut r = Registers {
+            rip: s.base,
+            fs: s.base + 0x10000,
+            ..Registers::default()
+        };
+        r.gpr[0] = u64::MAX;
+        r.gpr[7] = 0xffff_ffff;
+        r.gpr[6] = 2;
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.gpr[0], 0xffff_ffff_ffff_12ff);
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.gpr[0], 0x87654321);
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.gpr[0], 15);
+        r.gpr[7] = 24;
+        p.write(GuestVa(r.fs + 32), &123u64.to_le_bytes()).unwrap();
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.gpr[0], 123);
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn atomic_alias_transactions_return_each_prior_value_once() {
+    for native in [false, true] {
+        let s = setup(&[0xf0, 0x48, 0x0f, 0xc1, 0x07], native, &[]); // lock xadd [rdi],rax
+        let values = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..4 {
+                let mut p = s.c.enter().unwrap();
+                let machine = &s.machine;
+                let base = s.base;
+                workers.push(scope.spawn(move || {
+                    let mut values = Vec::new();
+                    for _ in 0..64 {
+                        let mut r = Registers {
+                            rip: base,
+                            ..Registers::default()
+                        };
+                        r.gpr[0] = 1;
+                        r.gpr[7] = base + if worker % 2 == 0 { 0x10000 } else { 0x30000 };
+                        machine.step(&mut p, &mut r).unwrap();
+                        values.push(r.gpr[0]);
+                    }
+                    p.exit();
+                    values
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut values = values;
+        values.sort_unstable();
+        assert_eq!(values, (0..256).collect::<Vec<_>>());
+        close(&s);
+        let mut bytes = [0; 8];
+        s.memory
+            .read_exact(GuestVa(s.base + 0x10000), &mut bytes)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), 256);
+    }
+    let s = setup(&[0x0f, 0xc1, 0xc0], false, &[]); // xadd eax,eax: destination wins
+    let mut p = s.c.enter().unwrap();
+    let mut r = Registers {
+        rip: s.base,
+        ..Registers::default()
+    };
+    r.gpr[0] = 7;
+    s.machine.step(&mut p, &mut r).unwrap();
+    assert_eq!(r.gpr[0], 14);
+    p.exit();
+    close(&s);
+}
+
+#[test]
+fn guards_readonly_aliases_and_unsupported_forms_leave_state_unchanged() {
+    for native in [false, true] {
+        for bytes in [
+            &[0x48, 0x89, 0x07][..],
+            &[0xf0, 0x48, 0x0f, 0xc1, 0x07][..],
+            &[0xf3, 0x48, 0xa5][..],
+        ] {
+            let s = setup(bytes, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            let mut r = Registers {
+                rip: s.base,
+                ..Registers::default()
+            };
+            r.gpr[0] = 99;
+            for address in [s.base, s.stack - 4, s.stack + 1] {
+                r.gpr[7] = address;
+                let before = r;
+                // Plain store at stack+1 is legal; the atomic at that address is not.
+                if bytes == [0x48, 0x89, 0x07] && address == s.stack + 1 {
+                    continue;
+                }
+                assert!(s.machine.step(&mut p, &mut r).is_err());
+                assert_eq!(r, before);
+            }
+            p.exit();
+            close(&s);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn integer_results_and_defined_flags_match_host_instruction_oracle() {
+    // Independent machine-instruction oracle on host registers only. No guest
+    // pointer, code or bytes reach the assembly block. Check CF/PF/AF/ZF/SF/OF.
+    for (opcode, subtract) in [(0x01, false), (0x29, true)] {
+        let s = setup(&[0x48, opcode, 0xc8], false, &[]);
+        let mut p = s.c.enter().unwrap();
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for n in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = match n % 8 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1 << 63,
+                3 => (1 << 63) - 1,
+                _ => seed,
+            };
+            seed = seed.rotate_left(17);
+            let b = seed;
+            let (mut value, flags) = (a, 0u64);
+            let observed: u64;
+            // SAFETY: only initialized integer registers and the caller's own
+            // balanced pushfq/pop stack word are touched; no external memory,
+            // calls or unsupported CPU feature is used. All outputs are declared.
+            unsafe {
+                if subtract {
+                    std::arch::asm!("sub {value}, {rhs}","pushfq","pop {flags}",value=inout(reg)value,rhs=in(reg)b,flags=lateout(reg)observed);
+                } else {
+                    std::arch::asm!("add {value}, {rhs}","pushfq","pop {flags}",value=inout(reg)value,rhs=in(reg)b,flags=lateout(reg)observed);
+                }
+            }
+            let mut r = Registers {
+                rip: s.base,
+                flags: flags | 2,
+                ..Registers::default()
+            };
+            r.gpr[0] = a;
+            r.gpr[1] = b;
+            s.machine.step(&mut p, &mut r).unwrap();
+            assert_eq!(r.gpr[0], value);
+            assert_eq!(r.flags & 0x8d5, observed & 0x8d5);
+        }
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn false_cmov_and_zero_count_shift_still_zero_extend_32_bit_registers() {
+    for code in [
+        &[0x0f, 0x44, 0xc1][..],
+        &[0xc1, 0xe0, 0][..],
+        &[0xd3, 0xe8][..],
+        &[0xd3, 0xf8][..],
+    ] {
+        let s = setup(code, false, &[]);
+        let mut p = s.c.enter().unwrap();
+        let mut r = Registers {
+            rip: s.base,
+            flags: 2,
+            ..Registers::default()
+        };
+        r.gpr[0] = 0x1234_5678_aabb_ccdd;
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.gpr[0], 0xaabb_ccdd);
+        assert_eq!(r.flags, 2);
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn failed_cmpxchg_preserves_full_destination_and_sets_eax() {
+    let s = setup(&[0x0f, 0xb1, 0xca], false, &[]); // cmpxchg edx,ecx
+    let mut p = s.c.enter().unwrap();
+    let mut r = Registers {
+        rip: s.base,
+        ..Registers::default()
+    };
+    r.gpr[0] = 0xffff_ffff_0000_0005;
+    r.gpr[1] = 99;
+    r.gpr[2] = 0x1122_3344_0000_0007;
+    s.machine.step(&mut p, &mut r).unwrap();
+    assert_eq!(r.gpr[0], 7);
+    assert_eq!(r.gpr[2], 0x1122_3344_0000_0007);
+    assert_eq!(r.flags & (1 << 6), 0);
+    r.rip = s.base;
+    s.machine.step(&mut p, &mut r).unwrap();
+    assert_eq!(r.gpr[2], 99);
+    assert_ne!(r.flags & (1 << 6), 0);
+    p.exit();
+    close(&s);
+}
+
+#[test]
+fn increasing_instruction_counts_and_deep_guest_recursion_do_not_use_host_frames() {
+    for instructions in [16, 256, 4096] {
+        let mut code = vec![0x90; instructions];
+        code.push(0xc3);
+        let s = setup(&code, false, &[]);
+        let result = s
+            .machine
+            .run(s.c.enter().unwrap(), s.entry, instructions as u64 + 2)
+            .unwrap();
+        assert_eq!(result.steps, instructions as u64 + 1);
+        close(&s);
+    }
+    // dec edi; jz ret; call entry; ret. 4000 nested guest calls live only in
+    // canonical stack bytes; host control remains one bounded iterative loop.
+    let s = setup(
+        &[0xff, 0xcf, 0x74, 5, 0xe8, 0xf7, 0xff, 0xff, 0xff, 0xc3],
+        true,
+        &[],
+    );
+    let mut entry = s.entry;
+    entry.args[0] = 4000;
+    let result = s.machine.run(s.c.enter().unwrap(), entry, 20000).unwrap();
+    assert_eq!(result.steps, 15999);
+    assert_eq!(result.registers.gpr[4], entry.rsp.0 + 8);
+    close(&s);
+}

@@ -21,6 +21,9 @@ pub struct CpuSeal {
     pub native: Option<NativeMappings>,
 }
 impl NativeMappings {
+    pub fn counts(&self) -> Option<nw_host::native::Counts> {
+        self.space.as_ref().map(|s| s.counts())
+    }
     pub fn close(mut self) -> Result<(), Error> {
         if let Some(space) = self.space.take() {
             (*space)
@@ -150,6 +153,9 @@ impl Memory {
 }
 
 impl CpuEpoch {
+    pub fn native_counts(&self) -> Option<nw_host::native::Counts> {
+        self.native.as_ref().map(|s| s.counts())
+    }
     pub fn attach_native(&mut self, mut mappings: NativeMappings) -> Result<(), Error> {
         if self.native.is_some()
             || !self.memory.same_address_space(&mappings.memory)
@@ -173,9 +179,7 @@ impl CpuEpoch {
     /// Revoke aliases, retain their VA reservations, and publish the CPU epoch.
     /// Services and GPU phases cannot reuse these addresses; reattachment needs
     /// fresh canonical byte ownership. No pointer access exists while retained.
-    pub fn seal_retaining_native(
-        mut self,
-    ) -> Result<CpuSeal, Error> {
+    pub fn seal_retaining_native(mut self) -> Result<CpuSeal, Error> {
         if self.failed {
             return Err(Error::Shutdown);
         }
