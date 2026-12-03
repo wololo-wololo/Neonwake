@@ -15,6 +15,15 @@ use std::sync::{
 };
 use std::time::Duration;
 
+struct CancelOnPanic<'a>(&'a Coordinator<CheckedCanonicalPort>);
+impl Drop for CancelOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0050_0000_0000);
 struct Setup {
     memory: Memory,
@@ -323,6 +332,7 @@ fn constructor_return_is_not_thread_exit_and_explicit_exit_is_not_success() {
             let mut life = make_lifecycle(&s, &[32]);
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
             std::thread::scope(|scope| {
+                let _cancel_on_panic = CancelOnPanic(&s.coordinator);
                 let worker = scope.spawn(|| t.run_initialized(&s.machine, &mut life, [0; 6], 100));
                 s.coordinator
                     .wait_for_request(Duration::from_secs(3))
@@ -362,6 +372,45 @@ fn constructor_return_is_not_thread_exit_and_explicit_exit_is_not_success() {
                 }
             });
             close(&s);
+        }
+    }
+}
+
+#[test]
+fn actual_constructor_work_and_shared_budget_scale_at_three_sizes() {
+    let mut code = vec![0x90; 64];
+    let main = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, 0xc3];
+    code[..main.len()].copy_from_slice(&main);
+    let ctor = [
+        0x64, 0x48, 0x83, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, 1, 0xc3,
+    ];
+    code[32..32 + ctor.len()].copy_from_slice(&ctor);
+    for native in [false, true] {
+        for count in [1usize, 8, 64] {
+            for short in [false, true] {
+                let s = setup(&code, native, 1);
+                let mut life = make_lifecycle(&s, &vec![32; count]);
+                let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+                // Each ctor: one setup, ADD, RET, return detection. Entry:
+                // MOV, RET, return detection. These are independently counted.
+                let budget = 4 * count as u64 + 3 - u64::from(short);
+                let started = std::time::Instant::now();
+                let result = t
+                    .run_initialized(&s.machine, &mut life, [0; 6], budget)
+                    .unwrap()
+                    .result;
+                if short {
+                    assert_eq!(result, Err(Error::Limit));
+                } else {
+                    assert_eq!(result, Ok(42 + count as u64));
+                }
+                assert_eq!(life.completed().len(), count);
+                eprintln!(
+                    "initializer-cost native={native} calls={count} budget={budget} short={short} micros={}",
+                    started.elapsed().as_micros()
+                );
+                close(&s);
+            }
         }
     }
 }
