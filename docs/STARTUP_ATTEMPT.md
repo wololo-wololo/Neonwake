@@ -1,0 +1,108 @@
+# Bounded startup admission attempt
+
+On Windows x64, build `neonwake`, then run:
+
+```text
+neonwake startup-check <main-file> [companion-files...]
+```
+
+This command checks how far the supplied files reach in the existing diagnostic
+loader. It does not execute guest instructions. A successful worker protocol is
+distinct from a successful game launch: the public command returns 3 (untested)
+for every completed admission result, including a successfully linked diagnostic
+image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
+report unsupported containment.
+
+The parent launches its own installed executable through
+[`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
+and 4 KiB retained output per stream. The internal worker mode is a read-only,
+non-executing implementation detail, not a supported standalone command or an
+authentication boundary. The installed executable and directory must be trusted.
+Windows process creation and scheduling have no hard real-time guarantee.
+
+Relative input paths become lexical absolute paths before forwarding; input opens
+and parsing occur only in the worker. The worker opens at most 16 regular files
+read-only, checks the combined metadata size against 512 MiB before allocating
+file buffers, retains each handle and reads at most its admitted size plus one.
+A changed byte count refuses the attempt. This does not claim an atomic snapshot
+of files concurrently modified by another process. Retain private before/after
+fingerprints when reporting a real-file attempt.
+The `input_bytes` count is the metadata size admitted so far, not a byte-read
+counter. A refusal while checking a later file retains the preceding size sum.
+
+Input zero is main; the rest are companions. Diagnostic placements use disjoint
+4 GiB-spaced biases, checked by `SparseProcessPlan`, with the model memory backend.
+These are explicit diagnostic choices, not a proven retail address layout. The
+worker uses existing default process, linkage and materialization limits without
+raising them, supplies no external providers or guessed TLS adapter, and does not
+reinterpret unknown attributes or weak-symbol policy. It closes any successful
+diagnostic image before reporting the remaining execution-policy gate.
+
+The parent requires normal observed exit 0, no termination request, both output
+streams closed, zero discarded bytes, empty stderr, and one exact versioned
+56-byte record with checked codes and counts. It never echoes arbitrary worker
+output or OS error text. The JSON contains only the admission phase, reason,
+aggregate counts, cleanup result and explicit zero guest instructions. Names,
+paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
+abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
+
+## Work and memory bounds
+
+For `M` files and `B` total input bytes, input handling is O(M + B) time and
+O(M + B) storage, with M <= 16 and B <= 512 MiB checked before file-sized
+allocations. Each file gets one reserved buffer, plus one byte for growth
+detection. Plans borrow these buffers. Inspecting counts makes one linear pass
+over the retained module, dependency and symbol records.
+
+The command inherits the loader's bounded metadata inspection, sorted linkage
+indexes, strict binding and relocation costs; see
+[`LINKAGE_PREFLIGHT_PLAN.md`](LINKAGE_PREFLIGHT_PLAN.md) and
+[`SPARSE_LOADING.md`](SPARSE_LOADING.md). It builds a report for diagnostics, drops it,
+then the existing linker rebuilds its own preflight once. This is a fixed factor
+of two rather than a nested graph traversal. Input buffers, process metadata and
+linking workspace can coexist, so 512 MiB is an input cap, not a total RSS claim.
+The supervisor adds bounded capture and linear encoded-argument/drained-byte work.
+
+Authored end-to-end fixtures check missing dependencies, privacy, unchanged input,
+oversized and missing files, relative paths and successful diagnostic linking at
+1, 4 and 16 modules with exact input byte counts. Linking success must still
+refuse execution. The worker tests separately prove deadline, abnormal-exit,
+output-bound and retirement behavior. Neither fixture category proves game startup.
+
+## Remaining first-launch gates
+
+The bounded real-file attempt stops at `missing-dependency` before storage
+allocation or guest execution. Input fingerprints remain unchanged. The supplied
+set also exposes uninterpreted attributes and unresolved weak-policy records;
+those are later gates, not silently accepted dependencies. No stopping guest PC
+exists for this result.
+
+| Gate | Evidence still required |
+| --- | --- |
+| Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. |
+| Linking policy | Interpret raw attributes, unresolved weak behavior, TLS and relocations without suppressing refusals; retain exact plan and provider identity through preparation. |
+| Runtime ownership | Transfer/share the exact TLS plan generation and retained service catalog into the thread pool and dispatcher; preserve storage ownership and final RELRO mapping boundaries. |
+| Executable admission | Derive initialized executable extents from final mappings; resolve the current aggregate 64 MiB Machine code limit with bounded evidence. Diagnostic linked storage has no executable capability. |
+| Initial thread and companions | Prove the required TCB fields and caller-specific companion arguments. Existing static negative TLS offsets and local fallback behavior do not prove a full TCB or every caller. See [the ABI research](STARTUP_ABI_RESEARCH.md) and [PR #117](https://github.com/wololo-wololo/Neonwake/pull/117). |
+| Constructors and services | Qualify process exit callbacks, thread-destructor registration and process-parameter access by exact provider and verified semantics. Authored C++ callback support alone does not admit the target provider. Run only after prior gates and retain the first real unsupported instruction/import. |
+| Guest graphics submission | Connect decoded PM4 state to retained shader, binding and attachment identities under a sealed canonical epoch. Existing authored scheduling and fixed offscreen draws are not this connection. |
+| Mesh and wave support | Reconcile launch records, subgroup formation, bound storage and pipelines; supply the required Paired wave64 mesh path on subgroup-32 hardware. Native-only mesh and separate #8 fixtures do not establish the combined path. |
+| Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. A host-authored presentation check does not prove a guest frame. |
+
+The graphics survey covers the #8/#88 stack and #15 optimizations. At the reviewed
+heads, #96 `661b0e7a` fixes wave-count bounds and allocation symmetry but remains
+Native-only mesh; #95 `f8c5b778` supplies separate subgroup formation; #93
+`0610e686` fixes malformed register indexing. #92 `39147106` validates authored
+host pipeline work, and #106 adds authored wave/quad behavior. Cache and
+descriptor-ring PRs #114, #116, #118 and #119 do not create a guest submission or
+presentation caller. #120 `a13dc1fd` retains the upload path after a host-import
+experiment. #122 `e2f4b687` adds reusable decoding, state shadows and pipeline keys;
+its returned result has final state and releases command leases. It still needs
+an ordered submission adapter retaining the exact state and canonical ownership
+for each operation. A cache key cannot replace that authority. Coordinate changes
+to those interfaces with their owners; do not infer a target frame from those tests.
+
+After the first real frame, shader calls, required image formats and atomics,
+ray traversal, input, audio, saves/progression, loading and endurance still need
+workload-driven evidence. They are separate from initial CPU entry and must not
+be counted as satisfied by merging startup PRs.

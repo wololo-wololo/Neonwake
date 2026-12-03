@@ -1,5 +1,9 @@
 //! Disposable worker: authored diagnostics only, no executable-file argument.
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "nw-exec-probe/containment.rs"]
+mod containment;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn main() {
     if let Err(error) = worker() {
         eprintln!("{}", error.code());
@@ -32,7 +36,14 @@ fn worker() -> Result<(), nw_exec::Error> {
         time::Instant,
     };
     let handler = FaultHandler::install().map_err(|_| Error::Host)?;
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = containment::run(&raw) {
+        return result.and_then(|()| handler.close().map_err(|_| Error::Host));
+    }
+    let args: Vec<_> = raw
+        .into_iter()
+        .map(|arg| arg.into_string().map_err(|_| Error::UnsupportedInstruction))
+        .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
             let mode = args[0].clone();
@@ -1765,7 +1776,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
     let (looping, spinning) = (declarations[5].address.0, declarations[6].address.0);
 
     // Every service under a synthetic key; import id i is Service::ALL[i].
-    const NIDS: [&[u8]; 26] = [
+    const NIDS: [&[u8]; Service::ALL.len()] = [
         b"nid-cbk-00-",
         b"nid-cbk-01-",
         b"nid-cbk-02-",
@@ -1792,6 +1803,10 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         b"nid-cbk-23-",
         b"nid-cbk-24-",
         b"nid-cbk-25-",
+        b"nid-cbk-26-",
+        b"nid-cbk-27-",
+        b"nid-cbk-28-",
+        b"nid-cbk-29-",
     ];
     let catalog: Vec<(ProviderKey<'static>, Service)> = NIDS
         .iter()

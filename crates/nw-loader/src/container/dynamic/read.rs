@@ -3,7 +3,7 @@ use super::*;
 use crate::dynamic_checks::walk_records;
 use std::collections::BTreeMap;
 
-pub(super) struct Reader<'v, 'a> {
+pub(in crate::container) struct Reader<'v, 'a> {
     view: &'v ProgramPayloads<'a>,
     loads: Vec<&'v ProgramRange>,
     pub bytes: usize,

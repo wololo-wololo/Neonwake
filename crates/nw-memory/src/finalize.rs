@@ -82,9 +82,61 @@ pub fn initial_storage_cost(backend: Backend, size: usize) -> Result<(usize, usi
     }
 }
 
+/// Rounded mapped-window bytes for a bounded subview, including any OS offset
+/// prefix. Does not allocate, include backing storage, or claim residency.
+pub fn mapped_storage_cost(backend: Backend, offset: usize, size: usize) -> Result<usize, Error> {
+    if size == 0 {
+        return Err(Error::EmptyRange);
+    }
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > isize::MAX as usize)
+    {
+        return Err(Error::Capacity);
+    }
+    match backend {
+        Backend::Model => Ok(0),
+        Backend::Host => nw_host::view_cost(offset, size).map_err(host),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subview_cost_matches_actual_windows_at_page_and_granularity_edges() {
+        for backend in [Backend::Model, Backend::Host] {
+            let m = Memory::with_backend(1 << 20, backend);
+            let backing = m.allocate(1 << 20).unwrap();
+            let mut expected = 0;
+            for (i, offset) in [0, 7, 4095, 4096, 65535, 65536, 65537]
+                .into_iter()
+                .enumerate()
+            {
+                for (j, size) in [1, 4097, 65537].into_iter().enumerate() {
+                    expected += mapped_storage_cost(backend, offset, size).unwrap();
+                    m.map(
+                        ByteRange::new(
+                            GuestVa(0x1000000 + ((i * 3 + j) << 20) as u64),
+                            size as u64,
+                        )
+                        .unwrap(),
+                        backing,
+                        offset as u64,
+                        Protection::Read,
+                    )
+                    .unwrap();
+                    assert_eq!(m.stats().unwrap().mapped_view_bytes, expected);
+                }
+            }
+            assert_eq!(
+                mapped_storage_cost(backend, usize::MAX, 1),
+                Err(Error::Capacity)
+            );
+            assert_eq!(mapped_storage_cost(backend, 0, 0), Err(Error::EmptyRange));
+            m.close_private().unwrap();
+        }
+    }
     #[test]
     fn identity_exhaustion_precedes_storage_creation_and_refunds_admission() {
         for backend in [Backend::Model, Backend::Host] {

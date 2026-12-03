@@ -116,19 +116,10 @@ struct State {
     // coordinator's `Arc`, which the participant owns). It is boxed, so its
     // address is stable, and only this worker thread stores to it.
     poll: Box<AtomicPtr<AtomicBool>>,
-    /// A guest thread's TLS words by displacement (`offset + 64`), read in
-    /// the current CPU epoch. Cleared whenever the participant may have
-    /// parked (after an import, after a slow poll), because only a sealed
-    /// epoch's services can change guest TLS and sealing parks every
-    /// running participant; inside one epoch no admitted instruction or
-    /// other participant writes it.
-    tls_cache: [Option<u64>; TLS_CACHE],
     /// The exit value of a [`Reply::Exit`] answer; the sticky error is then
     /// [`Error::Exited`] and the run returns `Ok` with this value.
     exited: Option<u64>,
 }
-/// One entry per admitted FS displacement, -64 to -8.
-const TLS_CACHE: usize = 57;
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
 /// Clears this thread's run state if a run on the calling thread unwinds
@@ -260,9 +251,8 @@ impl Runtime {
     /// [`Self::run_participant`] with `entry.rsp` as the stack, but with the
     /// thread's own TLS: an FS-relative load reads `entry.tp + displacement`
     /// through [`Participant::read`] (a checked access in the participant's
-    /// epoch) the first time in each CPU epoch, then from a per-run cache
-    /// that is cleared whenever the participant may have parked (after every
-    /// import and every slow poll), and no fixture TLS page is mapped. The
+    /// epoch) on every load: another participant can write a canonical TLS
+    /// alias within the same epoch. No fixture TLS page is mapped. The
     /// native frame lives on the calling thread's host stack (the #17
     /// profile cannot execute on a guest-memory stack), and the run uses the
     /// calling thread itself unless it is already running guest code; the
@@ -493,7 +483,6 @@ impl Runtime {
                     polls: self.polls.clone(),
                     participant,
                     poll,
-                    tls_cache: [None; TLS_CACHE],
                     exited: None,
                 });
                 // SAFETY: `invoke` and `sentinels` need `code.address()`
@@ -650,10 +639,9 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
 
 /// A guest thread's FS-relative load (operation 8, the only service a
 /// guest-thread run reaches here: its imports are coordinator requests):
-/// the 8-byte word at `tp + offset`. The first load of a displacement in a
-/// CPU epoch reads it through the participant (a checked access in the
-/// epoch, under the coordinator lock); later loads in the same epoch use
-/// `State::tls_cache` and take no lock. O(1), plus the port read on a miss.
+/// the 8-byte word at `tp + offset`. Every load reads through the participant:
+/// checked writes through other aliases can occur inside the same CPU epoch.
+/// O(log M + 8) per load with the canonical port.
 fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Result<u64, Error> {
     let offset = offset as i64;
     if operation != 8 {
@@ -662,13 +650,7 @@ fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Re
     if !(-64..=-8).contains(&offset) {
         return Err(Error::Range);
     }
-    let slot = (offset + 64) as usize;
-    if let Some(word) = state.tls_cache[slot] {
-        return Ok(word);
-    }
-    let word = read_tls(state, tp, offset)?;
-    state.tls_cache[slot] = Some(word);
-    Ok(word)
+    read_tls(state, tp, offset)
 }
 fn read_tls(state: &mut State, tp: GuestVa, offset: i64) -> Result<u64, Error> {
     let address = tp.0.checked_add_signed(offset).ok_or(Error::Range)?;
@@ -772,8 +754,6 @@ fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
             rsp: guest.rsp,
         };
         let reply = participant.call(request);
-        // The call parked: a sealed epoch may have written guest TLS.
-        state.tls_cache = [None; TLS_CACHE];
         reply.map(Some)
     })?;
     // Outside the borrow: a fixture callback runs guest code, and so do the
@@ -840,10 +820,7 @@ fn follow(mut reply: Reply) -> Result<Reply, Error> {
                 .as_mut()
                 .and_then(|guest| guest.participant.as_mut())
                 .ok_or(Error::Reentry)?;
-            let reply = participant.returned(rax);
-            // The post parked: a sealed epoch may have written guest TLS.
-            state.tls_cache = [None; TLS_CACHE];
-            reply
+            participant.returned(rax)
         })?;
     }
     Ok(reply)
@@ -877,9 +854,7 @@ fn end(value: u64, entry: Option<Entry>) -> Result<u64, Error> {
         else {
             return Ok(None);
         };
-        let reply = participant.exiting(value);
-        state.tls_cache = [None; TLS_CACHE];
-        reply
+        participant.exiting(value)
     })?;
     match reply.map(follow).transpose()? {
         None => Ok(value),
@@ -954,7 +929,6 @@ fn poll() -> Result<(), Error> {
             None => Ok(()),
         };
         // A slow poll may have parked through a sealed epoch.
-        state.tls_cache = [None; TLS_CACHE];
         parked
     })
 }
@@ -971,6 +945,74 @@ extern "sysv64" fn nw_exec_safepoint() -> u64 {
         Err(error) => {
             fail(error);
             1 // the poll leaves the guest frame; run returns the error
+        }
+    }
+}
+
+#[cfg(test)]
+mod coherence_tests {
+    use super::*;
+    use crate::coordinator::{AddressMode, CheckedCanonicalPort, Coordinator};
+    use nw_memory::Backend;
+    use std::time::Duration;
+
+    #[test]
+    fn tls_load_observes_another_participants_alias_write_without_parking() {
+        for backend in [Backend::Model, Backend::Host] {
+            let memory = Memory::with_backend(4096, backend);
+            let backing = memory.allocate(4096).unwrap();
+            for at in [0x1000, 0x2000] {
+                memory
+                    .map(
+                        ByteRange::new(GuestVa(at), 4096).unwrap(),
+                        backing,
+                        0,
+                        Protection::ReadWrite,
+                    )
+                    .unwrap();
+            }
+            let c = Coordinator::start(
+                CheckedCanonicalPort::new(memory.clone()),
+                AddressMode::CheckedTranslated,
+            )
+            .unwrap();
+            let reader = c.enter().unwrap();
+            let mut writer = c.enter().unwrap();
+            let mut state = State {
+                memory,
+                tls: Tls::Thread(GuestVa(0x1040)),
+                callbacks: Arc::new(BTreeMap::new()),
+                sites: Arc::from([]),
+                cancel: Arc::new(AtomicBool::new(false)),
+                depth: 0,
+                error: None,
+                calls: Arc::new(AtomicU64::new(0)),
+                polls: Arc::new(AtomicU64::new(0)),
+                participant: Some(Guest {
+                    participant: Some(Box::new(reader)),
+                    rsp: GuestVa(0),
+                    claim: None,
+                }),
+                poll: Box::new(AtomicPtr::new(std::ptr::from_ref(&SET).cast_mut())),
+                exited: None,
+            };
+            writer.write(GuestVa(0x2038), &11u64.to_le_bytes()).unwrap();
+            assert_eq!(
+                thread_tls(&mut state, GuestVa(0x1040), 8, (-8i64) as u64),
+                Ok(11)
+            );
+            writer.write(GuestVa(0x2038), &22u64.to_le_bytes()).unwrap();
+            assert_eq!(
+                thread_tls(&mut state, GuestVa(0x1040), 8, (-8i64) as u64),
+                Ok(22)
+            );
+            assert_eq!(state.polls.load(Ordering::Relaxed), 0);
+            assert_eq!(state.calls.load(Ordering::Relaxed), 0);
+            drop(state);
+            writer.exit();
+            let quiesced = c.quiesce(Duration::from_secs(2)).unwrap();
+            let sealed = c.seal(quiesced).map_err(|e| e.1).unwrap();
+            c.close(sealed).map_err(|e| e.1).unwrap();
         }
     }
 }

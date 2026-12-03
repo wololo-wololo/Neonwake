@@ -1,9 +1,13 @@
 //! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+mod epoch;
 mod finalize;
+pub use epoch::{CpuEpoch, CpuSeal, MAX_CPU_EPOCH_MAPPINGS, NativeMappings};
+pub mod native_plan;
+pub use nw_host::native::Counts as NativeCounts;
 mod snapshot;
 mod storage;
-pub use finalize::{CleanupFailure, initial_storage_cost};
+pub use finalize::{CleanupFailure, initial_storage_cost, mapped_storage_cost};
 pub use snapshot::{MappingInfo, MappingSnapshot};
 #[cfg(test)]
 mod tests;
@@ -301,6 +305,7 @@ struct Inner {
     limit: usize,
     backend: Backend,
     closing: AtomicBool,
+    native_failure: Mutex<Option<nw_host::native::Failure>>,
 }
 #[derive(Clone)]
 pub struct Memory(Arc<Inner>);
@@ -371,7 +376,33 @@ impl Memory {
             limit,
             backend,
             closing: AtomicBool::new(false),
+            native_failure: Mutex::new(None),
         }))
+    }
+    /// Retained primary and cleanup diagnostics of the first native placement or
+    /// retirement failure. Taking diagnostics does not reopen a closed session.
+    pub fn take_native_failure(&self) -> Option<nw_host::native::Failure> {
+        self.0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+    fn record_native_failure(&self, failure: nw_host::native::Failure) -> Error {
+        let error = failure
+            .primary
+            .raw_os_error()
+            .map(Error::Host)
+            .unwrap_or(Error::Host(-1));
+        let mut slot = self
+            .0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(failure);
+        }
+        error
     }
     pub fn allocate(&self, size: usize) -> Result<BackingId, Error> {
         if size == 0 {
@@ -941,14 +972,8 @@ impl Memory {
     /// Prevent new operations. Returns Busy while retained operations/leases remain.
     /// Call again after producers have completed/cancelled; no implicit destruction.
     pub fn shutdown(&self) -> Result<(), Error> {
+        self.close_admission();
         let mut s = lock(&self.0.space)?;
-        s.closing = true;
-        self.0.closing.store(true, Ordering::Release);
-        for b in s.backings.values() {
-            // Synchronize notification with the predicate check in acquire().
-            let _guard = lock(&b.access)?;
-            b.wake_all();
-        }
         if s.allocating != 0
             || s.table_pins != 0
             || !s.operations.is_empty()
@@ -974,6 +999,20 @@ impl Memory {
         drop(views);
         drop(backings);
         Ok(())
+    }
+
+    // Close admission and wake every waiter even if an earlier mutex is
+    // poisoned. Only closure flags/notifications are touched through poison;
+    // no metadata invariant is repaired, and normal access still returns error.
+    // Call without backing/view guards. O(all allocated backings).
+    fn close_admission(&self) {
+        let mut space = self.0.space.lock().unwrap_or_else(|e| e.into_inner());
+        space.closing = true;
+        self.0.closing.store(true, Ordering::Release);
+        for backing in space.backings.values() {
+            let _guard = backing.access.lock();
+            backing.wake_all();
+        }
     }
     pub fn allocated_bytes(&self) -> Result<usize, Error> {
         Ok(lock(&self.0.space)?.allocated)

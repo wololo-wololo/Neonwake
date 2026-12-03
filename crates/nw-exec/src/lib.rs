@@ -5,13 +5,14 @@ pub mod coordinator;
 mod decode;
 pub mod fixture;
 pub mod init;
+pub mod linking;
+pub mod machine;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
 pub mod services;
 mod stack_frame;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod thread;
 pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]

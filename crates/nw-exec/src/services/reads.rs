@@ -154,14 +154,23 @@ impl Pool {
     fn has_done(&self) -> bool {
         !self.shared.lock().done.is_empty()
     }
+
+    fn stop(&mut self) -> Result<(), Error> {
+        if self.threads.is_empty() {
+            return Ok(());
+        }
+        self.shared.lock().stop = true;
+        self.shared.work.notify_all();
+        let mut failed = false;
+        for thread in self.threads.drain(..) {
+            failed |= thread.join().is_err();
+        }
+        if failed { Err(Error::Thread) } else { Ok(()) }
+    }
 }
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
-        self.shared.work.notify_all();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        let _ = self.stop();
     }
 }
 fn work(shared: &Shared, services: &Services) {
@@ -661,6 +670,10 @@ impl Reads {
             .complete(sealed, read.token, SIZE.reply(answer))
             .map_err(|(_, error)| error)?;
         Ok((copied, true))
+    }
+
+    pub(super) fn stop(&mut self) -> Result<(), Error> {
+        self.pool.stop()
     }
 
     /// Removes every read and queued seek and returns the tokens, for after

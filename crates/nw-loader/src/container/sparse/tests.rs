@@ -3,6 +3,7 @@ use crate::container::test_fixtures::*;
 use nw_memory::{GuestVa, Memory, Protection};
 
 mod budgets;
+mod headroom;
 mod layout_cases;
 mod linkage;
 

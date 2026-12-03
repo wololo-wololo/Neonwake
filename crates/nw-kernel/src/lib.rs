@@ -389,6 +389,11 @@ impl Services {
     pub fn now(&self) -> Result<Duration, Error> {
         Ok(self.now_locked(&*lock(&self.0.state)?))
     }
+    pub(crate) fn host_wait_until(&self, deadline: Duration) -> Result<Option<Duration>, Error> {
+        let state = lock(&self.0.state)?;
+        let left = deadline.saturating_sub(self.now_locked(&state));
+        Ok((left.is_zero() || state.manual.is_none()).then_some(left))
+    }
     pub fn deadline_after(&self, duration: Duration) -> Result<Duration, Error> {
         self.now()?.checked_add(duration).ok_or(Error::Overflow)
     }

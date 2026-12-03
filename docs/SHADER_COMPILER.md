@@ -49,7 +49,7 @@ Compiling an older immutable snapshot is intentional and remains possible.
 
 `memory::compile` accepts at most 16,384 code-object dwords (64 KiB) and 1,024
 control-flow instructions. Extended computed-target programs are checked before
-each CFG build. It requires wave32 or wave64, strict MODE-write handling, all
+each CFG build. It requires wave32 or wave64, a known count of no wave-shared VGPRs (`shared_vgpr_blocks` is `Some(0)`), strict MODE-write handling, all
 modeled float rules, and no fast transcendental/native-FTZ/host-float shortcuts.
 Unsupported named instructions still fail during translation. SSA is verified
 before and after optimization. The returned `program` is the initially decoded
@@ -118,7 +118,9 @@ range at the address, evict them all. A failed compilation caches nothing, and
 options without a dense, unique user-data prefix starting at s0 and ending before
 VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
 entry EXEC words as unknown: a partial wave must not prune a live resource branch
-or supply a guessed descriptor base. Unevaluable branch conditions retain both
+or supply a guessed descriptor base. A compute caller chooses `TranslateOptions::initial_exec`
+with `InitialExec::compute(W, T)` for the workgroup it lowers: a full-wave translation
+of a group whose last wave is partial fails emission (`Error::PartialWave`). Unevaluable branch conditions retain both
 bindings; unresolved resource addresses fail explicitly. The legacy research
 planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
 user data and table words come from the run's control binding, and each V# base
@@ -162,10 +164,16 @@ split.
 
 **Waves.** Each invocation runs one guest lane, so the host subgroup must be the
 guest wave. The pipeline requires a subgroup size equal to the wave size
-(`subgroupSizeControl`). The module's prologue compares the subgroup size, lane
-and subgroup numbers with the local invocation index. Host waves that don't match
-the guest layout set a status bit, as does a lane read from a lane the host didn't
-launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
+(`subgroupSizeControl`). That is the `Native` wave lowering. The module's
+`Interface::wave_lowering` records it, and `nw_shader::wave::select` decides per
+device which lowering a program needs (see [WAVE_LOWERING.md](WAVE_LOWERING.md)). A
+module runs only where its lowering is the one selected. A compute module's host
+workgroup is one full subgroup per guest wave, and the prologue derives each guest
+lane's thread, presence and launch values from `SubgroupId` and
+`SubgroupLocalInvocationId`. Lanes past the workgroup's threads exist, start with EXEC
+clear and have launch values 0 (see WAVE_LOWERING.md, WP2). A subgroup of another size
+sets `WAVE_LAYOUT`. In a graphics stage, a lane read from a lane the guest wave doesn't
+have sets `ABSENT_LANE`. Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
 whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
@@ -206,13 +214,22 @@ interface component limits to cover each stage, including its built-ins. Distinc
 fragment output locations plus the fragment status buffer must also fit
 `maxFragmentCombinedOutputResources`.
 
-Graphics supports per-lane programs whose optimized SSA does not observe wave
-packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
-rejected until guest graphics packing is modeled. For this subset, a host subgroup
-no larger than the wave may run its present lanes; a larger subgroup sets
-`WAVE_LAYOUT`. This does not establish general graphics wave64 support. The
-AMD device tested runs vertex and fragment shaders in 64-lane subgroups, so its
-wave32 pair reports `WAVE_LAYOUT` and is skipped. Per-vertex inputs are read one
+A vertex module is a one-lane guest wave per vertex (`LaneWave`,
+`docs/WAVE_LOWERING.md`): lane operations take their lane-0 meaning, the module
+uses no subgroup operation and has no `WAVE_LAYOUT` check, so any host packing
+runs it. Passthrough NGG programs are vertex modules too
+(`TranslateOptions::ngg_passthrough`, user data from s8); the emitter drops their
+`GS_ALLOC_REQ` and their primitive export only when both describe exactly the
+one-vertex, one-primitive launch (`Error::Passthrough` otherwise).
+
+A pixel module runs each 2x2 quad as one guest wave (`QuadWave`,
+`docs/WAVE_LOWERING.md`): lanes 0-3 are the quad's invocations, helpers included
+(`RequireFullQuadsKHR`), and lanes 4 and up are absent. Ballots and lane reads are
+quad broadcasts, `HelperInvocation` gives the guest's initial EXEC, and each
+invocation reports its quad's status. The module needs quad operations and
+`shaderQuadControl` in the fragment stage, but no subgroup size, and has no
+`WAVE_LAYOUT` check. Results that depend on packing several quads into one wave
+get the one-quad result. Per-vertex inputs are read one
 element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`
 when a module loads a whole per-vertex array, with or without validation.
 
@@ -264,7 +281,9 @@ address computation is still lowered, a program with `s_load` needs `shaderInt64
 `emit_compute` first runs `ssa::verify` and checks each operation's operand types,
 including buffer accesses, so a function built or edited outside the translator is
 rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
-SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+SPIR-V. A lane read past the wave sets `UNDEFINED` in compute (`ABSENT_LANE` in a
+graphics stage) and reads lane 0. In a vertex module lanes 1 to W - 1 are absent:
+a read of one gives 0 and sets `ABSENT_LANE`.
 
 `guest::run_compute` binds guest memory: bindings with the same base, length and
 words share one host buffer, so a store through one is seen through the other, and
@@ -526,8 +545,9 @@ values computed in the test.
 - Aliased bindings: the load and store V#s name one guest buffer; both bindings
   read back the interpreter's result. Partially overlapping bindings are rejected.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
-  loads, with a moved and an unaligned base), `ABSENT_LANE`
-  (a lane outside the launched lanes, and a lane past a full wave),
+  loads, with a moved and an unaligned base); a lane read of an absent lane in a
+  4-thread group, which succeeds and reads 0; a lane read past a full wave
+  (`UNDEFINED`);
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
 
@@ -537,17 +557,19 @@ cargo test -p nw-vulkan --locked --test guest -- --include-ignored --test-thread
 ```
 
 A device that can't require the wave size for compute, or lacks maximal
-reconvergence, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
-NVIDIA devices only have 32-lane subgroups, so they skip every wave64 case; wave64
-on a device needs one whose subgroup size range includes 64. `neonwake
-vulkan-info` reports each device's `required_size_stage_bits`.
+reconvergence or `computeFullSubgroups`, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
+The same happens where selection picks a lowering other than the module's.
+NVIDIA devices only have 32-lane subgroups, so selection picks `Paired` for wave64,
+and the device tests lower wave64 modules that way there (`docs/WAVE_LOWERING.md`,
+WP3). A device whose subgroup size range includes 64 runs them as `Native { 64 }`. `neonwake vulkan-info` reports each
+device's `required_size_stage_bits` and its wave-lowering row (`waves`).
 The float tests also skip a program on a device without the float controls it
 needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
 a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
 in default and IEEE mode, including add/subtract/multiply despite the device
 reporting no f32 denormal preservation. The separate native-CPU arithmetic oracle
-passes all 136,482 exact results. Wave64 and a second vendor remain untested;
-the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
+passes all 136,482 exact results. Since WP3 the wave64 float programs run there
+paired; a second vendor, and wave64 on 64-lane subgroups, remain untested. `vulkan-info` reports float controls.
 Hardware checks retain Khronos synchronization validation and disable implicit
 layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
 not establish target-title playability.

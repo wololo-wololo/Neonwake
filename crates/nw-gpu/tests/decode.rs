@@ -126,6 +126,7 @@ fn dispatch_records_registers_program_threads_and_order() {
             shader: GuestVa(shader),
             threads: [64, 1, 1],
             wave32: false,
+            shared_vgprs: None,
         }
     );
     assert_eq!(
@@ -789,6 +790,94 @@ fn dispatch_threads_and_initiator_are_checked() {
     // USE_THREAD_DIMENSIONS would make the counts threads, not groups.
     assert_eq!(field([64, 1, 1], INITIATOR | 1 << 5), "dispatch initiator");
     assert_eq!(field([64, 1, 1], INITIATOR | 1 << 1), "dispatch initiator");
+}
+
+#[test]
+fn dispatch_carries_the_shared_vgpr_count_or_its_absence() {
+    use nw_gpu::waves;
+
+    let m = memory();
+    let shared = |rsrc3: Option<&[u32]>, queue| {
+        let mut words = compute_state(0x1000);
+        if let Some(values) = rsrc3 {
+            words.extend(sh(waves::reg::COMPUTE_PGM_RSRC3, values));
+        }
+        words.extend(dispatch([1, 1, 1]));
+        match run(&m, queue, &words)
+            .unwrap()
+            .commands
+            .last()
+            .map(|c| &c.op)
+        {
+            Some(Op::Dispatch { shared_vgprs, .. }) => *shared_vgprs,
+            other => panic!("{other:?}"),
+        }
+    };
+    for queue in [Queue::Compute, Queue::Graphics] {
+        // Never written: unknown, not 0.
+        assert_eq!(shared(None, queue), None);
+        assert_eq!(shared(Some(&[0]), queue), Some(0));
+        // Bits 3:0 only; the bits above them are reserved on gfx10.3.
+        assert_eq!(shared(Some(&[0xFFFF_FFF5]), queue), Some(5));
+        assert_eq!(shared(Some(&[0xF]), queue), Some(15));
+    }
+    // The last write before each dispatch counts.
+    let words = [
+        compute_state(0x1000),
+        sh(waves::reg::COMPUTE_PGM_RSRC3, &[2]),
+        dispatch([1, 1, 1]),
+        sh(waves::reg::COMPUTE_PGM_RSRC3, &[0]),
+        dispatch([1, 1, 1]),
+    ]
+    .concat();
+    let counts: Vec<_> = run(&m, Queue::Compute, &words)
+        .unwrap()
+        .commands
+        .iter()
+        .filter_map(|c| match c.op {
+            Op::Dispatch { shared_vgprs, .. } => Some(shared_vgprs),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [Some(2), Some(0)]);
+    // RSRC3 written as part of a longer run of registers.
+    let words = [
+        compute_state(0x1000),
+        sh(waves::reg::COMPUTE_PGM_RSRC3 - 1, &[0xFF, 7, 0xFF]),
+        dispatch([1, 1, 1]),
+    ]
+    .concat();
+    assert!(matches!(
+        run(&m, Queue::Compute, &words)
+            .unwrap()
+            .commands
+            .last()
+            .unwrap()
+            .op,
+        Op::Dispatch {
+            shared_vgprs: Some(7),
+            ..
+        }
+    ));
+    // The same offset in the context space is not RSRC3.
+    let words = [
+        compute_state(0x1000),
+        packet(op::SET_CONTEXT_REG, &[waves::reg::COMPUTE_PGM_RSRC3, 4]),
+        dispatch([1, 1, 1]),
+    ]
+    .concat();
+    assert!(matches!(
+        run(&m, Queue::Graphics, &words)
+            .unwrap()
+            .commands
+            .last()
+            .unwrap()
+            .op,
+        Op::Dispatch {
+            shared_vgprs: None,
+            ..
+        }
+    ));
 }
 
 #[test]

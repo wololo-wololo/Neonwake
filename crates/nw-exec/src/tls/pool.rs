@@ -21,12 +21,16 @@ const MAX_TABLE: usize = 1 << 16;
 pub const ERRNO_BYTES: u64 = WORD;
 
 /// The offset of the errno word in a slot's block backing, and the backing's
-/// size: `[static TLS | TCB | DTV | padding to 8 | errno word]`. O(1).
+/// page-rounded size: `[static TLS | TCB | DTV | padding | errno | page padding]`.
+/// The owned mapping and start image cover whole guest pages for native aliases. O(1).
 pub(crate) fn thread_bytes(plan: &StaticTlsPlan) -> Result<(u64, u64), Error> {
     let errno = round_up(plan.block_bytes(), WORD)?;
     Ok((
         errno,
-        errno.checked_add(ERRNO_BYTES).ok_or(Error::Overflow)?,
+        round_up(
+            errno.checked_add(ERRNO_BYTES).ok_or(Error::Overflow)?,
+            LAYOUT_PAGE,
+        )?,
     ))
 }
 
@@ -238,6 +242,14 @@ impl ThreadBlock {
     }
 }
 
+/// Read-only identity of one live start, not ownership of its slot.
+/// The globally fresh token rejects foreign pools and reused slots.
+pub(crate) struct ThreadIdentity {
+    slot: usize,
+    token: u64,
+    generation: u64,
+}
+
 pub struct ThreadPool {
     memory: Memory,
     plan: StaticTlsPlan,
@@ -416,6 +428,48 @@ impl ThreadPool {
             .get(block.slot)
             .is_some_and(|slot| self.busy & (1 << block.slot) != 0 && slot.token == block.token)
     }
+    /// Capture authority without duplicating the owning ThreadBlock. O(1).
+    pub(crate) fn identity(&self, block: &ThreadBlock) -> Result<ThreadIdentity, Error> {
+        if !self.is_running(block) {
+            return Err(Error::StaleThread);
+        }
+        Ok(ThreadIdentity {
+            slot: block.slot,
+            token: block.token,
+            generation: self.plan.generation(),
+        })
+    }
+
+    /// Address in a live thread's admitted static module, independent of guest
+    /// DTV contents. Zero-sized modules and one-past addresses reject. O(1).
+    pub(crate) fn static_address(
+        &self,
+        identity: &ThreadIdentity,
+        module: u64,
+        offset: u64,
+    ) -> Result<GuestVa, Error> {
+        let slot = self.slots.get(identity.slot).ok_or(Error::StaleThread)?;
+        if self.busy & (1 << identity.slot) == 0 || slot.token != identity.token {
+            return Err(Error::StaleThread);
+        }
+        if identity.generation != self.plan.generation() {
+            return Err(Error::StaleModule);
+        }
+        let position = module.checked_sub(1).ok_or(Error::StaleModule)?;
+        let position = usize::try_from(position).map_err(|_| Error::StaleModule)?;
+        let id = self.plan.module_id(position).ok_or(Error::StaleModule)?;
+        let (_, size) = self.plan.template_bytes(id)?;
+        if offset >= size {
+            return Err(Error::AddressRange);
+        }
+        let base = slot
+            .tp
+            .0
+            .checked_sub(self.plan.tp_offset(id)?)
+            .ok_or(Error::Overflow)?;
+        Ok(GuestVa(base.checked_add(offset).ok_or(Error::Overflow)?))
+    }
+
     pub(crate) fn memory(&self) -> &Memory {
         &self.memory
     }

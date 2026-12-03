@@ -236,10 +236,12 @@ fn analyze_budgeted<'a>(
                 7 => &mut relocation_requirements.jump_slot,
                 16 if r.symbol == 0 => &mut relocation_requirements.tls_current_module,
                 16 => &mut relocation_requirements.tls_symbol_module,
+                17 => &mut relocation_requirements.tls_module_offset,
+                18 => &mut relocation_requirements.tls_tp_offset,
                 _ => &mut relocation_requirements.unsupported,
             };
             *count += 1;
-            if matches!(r.kind, 1 | 6 | 7 | 16) && !(r.kind == 16 && r.symbol == 0) {
+            if matches!(r.kind, 1 | 6 | 7 | 16..=18) && !(r.kind == 16 && r.symbol == 0) {
                 let i = usize::try_from(r.symbol).map_err(|_| Error::MetadataInvariant)?;
                 if i >= m.metadata().symbols().len() {
                     return Err(Error::MetadataInvariant);

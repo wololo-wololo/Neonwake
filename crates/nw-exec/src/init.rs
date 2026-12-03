@@ -1,17 +1,22 @@
 //! Initializer/finalizer lifecycle: a pure order planner and a one-call-at-a-time
 //! state machine over a caller trait. See docs/INIT_LIFECYCLE.md.
 //!
-//! Planning reads DT_PREINIT_ARRAY/DT_INIT_ARRAY/DT_FINI_ARRAY entries from
+//! Planning reads loader-owned DT_PREINIT_ARRAY/DT_INIT_ARRAY/DT_FINI_ARRAY entries from
 //! relocated guest memory through checked `nw-memory` reads, never from the
 //! loader's pre-relocation `Initialization::values`. Nothing runs until every
-//! target of every phase has been read and admitted. Initializer side effects
-//! are not rolled back: a failure records its call and stops.
+//! loader-owned target has been read and admitted. Explicit CRT-owned preinit
+//! spans are retained without reading their slots; actual guest reads and calls
+//! are checked during execution. Initializer side effects are not rolled back:
+//! a failure records its call and stops.
 #![forbid(unsafe_code)]
 
 use nw_loader::container::dynamic::{Initialization, MAX_ARRAY_ENTRIES, MAX_PROCESS_ARRAY_ENTRIES};
 use nw_loader::container::linkage::MAX_DECLARATIONS;
 use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
+
+mod ownership;
+pub use ownership::{DelegatedPreinit, Ownership};
 
 /// Hard upper bounds, shared with the loader so they cannot drift. A caller's
 /// [`InitCaps`] may be lower, never higher.
@@ -59,6 +64,18 @@ pub enum Phase {
     Fini,
 }
 
+/// Explicit ownership selected by a researched entry/CRT profile, never inferred
+/// from the ELF OSABI or from an empty array in unrelocated input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MainOwner {
+    #[default]
+    Loader,
+    /// The entry/CRT calls main DT_INIT and owns DT_FINI. Nonempty standard
+    /// main arrays are unsupported in this bounded policy. Main is excluded
+    /// from this lifecycle's loader-owned completion and finalization lists.
+    EntryOwnsInitFini,
+}
+
 /// One module of the set. Its position in the input slice is its identity, as
 /// in `LinkageReport` module indexes. `placement` supplies role and bias.
 pub struct InitModule<'a> {
@@ -98,6 +115,10 @@ pub enum Error {
     Limit,
     /// The set does not contain exactly one `Role::Main` module.
     MainModule,
+    /// Entry-owned main init/fini combined with nonempty standard main arrays.
+    MainOwnership,
+    /// Invalid shared-module preinit delegation, or no nonempty preinit/DT_INIT.
+    PreinitOwnership { module: usize },
     /// A dependency outside the set.
     Dependency { module: usize },
     /// Dependency cycle, as module positions: each one needs the next, and
@@ -106,7 +127,7 @@ pub enum Error {
     /// Not reachable from main through dependencies. Preloading is not
     /// supported in the first profile.
     Unreachable { module: usize },
-    /// Unknown or repeated record tag, or a preinit array outside main.
+    /// Unknown/repeated tag, or nonempty shared preinit without explicit ownership.
     Record { module: usize },
     /// Misaligned or overflowing array, or an overflowing DT_INIT/DT_FINI.
     Address { module: usize, phase: Phase },
@@ -131,6 +152,8 @@ impl Error {
         match self {
             Self::Limit => "init-limit",
             Self::MainModule => "init-main-module",
+            Self::MainOwnership => "init-main-ownership",
+            Self::PreinitOwnership { .. } => "init-preinit-ownership",
             Self::Dependency { .. } => "init-dependency",
             Self::Cycle(_) => "init-dependency-cycle",
             Self::Unreachable { .. } => "init-unreachable-module",
@@ -166,7 +189,9 @@ pub enum State {
 /// The planned calls and their progress for one process.
 #[derive(Debug)]
 pub struct Lifecycle {
-    /// Module positions, dependencies first, main last.
+    main_owner: MainOwner,
+    shared_preinit: Box<[DelegatedPreinit]>,
+    /// Loader-owned module positions, dependencies first, loader-owned main last.
     order: Box<[usize]>,
     /// Preinit, then each module's DT_INIT and DT_INIT_ARRAY in `order`.
     init: Box<[InitCall]>,
@@ -184,14 +209,21 @@ pub struct Lifecycle {
 
 struct Records<'a>([Option<&'a Initialization>; 5]);
 impl<'a> Records<'a> {
-    fn new(module: usize, m: &'a InitModule<'_>, main: bool) -> Result<Self, Error> {
+    fn new(
+        module: usize,
+        m: &'a InitModule<'_>,
+        main: bool,
+        delegated: bool,
+    ) -> Result<Self, Error> {
         let mut slots = [None; 5];
         for r in m.records {
             let slot = TAGS
                 .iter()
                 .position(|&t| t == r.tag)
                 .ok_or(Error::Record { module })?;
-            if slots[slot].replace(r).is_some() || (r.tag == DT_PREINIT_ARRAY && !main) {
+            if slots[slot].replace(r).is_some()
+                || (r.tag == DT_PREINIT_ARRAY && !main && !delegated && !r.values.is_empty())
+            {
                 return Err(Error::Record { module });
             }
         }
@@ -358,6 +390,54 @@ impl Lifecycle {
         caps: InitCaps,
         admit: impl Fn(GuestVa) -> bool,
     ) -> Result<Self, Error> {
+        Self::with_main_owner(modules, memory, caps, MainOwner::Loader, admit)
+    }
+
+    /// Plans only loader-owned work under an explicit main ownership policy.
+    /// Graph, record and count validation still includes main. Entry-owned main
+    /// is absent from `order`, `completed` and every call list; `Initialized` and
+    /// `Finalized` never claim that delegated CRT work executed.
+    ///
+    /// Nonempty main preinit/init/fini arrays reject even when their raw or
+    /// relocated slots are all zero. Their ownership is not specified here.
+    /// Filtering adds O(M) to `new`'s existing O(M+E+A) time, no new allocation.
+    pub fn with_main_owner(
+        modules: &[InitModule<'_>],
+        memory: &Memory,
+        caps: InitCaps,
+        main_owner: MainOwner,
+        admit: impl Fn(GuestVa) -> bool,
+    ) -> Result<Self, Error> {
+        Self::with_ownership(
+            modules,
+            memory,
+            caps,
+            Ownership {
+                main: main_owner,
+                shared_preinit: &[],
+            },
+            admit,
+        )
+    }
+
+    /// Plans loader calls under explicit main and shared-preinit ownership.
+    /// Delegated preinit slots are neither read nor separately scheduled: their
+    /// module's retained DT_INIT owns them. Its actual guest accesses and calls
+    /// remain subject to canonical execution checks. No code pattern selects
+    /// this policy, and it does not prove that the CRT executes its arrays.
+    ///
+    /// # Errors
+    /// Returns [`Error::PreinitOwnership`] for duplicate/invalid module choices
+    /// or missing nonempty preinit/nonzero DT_INIT. All existing graph, record,
+    /// cap, memory and call-admission errors still apply to loader-owned work.
+    pub fn with_ownership(
+        modules: &[InitModule<'_>],
+        memory: &Memory,
+        caps: InitCaps,
+        ownership: Ownership<'_>,
+        admit: impl Fn(GuestVa) -> bool,
+    ) -> Result<Self, Error> {
+        let main_owner = ownership.main;
         if caps.modules > MAX_INIT_MODULES
             || caps.edges > MAX_INIT_EDGES
             || caps.entries > MAX_INIT_ENTRIES
@@ -389,24 +469,69 @@ impl Lifecycle {
             (Some((i, _)), None) => i,
             _ => return Err(Error::MainModule),
         };
+        let delegated = ownership::delegated(modules, ownership.shared_preinit)?;
         let mut records = Vec::with_capacity(modules.len());
         for (i, m) in modules.iter().enumerate() {
             if m.needed.iter().any(|&d| d >= modules.len()) {
                 return Err(Error::Dependency { module: i });
             }
-            records.push(Records::new(i, m, i == main)?);
+            let r = Records::new(i, m, i == main, delegated[i])?;
+            if delegated[i]
+                && (r.get(DT_PREINIT_ARRAY).is_none_or(|r| r.values.is_empty())
+                    || r.get(DT_INIT).is_none_or(|r| r.address == 0))
+            {
+                return Err(Error::PreinitOwnership { module: i });
+            }
+            records.push(r);
         }
-        let order = post_order(modules, main)?;
+        let mut order = post_order(modules, main)?;
+        if main_owner == MainOwner::EntryOwnsInitFini {
+            if [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY]
+                .iter()
+                .any(|&tag| records[main].get(tag).is_some_and(|r| !r.values.is_empty()))
+            {
+                return Err(Error::MainOwnership);
+            }
+            order.retain(|&i| i != main);
+        }
 
         let b = Builder {
             modules,
             memory,
             admit,
         };
+        let mut shared_preinit = Vec::with_capacity(ownership.shared_preinit.len());
+        for &module in ownership.shared_preinit {
+            let r = &records[module];
+            let preinit = r
+                .get(DT_PREINIT_ARRAY)
+                .ok_or(Error::PreinitOwnership { module })?;
+            let init = r.get(DT_INIT).ok_or(Error::PreinitOwnership { module })?;
+            let start = b.address(module, preinit.address, Phase::Preinit)?;
+            let array =
+                nw_memory::ByteRange::new(GuestVa(start), preinit.values.len() as u64 * WORD)
+                    .map_err(|_| Error::Address {
+                        module,
+                        phase: Phase::Preinit,
+                    })?;
+            if !start.is_multiple_of(WORD) {
+                return Err(Error::Address {
+                    module,
+                    phase: Phase::Preinit,
+                });
+            }
+            shared_preinit.push(DelegatedPreinit {
+                module,
+                array,
+                initializer: GuestVa(b.address(module, init.address, Phase::Init)?),
+            });
+        }
         let mut init = Vec::with_capacity(entries + 2 * modules.len());
         let mut ends = Vec::with_capacity(modules.len());
-        let preinit = records[main].get(DT_PREINIT_ARRAY);
-        b.array(&mut init, main, preinit, Phase::Preinit, false)?;
+        if main_owner == MainOwner::Loader {
+            let preinit = records[main].get(DT_PREINIT_ARRAY);
+            b.array(&mut init, main, preinit, Phase::Preinit, false)?;
+        }
         for &i in &order {
             let r = &records[i];
             b.function(&mut init, i, r.get(DT_INIT), Phase::Init)?;
@@ -422,6 +547,8 @@ impl Lifecycle {
             b.function(&mut fini, i, r.get(DT_FINI), Phase::Fini)?;
         }
         Ok(Self {
+            main_owner,
+            shared_preinit: shared_preinit.into_boxed_slice(),
             order: order.into_boxed_slice(),
             init: init.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
@@ -433,19 +560,33 @@ impl Lifecycle {
         })
     }
 
-    /// Module positions in initialization order.
+    /// The selected ownership, retained even after all loader-owned work ends.
+    pub fn main_owner(&self) -> MainOwner {
+        self.main_owner
+    }
+    /// Exact preinit spans and DT_INIT owners, in caller-selected module order.
+    /// Retained after failure/finalization; this records policy, not execution.
+    pub fn shared_preinit(&self) -> &[DelegatedPreinit] {
+        &self.shared_preinit
+    }
+    /// Loader-owned module positions in initialization order.
     pub fn order(&self) -> &[usize] {
         &self.order
     }
     pub fn init_calls(&self) -> &[InitCall] {
         &self.init
     }
-    /// Finalization calls of every module, as if all had completed.
+    /// Finalization calls of every loader-owned module, as if all had completed.
     pub fn fini_calls(&self) -> &[InitCall] {
         &self.fini
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    /// The canonical startup owner must execute every initializer itself;
+    /// externally advanced progress is not proof of calls on that thread.
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.state == State::Initializing && self.cursor == 0
     }
     /// Modules whose every initializer returned, in initialization order.
     /// Observable at any time: during initialization it grows as calls return.

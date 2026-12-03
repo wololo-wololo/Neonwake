@@ -109,6 +109,7 @@ pub mod op {
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+    pub const GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
     pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 }
 
@@ -133,10 +134,12 @@ pub mod capability {
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    pub const GROUP_NON_UNIFORM_QUAD: u32 = 68;
     pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     pub const ROUNDING_MODE_RTE: u32 = 4467;
     pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
     pub const DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
+    pub const QUAD_CONTROL_KHR: u32 = 5087;
 }
 
 pub mod decoration {
@@ -145,6 +148,7 @@ pub mod decoration {
     pub const BUILT_IN: u32 = 11;
     pub const FLAT: u32 = 14;
     pub const ALIASED: u32 = 20;
+    pub const VOLATILE: u32 = 21;
     pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
@@ -155,10 +159,10 @@ pub mod decoration {
 pub mod builtin {
     pub const POSITION: u32 = 0;
     pub const FRAG_COORD: u32 = 15;
+    pub const HELPER_INVOCATION: u32 = 23;
     pub const WORKGROUP_ID: u32 = 26;
-    pub const LOCAL_INVOCATION_ID: u32 = 27;
-    pub const GLOBAL_INVOCATION_ID: u32 = 28;
-    pub const LOCAL_INVOCATION_INDEX: u32 = 29;
+    // LocalInvocationId (27), GlobalInvocationId (28) and LocalInvocationIndex
+    // (29) are never read: guest ids come from the subgroup built-ins.
     pub const SUBGROUP_SIZE: u32 = 36;
     pub const SUBGROUP_ID: u32 = 40;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -184,6 +188,8 @@ pub const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 pub const EXECUTION_MODE_DENORM_PRESERVE: u32 = 4459;
 pub const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
 pub const EXECUTION_MODE_ROUNDING_MODE_RTE: u32 = 4462;
+pub const EXECUTION_MODE_QUAD_DERIVATIVES: u32 = 5088;
+pub const EXECUTION_MODE_REQUIRE_FULL_QUADS: u32 = 5089;
 pub const EXECUTION_MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 pub const ADDRESSING_LOGICAL: u32 = 0;
 pub const MEMORY_MODEL_GLSL450: u32 = 1;

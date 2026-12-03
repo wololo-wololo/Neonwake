@@ -21,15 +21,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check workspace
-        run: cargo check --workspace --locked
+        run: cargo check --workspace --features nw-exec/gpu --locked
       - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --features nw-exec/gpu --locked -- -D warnings
       - name: Build
-        run: cargo build --workspace --locked
+        run: cargo build --workspace --features nw-exec/gpu --locked
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --features nw-exec/gpu --locked
       - name: Optimized tests
-        run: cargo test --workspace --release --locked
+        run: cargo test --workspace --release --features nw-exec/gpu --locked
+      - name: Native failure boundaries
+        run: cargo test -p nw-host -p nw-memory --features nw-memory/fault-injection --locked
       - name: Synthetic replay
         run: cargo run --locked -p neonwake -- replay fixtures/synthetic/compute-alias.nwfix
       - name: Bootstrap smoke check

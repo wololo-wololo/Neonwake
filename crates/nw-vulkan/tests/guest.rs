@@ -10,8 +10,9 @@ use nw_shader::{
     ssa::{Function, Op, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
-        float_programs, int_programs,
+        float_programs, int_programs, paired_waves, partial_waves,
     },
+    wave::{self, DeviceWaves, WaveLowering},
 };
 use nw_vulkan::{
     Error,
@@ -21,7 +22,10 @@ use nw_vulkan::{
 const LANES: usize = int_programs::LANES;
 
 struct Lowered {
+    /// The `Native` module.
     module: Module,
+    /// Wave64: the `Paired` module, or why the emitter refused it.
+    paired: Option<Result<Module, spirv::Error>>,
     user_data: Vec<u32>,
     /// V# base of each buffer binding, from the canonical-memory boundary.
     bases: Vec<u64>,
@@ -33,9 +37,16 @@ struct Lowered {
     constants: Vec<u32>,
 }
 
+/// The harness for `code` at `wave` in a workgroup of `local`.
+fn io_test(code: &[u32], wave: u32, local: [u32; 3]) -> IoTest {
+    let mut test = IoTest::with_wave(code, wave, local.iter().product(), LANES);
+    test.run.shape = local;
+    test
+}
+
 fn lower(code: &[u32], wave: u32, local: [u32; 3], lds_bytes: u32) -> Lowered {
     lower_run(
-        &IoTest::with_wave(code, wave, wave, LANES).run,
+        &io_test(code, wave, local).run,
         &[],
         local,
         lds_bytes,
@@ -75,6 +86,9 @@ fn lower_run(
     )
     .unwrap();
     let module = spirv::emit_compute(&function, &plan, local, lds_bytes).unwrap();
+    let paired = (wave == 64).then(|| {
+        spirv::emit_compute_lowered(&function, &plan, local, lds_bytes, WaveLowering::Paired)
+    });
     // The boundary reads the scalar loads it performs from this snapshot,
     // which holds the constants.
     let mem = Memory::new(4096);
@@ -98,6 +112,7 @@ fn lower_run(
         .collect();
     Lowered {
         module,
+        paired,
         user_data,
         bases,
         table: ResolvedTable::new(&resources).unwrap(),
@@ -137,6 +152,40 @@ fn devices() -> usize {
     nw_vulkan::discover().unwrap().len()
 }
 
+/// Each device's wave facts, `None` without Vulkan 1.3.
+fn device_waves() -> &'static [Option<DeviceWaves>] {
+    static WAVES: std::sync::OnceLock<Vec<Option<DeviceWaves>>> = std::sync::OnceLock::new();
+    WAVES.get_or_init(|| {
+        nw_vulkan::discover()
+            .unwrap()
+            .iter()
+            .map(|p| p.details.as_ref().map(|d| d.waves()))
+            .collect()
+    })
+}
+
+/// The module for the lowering `device` selects: `Paired` where it selects
+/// that for a wave64 module, which must then have been emitted, else the
+/// `Native` one (which the device may refuse).
+fn module_for(device: usize, lowered: &Lowered) -> &Module {
+    let interface = lowered.module.interface();
+    let threads = interface.local_size.iter().product();
+    let selected = device_waves()[device].map(|waves| {
+        wave::select(
+            nw_shader::ssa::Stage::Compute,
+            interface.wave_size,
+            threads,
+            &waves,
+        )
+    });
+    match (selected, &lowered.paired) {
+        (Some(Ok(WaveLowering::Paired)), Some(paired)) => paired
+            .as_ref()
+            .unwrap_or_else(|error| panic!("device {device}: paired emission: {error:?}")),
+        _ => &lowered.module,
+    }
+}
+
 /// Runs, or reports an explicit skip when the device cannot run the wave.
 fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
     run_skipping(device, lowered, buffers, false)
@@ -156,7 +205,7 @@ fn run_skipping(
 ) -> Option<GuestRun> {
     match run_compute(
         device,
-        &lowered.module,
+        module_for(device, lowered),
         &lowered.user_data,
         &lowered.table,
         buffers,
@@ -204,6 +253,88 @@ fn guest_programs_match_independent_expectations() {
         }
     }
     assert!(ran > 0, "no device ran any guest program");
+}
+
+/// Wave64 programs whose lanes cross the 32-lane halves: on a 32-lane host
+/// they run paired, each invocation carrying lanes `j` and `j + 32`; on a
+/// 64-lane one natively. Either must match the ISA's expectations.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn paired_waves_match_independent_expectations() {
+    let (mut ran, mut paired) = (0, 0);
+    for device in 0..devices() {
+        for program in paired_waves::all() {
+            let test = program.io_test(64);
+            let lowered = lower_run(&test.run, &[], program.shape, program.lds_bytes, |_| {});
+            let bound = buffers(&lowered, &program.input, program.expected.len());
+            let lowering = module_for(device, &lowered).interface().wave_lowering;
+            let Some(run) = run(device, &lowered, &bound) else {
+                // A device that selects `Paired` must run it.
+                assert_ne!(
+                    lowering,
+                    Some(WaveLowering::Paired),
+                    "device {device}: {}",
+                    program.name
+                );
+                eprintln!("device {device}: {} wave64 skipped", program.name);
+                continue;
+            };
+            paired += usize::from(lowering == Some(WaveLowering::Paired));
+            assert_eq!(run.status, 0, "device {device}: {}", program.name);
+            assert_eq!(
+                output(&lowered, &run),
+                program.expected,
+                "device {device}: {} {lowering:?}",
+                program.name
+            );
+            eprintln!(
+                "device {device} {:?}: {} wave64 {lowering:?} passed",
+                run.profile.api, program.name
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran any paired-wave program");
+    if paired == 0 {
+        eprintln!("no device selected Paired: the paired lowering was not exercised");
+    }
+}
+
+/// Partial compute waves: every lane of a wave exists, the absent ones start
+/// with EXEC clear, and launch ids come from the subgroup built-ins. A store
+/// an absent lane makes under forced EXEC isn't performed and is reported.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn partial_waves_match_independent_expectations() {
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            for program in partial_waves::all(wave) {
+                let test = program.io_test(wave);
+                let lowered = lower_run(&test.run, &[], program.shape, program.lds_bytes, |_| {});
+                let bound = buffers(&lowered, &program.input, program.expected.len());
+                let name = format!("{} {:?} wave{wave}", program.name, program.shape);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    eprintln!("device {device}: {name} skipped");
+                    continue;
+                };
+                let want = if program.absent_access {
+                    status::ABSENT_ACCESS
+                } else {
+                    0
+                };
+                assert_eq!(run.status, want, "device {device}: {name}");
+                assert_eq!(
+                    output(&lowered, &run),
+                    program.expected,
+                    "device {device}: {name}"
+                );
+                ran += 1;
+            }
+            eprintln!("device {device}: wave{wave} partial waves done");
+        }
+    }
+    assert!(ran > 0, "no device ran any partial wave");
 }
 
 #[test]
@@ -272,17 +403,26 @@ fn unsupported_runs_report_status_instead_of_results() {
             assert_eq!(run.status, status::BINDING_BASE);
         }
 
-        // readlane(v2, 5) in a wave of four launched lanes.
+        // readlane(v2, 5) in a wave of four threads: lane 5 exists but is
+        // absent, so it never loaded and its v2 is still 0. Inputs 3 and 9
+        // are odd, so the four present lanes store 2 + 0, as the interpreter
+        // does.
         let program = int_programs::lane_mask(32);
         let lowered = lower(&program.code, 32, [4, 1, 1], 0);
         let bound = buffers(&lowered, &program.input, LANES);
         if let Some(run) = run(device, &lowered, &bound) {
-            assert_eq!(run.status, status::ABSENT_LANE);
+            let mut want = vec![0xDEAD_BEEF; LANES];
+            want[..4].fill(2);
+            let (interpreted, absent) = io_test(&program.code, 32, [4, 1, 1])
+                .run_reporting(&program.input)
+                .unwrap();
+            assert_eq!((interpreted, absent), (want.clone(), false));
+            assert_eq!(run.status, 0);
+            assert_eq!(output(&lowered, &run), want);
         }
 
-        // readlane past a full wave, which the translator never emits. In
-        // wave64, lane 69 reads bit 69 & 31 = 5 of the launched mask's high
-        // word, which is set; in wave32 the high word is empty.
+        // readlane past the wave, which the translator never emits: the lane
+        // doesn't exist, so the result is undefined.
         for (wave, lane) in [(32, 37), (64, 69)] {
             let program = int_programs::lane_mask(wave);
             let test = IoTest::with_wave(&program.code, wave, wave, LANES);
@@ -297,7 +437,7 @@ fn unsupported_runs_report_status_instead_of_results() {
             });
             let bound = buffers(&lowered, &program.input, LANES);
             if let Some(run) = run(device, &lowered, &bound) {
-                assert_eq!(run.status, status::ABSENT_LANE, "wave{wave} lane {lane}");
+                assert_eq!(run.status, status::UNDEFINED, "wave{wave} lane {lane}");
             }
         }
 
@@ -603,6 +743,71 @@ fn buffer_modes_match_the_interpreter() {
         }
     }
     assert!(ran > 0, "no device ran the matrix");
+}
+
+/// A wave64 store whose operands are all wave-uniform (a constant from an
+/// SGPR, constant EXEC) through an ADD_TID V#: every lane writes its own
+/// word, so a paired module must make it in both slots. With 40 threads and
+/// EXEC forced on, the absent lanes 40-63 write nothing and are reported.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn uniform_stores_are_made_by_every_lane() {
+    const WORDS: usize = 128;
+    const VALUE: u32 = 0x1234_5678;
+    let add_tid = buffer_descriptor(OUTPUT_BASE, 4, WORDS as u32, FORMAT | (1 << 28) | (1 << 23));
+    let mut ran = 0;
+    for device in 0..devices() {
+        for threads in [64u32, 40] {
+            let force = threads != 64;
+            let mut code = Vec::new();
+            if force {
+                code.push(sop1(0x25, 10, inline_neg(1))); // s_or_saveexec_b64 s[10:11], -1
+            }
+            code.extend([s_mov_b32(12, LITERAL), VALUE]);
+            code.push(vop1(OP_V_MOV_B32, 1, 12));
+            code.extend(mubuf(
+                OP_BUFFER_STORE_DWORD,
+                1,
+                0,
+                1,
+                inline_u32(0),
+                0,
+                false,
+                false,
+                false,
+            ));
+            code.push(S_ENDPGM);
+            let mut user = whole(INPUT_BASE).to_vec();
+            user.extend(add_tid);
+            let guest = ComputeRun::new(code, 64, threads, user);
+            let mut uniform_store = false;
+            let lowered = lower_run(&guest, &[], [threads, 1, 1], 0, |f| {
+                let uniform = nw_shader::opt::uniform::uniform_values(f);
+                uniform_store = f.values.iter().zip(&uniform).any(|(d, &u)| {
+                    d.block.is_some() && matches!(d.op, Op::BufferStore { .. }) && u
+                });
+            });
+            // The case under test: the IR sees one wave-uniform store.
+            assert!(uniform_store, "{threads} threads");
+            let bound = buffers(&lowered, &[], WORDS);
+            let name = format!("uniform store, {threads} threads");
+            let Some(result) = run(device, &lowered, &bound) else {
+                eprintln!("device {device}: {name} wave64 skipped");
+                continue;
+            };
+            let mut expected = vec![0xDEAD_BEEF; WORDS];
+            expected[..threads as usize].fill(VALUE);
+            let status = if force { status::ABSENT_ACCESS } else { 0 };
+            assert_eq!(result.status, status, "device {device}: {name}");
+            assert_eq!(
+                output(&lowered, &result),
+                expected,
+                "device {device}: {name}"
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran the uniform stores");
 }
 
 /// Two wave32 waves (and one wave64) of one workgroup exchange values through
@@ -1082,7 +1287,6 @@ fn ordered_lds_appends_keep_each_waves_result() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn guest_triangles_match_the_interpreter() {
-    use nw_shader::spirv::status;
     use nw_shader::ssa::Stage;
     use nw_shader::testing::graphics_programs as g;
     use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
@@ -1122,13 +1326,8 @@ fn guest_triangles_match_the_interpreter() {
                 Err(error) => panic!("device {device}: {error:?}"),
             };
             assert!(run.messages.is_empty(), "{:?}", run.messages);
-            // The driver picks graphics subgroup sizes: a larger one than the
-            // wave is an explicit skip, never a pass.
-            if run.status.iter().any(|&s| s & status::WAVE_LAYOUT != 0) {
-                eprintln!("device {device}: wave{wave} subgroups larger than the wave, skipped");
-                assert!(run.status.iter().all(|&s| s & !status::WAVE_LAYOUT == 0));
-                continue;
-            }
+            // Each quad is a guest wave, whatever subgroup size the driver
+            // picks.
             assert_eq!(run.status, [0, 0], "device {device} wave{wave}");
             let f = g::compile(wave, Stage::Vertex).unwrap();
             let params = g::run_vertex(&f).unwrap()[1]
@@ -1212,6 +1411,188 @@ fn guest_triangles_match_the_interpreter() {
     assert!(ran > 0, "no device drew the guest triangle");
 }
 
+/// Whether pixel `(x, y)`'s centre is clearly inside (`Some(true)`) or
+/// clearly outside (`Some(false)`) the triangle of
+/// `nw_shader::testing::graphics_programs`, `None` near an edge.
+fn triangle_coverage(x: u32, y: u32) -> Option<bool> {
+    use nw_shader::testing::graphics_programs::POSITIONS;
+    let half = f64::from(nw_vulkan::guest::TARGET_EXTENT) / 2.0;
+    let window = POSITIONS.map(|[x, y, _, w]| {
+        let (x, y, w) = (f64::from(x), f64::from(y), f64::from(w));
+        ((x / w + 1.0) * half, (y / w + 1.0) * half)
+    });
+    let [(x0, y0), (x1, y1), (x2, y2)] = window;
+    let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    let b1 = ((px - x0) * (y2 - y0) - (x2 - x0) * (py - y0)) / area;
+    let b2 = ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)) / area;
+    let min = (1.0 - b1 - b2).min(b1).min(b2);
+    let margin = 0.03;
+    if min > margin {
+        Some(true)
+    } else if min < -margin {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Quad-wave pixel modules (#8 WP4b) draw the triangle: each 2x2 quad is a
+/// guest wave of four lanes, helpers included. For every quad the device
+/// launched, its live pixels are the ones it wrote (checked against the
+/// triangle away from its edges), and each written pixel matches the
+/// interpreter's four-lane run of that quad, with the others as helpers,
+/// word for word: whole-quad mode and quad reads, ballots and their
+/// counts, lane reads, a quad-divergent branch and loop, a waterfall loop
+/// and a spill. The read of lane 5 gives the interpreter's 0 with
+/// `ABSENT_LANE` in the pixel status; every other run reports status 0.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn quad_waves_match_the_interpreter_per_quad() {
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::{graphics_programs as g, quad_waves as q};
+    use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
+
+    let clear = [0xDEAD_BEEF; 4];
+    let extent = TARGET_EXTENT;
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let vertex = g::module(wave, Stage::Vertex).unwrap();
+            for program in q::all() {
+                let name = format!("device {device} {} wave{wave}", program.name);
+                let pixel = q::module(&program, wave).unwrap();
+                let run = match run_graphics(device, &vertex, &pixel, clear) {
+                    Ok(run) => run,
+                    Err(Error::UnsupportedWave | Error::UnsupportedDevice) => {
+                        eprintln!("{name}: skipped");
+                        continue;
+                    }
+                    Err(error) => panic!("{name}: {error:?}"),
+                };
+                assert!(run.messages.is_empty(), "{name}: {:?}", run.messages);
+                assert_eq!(run.status, [0, program.status], "{name}");
+                let f = q::compile(&program, wave).unwrap();
+                let target = &run.targets[0];
+                let at = |x: u32, y: u32| (y * extent + x) as usize;
+                let written = |x: u32, y: u32| target[at(x, y)] != clear;
+                let killed = |x: u32, y: u32| program.killed & 1 << ((x & 1) + 2 * (y & 1)) != 0;
+                for y in 0..extent {
+                    for x in 0..extent {
+                        if let Some(inside) = triangle_coverage(x, y) {
+                            let writes = inside && !killed(x, y);
+                            assert_eq!(written(x, y), writes, "{name}: ({x}, {y})");
+                        }
+                    }
+                }
+                let (mut quads, mut partial) = (0, 0);
+                for y in (0..extent).step_by(2) {
+                    for x in (0..extent).step_by(2) {
+                        // A killed pixel computes as a helper does: its live
+                        // bit is cleared before any result depends on it.
+                        let helpers: [bool; 4] = std::array::from_fn(|k| {
+                            let (px, py) = q::pixel(x, y, k as u32);
+                            !written(px, py) || killed(px, py)
+                        });
+                        if helpers.iter().all(|&h| h) {
+                            continue;
+                        }
+                        quads += 1;
+                        partial += usize::from(helpers.iter().any(|&h| h));
+                        let expected = q::run_quad(&f, x, y, helpers)
+                            .unwrap_or_else(|e| panic!("{name}: quad ({x}, {y}): {e}"));
+                        for (k, expected) in expected.iter().enumerate() {
+                            let (px, py) = q::pixel(x, y, k as u32);
+                            let got = written(px, py).then(|| target[at(px, py)]);
+                            assert_eq!(
+                                got, *expected,
+                                "{name}: quad ({x}, {y}) helpers {helpers:?} lane {k}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    quads > 100 && partial > 10,
+                    "{name}: {quads} quads, {partial} partial"
+                );
+                eprintln!("{name}: {quads} quads, {partial} with helpers");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the quad programs");
+}
+
+/// Lane-wave vertex modules (#8 WP4a) draw the plain triangle: the
+/// passthrough NGG program and the probes (optimised, and unoptimised so the
+/// emitter lowers the lane operations itself) give the plain vertex
+/// program's targets word for word with status 0. The read of a lane the
+/// wave does not have gives them too, with `ABSENT_LANE` in the vertex
+/// status only. A read of lane 64 is masked to the wave, as on the guest, so
+/// it reads lane 0, the vertex's own index: the targets differ and the
+/// status is 0. None of them needs vertex-stage subgroup support.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn vertex_waves_draw_the_plain_triangle() {
+    use nw_shader::spirv::status;
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::{graphics_programs as g, vertex_waves as w};
+    use nw_vulkan::guest::run_graphics;
+
+    let clear = [0xDEAD_BEEF; 4];
+    let pixel = g::module(64, Stage::Pixel).unwrap();
+    let plain = g::module(64, Stage::Vertex).unwrap();
+    // (name, vertex module, vertex status, whether the targets are the
+    // plain program's).
+    let mut cases = vec![(
+        "ngg-passthrough".to_string(),
+        w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
+        0,
+        true,
+    )];
+    for wave in [32, 64] {
+        for optimize in [true, false] {
+            let module = w::module(&w::lane_probes(), &w::probe_options(wave, optimize)).unwrap();
+            cases.push((format!("probes-wave{wave}-{optimize}"), module, 0, true));
+        }
+        let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
+        cases.push((
+            format!("absent-lane-wave{wave}"),
+            module,
+            status::ABSENT_LANE,
+            true,
+        ));
+        let module = w::module(&w::read_lane(64), &w::vertex_options(wave)).unwrap();
+        cases.push((format!("lane-64-masked-wave{wave}"), module, 0, false));
+    }
+    let mut ran = 0;
+    for device in 0..devices() {
+        let reference = match run_graphics(device, &plain, &pixel, clear) {
+            Ok(run) => run,
+            Err(Error::UnsupportedWave | Error::UnsupportedDevice) => {
+                eprintln!("device {device}: skipped");
+                continue;
+            }
+            Err(error) => panic!("device {device}: {error:?}"),
+        };
+        assert!(reference.messages.is_empty(), "{:?}", reference.messages);
+        assert_eq!(reference.status, [0, 0], "device {device}");
+        for (name, vertex, vertex_status, same) in &cases {
+            let run = run_graphics(device, vertex, &pixel, clear)
+                .unwrap_or_else(|error| panic!("device {device} {name}: {error:?}"));
+            assert!(run.messages.is_empty(), "{name}: {:?}", run.messages);
+            assert_eq!(run.status, [*vertex_status, 0], "device {device} {name}");
+            assert_eq!(
+                run.targets == reference.targets,
+                *same,
+                "device {device} {name}: targets compared with the plain vertex program's"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no device drew the triangle");
+}
+
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
@@ -1237,6 +1618,9 @@ fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
         let (_, plan) = compile_planned(&[S_ENDPGM], address, &options).unwrap();
         for path in [Path::MissingVm, Path::MissingDone, Path::EarlyDone] {
             let mut f = Function::new(wave, Stage::Pixel, address);
+            // Built by hand with EXEC constant; it has no lane operation, and
+            // helpers export nothing, so its helpers are never observed.
+            f.live_pixel_exec = true;
             let entry = f.new_block();
             let send = f.new_block();
             let finish = f.new_block();
@@ -1384,4 +1768,79 @@ fn fused_multiply_add_matches_native_oracle() {
         }
     }
     assert!(ran > 0, "no device ran the fma oracle");
+}
+
+/// Wave64 workgroups of 96 threads (a full wave and a half-present one),
+/// dispatched three times: each thread stores `1000 * WorkgroupId + tid +
+/// (s_bcnt1(EXEC) << 20)` at `96 * WorkgroupId + tid`, so the launch values
+/// of every group, not only group 0, must be right under the selected
+/// lowering (`Paired` on a 32-lane host).
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn wave64_groups_past_the_first_have_their_workgroup_id() {
+    const THREADS: u32 = 96;
+    const GROUPS: u32 = 3;
+    let code = {
+        let mut c = vec![sop2(0x26, 20, 8, LITERAL), THREADS]; // s_mul_i32 s20, s8, 96
+        c.push(vop2(0x25, 3, 20, 0)); // v_add_nc_u32 v3, s20, v0
+        c.extend([sop2(0x26, 21, 8, LITERAL), 1000]); // s_mul_i32 s21, s8, 1000
+        c.push(vop2(0x25, 4, 21, 0)); // v_add_nc_u32 v4, s21, v0
+        c.push(sop1(0x10, 23, EXEC_LO)); // s_bcnt1_i32_b64 s23, exec
+        c.push(sop2(0x1E, 23, 23, inline_u32(20))); // s_lshl_b32 s23, s23, 20
+        c.push(vop2(0x25, 4, 23, 4)); // v_add_nc_u32 v4, s23, v4
+        c.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            4,
+            3,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        c.push(S_ENDPGM);
+        c
+    };
+    let words = (GROUPS * THREADS) as usize;
+    let mut test = IoTest::with_wave(&code, 64, THREADS, words);
+    test.run.workgroup_id_sgprs = 1;
+    let lowered = lower_run(&test.run, &[], [THREADS, 1, 1], 0, |_| {});
+    let expected: Vec<u32> = (0..GROUPS)
+        .flat_map(|g| {
+            (0..THREADS).map(move |t| {
+                let present = if t < 64 { 64 } else { THREADS - 64 };
+                1000 * g + t + (present << 20)
+            })
+        })
+        .collect();
+    let mut ran = 0;
+    for device in 0..devices() {
+        let module = module_for(device, &lowered);
+        let lowering = module.interface().wave_lowering;
+        let bound = buffers(&lowered, &[], words);
+        match run_compute(
+            device,
+            module,
+            &lowered.user_data,
+            &lowered.table,
+            &bound,
+            GROUPS,
+        ) {
+            Ok(run) => {
+                assert!(run.messages.is_empty(), "{:?}", run.messages);
+                assert_eq!(run.status, 0, "device {device}");
+                assert_eq!(
+                    output(&lowered, &run),
+                    expected,
+                    "device {device} {lowering:?}"
+                );
+                eprintln!("device {device}: {GROUPS} groups {lowering:?} passed");
+                ran += 1;
+            }
+            Err(Error::UnsupportedWave) => eprintln!("device {device}: wave64 skipped"),
+            Err(error) => panic!("device {device}: {error:?}"),
+        }
+    }
+    assert!(ran > 0, "no device ran the wave64 groups");
 }

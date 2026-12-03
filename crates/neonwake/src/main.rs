@@ -10,6 +10,7 @@ use nw_replay::{
 use nw_vulkan::{Details, Profile};
 
 mod module;
+mod startup;
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
 fn read_input(path: &OsStr, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -77,16 +78,62 @@ fn details_json(details: &Details) -> String {
         details.required_subgroup_stages
     );
     let limits = format!(
-        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
+        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"max_compute_workgroup_size":{:?},"max_compute_workgroup_invocations":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
         details.max_storage_buffer_range,
         details.max_compute_shared_memory,
+        details.max_workgroup_size,
+        details.max_workgroup_invocations,
         details.min_storage_buffer_alignment,
         details.non_coherent_atom_size
     );
+    let mesh = optional(details.mesh.as_ref(), |mesh| {
+        format!(
+            r#"{{"max_workgroup_invocations":{},"max_output_vertices":{},"max_output_primitives":{},"max_shared_memory":{}}}"#,
+            mesh.max_workgroup_invocations,
+            mesh.max_output_vertices,
+            mesh.max_output_primitives,
+            mesh.max_shared_memory
+        )
+    });
     let missing = list(&details.missing, |name| quote(name));
     format!(
-        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"limits":{limits},"formats":{formats}}}"#
+        r#"{{"missing":{missing},"features":{features},"subgroup":{subgroup},"quad_operations_in_all_stages":{},"limits":{limits},"mesh":{mesh},"waves":{},"formats":{formats}}}"#,
+        details.quad_operations_in_all_stages,
+        waves_json(details)
     )
+}
+
+/// The device's row of the wave-lowering matrix (`docs/WAVE_LOWERING.md`):
+/// per stage and guest wave size, the selected lowering and whether it is
+/// implemented, or the rejection with every failed constraint. Compute rows
+/// are for the largest guest workgroup, 1024 threads.
+fn waves_json(details: &Details) -> String {
+    use nw_shader::{ssa::Stage, wave};
+    let device = details.waves();
+    let rows = [
+        (Stage::Compute, 32),
+        (Stage::Compute, 64),
+        (Stage::Pixel, 32),
+        (Stage::Pixel, 64),
+        (Stage::Vertex, 32),
+        (Stage::Vertex, 64),
+        (Stage::Geometry, 32),
+        (Stage::Geometry, 64),
+    ];
+    list(&rows, |&(stage, size)| {
+        let result = match wave::select(stage, size, wave::MAX_GROUP_THREADS, &device) {
+            Ok(lowering) => format!(
+                r#""lowering":{},"implemented":{}"#,
+                quote(&format!("{lowering:?}")),
+                lowering.implemented()
+            ),
+            Err(rejection) => format!(r#""rejected":{}"#, quote(&format!("{rejection:?}"))),
+        };
+        format!(
+            r#"{{"stage":{},"wave":{size},{result}}}"#,
+            quote(&format!("{stage:?}"))
+        )
+    })
 }
 
 fn profile_json(profile: &Profile) -> String {
@@ -260,6 +307,7 @@ fn main() -> ExitCode {
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              neonwake inspect-module <file> (non-executing container inspection)\n\
              neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
+             neonwake startup-check <main> [companions...] (bounded admission; no guest execution)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
@@ -271,6 +319,9 @@ fn main() -> ExitCode {
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["inspect-module", _] => return module::inspect(&args[1], false),
         ["inspect-dynamic", _] => return module::inspect(&args[1], true),
+        ["startup-check", ..] => return startup::run(&args[1..]),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        ["__startup-check-worker", ..] => return startup::worker(&args[1..]),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
         #[cfg(windows)]

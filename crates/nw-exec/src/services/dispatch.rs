@@ -6,9 +6,11 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
+use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
+use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
@@ -17,11 +19,11 @@ use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
     Width, decode,
 };
-use crate::Error;
 use crate::coordinator::{
     Call, Coordinator, ImportId, MemoryPort, Notifier, ParticipantId, Request, Sealed,
     ServiceAccess, WaitToken,
 };
+use crate::{Error, machine::Machine};
 use nw_kernel::{GuestClock, Services};
 use nw_memory::GuestVa;
 use std::fmt;
@@ -83,9 +85,18 @@ pub enum Service {
     KeyGetValue,
     /// `() -> the calling thread's errno word address`.
     ErrnoLocation,
+    /// FreeBSD amd64 POSIX clock subset: (clock id, timespec output) -> int.
+    PosixClockGettime,
+    /// `(pointer to { module: u64 LE, offset: u64 LE }) -> canonical TLS VA`.
+    /// Admitted static modules only; invalid input terminates the session.
+    StaticTlsGetAddr,
+    /// Itanium process registration: (function, context, DSO) -> signed int.
+    CxaExitRegister,
+    /// Itanium process finalization: (DSO or zero for all) -> void.
+    CxaExitFinalize,
 }
 
-const FD: Arg = Arg::Int {
+const I32: Arg = Arg::Int {
     width: Width::W32,
     signed: true,
 };
@@ -127,11 +138,6 @@ const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
 };
-/// FreeBSD `pthread_key_t` is an `int`.
-const KEY: Arg = Arg::Int {
-    width: Width::W32,
-    signed: true,
-};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -152,7 +158,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 30] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -179,6 +185,10 @@ impl Service {
         Self::KeySetValue,
         Self::KeyGetValue,
         Self::ErrnoLocation,
+        Self::PosixClockGettime,
+        Self::StaticTlsGetAddr,
+        Self::CxaExitRegister,
+        Self::CxaExitFinalize,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -191,11 +201,11 @@ impl Service {
     pub fn signature(self) -> Signature {
         match self {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
-            Self::FileClose => signature(&[FD], STATUS),
-            Self::FileRead => signature(&[FD, DESTINATION, U64], SIZE),
-            Self::FilePread => signature(&[FD, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek => signature(&[FD, I64, FD], SIZE),
-            Self::FileStat => signature(&[FD, RECORD], STATUS),
+            Self::FileClose => signature(&[I32], STATUS),
+            Self::FileRead => signature(&[I32, DESTINATION, U64], SIZE),
+            Self::FilePread => signature(&[I32, DESTINATION, U64, I64], SIZE),
+            Self::FileSeek => signature(&[I32, I64, I32], SIZE),
+            Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
             Self::MutexCreate => signature(&[HANDLE_OUT], STATUS),
@@ -211,9 +221,20 @@ impl Service {
             Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
             Self::ThreadSelf | Self::ErrnoLocation => signature(&[], WORD),
             Self::KeyCreate => signature(&[U64], STATUS),
-            Self::KeyDelete => signature(&[KEY], STATUS),
-            Self::KeySetValue => signature(&[KEY, U64], STATUS),
-            Self::KeyGetValue => signature(&[KEY], WORD),
+            Self::KeyDelete => signature(&[I32], STATUS),
+            Self::KeySetValue => signature(&[I32, U64], STATUS),
+            Self::KeyGetValue => signature(&[I32], WORD),
+            // Decode the numeric VA first; clock selection precedes copy-out.
+            Self::PosixClockGettime => signature(&[I32, U64], STATUS),
+            Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
+            Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            Self::StaticTlsGetAddr => signature(
+                &[Arg::In {
+                    len: Len::Fixed(16),
+                    null: Null::Rejected,
+                }],
+                WORD,
+            ),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -275,9 +296,11 @@ pub struct Dispatcher {
     /// `ImportId` -> service; `None` for a weak import bound to a
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
-    files: Files,
+    // Stop reader threads before dropping the handles their jobs use.
     reads: Reads,
+    files: Files,
     sync: Objects,
+    process_exit: Option<ProcessExit>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -286,6 +309,26 @@ fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
         .map_err(|_| DispatchError::Allocation)?;
     v.resize(len, fill);
     Ok(v.into_boxed_slice())
+}
+pub(super) fn catalog_handlers(
+    registry: &Registry,
+    catalog: &[(ProviderKey<'static>, Service)],
+) -> Result<Box<[Option<Service>]>, DispatchError> {
+    if catalog.len() > super::MAX_PROVIDERS {
+        return Err(DispatchError::Limits);
+    }
+    let mut handlers = table(registry.len(), None)?;
+    for (i, &(key, service)) in catalog.iter().enumerate() {
+        let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
+        let slot = &mut handlers[id.0 as usize];
+        if registry.providers[id.0 as usize].signature != service.signature() {
+            return Err(DispatchError::Signature(i));
+        }
+        if slot.replace(service).is_some() {
+            return Err(DispatchError::Duplicate(i));
+        }
+    }
+    Ok(handlers)
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
@@ -299,6 +342,17 @@ fn int(args: &Args, i: usize) -> Result<i64, Error> {
 }
 
 impl Dispatcher {
+    pub(super) fn check_start<P: MemoryPort>(
+        &self,
+        coordinator: &Coordinator<P>,
+    ) -> Result<(), Error> {
+        coordinator.check_driver_start(&self.owner)
+    }
+
+    pub(super) fn main_thread(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        self.sync.threads.main(participant)
+    }
+
     /// Builds the import table from preflight `bindings` (position = import
     /// id) and a `catalog` naming which registry key implements which
     /// service. Every catalog key must be registered with exactly the
@@ -321,17 +375,7 @@ impl Dispatcher {
         if !reads.limits.valid() {
             return Err(DispatchError::Limits);
         }
-        let mut handlers = table(registry.len(), None)?;
-        for (i, &(key, service)) in catalog.iter().enumerate() {
-            let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
-            let slot = &mut handlers[id.0 as usize];
-            if registry.providers[id.0 as usize].signature != service.signature() {
-                return Err(DispatchError::Signature(i));
-            }
-            if slot.replace(service).is_some() {
-                return Err(DispatchError::Duplicate(i));
-            }
-        }
+        let handlers = catalog_handlers(registry, catalog)?;
         let mut by_import = table(bindings.len(), None)?;
         for (import, bound) in bindings.iter().enumerate() {
             let index = bound.provider.0 as usize;
@@ -345,6 +389,15 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
+        let process_exit = by_import
+            .iter()
+            .any(|service| {
+                matches!(
+                    service,
+                    Some(Service::CxaExitRegister | Service::CxaExitFinalize)
+                )
+            })
+            .then(ProcessExit::new);
         Ok(Self {
             owner: reads.notifier.clone(),
             by_import,
@@ -352,6 +405,7 @@ impl Dispatcher {
                 .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
             sync: Objects::new(clock, limits),
+            process_exit,
         })
     }
 
@@ -406,6 +460,11 @@ impl Dispatcher {
     /// arrives; it needs no sealed epoch (a woken joiner completes in the
     /// next one, see `has_ready`).
     pub fn exited(&mut self, tag: u64, result: Result<u64, Error>) -> Result<usize, Error> {
+        if result.is_ok()
+            && let Some(process) = &self.process_exit
+        {
+            process.check_successful_exit(tag)?;
+        }
         let sync = &mut self.sync;
         sync.threads.exited(&mut sync.waits, tag, result)
     }
@@ -575,6 +634,15 @@ impl Dispatcher {
         Ok(tokens)
     }
 
+    /// Terminal session cleanup. No host reader can use a descriptor after
+    /// its handle is closed. Each stage runs even when a prior stage failed.
+    pub(super) fn shutdown(mut self) -> Result<(), Error> {
+        let stopped = self.reads.stop();
+        let drained = self.drain().map(drop);
+        let closed = self.files.close_remaining();
+        stopped.and(drained).and(closed)
+    }
+
     /// Answers one call of a sealed epoch ([`Sealed::calls`]), the drivers'
     /// only entry: an import is served (decoded, run, answered or
     /// blocked); the other calls are steps of a thread's exit, whose key
@@ -594,13 +662,109 @@ impl Dispatcher {
         participant: ParticipantId,
         call: Call,
     ) -> Result<(), Error> {
+        self.answer_in_session(coordinator, sealed, participant, call, None)
+    }
+
+    /// A process callback provider needs the owning Machine's code admission.
+    pub(super) fn answer_in_session<P: MemoryPort + 'static>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        call: Call,
+        machine: Option<&Machine>,
+    ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
+        if let Some(process) = &mut self.process_exit
+            && process.main.is_some()
+        {
+            let handle = self.sync.threads.caller(participant)?;
+            match call {
+                Call::Import(request) => match self
+                    .by_import
+                    .get(request.import.0 as usize)
+                    .copied()
+                    .flatten()
+                {
+                    Some(Service::CxaExitRegister) => {
+                        let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                        machine.check_session(coordinator)?;
+                        let function = GuestVa(request.args[0]);
+                        if function.0 == 0 {
+                            return Err(Error::MissingFunction);
+                        }
+                        machine.check_entry(function)?;
+                        let (main, expected) = process.main.ok_or(Error::UnsupportedProfile)?;
+                        if self.sync.threads.caller(main)? != expected {
+                            return Err(Error::OutOfOrder);
+                        }
+                        return process.register(
+                            coordinator,
+                            sealed,
+                            participant,
+                            function,
+                            request.args[1],
+                            request.args[2],
+                        );
+                    }
+                    Some(Service::CxaExitFinalize) => {
+                        let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                        machine.check_session(coordinator)?;
+                        return process.finalize(
+                            coordinator,
+                            sealed,
+                            participant,
+                            handle,
+                            request.args[0],
+                        );
+                    }
+                    Some(Service::ThreadExit) if process.owns(handle) => {
+                        return Err(Error::ExitInDestructor);
+                    }
+                    _ => {}
+                },
+                Call::Exiting { value } if process.main == Some((participant, handle)) => {
+                    return process.main_return(coordinator, sealed, participant, handle, value);
+                }
+                Call::Returned { .. } if process.owns(handle) => {
+                    return process.returned(coordinator, sealed, participant);
+                }
+                _ => {}
+            }
+        }
         let step = match call {
             Call::Import(request) => return self.serve(coordinator, sealed, participant, request),
             Call::Exiting { value } => self.sync.threads.begin_exit(participant, value)?,
             Call::Returned { .. } => self.sync.threads.unwind(participant)?,
         };
         coordinator.respond(sealed, participant, step)
+    }
+
+    /// Only the dedicated Machine session chooses the process main thread.
+    pub(super) fn bind_process_main(
+        &mut self,
+        participant: ParticipantId,
+        handle: Handle,
+    ) -> Result<(), Error> {
+        if let Some(process) = &mut self.process_exit {
+            if process.main.is_some() || self.sync.threads.caller(participant)? != handle {
+                return Err(Error::OutOfOrder);
+            }
+            process.main = Some((participant, handle));
+        }
+        Ok(())
+    }
+
+    /// The session binds resolver authority from the exact GuestThread it just
+    /// attached/adopted, before launching it. External drivers do not gain it
+    /// merely by supplying a participant id and an errno address.
+    pub(crate) fn bind_tls<P: MemoryPort + 'static>(
+        &mut self,
+        guest: &crate::thread::GuestThread<P>,
+    ) -> Result<(), Error> {
+        self.sync
+            .threads
+            .bind_tls(guest.id(), guest.tls_resolver(&self.owner)?)
     }
 
     /// Drivers answer through [`Self::answer`], which sees every call: an
@@ -625,6 +789,19 @@ impl Dispatcher {
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
         let answer = match service {
+            Service::StaticTlsGetAddr => {
+                // Copy through sealed canonical access, then release its lock
+                // before taking the pool lock (thread admission takes pool first).
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::UnsupportedProfile)?;
+                let pair = args.input(0).ok_or(Error::Host)?;
+                let pair: &[u8; 16] = pair.try_into().map_err(|_| Error::Host)?;
+                let words = pair.as_chunks::<8>().0;
+                let module = u64::from_le_bytes(words[0]);
+                let offset = u64::from_le_bytes(words[1]);
+                Ok(self.sync.threads.tls_address(participant, module, offset)?)
+            }
             Service::EventWait | Service::MutexLock | Service::MutexTrylock => {
                 match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
                     Err(fault) => Err(Errno::of_fault(fault, false)),
@@ -822,6 +999,18 @@ impl Dispatcher {
             Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
             Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
             Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
+            Service::PosixClockGettime => {
+                let id = int(&args, 0)? as i32;
+                let output = GuestVa(int(&args, 1)? as u64);
+                match clock::gettime(&self.sync.clock, access, id, output)? {
+                    Ok(()) => Ok(Ok(0)),
+                    Err(errno) => {
+                        let at = GuestVa(self.sync.threads.errno(participant)?);
+                        access.write(at, &errno.0.to_le_bytes())?;
+                        Ok(Ok(u64::MAX)) // POSIX -1 in the declared signed result width.
+                    }
+                }
+            }
             Service::EventWait
             | Service::MutexLock
             | Service::MutexTrylock
@@ -831,7 +1020,9 @@ impl Dispatcher {
             | Service::ThreadCreate
             | Service::ThreadExit
             | Service::ThreadJoin
-            | Service::KeySetValue => Err(Error::Host),
+            | Service::KeySetValue
+            | Service::StaticTlsGetAddr => Err(Error::Host),
+            Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }
 

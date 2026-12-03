@@ -53,6 +53,7 @@ name = "neonwake"
 version = "0.1.0"
 dependencies = [
  "nw-gpu",
+ "nw-host",
  "nw-loader",
  "nw-memory",
  "nw-replay",
@@ -69,6 +70,7 @@ dependencies = [
  "nw-kernel",
  "nw-loader",
  "nw-memory",
+ "nw-vulkan",
 ]
 
 [[package]]

@@ -182,10 +182,18 @@ pub struct Machine<'a> {
     pub messages: Vec<(u16, u32)>,
     pub step_limit: u64,
     pub barriers: u32,
-    /// Invocations that exist (`0..present`; default all lanes): lanes
-    /// past them keep registers but never take part in memory accesses,
-    /// exports or ballots, whatever EXEC holds.
+    /// Lanes that hold a thread (`0..present`; default all lanes). The
+    /// others are a partial compute wave's absent lanes: they exist, take
+    /// part in ballots and lane reads, and read 0 as
+    /// [`SystemValue::LanePresent`], so they start with EXEC clear
+    /// ([`crate::translate::InitialExec::Present`]). A memory write
+    /// (store, atomic, image operation) or export by one whose EXEC bit is
+    /// set is not performed and sets [`Self::absent_access`]; its loads are
+    /// performed.
     pub present: Option<u32>,
+    /// An absent lane had its EXEC bit set at a memory write or export
+    /// (the device's `spirv::status::ABSENT_ACCESS`).
+    pub absent_access: bool,
     /// The work-group this wave runs in with others (see [`WaveGroup`]).
     pub group: Option<std::sync::Arc<WaveGroup>>,
     /// `s_memrealtime` reads `realtime_base` plus the steps run so far (a
@@ -199,6 +207,8 @@ pub struct GroupMemory {
     pub memory: Memory,
     pub lds: Vec<u8>,
     pub gds: Vec<u8>,
+    /// After a run: some wave reported [`Machine::absent_access`].
+    pub absent_access: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +316,7 @@ impl<'a> Machine<'a> {
             step_limit: 50_000_000,
             barriers: 0,
             present: None,
+            absent_access: false,
             group: None,
             realtime_base: 0,
         }
@@ -488,6 +499,12 @@ impl<'a> Machine<'a> {
     /// Run the function. Errors on undefined behaviour, divergent branches
     /// or unsupported operations.
     pub fn run(&mut self, func: &Function) -> Result<(), InterpError> {
+        if func.one_lane && self.lanes != 1 {
+            return Err(InterpError::Unsupported(format!(
+                "a function optimised for one-lane waves run with {} lanes",
+                self.lanes
+            )));
+        }
         let group = self.group.clone();
         if let Some(g) = &group {
             g.acquire(self);
@@ -527,11 +544,27 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
         self.m.lanes as usize
     }
 
-    /// The trailing EXEC operand of `d`, cleared for absent invocations.
-    fn exec_arg(&self, d: &ValueData) -> Vec<Val> {
+    /// The trailing EXEC operand of `d`. For an operation that writes
+    /// (a store, an atomic, an image operation or an export) it is cleared
+    /// for absent lanes, and one whose bit was set records
+    /// [`Machine::absent_access`]. Loads keep it: an absent lane's load has
+    /// no side effect and reads what its registers address, as on the
+    /// hardware.
+    fn exec_arg(&mut self, d: &ValueData) -> Vec<Val> {
         let mut e = self.get(*d.args.last().unwrap());
-        if let Some(p) = self.m.present {
+        let load = matches!(
+            d.op,
+            Op::BufferLoad { .. }
+                | Op::GlobalLoad { .. }
+                | Op::ScratchLoad { .. }
+                | Op::LdsLoad { .. }
+                | Op::GdsLoad { .. }
+        );
+        if let Some(p) = self.m.present
+            && !load
+        {
             for x in e.iter_mut().skip(p as usize) {
+                self.m.absent_access |= x[0] != 0;
                 x[0] = 0;
             }
         }
@@ -675,11 +708,12 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
                 ));
             }
             Op::LaneId => self.set(v, (0..n).map(|l| [l as u64, 0, 0, 0]).collect()),
+            // Every lane counts, absent or not: an absent lane's bit is its
+            // EXEC-guarded predicate, as on the hardware.
             Op::Ballot => {
                 let b = arg(self, 0);
                 let mut mask = 0u64;
-                let present = self.m.present.map_or(b.len(), |p| p as usize);
-                for (l, x) in b.iter().enumerate().take(present) {
+                for (l, x) in b.iter().enumerate() {
                     if x[0] != 0 {
                         mask |= 1 << l;
                     }
@@ -729,6 +763,15 @@ impl<'m, 'a, 'f> Run<'m, 'a, 'f> {
             Op::UserData(i) => {
                 let x = self.m.user_data.get(i as usize).copied().unwrap_or(0);
                 self.set(v, vec![[x as u64, 0, 0, 0]; n]);
+            }
+            Op::SystemValue(SystemValue::LanePresent) => {
+                let present = self.m.present.unwrap_or(self.m.lanes);
+                self.set(
+                    v,
+                    (0..n as u32)
+                        .map(|l| [u64::from(l < present), 0, 0, 0])
+                        .collect(),
+                );
             }
             Op::SystemValue(s) => {
                 let vals = self.m.system.get(&s).cloned().unwrap_or_default();

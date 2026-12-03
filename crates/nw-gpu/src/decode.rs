@@ -16,7 +16,7 @@
 //! - Packets whose effect depends on GPU-time memory values (predication,
 //!   conditional execution) and every packet outside the subset are rejected
 //!   with a reason code, never skipped.
-use crate::{Packet, pm4, pm4::op};
+use crate::{Packet, pm4, pm4::op, waves};
 mod memory;
 use memory::CommandMemory;
 pub use memory::{MAX_MAPPINGS, MAX_TRANSLATED_SPANS};
@@ -241,6 +241,10 @@ pub enum Op {
         threads: [u32; 3],
         /// `CS_W32_EN`: the program runs in wave32 rather than wave64.
         wave32: bool,
+        /// `COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT`: wave-shared VGPR blocks.
+        /// `None` when no earlier packet of the submission wrote the
+        /// register: the count is then unknown and must not be taken as 0.
+        shared_vgprs: Option<u8>,
     },
     Draw(Draw),
     WriteData {
@@ -532,6 +536,8 @@ struct State {
     /// The SH registers the decoder reads, COMPUTE_NUM_THREAD_X through
     /// COMPUTE_PGM_HI. Others are only passed on as commands.
     compute: [Option<u32>; COMPUTE_REGISTERS.end as usize - COMPUTE_REGISTERS.start as usize],
+    /// `COMPUTE_PGM_RSRC3`, for its shared-VGPR count.
+    compute_rsrc3: Option<u32>,
     index_type: Option<IndexType>,
     index_base: Option<u64>,
     index_count: Option<u32>,
@@ -625,6 +631,8 @@ impl Decoder<'_> {
                         if COMPUTE_REGISTERS.contains(&register) {
                             state.compute[(register - COMPUTE_REGISTERS.start) as usize] =
                                 Some(value);
+                        } else if register == waves::reg::COMPUTE_PGM_RSRC3 {
+                            state.compute_rsrc3 = Some(value);
                         }
                     }
                 }
@@ -729,6 +737,13 @@ impl Decoder<'_> {
                     shader: GuestVa(u64::from(hi & 0xFF) << 40 | u64::from(lo) << 8),
                     threads,
                     wave32: initiator & initiator::CS_W32_EN != 0,
+                    shared_vgprs: state.compute_rsrc3.and_then(|value| {
+                        waves::shared_vgpr_blocks(
+                            RegSpace::Sh,
+                            waves::reg::COMPUTE_PGM_RSRC3,
+                            value,
+                        )
+                    }),
                 }
             }
             op::INDEX_TYPE => {

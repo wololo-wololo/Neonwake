@@ -1948,3 +1948,21 @@ fn exit_answers_are_bound_to_the_dispatchers_coordinator() {
     owner.end();
     foreign.end();
 }
+
+#[test]
+fn dropping_dispatcher_closes_its_descriptors_only() {
+    let mut driver = Driver::new(false);
+    let services = driver.kernel.services();
+    let other = services.open_file("/app/small.txt").unwrap();
+    assert_eq!(
+        driver.solo(|guest| guest.open(b"/app/small.txt", O_RDONLY)),
+        super::super::files::FIRST_FD as i64,
+    );
+    assert_eq!(services.open_files().unwrap(), 2);
+    driver.end();
+    drop(driver.dispatcher);
+    assert_eq!(services.open_files().unwrap(), 1);
+    assert_eq!(services.file_len(other).unwrap(), SMALL.len() as u64);
+    services.close_file(other).unwrap();
+    assert_eq!(services.open_files().unwrap(), 0);
+}

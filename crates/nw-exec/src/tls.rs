@@ -15,6 +15,7 @@ pub use entry::{
     Arg, ArgBlock, Entry, EntryContext, EntryKind, EntryRequest, GuestCaller, MAX_ENTRY_AUXV,
     MAX_ENTRY_FRAME_BYTES, MAX_ENTRY_STRINGS, RETURN_SENTINEL,
 };
+pub(crate) use pool::ThreadIdentity;
 pub use pool::{
     DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, PoolCreateError,
     ThreadBlock, ThreadPool,
@@ -55,6 +56,8 @@ pub enum Error {
     Relocation,
     /// A module identity from another plan or outside this plan.
     StaleModule,
+    /// A static address query is outside the module's nonempty memory extent.
+    AddressRange,
     /// Supplied template bytes do not match the plan's descriptors.
     Template,
     /// Invalid thread pool placement or size.
@@ -97,6 +100,7 @@ impl Error {
             Self::Layout => "tls-layout",
             Self::Relocation => "tls-relocation-range",
             Self::StaleModule => "tls-stale-module",
+            Self::AddressRange => "tls-address-range",
             Self::Template => "tls-template-bytes",
             Self::Config => "thread-pool-config",
             Self::Exhausted => "thread-pool-exhausted",
