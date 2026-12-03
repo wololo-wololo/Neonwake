@@ -158,6 +158,73 @@ Packet field semantics were checked against AMD's public
 and [packet layouts](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_f32_pfp_pm4_packets.h).
 The fixes use independently written checks and authored fixtures.
 
+## NGG stage registers
+
+`nw_gpu::ngg` decodes the NGG primitive-shader stage of a draw for #88. The
+decoder itself still keeps no graphics register state. `NggRegisters::apply`
+folds its `SetRegisters` commands and `CLEAR_STATE` into the eleven registers
+below, and `NggStage::decode` validates them. `CLEAR_STATE` makes the context
+registers missing, because their defaults are chosen by the driver. SH and
+uconfig values are kept. A register that is missing fails with
+`NggError::Missing`. A value outside the subset fails with
+`NggError::Unsupported`, which names the register, the field and its value.
+Nothing is defaulted.
+
+Offsets and fields come from Mesa's
+[`gfx103.json`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/amd/registers/gfx103.json).
+Their meanings come from Mesa's NGG programming: radeonsi
+`gfx/si_state_shaders.cpp` (`gfx10_shader_ngg`), radv `radv_cmd_buffer.c`
+(`radv_emit_vgt_shader_config_gfx6`), radv `radv_shader.c` and
+`ac_shader_util.{c,h}`.
+
+| Register (space, offset; byte address) | Decoded | Rejected |
+| --- | --- | --- |
+| `SPI_SHADER_PGM_RSRC1_GS` (SH 0x08A; 0xB228) | `VGPRS`: (n + 1) × 8 in wave32, × 4 in wave64. `GS_VGPR_COMP_CNT` | `PRIV`; bits 22 and 28; wave32 `VGPRS` > 31 (more than 256 VGPRs) |
+| `SPI_SHADER_PGM_RSRC2_GS` (SH 0x08B; 0xB22C) | `USER_SGPR` \| `USER_SGPR_MSB` << 5, at most 32. `ES_VGPR_COMP_CNT`. `LDS_SIZE` × 512 bytes, at most 64 KiB | `SCRATCH_EN`, `TRAP_PRESENT`, `EXCP_EN`, `OC_LDS_EN`, `SHARED_VGPR_CNT` |
+| `VGT_SHADER_STAGES_EN` (context 0x2D5; 0x28B54) | `GS_W32_EN` (wave size), `GS_EN`, `GS_FAST_LAUNCH` = 1, `PRIMGEN_PASSTHRU_EN`/`_NO_MSG` | `PRIMGEN_EN` = 0 (legacy pipeline); `LS_EN`, `HS_EN`, `DYNAMIC_HS` (tessellation); `VS_EN`, `DISPATCH_DRAW_EN`, `NGG_WAVE_ID_EN`; fast launch 2 or 3; `ES_EN` other than 2 (ES_STAGE_REAL), or other than 0 with fast launch; fast launch without `GS_EN`; passthrough with `GS_EN` or fast launch, or `NO_MSG` without passthrough; bits 27-31 |
+| `GE_CNTL` (uconfig 0x25B; 0x3096C) | `PRIM_GRP_SIZE`, `VERT_GRP_SIZE` (1-256), `BREAK_WAVE_AT_EOI` | 0 or > 256; bits 20-31 |
+| `GE_NGG_SUBGRP_CNTL` (context 0x2D3; 0x28B4C) | `PRIM_AMP_FACTOR` (1-256), `THDS_PER_SUBGRP` (0-256, kept as written) | out of range; bits 18-31 |
+| `GE_MAX_OUTPUT_PER_SUBGROUP` (context 0x1FF; 0x287FC) | `MAX_VERTS_PER_SUBGROUP` (1-256) | out of range; bits 10-31 |
+| `VGT_GS_ONCHIP_CNTL` (context 0x291; 0x28A44) | `ES_VERTS_PER_SUBGRP`, `GS_PRIMS_PER_SUBGRP` (1-256), `GS_INST_PRIMS_IN_SUBGRP` (`GS_PRIMS` to 256) | out of range |
+| `VGT_PRIMITIVE_TYPE` (uconfig 0x242; 0x30908) | Every named `DI_PT_*` type | `NONE`, unused codes, `PATCH`, `TRI_WITH_WFLAGS`; bits 6-31 |
+| `VGT_GS_OUT_PRIM_TYPE` (context 0x29B; 0x28A6C) | `OUTPRIM_TYPE` 0-3. `OUTPRIM_TYPE_1..3` are unused without per-stream types | `UNIQUE_TYPE_PER_STREAM`; other types; bits 6, 7, 14, 15, 28-30 |
+| `PA_CL_VTE_CNTL` (context 0x206; 0x28818) | Clip (`VTX_W0_FMT` and all six `VPORT_*_ENA`) or window (`VTX_XY_FMT`, `VTX_Z_FMT`) positions. `PERFCOUNTER_REF` is ignored | Any other combination; bits 6, 7, 12-31 |
+| `PA_SU_SC_MODE_CNTL` (context 0x205; 0x28814) | `PROVOKING_VTX_LAST` | Nothing: the other fields are rasterizer state |
+
+Decisions:
+
+- **Limits of 256.** Mesa's NGG workgroup holds at most 256 threads and 256
+  output vertices (`ac_ngg_compute_subgroup_info`). Larger encodings are
+  rejected, not clamped.
+- **No total SGPR count.** GFX10+ allocates SGPRs without a register field.
+  radv writes `RSRC1.SGPRS` only before GFX10, so that field isn't read. The
+  user SGPR count is what a translation's entry layout needs.
+- **`SPI_SHADER_PGM_RSRC3_GS` and `RSRC4_GS` are not read.** Their fields are
+  CU masks, wave limits, a FIFO depth and late allocation. Those choose where
+  and how fast waves run, not what a program computes.
+- **Primitive types are data.** Every named input type decodes. Whether a type
+  can be lowered is for the mesh lowering to decide.
+- **The wave size type joins #89.** `ngg::WaveSize` matches #89's
+  `waves::WaveSize`, and becomes a re-export of it once #89 merges.
+
+The stage reaches the compiler as `module_cache::Lowering::Mesh { ngg }`. Every
+field is part of the variant key. `ModuleCache::module` checks that the
+translation is a geometry stage in the stage's wave size
+(`Error::NggStage`/`Error::NggWaveSize`). It then fails with
+`Error::MeshNotImplemented` until #88's lowering exists, and caches nothing.
+
+Costs: `NggRegisters::apply` is O(1) per command. It checks each of the eleven
+registers against the written range once, however long the range is.
+Folding a submission therefore costs O(C) for C commands. `NggStage::decode`
+is O(1) time and memory. The new cache-key field compares in O(1).
+
+Tests: `src/ngg/tests.rs` checks each field at its boundaries, every reserved
+bit and unmodelled field, every input and output type code, every
+viewport-control combination and register-range folding. `tests/ngg.rs`
+decodes stages from authored PM4 streams, including across `CLEAR_STATE`. In
+`nw-shader`, `tests/module_cache.rs` checks the request and that every field
+makes a distinct key.
+
 ## Not done yet
 
 - Connecting decoded commands to synthetic replay, then to the runtime's

@@ -4,6 +4,10 @@
 //! unchanged: code writes and remaps are revalidated against the bytes, and
 //! changed code evicts and recompiles. Descriptors are not part of a module.
 
+use nw_gpu::ngg::{
+    InputPrimitive, NggStage, OutputPrimitive, Passthrough, PositionSpace, ProvokingVertex,
+    SubgroupLimits, WaveSize,
+};
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory, Protection};
 use nw_shader::{
     memory::{self, Snapshot},
@@ -418,4 +422,197 @@ fn a_different_range_at_the_address_is_new_code() {
         .unwrap();
     assert_eq!(cache.statistics(), stats(0, 0, 2, 1));
     assert_eq!(cache.len(), 1);
+}
+
+/// A wave64 NGG stage, as `nw_gpu::ngg` decodes one.
+fn ngg() -> NggStage {
+    NggStage {
+        wave: WaveSize::Wave64,
+        lds_bytes: 4096,
+        vgprs: 64,
+        user_sgprs: 8,
+        es_vgpr_components: 1,
+        gs_vgpr_components: 1,
+        geometry_shader: false,
+        fast_launch: false,
+        passthrough: Passthrough::Off,
+        limits: SubgroupLimits {
+            vertices: 128,
+            primitives: 64,
+            instanced_primitives: 64,
+            output_vertices: 128,
+            amplification: 1,
+            threads: 0,
+            group_primitives: 64,
+            group_vertices: 128,
+            break_at_instance_end: false,
+        },
+        input: InputPrimitive::TriList,
+        output: OutputPrimitive::TriStrip,
+        provoking: ProvokingVertex::First,
+        position: PositionSpace::Clip,
+    }
+}
+
+/// A mesh request is checked against its NGG stage, then refused: the
+/// lowering does not exist yet, and nothing is cached.
+#[test]
+fn mesh_requests_are_checked_and_refused() {
+    let code = program(7);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let mut cache = ModuleCache::new();
+    let mesh = Lowering::Mesh { ngg: ngg() };
+    let mut request = |options: &TranslateOptions, lowering| {
+        cache.module(&mem, mapping, range, options, lowering).err()
+    };
+    assert_eq!(
+        request(&TranslateOptions::compute(64, 8), mesh),
+        Some(Error::NggStage(Stage::Compute))
+    );
+    let geometry = |wave| TranslateOptions::with_user_data(wave, Stage::Geometry, 8);
+    assert_eq!(
+        request(&geometry(32), mesh),
+        Some(Error::NggWaveSize {
+            options: 32,
+            registers: 64
+        })
+    );
+    assert_eq!(
+        request(&geometry(64), mesh),
+        Some(Error::MeshNotImplemented)
+    );
+    let wave32 = Lowering::Mesh {
+        ngg: NggStage {
+            wave: WaveSize::Wave32,
+            ..ngg()
+        },
+    };
+    assert_eq!(
+        request(&geometry(64), wave32),
+        Some(Error::NggWaveSize {
+            options: 64,
+            registers: 32
+        })
+    );
+    assert_eq!(
+        request(&geometry(32), wave32),
+        Some(Error::MeshNotImplemented)
+    );
+    assert!(cache.is_empty());
+    assert_eq!(cache.statistics(), stats(0, 0, 0, 0));
+}
+
+/// Every field of the NGG stage selects a distinct lowering, the key the
+/// cache compares variants by.
+#[test]
+fn each_ngg_field_is_part_of_the_lowering_key() {
+    let base = ngg();
+    let limits = base.limits;
+    let changed = [
+        NggStage {
+            wave: WaveSize::Wave32,
+            ..base
+        },
+        NggStage {
+            lds_bytes: 4608,
+            ..base
+        },
+        NggStage { vgprs: 68, ..base },
+        NggStage {
+            user_sgprs: 9,
+            ..base
+        },
+        NggStage {
+            es_vgpr_components: 2,
+            ..base
+        },
+        NggStage {
+            gs_vgpr_components: 2,
+            ..base
+        },
+        NggStage {
+            geometry_shader: true,
+            ..base
+        },
+        NggStage {
+            fast_launch: true,
+            ..base
+        },
+        NggStage {
+            passthrough: Passthrough::On,
+            ..base
+        },
+        NggStage {
+            passthrough: Passthrough::NoMessage,
+            ..base
+        },
+        NggStage {
+            input: InputPrimitive::TriStrip,
+            ..base
+        },
+        NggStage {
+            output: OutputPrimitive::LineStrip,
+            ..base
+        },
+        NggStage {
+            provoking: ProvokingVertex::Last,
+            ..base
+        },
+        NggStage {
+            position: PositionSpace::Window,
+            ..base
+        },
+    ];
+    let changed_limits = [
+        SubgroupLimits {
+            vertices: 127,
+            ..limits
+        },
+        SubgroupLimits {
+            primitives: 63,
+            ..limits
+        },
+        SubgroupLimits {
+            instanced_primitives: 65,
+            ..limits
+        },
+        SubgroupLimits {
+            output_vertices: 127,
+            ..limits
+        },
+        SubgroupLimits {
+            amplification: 2,
+            ..limits
+        },
+        SubgroupLimits {
+            threads: 1,
+            ..limits
+        },
+        SubgroupLimits {
+            group_primitives: 63,
+            ..limits
+        },
+        SubgroupLimits {
+            group_vertices: 127,
+            ..limits
+        },
+        SubgroupLimits {
+            break_at_instance_end: true,
+            ..limits
+        },
+    ]
+    .map(|limits| NggStage { limits, ..base });
+    let mut lowerings: Vec<Lowering> = [base]
+        .into_iter()
+        .chain(changed)
+        .chain(changed_limits)
+        .map(|ngg| Lowering::Mesh { ngg })
+        .collect();
+    lowerings.extend([LOCAL, Lowering::Vertex, Lowering::Pixel]);
+    for (i, a) in lowerings.iter().enumerate() {
+        for (j, b) in lowerings.iter().enumerate() {
+            assert_eq!(a == b, i == j, "{a:?} {b:?}");
+        }
+    }
 }

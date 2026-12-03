@@ -109,7 +109,9 @@ include a compiler version, all semantic options and backend capabilities in its
 
 **Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
 resource plans) by code address. A module is a pure function of the code bytes,
-the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS, or a draw's NGG stage for the
+not yet implemented mesh lowering; see
+[GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers)), so each
 address holds one code `Snapshot` and the variants compiled from it, reused while
 the snapshot is current and the caller's mapping is its own. After a code write,
 an alias write to the backing or a remap, the code is captured again: unchanged

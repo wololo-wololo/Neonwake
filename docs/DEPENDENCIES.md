@@ -59,6 +59,10 @@ Module-container inspection adds only a workspace path dependency from the
 and fixtures are authored locally, with public format research recorded in
 `docs/MODULE_CONTAINERS.md`.
 
+NGG stage decoding (#88) adds only a workspace path dependency from `nw-shader`
+to `nw-gpu`, whose own dependency is `nw-memory`, so that the shader cache key
+can carry `nw_gpu::ngg::NggStage`. It adds no external Rust dependency.
+
 Sparse-loading tests add a workspace-only dev dependency from `nw-loader` to
 `nw-host`, enabling its explicit `fault-injection` test harness. Runtime dependencies
 do not enable that feature. It adds no third-party package or OS binding.

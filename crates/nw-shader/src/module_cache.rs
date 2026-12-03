@@ -3,7 +3,7 @@
 //! A cache of lowered SPIR-V modules over canonical guest memory.
 //!
 //! A module is a pure function of the code bytes, the translation options and
-//! the lowering (stage, workgroup size and LDS). The cache keeps, per code
+//! the lowering (stage, workgroup size and LDS, or a draw's NGG stage). The cache keeps, per code
 //! address, the code [`Snapshot`] and the variants (options and lowerings)
 //! compiled from it, and reuses them while the snapshot is current: same
 //! mapping, unchanged backing version. After a write, an alias write or a
@@ -29,6 +29,7 @@ use crate::resources::{ResourcePlanError, ScalarValueGraph, ShaderResourcePlan, 
 use crate::spirv::{self, Module};
 use crate::ssa::Stage;
 use crate::translate::{InputValue, TranslateOptions};
+use nw_gpu::ngg::NggStage;
 use nw_memory::{ByteRange, Mapping, Memory};
 use std::sync::Arc;
 
@@ -41,6 +42,14 @@ pub enum Lowering {
     },
     Vertex,
     Pixel,
+    /// An NGG primitive shader lowered to a mesh shader (#88), with the
+    /// draw's decoded stage: wave size, LDS, launch inputs, subgroup limits,
+    /// primitive types and provoking vertex all select the variant. Not
+    /// implemented yet: [`ModuleCache::module`] checks the request against
+    /// the stage, then fails with [`Error::MeshNotImplemented`].
+    Mesh {
+        ngg: NggStage,
+    },
 }
 
 /// A lowered module and the resource plan its bindings follow.
@@ -70,6 +79,16 @@ pub enum Error {
     UserDataLayout,
     Plan(ResourcePlanError),
     Emit(spirv::Error),
+    /// A mesh lowering of a translation whose stage is not geometry.
+    NggStage(Stage),
+    /// The translation's wave size differs from the NGG stage's
+    /// `GS_W32_EN` wave size.
+    NggWaveSize {
+        options: u32,
+        registers: u32,
+    },
+    /// The mesh lowering of NGG programs is not implemented (#88).
+    MeshNotImplemented,
 }
 
 struct Variant {
@@ -274,6 +293,10 @@ fn lower(
     options: &TranslateOptions,
     lowering: Lowering,
 ) -> Result<Lowered, Error> {
+    if let Lowering::Mesh { ngg } = lowering {
+        check_mesh(options, &ngg)?;
+        return Err(Error::MeshNotImplemented);
+    }
     let compiled = memory::compile(source, options).map_err(Error::Memory)?;
     let plan = plan(compiled.program, options)?;
     let function = &compiled.compiled.function;
@@ -284,9 +307,25 @@ fn lower(
         } => spirv::emit_compute(function, &plan, local_size, lds_bytes),
         Lowering::Vertex => spirv::emit_vertex(function, &plan),
         Lowering::Pixel => spirv::emit_pixel(function, &plan),
+        Lowering::Mesh { .. } => return Err(Error::MeshNotImplemented),
     }
     .map_err(Error::Emit)?;
     Ok(Lowered { plan, module })
+}
+
+/// Whether a mesh request's translation matches its NGG stage: a geometry
+/// translation in the stage's wave size. O(1).
+fn check_mesh(options: &TranslateOptions, ngg: &NggStage) -> Result<(), Error> {
+    if options.stage != Stage::Geometry {
+        return Err(Error::NggStage(options.stage));
+    }
+    if options.wave_size != ngg.wave.lanes() {
+        return Err(Error::NggWaveSize {
+            options: options.wave_size,
+            registers: ngg.wave.lanes(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
