@@ -10,8 +10,9 @@ use nw_shader::{
     ssa::{Function, Op, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
-        float_programs, int_programs, partial_waves,
+        float_programs, int_programs, paired_waves, partial_waves,
     },
+    wave::{self, DeviceWaves, WaveLowering},
 };
 use nw_vulkan::{
     Error,
@@ -21,7 +22,10 @@ use nw_vulkan::{
 const LANES: usize = int_programs::LANES;
 
 struct Lowered {
+    /// The `Native` module.
     module: Module,
+    /// Wave64: the `Paired` module, or why the emitter refused it.
+    paired: Option<Result<Module, spirv::Error>>,
     user_data: Vec<u32>,
     /// V# base of each buffer binding, from the canonical-memory boundary.
     bases: Vec<u64>,
@@ -82,6 +86,9 @@ fn lower_run(
     )
     .unwrap();
     let module = spirv::emit_compute(&function, &plan, local, lds_bytes).unwrap();
+    let paired = (wave == 64).then(|| {
+        spirv::emit_compute_lowered(&function, &plan, local, lds_bytes, WaveLowering::Paired)
+    });
     // The boundary reads the scalar loads it performs from this snapshot,
     // which holds the constants.
     let mem = Memory::new(4096);
@@ -105,6 +112,7 @@ fn lower_run(
         .collect();
     Lowered {
         module,
+        paired,
         user_data,
         bases,
         table: ResolvedTable::new(&resources).unwrap(),
@@ -144,6 +152,40 @@ fn devices() -> usize {
     nw_vulkan::discover().unwrap().len()
 }
 
+/// Each device's wave facts, `None` without Vulkan 1.3.
+fn device_waves() -> &'static [Option<DeviceWaves>] {
+    static WAVES: std::sync::OnceLock<Vec<Option<DeviceWaves>>> = std::sync::OnceLock::new();
+    WAVES.get_or_init(|| {
+        nw_vulkan::discover()
+            .unwrap()
+            .iter()
+            .map(|p| p.details.as_ref().map(|d| d.waves()))
+            .collect()
+    })
+}
+
+/// The module for the lowering `device` selects: `Paired` where it selects
+/// that for a wave64 module, which must then have been emitted, else the
+/// `Native` one (which the device may refuse).
+fn module_for(device: usize, lowered: &Lowered) -> &Module {
+    let interface = lowered.module.interface();
+    let threads = interface.local_size.iter().product();
+    let selected = device_waves()[device].map(|waves| {
+        wave::select(
+            nw_shader::ssa::Stage::Compute,
+            interface.wave_size,
+            threads,
+            &waves,
+        )
+    });
+    match (selected, &lowered.paired) {
+        (Some(Ok(WaveLowering::Paired)), Some(paired)) => paired
+            .as_ref()
+            .unwrap_or_else(|error| panic!("device {device}: paired emission: {error:?}")),
+        _ => &lowered.module,
+    }
+}
+
 /// Runs, or reports an explicit skip when the device cannot run the wave.
 fn run(device: usize, lowered: &Lowered, buffers: &[GuestBuffer]) -> Option<GuestRun> {
     run_skipping(device, lowered, buffers, false)
@@ -163,7 +205,7 @@ fn run_skipping(
 ) -> Option<GuestRun> {
     match run_compute(
         device,
-        &lowered.module,
+        module_for(device, lowered),
         &lowered.user_data,
         &lowered.table,
         buffers,
@@ -211,6 +253,51 @@ fn guest_programs_match_independent_expectations() {
         }
     }
     assert!(ran > 0, "no device ran any guest program");
+}
+
+/// Wave64 programs whose lanes cross the 32-lane halves: on a 32-lane host
+/// they run paired, each invocation carrying lanes `j` and `j + 32`; on a
+/// 64-lane one natively. Either must match the ISA's expectations.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn paired_waves_match_independent_expectations() {
+    let (mut ran, mut paired) = (0, 0);
+    for device in 0..devices() {
+        for program in paired_waves::all() {
+            let test = program.io_test(64);
+            let lowered = lower_run(&test.run, &[], program.shape, program.lds_bytes, |_| {});
+            let bound = buffers(&lowered, &program.input, program.expected.len());
+            let lowering = module_for(device, &lowered).interface().wave_lowering;
+            let Some(run) = run(device, &lowered, &bound) else {
+                // A device that selects `Paired` must run it.
+                assert_ne!(
+                    lowering,
+                    Some(WaveLowering::Paired),
+                    "device {device}: {}",
+                    program.name
+                );
+                eprintln!("device {device}: {} wave64 skipped", program.name);
+                continue;
+            };
+            paired += usize::from(lowering == Some(WaveLowering::Paired));
+            assert_eq!(run.status, 0, "device {device}: {}", program.name);
+            assert_eq!(
+                output(&lowered, &run),
+                program.expected,
+                "device {device}: {} {lowering:?}",
+                program.name
+            );
+            eprintln!(
+                "device {device} {:?}: {} wave64 {lowering:?} passed",
+                run.profile.api, program.name
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran any paired-wave program");
+    if paired == 0 {
+        eprintln!("no device selected Paired: the paired lowering was not exercised");
+    }
 }
 
 /// Partial compute waves: every lane of a wave exists, the absent ones start
@@ -656,6 +743,71 @@ fn buffer_modes_match_the_interpreter() {
         }
     }
     assert!(ran > 0, "no device ran the matrix");
+}
+
+/// A wave64 store whose operands are all wave-uniform (a constant from an
+/// SGPR, constant EXEC) through an ADD_TID V#: every lane writes its own
+/// word, so a paired module must make it in both slots. With 40 threads and
+/// EXEC forced on, the absent lanes 40-63 write nothing and are reported.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn uniform_stores_are_made_by_every_lane() {
+    const WORDS: usize = 128;
+    const VALUE: u32 = 0x1234_5678;
+    let add_tid = buffer_descriptor(OUTPUT_BASE, 4, WORDS as u32, FORMAT | (1 << 28) | (1 << 23));
+    let mut ran = 0;
+    for device in 0..devices() {
+        for threads in [64u32, 40] {
+            let force = threads != 64;
+            let mut code = Vec::new();
+            if force {
+                code.push(sop1(0x25, 10, inline_neg(1))); // s_or_saveexec_b64 s[10:11], -1
+            }
+            code.extend([s_mov_b32(12, LITERAL), VALUE]);
+            code.push(vop1(OP_V_MOV_B32, 1, 12));
+            code.extend(mubuf(
+                OP_BUFFER_STORE_DWORD,
+                1,
+                0,
+                1,
+                inline_u32(0),
+                0,
+                false,
+                false,
+                false,
+            ));
+            code.push(S_ENDPGM);
+            let mut user = whole(INPUT_BASE).to_vec();
+            user.extend(add_tid);
+            let guest = ComputeRun::new(code, 64, threads, user);
+            let mut uniform_store = false;
+            let lowered = lower_run(&guest, &[], [threads, 1, 1], 0, |f| {
+                let uniform = nw_shader::opt::uniform::uniform_values(f);
+                uniform_store = f.values.iter().zip(&uniform).any(|(d, &u)| {
+                    d.block.is_some() && matches!(d.op, Op::BufferStore { .. }) && u
+                });
+            });
+            // The case under test: the IR sees one wave-uniform store.
+            assert!(uniform_store, "{threads} threads");
+            let bound = buffers(&lowered, &[], WORDS);
+            let name = format!("uniform store, {threads} threads");
+            let Some(result) = run(device, &lowered, &bound) else {
+                eprintln!("device {device}: {name} wave64 skipped");
+                continue;
+            };
+            let mut expected = vec![0xDEAD_BEEF; WORDS];
+            expected[..threads as usize].fill(VALUE);
+            let status = if force { status::ABSENT_ACCESS } else { 0 };
+            assert_eq!(result.status, status, "device {device}: {name}");
+            assert_eq!(
+                output(&lowered, &result),
+                expected,
+                "device {device}: {name}"
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device ran the uniform stores");
 }
 
 /// Two wave32 waves (and one wave64) of one workgroup exchange values through

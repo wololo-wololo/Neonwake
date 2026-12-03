@@ -18,8 +18,8 @@ pub enum WaveLowering {
     /// One guest lane per invocation. The host subgroup, of `subgroup`
     /// lanes, is the guest wave.
     Native { subgroup: u32 },
-    /// Guest wave64 on host subgroups of 32: invocation `j` carries guest
-    /// lanes `j` and `j + 32`. Not implemented yet (WP3).
+    /// Guest wave64 compute on host subgroups of 32: invocation `j` carries
+    /// guest lanes `j` and `j + 32`.
     Paired,
     /// Pixel: each 2x2 quad is one guest wave. Not implemented yet (WP4).
     QuadWave,
@@ -39,10 +39,10 @@ impl WaveLowering {
         }
     }
 
-    /// Whether the emitter implements this lowering. Only `Native` compute
-    /// is implemented; the others are design targets.
+    /// Whether the emitter implements this lowering: `Native` and, for
+    /// compute, `Paired`. The others are design targets.
     pub const fn implemented(self) -> bool {
-        matches!(self, Self::Native { .. })
+        matches!(self, Self::Native { .. } | Self::Paired)
     }
 
     /// Guest lanes each invocation carries: 2 for `Paired`, else 1.

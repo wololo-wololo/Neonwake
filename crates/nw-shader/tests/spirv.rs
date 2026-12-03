@@ -14,9 +14,10 @@ use nw_shader::{
         asm::*,
         compile_planned, float_programs, graphics_programs,
         int_programs::{self, IntProgram},
-        partial_waves,
+        paired_waves, partial_waves,
     },
     translate::TranslateOptions,
+    wave::WaveLowering,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -415,6 +416,36 @@ fn partial_wave_fixtures_validate_for_vulkan_1_3() {
             let [x, y, z] = program.shape;
             validate(&format!("{}-{x}x{y}x{z}-wave{wave}", program.name), &module);
         }
+    }
+}
+
+/// Every wave64 fixture lowered for 32-lane hosts, and the fixtures that
+/// cross the 32-lane halves under both lowerings.
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn paired_fixtures_validate_for_vulkan_1_3() {
+    let paired = |test: &IoTest, local, lds| {
+        let (function, plan) = compile_test(test);
+        spirv::emit_compute_lowered(&function, &plan, local, lds, WaveLowering::Paired).unwrap()
+    };
+    for program in int_programs::all(64) {
+        let local = [program.lanes as u32, 1, 1];
+        let module = paired(&program.io_test(64), local, program.lds_bytes);
+        validate(&format!("{}-paired", program.name), &module);
+    }
+    for program in partial_waves::all(64) {
+        let module = paired(&program.io_test(64), program.shape, program.lds_bytes);
+        let [x, y, z] = program.shape;
+        validate(&format!("{}-{x}x{y}x{z}-paired", program.name), &module);
+    }
+    for program in paired_waves::all() {
+        let test = program.io_test(64);
+        let module = paired(&test, program.shape, program.lds_bytes);
+        validate(&format!("{}-paired", program.name), &module);
+        let (function, plan) = compile_test(&test);
+        let native =
+            spirv::emit_compute(&function, &plan, program.shape, program.lds_bytes).unwrap();
+        validate(&format!("{}-wave64", program.name), &native);
     }
 }
 

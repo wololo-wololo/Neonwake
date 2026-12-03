@@ -550,16 +550,16 @@ A device that can't require the wave size for compute, or lacks maximal
 reconvergence or `computeFullSubgroups`, reports `Error::UnsupportedWave`, and the test prints an explicit skip.
 The same happens where selection picks a lowering other than the module's.
 NVIDIA devices only have 32-lane subgroups, so selection picks `Paired` for wave64,
-which is not implemented yet, and they skip every wave64 case. Wave64 on a device
-needs one whose subgroup size range includes 64. `neonwake vulkan-info` reports each
+and the device tests lower wave64 modules that way there (`docs/WAVE_LOWERING.md`,
+WP3). A device whose subgroup size range includes 64 runs them as `Native { 64 }`. `neonwake vulkan-info` reports each
 device's `required_size_stage_bits` and its wave-lowering row (`waves`).
 The float tests also skip a program on a device without the float controls it
 needs (`Error::UnsupportedDevice`). The portable arithmetic oracle treats that as
 a failure. On RTX 5090 / driver 617.42, all 29 float programs now run at wave32
 in default and IEEE mode, including add/subtract/multiply despite the device
 reporting no f32 denormal preservation. The separate native-CPU arithmetic oracle
-passes all 136,482 exact results. Wave64 and a second vendor remain untested;
-the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
+passes all 136,482 exact results. Since WP3 the wave64 float programs run there
+paired; a second vendor, and wave64 on 64-lane subgroups, remain untested. `vulkan-info` reports float controls.
 Hardware checks retain Khronos synchronization validation and disable implicit
 layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
 not establish target-title playability.

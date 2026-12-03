@@ -115,11 +115,26 @@ fn a_variant_never_serves_another_wave_lowering() {
         .module(&mem, mapping, range, &wave64, lowering(native))
         .unwrap();
     assert_eq!(first.module.interface().wave_lowering, Some(native));
-    // The same code and options under lowerings the emitter doesn't
-    // implement (or that don't fit the wave) fail; the native module is not
-    // returned for them, and nothing is retained.
+    // The same code and options paired on 32-lane subgroups are another
+    // variant, with its own host shape.
+    let paired = cache
+        .module(
+            &mem,
+            mapping,
+            range,
+            &wave64,
+            lowering(WaveLowering::Paired),
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &paired));
+    let interface = paired.module.interface();
+    assert_eq!(interface.wave_lowering, Some(WaveLowering::Paired));
+    assert_eq!(interface.host_local_size, [32, 1, 1]);
+    assert_eq!(first.module.interface().host_local_size, [64, 1, 1]);
+    assert_ne!(first.module.words(), paired.module.words());
+    // Lowerings the emitter doesn't implement (or that don't fit the wave)
+    // fail; neither module is returned for them, and nothing is retained.
     for other in [
-        WaveLowering::Paired,
         WaveLowering::Native { subgroup: 32 },
         WaveLowering::QuadWave,
         WaveLowering::LaneWave,
@@ -131,12 +146,22 @@ fn a_variant_never_serves_another_wave_lowering() {
             Error::Emit(spirv::Error::WaveLowering(other)),
         );
     }
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.len(), 2);
     let again = cache
         .module(&mem, mapping, range, &wave64, lowering(native))
         .unwrap();
     assert!(Arc::ptr_eq(&first, &again));
-    assert_eq!(cache.statistics(), stats(1, 0, 1, 0));
+    let paired_again = cache
+        .module(
+            &mem,
+            mapping,
+            range,
+            &wave64,
+            lowering(WaveLowering::Paired),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&paired, &paired_again));
+    assert_eq!(cache.statistics(), stats(2, 0, 2, 0));
     // Wave32 options with the wave32 lowering are a separate variant.
     let narrow = cache
         .module(
@@ -152,7 +177,20 @@ fn a_variant_never_serves_another_wave_lowering() {
         narrow.module.interface().wave_lowering,
         Some(WaveLowering::Native { subgroup: 32 })
     );
-    assert_eq!(cache.len(), 2);
+    // Wave32 code is never paired.
+    assert_eq!(
+        cache
+            .module(
+                &mem,
+                mapping,
+                range,
+                &options(),
+                lowering(WaveLowering::Paired)
+            )
+            .unwrap_err(),
+        Error::Emit(spirv::Error::WaveLowering(WaveLowering::Paired)),
+    );
+    assert_eq!(cache.len(), 3);
 }
 
 #[test]

@@ -1275,6 +1275,447 @@ pub mod partial_waves {
     }
 }
 
+/// Wave64 programs whose lanes cross the 32-lane halves (issue #8, WP3):
+/// under `Paired` a host invocation carries lanes `j` and `j + 32`, so
+/// these read, write and count lanes on both sides of lane 31/32. Each runs
+/// two full waves of 64 (128 threads) and stores to `areas` blocks of 128
+/// words, block `k` at word `128 k + tid`. Expectations are worked out here
+/// from the ISA's definitions, without the compiler. Every lane-crossing
+/// operation except the lane reads, lane writes and masks is local to its
+/// 32-lane half or 16-lane row; those are checked across the row
+/// boundaries 15/16, 31/32 and 47/48.
+pub mod paired_waves {
+    use super::asm::*;
+    use super::int_programs::{prologue, store};
+    use super::partial_waves::PartialProgram;
+
+    pub const WAVE: u32 = 64;
+    pub const THREADS: u32 = 2 * WAVE;
+
+    fn input(words: usize) -> Vec<u32> {
+        (0..words as u32).map(|i| (i * 7 + 3) % 101).collect()
+    }
+
+    fn program(name: &'static str, code: Vec<u32>, lds_bytes: u32, areas: usize) -> PartialProgram {
+        let n = areas * THREADS as usize;
+        PartialProgram {
+            name,
+            shape: [THREADS, 1, 1],
+            code,
+            lds_bytes,
+            input: input(n),
+            expected: vec![0xDEAD_BEEF; n],
+            absent_access: false,
+        }
+    }
+
+    /// Stores v`reg` at word `128 area + tid`, through v31.
+    fn store_area(reg: u32, area: u32) -> Vec<u32> {
+        if area == 0 {
+            return store(reg);
+        }
+        let mut code = vec![vop2(0x25, 31, LITERAL, 0), area * THREADS]; // v_add_nc_u32 v31, 128 area, v0
+        code.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            reg,
+            31,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        code
+    }
+
+    /// v5 = the lane in the wave, from `v_mbcnt` of all lanes.
+    fn lane_id() -> Vec<u32> {
+        let mut code = vop3(0x365, 5, inline_neg(1), inline_u32(0), 0); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        code
+    }
+
+    /// Calls `f(area, tid, wave input)` for every thread and area, setting
+    /// the expected word it returns (`None` keeps 0xDEADBEEF).
+    fn expect(
+        program: &mut PartialProgram,
+        areas: u32,
+        mut f: impl FnMut(u32, usize, &[u32]) -> Option<u32>,
+    ) {
+        for wave in 0..2 {
+            let base = wave * WAVE as usize;
+            let wave_input = program.input[base..base + WAVE as usize].to_vec();
+            for area in 0..areas {
+                for lane in 0..WAVE as usize {
+                    if let Some(word) = f(area, lane, &wave_input) {
+                        program.expected[(area * THREADS) as usize + base + lane] = word;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Masks of lanes 32-63 only, lanes 0-31 only, both halves, no lane, and
+    /// the whole upper half, from `v_cmp` of the lane and the input's parity.
+    /// For each, lane l stores `mbcnt + (s_bcnt1_b64 << 8) + (s_ff1_b64 <<
+    /// 16)`, the find-first byte being 0xFF for an empty mask.
+    pub fn ballots() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 7, inline_u32(1), 2)); // v_and_b32 v7, 1, v2
+        code.extend(vop3(0xC3, 20, inline_u32(32), vgpr(5), 0)); // v_cmp_le_u32 s[20:21], 32, v5
+        code.extend(vop3(0xC5, 22, inline_u32(0), vgpr(7), 0)); // v_cmp_ne_u32 s[22:23], 0, v7
+        code.push(sop2(0x0F, 24, 20, 22)); // s_and_b64 s[24:25], s[20:21], s[22:23]
+        code.push(sop2(0x15, 26, 22, 20)); // s_andn2_b64 s[26:27], s[22:23], s[20:21]
+        code.extend(vop3(0xC4, 28, inline_u32(0), vgpr(5), 0)); // v_cmp_gt_u32 s[28:29], 0, v5
+        let masks = [24, 26, 22, 28, 20];
+        for (area, &m) in masks.iter().enumerate() {
+            code.push(sop1(0x10, 16, m)); // s_bcnt1_i32_b64 s16, s[m:m+1]
+            code.push(sop1(0x14, 17, m)); // s_ff1_i32_b64 s17, s[m:m+1]
+            code.extend([sop2(0x0E, 17, 17, LITERAL), 0xFF]); // s_and_b32 s17, s17, 0xFF
+            code.push(sop2(0x1E, 17, 17, inline_u32(16))); // s_lshl_b32 s17, s17, 16
+            code.push(sop2(0x1E, 16, 16, inline_u32(8))); // s_lshl_b32 s16, s16, 8
+            code.push(sop2(0x00, 16, 16, 17)); // s_add_u32 s16, s16, s17
+            code.extend(vop3(0x365, 6, m, inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v6, s[m], 0
+            code.extend(vop3(0x366, 6, m + 1, vgpr(6), 0)); // v_mbcnt_hi_u32_b32 v6, s[m+1], v6
+            code.push(vop2(0x25, 6, 16, 6)); // v_add_nc_u32 v6, s16, v6
+            code.extend(store_area(6, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("ballots", code, 0, masks.len());
+        expect(&mut p, masks.len() as u32, |area, lane, input| {
+            let mask = (0..64u32).fold(0u64, |mask, l| {
+                let odd = input[l as usize] & 1 == 1;
+                let bit = match area {
+                    0 => l >= 32 && odd,
+                    1 => l < 32 && odd,
+                    2 => odd,
+                    3 => false,
+                    _ => l >= 32,
+                };
+                mask | (u64::from(bit) << l)
+            });
+            let below = (mask & ((1u64 << lane) - 1)).count_ones();
+            let first = if mask == 0 {
+                0xFF
+            } else {
+                mask.trailing_zeros()
+            };
+            Some(below + (mask.count_ones() << 8) + (first << 16))
+        });
+        p
+    }
+
+    /// `v_readlane` at lanes 0, 31, 32, 63 and at a lane computed from the
+    /// input; `v_readfirstlane` with EXEC's first lane 37 and 63; and
+    /// `v_writelane` from one half into the other (lanes 40 and 7, and the
+    /// computed lane), which ignores EXEC.
+    pub fn lane_reads() -> PartialProgram {
+        let mut code = prologue();
+        for (s, lane) in [(20, 0), (21, 31), (22, 32), (23, 63)] {
+            code.extend(vop3(0x360, s, vgpr(2), inline_u32(lane), 0)); // v_readlane_b32 s, v2, lane
+        }
+        code.push(sop2(0x0E, 24, 20, inline_u32(63))); // s_and_b32 s24, s20, 63
+        code.extend(vop3(0x360, 25, vgpr(2), 24, 0)); // v_readlane_b32 s25, v2, s24
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.push(s_mov_b32(EXEC_LO, inline_u32(0)));
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0xFF00_0020]);
+        code.push(vop1(0x02, 26, vgpr(2))); // v_readfirstlane_b32 s26, v2
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0000]);
+        code.push(vop1(0x02, 27, vgpr(2))); // v_readfirstlane_b32 s27, v2
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.push(vop1(OP_V_MOV_B32, 9, vgpr(2)));
+        code.extend(vop3(0x361, 9, 20, inline_u32(40), 0)); // v_writelane_b32 v9, s20, 40
+        code.extend(vop3(0x361, 9, 23, inline_u32(7), 0)); // v_writelane_b32 v9, s23, 7
+        code.extend(vop3(0x361, 9, 21, 24, 0)); // v_writelane_b32 v9, s21, s24
+        code.extend(store_area(9, 0));
+        for (s, shift) in [(21, 8), (22, 16), (23, 24)] {
+            code.push(sop2(0x1E, s, s, inline_u32(shift))); // s_lshl_b32 s, s, shift
+            code.push(sop2(0x00, 20, 20, s)); // s_add_u32 s20, s20, s
+        }
+        code.push(vop1(OP_V_MOV_B32, 6, 20));
+        code.extend(store_area(6, 1));
+        code.push(sop2(0x1E, 26, 26, inline_u32(8))); // s_lshl_b32 s26, s26, 8
+        code.push(sop2(0x1E, 27, 27, inline_u32(16))); // s_lshl_b32 s27, s27, 16
+        code.push(sop2(0x00, 25, 25, 26)); // s_add_u32 s25, s25, s26
+        code.push(sop2(0x00, 25, 25, 27)); // s_add_u32 s25, s25, s27
+        code.push(vop1(OP_V_MOV_B32, 6, 25));
+        code.extend(store_area(6, 2));
+        code.push(S_ENDPGM);
+        let mut p = program("lane-reads", code, 0, 3);
+        expect(&mut p, 3, |area, lane, input| {
+            let computed = (input[0] & 63) as usize;
+            Some(match area {
+                0 => {
+                    let mut v9 = input.to_vec();
+                    v9[40] = input[0];
+                    v9[7] = input[63];
+                    v9[computed] = input[31];
+                    v9[lane]
+                }
+                1 => input[0] | (input[31] << 8) | (input[32] << 16) | (input[63] << 24),
+                _ => input[computed] | (input[37] << 8) | (input[63] << 16),
+            })
+        });
+        p
+    }
+
+    /// DPP16 `v_mov_b32` with each RDNA row control: (control, row mask,
+    /// bank mask, bound_ctrl, the destination's earlier value).
+    const DPP: [(u32, u32, u32, bool, u32); 8] = [
+        (0x101, 0xF, 0xF, true, 0x11),  // row_shl:1
+        (0x111, 0xF, 0xF, false, 0x77), // row_shr:1, invalid lanes keep v
+        (0x140, 0xA, 0xF, true, 0x55),  // row_mirror, rows 1 and 3 written
+        (0x155, 0xF, 0x5, true, 0x66),  // row_share:5, banks 0 and 2 written
+        (0x169, 0xF, 0xF, true, 0x22),  // row_xmask:9
+        (0x1B, 0xF, 0xF, true, 0x33),   // quad_perm:[3,2,1,0]
+        (0x123, 0xF, 0xF, true, 0x44),  // row_ror:3
+        (0x141, 0xF, 0xF, true, 0x88),  // row_half_mirror
+    ];
+
+    /// DPP16 row operations of v2 in every row, so across 15/16, 31/32
+    /// and 47/48, with row and bank masks and bound_ctrl.
+    pub fn dpp_rows() -> PartialProgram {
+        let mut code = prologue();
+        for (k, &(control, row_mask, bank_mask, bound, old)) in DPP.iter().enumerate() {
+            let dst = 10 + k as u32;
+            code.extend([vop1(OP_V_MOV_B32, dst, LITERAL), old]);
+            code.extend([
+                vop1(OP_V_MOV_B32, dst, 0xFA),
+                dpp(2, control, row_mask, bank_mask, bound, false),
+            ]);
+            code.extend(store_area(dst, k as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("dpp-rows", code, 0, DPP.len());
+        expect(&mut p, DPP.len() as u32, |area, lane, input| {
+            let (control, row_mask, bank_mask, _, old) = DPP[area as usize];
+            let (row, within) = (lane & !15, lane & 15);
+            let read = match control {
+                0x101 => (within < 15).then(|| row + within + 1),
+                0x111 => (within >= 1).then(|| row + within - 1),
+                0x140 => Some(row + 15 - within),
+                0x155 => Some(row + 5),
+                0x169 => Some(lane ^ 9),
+                0x1B => Some((lane & !3) | (3 - (lane & 3))),
+                0x123 => Some(row + (within + 13) % 16),
+                _ => Some((lane & !7) | (7 - (lane & 7))),
+            };
+            let written =
+                row_mask >> (lane / 16) & 1 == 1 && bank_mask >> ((lane / 4) & 3) & 1 == 1;
+            Some(match (written, read) {
+                (false, _) => old,
+                (true, Some(l)) => input[l],
+                // Only row_shl uses bound_ctrl, and writes 0.
+                (true, None) if control == 0x101 => 0,
+                (true, None) => old,
+            })
+        });
+        p
+    }
+
+    const PERMLANE_LO: u32 = 0x1357_9BDF;
+    const PERMLANE_HI: u32 = 0x0246_8ACE;
+
+    /// `v_permlane16_b32` and `v_permlanex16_b32` with lane selects in
+    /// s30/s31, in all four rows; then `v_permlanex16_b32` under the even
+    /// lanes' EXEC, where an inactive source keeps the old value.
+    pub fn permlanes() -> PartialProgram {
+        let mut code = prologue();
+        code.extend([s_mov_b32(30, LITERAL), PERMLANE_LO]);
+        code.extend([s_mov_b32(31, LITERAL), PERMLANE_HI]);
+        code.extend(vop3(0x377, 10, vgpr(2), 30, 31)); // v_permlane16_b32 v10, v2, s30, s31
+        code.extend(vop3(0x378, 11, vgpr(2), 30, 31)); // v_permlanex16_b32 v11, v2, s30, s31
+        code.extend([vop1(OP_V_MOV_B32, 12, LITERAL), 0x99]);
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x5555_5555]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x5555_5555]);
+        code.extend(vop3(0x378, 12, vgpr(2), 30, 31)); // v_permlanex16_b32 v12, v2, s30, s31
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        for (area, reg) in [10, 11, 12].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("permlanes", code, 0, 3);
+        expect(&mut p, 3, |area, lane, input| {
+            let within = lane & 15;
+            let select = if within < 8 {
+                PERMLANE_LO >> (4 * within)
+            } else {
+                PERMLANE_HI >> (4 * (within - 8))
+            } as usize
+                & 15;
+            let row = if area == 0 {
+                lane & !15
+            } else {
+                (lane & !15) ^ 16
+            };
+            let source = row | select;
+            Some(match area {
+                2 if lane % 2 == 1 => 0x99,
+                2 if source % 2 == 1 => 0x99,
+                _ => input[source],
+            })
+        });
+        p
+    }
+
+    /// `ds_swizzle_b32` in bit mode (and 0x1C, or 0x01, xor 0x10) and quad
+    /// mode, and `ds_bpermute_b32` of lanes l + 17 and 63 - l: each stays in
+    /// its 32-lane half.
+    pub fn swizzles() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.extend(ds(0x35, 10, 2, 0, 0, 0x3C, 0x40)); // ds_swizzle_b32 v10, v2 offset:0x403C
+        code.extend(ds(0x35, 11, 2, 0, 0, 0x1B, 0x80)); // ds_swizzle_b32 v11, v2 offset:0x801B
+        code.push(vop2(0x25, 6, inline_u32(17), 5)); // v_add_nc_u32 v6, 17, v5
+        code.push(vop2(0x1A, 6, inline_u32(2), 6)); // v_lshlrev_b32 v6, 2, v6
+        code.extend(ds(0xB3, 12, 6, 2, 0, 0, 0)); // ds_bpermute_b32 v12, v6, v2
+        code.push(vop2(0x26, 7, inline_u32(63), 5)); // v_sub_nc_u32 v7, 63, v5
+        code.push(vop2(0x1A, 7, inline_u32(2), 7)); // v_lshlrev_b32 v7, 2, v7
+        code.extend(ds(0xB3, 13, 7, 2, 0, 0, 0)); // ds_bpermute_b32 v13, v7, v2
+        for (area, reg) in [10, 11, 12, 13].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("swizzles", code, 0, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let half = lane & 32;
+            let l = lane & 31;
+            let source = match area {
+                0 => half | (((l & 0x1C) | 0x01) ^ 0x10),
+                1 => (lane & !3) | (3 - (lane & 3)),
+                2 => half | ((lane + 17) & 31),
+                _ => half | ((63 - lane) & 31),
+            };
+            Some(input[source])
+        });
+        p
+    }
+
+    /// LDS atomics whose lanes 2k - 1 and 2k share dword k of their wave's
+    /// 256 bytes, so lanes 31 and 32 share dword 16: `ds_add_rtn_u32` of the
+    /// input, `ds_wrxchg_rtn_b32` of the lane, `ds_cmpst_rtn_b32` that swaps
+    /// in lane + 2 where the dword holds lane + 1 (so lane 2k matches only
+    /// after lane 2k - 1 swapped), and `ds_add_rtn_u32` of 1000 by lanes 0,
+    /// 31, 32 and 63 only; then each lane reads its dword. The hardware does
+    /// not order one instruction's lanes on one address; the expectations
+    /// follow the project's model (`interp`), in which they apply in lane
+    /// order.
+    pub fn shared_dword() -> PartialProgram {
+        let mut code = prologue();
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 8, inline_u32(64), 0)); // v_and_b32 v8, 64, v0
+        code.push(vop2(0x1A, 8, inline_u32(2), 8)); // v_lshlrev_b32 v8, 2, v8: the wave's bytes
+        code.push(vop2(0x1A, 11, inline_u32(2), 5)); // v_lshlrev_b32 v11, 2, v5
+        code.push(vop2(0x25, 11, vgpr(11), 8)); // v_add_nc_u32 v11, v11, v8
+        code.push(vop1(OP_V_MOV_B32, 12, inline_u32(0)));
+        code.extend(ds(0x0D, 0, 11, 12, 0, 0, 0)); // ds_write_b32 v11, v12
+        code.push(vop2(0x25, 9, inline_u32(1), 5)); // v_add_nc_u32 v9, 1, v5
+        code.push(vop2(0x16, 9, inline_u32(1), 9)); // v_lshrrev_b32 v9, 1, v9
+        code.push(vop2(0x1A, 9, inline_u32(2), 9)); // v_lshlrev_b32 v9, 2, v9
+        code.push(vop2(0x25, 9, vgpr(9), 8)); // v_add_nc_u32 v9, v9, v8
+        code.extend(ds(0x20, 13, 9, 2, 0, 0, 0)); // ds_add_rtn_u32 v13, v9, v2
+        code.extend(ds(0x2D, 14, 9, 5, 0, 0, 0)); // ds_wrxchg_rtn_b32 v14, v9, v5
+        code.push(vop2(0x25, 19, inline_u32(1), 5)); // v_add_nc_u32 v19, 1, v5
+        code.push(vop2(0x25, 20, inline_u32(2), 5)); // v_add_nc_u32 v20, 2, v5
+        code.extend(ds(0x30, 18, 9, 19, 20, 0, 0)); // ds_cmpst_rtn_b32 v18, v9, v19, v20
+        code.extend([vop1(OP_V_MOV_B32, 15, LITERAL), 0x44]);
+        code.extend([vop1(OP_V_MOV_B32, 16, LITERAL), 1000]);
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x8000_0001]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0x8000_0001]);
+        code.extend(ds(0x20, 15, 9, 16, 0, 0, 0)); // ds_add_rtn_u32 v15, v9, v16
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(ds(0x36, 17, 9, 0, 0, 0, 0)); // ds_read_b32 v17, v9
+        for (area, reg) in [13, 14, 18, 15, 17].into_iter().enumerate() {
+            code.extend(store_area(reg, area as u32));
+        }
+        code.push(S_ENDPGM);
+        let mut p = program("shared-dword", code, 512, 5);
+        expect(&mut p, 5, |area, lane, input| {
+            // The wave's dwords, each operation applied lane by lane.
+            let dword = |l: usize| l.div_ceil(2);
+            let mut dwords = [0u32; 33];
+            let mut returned = [[0x44u32; 64]; 4];
+            for (l, &data) in input.iter().enumerate() {
+                returned[0][l] = dwords[dword(l)];
+                dwords[dword(l)] = dwords[dword(l)].wrapping_add(data);
+            }
+            for (l, old) in returned[1].iter_mut().enumerate() {
+                *old = dwords[dword(l)];
+                dwords[dword(l)] = l as u32;
+            }
+            for (l, old) in returned[2].iter_mut().enumerate() {
+                *old = dwords[dword(l)];
+                if *old == l as u32 + 1 {
+                    dwords[dword(l)] = l as u32 + 2;
+                }
+            }
+            for l in [0, 31, 32, 63] {
+                returned[3][l] = dwords[dword(l)];
+                dwords[dword(l)] += 1000;
+            }
+            Some(match area {
+                4 => dwords[dword(lane)],
+                k => returned[k as usize][lane],
+            })
+        });
+        p
+    }
+
+    /// Stores and a VALU write under EXEC masks that differ between the
+    /// halves: the upper half only, the lower half only, lanes 0, 31, 32
+    /// and 63, and lanes 0-15 and 48-63.
+    pub fn split_exec() -> PartialProgram {
+        let mut code = prologue();
+        code.extend([vop2(0x25, 3, LITERAL, 2), 1000]); // v_add_nc_u32 v3, 1000, v2
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(5)));
+        code.push(sop1(0x04, 10, EXEC_LO)); // s_mov_b64 s[10:11], exec
+        let masks: [(u32, u32); 3] = [(0, !0), (!0, 0), (0x8000_0001, 0x8000_0001)];
+        for (area, &(lo, hi)) in masks.iter().enumerate() {
+            code.extend([s_mov_b32(EXEC_LO, LITERAL), lo]);
+            code.extend([s_mov_b32(EXEC_HI, LITERAL), hi]);
+            code.extend(store_area(3, area as u32));
+        }
+        code.extend([s_mov_b32(EXEC_LO, LITERAL), 0x0000_FFFF]);
+        code.extend([s_mov_b32(EXEC_HI, LITERAL), 0xFFFF_0000]);
+        code.push(vop1(OP_V_MOV_B32, 4, inline_u32(7)));
+        code.push(sop1(0x04, EXEC_LO, 10)); // s_mov_b64 exec, s[10:11]
+        code.extend(store_area(4, 3));
+        code.push(S_ENDPGM);
+        let mut p = program("split-exec", code, 0, 4);
+        expect(&mut p, 4, |area, lane, input| {
+            let active = |(lo, hi): (u32, u32)| {
+                let word = if lane < 32 { lo } else { hi };
+                word >> (lane % 32) & 1 == 1
+            };
+            match area {
+                3 => Some(if active((0x0000_FFFF, 0xFFFF_0000)) {
+                    7
+                } else {
+                    5
+                }),
+                k => active(masks[k as usize]).then(|| input[lane] + 1000),
+            }
+        });
+        p
+    }
+
+    pub fn all() -> Vec<PartialProgram> {
+        vec![
+            ballots(),
+            lane_reads(),
+            dpp_rows(),
+            permlanes(),
+            swizzles(),
+            shared_dword(),
+            split_exec(),
+        ]
+    }
+}
+
 /// Integer programs in the [`IoTest`] layout, each with an input and its
 /// expected output computed here without the compiler. Shared by the
 /// interpreter, SPIR-V and device tests. Added for Neonwake on 2026-12-02.

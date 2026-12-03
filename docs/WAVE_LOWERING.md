@@ -58,7 +58,7 @@ never compile it as 0.
 | Lowering | Stage | Host shape | Implemented |
 |---|---|---|---|
 | `Native { subgroup }` | compute | One guest lane per invocation, host subgroup = guest wave | Yes; since WP2 a host workgroup of one full subgroup per guest wave |
-| `Paired` | compute, W = 64 on S = 32 | Two guest lanes per invocation | No (WP3) |
+| `Paired` | compute, W = 64 on S = 32 | Two guest lanes per invocation | Yes, since WP3: a host workgroup of one 32-lane subgroup per guest wave |
 | `QuadWave` | pixel | Each 2x2 quad is one guest wave | No (WP4) |
 | `LaneWave` | hardware vertex | Each vertex is one guest wave | No (WP4) |
 
@@ -103,8 +103,9 @@ identity from the subgroup built-ins.
 **Behaviour.**
 - wave32 on NVIDIA and AMD selects `Native { 32 }`, as the device check required before.
 - wave64 on AMD selects `Native { 64 }`.
-- wave64 on a 32-lane-only host selects `Paired`. A `Native { 64 }` module therefore does
-  not match and is still skipped with `UnsupportedWave`, as before WP1.
+- wave64 on a 32-lane-only host selects `Paired`. Until WP3 a `Native { 64 }` module
+  did not match and was skipped with `UnsupportedWave`; since WP3 the `Paired` module
+  runs there (below).
 
 ## Profile additions
 
@@ -275,7 +276,7 @@ for a 1024-thread workgroup.
   lanes there, as for any lane with EXEC clear.
 - Absent-lane values on the hardware are undefined. The model fixes them so the
   interpreter and the device agree; no guest program should depend on them.
-- wave64 cases need 64-lane subgroups (AMD). On a 32-lane host they are skipped until
+- wave64 cases needed 64-lane subgroups (AMD). On a 32-lane host they were skipped until
   `Paired` (WP3).
 
 ### WP2 costs
@@ -287,6 +288,127 @@ for a 1024-thread workgroup.
 - Selection: O(1); host-shape and limit checks are fixed arithmetic.
 - The host workgroup has `S * ceil(T / W)` invocations, so a partial last wave runs up
   to W - 1 idle lanes, as on the hardware.
+
+## Work package 3 (WP3): paired compute (`Paired`)
+
+WP3 runs guest wave64 compute on hosts whose subgroups have 32 lanes. Design: #8 part 3,
+§8, §9.2, §9.3, §13 and §14.
+
+**Mapping.** The host workgroup is `(32, ceil(T / 64), 1)`, one full 32-lane subgroup
+per guest wave, with `REQUIRE_FULL_SUBGROUPS` and a required size of 32, as in WP2.
+Invocation `j` of subgroup `g` carries two guest lanes, `j` (slot 0) and `j + 32`
+(slot 1): guest threads `64 g + j` and `64 g + j + 32`. The prologue derives each slot's
+presence and launch values as WP2 does for one lane. `WAVE_LAYOUT` checks
+`SubgroupSize == 32`. `Native { 64 }` is unchanged and still preferred where the device
+has 64-lane subgroups.
+
+**Values.** The translator's IR has wave-uniform control flow
+(`opt::uniform::uniform_values`). A wave-uniform value (scalar registers, constants,
+ballots, lane reads, `ds_append`, scalar loads) is emitted once. A lane-varying value is
+emitted once per slot: slot 0 keeps the value's id and slot 1 gets a second id, so
+every lane-varying register exists twice. Phis are paired the same way. A per-lane
+memory write (buffer, global, scratch, LDS or GDS store) is emitted per slot even when
+its operands are wave-uniform, since its EXEC bit, presence and `add_tid` address are the
+lane's. Barriers, the
+subgroup barriers around LDS accesses and `ds_append` are emitted once per invocation,
+which is once per guest wave.
+
+**Lane operations.**
+- `LaneId` is the slot's guest lane, `j + 32 s`. `add_tid` buffer addressing uses it too.
+- A ballot is `(ballot(slot 0).x, ballot(slot 1).x)`: word 0 holds lanes 0-31 and word 1
+  lanes 32-63.
+- `InverseBallot` (a mask read as a lane condition, as for EXEC from a scalar register)
+  reads the slot's guest-lane bit.
+- A lane read or shuffle of guest lane `l < 64` shuffles both slots at host lane
+  `l & 31` and keeps slot `l >> 5`'s value. A lane at or past 64 sets `UNDEFINED`, as in
+  WP2. This general form is exact for every `l`. A wave-uniform lane read
+  (`v_readlane`) costs two shuffles; a lane-varying shuffle is emitted per slot, so four.
+  §9.3's half-local form needs one per slot. That optimisation needs a proof that a read stays in its
+  half, and is deferred until measurement (WP6). DPP16, `v_permlane16`/`x16`,
+  `ds_swizzle` and `ds_bpermute` are half- or row-local, so their source lane always lies
+  in the reader's slot; they still use the general form.
+- An LDS atomic is emitted once for both slots. The pending mask is the 64-bit guest
+  ballot. The leader is its lowest guest lane, and the dword is read from the leader's
+  slot. The leader's host invocation (`leader & 31`) loads and compare-exchanges a pointer
+  built from that dword index, which every lane shares. The lanes of a dword fold their
+  operations in guest-lane order (the project's model: the hardware leaves the order of
+  one instruction's lanes on one address undefined), and each slot keeps the value its
+  lane replaced. Turns
+  between waves (`ordered_lds`) are per guest wave, as before.
+
+**Refusals.** Under `Paired` the emitter fails with `Error::Unsupported` for a branch on
+a lane-varying condition, or for a wave-uniform value with a lane-varying operand other
+than a ballot's condition or a lane read's value. The translator never produces either.
+The checks keep a hand-built function from splitting a guest wave's control flow across
+the two slots. `Paired` for a wave32 function fails with `Error::WaveLowering`.
+
+**Selection and devices.** `WaveLowering::implemented()` is true for `Paired`.
+`run_compute` runs a module whose recorded lowering is the one selected: on a 32-lane
+host, a `Paired` module runs and a `Native { 64 }` one is refused; on a host with 64-lane
+subgroups, the reverse. The module cache already keys variants on the lowering.
+
+### WP3 tests
+
+- **Fixtures that cross the halves** (`testing::paired_waves`). Each runs two full waves
+  of 64 (128 threads), with expected words worked out from the ISA without the compiler:
+  - `ballots`: masks of lanes 32-63 only, 0-31 only, both halves, none, and the whole
+    upper half, from `v_cmp`; each lane stores `v_mbcnt_lo/hi`, `s_bcnt1_i32_b64` and
+    `s_ff1_i32_b64` of the mask;
+  - `lane-reads`: `v_readlane` at lanes 0, 31, 32 and 63 and at a computed lane;
+    `v_readfirstlane` with EXEC's first lane 37 and 63; `v_writelane` from one half into
+    the other;
+  - `dpp-rows`: DPP16 `row_shl`, `row_shr` (without bound_ctrl), `row_mirror` (rows 1 and
+    3), `row_share` (banks 0 and 2), `row_xmask`, `quad_perm`, `row_ror` and
+    `row_half_mirror`, in all four rows, so across lanes 15/16, 31/32 and 47/48;
+  - `permlanes`: `v_permlane16_b32` and `v_permlanex16_b32`, and `v_permlanex16_b32`
+    under even-lane EXEC, where an inactive source keeps the old value;
+  - `swizzles`: `ds_swizzle_b32` in bit and quad mode, and `ds_bpermute_b32` of lanes
+    `l + 17` and `63 - l`;
+  - `shared-dword`: LDS atomics where lanes `2k - 1` and `2k` share dword `k`, so lanes 31
+    and 32 share one: `ds_add_rtn_u32`, `ds_wrxchg_rtn_b32`, a `ds_cmpst_rtn_b32` chain
+    in which lane `2k` matches only after lane `2k - 1` swapped, and `ds_add_rtn_u32` by
+    lanes 0, 31, 32 and 63 only; then each lane reads its dword. The return values
+    follow the lane-order model above;
+  - `split-exec`: buffer stores under EXEC of the upper half only, the lower half only,
+    and lanes 0, 31, 32 and 63, and a VALU write under lanes 0-15 and 48-63.
+- **Interpreter:** each fixture matches its expected words.
+- **Uniform stores:** a wave64 store of an SGPR constant under constant EXEC through an
+  ADD_TID V# writes all 64 lanes' words; with 40 threads and EXEC forced on it writes
+  lanes 0-39 and reports `ABSENT_ACCESS`. The test checks that the IR classifies the
+  store as wave-uniform. (Independent review found that `Paired` first emitted such a
+  store in slot 0 only.)
+- **Modules:** every wave64 fixture (these, the partial-wave ones and the integer ones)
+  emits under `Paired` with `LocalSize (32, ceil(T / 64), 1)` and passes `spirv-val` for
+  Vulkan 1.3. The new fixtures also pass under `Native { 64 }`. A wave32 function is
+  refused. A lane-varying branch condition and a lane-varying `v_readlane` index, written
+  into a function by hand, are refused under `Paired` and accepted under `Native`.
+- **Cache:** a `Paired` variant is distinct from the `Native { 64 }` one and is reused.
+- **Device:** the device tests lower each module with the lowering the device selects.
+  Every wave64 compute case now runs on a 32-lane host and must match. The device check
+  runs a `Paired` module on a 32-lane-only device and refuses it on a 64-lane one. The
+  paired-fixture test fails if a device that selects `Paired` skips a program, and says
+  so when no device selected it.
+
+**WP3 limits.**
+- Only compute is paired. Graphics wave64 keeps the per-lane subset (WP4).
+- Every lane-varying register is held twice. Register pressure and occupancy are not
+  measured (WP6).
+- Lane reads always use two shuffles; the half-local form is not implemented.
+- Only one 32-lane device was run. `Native { 64 }` on AMD hardware is not exercised, so
+  both lowerings have not been compared on the same programs on hardware.
+- A nonzero `WorkgroupId` is still not exercised.
+
+### WP3 costs
+
+- The prologue computes launch values twice: O(1) per invocation.
+- A lane-varying operation costs two host operations; a wave-uniform one costs one.
+- Ballot: two subgroup ballots. Wave-uniform lane read: two shuffles, an `and` and a
+  select. Lane-varying shuffle (DPP, permlane, swizzle, bpermute): four shuffles.
+- LDS atomic: per distinct dword, a constant number of ballots and shuffles, and per
+  lane folded two shuffles. Each lane is folded once per attempt, so an instruction costs
+  O(64 + d) for `d` distinct dwords (retries aside), as for `Native { 64 }`.
+- Emission stays linear in the function: each value is emitted at most twice.
+- Selection, the device check and the cache key: unchanged O(1).
 
 ## Validation (WP1)
 
@@ -377,3 +499,54 @@ its id; and the docs were corrected.
 These are authored and structural checks. They are no evidence about the target title.
 Not tested: AMD hardware (wave64 `Native`), nonzero workgroup ids, DPP reading an absent
 lane, Linux hardware runs.
+
+## Validation (WP3)
+
+Windows, pinned toolchain, final source:
+- **Formatting and lint:** `cargo fmt --check` and Clippy with `-D warnings` are clean.
+- **Workspace tests:** debug and release each pass 613 tests, 0 failures. 52 hardware
+  and SDK tests are ignored by default.
+- **CLI checks:** the replay fixture and `--status` pass. `vulkan-info` reports wave64
+  compute as `Paired`, implemented, on the device below.
+
+Hardware runs used an RTX 5090 with driver 617.42 (Vulkan 1.4.351), implicit layers
+disabled and Khronos validation enabled:
+- **SPIR-V validation:** 29 tests pass in debug and in release. They include every wave64
+  fixture under `Paired`, and the new fixtures under `Native { 64 }` too.
+- **nw-vulkan and nw-replay with ignored tests included:** 123 tests pass in debug and in
+  release, none ignored.
+- **Guest compute tests:** no case is skipped. WP2 skipped 199 cases on this device,
+  all wave64: WP1's 133 and the 66 partial-wave ones. All of them now run paired and
+  match. All seven paired fixtures run paired and match.
+
+Twenty-two mutations were applied one at a time. A test failed for each of the 21 that
+one device can observe:
+- the ballot's second word taken from slot 0;
+- a lane read keeping the wrong slot, ignoring bit 5 of the lane, or reading only slot 0's
+  operands;
+- slot 1's own-lane mask bit, `LaneId`, launch values or presence taken from slot 0;
+- slot 1's buffer stores dropped;
+- uniform per-lane writes emitted in slot 0 only;
+- LDS atomic results swapped between slots, or the compare value read from the data;
+- `add_tid` using the host lane;
+- `WAVE_LAYOUT` expecting 64-lane subgroups;
+- lane-varying branch conditions or uniform operands accepted;
+- `Paired` emitted for wave32, or sized as `(64, waves, 1)`;
+- `Paired` not marked implemented;
+- the cache reusing a variant across lowerings;
+- the device tests lowering wave64 natively everywhere.
+
+Shuffling the guest lane instead of `lane & 31` is undefined in SPIR-V for ids of 32 and
+above, and this device returns the masked lane. It is recorded, not counted as caught.
+The sources were byte-identical afterwards.
+
+An independent review found one blocker, which is fixed: a store with wave-uniform
+operands was emitted for slot 0 only. Its other fixes are included:
+- the shuffle and LDS atomic costs are corrected;
+- the paired device test fails if a device that selects `Paired` skips a program;
+- the same-address lane order is described as the project's model;
+- a compare-swap chain covers the joint atomic's compare value.
+
+These are authored and structural checks. They are no evidence about the target title.
+Not tested: AMD hardware (`Native { 64 }` and its comparison with `Paired`), other 32-lane
+vendors, Linux hardware runs, nonzero workgroup ids, and register pressure.

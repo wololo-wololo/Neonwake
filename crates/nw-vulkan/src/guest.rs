@@ -855,12 +855,17 @@ mod tests {
     }
 
     fn compute_module(wave: u32) -> Module {
+        let native = nw_shader::wave::WaveLowering::Native { subgroup: wave };
+        lowered_module(wave, native)
+    }
+
+    fn lowered_module(wave: u32, lowering: nw_shader::wave::WaveLowering) -> Module {
         use nw_shader::{testing, translate::TranslateOptions};
         let mut options = TranslateOptions::compute(wave, 0);
         options.strict_mode_writes = true;
         let (function, plan) =
             testing::compile_planned(&[testing::asm::S_ENDPGM], 0x1000, &options).unwrap();
-        nw_shader::spirv::emit_compute(&function, &plan, [64, 1, 1], 0).unwrap()
+        nw_shader::spirv::emit_compute_lowered(&function, &plan, [64, 1, 1], 0, lowering).unwrap()
     }
 
     #[test]
@@ -875,14 +880,22 @@ mod tests {
         let check = |profile: &Profile, wave| {
             check_support(profile, &limits, compute_module(wave).interface())
         };
-        // A 32-lane-only host selects Paired for wave64, which the emitter
-        // doesn't implement: the Native wave64 module is still refused.
+        // A 32-lane-only host selects Paired for wave64: it runs the Paired
+        // module with 32-lane subgroups, and refuses the Native wave64 one.
+        use nw_shader::wave::WaveLowering::{Native, Paired};
+        let paired = lowered_module(64, Paired);
         let nvidia = wave_device(32, 32, "");
         assert_eq!(check(&nvidia, 32), Ok(32));
         assert_eq!(check(&nvidia, 64), Err(Error::UnsupportedWave));
+        assert_eq!(check_support(&nvidia, &limits, paired.interface()), Ok(32));
+        // A host with 64-lane subgroups runs wave64 natively, never paired.
         let amd = wave_device(32, 64, "");
         assert_eq!(check(&amd, 32), Ok(32));
         assert_eq!(check(&amd, 64), Ok(64));
+        assert_eq!(
+            check_support(&amd, &limits, paired.interface()),
+            Err(Error::UnsupportedWave)
+        );
         let only64 = wave_device(64, 64, "");
         assert_eq!(check(&only64, 32), Err(Error::UnsupportedWave));
         for missing in [
@@ -897,6 +910,11 @@ mod tests {
                     "{missing}"
                 );
             }
+            assert_eq!(
+                check_support(&wave_device(32, 32, missing), &limits, paired.interface()),
+                Err(Error::UnsupportedWave),
+                "{missing}"
+            );
         }
         // A graphics module has no compute wave lowering.
         let vertex =
@@ -910,7 +928,6 @@ mod tests {
         // refused even where both would fit the device. Its host workgroup is
         // kept consistent with the lowering it claims, so the selection is
         // what refuses it.
-        use nw_shader::wave::WaveLowering::{Native, Paired};
         let mut interface = compute_module(64).interface().clone();
         assert_eq!(interface.host_local_size, [64, 1, 1]);
         interface.wave_lowering = Some(Paired);
@@ -919,8 +936,6 @@ mod tests {
             check_support(&amd, &limits, &interface),
             Err(Error::UnsupportedWave)
         );
-        // Even where the selection is Paired, a module claiming it is
-        // refused while the lowering is not implemented.
         assert_eq!(
             nw_shader::wave::select(
                 nw_shader::ssa::Stage::Compute,
@@ -929,10 +944,6 @@ mod tests {
                 &nvidia.details.as_ref().unwrap().waves()
             ),
             Ok(Paired)
-        );
-        assert_eq!(
-            check_support(&nvidia, &limits, &interface),
-            Err(Error::UnsupportedWave)
         );
         // A host workgroup that is not the lowering's for the guest
         // workgroup, or a lowering that cannot carry the guest wave, is an

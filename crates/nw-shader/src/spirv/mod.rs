@@ -278,18 +278,23 @@ pub fn emit_compute(
     emit_compute_lowered(function, plan, local_size, lds_bytes, wave)
 }
 
-/// [`emit_compute`] with the wave lowering [`crate::wave::select`] chose.
-/// Only `Native` with the function's wave size is implemented; any other
+/// [`emit_compute`] with the wave lowering [`crate::wave::select`] chose:
+/// `Native` with the function's wave size, or `Paired` for wave64. Any other
 /// lowering fails with [`Error::WaveLowering`] instead of emitting a module
 /// shaped for another one.
 ///
 /// The module runs each guest wave as one host subgroup of a workgroup of
-/// [`crate::wave::host_local_size`]: guest thread `W * SubgroupId +
-/// SubgroupLocalInvocationId`, an absent lane past the `local_size`
-/// threads. Absent lanes take part in ballots and lane reads and start
-/// with EXEC clear; their launch values are 0. A function translated for
-/// full waves fails with [`Error::PartialWave`] when the last wave is
-/// partial.
+/// [`crate::wave::host_local_size`]. With `j` the invocation's
+/// `SubgroupLocalInvocationId`: under `Native` it is guest thread
+/// `W * SubgroupId + j`; under `Paired` it carries two guest lanes, `j` and
+/// `j + 32` (slots 0 and 1), so threads `64 * SubgroupId + j + 32 s`.
+/// Lane-varying values are emitted once per slot and wave-uniform ones once;
+/// a paired function that branches on a lane-varying value, or reads one
+/// into a wave-uniform value other than a ballot or lane read, fails with
+/// [`Error::Unsupported`]. A lane past the `local_size` threads is absent.
+/// Absent lanes take part in ballots and lane reads and start with EXEC
+/// clear; their launch values are 0. A function translated for full waves
+/// fails with [`Error::PartialWave`] when the last wave is partial.
 pub fn emit_compute_lowered(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -300,21 +305,27 @@ pub fn emit_compute_lowered(
     if lds_bytes > MAX_LDS_BYTES {
         return Err(Error::LdsSize(lds_bytes));
     }
-    if wave
-        != (WaveLowering::Native {
-            subgroup: function.wave_size,
-        })
-    {
+    let native = WaveLowering::Native {
+        subgroup: function.wave_size,
+    };
+    if wave != native && !(wave == WaveLowering::Paired && function.wave_size == 64) {
         return Err(Error::WaveLowering(wave));
     }
-    emit(function, plan, Stage::Compute, local_size, lds_bytes)
+    emit(
+        function,
+        plan,
+        Stage::Compute,
+        local_size,
+        lds_bytes,
+        Some(wave),
+    )
 }
 
 /// Lowers a vertex `function` as [`emit_compute`] does, to a vertex module.
 /// `exp pos0` writes the position and `exp paramN` the `u32x4` output at
 /// location n: a pixel module's attribute n reads it.
 pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Vertex, [1; 3], 0)
+    emit(function, plan, Stage::Vertex, [1; 3], 0, None)
 }
 
 /// Lowers a pixel `function` as [`emit_compute`] does, to a fragment module.
@@ -323,7 +334,7 @@ pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Mod
 /// invocation whose EXEC is off at its last valid-mask export is demoted:
 /// it writes no target. A path missing a valid-mask or `done` export fails.
 pub fn emit_pixel(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Pixel, [1; 3], 0)
+    emit(function, plan, Stage::Pixel, [1; 3], 0, None)
 }
 
 fn emit(
@@ -332,6 +343,7 @@ fn emit(
     stage: Stage,
     local_size: [u32; 3],
     lds_bytes: u32,
+    lowering: Option<WaveLowering>,
 ) -> Result<Module, Error> {
     if function.stage != stage {
         return Err(Error::Stage(function.stage));
@@ -374,17 +386,15 @@ fn emit(
     let Some(threads) = invocations.filter(|&n| n <= MAX_WORKGROUP_INVOCATIONS) else {
         return Err(Error::LocalSize);
     };
-    let host_local_size = if stage == Stage::Compute {
-        let lowering = WaveLowering::Native {
-            subgroup: function.wave_size,
-        };
-        if threads % function.wave_size != 0 && !function.partial_waves {
-            return Err(Error::PartialWave { threads });
+    let host_local_size = match lowering {
+        Some(lowering) => {
+            if !threads.is_multiple_of(function.wave_size) && !function.partial_waves {
+                return Err(Error::PartialWave { threads });
+            }
+            crate::wave::host_local_size(lowering, function.wave_size, threads)
+                .ok_or(Error::LocalSize)?
         }
-        crate::wave::host_local_size(lowering, function.wave_size, threads)
-            .ok_or(Error::LocalSize)?
-    } else {
-        [1; 3]
+        None => [1; 3],
     };
     check_workgroup_sites(function, threads > function.wave_size)?;
     let buffers = plan.info.buffers.len() as u32;
@@ -449,9 +459,7 @@ fn emit(
     let interface = Interface {
         stage,
         wave_size: function.wave_size,
-        wave_lowering: (stage == Stage::Compute).then_some(WaveLowering::Native {
-            subgroup: function.wave_size,
-        }),
+        wave_lowering: lowering,
         local_size,
         host_local_size,
         params,
@@ -469,6 +477,18 @@ fn emit(
     };
     let mut emitter = Emitter::new(function, interface, bindings, slots);
     emitter.lds_words = lds_bytes / 4;
+    if lowering == Some(WaveLowering::Paired) {
+        emitter.lanes_per_host = 2;
+        // A per-lane memory write is made by every lane, so once per slot,
+        // even with wave-uniform operands (its EXEC bit, presence and
+        // `add_tid` address are the lane's).
+        emitter.varying = crate::opt::uniform::uniform_values(function)
+            .into_iter()
+            .zip(&function.values)
+            .map(|(uniform, data)| !uniform || per_lane_write(data.op))
+            .collect();
+        emitter.second = vec![0; function.values.len()];
+    }
     emitter.run()
 }
 
@@ -488,7 +508,11 @@ enum TypeKey {
 
 /// Builtin input values, loaded once in the entry block.
 struct Builtins {
+    /// The host lane, `SubgroupLocalInvocationId`.
     lane: u32,
+    /// The guest lane of each slot: the host lane, and for `Paired` the host
+    /// lane + 32 in slot 1.
+    lanes: [u32; 2],
     /// Graphics: the lanes the host launched in this subgroup, as a `u32x2`
     /// mask. Compute launches every lane.
     launched: Option<u32>,
@@ -499,14 +523,15 @@ struct Builtins {
 /// The guest's launch values, derived from the subgroup built-ins (see
 /// [`emit_compute_lowered`]); 0 in an absent lane.
 struct ComputeBuiltins {
-    local_id: u32,
+    /// Per slot, as the slot's guest lane sees them.
+    local_id: [u32; 2],
     workgroup_id: u32,
-    global_id: u32,
-    local_index: u32,
+    global_id: [u32; 2],
+    local_index: [u32; 2],
     /// The guest wave: `SubgroupId`.
     wave: u32,
-    /// Whether the lane holds a thread (a bool).
-    present: u32,
+    /// Per slot: whether the lane holds a thread (a bool).
+    present: [u32; 2],
 }
 
 struct Emitter<'f> {
@@ -557,6 +582,16 @@ struct Emitter<'f> {
     valid_mask_written: u32,
     /// Pixel: whether the last VM export had EXEC set.
     alive: u32,
+    /// Guest lanes per invocation: 2 for `Paired`, else 1.
+    lanes_per_host: usize,
+    /// The slot being emitted.
+    slot: usize,
+    /// `Paired`: per value, whether it varies between lanes
+    /// (`opt::uniform`); such values are emitted once per slot.
+    varying: Vec<bool>,
+    /// `Paired`: slot 1's id of each varying value (0 until first used);
+    /// slot 0 keeps `1 + v.0`.
+    second: Vec<u32>,
 }
 
 impl<'f> Emitter<'f> {
@@ -600,6 +635,10 @@ impl<'f> Emitter<'f> {
             export_done: 0,
             valid_mask_written: 0,
             alive: 0,
+            lanes_per_host: 1,
+            slot: 0,
+            varying: Vec::new(),
+            second: Vec::new(),
         }
     }
 
@@ -756,8 +795,35 @@ impl<'f> Emitter<'f> {
         Ok(())
     }
 
-    /// The id of an operand, defining it first if it is a constant or undef.
+    /// Whether `v` is emitted once per slot (`Paired` only).
+    fn is_varying(&self, v: Value) -> bool {
+        self.lanes_per_host == 2 && self.varying[v.index()]
+    }
+
+    /// The id `v` has in slot `slot`.
+    fn slot_id(&mut self, v: Value, slot: usize) -> u32 {
+        if slot == 0 || !self.is_varying(v) {
+            return 1 + v.0;
+        }
+        if self.second[v.index()] == 0 {
+            self.second[v.index()] = self.fresh();
+        }
+        self.second[v.index()]
+    }
+
+    /// The id the value `v` defines in the slot being emitted.
+    fn def_id(&mut self, v: Value) -> u32 {
+        self.slot_id(v, self.slot)
+    }
+
+    /// The id of an operand in the slot being emitted.
     fn arg(&mut self, v: Value) -> Result<u32, Error> {
+        self.slot_arg(v, self.slot)
+    }
+
+    /// The id of an operand in slot `slot`, defining it first if it is a
+    /// constant or undef (shared by the slots).
+    fn slot_arg(&mut self, v: Value, slot: usize) -> Result<u32, Error> {
         let data = self.f.value(v);
         if let (None, Op::Const(bits)) = (data.block, data.op) {
             // Shared with the emitter's own constants.
@@ -778,7 +844,7 @@ impl<'f> Emitter<'f> {
                 }
             }
         }
-        Ok(1 + v.0)
+        Ok(self.slot_id(v, slot))
     }
 
     // ---- instruction helpers ----
@@ -1182,21 +1248,33 @@ impl<'f> Emitter<'f> {
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
         let wave_size = self.u32(self.interface.wave_size)?;
-        let bad = if self.interface.stage == Stage::Compute {
-            // Full subgroups of the required size W, with X = W and
+        let bad = if let Some(lowering) = self.interface.wave_lowering {
+            // Full subgroups of the required size S, with X = S and
             // ceil(T / W) of them, so the pair (SubgroupId,
             // SubgroupLocalInvocationId) is a dense index of the
-            // workgroup's invocations: guest thread f = W * wave + lane.
-            // A conforming driver never sets the bit.
+            // workgroup's invocations: guest thread f = W * wave + lane,
+            // and for `Paired` also lane + 32. A conforming driver never
+            // sets the bit.
             let wave = self.builtin(builtin::SUBGROUP_ID, Type::U32)?;
             let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
-            let compute = self.guest_launch(lane, wave, workgroup_id)?;
+            let upper = if self.lanes_per_host == 2 {
+                self.iop_imm(op::I_ADD, lane, 32)?
+            } else {
+                lane
+            };
+            let lanes = [lane, upper];
+            let compute = self.guest_launch(lanes, wave, workgroup_id)?;
             self.builtins = Some(Builtins {
                 lane,
+                lanes,
                 launched: None,
                 compute: Some(compute),
             });
-            self.icmp(op::I_NOT_EQUAL, size, wave_size)?
+            let subgroup = lowering
+                .required_subgroup()
+                .ok_or(Error::WaveLowering(lowering))?;
+            let subgroup = self.u32(subgroup)?;
+            self.icmp(op::I_NOT_EQUAL, size, subgroup)?
         } else {
             // Every invocation is active here, so this is the launched
             // lanes. The guest packs vertices and pixels into waves as it
@@ -1206,6 +1284,7 @@ impl<'f> Emitter<'f> {
             let launched = self.ballot(true_id)?;
             self.builtins = Some(Builtins {
                 lane,
+                lanes: [lane, lane],
                 launched: Some(launched),
                 compute: None,
             });
@@ -1217,20 +1296,45 @@ impl<'f> Emitter<'f> {
         Ok(())
     }
 
-    /// The guest launch values of the compute lane `lane` of guest wave
-    /// `wave` (see [`emit_compute_lowered`]).
+    /// The guest launch values of the compute lanes `lanes` (one per slot) of
+    /// guest wave `wave` (see [`emit_compute_lowered`]).
     fn guest_launch(
         &mut self,
-        lane: u32,
+        lanes: [u32; 2],
         wave: u32,
         workgroup_id: u32,
     ) -> Result<ComputeBuiltins, Error> {
+        let base = self.iop_imm(op::I_MUL, wave, self.interface.wave_size)?;
+        let mut slots = [(); 2].map(|_| None);
+        for (s, &lane) in lanes.iter().enumerate().take(self.lanes_per_host) {
+            slots[s] = Some(self.slot_launch(base, lane, workgroup_id)?);
+        }
+        let [first, second] = slots;
+        let first = first.expect("every module has slot 0");
+        let second = second.unwrap_or(first);
+        Ok(ComputeBuiltins {
+            local_id: [first.0, second.0],
+            workgroup_id,
+            global_id: [first.1, second.1],
+            local_index: [first.2, second.2],
+            wave,
+            present: [first.3, second.3],
+        })
+    }
+
+    /// The local id, global id, local index and presence of guest lane
+    /// `lane` of the wave whose first thread is `base`.
+    fn slot_launch(
+        &mut self,
+        base: u32,
+        lane: u32,
+        workgroup_id: u32,
+    ) -> Result<(u32, u32, u32, u32), Error> {
         let [x, y, z] = self.interface.local_size;
         let threads = x * y * z;
         let wave_size = self.interface.wave_size;
-        let base = self.iop_imm(op::I_MUL, wave, wave_size)?;
         let thread = self.iop(op::I_ADD, base, lane)?;
-        let present = if threads % wave_size == 0 {
+        let present = if threads.is_multiple_of(wave_size) {
             self.constant(Type::BOOL, 1)?
         } else {
             let limit = self.u32(threads)?;
@@ -1255,14 +1359,7 @@ impl<'f> Emitter<'f> {
         let local_id = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &local)?;
         let global_id = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &global)?;
         let local_index = launch(self, thread)?;
-        Ok(ComputeBuiltins {
-            local_id,
-            workgroup_id,
-            global_id,
-            local_index,
-            wave,
-            present,
-        })
+        Ok((local_id, global_id, local_index, present))
     }
 
     /// Compute: the EXEC operand `exec` of a per-lane memory write with
@@ -1273,7 +1370,7 @@ impl<'f> Emitter<'f> {
         let Some(compute) = &self.builtins().compute else {
             return Ok(exec);
         };
-        let present = compute.present;
+        let present = compute.present[self.slot];
         let threads: u32 = self.interface.local_size.iter().product();
         if threads.is_multiple_of(self.interface.wave_size) {
             return Ok(exec);
@@ -1465,6 +1562,11 @@ impl<'f> Emitter<'f> {
                 then_block,
                 else_block,
             } => {
+                // Control flow is wave-uniform in this IR; a lane-varying
+                // condition can't be one branch of a paired invocation.
+                if self.is_varying(cond) {
+                    return Err(self.unsupported(cond));
+                }
                 let cond = self.arg(cond)?;
                 let (a, b) = (self.label(then_block), self.label(else_block));
                 inst(&mut self.body, op::BRANCH_CONDITIONAL, &[cond, a, b]);
@@ -1584,9 +1686,24 @@ impl<'f> Emitter<'f> {
         inst(&mut self.body, op::LOOP_MERGE, &[m, c, words::CONTROL_NONE]);
     }
 
-    /// A phi of `block`. Its parent labels are patched once every block is
-    /// emitted.
+    /// A phi of `block`, once per slot if it varies. Its parent labels are
+    /// patched once every block is emitted.
     fn phi(&mut self, v: Value, block: crate::ssa::Block) -> Result<(), Error> {
+        let slots = if self.is_varying(v) {
+            self.lanes_per_host
+        } else {
+            1
+        };
+        for slot in 0..slots {
+            self.slot = slot;
+            let emitted = self.phi_in_slot(v, block);
+            self.slot = 0;
+            emitted?;
+        }
+        Ok(())
+    }
+
+    fn phi_in_slot(&mut self, v: Value, block: crate::ssa::Block) -> Result<(), Error> {
         let f = self.f;
         let args = f.args(v);
         let preds = &f.block(block).preds;
@@ -1597,7 +1714,8 @@ impl<'f> Emitter<'f> {
             return Err(Error::TooLarge);
         }
         let type_id = self.ty(f.ty(v))?;
-        let mut operands = vec![type_id, 1 + v.0];
+        let id = self.def_id(v);
+        let mut operands = vec![type_id, id];
         for (&arg, &pred) in args.iter().zip(preds) {
             operands.push(self.arg(arg)?);
             operands.push(0);
@@ -1700,26 +1818,62 @@ impl<'f> Emitter<'f> {
         self.flag(bad, status::UNDEFINED)
     }
 
+    /// Emits `v`: once per slot if it varies, else once. A wave-uniform
+    /// value reads only wave-uniform operands, except a ballot's condition
+    /// and a lane read's value, which it reads from every slot.
     fn value(&mut self, v: Value) -> Result<(), Error> {
+        self.check_types(v)?;
+        let op_ = self.f.op(v);
+        if let Op::LdsAtomic { op } = op_ {
+            return self.lds_atomic_value(v, op);
+        }
+        if self.is_varying(v) {
+            for slot in 0..self.lanes_per_host {
+                self.slot = slot;
+                let emitted = self.value_in_slot(v);
+                self.slot = 0;
+                emitted?;
+            }
+            return Ok(());
+        }
+        if self.lanes_per_host > 1 {
+            let args = self.f.args(v);
+            let read_by_slot = match op_ {
+                Op::Ballot | Op::ReadLane => 1,
+                _ => 0,
+            };
+            if args[read_by_slot..].iter().any(|&a| self.is_varying(a)) {
+                return Err(self.unsupported(v));
+            }
+        }
+        self.value_in_slot(v)
+    }
+
+    /// Rejects value types the emitter has no lowering for.
+    fn check_types(&self, v: Value) -> Result<(), Error> {
         let f = self.f;
         let data = f.value(v);
-        let t = data.ty;
-        let id = 1 + v.0;
-        let int = |x: Type| x.is_int();
         let arg_types: Vec<Type> = data.args.iter().map(|&a| f.ty(a)).collect();
         // Only f32 has its float controls checked on the device.
         let f32_only = |x: &Type| !x.is_float() || x.scalar() == Some(Scalar::F32);
-        if !f32_only(&t)
+        if !f32_only(&data.ty)
             || !arg_types.iter().all(f32_only)
-            || !types_supported(data.op, t, &arg_types)
+            || !types_supported(data.op, data.ty, &arg_types)
         {
             return Err(self.unsupported(v));
         }
+        Ok(())
+    }
+
+    /// The operands of `v` in the slot being emitted, with undefined inputs
+    /// flagged and absent lanes removed from a memory write's EXEC bit.
+    fn prepared_args(&mut self, v: Value) -> Result<Vec<u32>, Error> {
+        let data = self.f.value(v);
         let mut args = Vec::with_capacity(data.args.len());
         for &a in &data.args {
             args.push(self.arg(a)?);
         }
-        self.flag_undefined(data.op, t, &data.args, &mut args)?;
+        self.flag_undefined(data.op, data.ty, &data.args, &mut args)?;
         // Every per-lane memory write's last operand is its EXEC bit. Loads
         // have no side effect: an absent lane loads what its registers
         // address, as on the hardware.
@@ -1730,6 +1884,42 @@ impl<'f> Emitter<'f> {
         {
             *exec = self.present_exec(*exec)?;
         }
+        Ok(args)
+    }
+
+    /// `LdsAtomic` for every slot at once (lanes of both slots take part in
+    /// one lane order), defining each slot's result.
+    fn lds_atomic_value(&mut self, v: Value, op_: AtomicOp) -> Result<(), Error> {
+        let mut slot_args = Vec::with_capacity(self.lanes_per_host);
+        for slot in 0..self.lanes_per_host {
+            self.slot = slot;
+            let args = self.prepared_args(v);
+            self.slot = 0;
+            slot_args.push(args?);
+        }
+        let n = self.lanes_per_host;
+        let results = self.ordered_lds(n, |e| e.lds_atomic(v, op_, &slot_args))?;
+        let type_id = self.ty(self.f.ty(v))?;
+        for (slot, result) in results.into_iter().enumerate() {
+            let id = self.slot_id(v, slot);
+            self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+        }
+        Ok(())
+    }
+
+    /// Emits `v` for the slot being emitted.
+    fn value_in_slot(&mut self, v: Value) -> Result<(), Error> {
+        let f = self.f;
+        let data = f.value(v);
+        let t = data.ty;
+        let id = self.def_id(v);
+        let int = |x: Type| x.is_int();
+        let arg_types: Vec<Type> = data.args.iter().map(|&a| f.ty(a)).collect();
+        let args = self.prepared_args(v)?;
+        // A ballot's condition and a lane read's value, in every slot.
+        let by_slot = |e: &mut Self, a: Value| -> Result<Vec<u32>, Error> {
+            (0..e.lanes_per_host).map(|s| e.slot_arg(a, s)).collect()
+        };
         let simple = match data.op {
             Op::IAdd => Some(op::I_ADD),
             Op::ISub => Some(op::I_SUB),
@@ -1959,16 +2149,17 @@ impl<'f> Emitter<'f> {
                 self.emit_to(opcode, type_id, id, &args);
             }
             Op::LaneId => {
-                let lane = self.builtins().lane;
+                let lane = self.builtins().lanes[self.slot];
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[lane]);
             }
             Op::Ballot => {
-                let mask = self.ballot(args[0])?;
+                let conditions = by_slot(self, data.args[0])?;
+                let mask = self.wave_ballot(&conditions)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[mask]);
             }
             Op::InverseBallot => {
                 let mask = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &args)?;
-                let lane = self.builtins().lane;
+                let lane = self.builtins().lanes[self.slot];
                 let bit = self.mask_bit(mask, lane)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[bit]);
             }
@@ -1992,10 +2183,11 @@ impl<'f> Emitter<'f> {
                     let outside = self.emit(op::LOGICAL_NOT, Type::BOOL, &[in_wave])?;
                     self.flag(outside, status::UNDEFINED)?;
                 }
-                // Never name a lane past the subgroup, whose result is undefined.
+                // Never name a lane past the wave, whose result is undefined.
                 let zero = self.u32(0)?;
                 let lane = self.select(Type::U32, in_wave, args[1], zero)?;
-                let value = self.broadcast(args[0], lane)?;
+                let values = by_slot(self, data.args[0])?;
+                let value = self.wave_read(&values, lane)?;
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
             Op::UserData(i) if t == Type::U32 => {
@@ -2010,12 +2202,13 @@ impl<'f> Emitter<'f> {
                     return Ok(());
                 }
                 let b = self.compute_builtins();
+                let slot = self.slot;
                 let (vector, component) = match s {
-                    SystemValue::LocalInvocationId(c) => (b.local_id, c),
+                    SystemValue::LocalInvocationId(c) => (b.local_id[slot], c),
                     SystemValue::WorkgroupId(c) => (b.workgroup_id, c),
-                    SystemValue::GlobalInvocationId(c) => (b.global_id, c),
+                    SystemValue::GlobalInvocationId(c) => (b.global_id[slot], c),
                     SystemValue::LocalInvocationIndex => {
-                        let index = b.local_index;
+                        let index = b.local_index[slot];
                         self.emit_to(op::COPY_OBJECT, type_id, id, &[index]);
                         return Ok(());
                     }
@@ -2026,7 +2219,7 @@ impl<'f> Emitter<'f> {
                         return Ok(());
                     }
                     SystemValue::LanePresent => {
-                        let present = b.present;
+                        let present = b.present[slot];
                         let one = self.u32(1)?;
                         let zero = self.u32(0)?;
                         self.emit_to(op::SELECT, type_id, id, &[present, one, zero]);
@@ -2059,13 +2252,10 @@ impl<'f> Emitter<'f> {
             }
             Op::LdsLoad { access } => self.lds_load(v, access, &args)?,
             Op::LdsStore { access } => self.lds_store(v, access, &args)?,
-            Op::LdsAtomic { op } => {
-                let result = self.ordered_lds(|e| e.lds_atomic(v, op, &args))?;
-                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
-            }
+            Op::LdsAtomic { .. } => unreachable!("`value` emits LDS atomics for every slot"),
             Op::LdsAppend { consume } => {
-                let result = self.ordered_lds(|e| e.lds_append(consume, &args))?;
-                self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
+                let result = self.ordered_lds(1, |e| Ok(vec![e.lds_append(consume, &args)?]))?;
+                self.emit_to(op::COPY_OBJECT, type_id, id, &[result[0]]);
             }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
             Op::Export(attr) => self.export(attr, &args)?,
@@ -2127,7 +2317,7 @@ impl<'f> Emitter<'f> {
 
         // Lane address.
         let index = if attr.idxen { vindex } else { zero };
-        let lane = self.builtins().lane;
+        let lane = self.builtins().lanes[self.slot];
         let tid = self.iop_imm(op::BITWISE_AND, lane, 63)?;
         let with_tid = self.iop(op::I_ADD, index, tid)?;
         let has_tid = self.icmp(op::I_NOT_EQUAL, add_tid, zero)?;
@@ -2226,7 +2416,8 @@ impl<'f> Emitter<'f> {
             } else {
                 op::COMPOSITE_CONSTRUCT
             };
-            self.emit_to(opcode, type_id, 1 + v.0, &loaded);
+            let id = self.def_id(v);
+            self.emit_to(opcode, type_id, id, &loaded);
         }
         Ok(())
     }
@@ -2243,7 +2434,8 @@ impl<'f> Emitter<'f> {
         if let Some(&slot) = self.slots.get(&(pc, u32::from(dword))) {
             self.interface.table_words = self.interface.table_words.max(slot + 1);
             let word = self.control_word(self.interface.table_word(slot))?;
-            self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[word]);
+            let id = self.def_id(v);
+            self.emit_to(op::COPY_OBJECT, u32_type, id, &[word]);
             return Ok(());
         }
         let binding = match self.bindings.get(&pc) {
@@ -2297,7 +2489,8 @@ impl<'f> Emitter<'f> {
         let usable = self.and(in_range, in_host)?;
         let usable = self.and(usable, same_base)?;
         let value = self.load_usable(variable, element, in_host, usable)?;
-        self.emit_to(op::COPY_OBJECT, u32_type, 1 + v.0, &[value]);
+        let id = self.def_id(v);
+        self.emit_to(op::COPY_OBJECT, u32_type, id, &[value]);
         Ok(())
     }
 
@@ -2543,7 +2736,8 @@ impl<'f> Emitter<'f> {
         } else {
             op::COMPOSITE_CONSTRUCT
         };
-        self.emit_to(opcode, type_id, 1 + v.0, &parts);
+        let id = self.def_id(v);
+        self.emit_to(opcode, type_id, id, &parts);
         Ok(())
     }
 
@@ -2607,76 +2801,128 @@ impl<'f> Emitter<'f> {
     /// result with a compare-exchange. The retained retry is conservative:
     /// ordered phases prevent other waves from changing the dword during it.
     /// Subgroup barriers order it with the wave's other LDS accesses.
-    fn lds_atomic(&mut self, v: Value, op_: AtomicOp, args: &[u32]) -> Result<u32, Error> {
-        let (addr, data) = (args[0], args[1]);
-        let (cmp, exec) = match args {
-            [_, _, cmp, exec] => (Some(*cmp), *exec),
-            [_, _, exec] => (None, *exec),
-            _ => return Err(self.unsupported(v)),
-        };
+    ///
+    /// `slot_args` holds the operands of each slot; the lanes of every slot
+    /// take part in one guest lane order, and each slot gets its results.
+    /// Under `Paired` the leader is a guest lane, its host invocation (the
+    /// host lane `leader & 31`) performs the memory accesses, through a
+    /// pointer built from the dword index every lane shares.
+    fn lds_atomic(
+        &mut self,
+        v: Value,
+        op_: AtomicOp,
+        slot_args: &[Vec<u32>],
+    ) -> Result<Vec<u32>, Error> {
+        let n = slot_args.len();
+        let mut addrs = Vec::with_capacity(n);
+        let mut data = Vec::with_capacity(n);
+        let mut cmps = Vec::with_capacity(n);
+        let mut execs = Vec::with_capacity(n);
+        for args in slot_args {
+            let (cmp, exec) = match args[..] {
+                [_, _, cmp, exec] => (Some(cmp), exec),
+                [_, _, exec] => (None, exec),
+                _ => return Err(self.unsupported(v)),
+            };
+            addrs.push(args[0]);
+            data.push(args[1]);
+            cmps.push(cmp);
+            execs.push(exec);
+        }
+        let cmps: Option<Vec<u32>> = cmps.into_iter().collect();
         let zero = self.u32(0)?;
         if self.lds_words == 0 {
-            return Ok(zero);
+            return Ok(vec![zero; n]);
         }
         self.control_barrier(words::SCOPE_SUBGROUP)?;
-        let (inside, pointer, index) = self.lds_word(addr)?;
-        let write = self.and(inside, exec)?;
+        let (mut pointers, mut indices, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+        for (&addr, &exec) in addrs.iter().zip(&execs) {
+            let (inside, pointer, index) = self.lds_word(addr)?;
+            pointers.push(pointer);
+            indices.push(index);
+            writes.push(self.and(inside, exec)?);
+        }
         let lane = self.builtins().lane;
+        let lanes = self.builtins().lanes;
         let false_id = self.constant(Type::BOOL, 0)?;
         let (b, u) = (Type::BOOL, Type::U32);
+        // State: each slot's pending flag, then each slot's result.
+        let mut initial: Vec<(Type, u32)> = writes.iter().map(|&w| (b, w)).collect();
+        initial.extend((0..n).map(|_| (u, zero)));
         // One iteration per dword that pending lanes update.
         let groups = self.while_loop(
-            &[(b, write), (u, zero)],
-            |e, s| e.any(s[0]),
+            &initial,
+            |e, s| e.wave_any(&s[..n]),
             |e, s| {
-                let (pending, result) = (s[0], s[1]);
-                let mask = e.ballot(pending)?;
+                let (pending, results) = s.split_at(n);
+                let mask = e.wave_ballot(pending)?;
                 let leader = e.lowest_lane(mask)?;
-                let word = e.broadcast(index, leader)?;
-                let same = e.icmp(op::I_EQUAL, index, word)?;
-                let mine = e.and(pending, same)?;
-                let group = e.ballot(mine)?;
-                let leads = e.icmp(op::I_EQUAL, lane, leader)?;
+                let word = e.wave_read(&indices, leader)?;
+                let (host_leader, pointer) = if n == 1 {
+                    (leader, pointers[0])
+                } else {
+                    let host_leader = e.iop_imm(op::BITWISE_AND, leader, 31)?;
+                    let addr = e.iop_imm(op::SHIFT_LEFT_LOGICAL, word, 2)?;
+                    let (_, pointer, _) = e.lds_word(addr)?;
+                    (host_leader, pointer)
+                };
+                let mut mine = Vec::with_capacity(n);
+                for (&index, &pending) in indices.iter().zip(pending) {
+                    let same = e.icmp(op::I_EQUAL, index, word)?;
+                    mine.push(e.and(pending, same)?);
+                }
+                let group = e.wave_ballot(&mine)?;
+                let leads = e.icmp(op::I_EQUAL, lane, host_leader)?;
                 let loaded = e.guarded_value(leads, zero, |e| {
                     let scope = e.u32(words::SCOPE_WORKGROUP)?;
                     let relaxed = e.u32(words::SEMANTICS_RELAXED)?;
                     e.emit(op::ATOMIC_LOAD, Type::U32, &[pointer, scope, relaxed])
                 })?;
-                let first = e.broadcast(loaded, leader)?;
+                let first = e.broadcast(loaded, host_leader)?;
                 // Until the leader's compare-exchange sees the folded value.
+                let mut attempt_state = vec![(u, first), (b, false_id)];
+                attempt_state.extend((0..n).map(|_| (u, zero)));
                 let attempts = e.while_loop(
-                    &[(u, first), (b, false_id), (u, zero)],
+                    &attempt_state,
                     |e, s| e.emit(op::LOGICAL_NOT, Type::BOOL, &[s[1]]),
                     |e, s| {
                         let expected = s[0];
                         let lo = e.extract(Type::U32, group, 0)?;
                         let hi = e.extract(Type::U32, group, 1)?;
                         // The group's lanes in order, each folding its data.
+                        let mut fold_state = vec![(u, lo), (u, hi), (u, expected)];
+                        fold_state.extend((0..n).map(|_| (u, zero)));
                         let folded = e.while_loop(
-                            &[(u, lo), (u, hi), (u, expected), (u, zero)],
+                            &fold_state,
                             |e, s| e.any_bits(s[0], s[1]),
                             |e, s| {
-                                let (lo, hi, value, before) = (s[0], s[1], s[2], s[3]);
+                                let (lo, hi, value) = (s[0], s[1], s[2]);
                                 let pair =
                                     e.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[lo, hi])?;
                                 let next = e.lowest_lane(pair)?;
-                                let d = e.broadcast(data, next)?;
-                                let c = cmp.map(|c| e.broadcast(c, next)).transpose()?;
-                                let turn = e.icmp(op::I_EQUAL, lane, next)?;
-                                let before = e.select(Type::U32, turn, value, before)?;
-                                let value = e.atomic_value(op_, value, d, c)?;
+                                let d = e.wave_read(&data, next)?;
+                                let c = match &cmps {
+                                    Some(cmps) => Some(e.wave_read(cmps, next)?),
+                                    None => None,
+                                };
+                                let mut state = Vec::with_capacity(3 + n);
                                 // Clears the lowest bit of (lo, hi).
                                 let in_lo = e.icmp(op::I_NOT_EQUAL, lo, zero)?;
                                 let lo_less = e.iop_imm(op::I_SUB, lo, 1)?;
                                 let lo_less = e.iop(op::BITWISE_AND, lo, lo_less)?;
                                 let hi_less = e.iop_imm(op::I_SUB, hi, 1)?;
                                 let hi_less = e.iop(op::BITWISE_AND, hi, hi_less)?;
-                                let lo = e.select(Type::U32, in_lo, lo_less, lo)?;
-                                let hi = e.select(Type::U32, in_lo, hi, hi_less)?;
-                                Ok(vec![lo, hi, value, before])
+                                state.push(e.select(Type::U32, in_lo, lo_less, lo)?);
+                                state.push(e.select(Type::U32, in_lo, hi, hi_less)?);
+                                state.push(e.atomic_value(op_, value, d, c)?);
+                                for (slot, &before) in s[3..].iter().enumerate() {
+                                    let turn = e.icmp(op::I_EQUAL, lanes[slot], next)?;
+                                    state.push(e.select(Type::U32, turn, value, before)?);
+                                }
+                                Ok(state)
                             },
                         )?;
-                        let (value, before) = (folded[2], folded[3]);
+                        let value = folded[2];
                         let seen = e.guarded_value(leads, zero, |e| {
                             let scope = e.u32(words::SCOPE_WORKGROUP)?;
                             let relaxed = e.u32(words::SEMANTICS_RELAXED)?;
@@ -2686,19 +2932,27 @@ impl<'f> Emitter<'f> {
                                 &[pointer, scope, relaxed, relaxed, value, expected],
                             )
                         })?;
-                        let seen = e.broadcast(seen, leader)?;
+                        let seen = e.broadcast(seen, host_leader)?;
                         let done = e.icmp(op::I_EQUAL, seen, expected)?;
-                        Ok(vec![seen, done, before])
+                        let mut state = vec![seen, done];
+                        state.extend_from_slice(&folded[3..]);
+                        Ok(state)
                     },
                 )?;
-                let result = e.select(Type::U32, mine, attempts[2], result)?;
-                let others = e.emit(op::LOGICAL_NOT, Type::BOOL, &[mine])?;
-                let pending = e.and(pending, others)?;
-                Ok(vec![pending, result])
+                let mut pendings = Vec::with_capacity(n);
+                let mut next_results = Vec::with_capacity(n);
+                for slot in 0..n {
+                    let before = attempts[2 + slot];
+                    next_results.push(e.select(Type::U32, mine[slot], before, results[slot])?);
+                    let others = e.emit(op::LOGICAL_NOT, Type::BOOL, &[mine[slot]])?;
+                    pendings.push(e.and(pending[slot], others)?);
+                }
+                pendings.extend(next_results);
+                Ok(pendings)
             },
         )?;
         self.control_barrier(words::SCOPE_SUBGROUP)?;
-        Ok(groups[1])
+        Ok(groups[n..].to_vec())
     }
 
     /// Performs one whole wave's LDS instruction at a time, in subgroup-id
@@ -2708,10 +2962,14 @@ impl<'f> Emitter<'f> {
     /// ordinary LDS observers from seeing a partially completed instruction.
     /// The finite turn loop has at most MAX_WORKGROUP_INVOCATIONS / 32 turns;
     /// no subgroup spins waiting for another subgroup to make progress.
+    ///
+    /// `body` returns `n` u32 results (one per slot); the turns are guest
+    /// waves, one host subgroup each.
     fn ordered_lds(
         &mut self,
-        mut body: impl FnMut(&mut Self) -> Result<u32, Error>,
-    ) -> Result<u32, Error> {
+        n: usize,
+        mut body: impl FnMut(&mut Self) -> Result<Vec<u32>, Error>,
+    ) -> Result<Vec<u32>, Error> {
         let invocations: u32 = self.interface.local_size.iter().product();
         let waves = invocations.div_ceil(self.interface.wave_size);
         if waves == 1 {
@@ -2721,18 +2979,65 @@ impl<'f> Emitter<'f> {
         let limit = self.u32(waves)?;
         let wave = self.compute_builtins().wave;
         self.control_barrier(words::SCOPE_WORKGROUP)?;
+        let mut initial = vec![(Type::U32, zero)];
+        initial.extend((0..n).map(|_| (Type::U32, zero)));
         let state = self.while_loop(
-            &[(Type::U32, zero), (Type::U32, zero)],
+            &initial,
             |e, s| e.icmp(op::U_LESS_THAN, s[0], limit),
             |e, s| {
                 let mine = e.icmp(op::I_EQUAL, wave, s[0])?;
-                let result = e.guarded_value(mine, s[1], |e| body(e))?;
+                let results = e.guarded_values(mine, &s[1..], |e| body(e))?;
                 e.control_barrier(words::SCOPE_WORKGROUP)?;
-                let next = e.iop_imm(op::I_ADD, s[0], 1)?;
-                Ok(vec![next, result])
+                let mut next = vec![e.iop_imm(op::I_ADD, s[0], 1)?];
+                next.extend(results);
+                Ok(next)
             },
         )?;
-        Ok(state[1])
+        Ok(state[1..].to_vec())
+    }
+
+    /// Whether any lane of the guest wave holds its slot's condition.
+    fn wave_any(&mut self, conditions: &[u32]) -> Result<u32, Error> {
+        let mask = self.wave_ballot(conditions)?;
+        let lo = self.extract(Type::U32, mask, 0)?;
+        let hi = self.extract(Type::U32, mask, 1)?;
+        self.any_bits(lo, hi)
+    }
+
+    /// The guest wave's ballot (a `u32x2`) of each slot's condition: the
+    /// subgroup's under `Native`, and under `Paired` the 32-lane ballot of
+    /// slot 0 in word 0 and of slot 1 in word 1.
+    fn wave_ballot(&mut self, conditions: &[u32]) -> Result<u32, Error> {
+        match conditions {
+            [condition] => self.ballot(*condition),
+            [low, high] => {
+                let low = self.ballot(*low)?;
+                let high = self.ballot(*high)?;
+                let low = self.extract(Type::U32, low, 0)?;
+                let high = self.extract(Type::U32, high, 0)?;
+                self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[low, high])
+            }
+            _ => unreachable!("one or two slots"),
+        }
+    }
+
+    /// The 32-bit value of guest lane `lane` (below the wave size), given
+    /// each slot's value. Under `Paired`, lane `l` is host lane `l & 31`'s
+    /// value in slot `l >> 5`.
+    fn wave_read(&mut self, values: &[u32], lane: u32) -> Result<u32, Error> {
+        match values {
+            [value] => self.broadcast(*value, lane),
+            [low, high] => {
+                let host = self.iop_imm(op::BITWISE_AND, lane, 31)?;
+                let low = self.broadcast(*low, host)?;
+                let high = self.broadcast(*high, host)?;
+                let half = self.iop_imm(op::BITWISE_AND, lane, 32)?;
+                let zero = self.u32(0)?;
+                let upper = self.icmp(op::I_NOT_EQUAL, half, zero)?;
+                self.select(Type::U32, upper, high, low)
+            }
+            _ => unreachable!("one or two slots"),
+        }
     }
 
     /// Emits `while condition(state) { state = body(state) }` as a structured
@@ -2779,14 +3084,6 @@ impl<'f> Emitter<'f> {
         inst(&mut self.body, op::BRANCH, &[header]);
         self.start_block(merge);
         Ok(state)
-    }
-
-    /// Whether any lane of the subgroup holds `condition`.
-    fn any(&mut self, condition: u32) -> Result<u32, Error> {
-        let mask = self.ballot(condition)?;
-        let lo = self.extract(Type::U32, mask, 0)?;
-        let hi = self.extract(Type::U32, mask, 1)?;
-        self.any_bits(lo, hi)
     }
 
     /// Whether the lane mask `(lo, hi)` is not empty.
@@ -3041,21 +3338,38 @@ impl<'f> Emitter<'f> {
         otherwise: u32,
         body: impl FnOnce(&mut Self) -> Result<u32, Error>,
     ) -> Result<u32, Error> {
+        let values = self.guarded_values(condition, &[otherwise], |e| Ok(vec![body(e)?]))?;
+        Ok(values[0])
+    }
+
+    /// Runs `body` where `condition` holds, and returns its u32 values there
+    /// and `otherwise` elsewhere.
+    fn guarded_values(
+        &mut self,
+        condition: u32,
+        otherwise: &[u32],
+        body: impl FnOnce(&mut Self) -> Result<Vec<u32>, Error>,
+    ) -> Result<Vec<u32>, Error> {
         let entry = self.current;
-        let (mut value, mut end) = (0, 0);
+        let (mut values, mut end) = (Vec::new(), 0);
         self.guarded(condition, |e| {
-            value = body(e)?;
+            values = body(e)?;
             end = e.current;
             Ok(())
         })?;
+        debug_assert_eq!(values.len(), otherwise.len());
         let u32_type = self.ty(Type::U32)?;
-        let id = self.fresh();
-        inst(
-            &mut self.body,
-            op::PHI,
-            &[u32_type, id, value, end, otherwise, entry],
-        );
-        Ok(id)
+        let mut ids = Vec::with_capacity(values.len());
+        for (&value, &other) in values.iter().zip(otherwise) {
+            let id = self.fresh();
+            inst(
+                &mut self.body,
+                op::PHI,
+                &[u32_type, id, value, end, other, entry],
+            );
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     /// Atomically sets the workgroup word at `pointer` to
@@ -3275,6 +3589,19 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether `op` writes memory once per active lane. `Paired` emits such a
+/// write in both slots even when its operands are wave-uniform.
+fn per_lane_write(op: Op) -> bool {
+    matches!(
+        op,
+        Op::BufferStore { .. }
+            | Op::GlobalStore { .. }
+            | Op::ScratchStore { .. }
+            | Op::LdsStore { .. }
+            | Op::GdsStore { .. }
+    )
 }
 
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
