@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "nw-host",
+ "nw-kernel",
  "nw-loader",
  "nw-memory",
 ]
