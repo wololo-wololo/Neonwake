@@ -471,6 +471,7 @@ fn expired_guest_wait_wakes_without_another_request_and_host_timeout_cleans_up()
             asm.end();
             asm
         });
+        let started = std::time::Instant::now();
         assert_eq!(
             s.run(
                 s.dispatcher(&services, false),
@@ -482,7 +483,12 @@ fn expired_guest_wait_wakes_without_another_request_and_host_timeout_cleans_up()
             result
         );
         s.done(None);
-        assert_ne!(s.word(0), 0);
+        if wait == u64::MAX {
+            // A host deadline may pass before the guest reaches EventCreate.
+            assert!(started.elapsed() >= wall);
+        } else {
+            assert_ne!(s.word(0), 0);
+        }
     }
 }
 
