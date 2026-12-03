@@ -54,6 +54,8 @@ historical research and regression ideas; it is not linked into the new runtime.
 - [RPS5E review and reuse](docs/RPS5E_REUSE.md): imported shader compiler and PM4 components,
   provenance, limitations and the next reusable subsystems.
 - [Shader compiler integration](docs/SHADER_COMPILER.md): memory boundaries, tests and next gates.
+- [Guest NGG contract](docs/NGG_CONTRACT.md): sourced NGG launch inputs, exports, limits
+  and the decisions for the mesh-shader lowering.
 - [Guest loading research and tests](docs/GUEST_LOADING.md): checked ELF fixtures,
   unified-memory integration and the remaining Windows execution gates.
 - [Module container inspection](docs/MODULE_CONTAINERS.md): bounded non-executing
