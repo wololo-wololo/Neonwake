@@ -55,13 +55,18 @@ pub enum Error {
         command: usize,
         error: nw_memory::Error,
     },
-    /// Admission, execution or publication failed for the batch ending
-    /// before `command` (or at the end of the submission).
+    /// Admission, execution or publication failed for the batch that holds
+    /// the commands from `command` on: every command before `command` was
+    /// published, and none from it on. A GPU-detected refusal
+    /// ([`ScheduleError::GuestStatus`], [`ScheduleError::GuestGroups`])
+    /// cancels the whole batch, so `command` can precede the refused one.
     Schedule {
         command: usize,
         error: ScheduleError,
     },
-    /// The batch ending before `command` was not published in time.
+    /// The batch that holds the commands from `command` on was not published
+    /// in time. It may still publish; the next [`Executor::execute`] waits
+    /// for it before reading memory.
     Timeout { command: usize },
 }
 
@@ -92,6 +97,8 @@ pub struct Executor {
 /// The binding set, operations and side tables of the batch being built.
 #[derive(Default)]
 struct Batch {
+    /// The first command with an operation in this batch.
+    first: Option<usize>,
     bindings: Vec<Binding>,
     /// Bound ranges by start: (end, binding index).
     ranges: BTreeMap<u64, (u64, usize)>,
@@ -228,8 +235,10 @@ impl Executor {
 
     /// Executes `decoded` to completion: every command's effect is published
     /// to canonical memory, in order, or the first command that cannot be
-    /// executed is refused. Work before a refusal stays published; nothing
-    /// after it runs.
+    /// executed is refused. Every command before the error's `command` stays
+    /// published; nothing from it on runs (see [`Error::Schedule`] for
+    /// refusals the GPU detects). Work the scheduler still holds from
+    /// earlier is published first, so memory is read after it.
     ///
     /// For C commands, V register values, B bindings per batch and O
     /// operations: O(V log V + C log V + C log B) host work, plus each
@@ -244,14 +253,19 @@ impl Executor {
             command: 0,
             what: "submission size",
         })?;
+        self.settle(scheduler, 0, None)?;
         let mut report = Report::default();
         let mut batch = Batch::default();
         for command in 0..decoded.commands.len() {
             if batch.is_full() {
                 self.flush(scheduler, &mut batch, command, &mut report)?;
             }
-            if let Err(error) = self.command(scheduler, &mut batch, &ordered, command, &mut report)
-            {
+            let result = self.command(scheduler, &mut batch, &ordered, command, &mut report);
+            // A command adds its operations last, after any flush it causes.
+            if !batch.operations.is_empty() {
+                batch.first.get_or_insert(command);
+            }
+            if let Err(error) = result {
                 // The command processor stops at the refused command; what
                 // it already passed still executes, in order.
                 if !matches!(error, Error::Schedule { .. } | Error::Timeout { .. }) {
@@ -289,6 +303,10 @@ impl Executor {
                 write, interrupt, ..
             } => {
                 if let Some((dst, value)) = *write {
+                    // Publication across backings is not atomic: whoever sees
+                    // the release value must already see every earlier
+                    // output, so those publish first.
+                    self.flush(scheduler, batch, command, report)?;
                     let words = if dst.len() == 4 {
                         vec![value as u32]
                     } else {
@@ -420,7 +438,12 @@ impl Executor {
             .compute_launch(command)
             .map_err(|error| Error::Launch { command, error })?;
         let wave_size = if launch.wave32 { 32 } else { 64 };
-        let threads = launch.threads.iter().product::<u32>();
+        // Each axis is below 2^16, so the product can exceed u32.
+        let threads = launch
+            .threads
+            .iter()
+            .try_fold(1u32, |n, &t| n.checked_mul(t))
+            .ok_or(Error::Wave { command })?;
         let lowering = wave::select(Stage::Compute, wave_size, threads, &self.waves)
             .map_err(|_| Error::Wave { command })?;
         let memory_error = |error| Error::Memory { command, error };
@@ -547,7 +570,7 @@ impl Executor {
             report.interrupts.extend(taken.interrupts);
             return Ok(());
         }
-        let schedule = |error| Error::Schedule { command, error };
+        let command = taken.first.unwrap_or(command);
         let token = scheduler
             .submit_guest(
                 &taken.bindings,
@@ -555,21 +578,39 @@ impl Executor {
                 taken.launches,
                 taken.writes,
             )
-            .map_err(schedule)?;
+            .map_err(|error| Error::Schedule { command, error })?;
+        self.settle(scheduler, command, Some(token))?;
+        report.tokens.push(token);
+        report.interrupts.extend(taken.interrupts);
+        Ok(())
+    }
+}
+
+impl Executor {
+    /// Polls until `token` is published, or with `None` until the scheduler
+    /// holds no batch. Errors name `command` as [`Error::Schedule`] does.
+    fn settle(
+        &self,
+        scheduler: &mut Scheduler,
+        command: usize,
+        token: Option<Token>,
+    ) -> Result<(), Error> {
+        let schedule = |error| Error::Schedule { command, error };
         let deadline = Instant::now() + self.timeout;
         loop {
-            scheduler.poll().map_err(schedule)?;
-            if scheduler.status(token).map_err(schedule)? == Status::CpuVisible {
-                break;
+            let stats = scheduler.poll().map_err(schedule)?;
+            let done = match token {
+                Some(token) => scheduler.status(token).map_err(schedule)? == Status::CpuVisible,
+                None => stats.live_batches == 0,
+            };
+            if done {
+                return Ok(());
             }
             if Instant::now() > deadline {
                 return Err(Error::Timeout { command });
             }
             std::thread::yield_now();
         }
-        report.tokens.push(token);
-        report.interrupts.extend(taken.interrupts);
-        Ok(())
     }
 }
 

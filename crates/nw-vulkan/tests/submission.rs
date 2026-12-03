@@ -8,7 +8,7 @@ use nw_gpu::authoring::*;
 use nw_gpu::decode::{Queue, decode};
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use nw_shader::testing::{asm::*, buffer_descriptor};
-use nw_vulkan::schedule::{Error as ScheduleError, Scheduler};
+use nw_vulkan::schedule::{Binding, Error as ScheduleError, Operation, Scheduler};
 use nw_vulkan::submission::{Error, Executor};
 
 const CODE: u64 = 0x10_0000_0000;
@@ -178,7 +178,9 @@ fn ordered_dispatches_use_their_own_state_hazards_and_indirect_arguments() {
             };
             assert_eq!(report.dispatches, 3);
             assert_eq!(report.transfers, 3, "two writes and the release write");
-            assert_eq!(report.tokens.len(), 1, "one batch: no flush was needed");
+            // Publication across backings is not atomic, so the release
+            // write publishes in a batch after every earlier output.
+            assert_eq!(report.tokens.len(), 2, "the work, then the release");
             assert_eq!(report.interrupts, [decoded.commands.len() - 1]);
             assert_eq!(read(&m, B, WORDS), plus(5));
             assert_eq!(read(&m, C, WORDS), plus(12));
@@ -276,12 +278,19 @@ fn unexecutable_commands_are_refused_after_earlier_work_publishes() {
         ]
         .concat();
         let decoded = decode_submission(&m, &words);
+        // The whole batch is cancelled, so the error names its first
+        // command: the write before the refused dispatch.
+        let first = decoded
+            .commands
+            .iter()
+            .position(|c| matches!(c.op, nw_gpu::decode::Op::WriteData { .. }))
+            .unwrap();
         match executor.execute(&mut scheduler, &decoded) {
             Err(Error::Wave { .. }) => continue,
             Err(Error::Schedule {
+                command,
                 error: ScheduleError::GuestGroups,
-                ..
-            }) => {}
+            }) => assert_eq!(command, first, "device {device}"),
             other => panic!("device {device}: {other:?}"),
         }
         assert_eq!(read(&m, B, WORDS), [0xDEAD_BEEF; WORDS]);
@@ -304,6 +313,26 @@ fn unexecutable_commands_are_refused_after_earlier_work_publishes() {
         ));
         // Commands before the refused one still ran, in order.
         assert_eq!(read(&m, A, WORDS), [9; WORDS]);
+        // A workgroup whose thread count overflows 32 bits is refused, not
+        // wrapped: this one would wrap to 64 threads.
+        let words = [
+            compute_program(
+                CODE,
+                [1613, 41_605, 64],
+                0,
+                rsrc2(9, [true, false, false], 1, 0),
+            ),
+            user_data(&user(A, B, 2)),
+            dispatch([1, 1, 1], false),
+        ]
+        .concat();
+        let decoded = decode_submission(&m, &words);
+        assert_eq!(
+            executor.execute(&mut scheduler, &decoded),
+            Err(Error::Wave {
+                command: decoded.commands.len() - 1
+            })
+        );
         // And the scheduler still runs the full frame afterwards.
         m.write_exact(GuestVa(A), &bytes(&input)).unwrap();
         let decoded = decode_submission(&m, &frame(false, &input));
@@ -312,6 +341,48 @@ fn unexecutable_commands_are_refused_after_earlier_work_publishes() {
             read(&m, A, WORDS),
             input.iter().map(|v| v + 13).collect::<Vec<_>>()
         );
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn work_the_scheduler_still_holds_publishes_before_memory_is_read() {
+    let m = memory();
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        m.write_exact(GuestVa(A), &bytes(&[0; WORDS])).unwrap();
+        // Earlier work, admitted and never polled: A becomes 40s.
+        let range = ByteRange::new(GuestVa(A), WORDS as u64 * 4).unwrap();
+        let fill = Binding {
+            mapping: m.resolve(range).unwrap(),
+            range,
+            write: true,
+        };
+        scheduler
+            .submit(
+                &[fill],
+                &[Operation::Fill {
+                    target: 0,
+                    value: 40,
+                }],
+            )
+            .unwrap();
+        let words = [
+            program_state(),
+            user_data(&user(A, B, 2)),
+            dispatch([GROUPS, 1, 1], false),
+        ]
+        .concat();
+        let decoded = decode_submission(&m, &words);
+        match executor.execute(&mut scheduler, &decoded) {
+            Ok(_) => {}
+            Err(Error::Wave { .. }) => continue,
+            Err(error) => panic!("device {device}: {error:?}"),
+        }
+        assert_eq!(read(&m, A, WORDS), [40; WORDS]);
+        assert_eq!(read(&m, B, WORDS), [42; WORDS], "device {device}");
         scheduler.finish().unwrap();
         assert!(scheduler.validation_messages().is_empty());
     }
