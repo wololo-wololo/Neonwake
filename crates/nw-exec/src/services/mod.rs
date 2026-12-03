@@ -7,6 +7,7 @@ mod preflight;
 mod signature;
 #[cfg(test)]
 mod tests;
+pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
