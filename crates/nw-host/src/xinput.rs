@@ -52,8 +52,7 @@ pub fn read(port: u8) -> io::Result<Option<Gamepad>> {
     if port >= PORTS {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // SAFETY: XINPUT_STATE is plain integers, so all-zero is a valid value.
-    let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    let mut state = XINPUT_STATE::default();
     // SAFETY: `state` is a live, writable, properly aligned XINPUT_STATE
     // for the whole call, and `port` is a valid user index (< 4).
     let result = unsafe { XInputGetState(u32::from(port), &mut state) };

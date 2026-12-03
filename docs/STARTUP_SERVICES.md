@@ -1897,22 +1897,24 @@ or system-dialog operation is provided, so none can report success.
 | `read(handle, now)` | the 32-byte state record; EBADF if not open |
 
 The state record is buttons (u32), sticks `[lx, ly, rx, ry]` (0 to 255, 128
-centred, y down), triggers `[l, r]`, flags (`CONNECTED` 1, `INTERCEPTED`
+centred, y down; neutral when disconnected or intercepted), triggers `[l, r]`, flags (`CONNECTED` 1, `INTERCEPTED`
 2), five zero bytes, the handle's sample number from 1 (u64) and the
 guest monotonic time of the read (u64).
 
 ### Decisions
 
-- **Decision: users come only from an explicit `Profile` of 1 to 4
+- **Decision: users come only from an explicit `Profile` of 0 to 4
   `(user id, port)` pairs built by the bootstrap; an empty profile is
   ENOENT for the initial user, because inventing a user or profile
   record is a fabricated outcome** (enforced by
   `profiles_are_checked_and_never_invented`). User names and other
   profile fields have no operation.
 - **Decision: a device opens whatever its connection, and a disconnected
-  port reads with flags 0 and zero controls rather than failing,
+  port reads with flags 0 rather than failing,
   because the guest must observe disconnect and reconnect through the
-  same handle; a port with no source report never connects** (enforced
+  same handle; a port with no source report never connects. Its
+  controls read neutral (sticks centred), so a guest that ignores the
+  flags sees no held stick** (enforced
   by `no_device_is_always_connected` and
   `reads_follow_the_fixture_connection_and_focus`).
 - **Decision: an unfocused connected device reads `CONNECTED |
@@ -1929,7 +1931,9 @@ guest monotonic time of the read (u64).
   `host_source_failures_end_the_session_not_the_guest_call`).
 - **Decision: XInput through the existing pinned `windows-sys` is the
   host source, because it needs no new crate (one feature flag) and its
-  four user indexes match the four ports; raw values, no dead zone**
+  four user indexes match the four ports; raw values, no dead zone; a
+  port XInput reports empty is asked again only after `REPROBE` (1 s),
+  because reading an empty slot re-enumerates devices**
   (enforced by `nw-host` `xinput` tests and
   `host_buttons_map_by_position_onto_every_defined_bit`).
 - **Decision: fixtures advance by each port's own sample count, never
@@ -1940,6 +1944,8 @@ guest monotonic time of the read (u64).
 ### Costs
 
 Every operation is O(1): at most 4 users, 4 open devices and 14 buttons.
+A host sample is one `XInputGetState` call, skipped for a port seen
+empty less than `REPROBE` ago.
 A fixture sample is O(log F) for F <= 65,536 steps (`FIXTURE_MAX`,
 checked before allocation); building one is O(F) time and memory.
 
