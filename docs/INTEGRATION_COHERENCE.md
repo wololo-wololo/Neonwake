@@ -42,10 +42,12 @@ Every original alias is revalidated under the canonical backing reservation,
 including fully covered write aliases omitted from the normalized output union.
 Packet lowering rejects source/target overlap across the entire canonical transfer
 before submitting any chunk; authored cross-chunk copy/dispatch fixtures expose the
-previous corruption. Combined source/target parts are capped at 64 before pairwise
-comparison: O((S+T) log M + ST) time, O(S+T) metadata, at most 1,024 comparisons.
-The 1/8/32-part growth cases perform 1/64/1,024 comparisons; 33+33 parts reject
-before comparison. High guest addresses use checked canonical-offset arithmetic.
+previous corruption. Combined source/target parts are capped at 64 before the
+check, which sorts the S+T canonical intervals by backing and start and sweeps
+once: O((S+T) log M + (S+T) log(S+T)) time, O(S+T) metadata. The 1/8/32-part
+growth cases take 2/16/64 sweep steps; 33+33 parts reject before the sweep. A
+seeded test compares the sweep with the former pairwise check on 20,000 cases.
+High guest addresses use checked canonical-offset arithmetic.
 
 Vulkan batches retain owner identity and lifecycle state. Only explicitly observed
 completion permits readback/retirement; impossible timeline observations quarantine
