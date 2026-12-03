@@ -854,3 +854,90 @@ fn an_exact_read_passes_a_wake_up_on_to_waiting_readers() {
         access.waiting_readers = 0;
     }
 }
+
+/// Runs `copy` on another thread, so that a deadlock fails instead of hanging.
+fn bounded(m: &Memory, copy: fn(&Memory) -> Result<(), Error>) -> Result<(), Error> {
+    let (done, result) = mpsc::channel();
+    let m = m.clone();
+    std::thread::spawn(move || done.send(copy(&m)).unwrap());
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an exact copy deadlocked")
+}
+
+#[test]
+fn a_backing_aliased_around_another_is_reserved_once() {
+    for backend in [Backend::Model, Backend::Host] {
+        // [0, 8) and [16, 24) alias the first backing, around the second.
+        let m = Memory::with_backend(48, backend);
+        let (a, b) = (m.allocate(32).unwrap(), m.allocate(16).unwrap());
+        let at = |start| ByteRange::new(GuestVa(start), 8).unwrap();
+        let first = m.map(at(0), a, 0, Protection::ReadWrite).unwrap();
+        let second = m.map(at(8), b, 0, Protection::ReadWrite).unwrap();
+        m.map(at(16), a, 16, Protection::ReadWrite).unwrap();
+        let s = m.0.space.lock().unwrap();
+        let (a, b) = (
+            Memory::entry(&s, first).unwrap(),
+            Memory::entry(&s, second).unwrap(),
+        );
+        drop(s);
+        assert_eq!(bounded(&m, |m| m.write_exact(GuestVa(0), &[3; 24])), Ok(()));
+        assert_eq!((version(&a), version(&b)), (1, 1));
+        assert_eq!(
+            bounded(&m, |m| {
+                let mut bytes = [0; 24];
+                m.read_exact(GuestVa(0), &mut bytes)?;
+                assert_eq!(bytes, [3; 24]);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!((version(&a), version(&b)), (1, 1));
+    }
+}
+
+#[test]
+fn copies_reserve_backings_in_identity_order_not_address_order() {
+    for backend in [Backend::Model, Backend::Host] {
+        let m = Memory::with_backend(64, backend);
+        let ids: Vec<_> = (0..4).map(|_| m.allocate(16).unwrap()).collect();
+        // Higher addresses get older, smaller backing identities.
+        for (i, &id) in ids.iter().rev().enumerate() {
+            let r = ByteRange::new(GuestVa(i as u64 * 16), 16).unwrap();
+            m.map(r, id, 0, Protection::ReadWrite).unwrap();
+        }
+        let order = {
+            let s = m.0.space.lock().unwrap();
+            s.views
+                .values()
+                .map(|v| match v {
+                    Slot::Ready(e) => e.backing.id,
+                    Slot::Pending(_) => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(order.windows(2).all(|w| w[0] > w[1]));
+        let (done, finished) = mpsc::channel();
+        for thread in 0..4u8 {
+            let (m, done) = (m.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut bytes = [0; 40];
+                for i in 0..200u64 {
+                    let start = GuestVa((i * 7 + u64::from(thread) * 5) % 24);
+                    let copied = if (i + u64::from(thread)) % 2 == 0 {
+                        m.write_exact(start, &[thread; 40])
+                    } else {
+                        m.read_exact(start, &mut bytes)
+                    };
+                    assert!(matches!(copied, Ok(()) | Err(Error::Busy)), "{copied:?}");
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("concurrent exact copies deadlocked");
+        }
+    }
+}
