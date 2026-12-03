@@ -26,20 +26,81 @@ fn baseline() -> NggRegisters {
     r.set(R::VgtGsOutPrimType, 2);
     r.set(R::PaClVteCntl, CLIP);
     r.set(R::PaSuScModeCntl, 0);
+    r.set(R::SpiShaderPgmLoEs, 0x0012_3456);
+    r.set(R::SpiShaderPgmHiEs, 0x12);
+    r.set(R::VgtPrimitiveidEn, 0);
+    r.set(R::PaScModeCntl0, 0);
+    r.set(R::PaClVsOutCntl, 0);
+    r.set(R::PaClNggCntl, 0);
+    // Two parameter exports, pos0 as 4COMP, a one-component `exp prim`.
+    r.set(R::SpiVsOutConfig, 1 << 1);
+    r.set(R::SpiShaderPosFormat, 4);
+    r.set(R::SpiShaderIdxFormat, 1);
     r
 }
 
 fn expected() -> NggStage {
     NggStage {
-        wave: WaveSize::Wave64,
-        lds_bytes: 16 * 512,
+        module: NggModule {
+            wave: WaveSize::Wave64,
+            fast_launch: false,
+            passthrough: Passthrough::Off,
+            lds_bytes: 16 * 512,
+            user_sgprs: 8,
+            es_vgpr_components: 3,
+            gs_vgpr_components: 1,
+            float: FloatControls {
+                mode: 0xC0,
+                dx10_clamp: true,
+                ieee: false,
+                fp16_overflow: false,
+            },
+            output: OutputPrimitive::TriStrip,
+            provoking: ProvokingVertex::First,
+            provoking_reuse_disabled: false,
+            outputs: VsOutControl {
+                clip_distances: 0,
+                cull_distances: 0,
+                point_size: false,
+                edge_flag: false,
+                render_target_index: false,
+                viewport_index: false,
+                kill_flag: false,
+                misc_vector: false,
+                clip_cull_vectors: [false; 2],
+                misc_side_bus: false,
+                gs_cut_flag: false,
+                line_width: false,
+                vrs_rate: false,
+                bypass_vertex_rate_combiner: false,
+                bypass_primitive_rate_combiner: false,
+            },
+            exports: ExportConfig {
+                param_count_minus_one: 1,
+                half_pack: false,
+                no_param_export: false,
+                primitive_params: 0,
+                positions: [
+                    ExportFormat::FourComponents,
+                    ExportFormat::None,
+                    ExportFormat::None,
+                    ExportFormat::None,
+                    ExportFormat::None,
+                ],
+                index: ExportFormat::OneComponent,
+            },
+            transform: VertexTransform {
+                scale: [true; 3],
+                offset: [true; 3],
+                xy_fmt: false,
+                z_fmt: false,
+                w0_fmt: true,
+            },
+            polygon_mode: PolygonMode::Disabled,
+            line_stipple: false,
+        },
+        program: 0x12 << 40 | 0x0012_3456 << 8,
         vgprs: 32,
-        user_sgprs: 8,
-        es_vgpr_components: 3,
-        gs_vgpr_components: 1,
-        geometry_shader: false,
-        fast_launch: false,
-        passthrough: Passthrough::Off,
         limits: SubgroupLimits {
             vertices: 128,
             primitives: 64,
@@ -52,9 +113,11 @@ fn expected() -> NggStage {
             break_at_instance_end: false,
         },
         input: InputPrimitive::TriList,
-        output: OutputPrimitive::TriStrip,
-        provoking: ProvokingVertex::First,
-        position: PositionSpace::Clip,
+        primitive_id: false,
+        primitive_id_no_reset: false,
+        vertex_reuse_off: false,
+        index_buffer_edge_flags: false,
+        vertex_reuse_depth: 0,
     }
 }
 
@@ -133,6 +196,15 @@ fn reserved_bits_are_rejected_one_at_a_time() {
         (R::VgtGsOutPrimType, 28),
         (R::PaClVteCntl, 6),
         (R::PaClVteCntl, 12),
+        (R::SpiShaderPgmHiEs, 8),
+        (R::VgtPrimitiveidEn, 3),
+        (R::PaClVsOutCntl, 26),
+        (R::PaClVsOutCntl, 31),
+        (R::PaClNggCntl, 10),
+        (R::SpiVsOutConfig, 0),
+        (R::SpiVsOutConfig, 13),
+        (R::SpiShaderPosFormat, 20),
+        (R::SpiShaderIdxFormat, 4),
     ];
     for (register, bit) in undefined {
         let value = baseline().get(register).unwrap() | 1 << bit;
@@ -201,7 +273,7 @@ fn wave_size_and_vgpr_count() {
     };
     let w32 = wave32(0).unwrap();
     assert_eq!(
-        (w32.wave, w32.wave.lanes(), w32.vgprs),
+        (w32.module.wave, w32.module.wave.lanes(), w32.vgprs),
         (WaveSize::Wave32, 32, 8)
     );
     assert_eq!(wave32(31).unwrap().vgprs, 256);
@@ -210,12 +282,13 @@ fn wave_size_and_vgpr_count() {
     // Wave64: granules of 4, so every encoding is at most 256.
     for (field, vgprs) in [(0, 4), (31, 128), (63, 256)] {
         let stage = with(R::SpiShaderPgmRsrc1Gs, field).unwrap();
-        assert_eq!((stage.wave.lanes(), stage.vgprs), (64, vgprs));
+        assert_eq!((stage.module.wave.lanes(), stage.vgprs), (64, vgprs));
     }
     // Only GS_W32_EN selects the NGG wave size, not HS_ or VS_W32_EN.
     assert_eq!(
         with(R::VgtShaderStagesEn, stages | 1 << 21 | 1 << 23)
             .unwrap()
+            .module
             .wave,
         WaveSize::Wave64
     );
@@ -230,10 +303,10 @@ fn user_sgprs_lds_and_vgpr_components() {
             base | (count & 31) << 1 | (count >> 5) << 27,
         )
     };
-    assert_eq!(user(0).unwrap().user_sgprs, 0);
-    assert_eq!(user(31).unwrap().user_sgprs, 31);
+    assert_eq!(user(0).unwrap().module.user_sgprs, 0);
+    assert_eq!(user(31).unwrap().module.user_sgprs, 31);
     // USER_SGPR_MSB is bit 5 of the count.
-    assert_eq!(user(32).unwrap().user_sgprs, 32);
+    assert_eq!(user(32).unwrap().module.user_sgprs, 32);
     assert_eq!(user(33), rejected(R::SpiShaderPgmRsrc2Gs, "USER_SGPR", 33));
     assert_eq!(user(63), rejected(R::SpiShaderPgmRsrc2Gs, "USER_SGPR", 63));
 
@@ -241,6 +314,7 @@ fn user_sgprs_lds_and_vgpr_components() {
         assert_eq!(
             with_field(R::SpiShaderPgmRsrc2Gs, 19, 26, field)
                 .unwrap()
+                .module
                 .lds_bytes,
             bytes
         );
@@ -253,12 +327,16 @@ fn user_sgprs_lds_and_vgpr_components() {
     }
 
     for count in 0..4 {
-        let es = with_field(R::SpiShaderPgmRsrc2Gs, 16, 17, count).unwrap();
+        let es = with_field(R::SpiShaderPgmRsrc2Gs, 16, 17, count)
+            .unwrap()
+            .module;
         assert_eq!(
             (es.es_vgpr_components, es.gs_vgpr_components),
             (count as u8, 1)
         );
-        let gs = with_field(R::SpiShaderPgmRsrc1Gs, 29, 30, count).unwrap();
+        let gs = with_field(R::SpiShaderPgmRsrc1Gs, 29, 30, count)
+            .unwrap()
+            .module;
         assert_eq!(
             (gs.es_vgpr_components, gs.gs_vgpr_components),
             (3, count as u8)
@@ -281,13 +359,19 @@ fn stage_combinations() {
             rejected(R::VgtShaderStagesEn, "ES_EN", es)
         );
     }
-    // An API geometry shader merged in.
-    let gs = stages(ES_REAL | PRIMGEN_EN | GS_EN).unwrap();
-    assert!(gs.geometry_shader && !gs.fast_launch);
+    // An API geometry shader merged in: its registers are not decoded.
+    assert_eq!(
+        stages(ES_REAL | PRIMGEN_EN | GS_EN),
+        rejected(R::VgtShaderStagesEn, "GS_EN", 1)
+    );
 
     // Fast launch: GS on, ES off; modes 2 and 3 are not GFX10.3.
-    let fast = stages(PRIMGEN_EN | GS_EN | FAST_LAUNCH).unwrap();
-    assert!(fast.fast_launch && fast.geometry_shader);
+    assert!(
+        stages(PRIMGEN_EN | GS_EN | FAST_LAUNCH)
+            .unwrap()
+            .module
+            .fast_launch
+    );
     assert_eq!(
         stages(PRIMGEN_EN | GS_EN | ES_REAL | FAST_LAUNCH),
         rejected(R::VgtShaderStagesEn, "ES_EN", 2)
@@ -306,12 +390,13 @@ fn stage_combinations() {
     // Passthrough.
     let base = ES_REAL | PRIMGEN_EN;
     assert_eq!(
-        stages(base | PASSTHRU_EN).unwrap().passthrough,
+        stages(base | PASSTHRU_EN).unwrap().module.passthrough,
         Passthrough::On
     );
     assert_eq!(
         stages(base | PASSTHRU_EN | PASSTHRU_NO_MSG)
             .unwrap()
+            .module
             .passthrough,
         Passthrough::NoMessage
     );
@@ -319,13 +404,11 @@ fn stage_combinations() {
         stages(base | PASSTHRU_NO_MSG),
         rejected(R::VgtShaderStagesEn, "PRIMGEN_PASSTHRU_NO_MSG", 1)
     );
-    // Not with a geometry shader, and not with fast launch.
-    for other in [ES_REAL, FAST_LAUNCH] {
-        assert_eq!(
-            stages(PRIMGEN_EN | GS_EN | other | PASSTHRU_EN),
-            rejected(R::VgtShaderStagesEn, "PRIMGEN_PASSTHRU_EN", 1)
-        );
-    }
+    // Not with fast launch.
+    assert_eq!(
+        stages(PRIMGEN_EN | GS_EN | FAST_LAUNCH | PASSTHRU_EN),
+        rejected(R::VgtShaderStagesEn, "PRIMGEN_PASSTHRU_EN", 1)
+    );
 }
 
 #[test]
@@ -444,7 +527,7 @@ fn primitive_types() {
     for value in 0..64 {
         let result = with(R::VgtGsOutPrimType, value);
         match outputs.get(value as usize) {
-            Some(&output) => assert_eq!(result.unwrap().output, output),
+            Some(&output) => assert_eq!(result.unwrap().module.output, output),
             None => assert_eq!(result, rejected(R::VgtGsOutPrimType, "OUTPRIM_TYPE", value)),
         }
     }
@@ -458,40 +541,222 @@ fn primitive_types() {
 }
 
 #[test]
-fn provoking_vertex_and_position_space() {
+fn provoking_vertex_polygon_mode_and_line_stipple() {
+    let su = |value| with(R::PaSuScModeCntl, value).map(|s| s.module);
+    let rejected_su = |field, value| rejected(R::PaSuScModeCntl, field, value).map(|s| s.module);
+    assert_eq!(su(1 << 19).unwrap().provoking, ProvokingVertex::Last);
+    // Fields this decoder doesn't read leave the result alone.
+    let others = 3 | 1 << 2 | 7 << 11 | 1 << 16 | 0x3F << 20;
+    assert_eq!(su(others), Ok(expected().module));
+    // Polygon types are only read in dual mode.
     assert_eq!(
-        with(R::PaSuScModeCntl, 1 << 19).unwrap().provoking,
-        ProvokingVertex::Last
+        su(7 << 5 | 7 << 8).unwrap().polygon_mode,
+        PolygonMode::Disabled
     );
-    // Every other rasterizer field leaves the provoking vertex alone.
-    assert_eq!(
-        with(R::PaSuScModeCntl, !(1 << 19)).unwrap().provoking,
-        ProvokingVertex::First
-    );
-
-    let window = 1 << 8 | 1 << 9;
-    assert_eq!(
-        with(R::PaClVteCntl, window).unwrap().position,
-        PositionSpace::Window
-    );
-    assert_eq!(
-        with(R::PaClVteCntl, CLIP | 1 << 11).unwrap().position,
-        PositionSpace::Clip
-    );
-    // Any other combination of the nine defined format and viewport bits,
-    // such as a partial viewport transform or a missing W0 format, is
-    // rejected.
-    for value in 0..1 << 9 {
-        let value = value & 0x3F | (value >> 6) << 8;
-        if value == CLIP || value == window {
-            continue;
+    let types = [
+        PolygonType::Points,
+        PolygonType::Lines,
+        PolygonType::Triangles,
+    ];
+    for (f, front) in types.into_iter().enumerate() {
+        for (b, back) in types.into_iter().enumerate() {
+            let value = 1 << 3 | (f as u32) << 5 | (b as u32) << 8;
+            assert_eq!(
+                su(value).unwrap().polygon_mode,
+                PolygonMode::Dual { front, back }
+            );
         }
+    }
+    for ptype in 3..8 {
         assert_eq!(
-            with(R::PaClVteCntl, value),
-            rejected(R::PaClVteCntl, "viewport transform", value),
-            "{value:#x}"
+            su(1 << 3 | ptype << 5),
+            rejected_su("POLYMODE_FRONT_PTYPE", ptype)
+        );
+        assert_eq!(
+            su(1 << 3 | ptype << 8),
+            rejected_su("POLYMODE_BACK_PTYPE", ptype)
         );
     }
+    for mode in [2, 3] {
+        assert_eq!(su(mode << 3), rejected_su("POLY_MODE", mode));
+    }
+
+    let sc = |value| with(R::PaScModeCntl0, value).unwrap().module.line_stipple;
+    assert!(sc(1 << 2));
+    assert!(!sc(!(1 << 2)));
+}
+
+#[test]
+fn vertex_transform_flags_and_position_space() {
+    let window = 1 << 8 | 1 << 9;
+    let transform = |value| with(R::PaClVteCntl, value).unwrap().module.transform;
+    assert_eq!(transform(CLIP).position_space(), Some(PositionSpace::Clip));
+    assert_eq!(
+        transform(window).position_space(),
+        Some(PositionSpace::Window)
+    );
+    // PERFCOUNTER_REF is not kept.
+    assert_eq!(transform(CLIP | 1 << 11), transform(CLIP));
+    // Each of the nine bits sets its own flag, and every other combination
+    // decodes but is no Mesa shape.
+    for value in 0u32..1 << 9 {
+        let value = value & 0x3F | (value >> 6) << 8;
+        let t = transform(value);
+        let b = |bit: u32| value >> bit & 1 != 0;
+        assert_eq!(t.scale, [b(0), b(2), b(4)]);
+        assert_eq!(t.offset, [b(1), b(3), b(5)]);
+        assert_eq!((t.xy_fmt, t.z_fmt, t.w0_fmt), (b(8), b(9), b(10)));
+        if value != CLIP && value != window {
+            assert_eq!(t.position_space(), None, "{value:#x}");
+        }
+    }
+}
+
+#[test]
+fn float_controls_and_program_address() {
+    let float = |rsrc1| with(R::SpiShaderPgmRsrc1Gs, rsrc1).unwrap().module.float;
+    assert_eq!(
+        float(0xAB << 12),
+        FloatControls {
+            mode: 0xAB,
+            dx10_clamp: false,
+            ieee: false,
+            fp16_overflow: false
+        }
+    );
+    let all = float(0xFF << 12 | 1 << 21 | 1 << 23 | 1 << 31);
+    assert_eq!(all.mode, 0xFF);
+    assert!(all.dx10_clamp && all.ieee && all.fp16_overflow);
+    // Neighbouring fields don't leak into the float controls.
+    let neighbours = float(0x3F | 0xF << 6 | 0x7 << 24 | 3 << 29);
+    assert_eq!(
+        neighbours,
+        FloatControls {
+            mode: 0,
+            dx10_clamp: false,
+            ieee: false,
+            fp16_overflow: false
+        }
+    );
+
+    let program = |lo, hi| {
+        let mut r = baseline();
+        r.set(R::SpiShaderPgmLoEs, lo);
+        r.set(R::SpiShaderPgmHiEs, hi);
+        NggStage::decode(&r).map(|s| s.program)
+    };
+    assert_eq!(program(0, 0), Ok(0));
+    assert_eq!(program(u32::MAX, 0xFF), Ok(0xFFFF_FFFF_FF00));
+    assert_eq!(program(1, 0), Ok(0x100));
+    assert_eq!(program(0, 1), Ok(1 << 40));
+}
+
+#[test]
+fn vertex_outputs_and_exports() {
+    let vs = |value| with(R::PaClVsOutCntl, value).unwrap().module.outputs;
+    let all = vs(!(1 << 26 | 1 << 31));
+    assert_eq!((all.clip_distances, all.cull_distances), (0xFF, 0xFF));
+    assert_eq!(vs(0xA5).clip_distances, 0xA5);
+    assert_eq!(vs(0x5A << 8).cull_distances, 0x5A);
+    let flags = |o: VsOutControl| {
+        [
+            o.point_size,
+            o.edge_flag,
+            o.render_target_index,
+            o.viewport_index,
+            o.kill_flag,
+            o.misc_vector,
+            o.clip_cull_vectors[0],
+            o.clip_cull_vectors[1],
+            o.misc_side_bus,
+            o.gs_cut_flag,
+            o.line_width,
+            o.vrs_rate,
+            o.bypass_vertex_rate_combiner,
+            o.bypass_primitive_rate_combiner,
+        ]
+    };
+    let bits = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30];
+    assert_eq!(flags(all), [true; 14]);
+    for (i, bit) in bits.into_iter().enumerate() {
+        let mut want = [false; 14];
+        want[i] = true;
+        assert_eq!(flags(vs(1 << bit)), want, "bit {bit}");
+    }
+
+    let config = |value| with(R::SpiVsOutConfig, value).unwrap().module.exports;
+    let e = config(31 << 1 | 1 << 6 | 1 << 7 | 31 << 8);
+    assert_eq!((e.param_count_minus_one, e.primitive_params), (31, 31));
+    assert!(e.half_pack && e.no_param_export);
+    let e = config(5 << 1 | 3 << 8);
+    assert_eq!((e.param_count_minus_one, e.primitive_params), (5, 3));
+    assert!(!e.half_pack && !e.no_param_export);
+
+    let formats = [
+        ExportFormat::None,
+        ExportFormat::OneComponent,
+        ExportFormat::TwoComponents,
+        ExportFormat::FourCompressed,
+        ExportFormat::FourComponents,
+    ];
+    let names = [
+        "POS0_EXPORT_FORMAT",
+        "POS1_EXPORT_FORMAT",
+        "POS2_EXPORT_FORMAT",
+        "POS3_EXPORT_FORMAT",
+        "POS4_EXPORT_FORMAT",
+    ];
+    for (slot, name) in names.into_iter().enumerate() {
+        let shift = 4 * slot as u32;
+        for (value, format) in formats.into_iter().enumerate() {
+            let module = with(R::SpiShaderPosFormat, (value as u32) << shift)
+                .unwrap()
+                .module;
+            let mut want = [ExportFormat::None; 5];
+            want[slot] = format;
+            assert_eq!(module.exports.positions, want);
+        }
+        for value in 5..16 {
+            assert_eq!(
+                with(R::SpiShaderPosFormat, value << shift),
+                rejected(R::SpiShaderPosFormat, name, value)
+            );
+        }
+    }
+    for (value, format) in formats.into_iter().enumerate() {
+        let module = with(R::SpiShaderIdxFormat, value as u32).unwrap().module;
+        assert_eq!(module.exports.index, format);
+    }
+    for value in 5..16 {
+        assert_eq!(
+            with(R::SpiShaderIdxFormat, value),
+            rejected(R::SpiShaderIdxFormat, "IDX0_EXPORT_FORMAT", value)
+        );
+    }
+}
+
+#[test]
+fn primitive_id_and_vertex_reuse() {
+    for value in 0..8 {
+        let s = with(R::VgtPrimitiveidEn, value).unwrap();
+        assert_eq!(
+            (
+                s.primitive_id,
+                s.primitive_id_no_reset,
+                s.module.provoking_reuse_disabled
+            ),
+            (value & 1 != 0, value & 2 != 0, value & 4 != 0)
+        );
+    }
+    let ngg = |value| with(R::PaClNggCntl, value).unwrap();
+    let s = ngg(1 | 0xAB << 2);
+    assert!(s.vertex_reuse_off && !s.index_buffer_edge_flags);
+    assert_eq!(s.vertex_reuse_depth, 0xAB);
+    let s = ngg(2 | 0xFF << 2);
+    assert!(!s.vertex_reuse_off && s.index_buffer_edge_flags);
+    assert_eq!(s.vertex_reuse_depth, 0xFF);
+    // None of these is part of the module.
+    assert_eq!(ngg(3 | 0xFF << 2).module, expected().module);
 }
 
 #[test]
@@ -519,7 +784,7 @@ fn register_writes_follow_offsets_and_spaces() {
     // An empty write, and one at the end of the offset range.
     r.write(RegSpace::Context, 0x205, &[]);
     r.write(RegSpace::Context, u32::MAX, &[0]);
-    assert_eq!(r.get(R::PaSuScModeCntl), Some(110));
+    assert_eq!(r.get(R::PaSuScModeCntl), Some(113));
 
     // CLEAR_STATE: context registers become missing; SH and uconfig stay.
     let before = r.clone();
