@@ -48,7 +48,7 @@ target-title startup, gameplay, fidelity or performance.
 | [#119](https://github.com/wololo-wololo/Neonwake/pull/119) | `bc7b51532db0b146f9c57ac9630c3ceaa168b70d` | #111: bind translated modules through a descriptor-buffer ring (no per-dispatch descriptor sets) |
 | [#120](https://github.com/wololo-wololo/Neonwake/pull/120) | `a13dc1fd1436377e5c34972aadad63a484b08fba` | #111: measure VK_EXT_external_memory_host import and decide against it |
 | [#121](https://github.com/wololo-wololo/Neonwake/pull/121) | `8b4ea0c0275534f4964090e330ee95f6fcbf1845` | #66: admit bounded canonical memory headroom for later owners |
-| [#122](https://github.com/wololo-wololo/Neonwake/pull/122) | `78dc0d36f476a3ad14c517f9eb9c6d9874986c63` | #111: shadow registers, incremental pipeline keys and allocation-free decoding |
+| [#122](https://github.com/wololo-wololo/Neonwake/pull/122) | `78dc0d36f476a3ad14c517f9eb9c6d9874986c63` | #111: shadow registers, incremental pipeline keys and reusable decode buffers |
 | [#123](https://github.com/wololo-wololo/Neonwake/pull/123) | `e05bff3b64e6e600ea7fbd22935c0e4631a26826` | Contain the Windows diagnostic worker before execution |
 | [#124](https://github.com/wololo-wololo/Neonwake/pull/124) | `3fb3ddb1e3a78a7ddb5b50c6a6a9361ed6aa3c07` | feat(exec): retain bounded first-stop failure evidence (#63) |
 | [#125](https://github.com/wololo-wololo/Neonwake/pull/125) | `d307d51573ac48a364edbffa8e36806300843eff` | #67: Run bounded process exit callbacks through Machine |
