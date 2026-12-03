@@ -268,43 +268,41 @@ native CPU interception and all title gameplay/performance gates remain #4-#6,
 per dispatch and no descriptor pool or set created per dispatch. The #22
 driver above still uses per-dispatch pools; moving it is a follow-up.
 
-**Measurement.** `binding::measure`'s ignored test records 4,096 dispatches
-whose two bindings (a control record and the next of 64 data buffers) change
-every dispatch, with 16 user-data words, and times only the recording. Release
-build, median of 9 runs (fastest in parentheses), nanoseconds per dispatch, on
-Windows x64 with an NVIDIA GeForce RTX 4070 Ti SUPER (driver 621.24, Vulkan
-1.4.357) and an AMD Radeon integrated GPU (1002:164e, Vulkan 1.4.315):
+**Measurement.** The ignored `binding::measure` test records 4,096 dispatches.
+Each dispatch has a distinct control record and a disjoint data range within
+one of 64 buffers. Each model prepares 16 user-data words and its shader reads
+the first word from the chosen transport, then writes the output and status.
+One execution of each model checks every status and output word with zero
+core or synchronization validation messages, including teardown. The timing
+pass measures recording only, with validation disabled. Pools and command
+buffers created by one run are freed before the next.
 
-| Model | NVIDIA | AMD integrated |
-| --- | ---: | ---: |
-| Today: a new pool and set per dispatch | 1,110 (1,027) | 848 (765) |
-| (a) one bindless array, update-after-bind, partially bound, push base | 192 (188) | 52 (46) |
-| (a) + (c) user data in push constants | 242 (194) | 73 (72) |
-| (b) `VK_EXT_descriptor_buffer` | 168 (165) | 55 (54) |
-| (b) + (c) user data in push constants | 172 (167) | 65 (63) |
+Release build of `67c636ac` on Windows x64, NVIDIA GeForce RTX 5090 (driver
+617.42, Vulkan 1.4.351). Median of nine runs with the minimum in parentheses,
+in nanoseconds per dispatch.
 
-Each run frees its own pools and command buffer, so every repetition starts
-from the same object count. Over four repetitions of the whole measurement on
-a shared host, medians moved by up to about 2x on NVIDIA and 1.5x on AMD, but
-the order held: (a) and (b) are 5-16 times cheaper than per-dispatch pools;
-(b) is 10-15% cheaper than (a) on NVIDIA, and within 10% of it, either way, on
-the AMD integrated GPU; (c) never helps. Each model also runs once under
-validation first: no core message for any of them. The recordings race on the
-data buffers by design; synchronization validation reports those hazards (10
-messages) only for the pool path, and none for (a) or (b).
+| Model | ns per dispatch |
+| --- | ---: |
+| New pool and set per dispatch | 669.4 (652.1) |
+| Bindless array, update-after-bind, partially bound, push base | 144.9 (142.9) |
+| Bindless array with pushed user data | 150.5 (148.4) |
+| `VK_EXT_descriptor_buffer` | 128.8 (128.0) |
+| Descriptor buffer with pushed user data | 151.7 (149.5) |
 
-**Decision: (b), descriptor buffers, with user data kept in the control
-record** — because the translated modules' set layout (control binding, then
-plan buffers) binds unchanged, so `nw-shader` emission needs no change, while
-(a) needs every buffer access lowered through an indexed array; and (b) costs
-no more than (a): cheaper on NVIDIA, about equal on the AMD integrated GPU.
-(c) is rejected because pushing user data was never cheaper: the control
-record is written anyway for the status word, and a push is one more command.
+Earlier timings used overlapping writable ranges without a dependency and the
+push variants read control-buffer words. They are excluded. The corrected
+measurement covers one discrete GPU and is sensitive to host load.
+
+**Decision.** Use descriptor buffers with user data in the control record.
+This keeps the translated modules' set layout of a control binding followed
+by plan buffers. The descriptor-buffer path recorded about 5.2 times faster
+than per-dispatch pools and 11% faster than the bindless array in this workload.
+Pushing user data added a command while the control record still held status.
 `run_compute_batch`'s GPU test enforces the unchanged layout by running an
 emitter-lowered module through the ring.
 
-**Decision: no fallback; the profile gate is required** — because a silent
-fallback to per-dispatch pools would hide a 5-16-fold cost. `binding::check`
+**Profile gate.** Devices without the selected binding model receive an
+explicit error. `binding::check`
 needs Vulkan 1.3, `bufferDeviceAddress`, `VK_EXT_descriptor_buffer` with
 `descriptorBuffer`, at least one (resource) descriptor-buffer binding, and
 `maxResourceDescriptorBufferRange` and
@@ -314,7 +312,7 @@ item. Only `check` creates the `Supported` proof that
 `Features::descriptor_buffer` needs, so no device enables the model without
 passing a gate. The proof does not name its device; the caller pairs it with
 the device whose profile it checked, as `run_compute_batch` does. `the_gate_names_the_first_missing_requirement` enforces each
-rejection. Both devices above pass.
+rejection. The measured device passes.
 
 **Decision: fixed-size records retired by timeline value** — because
 completion is in submission order on the single queue, so a FIFO of records
@@ -322,9 +320,10 @@ tagged with the submission's timeline value frees exactly the completed ones,
 in O(1) each, as the scheduler's `poll` retires its prefix. A record holds one
 dispatch's control words, at `minStorageBufferOffsetAlignment`, and its
 descriptor set, at `descriptorBufferOffsetAlignment`. When every record is
-live, the runner waits for the oldest value; it never overwrites a record whose
-submission may still run. `a_record_is_reused_only_after_its_submission_completes`
-and a randomized aliasing test enforce this.
+live, the runner waits for the oldest value. It retires the waited prefix
+before reusing records. The prefix test separately waits on an older value
+after a later submission has finished, and checks that the wait reports only
+the older value.
 
 **Runner.** `binding::run_compute_batch` runs one emitter-lowered compute module
 once per dispatch, each with its own user data, table and buffers. Buffers are
@@ -334,6 +333,7 @@ Each submission binds the descriptor buffer once and sets one offset per
 dispatch, then a shader-write to host-read barrier, and signals the next
 timeline value; its command buffer is a sealed batch retired by that value.
 Bindings of one dispatch may not alias (`Error::GuestInterface`).
+The runner consumes authored snapshots and accepts only compute modules.
 
 Costs: per dispatch O(b + c) host time for b bindings and c control words, all
 bounded by the module's interface: one fixed-size `vkGetDescriptorEXT` per
@@ -341,33 +341,27 @@ binding, one control-word copy, one offsets command and the dispatch. Ring
 reservation and retirement are O(1). Device memory is O(r (b + c)) for r
 records, plus the packed buffers; host memory is O(d (b + c) + w) for d
 dispatches and w buffer words, because every dispatch's inputs, statuses and
-outputs are kept. A submission adds one command buffer.
+outputs are kept. Admission sorts the guest ranges of each dispatch to check
+aliasing, so total batch host time is O(d (b log b + c) + w). A submission
+adds one command buffer.
 
 **Evidence.** `batched_dispatches_rebind_through_the_descriptor_ring` runs 256
 dispatches of the `int_ops` fixture with random inputs through 16 records, 4
-per submission: 64 submissions, every record reused 15 times after waiting for
-its retirement, 768 descriptor writes. Every third dispatch binds its output
+per submission on the RTX 5090: 64 submissions, 60 waits, 240 record reuses and
+768 descriptor writes. Every third dispatch binds its output
 away from its V# base, so its status must be `BINDING_BASE` and its output
 untouched; this checks each status is read from its own record after
 retirement. Every other dispatch's output equals the interpreter's with a zero
-status. Zero validation messages, on both devices. Mutations were each caught: retiring records before their value
-completes, reserving into a full ring, reusing records without waiting (GPU
-outputs differ), creating the device without `descriptorBuffer`, dropping the
-`descriptorBuffer` or `bufferDeviceAddress` gate check, accepting more
-dispatches per submission than records, and harvesting each status from the
-next record. `records` is at most `binding::MAX_RECORDS` (65,536).
+status. Validation reports zero messages. The authored tests also check ring
+wraparound, initialized host mappings, mapped lengths and invalid batch inputs.
+`records` is at most `binding::MAX_RECORDS` (65,536).
 
-**Limits.** Synchronization validation does not see accesses through
-descriptor buffers (measured above; also a deliberate hazard injected into the
-runner went unreported), so hazards there are excluded by construction and the
-tracked barriers, and found by exact output comparison, not by syncval.
-RenderDoc capture of descriptor-buffer work is not covered here. Only compute
-is wired: graphics stages (sets 0 and 1) take one offset per set the same way
-but have no runner yet. Images and samplers are not bound by translated modules
-yet. The runner's error paths (a failed wait or submission mid-batch) are
-not fault-injected; they return the error and leave the device quarantined,
-as `Gpu` does. No threads are involved. Timings are host-dependent and
-asserted nowhere.
+**Limits.** Synchronization validation has blind spots for accesses through
+descriptor buffers. Disjoint ranges, barriers, the waited prefix and exact
+output tests provide independent checks. The corrected benchmark leaves AMD,
+graphics, images, samplers and RenderDoc capture outside its coverage. The
+runner's wait and submit failures follow the existing `Gpu` error and
+quarantine policy. Those failure paths lack dedicated fault injection here.
 
 ## Integration with concurrent work
 

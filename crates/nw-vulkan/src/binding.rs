@@ -4,8 +4,9 @@
 //! Decision: bind through `VK_EXT_descriptor_buffer`, because it keeps the
 //! translated shaders' layout (one storage-buffer set per stage: the control
 //! binding, then the plan buffers) unchanged, so emission needs no change,
-//! and per dispatch it measured cheaper than a bindless array on NVIDIA and
-//! about equal on an AMD integrated GPU; see `docs/GPU_SCHEDULING.md`.
+//! and the validated benchmark measured lower recording cost than the
+//! bindless array and per-dispatch pools on the tested discrete GPU. See
+//! `docs/GPU_SCHEDULING.md`.
 //!
 //! [`check`] gates the model on the device profile and names the first
 //! missing feature or limit. Only it makes the [`Supported`] proof that

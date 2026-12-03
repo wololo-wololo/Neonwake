@@ -186,7 +186,9 @@ The binding-model measurement (#111, see [GPU scheduling](GPU_SCHEDULING.md)) is
 an ignored test that prints its timings; run it in release:
 
 ```powershell
-cargo test -p nw-vulkan --release --locked --lib binding::measure -- --include-ignored --nocapture
+$env:VK_LAYER_PATH = Join-Path $env:VULKAN_SDK "Bin"
+$env:VK_LOADER_LAYERS_DISABLE = "~implicit~"
+cargo test -p nw-vulkan --release --locked --lib binding::measure -- --include-ignored --nocapture --test-threads=1
 ```
 
 Compiled shaders are committed next to their GLSL source, so building does not need
@@ -199,6 +201,12 @@ shader:
 glslc --target-env=vulkan1.3 -O -o sentinel.comp.spv sentinel.comp
 spirv-val --target-env vulkan1.3 sentinel.comp.spv
 ```
+
+The binding benchmark uses both the ordinary `binding.comp` and
+`bindless.comp` binaries and their push-constant variants. Rebuild the latter
+with `glslc --target-env=vulkan1.3 -O -DPUSH_USER=1 -o binding-push.comp.spv binding.comp`
+and the equivalent command for `bindless`, then validate both binaries. The
+benchmark shaders were rebuilt with shaderc v2026.4 from Vulkan SDK 1.4.363.1.
 
 These commands apply once the Rust reset is in the checked-out revision. External
 dependencies and their licences are listed in [dependencies](DEPENDENCIES.md). Commit `Cargo.lock`; add exact dependency
