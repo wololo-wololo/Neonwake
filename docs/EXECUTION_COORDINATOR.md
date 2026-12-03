@@ -509,23 +509,22 @@ unchanged: its imports are still served on the guest thread.
   slot) is not copied. Enforced by the one-way case of `imports` (a service
   overwrites the copied seventh argument; the guest still reads its own
   value; mutation: the stub writes RAX back into the guest slot).
-- **Decision: the stack is checked and claimed before entry**, because an
-  unusable or shared copy target would otherwise fail only at the first
-  import, after guest code ran, or mix two runs' frames. `stack` must be
-  8 mod 16 (`Stack`), writable for 16 bytes (one O(1) `Participant::write`
-  before entry: `Memory(OutOfBounds)` or `Memory(Permission)` even for a
-  function with no import), and not used by another live participant run of
-  the same runtime and coordinator (`Stack`; an O(log R) set of claimed
-  (coordinator id, stack) pairs, R <= 64). Enforced by the stack cases of
-  `imports` (misaligned, unmapped with and without an import, read-only,
-  two concurrent runs on one stack; mutations: no pre-entry write, no
-  claim).
-- **Decision: a stack claim is per address space**, because a coordinator
-  drives one guest address space, and the same stack address in two spaces
-  is two different stacks: the claim is keyed by the coordinator's id.
-  Enforced by the two-space case of `imports` (runs of two coordinators on
-  one stack address, both requests posted before either reply, neither
-  `Stack`; mutation: claim keyed by the stack alone).
+- **Decision: claim canonical frame bytes before entry.** `stack` must be
+  8 mod 16 and its 16-byte frame must be writable in the active port epoch.
+  The port resolves the frozen mapping to its process-unique backing identity
+  and backing offset before any write. The claim rejects both exact aliases
+  and partially overlapping canonical intervals, across runtime instances and
+  coordinators. A frame crossing mappings remains unsupported. Ports without
+  canonical claims reject participant execution explicitly.
+- **Decision: share one canonical interval registry.** Separate memories may
+  reuse guest addresses; distinct aliases of one backing may not reuse live
+  frame bytes. Lookup/insertion/removal cost O(log R), total storage O(R), for
+  R live frames across the process (at most 64 per runtime). A lookup compares
+  at most two neighboring intervals; no temporary allocation. Tests exercise
+  1, 8 and 64 live intervals, both overlap directions and exact adjacency.
+  `canonical_stack` checks two runtimes, canonical aliases, separate memories,
+  permission/range failures, and retry after failed entry. Existing `imports`
+  checks retain the native ABI and request-frame assertions.
 - **Decision: the claim is released before the participant exits**, because
   a driver that observes the exit (the participant leaves the roster) must
   be able to start the next run on that stack at once. The claim lives in

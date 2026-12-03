@@ -7,6 +7,7 @@ pub mod fixture;
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
+mod stack_frame;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
 

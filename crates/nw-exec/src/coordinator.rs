@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Error;
+pub use crate::stack_frame::StackFrameClaim;
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
 use nw_memory::{Error as MemoryError, Protection};
 use std::{
@@ -83,6 +84,12 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Claims the 16 canonical bytes of a native import frame after checking
+    /// writable access in an active epoch. Ports without this capability reject
+    /// native participant runs before writing or entering guest code.
+    fn claim_stack_frame(&self, _epoch: u64, _address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Ends CPU ownership. Returns the sorted version of every backing the
     /// epoch could write. On failure the port keeps ownership (quarantine).
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
@@ -959,6 +966,10 @@ impl<P: MemoryPort> Participant<P> {
         let epoch = state.epoch;
         state.port.write(epoch, address, bytes)
     }
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        let state = self.admitted()?;
+        state.port.claim_stack_frame(state.epoch, address)
+    }
     fn admitted(&self) -> Result<MutexGuard<'_, State<P>>, Error> {
         let state = self.inner.lock();
         state.live()?;
@@ -1008,8 +1019,7 @@ pub(crate) trait Safepoint: Send {
     fn safepoint(&mut self) -> Result<(), Error>;
     fn call(&mut self, request: Request) -> Result<Reply, Error>;
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
-    /// The coordinator's process-unique id: one guest address space.
-    fn coordinator(&self) -> u64;
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error>;
     fn exit(self: Box<Self>);
 }
 impl<P: MemoryPort> Safepoint for Participant<P> {
@@ -1025,8 +1035,8 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         Participant::write(self, address, bytes)
     }
-    fn coordinator(&self) -> u64 {
-        self.inner.id
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Participant::claim_stack_frame(self, address)
     }
     fn exit(self: Box<Self>) {
         Participant::exit(*self)
@@ -1347,6 +1357,15 @@ impl MemoryPort for ModelPort {
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        self.resolve(epoch, address, 16, true)?;
+        let PortState::Active { space, .. } = &self.state else {
+            return Err(Error::OutOfOrder);
+        };
+        let info = &space.entries()[Self::containing(space, address)?];
+        let offset = info.offset as u64 + (address.0 - info.mapping.range().start().0);
+        StackFrameClaim::new(info.backing, offset)
     }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         let result = match &self.state {
