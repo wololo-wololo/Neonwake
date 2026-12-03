@@ -259,8 +259,21 @@ struct Inner<P> {
     stop: AtomicBool,
     state: Mutex<State<P>>,
     changed: Condvar,
+    /// Bumped (under the lock) by every [`Inner::notify`]: waiters spin on
+    /// it briefly before sleeping on `changed`.
+    generation: AtomicU64,
 }
+/// Polls of `generation` a waiter makes before it sleeps on the condition
+/// variable. Bounded, so a wait costs at most a few microseconds of CPU
+/// before parking (see docs/EXECUTION_COORDINATOR.md).
+const SPIN: u32 = 256;
 impl<P> Inner<P> {
+    /// Wakes every waiter. Called with the lock held, so a waiter that
+    /// re-locks and still sees its generation cannot have missed it.
+    fn notify(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.changed.notify_all();
+    }
     /// A panic under the lock (a port bug) poisons it. The next locker ends
     /// the session and wakes every waiter, so no parked participant hangs.
     fn lock(&self) -> MutexGuard<'_, State<P>> {
@@ -268,11 +281,30 @@ impl<P> Inner<P> {
         self.recover(state)
     }
     /// Waits for a change until `deadline`, or without one if it is `None`.
+    /// Like a condition-variable wait it may return early; every caller
+    /// re-checks the state under the returned guard. It first releases the
+    /// lock and spins up to `SPIN` polls of `generation`, then re-locks:
+    /// if the generation moved (a notify ran, under the lock) it returns at
+    /// once, otherwise it sleeps on `changed`. No wakeup is lost: a notify
+    /// after the re-lock needs the lock, which the condition variable wait
+    /// releases atomically.
     fn wait<'a>(
-        &self,
+        &'a self,
         state: MutexGuard<'a, State<P>>,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, State<P>> {
+        let seen = self.generation.load(Ordering::Acquire);
+        drop(state);
+        for _ in 0..SPIN {
+            if self.generation.load(Ordering::Acquire) != seen {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let state = self.lock();
+        if self.generation.load(Ordering::Acquire) != seen {
+            return state;
+        }
         match deadline {
             None => self.recover(self.changed.wait(state)),
             Some(deadline) => {
@@ -298,7 +330,7 @@ impl<P> Inner<P> {
             state.phase = Phase::Failed(error);
         }
         self.stop.store(true, Ordering::Release);
-        self.changed.notify_all();
+        self.notify();
         error
     }
     fn check(&self, state: &State<P>, coordinator: u64, epoch: u64) -> Result<(), Error> {
@@ -378,6 +410,7 @@ impl<P: MemoryPort> Coordinator<P> {
                     cancelled: false,
                 }),
                 changed: Condvar::new(),
+                generation: AtomicU64::new(0),
             }),
         })
     }
@@ -454,7 +487,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Quiescing;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         while state.running > 0 && !state.lost {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(self.inner.fail(&mut state, Error::QuiescenceTimeout));
@@ -710,7 +743,7 @@ impl<P: MemoryPort> Coordinator<P> {
         state.epoch = epoch;
         state.phase = Phase::Cpu;
         self.inner.stop.store(false, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         Ok(())
     }
 
@@ -730,7 +763,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Closed;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         Ok(())
     }
 
@@ -755,7 +788,7 @@ impl<P: MemoryPort> Coordinator<P> {
         let mut state = self.inner.lock();
         state.cancelled = true;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
     }
 }
 
@@ -901,7 +934,7 @@ impl<P: MemoryPort> Participant<P> {
         state.slots[self.slot] = Slot::Parked { request };
         state.running -= 1;
         inner.stop.store(true, Ordering::Release);
-        inner.changed.notify_all();
+        inner.notify();
         loop {
             // A session that failed after readmission reports the failure,
             // not the reply. A blocked participant keeps waiting here.
@@ -957,7 +990,7 @@ impl<P: MemoryPort> Participant<P> {
             state.lost = true;
         }
         state.slots[self.slot] = to;
-        self.inner.changed.notify_all();
+        self.inner.notify();
     }
 }
 impl<P: MemoryPort> Drop for Participant<P> {
