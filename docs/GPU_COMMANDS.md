@@ -379,15 +379,22 @@ for a given instance id (`launch_vgprs(thread, instance)`).
 The draw is an index slice (8, 16 or 32 bits, little-endian, at least
 `count` indices) or an auto draw, plus an instance count. An instance count
 of 0 forms nothing; what the guest hardware does with `NUM_INSTANCES = 0`
-is unverified. The restart value and `NGG_DISABLE_PROVOK_REUSE` are not
-decoded yet, so the caller passes them. The restart value is compared with
-each raw index zero-extended to 32 bits, so for 8- and 16-bit indices the
-caller passes it masked to the index width
-(`VGT_MULTI_PRIM_IB_RESET_INDX & 0xFF` or `& 0xFFFF`). Supported inputs are point, line and triangle lists, line and
-triangle strips, and triangle fans. All other types are rejected by name
-(`SubgroupError::Input`). So are wave32, fast launch, `GS_EN`,
-`PRIM_AMP_FACTOR` ≠ 1, an output type that isn't the input's class, an
-index slice that is too short, and limits that cannot hold one primitive.
+is unverified. The restart value is not decoded yet, so the caller passes
+it. It is compared with each raw index zero-extended to 32 bits, so for 8-
+and 16-bit indices the caller passes it masked to the index width
+(`VGT_MULTI_PRIM_IB_RESET_INDX & 0xFF` or `& 0xFFFF`).
+
+Supported inputs are point, line and triangle lists, line and triangle
+strips, and triangle fans. All other types are rejected by name
+(`SubgroupError::Input`). `Former::new` also rejects, by field name:
+wave32 and fast launch (also policy in `check_mesh`, but the former cannot
+form them), `PRIM_AMP_FACTOR` ≠ 1, `INDEX_BUF_EDGE_FLAG_ENA` (contract
+§2.1 marks the v3 edge-flag encoding as an inference), and
+`DISABLE_RESET_ON_EOI` together with `PRIMITIVEID_EN` (ids would continue
+across instances, but subgroups are formed per instance). `subgroups`
+rejects an output type that isn't the input's class, an index slice that is
+too short, and limits that cannot hold one primitive. `GS_EN` without fast
+launch is rejected by the decoder.
 
 Decisions:
 
@@ -430,11 +437,18 @@ Decisions:
   `GS_VGPR_COMP_CNT` or `ES_VGPR_COMP_CNT`, the user VGPRs v6-v7, v3 (no GS
   instancing; edge flags only matter in polygon mode, which the mesh path
   rejects), v4 (adjacency only) and the `exp prim` edge and null bits.
-  `PRIMITIVEID_EN` is not decoded, so v2 holds the id whenever
-  `GS_VGPR_COMP_CNT` ≥ 2.
-- **Provoking reuse.** With `unique_provoking`, each primitive's provoking
-  vertex gets a new slot that never enters the reuse table
+  v2 holds the primitive id only when `PRIMITIVEID_EN` is set and
+  `GS_VGPR_COMP_CNT` ≥ 2 (contract §2.1, §9.2;
+  `primitive_id_needs_primitiveid_en`).
+- **Provoking reuse.** With `NGG_DISABLE_PROVOK_REUSE`, each primitive's
+  provoking vertex gets a new slot that never enters the reuse table
   (`unique_provoking_gives_each_provoking_vertex_its_own_slot`).
+- **Vertex reuse.** With `VERTEX_REUSE_OFF`, every primitive corner gets its
+  own slot, so V = P × corners
+  (`vertex_reuse_off_gives_every_corner_its_own_slot`). Otherwise slots are
+  shared within a subgroup. `VERTEX_REUSE_DEPTH` is not applied: it tunes
+  the hardware's reuse window, and any slot assignment within the limits is
+  valid (contract §7).
 
 - **Broken invariants fail, not hang.** A reuse-table probe stops after
   512 entries (`unreachable!`: at most 256 are live), and a subgroup that

@@ -1,44 +1,37 @@
 use super::*;
-use crate::ngg::{PositionSpace, SubgroupLimits};
 
 const R16: u32 = 0xFFFF;
 
-/// A wave64 NGG VS stage with the given input type and subgroup limits.
+/// The decoder tests' baseline stage (a wave64 NGG VS), with the given
+/// input type and subgroup limits, every launch VGPR loaded and
+/// `PRIMITIVEID_EN` set.
 fn stage(input: InputPrimitive, vertices: u16, primitives: u16) -> NggStage {
-    let output = match input {
+    let mut s = crate::ngg::tests::expected();
+    s.module.output = match input {
         InputPrimitive::PointList => OutputPrimitive::PointList,
         InputPrimitive::LineList | InputPrimitive::LineStrip => OutputPrimitive::LineStrip,
         _ => OutputPrimitive::TriStrip,
     };
-    NggStage {
-        wave: WaveSize::Wave64,
-        lds_bytes: 0,
-        vgprs: 32,
-        user_sgprs: 8,
-        es_vgpr_components: 3,
-        gs_vgpr_components: 3,
-        geometry_shader: false,
-        fast_launch: false,
-        passthrough: Passthrough::Off,
-        limits: SubgroupLimits {
-            vertices,
-            primitives,
-            instanced_primitives: 256,
-            output_vertices: 256,
-            amplification: 1,
-            threads: 0,
-            group_primitives: 256,
-            group_vertices: 256,
-            break_at_instance_end: false,
-        },
-        input,
-        output,
-        provoking: ProvokingVertex::First,
-        position: PositionSpace::Clip,
-    }
+    s.module.es_vgpr_components = 3;
+    s.module.gs_vgpr_components = 3;
+    s.module.primitive_id = true;
+    s.input = input;
+    s.limits = SubgroupLimits {
+        vertices,
+        primitives,
+        instanced_primitives: 256,
+        output_vertices: 256,
+        amplification: 1,
+        threads: 0,
+        group_primitives: 256,
+        group_vertices: 256,
+        break_at_instance_end: false,
+    };
+    s
 }
 
-/// T_max and the provoking-reuse bit, which the stage does not carry.
+/// T_max and, for brevity, `NGG_DISABLE_PROVOK_REUSE`, which [`run`]
+/// writes into the stage before decoding the former from it.
 #[derive(Clone, Copy)]
 struct FormOptions {
     max_threads: u16,
@@ -55,11 +48,9 @@ fn run<'a>(
     draw: DrawInput<'a>,
     options: FormOptions,
 ) -> Result<Subgroups<'a>, SubgroupError> {
-    let former = Former {
-        unique_provoking: options.unique_provoking,
-        ..Former::new(stage)?
-    };
-    subgroups(&former, draw, options.max_threads)
+    let mut stage = *stage;
+    stage.module.provoking_reuse_disabled |= options.unique_provoking;
+    subgroups(&Former::new(&stage)?, draw, options.max_threads)
 }
 
 fn u16_bytes(indices: &[u32]) -> Vec<u8> {
@@ -97,7 +88,7 @@ fn indexed16(stage: &NggStage, indices: &[u32], restart: Option<u32>) -> Vec<Sub
 }
 
 fn corners(stage: &NggStage) -> usize {
-    match stage.output {
+    match stage.module.output {
         OutputPrimitive::PointList => 1,
         OutputPrimitive::LineStrip => 2,
         _ => 3,
@@ -108,7 +99,7 @@ fn corners(stage: &NggStage) -> usize {
 fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
     let l = &stage.limits;
     let n = corners(stage);
-    let passthrough = stage.passthrough != Passthrough::Off;
+    let passthrough = stage.module.passthrough != Passthrough::Off;
     for g in groups {
         let (v, p) = (g.vertices.len() as u32, g.primitives.len() as u32);
         assert!(p >= 1, "no empty subgroups");
@@ -158,19 +149,30 @@ fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
                 assert_eq!(e & (1 << 9 | 1 << 19 | 1 << 29 | 1 << 31), 0);
                 assert_eq!(lanes[1], 0);
             } else {
-                assert_eq!(
-                    [
-                        slot(lanes[0] & 0xFFFF),
-                        slot(lanes[0] >> 16),
-                        slot(lanes[1])
-                    ],
-                    *prim
-                );
+                assert_eq!([slot(lanes[0] & 0xFFFF), slot(lanes[0] >> 16)], prim[..2]);
+                // v1 is loaded from GS_VGPR_COMP_CNT = 1.
+                let c = if stage.module.gs_vgpr_components >= 1 {
+                    prim[2]
+                } else {
+                    0
+                };
+                assert_eq!(lanes[1], u32::from(c));
             }
-            assert_eq!(lanes[2], g.first_primitive_id + k as u32);
+            let id = stage.module.primitive_id && stage.module.gs_vgpr_components >= 2;
+            assert_eq!(
+                lanes[2],
+                if id {
+                    g.first_primitive_id + k as u32
+                } else {
+                    0
+                }
+            );
             assert_eq!([lanes[3], lanes[4]], [0, 0]);
         }
         assert!(used.iter().all(|&u| u), "every slot is used");
+        if stage.vertex_reuse_off {
+            assert_eq!(v as usize, p as usize * n, "no slot is shared");
+        }
         for t in 0..g.waves() * 64 {
             let lanes = g.launch_vgprs(t, 0);
             if t >= p {
@@ -183,7 +185,7 @@ fn check(stage: &NggStage, options: FormOptions, groups: &[Subgroup]) {
             assert_eq!([lanes[6], lanes[7]], [0, 0]);
             // Only the ES instance id depends on the instance.
             let mut other = g.launch_vgprs(t, 0xDEAD_BEEF);
-            if t < v && stage.es_vgpr_components >= 3 {
+            if t < v && stage.module.es_vgpr_components >= 3 {
                 assert_eq!(other[8], 0xDEAD_BEEF);
                 other[8] = 0;
             }
@@ -284,6 +286,34 @@ fn repeated_index_in_one_primitive_shares_a_slot() {
 }
 
 #[test]
+fn vertex_reuse_off_gives_every_corner_its_own_slot() {
+    let mut s = stage(InputPrimitive::TriList, 256, 256);
+    s.vertex_reuse_off = true;
+    let g = indexed16(&s, &[10, 11, 12, 12, 11, 12], None);
+    assert_eq!(g[0].vertices(), [10, 11, 12, 12, 11, 12]);
+    assert_eq!(g[0].primitives(), [[0, 1, 2], [3, 4, 5]]);
+    // So 6 vertex slots hold exactly 2 triangles.
+    s.limits.vertices = 6;
+    let g = indexed16(&s, &[0, 0, 0, 0, 0, 0, 0, 0, 0], None);
+    let shape: Vec<_> = g.iter().map(|g| g.primitives().len()).collect();
+    assert_eq!(shape, [2, 1]);
+}
+
+#[test]
+fn primitive_id_needs_primitiveid_en() {
+    let mut s = stage(InputPrimitive::TriList, 256, 256);
+    s.module.primitive_id = false;
+    let g = indexed16(&s, &[0, 1, 2, 3, 4, 5], None);
+    assert_eq!(
+        g[0].launch_vgprs(1, 0),
+        [3 | 4 << 16, 5, 0, 0, 0, 1, 0, 0, 0]
+    );
+    s.module.primitive_id = true;
+    let g = indexed16(&s, &[0, 1, 2, 3, 4, 5], None);
+    assert_eq!(g[0].launch_vgprs(1, 0)[2], 1);
+}
+
+#[test]
 fn strips_fans_and_lists_follow_vulkan_order() {
     let s = stage(InputPrimitive::TriStrip, 256, 256);
     let g = indexed16(&s, &[0, 1, 2, 3, 4], None);
@@ -310,7 +340,7 @@ fn strips_fans_and_lists_follow_vulkan_order() {
 #[test]
 fn provoking_last_puts_the_provoking_vertex_last() {
     let mut s = stage(InputPrimitive::TriStrip, 256, 256);
-    s.provoking = ProvokingVertex::Last;
+    s.module.provoking = ProvokingVertex::Last;
     let g = indexed16(&s, &[0, 1, 2, 3], None);
     assert_eq!(flatten(&s, &g), [(0, vec![0, 1, 2]), (1, vec![2, 1, 3])]);
     s.input = InputPrimitive::TriFan;
@@ -322,7 +352,7 @@ fn provoking_last_puts_the_provoking_vertex_last() {
 fn unique_provoking_gives_each_provoking_vertex_its_own_slot() {
     for (provoking, at) in [(ProvokingVertex::First, 0), (ProvokingVertex::Last, 2)] {
         let mut s = stage(InputPrimitive::TriList, 256, 256);
-        s.provoking = provoking;
+        s.module.provoking = provoking;
         let options = FormOptions {
             unique_provoking: true,
             ..OPTIONS
@@ -597,8 +627,8 @@ fn draws_without_primitives_form_nothing() {
 #[test]
 fn es_and_gs_component_counts_zero_the_unloaded_vgprs() {
     let mut s = stage(InputPrimitive::TriList, 256, 256);
-    s.gs_vgpr_components = 0;
-    s.es_vgpr_components = 2;
+    s.module.gs_vgpr_components = 0;
+    s.module.es_vgpr_components = 2;
     let draw = DrawInput {
         source: IndexSource::Auto,
         count: 3,
@@ -606,19 +636,19 @@ fn es_and_gs_component_counts_zero_the_unloaded_vgprs() {
     };
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 0, 0, 0, 0, 0, 0, 0, 0]);
-    s.gs_vgpr_components = 1;
+    s.module.gs_vgpr_components = 1;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 0]);
     // The instance id is loaded from ES_VGPR_COMP_CNT = 3.
-    s.es_vgpr_components = 3;
+    s.module.es_vgpr_components = 3;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(g[0].launch_vgprs(0, 1), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 1]);
-    s.es_vgpr_components = 2;
+    s.module.es_vgpr_components = 2;
     // The primitive id is loaded from GS_VGPR_COMP_CNT = 2.
     let draw = DrawInput { count: 6, ..draw };
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(g[0].launch_vgprs(1, 0)[2], 0);
-    s.gs_vgpr_components = 2;
+    s.module.gs_vgpr_components = 2;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(
         g[0].launch_vgprs(1, 0),
@@ -629,7 +659,7 @@ fn es_and_gs_component_counts_zero_the_unloaded_vgprs() {
 #[test]
 fn passthrough_v0_is_the_export_value() {
     let mut s = stage(InputPrimitive::TriList, 256, 256);
-    s.passthrough = Passthrough::NoMessage;
+    s.module.passthrough = Passthrough::NoMessage;
     let indices: Vec<u32> = (0..9).rev().collect();
     let g = indexed16(&s, &indices, None);
     assert_eq!(g[0].launch_vgprs(2, 0)[..3], [6 | 7 << 10 | 8 << 20, 0, 2]);
@@ -744,11 +774,21 @@ fn unsupported_stages_and_types_are_named() {
     }
     let base = stage(InputPrimitive::TriList, 256, 256);
     type Change = fn(&mut NggStage);
-    let cases: [(Change, &str, u32); 4] = [
-        (|s| s.wave = WaveSize::Wave32, "GS_W32_EN", 1),
-        (|s| s.fast_launch = true, "GS_FAST_LAUNCH", 1),
-        (|s| s.geometry_shader = true, "GS_EN", 1),
+    let cases: [(Change, &str, u32); 5] = [
+        (|s| s.module.wave = WaveSize::Wave32, "GS_W32_EN", 1),
+        (|s| s.module.fast_launch = true, "GS_FAST_LAUNCH", 1),
         (|s| s.limits.amplification = 2, "PRIM_AMP_FACTOR", 2),
+        (
+            |s| s.module.index_buffer_edge_flags = true,
+            "INDEX_BUF_EDGE_FLAG_ENA",
+            1,
+        ),
+        // The stage reads primitive ids, which would not reset per instance.
+        (
+            |s| s.primitive_id_no_reset = true,
+            "DISABLE_RESET_ON_EOI",
+            1,
+        ),
     ];
     for (change, field, value) in cases {
         let mut s = base;
@@ -758,8 +798,13 @@ fn unsupported_stages_and_types_are_named() {
             Some(SubgroupError::Stage { field, value })
         );
     }
+    // Without primitive ids, DISABLE_RESET_ON_EOI changes nothing.
     let mut s = base;
-    s.output = OutputPrimitive::LineStrip;
+    s.primitive_id_no_reset = true;
+    s.module.primitive_id = false;
+    assert!(run(&s, draw, OPTIONS).is_ok());
+    let mut s = base;
+    s.module.output = OutputPrimitive::LineStrip;
     assert_eq!(
         run(&s, draw, OPTIONS).err(),
         Some(SubgroupError::OutputMismatch {
@@ -767,7 +812,7 @@ fn unsupported_stages_and_types_are_named() {
             output: OutputPrimitive::LineStrip
         })
     );
-    s.output = OutputPrimitive::RectList;
+    s.module.output = OutputPrimitive::RectList;
     assert!(run(&s, draw, OPTIONS).is_err());
 }
 
@@ -808,11 +853,15 @@ fn random_draws_match_the_reference() {
         s.limits.output_vertices = 3 + rng.below(254) as u16;
         let last = rng.below(2) == 1;
         if last {
-            s.provoking = ProvokingVertex::Last;
+            s.module.provoking = ProvokingVertex::Last;
         }
         if rng.below(3) == 0 {
-            s.passthrough = Passthrough::On;
+            s.module.passthrough = Passthrough::On;
         }
+        s.module.primitive_id = rng.below(2) == 0;
+        s.module.gs_vgpr_components = rng.below(4) as u8;
+        s.module.es_vgpr_components = rng.below(4) as u8;
+        s.vertex_reuse_off = rng.below(4) == 0;
         let options = FormOptions {
             max_threads: 3 + rng.below(300) as u16,
             unique_provoking: rng.below(3) == 0,
@@ -860,7 +909,7 @@ fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, 
     let l = &s.limits;
     let n = corners(s);
     let at = if last { n - 1 } else { 0 };
-    let own = |j: usize| options.unique_provoking && j == at;
+    let own = |j: usize| s.vertex_reuse_off || (options.unique_provoking && j == at);
     let v_lim = usize::from(
         l.vertices
             .min(l.group_vertices)
@@ -874,7 +923,7 @@ fn check_greedy(s: &NggStage, options: FormOptions, g: &[Subgroup], last: bool, 
     );
     // Guest ids of each subgroup's reusable (non-provoking-unique) slots.
     let reusable = |g: &Subgroup| {
-        let mut owned = vec![false; g.vertices.len()];
+        let mut owned = vec![s.vertex_reuse_off; g.vertices.len()];
         for p in &g.primitives {
             if options.unique_provoking {
                 owned[usize::from(p[at])] = true;

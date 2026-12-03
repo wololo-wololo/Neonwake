@@ -78,39 +78,55 @@ pub struct Former {
     pub passthrough: bool,
     pub gs_vgpr_components: u8,
     pub es_vgpr_components: u8,
+    /// `VGT_PRIMITIVEID_EN.PRIMITIVEID_EN`: v2 holds the primitive id
+    /// (with `GS_VGPR_COMP_CNT` ≥ 2, contract §2.1).
+    pub primitive_id: bool,
     /// `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE`: each primitive's
     /// provoking vertex gets a slot no other primitive uses (contract §7).
-    /// [`NggStage`] does not decode it yet; [`Former::new`] leaves it false.
     pub unique_provoking: bool,
+    /// `PA_CL_NGG_CNTL.VERTEX_REUSE_OFF`: every primitive corner gets its
+    /// own slot.
+    pub vertex_reuse_off: bool,
 }
 
 impl Former {
-    /// The former's values of `stage`, or the stage field the former does
-    /// not model: wave32 (contract §9.2), fast launch (§2.3), a merged API
-    /// geometry shader and `PRIM_AMP_FACTOR` ≠ 1 (an NGG VS, §6). O(1).
+    /// The former's values of `stage`, or the stage field the former
+    /// cannot form subgroups for. O(1). Rejected:
+    /// - wave32 (contract §9.2) and fast launch (§2.3);
+    /// - `PRIM_AMP_FACTOR` ≠ 1 (an NGG VS, §6);
+    /// - `INDEX_BUF_EDGE_FLAG_ENA`: the edge flags' v3 encoding is an
+    ///   inference in the contract (§2.1);
+    /// - `DISABLE_RESET_ON_EOI` with `PRIMITIVEID_EN`: primitive ids would
+    ///   continue across instances, and subgroups are formed per instance.
     pub fn new(stage: &NggStage) -> Result<Self, SubgroupError> {
         let reject = |field, value| Err(SubgroupError::Stage { field, value });
-        if stage.wave != WaveSize::Wave64 {
+        let module = &stage.module;
+        if module.wave != WaveSize::Wave64 {
             return reject("GS_W32_EN", 1);
         }
-        if stage.fast_launch {
+        if module.fast_launch {
             return reject("GS_FAST_LAUNCH", 1);
-        }
-        if stage.geometry_shader {
-            return reject("GS_EN", 1);
         }
         if stage.limits.amplification != 1 {
             return reject("PRIM_AMP_FACTOR", u32::from(stage.limits.amplification));
         }
+        if module.index_buffer_edge_flags {
+            return reject("INDEX_BUF_EDGE_FLAG_ENA", 1);
+        }
+        if module.primitive_id && stage.primitive_id_no_reset {
+            return reject("DISABLE_RESET_ON_EOI", 1);
+        }
         Ok(Self {
             input: stage.input,
-            output: stage.output,
-            provoking: stage.provoking,
+            output: module.output,
+            provoking: module.provoking,
             limits: stage.limits,
-            passthrough: stage.passthrough != Passthrough::Off,
-            gs_vgpr_components: stage.gs_vgpr_components,
-            es_vgpr_components: stage.es_vgpr_components,
-            unique_provoking: false,
+            passthrough: module.passthrough != Passthrough::Off,
+            gs_vgpr_components: module.gs_vgpr_components,
+            es_vgpr_components: module.es_vgpr_components,
+            primitive_id: module.primitive_id,
+            unique_provoking: module.provoking_reuse_disabled,
+            vertex_reuse_off: stage.vertex_reuse_off,
         })
     }
 }
@@ -151,6 +167,8 @@ struct Launch {
     passthrough: bool,
     corners: u8,
     gs_components: u8,
+    /// v2 holds the primitive id when `gs_components` ≥ 2.
+    primitive_id: bool,
     es_components: u8,
 }
 
@@ -224,7 +242,8 @@ impl Subgroup {
     /// Launch VGPRs v0-v8 of subgroup thread `thread` in instance
     /// `instance` (contract §2, §9.2). GS part, thread < P: v0 = vtx0 |
     /// vtx1 << 16 (or the passthrough export), v1 = vtx2 (0 in passthrough),
-    /// v2 = primitive id, v3 = 0 (no GS instancing; edge flags 0), v4 = 0
+    /// v2 = primitive id (with `PRIMITIVEID_EN`), v3 = 0 (no GS instancing;
+    /// edge flags 0), v4 = 0
     /// (adjacency only). ES part, thread < V: v5 = vertex id, v6-v7 = 0,
     /// v8 = `instance`. Registers above `GS_VGPR_COMP_CNT` /
     /// `ES_VGPR_COMP_CNT`, and every register of a thread past the counts,
@@ -235,6 +254,7 @@ impl Subgroup {
         let Launch {
             passthrough,
             gs_components,
+            primitive_id,
             es_components,
             ..
         } = self.launch;
@@ -248,7 +268,7 @@ impl Subgroup {
                     v[1] = u32::from(c);
                 }
             }
-            if gs_components >= 2 {
+            if primitive_id && gs_components >= 2 {
                 v[2] = self.first_primitive_id.wrapping_add(thread);
             }
         }
@@ -405,6 +425,7 @@ pub struct Subgroups<'a> {
     launch: Launch,
     provoking: usize,
     unique_provoking: bool,
+    vertex_reuse_off: bool,
     vertex_limit: usize,
     primitive_limit: usize,
     assembler: Assembler,
@@ -500,10 +521,12 @@ pub fn subgroups<'a>(
             passthrough: stage.passthrough,
             corners,
             gs_components: stage.gs_vgpr_components,
+            primitive_id: stage.primitive_id,
             es_components: stage.es_vgpr_components,
         },
         provoking: if last { usize::from(corners) - 1 } else { 0 },
         unique_provoking: stage.unique_provoking,
+        vertex_reuse_off: stage.vertex_reuse_off,
         vertex_limit: usize::from(vertex_limit),
         primitive_limit: usize::from(primitive_limit),
         assembler: Assembler {
@@ -572,7 +595,8 @@ impl Subgroups<'_> {
     /// were and returns false.
     fn try_add(&mut self, subgroup: &mut Subgroup, primitive: Primitive) -> bool {
         let n = usize::from(self.launch.corners);
-        let own = |j: usize| self.unique_provoking && j == self.provoking;
+        let own =
+            |j: usize| self.vertex_reuse_off || (self.unique_provoking && j == self.provoking);
         // Dry run: new slots this primitive needs.
         let c = primitive.corners;
         let new = (0..n)
