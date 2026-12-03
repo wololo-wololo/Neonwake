@@ -50,8 +50,15 @@ they validate every segment, permission, version increment and access reservatio
 before copying. Holes, inaccessible segments, stale entries and contention leave
 bytes/output unchanged. Destination aliases are written in increasing guest-address
 order; if they overlap in backing storage, later segments win. A transaction bumps
-each affected backing version once. Multi-segment copies allocate temporary segment
-metadata; reusable CpuLease copies do not allocate after backing creation.
+each affected backing version once, under the lock that ends its reservation. If
+one of those locks is poisoned, the write returns Poisoned even though its bytes
+were written and its other backings' versions advanced. A copy within one
+mapping allocates nothing. It takes the address-space lock once, its backing's
+access lock twice (reserve, then release) and its view and storage locks once
+each. It needs no preflight, because its one copy fails before it changes a
+byte. Copies that span mappings allocate four small vectors (segments, backings,
+backing locks and view locks) and preflight every view before the first copy.
+Reusable CpuLease copies do not allocate after backing creation.
 
 One backing owns one Windows unnamed page-file section or Linux close-on-exec
 memfd. Each alias maps only the window that holds its range, at a host-selected
@@ -81,8 +88,9 @@ WouldBlock; it consumes only that owner, leaving views valid.
 
 Lock order is address-space metadata, then backing access locks in BackingId order,
 then view/storage locks. Never acquire address-space metadata while holding a
-backing/view lock. Bulk copies release address-space and backing metadata locks;
-owned leases or temporary copy reservations exclude conflicting access instead.
+backing/view lock. Both exact-copy paths follow this order. Bulk copies release
+address-space and backing metadata locks; owned leases or temporary copy
+reservations exclude conflicting access instead.
 Copies that only read can overlap, even through the same view. Writes, protection
 changes and native access are exclusive.
 Disjoint backings have independent storage locks. No callback, file I/O, kernel

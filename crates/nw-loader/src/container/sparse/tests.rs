@@ -1,31 +1,11 @@
 use super::*;
+use crate::container::test_fixtures::*;
 use nw_memory::{GuestVa, Memory, Protection};
 
 mod budgets;
 mod layout_cases;
 mod linkage;
 
-#[derive(Clone, Copy)]
-struct P {
-    kind: u32,
-    flags: u32,
-    file: u64,
-    va: u64,
-    size: usize,
-    mem: u64,
-    align: u64,
-}
-fn load(file: u64, va: u64, size: usize, mem: u64, flags: u32) -> P {
-    P {
-        kind: 1,
-        flags,
-        file,
-        va,
-        size,
-        mem,
-        align: 1,
-    }
-}
 fn basic() -> Vec<P> {
     vec![
         load(0x4000, 0x8000, 512, 1024, 5),
@@ -41,97 +21,8 @@ fn basic() -> Vec<P> {
         load(0x8000, 0x18000, 13, 4097, 6),
     ]
 }
-fn put16(b: &mut [u8], at: usize, n: u16) {
-    b[at..at + 2].copy_from_slice(&n.to_le_bytes());
-}
-fn put32(b: &mut [u8], at: usize, n: u32) {
-    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
-}
-fn put64(b: &mut [u8], at: usize, n: u64) {
-    b[at..at + 8].copy_from_slice(&n.to_le_bytes());
-}
-fn get64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
 fn elf(b: &[u8]) -> usize {
     32 + usize::from(u16::from_le_bytes([b[24], b[25]])) * 32
-}
-/// Authored coordinate oracle: physical sources are compact, independent of file
-/// endpoints and guest VAs. No private input or reconstructed dense image.
-fn input(programs: &[P], role: Role, entry: u64) -> Vec<u8> {
-    let loads: Vec<_> = programs
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| matches!(p.kind, 1 | 0x6100_0000 | 0x6100_0010 | 0x6fff_ff00))
-        .collect();
-    let records = loads.len() * 2;
-    let base = 32 + records * 32;
-    let header = (base + 64 + programs.len() * 56).next_multiple_of(16) + 112;
-    let prefix = header + records * 80 + 336;
-    let mut b = vec![0; prefix];
-    b[..8].copy_from_slice(&[0x4f, 0x15, 0x3d, 0x1d, 0, 1, 1, 0x12]);
-    put32(&mut b, 8, 0x101);
-    put16(&mut b, 12, header as u16);
-    put16(&mut b, 14, (prefix - header) as u16);
-    put16(&mut b, 24, records as u16);
-    put16(&mut b, 26, 0x22);
-    b[base..base + 9].copy_from_slice(b"\x7fELF\x02\x01\x01\x09\x02");
-    put16(
-        &mut b,
-        base + 16,
-        if role == Role::Main { 0xfe10 } else { 0xfe18 },
-    );
-    put16(&mut b, base + 18, 62);
-    put32(&mut b, base + 20, 1);
-    put64(&mut b, base + 24, entry);
-    put64(&mut b, base + 32, 64);
-    put16(&mut b, base + 52, 64);
-    put16(&mut b, base + 54, 56);
-    put16(&mut b, base + 56, programs.len() as u16);
-    for (i, p) in programs.iter().enumerate() {
-        let at = base + 64 + i * 56;
-        put32(&mut b, at, p.kind);
-        put32(&mut b, at + 4, p.flags);
-        put64(&mut b, at + 8, p.file);
-        put64(&mut b, at + 16, p.va);
-        put64(&mut b, at + 32, p.size as u64);
-        put64(&mut b, at + 40, p.mem);
-        put64(&mut b, at + 48, p.align);
-    }
-    for (j, &(i, p)) in loads.iter().enumerate() {
-        let d = 32 + j * 64;
-        let s = d + 32;
-        let hashes = p.size.div_ceil(16384) * 32;
-        put64(&mut b, d, 0x10004 | ((j * 2 + 1) as u64) << 20);
-        let at = b.len();
-        put64(&mut b, d + 8, at as u64);
-        put64(&mut b, d + 16, hashes as u64);
-        put64(&mut b, d + 24, hashes as u64);
-        b.resize(at + hashes, 0);
-        let at = b.len();
-        put64(&mut b, s, 0x2804 | (i as u64) << 20);
-        put64(&mut b, s + 8, at as u64);
-        put64(&mut b, s + 16, p.size as u64);
-        put64(&mut b, s + 24, p.size as u64);
-        b.resize(at + p.size, 0x31 + i as u8);
-        if p.file == 0 {
-            let n = p.size.min(64 + programs.len() * 56);
-            let header = b[base..base + n].to_vec();
-            b[at..at + n].copy_from_slice(&header);
-        }
-        for descriptor in programs.iter().filter(|d| d.kind == 2) {
-            if descriptor.file >= p.file
-                && descriptor.file + descriptor.size as u64 <= p.file + p.size as u64
-            {
-                let offset = (descriptor.file - p.file) as usize;
-                b[at + offset..at + offset + descriptor.size].fill(0);
-            }
-        }
-        b.resize(b.len().next_multiple_of(16), 0);
-    }
-    let len = b.len();
-    put64(&mut b, 16, len as u64);
-    b
 }
 fn placement(role: Role, bias: u64) -> ModulePlacement {
     ModulePlacement {
@@ -155,21 +46,6 @@ fn plan(b: &[u8], backend: Backend, limits: Limits) -> Result<SparseProcessPlan<
         backend,
         limits,
     )
-}
-fn file_write(b: &mut [u8], p: &[P], file: u64, data: &[u8]) {
-    let (ordinal, owner) = p
-        .iter()
-        .enumerate()
-        .find(|(_, p)| {
-            p.kind == 1 && p.file <= file && file + data.len() as u64 <= p.file + p.size as u64
-        })
-        .unwrap();
-    let records = usize::from(u16::from_le_bytes([b[24], b[25]]));
-    let row = (0..records)
-        .find(|&i| get64(b, 32 + i * 32) == 0x2804 | (ordinal as u64) << 20)
-        .unwrap();
-    let at = get64(b, 32 + row * 32 + 8) as usize + (file - owner.file) as usize;
-    b[at..at + data.len()].copy_from_slice(data);
 }
 
 #[test]

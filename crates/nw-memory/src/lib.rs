@@ -211,16 +211,42 @@ impl Backing {
         self.readable.notify_all();
         self.writable.notify_all();
     }
-    fn release(&self, read: bool) {
-        if let Ok(mut a) = self.access.lock() {
-            if read {
-                a.readers -= 1;
-            } else {
-                a.writer = false;
-            }
-            self.wake_next(&mut a);
-        } else {
+    /// Ends a reservation. `written` also advances the content version under
+    /// the same lock. Its overflow was checked when the writer was reserved, and
+    /// the reservation excludes every other version change.
+    fn release(&self, read: bool, written: bool) -> Result<(), Error> {
+        let Ok(mut a) = self.access.lock() else {
             self.wake_all();
+            return Err(Error::Poisoned);
+        };
+        if written {
+            a.version += 1;
+        }
+        if read {
+            a.readers -= 1;
+        } else {
+            a.writer = false;
+        }
+        self.wake_next(&mut a);
+        Ok(())
+    }
+    /// Checks, without waiting, that an exact copy can reserve this backing.
+    fn check_copy(a: &Access, write: bool) -> Result<(), Error> {
+        if a.blocks_reads() || (write && a.readers != 0) {
+            return Err(Error::Busy);
+        }
+        if write {
+            a.version.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        Ok(())
+    }
+    /// Takes a reservation that `check_copy` allowed.
+    fn reserve_copy(&self, a: &mut Access, write: bool) {
+        if write {
+            a.writer = true;
+        } else {
+            a.readers += 1;
+            self.wake_next(a);
         }
     }
 }
@@ -235,6 +261,16 @@ struct Entry {
     view: RwLock<View>,
     protection: AtomicU8,
     active: AtomicBool,
+}
+impl Entry {
+    /// Rejects an exact copy that this mapping's protection doesn't allow.
+    fn permits_copy(&self, write: bool) -> Result<(), Error> {
+        let protection = self.protection.load(Ordering::Acquire);
+        if protection == 0 || (write && protection != Protection::ReadWrite as u8) {
+            return Err(Error::Permission);
+        }
+        Ok(())
+    }
 }
 enum Slot {
     Pending(Mapping),
@@ -284,20 +320,42 @@ pub struct MemoryStats {
     pub pending_publications: usize,
 }
 
-/// Reserves every backing in an exact copy until it is dropped.
-struct CopyPins {
-    backings: Vec<Arc<Backing>>,
+/// Reserves every backing in an exact copy until it is finished or dropped.
+struct CopyPins<'a> {
+    backings: &'a [Arc<Backing>],
     read: bool,
 }
-impl Drop for CopyPins {
+impl CopyPins<'_> {
+    /// Releases every reservation, one lock per backing. A successful write
+    /// advances each version under that lock. Returns `result`, or Poisoned if
+    /// a written backing's version could not be advanced.
+    fn finish(mut self, result: Result<(), Error>) -> Result<(), Error> {
+        let written = !self.read && result.is_ok();
+        let mut poisoned = false;
+        for b in std::mem::take(&mut self.backings) {
+            poisoned |= b.release(self.read, written).is_err();
+        }
+        if written && poisoned {
+            return Err(Error::Poisoned);
+        }
+        result
+    }
+}
+impl Drop for CopyPins<'_> {
     fn drop(&mut self) {
-        for b in &self.backings {
-            b.release(self.read);
+        for b in self.backings {
+            let _ = b.release(self.read, false);
         }
     }
 }
 
 impl Memory {
+    /// Whether both handles own the same address space. Clones compare equal;
+    /// independently created memories do not, even with identical guest VAs.
+    /// O(1), without taking the address-space lock.
+    pub fn same_address_space(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn new(limit: usize) -> Self {
         Self::with_backend(limit, Backend::Host)
     }
@@ -507,20 +565,58 @@ impl Memory {
     ) -> Result<(), Error> {
         let len = input.map_or(out.len(), <[u8]>::len);
         let range = ByteRange::new(address, len as u64)?;
+        let write = input.is_some();
         let s = lock(&self.0.space)?;
         if s.closing {
             return Err(Error::Shutdown);
         }
-        let mut cursor = range.start;
-        let mut segments = Vec::new();
-        let mut backings = BTreeMap::new();
         // Search once, for the last mapping that starts at or before the range.
-        // The others follow it in order.
-        let (&first, _) = s
+        let (&first, slot) = s
             .views
-            .range(..=cursor)
+            .range(..=range.start)
             .next_back()
             .ok_or(Error::OutOfBounds)?;
+        let e = match slot {
+            Slot::Ready(e) if e.mapping.range.contains(range) => e,
+            // Anything else, including every error, takes the general path.
+            _ => return Self::copy_segments(s, first, range, out, input),
+        };
+        // The range lies in one mapping: the general path's checks and
+        // reservation for one segment, in the same lock order, with no allocation.
+        e.permits_copy(write)?;
+        {
+            let mut a = lock(&e.backing.access)?;
+            Backing::check_copy(&a, write)?;
+            e.backing.reserve_copy(&mut a, write);
+        }
+        let e = e.clone();
+        drop(s);
+        let pins = CopyPins {
+            backings: std::slice::from_ref(&e.backing),
+            read: !write,
+        };
+        let offset = (range.start.0 - e.mapping.range.start.0) as usize;
+        // One copy fails before it changes any byte, so it needs no preflight.
+        let result = shared(&e.view).and_then(|v| match input {
+            Some(data) => v.write(offset, data),
+            None => v.read(offset, out),
+        });
+        pins.finish(result)
+    }
+    /// The general path of `copy_exact`, for ranges that may span mappings.
+    /// `first` is the last mapping that starts at or before the range.
+    fn copy_segments(
+        s: std::sync::MutexGuard<'_, Space>,
+        first: GuestVa,
+        range: ByteRange,
+        out: &mut [u8],
+        input: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let write = input.is_some();
+        let mut cursor = range.start;
+        let mut segments = Vec::new();
+        let mut backings = Vec::new();
+        // The others follow the first mapping in order.
         for (&start, slot) in s.views.range(first..range.end) {
             if start > cursor {
                 break; // A gap.
@@ -533,11 +629,8 @@ impl Memory {
                 break; // This can only be the first one.
             }
             let end = range.end.min(e.mapping.range.end);
-            let protection = e.protection.load(Ordering::Acquire);
-            if protection == 0 || (input.is_some() && protection != Protection::ReadWrite as u8) {
-                return Err(Error::Permission);
-            }
-            backings.insert(e.backing.id, e.backing.clone());
+            e.permits_copy(write)?;
+            backings.push(e.backing.clone());
             segments.push((
                 e.clone(),
                 (cursor.0 - e.mapping.range.start.0) as usize,
@@ -549,61 +642,51 @@ impl Memory {
             return Err(Error::OutOfBounds);
         }
         // Stable identity order, with address-space lock still pinning every entry.
+        // Aliases of one backing reserve it once.
+        backings.sort_unstable_by_key(|b| b.id);
+        backings.dedup_by_key(|b| b.id);
         let mut access = Vec::with_capacity(backings.len());
-        for b in backings.values() {
+        for b in &backings {
             let a = lock(&b.access)?;
-            if a.blocks_reads() || (input.is_some() && a.readers != 0) {
-                return Err(Error::Busy);
-            }
-            if input.is_some() {
-                a.version.checked_add(1).ok_or(Error::Overflow)?;
-            }
+            Backing::check_copy(&a, write)?;
             access.push(a);
         }
-        for (a, b) in access.iter_mut().zip(backings.values()) {
-            if input.is_some() {
-                a.writer = true;
-            } else {
-                a.readers += 1;
-                b.wake_next(a);
-            }
+        for (a, b) in access.iter_mut().zip(&backings) {
+            b.reserve_copy(a, write);
         }
-        let _pins = CopyPins {
-            backings: backings.values().cloned().collect(),
-            read: input.is_none(),
-        };
         drop(access);
         drop(s);
+        let pins = CopyPins {
+            backings: &backings,
+            read: !write,
+        };
         // Reservations exclude mutations without holding metadata locks over copies.
         // Preflight every view, including its storage lock, before the first copy.
         // Concurrent readers lock views in address order, so they can't deadlock.
-        let mut views = Vec::with_capacity(segments.len());
-        for (e, offset, _) in &segments {
-            let v = shared(&e.view)?;
-            if input.is_some() {
-                v.write(*offset, &[])?;
-            } else {
-                v.read(*offset, &mut [])?;
+        let copied = (|| -> Result<(), Error> {
+            let mut views = Vec::with_capacity(segments.len());
+            for (e, offset, _) in &segments {
+                let v = shared(&e.view)?;
+                if write {
+                    v.write(*offset, &[])?;
+                } else {
+                    v.read(*offset, &mut [])?;
+                }
+                views.push(v);
             }
-            views.push(v);
-        }
-        let mut consumed = 0;
-        for ((_, offset, count), view) in segments.iter().zip(&views) {
-            let end = consumed + count;
-            if let Some(data) = input {
-                view.write(*offset, &data[consumed..end])?;
-            } else {
-                view.read(*offset, &mut out[consumed..end])?;
+            let mut consumed = 0;
+            for ((_, offset, count), view) in segments.iter().zip(&views) {
+                let end = consumed + count;
+                if let Some(data) = input {
+                    view.write(*offset, &data[consumed..end])?;
+                } else {
+                    view.read(*offset, &mut out[consumed..end])?;
+                }
+                consumed = end;
             }
-            consumed = end;
-        }
-        drop(views);
-        if input.is_some() {
-            for b in backings.values() {
-                lock(&b.access)?.version += 1;
-            }
-        }
-        Ok(())
+            Ok(())
+        })();
+        pins.finish(copied)
     }
     pub fn unmap(&self, mapping: Mapping) -> Result<(), Error> {
         let mut s = lock(&self.0.space)?;
@@ -982,7 +1065,7 @@ impl CpuLease {
 }
 impl Drop for CpuLease {
     fn drop(&mut self) {
-        self.entry.backing.release(self.read_only);
+        let _ = self.entry.backing.release(self.read_only, false);
     }
 }
 
