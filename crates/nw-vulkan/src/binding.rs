@@ -268,7 +268,8 @@ impl BatchRun {
     }
 }
 
-/// Host-mapped bytes of a buffer that stays mapped until its `Gpu` drops.
+/// A pointer to host-mapped bytes owned by `Gpu`. This wrapper owns no
+/// mapping, and dropping it does not access the allocation.
 struct Mapped {
     pointer: *mut u8,
     len: usize,
@@ -277,9 +278,13 @@ struct Mapped {
 impl Mapped {
     /// # Safety
     ///
-    /// The caller must ensure that `pointer` is non-null and valid for reads and
-    /// writes of `len` bytes in a single allocation while this value lives.
-    /// No other access may overlap initialization or any subsequent host access.
+    /// The caller must ensure that `pointer` is non-null and valid for reads
+    /// and writes of `len` bytes in one allocation during initialization and
+    /// every later access, including the full lifetime of each returned
+    /// slice. No other access may overlap the bytes being initialized or
+    /// the range of any live slice. Finish, retirement or destruction of
+    /// the owner may unmap the allocation after its last access. The caller
+    /// must stop using this wrapper for access before then.
     unsafe fn new(pointer: *mut u8, len: usize) -> Self {
         assert!(len <= isize::MAX as usize);
         // SAFETY: the caller provides the full writable range with no other
@@ -516,9 +521,9 @@ pub fn run_compute_batch(
     if descriptor_address % db.descriptor_buffer_offset_alignment.max(1) != 0 {
         return Err(Error::InvalidMemoryRange);
     }
-    // SAFETY: both are new, unmapped and host-visible; they stay mapped until
-    // `gpu` drops, which frees them. Only `Mapped` accesses the bytes, and
-    // the ring keeps the device off a record while the host uses it.
+    // SAFETY: both are new, unmapped and host-visible. They remain mapped
+    // through the last access before owner finalization. The ring keeps
+    // device accesses disjoint from the host's current record.
     let (mut control_map, mut descriptor_map) = unsafe {
         (
             Mapped::new(gpu.map_persistent(control)?, control.size),

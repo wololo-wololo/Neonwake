@@ -226,8 +226,9 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
     if descriptor_address % db.descriptor_buffer_offset_alignment.max(1) != 0 {
         return Err(Error::InvalidMemoryRange);
     }
-    // SAFETY: both new, unmapped and host-visible; mapped until `gpu` drops,
-    // and each run waits for the device before the host writes again.
+    // SAFETY: both new, unmapped and host-visible; mapped through their last
+    // access before owner finalization. Each run waits for the device before
+    // the host writes again.
     let (control_map, descriptor_map) = unsafe {
         (
             Mapped::new(gpu.map_persistent(control)?, control.size),
