@@ -1106,11 +1106,16 @@ fn a_notification_during_the_wait_spin_is_not_lost() {
             remote.notify();
         }
     });
-    // Each wakeup takes microseconds; the first lost one times out.
+    // Each wakeup takes microseconds. A lost one still returns `Notified`
+    // at the deadline (the flag is read first), so only the time shows
+    // it: the first lost wakeup fails the test at its 5 s deadline.
     for round in 0..rounds {
         barrier.wait();
-        let wake = coordinator.wait_for_request(Duration::from_secs(1));
+        let started = Instant::now();
+        let wake = coordinator.wait_for_request(Duration::from_secs(5));
+        let took = started.elapsed();
         assert_eq!(wake, Ok(Wakeup::Notified), "round {round}");
+        assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
     }
     sender.join().unwrap();
 }

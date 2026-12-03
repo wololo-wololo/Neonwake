@@ -390,8 +390,9 @@ that landed while `wait_for_request` spun with the lock released was
 missed at the re-lock and the driver slept until its timeout. It now bumps
 the generation like every other notify. Proved by
 `a_notification_during_the_wait_spin_is_not_lost` (2,000 notifies sent as
-the driver starts waiting, each wait bounded by 1 s, so the first lost
-wakeup fails the test in about a second). Found by the callback
+the driver starts waiting; a lost wakeup still returns `Notified` at the
+deadline, so the test asserts each wait took under 1 s, and a revert of
+the fix fails at its first lost wakeup, in 5 s). Found by the callback
 probe, whose driver waits with a 30 s timeout.
 
 ## Native safepoint polls
