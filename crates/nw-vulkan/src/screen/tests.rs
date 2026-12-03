@@ -1,0 +1,422 @@
+//! Hardware tests: guest work runs on the scheduler's device, its published
+//! canonical bytes are presented in a real window on a second device, and
+//! every presented swapchain image is read back.
+
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+
+use super::*;
+use crate::display::{
+    Attributes, Display, Error as DisplayError, FlipRequest, FlipSource, FlipStatus, PixelFormat,
+    Tiling,
+};
+use crate::gpu::{FAULT, Fault, LEAKED};
+use crate::schedule::{Binding, Operation, Scheduler, Status, Token};
+
+const BASE: u64 = 0x100_0000;
+const SIZE: (i32, i32) = (320, 240);
+
+struct Rig {
+    memory: Memory,
+    scheduler: Scheduler,
+    display: Display<WindowScreen>,
+    mapping: nw_memory::Mapping,
+    attributes: Attributes,
+}
+
+/// Two adjacent buffers of the window's current size in one backing.
+fn rig(format: PixelFormat) -> Rig {
+    let memory = Memory::new(64 << 20);
+    let mut screen = WindowScreen::new(0, SIZE, true).unwrap();
+    let (width, height) = screen.surface_extent().unwrap();
+    assert!(width > 0 && height > 0, "the window must be visible");
+    let attributes = Attributes {
+        format,
+        tiling: Tiling::Linear,
+        width,
+        height,
+        pitch: width,
+    };
+    let bytes = attributes.bytes().unwrap() as u64;
+    let id = memory.allocate(2 * bytes as usize).unwrap();
+    let mapping = memory
+        .map(
+            ByteRange::new(GuestVa(BASE), 2 * bytes).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let scheduler = Scheduler::new(memory.clone(), 0, 4, 64 << 20).unwrap();
+    let mut display = Display::new(memory.clone(), screen);
+    display
+        .register_buffers(0, &[GuestVa(BASE), GuestVa(BASE + bytes)], attributes)
+        .unwrap();
+    Rig {
+        memory,
+        scheduler,
+        display,
+        mapping,
+        attributes,
+    }
+}
+
+impl Rig {
+    fn bytes(&self) -> u64 {
+        self.attributes.bytes().unwrap() as u64
+    }
+    fn fill(&mut self, index: u64, value: u32) -> Token {
+        let bytes = self.bytes();
+        let binding = Binding {
+            mapping: self.mapping,
+            range: ByteRange::new(GuestVa(BASE + index * bytes), bytes).unwrap(),
+            write: true,
+        };
+        self.scheduler
+            .submit(&[binding], &[Operation::Fill { target: 0, value }])
+            .unwrap()
+    }
+    fn flip(&mut self, index: usize, source: FlipSource, argument: i64) {
+        let request = FlipRequest {
+            index: Some(index),
+            source,
+            argument,
+        };
+        self.display.submit_flip(request, &self.scheduler).unwrap();
+    }
+    fn step(&mut self) -> Result<FlipStatus, DisplayError> {
+        let display = &mut self.display;
+        self.scheduler
+            .poll_observed(&mut |published| display.observe(published))
+            .map_err(DisplayError::Producer)?;
+        let status = self.display.pump(&self.scheduler);
+        std::thread::sleep(Duration::from_millis(1));
+        status
+    }
+    /// Drives both until `done` holds.
+    fn until(&mut self, mut done: impl FnMut(&Self, FlipStatus) -> bool) -> FlipStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = self.step().unwrap();
+            if done(self, status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "timed out: {status:?}");
+        }
+    }
+    fn finish(mut self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.display.finish(&self.scheduler) {
+                Ok(()) => break,
+                Err(DisplayError::Timeout) => {
+                    self.step().unwrap();
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+            assert!(Instant::now() < deadline);
+        }
+        self.scheduler.finish().unwrap();
+        assert!(self.scheduler.validation_messages().is_empty());
+        let messages = self.display.screen().messages();
+        assert!(messages.is_empty(), "{messages:#?}");
+    }
+}
+
+/// The bytes every pixel of a fill with `value` has in a swapchain of `format`.
+fn pixel(value: u32, frame: PixelFormat, swapchain: PixelFormat) -> [u8; 4] {
+    let [a, b, c, d] = value.to_le_bytes();
+    if frame == swapchain {
+        [a, b, c, d]
+    } else {
+        // Red and blue swap places between the two byte orders.
+        [c, b, a, d]
+    }
+}
+
+fn color(frame: u32) -> u32 {
+    // Distinct in every byte and from black; alpha stays opaque.
+    0xff00_0000 | (0x10 + 0x13 * frame) << 16 | (0xe0 - 0x11 * frame) << 8 | (0x40 + 0x07 * frame)
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn changing_buffers_present_exact_published_versions() {
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let frames = 8u32;
+    let mut expected = Vec::new();
+    for frame in 0..frames {
+        let index = (frame % 2) as usize;
+        rig.until(|rig, _| !rig.display.in_use(index));
+        let value = color(frame);
+        let token = rig.fill(index as u64, value);
+        rig.flip(index, FlipSource::After(token), i64::from(frame));
+        // Wait until the frame was captured, then overwrite the buffer: the
+        // queued frame must still show the published version.
+        rig.until(|rig, _| rig.scheduler.status(token) == Ok(Status::CpuVisible));
+        let junk = vec![0x5a; rig.bytes() as usize];
+        let bytes = rig.bytes();
+        rig.memory
+            .write_exact(GuestVa(BASE + index as u64 * bytes), &junk)
+            .unwrap();
+        expected.push(value);
+    }
+    let status = rig.until(|_, status| status.pending == 0);
+    assert_eq!(
+        (status.completed, status.presented, status.argument),
+        (u64::from(frames), u64::from(frames), i64::from(frames - 1))
+    );
+    let events = rig.display.take_events();
+    let arguments: Vec<_> = events.iter().map(|e| e.argument).collect();
+    assert_eq!(arguments, (0..i64::from(frames)).collect::<Vec<_>>());
+    let versions: Vec<_> = events.iter().map(|e| e.version.unwrap().1).collect();
+    assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
+    let captures = rig.display.screen_mut().take_captures();
+    assert_eq!(captures.len(), frames as usize);
+    let (width, height) = (rig.attributes.width, rig.attributes.height);
+    for ((capture, event), value) in captures.iter().zip(&events).zip(&expected) {
+        assert_eq!(capture.id, event.id);
+        assert_eq!(capture.extent, (width, height));
+        let want = pixel(*value, PixelFormat::Bgra8Srgb, capture.format);
+        assert!(
+            capture.pixels.as_chunks::<4>().0.iter().all(|p| *p == want),
+            "flip {:?} did not show {value:#x}",
+            capture.id
+        );
+    }
+    let stats = rig.display.screen().stats();
+    assert_eq!(stats.direct + stats.scaled, u64::from(frames));
+    rig.finish();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn queued_flips_complete_in_order_and_keep_buffers_in_use() {
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let first = rig.fill(0, color(1));
+    rig.flip(0, FlipSource::After(first), 10);
+    // While the fill owns the backing, a flip of current bytes is refused,
+    // not guessed, and changes nothing.
+    let refused = rig.display.submit_flip(
+        FlipRequest {
+            index: Some(1),
+            source: FlipSource::Current,
+            argument: 99,
+        },
+        &rig.scheduler,
+    );
+    assert_eq!(refused, Err(DisplayError::Memory(nw_memory::Error::Busy)));
+    assert_eq!(rig.display.status().submitted, 1);
+    // The scheduler admits one writer of a backing at a time.
+    rig.until(|rig, _| rig.scheduler.status(first) == Ok(Status::CpuVisible));
+    let second = rig.fill(1, color(2));
+    rig.flip(1, FlipSource::After(second), 11);
+    rig.until(|rig, _| rig.scheduler.status(second) == Ok(Status::CpuVisible));
+    // Later flips of the current bytes show the versions already published.
+    rig.flip(0, FlipSource::Current, 12);
+    rig.flip(1, FlipSource::Current, 13);
+    assert!(rig.display.in_use(0) && rig.display.in_use(1));
+    let status = rig.until(|_, status| {
+        assert!(status.completed <= status.submitted);
+        status.pending == 0
+    });
+    let seen = rig.display.take_events();
+    assert_eq!(status.completed, 4);
+    let arguments: Vec<_> = seen.iter().map(|e| e.argument).collect();
+    assert_eq!(arguments, [10, 11, 12, 13]);
+    // Slot 1 is on screen; slot 0 was released by the later flip.
+    assert!(!rig.display.in_use(0) && rig.display.in_use(1));
+    let captures = rig.display.screen_mut().take_captures();
+    let values = [color(1), color(2), color(1), color(2)];
+    for (capture, value) in captures.iter().zip(values) {
+        let want = pixel(value, PixelFormat::Bgra8Srgb, capture.format);
+        assert!(capture.pixels.as_chunks::<4>().0.iter().all(|p| *p == want));
+    }
+    rig.finish();
+}
+
+/// Bytes of the pixel at `(x, y)` of a capture.
+fn at(capture: &Capture, x: u32, y: u32) -> [u8; 4] {
+    let offset = ((y * capture.extent.0 + x) * 4) as usize;
+    capture.pixels[offset..offset + 4].try_into().unwrap()
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn resize_minimize_and_format_changes_never_show_stale_frames() {
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let mut argument = 0;
+    let mut present = |rig: &mut Rig, index: usize, value: u32| {
+        let token = rig.fill(index as u64, value);
+        argument += 1;
+        rig.flip(index, FlipSource::After(token), argument);
+        rig.until(|_, status| status.pending == 0);
+    };
+    present(&mut rig, 0, color(1));
+    rig.display.screen_mut().resize_window((480, 300)).unwrap();
+    present(&mut rig, 1, color(2));
+    let stats = rig.display.screen().stats();
+    assert!(stats.recreated >= 1 && stats.scaled >= 1, "{stats:?}");
+    let captures = rig.display.screen_mut().take_captures();
+    assert_eq!(captures.len(), 2);
+    let scaled = &captures[1];
+    assert_ne!(scaled.extent, captures[0].extent);
+    let (w, h) = scaled.extent;
+    let want = pixel(color(2), PixelFormat::Bgra8Srgb, scaled.format);
+    assert_eq!(at(scaled, w / 2, h / 2), want, "center shows the new frame");
+    // Every pixel is the new frame or the black border: never the old one.
+    let black = [0, 0, 0, 255];
+    let old = pixel(color(1), PixelFormat::Bgra8Srgb, scaled.format);
+    assert!(scaled.pixels.as_chunks::<4>().0.iter().all(|p| *p != old));
+    assert!(
+        scaled
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == want || *p == black),
+        "scaling a solid frame keeps its color"
+    );
+
+    // Minimized: flips complete without presenting anything.
+    rig.display.screen_mut().minimize_window();
+    let before = rig.display.status();
+    let token = rig.fill(0, color(3));
+    rig.flip(0, FlipSource::After(token), 100);
+    let status = rig.until(|_, status| status.pending == 0);
+    assert_eq!(status.hidden, before.hidden + 1);
+    assert_eq!(status.presented, before.presented);
+    assert!(rig.display.screen_mut().take_captures().is_empty());
+
+    // Restored: the next flip shows its own version, not the hidden one.
+    rig.display.screen_mut().restore_window();
+    present(&mut rig, 1, color(4));
+    let captures = rig.display.screen_mut().take_captures();
+    assert_eq!(captures.len(), 1);
+    let (w, h) = captures[0].extent;
+    let want = pixel(color(4), PixelFormat::Bgra8Srgb, captures[0].format);
+    assert_eq!(at(&captures[0], w / 2, h / 2), want);
+
+    // Changing the byte order recreates the swapchain in that format when
+    // the surface supports it; either way the colors stay right.
+    let mut attributes = rig.attributes;
+    attributes.format = PixelFormat::Rgba8Srgb;
+    rig.display.change_attributes(0, attributes).unwrap();
+    present(&mut rig, 0, color(5));
+    let captures = rig.display.screen_mut().take_captures();
+    let (w, h) = captures[0].extent;
+    let want = pixel(color(5), PixelFormat::Rgba8Srgb, captures[0].format);
+    assert_eq!(at(&captures[0], w / 2, h / 2), want);
+    // A blank flip shows black and leaves no buffer on screen.
+    rig.display
+        .submit_flip(
+            FlipRequest {
+                index: None,
+                source: FlipSource::Current,
+                argument: 200,
+            },
+            &rig.scheduler,
+        )
+        .unwrap();
+    let status = rig.until(|_, status| status.pending == 0);
+    assert_eq!((status.current, status.argument), (None, 200));
+    let blank = rig.display.screen_mut().take_captures();
+    assert!(
+        blank[0]
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255])
+    );
+    eprintln!(
+        "screen stats: {:?}; last swapchain order {:?}",
+        rig.display.screen().stats(),
+        captures[0].format
+    );
+    rig.finish();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop; process exit releases quarantined window"]
+fn present_retirement_failure_quarantines_without_completion() {
+    LEAKED.set(false);
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let token = rig.fill(0, color(1));
+    rig.flip(0, FlipSource::After(token), 1);
+    rig.until(|rig, _| rig.display.screen().stats().presented == 1);
+    FAULT.set(Some(Fault::Call(Call::PresentWait, vk::Result::TIMEOUT)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let error = loop {
+        match rig.step() {
+            Err(e) => break e,
+            Ok(status) => assert_eq!(status.completed, 0, "retired despite the fault"),
+        }
+        assert!(Instant::now() < deadline);
+    };
+    assert_eq!(
+        error,
+        DisplayError::Screen(Error::Vulkan(vk::Result::TIMEOUT))
+    );
+    assert_eq!(FAULT.get(), None);
+    assert_eq!(rig.display.status().completed, 0);
+    assert!(rig.display.screen().messages().is_empty());
+    assert_eq!(
+        rig.display.finish(&rig.scheduler),
+        Err(DisplayError::Screen(Error::Vulkan(vk::Result::TIMEOUT)))
+    );
+    rig.scheduler.finish().unwrap();
+    drop(rig);
+    assert!(
+        LEAKED.get(),
+        "unknown presentation completion retains resources"
+    );
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop; process exit releases quarantined window"]
+fn unknown_submission_outcome_quarantines_without_completion() {
+    LEAKED.set(false);
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let token = rig.fill(0, color(1));
+    rig.flip(0, FlipSource::After(token), 1);
+    rig.until(|_, status| status.pending == 0);
+    // The scheduler shares this thread's fault, so inject it only when the
+    // screen's submission is the next one: a flip of the current bytes.
+    FAULT.set(Some(Fault::Call(
+        Call::Submitted,
+        vk::Result::ERROR_DEVICE_LOST,
+    )));
+    rig.flip(0, FlipSource::Current, 2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let error = loop {
+        match rig.step() {
+            Err(e) => break e,
+            Ok(status) => assert_eq!(status.completed, 1),
+        }
+        assert!(Instant::now() < deadline);
+    };
+    assert!(matches!(error, DisplayError::Screen(_)), "{error:?}");
+    assert_eq!(rig.display.status().completed, 1);
+    assert!(rig.display.screen().messages().is_empty());
+    rig.scheduler.finish().unwrap();
+    drop(rig);
+    assert!(LEAKED.get());
+}
+
+#[test]
+fn fit_keeps_the_aspect_ratio_inside_the_extent() {
+    let e = |width, height| vk::Extent2D { width, height };
+    let corners = |r: [vk::Offset3D; 2]| (r[0].x, r[0].y, r[1].x, r[1].y);
+    assert_eq!(corners(fit(e(100, 50), e(200, 100))), (0, 0, 200, 100));
+    assert_eq!(corners(fit(e(100, 50), e(200, 200))), (0, 50, 200, 150));
+    assert_eq!(corners(fit(e(50, 100), e(200, 100))), (75, 0, 125, 100));
+    assert_eq!(corners(fit(e(8192, 1), e(10, 10))), (0, 4, 10, 5));
+    assert_eq!(corners(fit(e(1, 8192), e(10, 10))), (4, 0, 5, 10));
+    for r in [fit(e(3, 7), e(11, 5)), fit(e(640, 360), e(301, 199))] {
+        assert!(r[0].x >= 0 && r[0].y >= 0 && r[1].x > r[0].x && r[1].y > r[0].y);
+        assert_eq!(r[1].z, 1);
+    }
+}

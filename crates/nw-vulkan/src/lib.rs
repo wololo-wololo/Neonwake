@@ -12,6 +12,8 @@ mod present;
 pub mod residency;
 pub mod schedule;
 mod schedule_driver;
+#[cfg(windows)]
+pub mod screen;
 
 use std::ffi::CStr;
 use std::fmt;
@@ -70,6 +72,9 @@ pub enum Error {
     UnsupportedWave,
     /// Guest inputs do not match the module's interface.
     GuestInterface,
+    /// A caller broke a documented precondition that is checked at run time,
+    /// such as an empty submission or a frame of the wrong size. Nothing ran.
+    InvalidRequest,
     Vulkan(vk::Result),
 }
 
