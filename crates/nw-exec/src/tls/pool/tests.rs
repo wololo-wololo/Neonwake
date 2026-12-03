@@ -1094,3 +1094,56 @@ fn static_address_module_growth_never_allocates_or_changes_canonical_bytes() {
         p.exit(block).unwrap();
     }
 }
+
+/// `live` replaced the inline liveness checks of `is_running` and
+/// `static_address`; both old forms are oracles over running, exited, reused,
+/// out-of-range and wrong-token identities.
+#[test]
+fn live_matches_both_replaced_inline_checks() {
+    let memory = Memory::with_backend(1 << 20, Backend::Model);
+    let mut p = pool(&memory, 2).unwrap();
+    let check = |p: &ThreadPool| {
+        let tokens: Vec<u64> = p.slots.iter().map(|s| s.token).collect();
+        for slot in 0..p.slots.len() + 2 {
+            let base = tokens.get(slot).copied().unwrap_or(0);
+            for token in [
+                base,
+                base.wrapping_add(1),
+                base.wrapping_sub(1),
+                0,
+                u64::MAX,
+            ] {
+                let running = p
+                    .slots
+                    .get(slot)
+                    .is_some_and(|s| p.busy & (1 << slot) != 0 && s.token == token);
+                let resolver = p
+                    .slots
+                    .get(slot)
+                    .ok_or(())
+                    .and_then(|s| {
+                        if p.busy & (1 << slot) == 0 || s.token != token {
+                            Err(())
+                        } else {
+                            Ok(s.tp)
+                        }
+                    })
+                    .ok();
+                let live = p.live(slot, token);
+                assert_eq!(live.is_some(), running, "slot {slot} token {token}");
+                assert_eq!(live.map(|s| s.tp), resolver, "slot {slot} token {token}");
+            }
+        }
+    };
+    check(&p);
+    let first = p.start().unwrap();
+    let second = p.start().unwrap();
+    check(&p);
+    p.exit(first).unwrap();
+    check(&p);
+    let reused = p.start().unwrap();
+    check(&p);
+    p.exit(second).unwrap();
+    p.exit(reused).unwrap();
+    check(&p);
+}

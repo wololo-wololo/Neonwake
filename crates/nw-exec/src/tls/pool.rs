@@ -423,10 +423,15 @@ impl ThreadPool {
     }
     /// Whether `block` is a thread this pool started and has not exited. O(1).
     pub(super) fn is_running(&self, block: &ThreadBlock) -> bool {
+        self.live(block.slot, block.token).is_some()
+    }
+    /// The busy slot whose start issued `token`, shared by owner and resolver
+    /// checks. O(1).
+    fn live(&self, slot: usize, token: u64) -> Option<&Slot> {
         // The token compare decides; the busy bit is defence in depth.
         self.slots
-            .get(block.slot)
-            .is_some_and(|slot| self.busy & (1 << block.slot) != 0 && slot.token == block.token)
+            .get(slot)
+            .filter(|s| self.busy & (1 << slot) != 0 && s.token == token)
     }
     /// Capture authority without duplicating the owning ThreadBlock. O(1).
     pub(crate) fn identity(&self, block: &ThreadBlock) -> Result<ThreadIdentity, Error> {
@@ -448,10 +453,9 @@ impl ThreadPool {
         module: u64,
         offset: u64,
     ) -> Result<GuestVa, Error> {
-        let slot = self.slots.get(identity.slot).ok_or(Error::StaleThread)?;
-        if self.busy & (1 << identity.slot) == 0 || slot.token != identity.token {
-            return Err(Error::StaleThread);
-        }
+        let slot = self
+            .live(identity.slot, identity.token)
+            .ok_or(Error::StaleThread)?;
         if identity.generation != self.plan.generation() {
             return Err(Error::StaleModule);
         }
