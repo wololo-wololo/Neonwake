@@ -1328,9 +1328,21 @@ fn a_refused_key_destructor_changes_nothing() {
 #[test]
 fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
     let mut d = Driver::new(Limits::DEFAULT);
-    let first = d.main_with(true, |_| Ok(7));
+    // Main 1 ends only once main 2 is entered and attached. Otherwise it
+    // could end first, main 2 would get its slot while main 1's end
+    // (reported below, on purpose) is still due, and `attach` would refuse
+    // that slot with `Busy`, as documented (a CI failure under load). The
+    // gate is host-only: an import would park main 1 and close admission
+    // to main 2.
+    let (go, started, ended) = (d.gate(), d.gate(), d.gate());
+    let open = go.clone();
+    let first = d.main_with(true, move |_| {
+        while !open.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        Ok(7)
+    });
     let one = first.thread;
-    let (started, ended) = (d.gate(), d.gate());
     let (s, e) = (started.clone(), ended.clone());
     let second = d.main(move |g| {
         g.wait_for(&s)?;
@@ -1342,6 +1354,7 @@ fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
         assert_eq!(g.word(OUT)?, created);
         Ok(0)
     });
+    go.store(true, Ordering::SeqCst);
     d.run_while(|_| !first.worker.is_finished()).unwrap();
     started.store(true, Ordering::SeqCst);
     d.run_while(|d| d.errnos.is_empty()).unwrap();
@@ -1352,6 +1365,29 @@ fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
     d.dispatcher.exited(one, result).unwrap();
     ended.store(true, Ordering::SeqCst);
     d.finish(second).unwrap();
+    d.close_clean();
+}
+
+/// The contract the test above relied on by timing (a CI failure): a slot
+/// whose thread ended but whose end is not reported yet cannot take a new
+/// main thread (`attach` is `Busy`); once the end is reported it can.
+#[test]
+fn attach_waits_for_the_previous_end_on_its_slot_to_be_reported() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let first = d.main(|_| Ok(7));
+    d.run_while(|_| !first.worker.is_finished()).unwrap();
+    assert_eq!(outcome(first.worker.join().unwrap()), Ok(7));
+    // The same slot again, main 1's end still due.
+    let participant = d.coordinator.enter().unwrap();
+    assert_eq!(participant.id().index(), 0);
+    let (id, errno) = (participant.id(), first.errno);
+    let attach = |d: &mut Driver| d.dispatcher.attach(id, errno, false);
+    assert_eq!(attach(&mut d), Err(WaitError::Busy));
+    d.dispatcher.exited(first.thread, Ok(7)).unwrap();
+    let second = attach(&mut d).unwrap();
+    assert_ne!(second.raw(), first.thread);
+    d.dispatcher.exited(second.raw(), Ok(0)).unwrap();
+    participant.exit();
     d.close_clean();
 }
 
