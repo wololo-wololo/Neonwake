@@ -520,7 +520,20 @@ impl Vulkan {
                     let (indirect, groups) = match l.groups {
                         GuestGroups::Direct(g) => (None, g),
                         GuestGroups::Indirect(a) => {
-                            // SAFETY: as for the guard of an indirect draw.
+                            // SAFETY: `guard` requires (1) `cmd` from
+                            // `self.gpu.begin()`, recording outside rendering:
+                            // it came from `begin` for this operation and
+                            // only barriers were recorded since; (2) `buffers`
+                            // holding this plan's local buffers: it is the
+                            // list `record` made for `plan`; (3) earlier writes
+                            // to slice `a`
+                            // synchronized with compute storage reads:
+                            // `accesses` gives this launch an `IndirectRead`
+                            // of `a`, whose scope includes COMPUTE_SHADER /
+                            // SHADER_STORAGE_READ, and `plan.barriers[i]`,
+                            // recorded above, orders every earlier write of
+                            // `a` before it. `validate_operations` made `a` a
+                            // 12-byte slice, the three words mode 2 reads.
                             let checked = unsafe {
                                 self.guard(
                                     plan,
