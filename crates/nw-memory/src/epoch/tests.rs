@@ -266,3 +266,44 @@ fn mapping_cap_rejects_before_reserving_any_backing() {
     assert!(matches!(m.begin_cpu_epoch(&table), Err(Error::Capacity)));
     drop(m.try_lease(first.unwrap()).unwrap());
 }
+
+#[test]
+fn late_seal_conflict_publishes_no_earlier_version_and_closes_session() {
+    for backend in backends() {
+        let m = Memory::with_backend(16, backend);
+        let a = m.allocate(8).unwrap();
+        let b = m.allocate(8).unwrap();
+        m.map(r(0, 8), a, 0, Protection::ReadWrite).unwrap();
+        m.map(r(16, 8), b, 0, Protection::ReadWrite).unwrap();
+        let table = Arc::new(m.snapshot_mappings(2).unwrap());
+        let mut e = m.begin_cpu_epoch(&table).unwrap();
+        e.write(GuestVa(0), &[1; 8]).unwrap();
+        e.write(GuestVa(16), &[2; 8]).unwrap();
+        let first = e.held[0].backing.clone();
+        let last = e.held[1].backing.clone();
+        // Deliberately violate the reserved version to exercise the late gate.
+        last.access.lock().unwrap().version = 1;
+        assert_eq!(e.seal(), Err(Error::Conflict));
+        assert_eq!(first.access.lock().unwrap().version, 0);
+        assert_eq!(m.read_exact(GuestVa(0), &mut [0]), Err(Error::Shutdown));
+    }
+}
+
+#[test]
+fn read_only_first_alias_does_not_weaken_later_writable_alias() {
+    for backend in backends() {
+        let m = Memory::with_backend(16, backend);
+        let b = m.allocate(16).unwrap();
+        let read = m.map(r(0, 8), b, 8, Protection::Read).unwrap();
+        m.map(r(16, 16), b, 0, Protection::ReadWrite).unwrap();
+        let table = Arc::new(m.snapshot_mappings(2).unwrap());
+        let mut e = m.begin_cpu_epoch(&table).unwrap();
+        assert!(matches!(m.try_lease_read(read), Err(Error::Busy)));
+        e.write(GuestVa(24), &[7; 8]).unwrap();
+        let mut out = [0; 8];
+        e.read(GuestVa(0), &mut out).unwrap();
+        assert_eq!(out, [7; 8]);
+        assert_eq!(e.write(GuestVa(0), &[0]), Err(Error::Permission));
+        assert_eq!(e.seal().unwrap(), vec![(b, 1)]);
+    }
+}

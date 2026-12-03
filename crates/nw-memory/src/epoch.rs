@@ -15,6 +15,7 @@ struct Held {
 /// bytes in place; `seal` publishes one version per writable backing. Dropping
 /// without sealing closes the session before releasing ownership. Forgetting
 /// this value retains ownership. This is not a native execution capability.
+#[must_use = "an unsealed CPU epoch closes memory admission when dropped"]
 pub struct CpuEpoch {
     memory: Memory,
     snapshot: Arc<MappingSnapshot>,
