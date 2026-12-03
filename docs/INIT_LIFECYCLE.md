@@ -4,8 +4,8 @@ Implementation contract, 2 December 2026. This is slice 4 of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure planner for
 DT_PREINIT_ARRAY/DT_INIT/DT_INIT_ARRAY/DT_FINI_ARRAY/DT_FINI order and a state
 machine that drives a caller one call at a time. It runs no guest code itself.
-The real caller (#63's admitted CPU profile through the coordinator) and the
-gates that must hold before the first call are later slices; see
+A canonical scalar caller is now provided by `GuestThread::run_initialized` as
+described below. Linked-image and target-profile readiness remain separate; see
 [the TLS plan](TLS_LIFECYCLE.md) for slices 1 and 2.
 
 ## Input: `nw_exec::init::Lifecycle::new`
@@ -247,3 +247,45 @@ a walk rooted at position 0 instead of main.
   (`phases_follow_rtld_order_and_arrays_come_from_memory`).
 - The step API is the primitive, and admission is a predicate separate from the
   caller.
+
+## Canonical scalar initialization and entry
+
+`GuestThread::run_initialized` consumes one pooled thread and a fresh Lifecycle.
+It rejects externally advanced lifecycle progress: this owner must execute every
+initializer itself. It checks the Machine/participant Memory identity and all initializer code ranges
+before any constructor; a permissive planner admission closure cannot bypass
+that runtime range check. Instructions remain checked on demand, so a valid entry
+range is not proof of complete instruction coverage. Logical import addresses are
+not constructor entries. The original process entry is checked before calls too.
+
+Each constructor runs on the same participant and TP. Its call frame sits below
+the original entry's red zone, leaving the original argc/argv/envp/auxv storage
+unchanged. Six explicit scalar constructor arguments are supplied by the caller;
+no console constructor signature is guessed. In particular FreeBSD rtld's
+`call_init_pointer` passes argc/argv/environ, while another profile may differ.
+Main CRT ownership must be established separately to prevent double initialization.
+The bridge does not replace dependency planning or establish relocation readiness.
+
+The existing begin/finish state machine records actual completed calls. Balanced
+root returns use ReturnToOwner behavior, without thread-exit notifications.
+Explicit service Exit (even value zero), failed instructions, cancellation or
+budget exhaustion fail the in-flight call and prevent process entry. The existing
+completed prefix remains observable. Every instruction/transition shares one total
+budget across constructors and entry; each constructor setup consumes another unit.
+Only the process entry's ordinary completion uses the thread-exit callback protocol.
+The whole owner is consumed on every path, so failed callback depth cannot be reused.
+
+Planning/prechecks are O(C(log R + log I)) for C calls, R retained code ranges
+and I import entries; execution
+adds O(C) bounded frame writes and the budgeted instruction work. Callback storage
+is bounded at eight frames. The existing Machine loop allocates that bounded
+continuation Vec once per call (O(C) allocations, O(8) peak frame storage); calls
+are not allocation-free. No pool lock is held during execution or service waits.
+Tests execute authored instructions on checked and exact-native canonical providers,
+including shared TLS, persistent argument mutation, constructor imports, deferred
+exit notification, explicit early exit and cumulative-budget failure.
+
+Finalizers, main CRT policy, relocated TLS readiness, process parameters and broader
+CPU/ABI coverage remain separate. This bridge does not assert target first instruction
+or first screen. Primary semantic references and the pre-implementation decisions
+are in [STARTUP_INTEGRATION_PLAN.md](STARTUP_INTEGRATION_PLAN.md).

@@ -447,6 +447,11 @@ impl Lifecycle {
     pub fn state(&self) -> State {
         self.state
     }
+    /// The canonical startup owner must execute every initializer itself;
+    /// externally advanced progress is not proof of calls on that thread.
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.state == State::Initializing && self.cursor == 0
+    }
     /// Modules whose every initializer returned, in initialization order.
     /// Observable at any time: during initialization it grows as calls return.
     /// O(log M).
