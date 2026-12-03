@@ -103,6 +103,19 @@ fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
     );
 }
 
+#[test]
+fn participant_imports_are_coordinator_requests_repeat_100_times() {
+    let output = run("imports", "100");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(
+        "imports passed rounds=100 exact=2 loop=20x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=2"
+    ));
+}
+
 /// Prints the poll benchmark (see docs/EXECUTION_COORDINATOR.md). Timing
 /// only, so it never fails on a slow machine: run with `--ignored
 /// --nocapture`, preferably in release.

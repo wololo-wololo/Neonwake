@@ -6,6 +6,9 @@ use nw_memory::{Backend, GuestVa};
 
 pub const TEXT: u64 = 0x10000;
 pub const GOT: u64 = 0x200000;
+/// A second import slot bound to the same service, so a plan can call
+/// through two distinct slots (two `ImportId`s).
+pub const GOT2: u64 = GOT + 8;
 pub const DATA: u64 = 0x300000;
 fn p16(b: &mut [u8], p: usize, v: u16) {
     b[p..p + 2].copy_from_slice(&v.to_le_bytes());
@@ -69,7 +72,7 @@ pub fn load(functions: &[Vec<u8>]) -> Result<(LoadedProgram, Vec<Function>), Err
         (10, 9),
         (11, 24),
         (7, GOT + 0x300),
-        (8, 24),
+        (8, 48),
         (9, 24),
         (0, 0),
     ]
@@ -86,6 +89,8 @@ pub fn load(functions: &[Vec<u8>]) -> Result<(LoadedProgram, Vec<Function>), Err
     b[datafile + 0x29c] = 0x12;
     p64(&mut b, datafile + 0x300, GOT);
     p64(&mut b, datafile + 0x308, (1u64 << 32) | 6);
+    p64(&mut b, datafile + 0x318, GOT2);
+    p64(&mut b, datafile + 0x320, (1u64 << 32) | 6);
     let mut declarations = Vec::new();
     for (i, code) in functions.iter().enumerate() {
         let offset = 4096 + i * 4096;
@@ -240,9 +245,29 @@ fn back_edge(code: &mut Vec<u8>, target: usize, near: bool) {
 }
 /// Appends `call [rip+GOT slot]` for a function loaded at `address`.
 fn call_service(code: &mut Vec<u8>, address: u64) {
+    call_slot(code, address, GOT);
+}
+/// Appends `call [rip+slot]` for a function loaded at `address`.
+fn call_slot(code: &mut Vec<u8>, address: u64, slot: u64) {
     code.extend_from_slice(&[0xff, 0x15]);
     let next = address as i64 + code.len() as i64 + 4;
-    code.extend_from_slice(&((GOT as i64 - next) as i32).to_le_bytes());
+    code.extend_from_slice(&((slot as i64 - next) as i32).to_le_bytes());
+}
+/// Offset of the instruction after the import call in [`import_frame`]: the
+/// guest return address is the function's address plus this.
+pub const IMPORT_FRAME_RETURN: u64 = 20;
+/// The seventh argument [`import_frame`] passes on the stack.
+pub const SEVENTH: u64 = 0x7ead_beef;
+/// `mov eax, SEVENTH; mov [rsp-8], rax; sub rsp, 8; call [rip+slot];
+/// add rax, rdx; add rsp, 8; ret`: one import with the caller's six argument
+/// registers and a seventh, stack, argument; returns the result's RAX + RDX.
+pub fn import_frame(address: u64, slot: u64) -> Vec<u8> {
+    let mut code = vec![0xb8];
+    code.extend_from_slice(&(SEVENTH as u32).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0xf8, 0x48, 0x83, 0xec, 8]);
+    call_slot(&mut code, address, slot);
+    code.extend_from_slice(&[0x48, 0x01, 0xd0, 0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
 }
 /// Calls the service with the caller's arguments, then spins at depth 8 like
 /// [`spin`]: only a stop or the poll after the call can end it.
@@ -293,6 +318,20 @@ pub fn write_data(address: u64) -> Vec<u8> {
     code.extend_from_slice(&(DATA as u32).to_le_bytes());
     code.extend_from_slice(&[0xba, 2, 0, 0, 0]);
     call_service(&mut code, address);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
+}
+/// `L: mov edi, 1; mov esi, 1; call service; add rax, 1; jnz L` at depth 8:
+/// it loops until an import returns `u64::MAX`. With the fixture service
+/// (operation 1 adds 1 to the TLS word and returns it) and a TLS template of
+/// `u64::MAX - n` it makes exactly `n` imports.
+pub fn import_loop(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8];
+    let target = code.len();
+    code.extend_from_slice(&[0xbf, 1, 0, 0, 0, 0xbe, 1, 0, 0, 0]);
+    call_service(&mut code, address);
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 1]);
+    back_edge(&mut code, target, false);
     code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
     code
 }

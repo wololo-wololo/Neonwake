@@ -966,12 +966,15 @@ impl<P: MemoryPort> Drop for Participant<P> {
     }
 }
 
-/// The participant view the native runtime keeps for its inserted polls.
+/// The participant view the native runtime keeps for its inserted polls and
+/// import calls, so it can hold any participant without being generic.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) trait Safepoint: Send {
     /// The coordinator's stop request, read without a lock by inserted polls.
     fn stop_flag(&self) -> &AtomicBool;
     fn safepoint(&mut self) -> Result<(), Error>;
+    fn call(&mut self, request: Request) -> Result<Reply, Error>;
+    fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
     fn exit(self: Box<Self>);
 }
 impl<P: MemoryPort> Safepoint for Participant<P> {
@@ -980,6 +983,12 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     }
     fn safepoint(&mut self) -> Result<(), Error> {
         Participant::safepoint(self)
+    }
+    fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        Participant::call(self, request)
+    }
+    fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        Participant::write(self, address, bytes)
     }
     fn exit(self: Box<Self>) {
         Participant::exit(*self)

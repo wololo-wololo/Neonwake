@@ -1,4 +1,5 @@
-use crate::coordinator::{MemoryPort, Participant, Safepoint};
+use crate::audit::Site;
+use crate::coordinator::{ImportId, MemoryPort, Participant, Reply, Request, Safepoint};
 use crate::{Error, Plan, native};
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use std::{
@@ -34,10 +35,15 @@ enum Stop {
 /// The participant a run executes as. It exits on every path, including runs
 /// that fail before entering guest code: no guest code runs once this is
 /// dropped, so its stop is always proved and it is never left lost.
-struct Guest(Option<Box<dyn Safepoint>>);
+struct Guest {
+    participant: Option<Box<dyn Safepoint>>,
+    /// The guest RSP at every import entry of the run (entry RSP - 16): the
+    /// guest frame's visible words are published there before each request.
+    rsp: GuestVa,
+}
 impl Drop for Guest {
     fn drop(&mut self) {
-        if let Some(participant) = self.0.take() {
+        if let Some(participant) = self.participant.take() {
             participant.exit();
         }
     }
@@ -45,13 +51,15 @@ impl Drop for Guest {
 
 pub struct Runtime {
     // Safety invariant: each `Code` holds a `Translation` from `audit` with
-    // every import slot patched to `nw_exec_service`, every TLS slot to
+    // every import slot patched to `native::import_address()`, every TLS slot to
     // `native::tls_address()` and every poll slot to `native::poll_address()`,
     // as the `Translation` invariant requires.
     code: BTreeMap<GuestVa, native::Code>,
     // Safety invariant: maps each `code` key to that entry's `Code::address`.
     // Built once; each run shares it instead of rebuilding it.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
+    /// The plan's import call sites, shared by every run.
+    sites: Arc<[Site]>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
     plan: Plan,
     slots: AtomicU64,
@@ -66,6 +74,7 @@ struct State {
     // Safety invariant: every value is `Code::address` of a `Runtime::code`
     // entry, and that `Runtime` is borrowed for as long as this `State` is set.
     callbacks: Arc<BTreeMap<GuestVa, usize>>,
+    sites: Arc<[Site]>,
     cancel: Arc<AtomicBool>,
     depth: usize,
     error: Option<Error>,
@@ -96,16 +105,18 @@ impl Runtime {
             }
             for &offset in &translation.imports {
                 translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(nw_exec_service as *const () as usize as u64).to_le_bytes());
+                    .copy_from_slice(&(native::import_address() as u64).to_le_bytes());
             }
             // Establishes the `code` invariant: the translation is now patched.
             let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
             code.insert(address, native);
         }
         let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
+        let sites = plan.sites.as_slice().into();
         Ok(Self {
             code,
             callbacks,
+            sites,
             plan,
             slots: AtomicU64::new(0),
             tls_window: AtomicU64::new(0),
@@ -137,21 +148,56 @@ impl Runtime {
     ) -> Result<u64, Error> {
         self.run_checked(entry, args, template, cancel, None, Stop::Cancel)
     }
+    /// The [`ImportId`] that requests of import calls through `slot` carry.
+    /// O(log I) for I import slots.
+    pub fn import_id(&self, slot: GuestVa) -> Option<ImportId> {
+        self.plan.import_id(slot)
+    }
     /// Runs `entry` as the guest thread of `participant`. Inserted polls read
     /// the coordinator's stop request and call [`Participant::safepoint`]; an
     /// error there (cancelled, closed) leaves the guest code and is the result.
+    ///
+    /// Every import call is [`Participant::call`] with
+    /// `Request { import, args, rsp }`: the call slot's [`ImportId`], the six
+    /// argument registers and the guest RSP at import entry, `stack - 16`.
+    /// `stack` is the guest entry RSP (8 mod 16), in a writable mapping of the
+    /// participant's port that covers `[stack - 16, stack)`. In this fixture
+    /// profile the guest frame itself lives on the worker's host stack, so
+    /// before each request the run copies the frame's visible words there
+    /// with [`Participant::write`]: `[rsp]` is the guest return address (the
+    /// instruction after the call) and `[rsp + 8]` the seventh argument (the
+    /// guest's stack slot). The copy is one-way: a service write to it is not
+    /// seen by the guest. The reply's RAX and RDX are the guest's on return.
+    /// An `Err` from the call or the copy ends the run with that error.
+    /// Guest callbacks are not available: a reply cannot call guest code.
+    ///
     /// The participant exits when the run ends, including when it fails before
-    /// entering guest code.
+    /// entering guest code. A misaligned `stack` is [`Error::Stack`].
     pub fn run_participant<P: MemoryPort + 'static>(
         &self,
         entry: GuestVa,
         args: [u64; 6],
         template: &[u8],
         participant: Participant<P>,
+        stack: GuestVa,
     ) -> Result<u64, Error> {
+        let rsp = stack.0.checked_sub(16).map(GuestVa);
+        let guest = Guest {
+            participant: Some(Box::new(participant)),
+            rsp: rsp.unwrap_or(GuestVa(0)),
+        };
+        if stack.0 % 16 != 8 || rsp.is_none() {
+            return Err(Error::Stack);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        let stop = Stop::Participant(Guest(Some(Box::new(participant))));
-        self.run_checked(entry, args, template, cancel, None, stop)
+        self.run_checked(
+            entry,
+            args,
+            template,
+            cancel,
+            None,
+            Stop::Participant(guest),
+        )
     }
     pub fn check_guest_preservation(&self, entry: GuestVa, callback: GuestVa) -> Result<(), Error> {
         self.check(entry, [2, 25, callback.0, 0, 0, 0], &[], 1, Stop::Cancel)
@@ -273,7 +319,10 @@ impl Runtime {
                                 Stop::Cancel => (None, Arc::as_ptr(&cancel)),
                                 Stop::Forced => (None, &SET as *const AtomicBool),
                                 Stop::Participant(guest) => {
-                                    let flag = guest.0.as_ref().map(|p| p.stop_flag() as *const _);
+                                    let flag = guest
+                                        .participant
+                                        .as_ref()
+                                        .map(|p| p.stop_flag() as *const _);
                                     (Some(guest), flag.ok_or(Error::Reentry)?)
                                 }
                             };
@@ -282,6 +331,7 @@ impl Runtime {
                                 memory: memory.clone(),
                                 tls,
                                 callbacks,
+                                sites: self.sites.clone(),
                                 cancel,
                                 depth: 0,
                                 error: None,
@@ -459,6 +509,84 @@ extern "sysv64" fn nw_exec_service(operation: u64, x: u64, y: u64, _: u64, _: u6
     }
 }
 
+/// An import's guest-visible result. `repr(C)` with two `u64`s, so a SysV
+/// return places it in RAX and RDX.
+#[repr(C)]
+struct Pair {
+    rax: u64,
+    rdx: u64,
+}
+
+/// An import call (`nw_exec_import_entry`). A fixture run serves it on this
+/// thread (`dispatch`, which may call a guest callback); RDX is then 0. A
+/// participant run posts it to the driver as a request and returns the
+/// reply. O(1) on this side, with no allocation: one site-table index, one
+/// 16-byte participant write and the participant's call (the coordinator's
+/// costs, plus the wait while parked or blocked).
+fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
+    let reply = STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| Error::Reentry)?;
+        let state = state.as_mut().ok_or(Error::Reentry)?;
+        state.calls.fetch_add(1, Ordering::Release);
+        let Some(guest) = state.participant.as_mut() else {
+            return Ok(None);
+        };
+        // A sticky error ends the run's services: no request after it.
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        let site = *state.sites.get(site as usize).ok_or(Error::Host)?;
+        let participant = guest.participant.as_mut().ok_or(Error::Reentry)?;
+        let mut frame = [0; 16];
+        frame[..8].copy_from_slice(&site.ret.0.to_le_bytes());
+        frame[8..].copy_from_slice(&stack.to_le_bytes());
+        participant.write(guest.rsp, &frame)?;
+        let request = Request {
+            import: site.import,
+            args,
+            rsp: guest.rsp,
+        };
+        match participant.call(request)? {
+            Reply::Return { rax, rdx } => Ok(Some((rax, rdx))),
+        }
+    })?;
+    match reply {
+        Some(pair) => Ok(pair),
+        // Outside the borrow: a fixture callback runs guest code.
+        None => dispatch(args[0], args[1], args[2]).map(|rax| (rax, 0)),
+    }
+}
+
+// SAFETY: `no_mangle` needs the symbol to be unique in the linked artifact.
+// `nw_exec_import` is defined only here; the workspace builds one `nw-exec`
+// (a path dependency, never published), and no linked library uses the
+// `nw_exec_` prefix. `nw_exec_import_entry` calls it with this SysV signature
+// and takes the `Pair` from RAX:RDX.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "sysv64" fn nw_exec_import(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    stack: u64,
+    site: u64,
+) -> Pair {
+    // A panic must not unwind into guest frames: it becomes a sticky error.
+    let result = std::panic::catch_unwind(|| import([a, b, c, d, e, f], stack, site))
+        .unwrap_or(Err(Error::ImportPanic));
+    match result {
+        Ok((rax, rdx)) => Pair { rax, rdx },
+        Err(error) => {
+            fail(error);
+            // The poll after the call leaves the frame; run returns the error.
+            Pair { rax: 0, rdx: 0 }
+        }
+    }
+}
+
 /// Records the run's first error; `run` then returns it.
 fn fail(error: Error) {
     STATE.with(|cell| {
@@ -489,7 +617,7 @@ fn poll() -> Result<(), Error> {
         match state
             .participant
             .as_mut()
-            .and_then(|guest| guest.0.as_mut())
+            .and_then(|guest| guest.participant.as_mut())
         {
             Some(participant) => participant.safepoint(),
             None => Ok(()),

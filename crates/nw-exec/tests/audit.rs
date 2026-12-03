@@ -272,3 +272,37 @@ fn polled_loops_have_exact_bounded_translation_growth() {
     code.push(0xc3);
     assert_eq!(audited(code), Err(Error::Limit));
 }
+
+#[test]
+fn import_slots_get_ranked_ids_and_calls_have_exact_growth() {
+    use fixture::{GOT, GOT2, TEXT, import_frame, service_function};
+    use nw_exec::coordinator::ImportId;
+    let (program, functions) = fixture::load(&[
+        import_frame(TEXT, GOT2),
+        import_frame(TEXT + 4096, GOT),
+        service_function(TEXT + 2 * 4096),
+    ])
+    .unwrap();
+    let plan = audit(&program, &functions).unwrap();
+    // Ranked by slot address, not by first use; one id per slot.
+    assert_eq!(plan.import_id(GuestVa(GOT)), Some(ImportId(0)));
+    assert_eq!(plan.import_id(GuestVa(GOT2)), Some(ImportId(1)));
+    assert_eq!(plan.import_id(GuestVa(GOT + 16)), None);
+    drop(plan);
+    // A plan that calls only the second slot ranks it 0.
+    let only = audit(&program, &functions[..1]).unwrap();
+    assert_eq!(only.import_id(GuestVa(GOT2)), Some(ImportId(0)));
+    assert_eq!(only.import_id(GuestVa(GOT)), None);
+    // Each import call (6 bytes) becomes 65: the site number in R10D (6),
+    // the patched call (13) and the poll after it (46). Around them, the
+    // prologue (8), SUB/ADD RSP (4 + 4) and the epilogue (9).
+    for (count, expected) in [(1, 90), (16, 1065), (128, 8345)] {
+        let mut code = vec![0x48, 0x83, 0xec, 8];
+        for i in 0..count {
+            let call = service_function(TEXT + 6 * i as u64);
+            code.extend_from_slice(&call[4..10]);
+        }
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+        assert_eq!(audited(code), Ok(expected));
+    }
+}

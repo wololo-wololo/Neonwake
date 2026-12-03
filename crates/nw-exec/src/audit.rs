@@ -1,5 +1,6 @@
 //! No unsafe parsing, decoding or guest address casts.
 #![forbid(unsafe_code)]
+use crate::coordinator::ImportId;
 use crate::*;
 use nw_loader::LoadedProgram;
 use nw_memory::{ByteRange, CpuLease};
@@ -15,6 +16,12 @@ pub struct Function {
 /// This prevents stale code after writes through any canonical backing alias.
 pub struct Plan {
     pub(crate) code: BTreeMap<GuestVa, Translation>,
+    /// Import call sites, indexed by the site number each translated import
+    /// call passes in R10D.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) sites: Vec<Site>,
+    /// Each import slot the plan calls through, with its `ImportId`.
+    pub(crate) imports: BTreeMap<GuestVa, ImportId>,
     pub(crate) leases: Vec<CpuLease>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) memory: nw_memory::Memory,
@@ -26,10 +33,28 @@ impl Plan {
     pub fn translated_bytes(&self) -> usize {
         self.code.values().map(|t| t.bytes.len()).sum()
     }
+    /// The `ImportId` of an import slot the plan calls through. Ids are the
+    /// slots' ranks by guest address, 0 to I - 1: the fixture binds every
+    /// slot to one service token, so the slot is its only identity until
+    /// #65's linker assigns provider indices. O(log I).
+    pub fn import_id(&self, slot: GuestVa) -> Option<ImportId> {
+        self.imports.get(&slot).copied()
+    }
+}
+
+/// One translated import call: its callee and the guest return address (the
+/// instruction after the call), which a participant's request reports.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Site {
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub import: ImportId,
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub ret: GuestVa,
 }
 
 /// O(B + F log F + I log H) time, O(B + F + I) metadata, for capped bytes B,
 /// functions F, import calls I and memory mappings H. No guest control-flow walk.
+/// Assigning import ids adds O(I log I).
 pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Error> {
     if functions.is_empty() || functions.len() > MAX_FUNCTIONS {
         return Err(Error::Limit);
@@ -65,9 +90,13 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
     let memory = program.memory();
     let mut plan = Plan {
         code: BTreeMap::new(),
+        sites: Vec::new(),
+        imports: BTreeMap::new(),
         leases: Vec::new(),
         memory: memory.clone(),
     };
+    // The slot of each site, until every slot is known and ranked.
+    let mut slots = Vec::new();
     let mut translated = 0usize;
     for function in functions {
         let index = executable.partition_point(|s| s.segment().range().start() <= function.address);
@@ -83,16 +112,21 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
         let mut bytes = vec![0; function.bytes];
         lease.read(function.address, &mut bytes)?;
         plan.leases.push(lease);
-        let code = translate(&bytes, function.address, |slot| {
-            let mapping = memory.resolve(ByteRange::new(slot, 8)?)?;
-            let lease = memory.try_lease_read(mapping)?;
-            let mut value = [0; 8];
-            lease.read(slot, &mut value)?;
-            if u64::from_le_bytes(value) != SERVICE.0 {
-                return Err(Error::MissingImport);
+        let code = translate(&bytes, function.address, |slot, ret| {
+            if !plan.imports.contains_key(&slot) {
+                let mapping = memory.resolve(ByteRange::new(slot, 8)?)?;
+                let lease = memory.try_lease_read(mapping)?;
+                let mut value = [0; 8];
+                lease.read(slot, &mut value)?;
+                if u64::from_le_bytes(value) != SERVICE.0 {
+                    return Err(Error::MissingImport);
+                }
+                plan.leases.push(lease);
+                plan.imports.insert(slot, ImportId(0));
             }
-            plan.leases.push(lease);
-            Ok(())
+            let site = u32::try_from(slots.len()).map_err(|_| Error::Limit)?;
+            slots.push((slot, ret));
+            Ok(site)
         })?;
         translated = translated
             .checked_add(code.bytes.len())
@@ -102,6 +136,16 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
         }
         plan.code.insert(function.address, code);
     }
+    for (rank, id) in plan.imports.values_mut().enumerate() {
+        *id = ImportId(u32::try_from(rank).map_err(|_| Error::Limit)?);
+    }
+    plan.sites = slots
+        .into_iter()
+        .map(|(slot, ret)| Site {
+            import: plan.imports[&slot],
+            ret,
+        })
+        .collect();
     Ok(plan)
 }
 
@@ -112,8 +156,9 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 ///
 /// A `Translation` is only built by `translate`. Its `bytes` are a function
 /// made only of the encodings `translate` accepts and the poll sequences it
-/// inserts. Patch every `imports` slot with the address of an `Entry`-ABI
-/// function, every `tls` slot with the address of `nw_exec_tls_load` and every
+/// inserts. Patch every `imports` slot with the address of
+/// `nw_exec_import_entry` (an `Entry`-ABI stub that also reads R10D and the
+/// stack argument slot, and returns RAX and RDX), every `tls` slot with the address of `nw_exec_tls_load` and every
 /// `polls` slot with the address of `nw_exec_poll`. Enter the bytes at their
 /// first byte with the `Entry` ABI: six u64 SysV register arguments and a
 /// seventh, stack, argument (at entry RSP + 8) that is the address of a poll
@@ -130,8 +175,17 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// returns from the function at once with RSP restored (`xor eax, eax; ret`),
 /// so no further guest instruction of that frame runs. A back-edge poll
 /// preserves every guest register and the flags except R11; an import poll
-/// also changes the flags, which a SysV call clobbers anyway, and keeps RAX.
+/// also changes the flags, which a SysV call clobbers anyway, and keeps RAX
+/// and RDX (the import's result pair).
 /// R11 is never a guest-visible register: no admitted encoding reads it.
+///
+/// Imports. Each import call is `mov r10d, site; mov r11, <patched>; call r11`,
+/// at guest stack depth 8, followed by its poll. `site` indexes the plan's
+/// `sites`. R10 is never guest visible either (no admitted encoding uses it),
+/// and a SysV call clobbers it anyway. At the call, the guest's stack
+/// argument slot (its `[rsp]`, the seventh argument) is at physical
+/// `[rsp + RED_ZONE]`, because guest stack addresses below the entry RSP are
+/// physical addresses and the translation lowers RSP by `RED_ZONE`.
 pub(crate) struct Translation {
     pub bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
@@ -225,9 +279,10 @@ fn back_edge(
 
 /// Emits the poll that follows an import call (always at guest stack depth 8,
 /// so RSP is entry - 136, 0 mod 16). It changes only R11 and the flags, both
-/// dead after a SysV call; RAX (the result) is preserved by `nw_exec_poll`. A sticky error
-/// raised by the import re-points the poll cell at a set flag, so the frame
-/// leaves here instead of running more guest code.
+/// dead after a SysV call; RAX and RDX (the result) are preserved by
+/// `nw_exec_poll`. A sticky error raised by the import re-points the poll
+/// cell at a set flag, so the frame leaves here instead of running more guest
+/// code.
 fn import_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>) {
     let cell = (RED_ZONE + 8 + 8) as i32;
     // mov r11, [rsp+cell]; mov r11, [r11]; cmp byte [r11], 0; je continue.
@@ -239,10 +294,12 @@ fn import_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>) {
     out[skip] = (out.len() - skip - 1) as u8;
 }
 
+/// `import(slot, ret)` validates an import call through `slot` whose guest
+/// return address is `ret`, and returns its site number.
 fn translate(
     bytes: &[u8],
     address: GuestVa,
-    mut import: impl FnMut(GuestVa) -> Result<(), Error>,
+    mut import: impl FnMut(GuestVa, GuestVa) -> Result<u32, Error>,
 ) -> Result<Translation, Error> {
     // LEA preserves guest flags and reserves a full red zone above physical RSP.
     let mut out = vec![0x48, 0x8d, 0xa4, 0x24, 0x80, 0xff, 0xff, 0xff];
@@ -370,7 +427,10 @@ fn translate(
                 let slot = next
                     .checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as i64)
                     .ok_or(Error::Range)?;
-                import(GuestVa(slot))?;
+                let site = import(GuestVa(slot), GuestVa(next))?;
+                // mov r10d, site; mov r11, imm64; call r11.
+                out.extend_from_slice(&[0x41, 0xba]);
+                out.extend_from_slice(&site.to_le_bytes());
                 out.extend_from_slice(&[0x49, 0xbb]);
                 imports.push(out.len());
                 out.extend_from_slice(&[0; 8]);
@@ -413,7 +473,7 @@ mod tests {
             &[0x48, 0x89, 0x44, 0x24, 0xff, 0xc3],
             &[0xc3, 0x90],
         ] {
-            assert!(translate(bytes, GuestVa(0x10000), |_| Ok(())).is_err());
+            assert!(translate(bytes, GuestVa(0x10000), |_, _| Ok(0)).is_err());
         }
     }
     #[test]
@@ -422,7 +482,7 @@ mod tests {
             let mut bytes = vec![0x90; size - 1];
             bytes.push(0xc3);
             assert_eq!(
-                translate(&bytes, GuestVa(0x10000), |_| Ok(()))
+                translate(&bytes, GuestVa(0x10000), |_, _| Ok(0))
                     .unwrap()
                     .bytes
                     .len(),
@@ -432,7 +492,7 @@ mod tests {
         let out = translate(
             &[0x48, 0x89, 0x44, 0x24, 0x80, 0xc3],
             GuestVa(0x10000),
-            |_| Ok(()),
+            |_, _| Ok(0),
         )
         .unwrap();
         assert_eq!(&out.bytes[8..16], &[0x48, 0x89, 0x84, 0x24, 0, 0, 0, 0]);
@@ -442,7 +502,7 @@ mod tests {
         // mov eax, 1; L: dec edi; jnz L (rel8 and rel32); ret.
         for jnz in [&[0x75, 0xfc][..], &[0x0f, 0x85, 0xf8, 0xff, 0xff, 0xff]] {
             let bytes = [&[0xb8, 1, 0, 0, 0, 0xff, 0xcf][..], jnz, &[0xc3]].concat();
-            let out = translate(&bytes, GuestVa(0x10000), |_| Ok(())).unwrap();
+            let out = translate(&bytes, GuestVa(0x10000), |_, _| Ok(0)).unwrap();
             // Prologue (8) and MOV (5): L starts at 13; DEC ends at 15.
             assert_eq!(&out.bytes[13..15], &[0xff, 0xcf]);
             // Fast path (19), then MOV RCX, R11 and PUSHFQ (4), then MOV R11, imm64.
