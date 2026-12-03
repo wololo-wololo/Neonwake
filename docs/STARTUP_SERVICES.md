@@ -1090,313 +1090,223 @@ would give the same register value today.
 
 `crates/nw-exec/tests/service_bench.rs` (#67 slice 8) measures every
 service layer in release on the model port, with synthetic keys, NIDs,
-files and signatures. Each benchmark is `#[ignore]`, so CI time does not
-change. The binary counts heap allocations and reads process counters
-process-wide, so run the benchmarks one at a time:
+files and signatures. Every benchmark is `#[ignore]`, so no benchmark runs
+in CI (the binary is still built). The binary counts heap allocations and
+reads process counters process-wide, so run the benchmarks one at a time:
 
 ```
 cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --test-threads=1
 ```
 
+The suite prints one table per layer. This section keeps the ratios, the
+findings and one representative table. Rerun the suite for the full tables.
+
 **What a row reports.**
 
-- **p50 / p95 / p99** are nearest-rank percentiles of the row's latency
-  samples. `n` is the sample count. Where a single operation is too short
-  to time alone (decode, clock reads), each sample is the mean of a group
-  of 100 or 1,000. Where n is small (21 preflights, 15 sliced reads,
-  31 single-waiter wakes), p95 and p99 are close to the maximum.
-- **CPU/op** is process CPU time (user and kernel, every thread) divided by
-  operations. **CPU/wall** is that CPU time over the same wall time. A value
-  near 1 means one busy core; 2 means two.
+- **p50 / p95 / p99 / max** are nearest-rank percentiles and the maximum of
+  the row's latency samples. Rows with fewer than 100 samples print p95 and
+  p99 as `-`, because there they would be the maximum under another name.
+  Where one operation is too short to time alone (decode, clock reads), a
+  sample is the mean of 100 or 1,000.
+- **CPU/op** is process CPU time (user and kernel, every thread) over
+  operations. **CPU/wall** is that CPU time over the same wall time, so a
+  value near 1 means one busy core and 2 means two.
 - **Allocations/op** counts every `alloc`, `alloc_zeroed` and `realloc` in
-  the process.
-- **Context switches** are reported on Linux only.
+  the process. Context switches are reported on Linux only.
 
-**How the counters are read.**
+**How CPU time is read.**
 
-- On Windows, `GetProcessTimes` advances in 15.625 ms ticks (measured), far
-  coarser than a batch, so CPU time comes from `QueryProcessCycleTime`. It
-  is converted with cycles per nanosecond, calibrated once against
-  `QueryThreadCycleTime` over a busy wait.
-- One probe pair itself costs 7.5-11.2 us of CPU time on Windows. That is
-  measured once per process and subtracted from every row.
-- Windows reports context switches only through a whole-system
-  `NtQuerySystemInformation` snapshot, too heavy to take per batch, so they
-  are not reported there. On Linux, `getrusage(RUSAGE_SELF)` supplies CPU
-  time and voluntary plus involuntary switches. That path compiles and
-  passes Clippy but was not run.
-- The OS calls are declared in the test file, so no dependency is added.
-  `Instant` (QPC) ticks every 100 ns on this machine, so per-call
-  latencies under a few microseconds are quantized to 0.1 us.
+- On Windows, `GetProcessTimes` advances in 15.625 ms ticks (measured), so
+  CPU time comes from `QueryProcessCycleTime`. Those cycles count the
+  invariant TSC, so they convert to time at its fixed rate, 3.797-3.798
+  cycles per ns here (the 3.8 GHz base clock). The rate is the highest of
+  five 10 ms busy waits timed with `QueryThreadCycleTime`, because
+  preemption can only make a wait show fewer cycles than the rate, never
+  more.
+- One `QueryProcessCycleTime` call costs 5-15 us of CPU, and the cost
+  depends on how many threads are live. So no fixed overhead is
+  subtracted. Each probe measures one read (the median of five) with the
+  threads live at that moment and subtracts that, and it keeps half the
+  spread of the five as the uncertainty. At the start of the registry
+  benchmark one read cost 10.6-11.6 us, with an uncertainty of 2.2-3.8 us.
+- Most rows put hundreds or thousands of operations under one probe pair,
+  so the uncertainty is under 1% of CPU/op. A cell where it exceeds 10% is
+  printed as `~value +/- uncertainty` and is noise-dominated. Only the
+  single-waiter event row qualifies: 8.5-11.1 us of CPU per wake, with an
+  uncertainty of 2.7-3.2 us.
+- On Linux, `getrusage(RUSAGE_SELF)` supplies CPU time and voluntary plus
+  involuntary switches. That path compiles and passes Clippy but was not
+  run. Windows reports switches only through a whole-system
+  `NtQuerySystemInformation` snapshot, so they are not reported there. The
+  OS calls are declared in the test file; no dependency is added. `Instant`
+  (QPC) ticks every 100 ns here.
 
-**Machine and runs.** AMD Ryzen 5 7600 (6 cores, 12 threads) with 31 GiB
-of RAM, on Windows 11 Pro 26300, with Rust 1.98.1, mains power and other
-desktop programs open. The suite ran three times, about 20 s each. Each
-cell gives the lowest to highest value of the three suites. In suite 2, a
-burst of host load made the preflight rows about 1.7 times slower; it is
-shown apart. Per-call times are steady state: the guest times its calls
-after one warm-up call, so thread start and the driver's idle wait after
-the guest exits are not included.
+**Machine and runs.** AMD Ryzen 5 7600 (6 cores, 12 threads), 31 GiB, on
+Windows 11 Pro 26300 with Rust 1.98.1, mains power and other desktop
+programs open. The suite ran five times, about 20 s each. A range is the
+lowest to highest value over the five suites. Per-call times are steady
+state: the guest times its calls after one warm-up call, so thread start
+and the driver's idle wait after the guest exits are excluded.
 
-### Registry and preflight
-
-The report is a real #62 `LinkageReport` over authored modules. Imports are
-split across modules of 65,535, the per-module symbol cap. Import `j` names
-provider `j mod P`, so every import binds. `Registry::new` now sorts in
-place (see Findings).
-
-| `Registry::new`, 101 builds | p50 | p95 | p99 | CPU/op | Allocations |
-| --- | --- | --- | --- | --- | --- |
-| P = 64 | 5.4-8.6 us | 5.6-9.9 us | 6.6-16.3 us | 5.8-8.9 us | 2 |
-| P = 512 | 51.5-51.6 us | 55.6-66.9 us | 66-109 us | 53-56 us | 2 |
-| P = 4,096 | 550-594 us | 676-692 us | 681-756 us | 585-653 us | 2 |
-
-| `preflight`, 21 runs, per import | Total p50 | p50 | p95 | p99 | CPU/op | Allocations per preflight |
-| --- | --- | --- | --- | --- | --- | --- |
-| P = 4,096, I = 4,095 | 0.97-1.07 ms | 238-262 ns | 260-265 ns | 261-277 ns | 245-254 ns | 12 |
-| P = 4,096, I = 32,767 | 7.9-8.1 ms | 241-248 ns | 259-410 ns | 270-416 ns | 247-287 ns | 15 |
-| P = 4,096, I = 262,140 | 64.6-65.6 ms (suite 2: 110 ms) | 247-250 ns (420 ns) | 258-381 ns | 263-401 ns | 249-263 ns (370 ns) | 18 |
-| P = 64, I = 32,767 | 3.95-4.18 ms (7.2 ms) | 121-128 ns (220 ns) | 139 ns | 143-147 ns | 124-129 ns | 15 |
-| P = 512, I = 32,767 | 6.20-6.24 ms (10.5 ms) | 189-191 ns (320 ns) | 200-206 ns | 214-218 ns | 191-194 ns | 15 |
-
-All rows use CPU/wall 0.97-1.01, a single thread. Preflight allocations
-grow with log I, as its output vector grows by doubling.
-
-### Dispatch: trap path and in-seal service
-
-This is an ordinary import, `FileClose` of a bad descriptor (EBADF). It
-crosses park, quiesce, seal, serve, respond and resume, and the call goes
-to the last import of an I-entry table. "In serve" is `Dispatcher::serve`
-alone: the O(1) lookup, decode, provider and respond. It is reported as a
-mean, because `Instant` rounds a ~130 ns interval to 100 ns. No direct
-bridge exists yet. "In serve" is the work a direct bridge would still do
-with the same semantics, so the trap's own cost is the round-trip p50 minus
-the serve mean. There were 14,000 calls per row.
+**Representative table: one import round trip.** This is `FileClose` of a
+bad descriptor (EBADF), called through the last import of an I-entry table.
+It crosses park, quiesce, seal, serve, respond and resume. "In serve" is
+`Dispatcher::serve` alone (the O(1) lookup, decode, provider and respond),
+given as a mean because `Instant` rounds it. No direct bridge exists yet.
+"In serve" is the work a direct bridge would still do, so the trap's own
+cost is the round-trip p50 minus that mean. 14,000 calls per row.
 
 | Import table | p50 | p95 | p99 | In serve (mean) | Trap overhead | CPU/op | CPU/wall | Allocations |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| I = 16 | 1.5-1.7 us | 2.1-2.3 us | 2.4-2.8 us | 128-151 ns | 1.36-1.55 us | 3.24-3.43 us | 1.98 | 5 |
-| I = 4,095 | 1.4-1.7 us | 2.0-2.2 us | 2.3-2.8 us | 120-130 ns | 1.28-1.57 us | 3.07-3.55 us | 1.97-1.98 | 5 |
-| I = 262,140 | 1.4-1.6 us | 2.0-2.1 us | 2.3-2.4 us | 130-138 ns | 1.27-1.47 us | 3.13-3.30 us | 1.97-1.99 | 5 |
+| I = 16 | 1.5 us | 2.0-2.3 us | 2.4-2.6 us | 118-136 ns | 1.36-1.38 us | 3.14-3.34 us | 1.98-1.99 | 5 |
+| I = 4,095 | 1.4-1.6 us | 2.1-2.2 us | 2.3-2.6 us | 120-130 ns | 1.27-1.47 us | 3.07-3.42 us | 1.98-1.99 | 5 |
+| I = 262,140 | 1.5-1.7 us | 2.0-2.2 us | 2.4-2.7 us | 117-133 ns | 1.37-1.57 us | 3.15-3.53 us | 1.96-1.99 | 5 |
 
-A round trip costs two cores' worth of CPU time (CPU/wall 1.98), although
-the guest and the driver hand off and never run user code at the same time.
-The coordinator has no spin loop; it waits on one `Condvar`. Where the
-second core's cycles go inside the OS wait and wake path was not
-separated.
+**Contended rows, five suites.** Event: W guests wait on one manual-reset
+event. The driver signals it between epochs with `Waits::signal`, the table
+operation `EventSignal` runs, because 64 waiters fill the participant cap.
+A sample is one waiter's latency from the signal to its return (31 runs).
+CPU runs from the signal to the last return and is given per waiter.
+Mutex: C guests start together at a barrier and each runs 50 `MutexLock` +
+`MutexUnlock` pairs (7 runs). Wall per pair is the barrier-to-last-guest
+time over all pairs; a latency sample is one pair, lock waiting included.
 
-### Marshalling per argument kind
+| Row | `signal` p50 | Wall per pair | Latency p50 | p99 | CPU per wake or pair | CPU/wall |
+| --- | --- | --- | --- | --- | --- | --- |
+| Event, W = 1 | 0.8-0.9 us | | 9.4-10.8 us | (n = 31; max 15-24 us) | ~8.5-11.1 us (noise) | 0.79-1.04 |
+| Event, W = 8 | 1.2-1.4 us | | 31-38 us | 67-107 us | 25-33 us | 4.4-4.9 |
+| Event, W = 64 | 5.3-5.6 us | | 211-263 us | 567-745 us | 53-57 us | 8.1-8.6 |
+| Mutex, C = 1 | | 3.7-4.7 us | 3.1-4.1 us | 29-44 us | 7.7-9.1 us | 1.86-1.91 |
+| Mutex, C = 8 | | 6.2-18.8 us | 41-136 us | 298-386 us | 51-83 us | 4.6-6.9 |
+| Mutex, C = 64 | | 201-217 us | 13.1-13.9 ms | 16.5-18.9 ms | 625-657 us | 3.0-3.1 |
 
-`decode` runs 10,000 times per run inside one sealed service call, 7 runs.
-A sample is the mean of 100 decodes. Strings have a 4,096-byte maximum.
-CPU/wall is 0.98-1.05 everywhere.
-
-| Signature | p50 | p95 | p99 | CPU/op | Allocations |
-| --- | --- | --- | --- | --- | --- |
-| No arguments | 34-35 ns | 43-50 ns | 44-50 ns | 37-39 ns | 0 |
-| 1 scalar | 34-43 ns | 43-49 ns | 52-65 ns | 36-43 ns | 0 |
-| 6 scalars | 43-44 ns | 44-55 ns | 76-78 ns | 44-47 ns | 0 |
-| 16 scalars, 10 on the stack | 285 ns | 290-423 ns | 315-438 ns | 288-316 ns | 5 |
-| `In` 64 B | 275-279 ns | 283-413 ns | 372-432 ns | 279-305 ns | 6 |
-| `In` 4 KiB | 327-329 ns | 333-410 ns | 361-491 ns | 331-340 ns | 6 |
-| `In` 64 KiB | 1.70-3.65 us (bimodal) | 2.1-6.4 us | 2.4-17.9 us | 1.8-4.3 us | 6 |
-| `Out` 16 B | 48-58 ns | 60-78 ns | 68-78 ns | 50-58 ns | 0 |
-| `Out` 64 KiB | 47-48 ns | 48-61 ns | 61-67 ns | 48-55 ns | 0 |
-| `Buffer` 4 KiB | 47-48 ns | 48-59 ns | 50-66 ns | 48-52 ns | 0 |
-| `Buffer` 1 MiB | 48 ns | 49-60 ns | 49-66 ns | 49-50 ns | 0 |
-| `Buffer` 64 MiB | 47-48 ns | 48-61 ns | 62-76 ns | 49-52 ns | 0 |
-| String of 15 B | 279-283 ns | 288-480 ns | 325-519 ns | 285-302 ns | 6 |
-| String of 255 B | 800-812 ns | 1.06-1.20 us | 1.24-1.34 us | 846-862 ns | 16 |
-| String of 4,095 B | 2.50-2.51 us | 2.95-3.13 us | 3.75-3.78 us | 2.57-2.58 us | 36 |
-
-### Guest clock
-
-The clock is a real kernel clock with process start and wall time set. Each
-of 7 runs makes 200,000 reads, and a sample is the mean of 1,000.
-
-| Read | p50 | p95 | p99 | CPU/op | Allocations |
-| --- | --- | --- | --- | --- | --- |
-| `Monotonic`, `ProcessElapsed`, `Wall` | 28.7-31.0 ns | 30.3-34.2 ns | 32.1-38.4 ns | 29.6-31.5 ns | 0 |
-| `Tsc` | 36.5-37.1 ns | 38.8-39.6 ns | 42.4-47.6 ns | 37.7-38.0 ns | 0 |
-| Host `Instant::now` (baseline) | 23.0-23.1 ns | 23.2-24.9 ns | 25.8-31.0 ns | 23.2-23.9 ns | 0 |
-
-### Waits
-
-**Event wake.** The event is manual-reset, and W guests wait on it with an
-infinite timeout. The driver signals it between epochs with
-`Waits::signal`, the table operation that `EventSignal` runs, because
-64 waiters fill the 64-participant cap. A sample is one waiter's latency,
-from just before the signal to its return, over 31 runs. CPU runs from the
-signal to the last waiter's return and is given per waiter.
-
-| Event | `signal` p50 / p99 | Wake p50 | p95 | p99 | CPU per waiter | CPU/wall | Allocations per signal |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| W = 1 | 0.8-1.0 / 6.0-14.9 us | 6.3-6.9 us | 13.9-20.5 us | 15-44 us | 9.0-13.2 us | 1.2-1.7 | 3.3 |
-| W = 8 | 1.3-2.0 / 2.0-2.6 us | 23.6-25.0 us | 54-110 us | 61-191 us | 22-33 us | 3.6-5.0 | 3.2 |
-| W = 64 | 6.1-7.3 / 11-27 us | 183-306 us | 510-695 us | 617-877 us | 46-55 us | 6.3-8.1 | 3.2 |
-
-**Mutex.** C guests start together at a barrier, and each runs 50
-`MutexLock` + `MutexUnlock` pairs, over 7 runs. "Wall per pair" is the
-wall time from the barrier to the last guest's end, divided by all pairs.
-A latency sample is one pair, time spent waiting for the lock included.
-
-| Mutex | Wall per pair | Pair p50 | p95 | p99 | CPU per pair | CPU/wall | Epochs per pair | Allocations per pair |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| C = 1 | 4.3-4.9 us | 3.5-4.0 us | 4.6-5.4 us | 23-49 us | 7.7-9.2 us | 1.88-1.95 | 2.0 | 10.0 |
-| C = 8 | 14.3-16.1 us | 58-152 us | 297-373 us | 359-716 us | 70-78 us | 3.6-4.6 | 1.0 | 5.0 |
-| C = 64 | 226-242 us | 14.4-15.7 ms | 17.4-18.5 ms | 18.7-19.8 ms | 673-684 us | 2.8-3.0 | 1.0 | 5.3 |
-
-The C = 8 wall per pair is higher than in the first suite version
-(9.9-11.1 us). That version did not start guests together, so fewer of
-them contended.
-
-### Files
-
-The tree is generated per run: a 1 MiB file and a 64 MiB file, both filled
-with a byte pattern (not sparse), so reads copy cached data. Each read's
-last bytes are checked against the file. Metadata latency and allocations
-are per call. Their CPU time is per four-call iteration, because one probe
-per call would cost more than the calls.
-
-| Metadata, 3,500 calls each | p50 | p95 | p99 | Allocations |
-| --- | --- | --- | --- | --- |
-| `FileOpen` | 9.5 us | 11.2-13.0 us | 16.5-20.5 us | 12 |
-| `FileStat` | 2.6-6.3 us | 10.0-10.6 us | 11.6-15.6 us | 10 |
-| `PathStat` | 9.0-9.7 us | 11.5-13.0 us | 15.1-20.3 us | 17 |
-| `FileClose` | 2.0-2.4 us | 9.8-10.2 us | 11.4-13.9 us | 5 |
-| One open + fstat + pathstat + close | 27.5-31.0 us (run means) | | | 44; CPU 42-44 us, CPU/wall 1.44-1.48 |
-
-| Synchronous `FilePread`, 1,400 calls | p50 | p95 | p99 | Longest sealed phase (p50 of runs) | CPU/op | CPU/wall | Allocations |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 4 KiB | 3.9-4.2 us | 12.0-13.4 us | 18.3-21.5 us | 29-32 us | 9.8-11.2 us | 1.60-1.71 | 10 |
-| 64 KiB | 11.3-14.8 us | 16.3-22.9 us | 24.7-33.8 us | 22-32 us | 16.7-20.6 us | 1.27-1.38 | 10 |
-
-| Sliced `FilePread`, 15 reads (default limits) | p50 | Max (p95, p99) | Longest sealed phase p50 / max | Epochs | CPU per read | CPU/wall | Allocations |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 4 MiB | 585-612 us | 1.00-1.12 ms | 140-147 / 156-176 us | 4 | 645-690 us | 1.04-1.05 | 14.4 |
-| 64 MiB | 7.10-7.52 ms | 7.42-7.89 ms | 139-151 / 157-180 us | 19-21 | 9.7-10.2 ms | 1.36 | 150-151 |
-
-The 4 MiB maximum (about 1.1 ms) is most likely the first read, which
-touches fresh guest pages.
+The single-waiter wake p50 was 6.3-6.9 us when the probe took one counter
+read before the signal. It is 9.4-10.8 us now that the probe first takes
+five more reads (about 0.1 ms) to measure their cost. This is probably a
+deeper idle state on the waiter's core, but it was not verified. Read the
+W = 1 wake as 6-11 us. C = 8 varies by a factor of three between suites,
+so it supports no finer claim.
 
 ### Big O check
 
-| Claim | Measured | Result |
+| Claim | Measured (five suites) | Result |
 | --- | --- | --- |
-| `Registry::new` O(P log P) | 512 -> 4,096: x11. P log P predicts x10.7. At P = 64 fixed costs dominate. | Consistent |
-| `preflight` O(I log P) | Per import stays at 238-262 ns while I grows 64 times. It rises about 60 ns per eightfold P (121-128 -> 189-191 -> 238-262 ns), linear in log P. | Verified |
-| Import lookup O(1) | The round trip stays flat from I = 16 to 262,140. | Verified |
-| `decode` O(A + B); a `Buffer` costs one check, not a copy | `Buffer` takes 47-48 ns from 4 KiB to 64 MiB. `In` grows with B. Scalars add about 2 ns each. | Verified |
-| String: O(L) copy, O(log max) checks | 15 / 255 / 4,095 B take 1 / 3 / 7 checked reads (from the allocation counts) and 0.28 / 0.80 / 2.5 us. | Verified, matches the string table above |
-| Clock reads O(1) | 6-8 ns above the host clock, and `Tsc` costs 8 ns more for its u128 conversion. | Verified |
-| `signal` O(log N + k log W) | 0.8-1.0 / 1.3-2.0 / 6.1-7.3 us at k = W = 1 / 8 / 64, which is below k log W growth. | Consistent |
-| Service round trip: O(P) quiesce (coordinator `resume` O(P)) | A mutex pair costs 15 times more wall time at 64 contenders than at 8, and 9 times more CPU. | Consistent with O(P), with a large constant (see Findings) |
-| Reads of 64 KiB or less: O(n) in the sealed phase | p50 is 3.9-4.2 us at 4 KiB and 11.3-14.8 us at 64 KiB. | Verified |
-| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | 16 times the data costs 12-13 times the total, because fixed costs dominate at 4 MiB. The longest seal stays at 139-151 us for 1 or 16 slices. | Verified |
+| `Registry::new` O(P log P) | p50 51-52 us at P = 512 and 549-629 us at 4,096: x10.5-12.3, where P log P predicts x10.7. At P = 64 (6.6-8.2 us) fixed costs dominate. | Consistent |
+| `preflight` O(I log P) | Per import 239-248 ns at P = 4,096 while I grows 64 times (4,095 to 262,140). 118-123 / 183-187 / 239-248 ns at P = 64 / 512 / 4,096: about 60 ns per eightfold P, linear in log P. | Verified |
+| Import lookup O(1) | Round trip and serve mean flat from I = 16 to 262,140 (table above). | Verified |
+| `decode` O(A + B); a `Buffer` is one check, not a copy | `Buffer` 45-49 ns from 4 KiB to 64 MiB. `In` grows with B (64 KiB: 1.7-3.8 us, bimodal). | Verified |
+| String: O(L) copy, O(log max) checks | 15 / 255 / 4,095 B: 1 / 3 / 7 checked reads (from allocations), 279-288 ns / 778-805 ns / 2.44-2.50 us. | Verified |
+| Clock reads O(1) | 28.5-29.1 ns against 23.0 ns for host `Instant::now`; `Tsc` 36.0-36.5 ns for its u128 conversion. | Verified |
+| `signal` O(log N + k log W) | p50 0.8-0.9 / 1.2-1.4 / 5.3-5.6 us at k = W = 1 / 8 / 64: about x4 from 8 to 64, below k log W growth. | Consistent |
+| Contention: wake and lock cost against participants | Mutex 8 -> 64: wall per pair x11-35, CPU per pair x8-13. Event 8 -> 64: per-waiter CPU x1.6-2.3, last-waiter p99 x5-11. Superlinear in participants. It mixes `notify_all` wakeups, oversubscription (64 guest threads on 12 hardware threads) and the wait spin (see Findings). | Not a test of the coordinator's O(P) quiesce and resume loop; superlinear |
+| Reads of 64 KiB or less: O(n) in the sealed phase | p50 3.5-3.9 us at 4 KiB, 10.0-11.9 us at 64 KiB. | Verified |
+| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | 4 MiB 541-658 us, 64 MiB 6.5-7.2 ms: 16 times the data costs 10-13 times the total, because fixed costs weigh more at 4 MiB. The longest seal stays at 136-161 us for 4 or 19-23 epochs. | Verified |
 
 ### Findings
 
-No regressions were found against the earlier measurements. The 64 MiB
-longest sealed phase, 0.139-0.151 ms, is close to the 0.135-0.137 ms
-recorded after the notify hook. The in-crate
-`measure_read_stall_and_small_read_latency`, rerun on the same machine and
-day, gives the same ordinary call cost as the table recorded before
-(4.87 us against 4.5-4.8 us). Per-import preflight is no slower than the
-earlier harness at matching sizes.
+No regressions were found. The 64 MiB longest sealed phase, 136-161 us,
+is close to the 135-137 us recorded after the notify hook. The in-crate
+`measure_read_stall_and_small_read_latency`, rerun on the same machine,
+gives the same ordinary call cost as before (4.87 us against 4.5-4.8 us).
+The earlier per-call tables included the driver's idle wait after the guest
+exits; this suite does not.
 
-- **Coordinator wakeups: a known cost, to be fixed in the next slice.**
-  Every participant parks and resumes on one `Condvar` with `notify_all`.
-  Each park and each resume therefore wakes every parked or blocked
-  participant thread, not only the thread whose slot changed. Per epoch
-  this is O(P) host context switches, not O(P) loop steps. It costs:
-  - a mutex pair at 64 contenders: 226-242 us of wall time and 673-684 us
-    of CPU, against 14-16 us and 70-78 us at 8;
-  - in the first suite version, without a start barrier: 200-204 us at 64
-    contenders against 10 us at 8;
-  - the last of 64 event waiters woken after 617-877 us (p99), at
-    46-55 us of CPU per waiter.
-
-  The fix, per-participant wakeups in the next slice, makes the cost
-  proportional to the participants whose state changed.
-- **Allocations per round trip and per copy.** An import round trip makes
-  five heap allocations. They come from the request lists in quiesce and
-  seal, plus the model port's per-epoch version and lease lists. Each
-  checked copy through `nw_memory::Memory::copy_exact` makes five more
-  (segment, backing, access, pin and view lists). This affects stack
-  arguments, inputs, strings and every write-back. PR #79
-  (`rust/nw-memory-copy-fast-path`, not merged here) is expected to remove
-  the copy allocations. It makes a copy within one mapping allocation-free,
-  0 allocations at 2/8/64/4,096 B, and reports these per-call times (read /
-  write, release, Model backend):
-  - 8 B: 177 / 185 ns before, 26 / 26 ns after;
-  - 4 KiB: 201 / 205 ns before, 47 / 51 ns after;
-  - across two mappings: exactly 4 allocations, 178 / 179 ns at 8 B.
-
-  Every copy measured here stays within one mapping, so the 5, 6, 16 and
-  36 decode allocations should fall to 0, 1, 1 and 1 (the staging buffer)
-  and the stack-argument and string decodes should be about 150 ns faster
-  per copy. Re-measure after the merge. Apart from these, a string decode
-  adds its one staging buffer and `normalize` one path string. Waits add
-  about 3 per signal, independent of W. Clock reads and decoding scalars,
-  outputs and buffers allocate nothing.
-- **`Registry::new` sorts in place now (fixed).** At P = 4,096 the stable
-  sort allocated a scratch buffer that cannot report failure. It is now
-  `sort_unstable_by`, with the key compared first and the input index
-  breaking ties, which is exactly the stable order. The duplicate error
-  still names the first two inputs. Every allocation is fallible: two, at
-  every size.
+- **A round trip keeps two cores busy (CPU/wall 1.96-1.99) because of the
+  host wait, not the coordinator.** The guest and the driver hand off and
+  never run user code at the same time. The wait std uses on Windows spins
+  for about 3-5 us before it sleeps. A handoff takes about 1.5 us, so the
+  thread that just handed off is still spinning when the work comes back.
+  A plain `Mutex` + `Condvar` ping-pong and a `park`/`unpark` ping-pong,
+  with no coordinator, show CPU/wall 1.92-2.01. With 10 us of work per
+  handoff the waiting side falls to 0.28 of wall time, about 5 us of spin
+  per handoff. The repro is a scratch program from the review of PR #83 and
+  is not in the repository.
+- **Coordinator wakeups: a known cost, fixed by per-participant wakeups
+  (next slice).** Every participant parks and resumes on one `Condvar` with
+  `notify_all`. Each park and each resume wakes every waiting participant
+  thread, not only the one whose slot changed, and each woken thread also
+  spins before it sleeps again. This is the contention rows' cost: 64
+  contenders spend 625-657 us of CPU per mutex pair against 51-83 us at 8,
+  and the last of 64 event waiters returns after 567-745 us (p99).
+  Per-participant wakeups wake only the participants whose state changed.
+  That cuts the number of threads that wake and spin. It does not cut the
+  spin per handoff, so a round trip will still show CPU/wall near 2.
+- **Allocations come from the epoch, not from `signal`.** `Waits::signal`
+  allocated 5-7 times in total over 31 signals, the amortized growth of
+  the wait table's ready queue, so 0 per signal in steady state. Each wake
+  takes one epoch, and that epoch makes 3.2-3.3 allocations whatever W is:
+  the coordinator's quiesce and seal request lists and the model port's
+  per-epoch version and lease lists. An import round trip makes 5 for the
+  same reason.
+- **Each checked copy allocates five times; PR #79 should remove that.**
+  `nw_memory::Memory::copy_exact` allocates segment, backing, access, pin
+  and view lists per copy. That affects stack arguments, inputs, strings
+  and every write-back. PR #79 (`rust/nw-memory-copy-fast-path`, not
+  merged here) makes a copy within one mapping allocation-free. It
+  reports, per call (read / write, release, Model backend), 177 / 185 ns
+  before and 26 / 26 ns after at 8 B, 201 / 205 ns before and 47 / 51 ns
+  after at 4 KiB, and exactly 4 allocations at 178 / 179 ns across two
+  mappings. Every copy here stays within one mapping, so the 5, 6, 16 and
+  36 decode allocations should fall to 0, 1, 1 and 1 (the staging buffer),
+  and stack-argument and string decodes should gain about 150 ns per copy.
+  Re-measure after the merge. Clock reads and decoding scalars, outputs and
+  buffers allocate nothing.
+- **`Registry::new` sorts in place (fixed).** At P = 4,096 the stable sort
+  allocated a scratch buffer that cannot report failure. It is now
+  `sort_unstable_by`, comparing the key first and breaking ties by input
+  index, which is exactly the stable order, so the duplicate error still
+  names the first two inputs. Every allocation is fallible: two, at every
+  size.
   - `registry_order_and_duplicate_errors_match_a_stable_sort_at_scale`
     checks the order at P = 4,096, plus 64 scattered copies of one key.
-  - Dropping or reversing the tie-break fails that test. Putting the
-    stable sort back leaves the order unchanged, so only the allocation
-    count catches it.
-  - Measured in the same harness, three runs each, p50 at P = 64 / 512 /
-    4,096: the stable sort took 2.7-2.9 / 55-66 / 595-607 us with 3
-    allocations at 4,096. A `(key, index)` sort key took 6.1 / 71-77 /
-    597-604 us. The comparator chosen takes 5.3 / 64-72 / 540-543 us.
-  - The comparator is the fastest at 4,096, and the 2.6 us it costs at
-    P = 64 happens once per registry.
+    Dropping or reversing the tie-break fails it. Putting the stable sort
+    back leaves the order unchanged, so only the allocation count catches
+    that.
+  - p50 at P = 64 / 512 / 4,096, three runs each in one harness: the
+    stable sort took 2.7-2.9 / 55-66 / 595-607 us (3 allocations at
+    4,096), a `(key, index)` sort key 6.1 / 71-77 / 597-604 us, and the
+    chosen comparator 5.3 / 64-72 / 540-543 us. The comparator is fastest
+    at 4,096, and its extra 2.6 us at P = 64 is paid once per registry.
 
 ### Decisions
 
 - **Decision: one integration-test binary with a counting global allocator,
   OS counters declared in the file, and `#[ignore]` benchmarks.** This
-  reuses the repository's patterns: the allocation counter in
-  `nw-shader/tests/structurize_memory.rs` and ignored measurement tests run
-  with `--ignored --nocapture`. It adds no dependency, leaves CI time
-  unchanged and keeps service sources untouched.
-- **Decision: CPU time on Windows from `QueryProcessCycleTime`, not
-  `GetProcessTimes`.** `GetProcessTimes` moves in 15.625 ms steps, measured,
-  which is coarser than most rows. Process cycle time is exact, and one
-  calibration converts it to time.
+  reuses the allocation counter in `nw-shader/tests/structurize_memory.rs`
+  and the repository's ignored measurement tests. It adds no dependency, no
+  benchmark runs in CI, and service sources stay untouched.
+- **Decision: Windows CPU time from `QueryProcessCycleTime`, with the read
+  cost measured per probe.** `GetProcessTimes` moves in 15.625 ms steps.
+  The cycle counter is exact, but one read costs 5-15 us depending on the
+  live threads. A single constant measured once was off by several
+  microseconds for single-operation spans, so each probe measures the read
+  cost with the threads live at that moment. Rows put many operations
+  under one probe pair, and any cell the read noise could still move by
+  more than 10% is marked. Batching was the alternative for the
+  single-waiter event row, but a wake span must start at the signal and
+  end at the waiter's return, so that one row stays marked instead.
 - **Decision: no context-switch counts on Windows.** The only source is a
-  whole-system `NtQuerySystemInformation` process and thread snapshot,
-  which costs far more than the operations measured. CPU/wall shows the
-  same effect, extra cores woken, cheaply.
-- **Decision: individual latency samples where an operation takes at least
-  a microsecond, and means of 100 or 1,000 operations below that.**
-  `Instant` has 100 ns resolution, and timing a 40 ns decode alone would
-  mostly measure the clock.
-- **Decision: guest-side steady-state timing.** The earlier per-call
-  columns included the driver's idle wait after the guest exited (up to
-  2 ms over 200 calls, so about 10 us per call). That is a cost of the test
-  harness, not of the service.
-- **Decision: measure the trap path against its own in-seal service time.**
-  No direct bridge exists. Its lower bound with the same semantics is the
-  decode, provider and respond work that "In serve" times.
-- **Decision: keep the coordinator and nw-memory findings out of this
-  branch.** The coordinator wakeup fix is the next slice, and the copy fix
-  is PR #79.
+  whole-system `NtQuerySystemInformation` snapshot, which costs far more
+  than the operations measured. CPU/wall shows how many cores were busy
+  (waking, spinning or working), but it cannot tell those apart; the
+  ping-pong repro separated the spin for the round trip.
+- **Decision: individual samples where an operation takes at least a
+  microsecond, means of 100 or 1,000 below that.** `Instant` has 100 ns
+  resolution.
+- **Decision: measure the trap path against its own in-seal service
+  time.** No direct bridge exists, and its lower bound with the same
+  semantics is the work "In serve" times.
+- **Decision: keep the coordinator and nw-memory fixes out of this
+  branch.** Per-participant wakeups are the next slice, and the copy fix is
+  PR #79.
 
 ### Limits
 
 - Only the model port was measured, on one Windows machine. The real #64
   port, Linux runs (the Linux counter path only compiles) and other CPUs
-  were not. Timings are host-specific, so compare ratios, not absolute
-  values.
-- Small-n rows (15-31 samples) give p95 and p99 close to the maximum.
+  were not. Compare ratios, not absolute values.
 - Process CPU time includes every thread, the reader pool's included. It
-  is not split into guest work and host waiting.
+  is not split into guest work, waiting and spinning.
 - Pool reads (`sync_max = 0`) and seeks behind reads are not in the suite.
   The in-crate measurement still covers the pool.
 - No FPS or end-to-end startup claim follows from these microbenchmarks.
