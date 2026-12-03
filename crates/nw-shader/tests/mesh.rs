@@ -492,7 +492,12 @@ fn unsupported_programs_and_shapes_are_rejected() {
 
 #[test]
 fn allocation_requires_both_counts_to_be_zero_together() {
-    for (vertices, primitives) in [(0, 0), (0, 40), (40, 0), (40, 40)] {
+    for (vertices, primitives, want) in [
+        (0, 0, 0),
+        (0, 40, status::MESH_ALLOCATION),
+        (40, 0, status::MESH_ALLOCATION),
+        (40, 40, 0),
+    ] {
         let fixture = ngg::Fixture {
             name: format!("allocation-{vertices}-{primitives}"),
             module: ngg::module(
@@ -510,11 +515,6 @@ fn allocation_requires_both_counts_to_be_zero_together() {
         };
         let module = lower(&fixture, 1).unwrap();
         let output = evaluate(&module, &fixture, 1, &[0]).unwrap();
-        let want = if (vertices == 0) != (primitives == 0) {
-            status::MESH_ALLOCATION
-        } else {
-            0
-        };
         assert_eq!(output.status, want, "{}", fixture.name);
     }
 }
