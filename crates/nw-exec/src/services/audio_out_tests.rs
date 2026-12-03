@@ -509,3 +509,67 @@ fn device_thread_progress_wakes_driver() {
         assert!(d.iter().enumerate().all(|(i, g)| g[0] == i as u8));
     }
 }
+
+/// The host sink refuses 8 channels before touching a device.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn host_sink_refuses_unestablished_channel_order() {
+    let mut ports = Ports::<u32>::new(Box::new(HostSink), 2, Arc::new(|| {})).unwrap();
+    let f = Format::new(8, Sample::S16, 256, RATE).unwrap();
+    assert_eq!(ports.open(f), Err(Errno::EOPNOTSUPP));
+    assert_eq!(ports.open_ports(), 0);
+}
+
+/// The full port contract over the default Windows device: depth blocking,
+/// device-driven completion and drain. Plays silence. Needs a device.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "needs a host audio output device"]
+fn host_sink_completes_from_the_device() {
+    let signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let s = Arc::clone(&signal);
+    let wake: Wake = Arc::new(move || {
+        *s.0.lock().unwrap() += 1;
+        s.1.notify_all();
+    });
+    let mut ports = Ports::<u32>::new(Box::new(HostSink), 2, wake).unwrap();
+    let f = Format::new(2, Sample::F32, 256, RATE).unwrap();
+    let h = ports.open(f).unwrap();
+    let silence = vec![0u8; f.granule_bytes()];
+    let mut blocked = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let finish = |ports: &mut Ports<u32>, token: u32| loop {
+        let mut done = Vec::new();
+        ports.progress(|t, r| done.push((t, r)));
+        if let Some(&first) = done.first() {
+            assert_eq!(first, (token, Ok(())));
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "device stopped");
+        let wakes = signal.0.lock().unwrap();
+        let seen = *wakes;
+        drop(
+            signal
+                .1
+                .wait_timeout_while(wakes, std::time::Duration::from_millis(100), |w| *w == seen)
+                .unwrap(),
+        );
+    };
+    for i in 0..24 {
+        match ports.output(h, Some(&silence), || Ok::<_, ()>(i)) {
+            Ok(Ok(Step::Done)) => {}
+            Ok(Ok(Step::Blocked)) => {
+                blocked += 1;
+                finish(&mut ports, i);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(blocked > 0, "a 2-deep port must block on real playback");
+    match ports.output(h, None, || Ok::<_, ()>(99)) {
+        Ok(Ok(Step::Done)) => {}
+        Ok(Ok(Step::Blocked)) => finish(&mut ports, 99),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ports.close(h), Ok(None));
+}

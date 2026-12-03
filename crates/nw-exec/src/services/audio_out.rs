@@ -340,6 +340,60 @@ impl<T> Pending<T> {
     }
 }
 
+/// The default Windows output device through `nw_host::audio`. Mono and
+/// stereo only: 8-channel speaker order is not established, so it is
+/// refused (EOPNOTSUPP) rather than played in a guessed order.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub struct HostSink;
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct HostStream(nw_host::audio::WaveOut);
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn host_error(e: nw_host::audio::AudioError) -> DeviceError {
+    match e {
+        nw_host::audio::AudioError::Unsupported => DeviceError::Unsupported,
+        nw_host::audio::AudioError::Lost => DeviceError::Lost,
+    }
+}
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Sink for HostSink {
+    fn open(
+        &mut self,
+        format: Format,
+        depth: u32,
+        wake: Wake,
+    ) -> Result<Box<dyn Stream>, DeviceError> {
+        use nw_host::audio::{Encoding, WaveOut};
+        let channels = match format.channels() {
+            1 => 1,
+            2 => 2,
+            _ => return Err(DeviceError::Unsupported),
+        };
+        let encoding = match format.sample() {
+            Sample::S16 => Encoding::S16,
+            Sample::F32 => Encoding::F32,
+        };
+        WaveOut::open(
+            channels,
+            encoding,
+            format.rate(),
+            format.granule_bytes(),
+            depth as usize,
+            wake,
+        )
+        .map(|out| Box::new(HostStream(out)) as Box<dyn Stream>)
+        .map_err(host_error)
+    }
+}
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Stream for HostStream {
+    fn queue(&mut self, granule: &[u8]) -> Result<(), DeviceError> {
+        self.0.write(granule).map_err(host_error)
+    }
+    fn played(&self) -> Result<u64, DeviceError> {
+        Ok(self.0.played())
+    }
+}
+
 #[cfg(test)]
 #[path = "audio_out_tests.rs"]
 mod tests;

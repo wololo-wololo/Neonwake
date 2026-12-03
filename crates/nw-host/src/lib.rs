@@ -8,6 +8,8 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
 pub mod exec;
 pub mod fault;
 #[cfg(feature = "fault-injection")]
