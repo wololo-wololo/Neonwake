@@ -1118,3 +1118,58 @@ and no guest draw path uses Quad-wave yet. Not tested: other GPUs (AMD's 64-lane
 subgroups among them) and Linux hardware runs, helper buffer stores, pixel exits through
 the loop limit or an unreachable block, DPP row operations past the quad, and packing
 several quads into one wave.
+
+## Validation (WP4c and WP6)
+
+Windows, pinned toolchain, source `d451e067`:
+- **Formatting and lint:** `cargo fmt --check` and Clippy with `-D warnings` are clean.
+- **Workspace tests:** debug and release each pass 653 tests, 0 failures. 56 hardware
+  and SDK tests are ignored by default.
+- **CLI checks:** the replay fixture and `--status` pass.
+
+Hardware runs used an RTX 5090 with driver 617.42 (Vulkan 1.4.351), implicit layers
+disabled and Khronos validation enabled:
+- **nw-shader with ignored tests included** (SPIR-V validation among them): 323 tests
+  pass in debug and in release.
+- **nw-vulkan and nw-replay with ignored tests included:** 126 tests pass in debug and in
+  release, none ignored. `quad_waves_match_the_interpreter_per_quad` draws all twelve
+  quad programs at wave32 and wave64, 359 quads per draw. The Paired `addtid` and
+  reduction fixtures, the absent-lane DPP fixture and the nonzero-`WorkgroupId` dispatch
+  run on the same device.
+
+Mutations were applied one at a time, each after a baseline run that had to pass, with
+the sources restored from Git afterwards and the tree checked clean. Of 23, 22 are
+caught:
+- slot emission: the store's EXEC guard removed, every access using slot 0, helper slot
+  stores suppressed, pixel LDS refused by the stage check, the pixel LDS barrier
+  emitted;
+- slot planning: the lane stride, access width, key spacing, the 64 KiB bound (ignoring
+  the wave, and rejecting a range that ends exactly there), keys only loaded accepted,
+  `Shl` or `IMul` dropping the lane term, an `AND` of constants not a key, atomics
+  accepted by the plan;
+- projection: wave64 not projected, the high word projected from word 0, the lane
+  select inverted, the ballot's word ignored, the early return skipping the selects, and
+  the check or the projection of a word following word 0.
+
+The survivor drops the slots' zero initializer. Keys that are only loaded are rejected,
+so the initial value is read only by a load that precedes every store of its key on
+some path. On the guest that read is undefined, so no defined program can tell the
+difference.
+
+An independent review found no blockers. Its fixes are included:
+- keys that are only loaded are rejected;
+- the address walk is memoized, so planning is O(v + k log k);
+- an `AND` of constants is evaluated;
+- projection complexity is documented as O(n · c) in the worst case;
+- the 64 KiB bound is documented as the address space;
+- the boundary case, planner unit tests, and wave64 masks whose words differ or are
+  swapped.
+
+The review's suggestion of a default-run structural test of the emitted slot code was
+not taken up. Wrong slot emission is caught by the device test above, which the
+mutations show, but not by tests that run without a GPU.
+
+These are authored and structural checks. They are no evidence about the target title.
+No captured pixel program of the target title emits yet, so WP6 has no frame timing. Not tested:
+other GPUs and Linux hardware runs, implicit-LOD sampling, a pixel scalar load needing a
+quad broadcast, two primitives in one draw, and waves inside mesh shaders (WP5).
