@@ -315,8 +315,15 @@ LDS bounds the counts per program (`:1366-1468`). The guest's LDS size is
 - **Primitive id.**
   - v2 holds the primitive id when `PRIMITIVEID_EN` is set and `GS_VGPR_COMP_CNT ≥ 2`
     (`si_state:1476-1480,1595`).
-  - The id counts primitives in the draw. `DISABLE_RESET_ON_EOI` controls the reset
-    across draws (`regs`; semantics beyond the name [inference]).
+  - The id counts primitives within an instance, as Vulkan's `gl_PrimitiveID` does.
+    EOI is end of instance: `GE_CNTL.BREAK_WAVE_AT_EOI` ends a subgroup at an instance's
+    end. `DISABLE_RESET_ON_EOI` (`regs`) disables the primitive-id reset at the end of
+    an instance [inference from the field name and `BREAK_WAVE_AT_EOI`]. Mesa never
+    sets it: no RADV or radeonsi source fetched for this note writes the field.
+  - **Decision:** the subgroup former rejects `DISABLE_RESET_ON_EOI = 1` when primitive
+    ids reach v2 (`PRIMITIVEID_EN = 1` and `GS_VGPR_COMP_CNT ≥ 2`). Because: the host
+    resets the id per instance as Vulkan does, and an id that runs across instances has
+    neither a fixture nor a confirmed meaning.
   - An NGG VS passes it to the pixel shader as a per-vertex parameter stored on the
     provoking vertex (`ngg:245-268`).
 
