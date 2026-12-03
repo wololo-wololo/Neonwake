@@ -1966,3 +1966,6 @@ fn dropping_dispatcher_closes_its_descriptors_only() {
     services.close_file(other).unwrap();
     assert_eq!(services.open_files().unwrap(), 0);
 }
+
+#[path = "dispatch_audio_tests.rs"]
+mod audio;

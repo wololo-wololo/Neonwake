@@ -2,10 +2,8 @@
 
 `nw_exec::services::audio_out` is the device-submission half of #137: a
 port table over a host audio device. It does not decode media and has no
-media provider. It is not yet a `Service` and no import binds to it; the
-abstract services and their dispatcher wiring follow once the service family
-mask (#132) can take new variants. Binding a console import to them is the
-private requirement matrix's decision.
+media provider. Three abstract services expose it (see Services below). Binding a console
+import to them is the private requirement matrix's decision.
 
 ## Contract
 
@@ -39,6 +37,38 @@ private requirement matrix's decision.
   discards unplayed granules, and returns the blocked caller's token for the
   driver to answer ECANCELED, as a closed event's waiters are. `drain`
   removes every blocked token for session cancellation and keeps the ports.
+
+## Services
+
+`Service::AudioOutOpen`, `AudioOutOutput` and `AudioOutClose` form one
+catalog family. They run over the sink a driver installs with
+`Dispatcher::install_audio(sink, depth)`. Without a sink, a call to any of
+them stops the session (`UnsupportedProfile`), never a guest success.
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `AudioOutOpen` | channels (u32), sample (u32: 0 S16, 1 F32, else EINVAL), granule frames (u32), rate (u32) | handle (i64), or a negated errno |
+| `AudioOutOutput` | handle (u64), granule address (u64; 0 drains) | 0 (int), or a negated errno |
+| `AudioOutClose` | handle (u64) | 0 (int), or a negated errno |
+
+- Output checks the handle first (EBADF). It then checks the whole granule
+  for read permission (EFAULT if any byte is unmapped or unreadable;
+  read-only memory is a valid source), and copies it in one checked read
+  into a 64 KiB scratch buffer that is reused by every call.
+- A full port blocks the caller (`Coordinator::block`). A stream's wake sets
+  a flag and notifies the driver, so `has_ready` seals an epoch, and
+  `complete_ready` collects device progress and answers ready callers with
+  the output result. A caller that blocked in the current epoch is answered
+  in the next one, because the coordinator does not complete a wait in the
+  epoch it began (`room_within_the_blocking_epoch_is_answered_in_the_next`).
+- Close answers a caller blocked on the port with ECANCELED in the next
+  completion, and `drain` returns every blocked or ready audio token for
+  session cancellation.
+
+Decision: an install method instead of a new `Dispatcher::new` parameter,
+because only drivers that admit audio need a sink. A missing sink is a
+first-stop host failure, enforced by
+`a_call_without_an_installed_sink_stops_the_session`.
 
 ## Costs
 
