@@ -89,7 +89,9 @@ host FS/GS changes and guest unwinding.
   Decision: the coordinator treats `tp` as an opaque guest address and does
   not depend on the TCB/DTV/static block layout — because a checked
   `tp + displacement` access is correct for any layout; #66 owns the layout
-  (`TlsLayout`) and hands the coordinator only `tp`.
+  (`TlsLayout`) and hands the coordinator only `tp`. Implemented: no
+  coordinator type stores a TCB/DTV offset; the participant API has no
+  layout parameter.
 
 ## Interface
 
@@ -193,7 +195,9 @@ real `nw-memory` ownership:
   a new port. Decision: #64's native port follows the same rule — because
   a failed `begin` is all or nothing, so the port holds no ownership worth
   keeping, and handing it back would add a second, half-started port state
-  to every port method's phase check.
+  to every port method's phase check. Implemented: `Coordinator::start(port,
+  mode)` takes the port by value; `code_pins_block_epochs_and_writers_of_their_backing_until_released`
+  gets `Busy` from `start` and builds a new port for the retry.
 
 A model result is never native evidence, never a successful target fallback
 and never a GPU completion.
@@ -383,6 +387,8 @@ Known limits of this slice, to resolve in those slices:
   match the participant limit. A quiesce, unfreeze, edit and refreeze
   transition is #64's later extension for heap/VM growth; it must require a
   `Sealed` epoch and reject every capability of the old space as stale.
+  Implemented by #66's `ThreadPool` (#70), which maps every slot before the
+  freeze; this coordinator's `prepare` freezes with a `MappingSnapshot`.
 - A blocking import keeps every participant parked until it is answered, and
   `resume` requires every request to be answered. A guest wait on another
   guest thread therefore needs a blocked state outside the roster, so the
@@ -399,7 +405,10 @@ Known limits of this slice, to resolve in those slices:
   every service ordered against guest memory, and no measurement yet shows
   the stop cost matters. A later fast path is a #63 change for services
   declared memory-free, taken only when a benchmark shows the need; it lends
-  no memory, so #64's port is unaffected.
+  no memory, so #64's port is unaffected. Implemented: `Participant::call`
+  always parks and posts a request
+  (`import_is_a_phase_transfer_with_a_blocking_wait_outside_access`,
+  `a_pending_import_closes_admission_before_quiescence`).
 
 ## Decisions at the #64 boundary
 
@@ -409,21 +418,34 @@ Known limits of this slice, to resolve in those slices:
   `nw-exec`, which depends on `nw-memory`, so an implementation in
   `nw-memory` would create a dependency cycle; `ModelPort` already sits
   there. #64 owns the `nw-memory` primitives the adapter calls (placement
-  planner, native views, sealing).
+  planner, native views, sealing). Implemented: `MemoryPort` in
+  `crates/nw-exec/src/coordinator.rs`, with `ModelPort` beside it
+  (`port_rejects_out_of_order_stale_and_duplicate_operations`).
 - **Address mode.** Decision: CheckedTranslated first; ExactNative only
   after #64's representability planner proves identity placement — because
   CheckedTranslated works for every layout, and a failed proof must never
   widen guest access. #64's planner must report a proof or a reason, never
-  a host bias.
+  a host bias. Implemented: `Coordinator::start` rejects ExactNative on a
+  model port with `UnsupportedProfile`
+  (`model_port_is_never_native_and_logs_the_full_cycle`).
 - **Phase ownership.** Decision: a single driver owns every phase change,
   and imports are parked requests — because it gives one total order of
   epochs for sealing and no reentrant host call holds guest memory.
+  Implemented: `quiesce`/`seal`/`resume` take the driver's capabilities and
+  `resume` refuses unanswered requests
+  (`import_is_a_phase_transfer_with_a_blocking_wait_outside_access`,
+  `every_participant_acknowledges_and_a_late_writer_is_sealed`).
 - **Busy and terminal failures.** Decision: Busy on resume hands the seal
   back; a quiescence timeout and a lost participant are terminal and retain
   ownership — because a participant that did not stop may still write, so
   releasing its backings could publish torn bytes. #64's port must keep
-  ownership on these paths until `Memory::shutdown`.
+  ownership on these paths until `Memory::shutdown`. Implemented:
+  `begin_is_all_or_nothing_and_resume_busy_keeps_the_seal`,
+  `resume_busy_keeps_the_seal_for_a_later_attempt`,
+  `unacknowledged_helper_times_out_and_closes_the_session`,
+  `lost_participant_is_not_an_acknowledgment`.
 - **Code pins.** Decision: writable aliases of pinned code block epoch start
   until the frames retire — because a guest write to live translated code
   is self-modifying code, which stays rejected. #64's `begin` must return
-  `Memory(Busy)` for a writable alias of a pinned backing.
+  `Memory(Busy)` for a writable alias of a pinned backing. Implemented:
+  `code_pins_block_epochs_and_writers_of_their_backing_until_released`.
