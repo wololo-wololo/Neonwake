@@ -118,6 +118,30 @@ fn reserved_bits_are_rejected_one_at_a_time() {
             );
         }
     }
+    // Undefined bits worked out from gfx103.json independently of the masks.
+    let undefined = [
+        (R::SpiShaderPgmRsrc1Gs, 22),
+        (R::SpiShaderPgmRsrc1Gs, 28),
+        (R::VgtShaderStagesEn, 27),
+        (R::VgtShaderStagesEn, 31),
+        (R::GeCntl, 20),
+        (R::GeNggSubgrpCntl, 18),
+        (R::GeMaxOutputPerSubgroup, 10),
+        (R::VgtPrimitiveType, 6),
+        (R::VgtGsOutPrimType, 6),
+        (R::VgtGsOutPrimType, 14),
+        (R::VgtGsOutPrimType, 28),
+        (R::PaClVteCntl, 6),
+        (R::PaClVteCntl, 12),
+    ];
+    for (register, bit) in undefined {
+        let value = baseline().get(register).unwrap() | 1 << bit;
+        assert_eq!(
+            with(register, value),
+            rejected(register, "reserved", 1 << bit),
+            "{register:?} bit {bit}"
+        );
+    }
     // The defined fields of each layout are not reserved.
     assert_eq!(R::SpiShaderPgmRsrc2Gs.reserved(), 0);
     assert_eq!(R::VgtGsOnchipCntl.reserved(), 0);
@@ -137,6 +161,32 @@ fn unmodelled_fields_are_rejected_by_name() {
                 "{field}"
             );
         }
+    }
+    // The table's bit ranges, worked out from gfx103.json independently.
+    let fields = [
+        (R::SpiShaderPgmRsrc1Gs, 20, 20, "PRIV"),
+        (R::SpiShaderPgmRsrc2Gs, 0, 0, "SCRATCH_EN"),
+        (R::SpiShaderPgmRsrc2Gs, 6, 6, "TRAP_PRESENT"),
+        (R::SpiShaderPgmRsrc2Gs, 7, 15, "EXCP_EN"),
+        (R::SpiShaderPgmRsrc2Gs, 18, 18, "OC_LDS_EN"),
+        (R::SpiShaderPgmRsrc2Gs, 28, 31, "SHARED_VGPR_CNT"),
+        (R::VgtShaderStagesEn, 0, 1, "LS_EN"),
+        (R::VgtShaderStagesEn, 2, 2, "HS_EN"),
+        (R::VgtShaderStagesEn, 6, 7, "VS_EN"),
+        (R::VgtShaderStagesEn, 8, 8, "DYNAMIC_HS"),
+        (R::VgtShaderStagesEn, 9, 9, "DISPATCH_DRAW_EN"),
+        (R::VgtShaderStagesEn, 24, 24, "NGG_WAVE_ID_EN"),
+    ];
+    for (register, lo, hi, field) in fields {
+        assert_eq!(
+            with_field(register, lo, hi, 1),
+            rejected(register, field, 1)
+        );
+        let all = u32::MAX >> (31 - (hi - lo));
+        assert_eq!(
+            with_field(register, lo, hi, all),
+            rejected(register, field, all)
+        );
     }
 }
 
