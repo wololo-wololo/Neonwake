@@ -363,15 +363,19 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     };
     const LONG: Duration = WAIT;
     let at = |index: u64| f::TEXT + index * 4096;
-    let functions = vec![
+    // Spin variant v (0: depth 0, 1: depth 8, 2 and 3: the same after an
+    // import, so a driver can see it start) of back-edge form EDGES[e]: the
+    // `Jnz` spins are functions 4 to 7, the other forms 21 to 32.
+    let spin_at = |e: usize, v: usize| if e == 0 { 4 + v } else { 17 + 4 * e + v };
+    let mut functions = vec![
         f::counted_loop(false, false),
         f::counted_loop(false, true),
         f::counted_loop(true, false),
         f::counted_loop(true, true),
-        f::spin(at(4), false, false),
-        f::spin(at(5), true, false),
-        f::spin(at(6), false, true),
-        f::spin(at(7), true, true),
+        f::spin(at(4), false, false, f::Edge::Jnz),
+        f::spin(at(5), true, false, f::Edge::Jnz),
+        f::spin(at(6), false, true, f::Edge::Jnz),
+        f::spin(at(7), true, true, f::Edge::Jnz),
         f::poll_preserves_flags(),
         f::poll_preserves_arguments(),
         f::service_then_spin(at(10)),
@@ -379,7 +383,26 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
         f::tls_then_write(at(12), None),
         f::write_data(at(13)),
         f::tls_then_write(at(14), Some(at(13))),
+        // Unconditional back-edges with forward exits, then their polls'
+        // preservation fixtures (#63).
+        f::jmp_counted_loop(false, false),
+        f::jmp_counted_loop(false, true),
+        f::jmp_counted_loop(true, false),
+        f::jmp_counted_loop(true, true),
+        f::jmp_poll_preserves_flags(),
+        f::jmp_poll_preserves_arguments(),
     ];
+    for (e, edge) in f::EDGES.into_iter().enumerate().skip(1) {
+        for v in 0..4 {
+            let index = spin_at(e, v);
+            assert_eq!(index, functions.len(), "spin_at must match the push order");
+            functions.push(f::spin(at(index as u64), v % 2 == 1, v >= 2, edge));
+        }
+    }
+    // JMPs taken with ZF set (back-edge, forward): functions 33 and 34.
+    let zf = functions.len();
+    functions.push(f::jmp_with_zf_set());
+    functions.push(f::forward_jmp_with_zf_set());
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
@@ -395,21 +418,39 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     // The guest entry RSP of participant runs. No run here posts a request,
     // so nothing is copied there.
     let stack = GuestVa(0x10ff8);
+    // The longest quiescence of a running loop, start to every participant
+    // parked: evidence for the bound, which `quiesce(LONG)` enforces.
+    let slowest = std::cell::Cell::new(Duration::ZERO);
     for round in 0..rounds {
-        // Exact counts on the poll's fast path: no slow poll is taken.
+        // Exact counts on the poll's fast path: no slow poll is taken. Each
+        // `JMP` loop (15 to 18) returns what its `Jnz` twin (0 to 3) does.
         let polls = runtime.safepoint_polls();
-        for entry in &declarations[..4] {
+        for (index, entry) in declarations[..4].iter().enumerate() {
+            let twin = declarations[15 + index].address;
             for n in [1u64, 1000, 1_000_000] {
                 let value = runtime.run(entry.address, [n, 0, 0, 0, 0, 0], &[], idle())?;
-                ensure(value == 3 * n)?;
+                let jmp = runtime.run(twin, [n, 0, 0, 0, 0, 0], &[], idle())?;
+                ensure(value == 3 * n && jmp == value)?;
             }
         }
+        // A JMP is unconditional: taken with ZF set, back and forward.
+        let back = runtime.run(declarations[zf].address, [0; 6], &[], idle())?;
+        let forward = runtime.run(declarations[zf + 1].address, [0; 6], &[], idle())?;
+        ensure(back == 9 && forward == 0)?;
         ensure(runtime.safepoint_polls() == polls)?;
-        // Three slow polls per forced check, none on the fast path.
+        // Three slow polls per forced check, none on the fast path: `Jnz`
+        // back-edges, then `JMP` back-edges and a conditional self-loop.
         runtime.check_poll_preservation(declarations[8].address, declarations[9].address)?;
         ensure(runtime.safepoint_polls() == polls + 9)?;
-        // Cancellation stops an entered loop at its next poll (depth 0 and 8).
-        for entry in &declarations[6..8] {
+        runtime.check_poll_preservation(declarations[19].address, declarations[20].address)?;
+        ensure(runtime.safepoint_polls() == polls + 18)?;
+        // Cancellation stops an entered loop of every form at its next poll
+        // (depth 0 and 8).
+        let entered: Vec<_> = (0..f::EDGES.len())
+            .flat_map(|e| [spin_at(e, 2), spin_at(e, 3)])
+            .map(|index| declarations[index])
+            .collect();
+        for entry in &entered {
             let cancel = idle();
             let (calls, polls) = (runtime.import_calls(), runtime.safepoint_polls());
             let (entered, result) = std::thread::scope(|scope| {
@@ -431,9 +472,11 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
         }
         // A coordinator stops a loop that makes no import: three quiesce and
         // resume rounds then cancel while sealed, cancel while running, and
-        // close while parked. Alternate depth 0 and depth 8 loops.
-        let spin = declarations[4 + round % 2].address;
-        for (resumes, ending) in [(3, 0), (0, 1), (0, 2)] {
+        // close while parked, for every back-edge form. Alternate depth 0
+        // and depth 8 loops.
+        let ends = [(3, 0), (0, 1), (0, 2)];
+        for (e, (resumes, ending)) in (0..f::EDGES.len()).flat_map(|e| ends.map(|end| (e, end))) {
+            let spin = declarations[spin_at(e, round % 2)].address;
             let port = ModelPort::new(model.clone());
             let coordinator = Coordinator::start(port, AddressMode::CheckedTranslated)?;
             let participant = coordinator.enter()?;
@@ -443,9 +486,10 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
                 let worker = scope
                     .spawn(move || runtime.run_participant(spin, [0; 6], &[], participant, stack));
                 let stop = || {
-                    coordinator
-                        .quiesce(LONG)
-                        .and_then(|q| coordinator.seal(q).map_err(|e| e.1))
+                    let start = Instant::now();
+                    let quiesced = coordinator.quiesce(LONG);
+                    slowest.set(slowest.get().max(start.elapsed()));
+                    quiesced.and_then(|q| coordinator.seal(q).map_err(|e| e.1))
                 };
                 let mut driven = Ok(());
                 for resume in 0..resumes {
@@ -612,7 +656,8 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
     println!(
-        "loops passed rounds={rounds} counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=2"
+        "loops passed rounds={rounds} counts=26 preserved=18 cancelled=8 coordinator=12 sticky=2 exits=3 callback=1 tls-error=2 max-quiesce-us={}",
+        slowest.get().as_micros()
     );
     Ok(())
 }
@@ -1208,7 +1253,9 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
             stack_bytes: 16 << 10,
             guard_bytes: 16 << 10,
         };
-        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)?;
+        // Failure aborts this private Memory; no caller retries its addresses.
+        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)
+            .map_err(|error| error.error())?;
         let coordinator = Coordinator::start(
             ModelPort::new(memory.clone()),
             AddressMode::CheckedTranslated,
@@ -1686,12 +1733,11 @@ fn threads_bench() -> Result<(), nw_exec::Error> {
         stack_bytes: 16 << 10,
         guard_bytes: 16 << 10,
     };
-    let pool = Arc::new(Mutex::new(ThreadPool::new(
-        &memory,
-        plan,
-        &[&7u64.to_le_bytes()],
-        config,
-    )?));
+    // Failure aborts this private Memory; no caller retries its addresses.
+    let pool = Arc::new(Mutex::new(
+        ThreadPool::new(&memory, plan, &[&7u64.to_le_bytes()], config)
+            .map_err(|error| error.error())?,
+    ));
     let coordinator = Coordinator::start(
         ModelPort::new(memory.clone()),
         AddressMode::CheckedTranslated,
@@ -1799,6 +1845,13 @@ fn bench() -> Result<(), nw_exec::Error> {
         nested(false),
         nested(true),
         f::import_loop(f::TEXT + 2 * 4096),
+        // The same nested loop with an unconditional inner back-edge (#63):
+        // O: mov rax, rsi; mov rdi, rax; I: dec rdi; jz X; jmp I;
+        // X: dec edx; jnz O; ret.
+        vec![
+            0x48, 0x89, 0xf0, 0x48, 0x89, 0xc7, 0x48, 0xff, 0xcf, 0x74, 2, 0xeb, 0xf9, 0xff, 0xca,
+            0x75, 0xef, 0xc3,
+        ],
     ])?;
     let runtime = Runtime::new(audit(&program, &declarations)?)?;
     let best = |reps: usize, total: u64, run: &dyn Fn() -> Result<(), Error>| {
@@ -1827,6 +1880,15 @@ fn bench() -> Result<(), nw_exec::Error> {
         })?;
         let polled = translated(0, n, k)?;
         println!("n={n} k={k} no-poll={none:.3} ns/iter polled={polled:.3} ns/iter");
+    }
+    for n in [1_000u64, 1_000_000, 100_000_000] {
+        let k = 100_000_000 / n;
+        let none = best(5, n * k, &|| {
+            baseline_jmp(n, k);
+            Ok(())
+        })?;
+        let polled = translated(3, n, k)?;
+        println!("n={n} k={k} jmp no-poll={none:.3} ns/iter polled={polled:.3} ns/iter");
     }
     for (n, k) in [(1_000u64, 100), (100_000, 1), (1_000_000, 1)] {
         let tls = translated(1, n, k)?;
@@ -1880,6 +1942,31 @@ fn bench() -> Result<(), nw_exec::Error> {
         println!("n={n} participant-import={import:.1} ns/import");
     }
     runtime.close()
+}
+
+/// `k` times a loop of `n` iterations (`dec; jz out; jmp`), with no poll;
+/// `n` and `k` are at least 1.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn baseline_jmp(n: u64, k: u64) {
+    // SAFETY: as for `baseline`: only the declared registers, no memory or
+    // stack, and the two `dec`s count `n` and `k` (>= 1) down to zero.
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "mov {i}, {n}",
+            "3:",
+            "dec {i}",
+            "jz 4f",
+            "jmp 3b",
+            "4:",
+            "dec {k}",
+            "jnz 2b",
+            n = in(reg) std::hint::black_box(n),
+            k = inout(reg) std::hint::black_box(k) => _,
+            i = out(reg) _,
+            options(nomem, nostack),
+        );
+    }
 }
 
 /// `k` times a loop of `n` iterations (`dec; jnz`), with no poll; `n` and
