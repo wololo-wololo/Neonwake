@@ -348,9 +348,12 @@ pub struct Stats {
     pub register_writes: u64,
     /// Register groups rehashed for pipeline keys.
     pub groups_rehashed: u64,
-    /// Times one of the decoder's reused buffers had to grow. Zero once the
-    /// decoder has seen a submission at least as large. The memory snapshot's
-    /// own per-call bookkeeping isn't included; see `docs/GPU_COMMANDS.md`.
+    /// Times one of the decoder's reused output, key, word or read buffers
+    /// had to grow. Zero once the decoder has seen a submission with at least
+    /// as many dwords per call level, packets, register and `WRITE_DATA`
+    /// values, draws and dispatches. The call stack, the address-translation
+    /// span list and the memory snapshot's per-call bookkeeping aren't
+    /// counted; see `docs/GPU_COMMANDS.md`.
     pub buffer_growths: u64,
 }
 
@@ -408,9 +411,12 @@ impl Decoder {
     ///
     /// Cost: as [`decode`], plus O(1) per register value, and per draw or
     /// dispatch O(members of the register groups written since the last
-    /// one). Resetting state costs O(registers written by the previous
-    /// submission). Register writes, draws and dispatches allocate nothing
-    /// once the buffers have grown to the submission's size.
+    /// one). Resetting state costs O(G/64 + members of the groups the previous
+    /// submission wrote), for G register groups. Register writes, draws and
+    /// dispatches allocate nothing once the buffers have grown to the
+    /// submission's size. The buffers keep their largest size: up to about
+    /// 48 MiB of read and word buffers after a maximum-size submission, plus
+    /// the largest output.
     pub fn decode(
         &mut self,
         memory: &Memory,
@@ -421,11 +427,15 @@ impl Decoder {
         let start = Instant::now();
         let result = self.run(memory, queue, root, dwords);
         self.stats.time = start.elapsed();
+        if result.is_err() {
+            // Keys index commands the caller never receives.
+            self.keys.clear();
+        }
         result.map(|()| &self.out)
     }
 
-    /// The key at each draw and dispatch of the last successful decode, in
-    /// command order.
+    /// The key at each draw and dispatch of the last decode, in command
+    /// order. Empty after a failed decode.
     pub fn pipeline_keys(&self) -> &[PipelineKey] {
         &self.keys
     }

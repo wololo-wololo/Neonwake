@@ -376,6 +376,183 @@ fn reused_decoder_matches_one_shot_decoding() {
     assert!(keyed > 1000, "{keyed}");
 }
 
+/// Linked buffers, one after another in the same mapping.
+const LINKED: [u64; 4] = [CHILD, CHILD + 0x1000, CHILD + 0x2000, CHILD + 0x3000];
+/// Indirect arguments and index data, never written by the fixtures.
+const ARGS: u64 = BASE + 0x60_0000;
+
+fn link(out: &mut Vec<u32>, queue: Queue, address: u64, dwords: u32, chain: bool) {
+    let valid = match queue {
+        Queue::Graphics => 0,
+        Queue::Compute => 1 << 23,
+    };
+    let control = dwords | valid | u32::from(chain) << 20;
+    packet(
+        out,
+        op::INDIRECT_BUFFER,
+        &[address as u32, (address >> 32) as u32, control],
+    );
+}
+
+/// State, memory writes and indirect-argument setup, valid on `queue`.
+fn state_ops(rng: &mut Rng, queue: Queue, out: &mut Vec<u32>, written: &mut u64) {
+    let graphics = queue == Queue::Graphics;
+    for _ in 0..rng.next(8) {
+        match rng.next(9) {
+            0 => set(
+                out,
+                op::SET_SH_REG,
+                rng.next(0x3F0) as u32,
+                &[rng.next(3) as u32],
+            ),
+            1 if graphics => set(
+                out,
+                op::SET_CONTEXT_REG,
+                rng.next(0x3F0) as u32,
+                &[rng.next(3) as u32, 1],
+            ),
+            2 => compute_state(out),
+            3 if graphics => {
+                packet(out, op::INDEX_TYPE, &[rng.next(3) as u32]);
+                packet(out, op::NUM_INSTANCES, &[1]);
+                packet(out, op::INDEX_BASE, &[ARGS as u32, (ARGS >> 32) as u32]);
+                packet(out, op::INDEX_BUFFER_SIZE, &[1 + rng.next(8) as u32]);
+            }
+            4 if graphics => packet(
+                out,
+                op::SET_BASE,
+                &[1, ARGS as u32 + 4 * rng.next(4) as u32, (ARGS >> 32) as u32],
+            ),
+            5 => {
+                let dst = SCRATCH + *written;
+                *written += 16;
+                packet(
+                    out,
+                    op::DMA_DATA,
+                    &[
+                        0,
+                        ARGS as u32,
+                        (ARGS >> 32) as u32,
+                        dst as u32,
+                        (dst >> 32) as u32,
+                        16,
+                    ],
+                );
+            }
+            6 => {
+                let dst = SCRATCH + *written;
+                *written += 8;
+                packet(
+                    out,
+                    op::RELEASE_MEM,
+                    &[
+                        0x28 | 5 << 8,
+                        1 << 29,
+                        dst as u32,
+                        (dst >> 32) as u32,
+                        7,
+                        0,
+                        0,
+                    ],
+                );
+            }
+            _ => packet(out, op::NOP, &[]),
+        }
+    }
+}
+
+/// Draws and dispatches, direct and indirect, valid on `queue`.
+fn work_ops(rng: &mut Rng, queue: Queue, out: &mut Vec<u32>) {
+    for _ in 0..rng.next(6) {
+        match (rng.next(4), queue) {
+            (0, Queue::Graphics) => packet(out, op::DRAW_INDEX_AUTO, &[3, 2]),
+            (1, Queue::Graphics) => packet(out, op::DRAW_INDIRECT, &[0, 0, 0, 2]),
+            (2, Queue::Graphics) => packet(out, op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]),
+            (_, Queue::Compute) if rng.next(2) == 0 => packet(
+                out,
+                op::DISPATCH_INDIRECT,
+                &[ARGS as u32, (ARGS >> 32) as u32, INITIATOR],
+            ),
+            _ => packet(out, op::DISPATCH_DIRECT, &[1, 2, 1, INITIATOR]),
+        }
+    }
+}
+
+/// A submission whose root calls or chains into up to four linked buffers,
+/// which may themselves call (rejected: too deep) or chain. Returns every
+/// buffer with its address, the root first.
+fn linked_submission(rng: &mut Rng, queue: Queue) -> Vec<(u64, Vec<u32>)> {
+    let mut written = 0;
+    let mut buffers = vec![(0, Vec::new()); LINKED.len()];
+    for i in (0..LINKED.len()).rev() {
+        let mut w = Vec::new();
+        state_ops(rng, queue, &mut w, &mut written);
+        if i + 1 < LINKED.len() && rng.next(2) == 0 {
+            let target = i + 1 + rng.next((LINKED.len() - i - 1) as u64) as usize;
+            let dwords = buffers[target].1.len() as u32;
+            link(&mut w, queue, LINKED[target], dwords, rng.next(3) != 0);
+        }
+        if w.is_empty() {
+            packet(&mut w, op::NOP, &[]);
+        }
+        buffers[i] = (LINKED[i], w);
+    }
+    let mut root = Vec::new();
+    state_ops(rng, queue, &mut root, &mut written);
+    let target = rng.next(LINKED.len() as u64) as usize;
+    let dwords = buffers[target].1.len() as u32;
+    link(&mut root, queue, LINKED[target], dwords, rng.next(4) == 0);
+    work_ops(rng, queue, &mut root);
+    buffers.insert(0, (BASE, root));
+    buffers
+}
+
+/// As above, on submissions with chains, calls from called buffers, indirect
+/// draws and dispatches, DMA and releases, so the per-level word buffers are
+/// reused across chains, calls and submissions.
+#[test]
+fn reused_decoder_matches_one_shot_on_linked_buffers() {
+    let m = memory();
+    put(&m, ARGS, &[3, 1, 0, 0, 0, 0, 0, 0]);
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let mut reused = Decoder::new();
+    let (mut ok, mut linked, mut keyed) = (0, 0, 0);
+    for _ in 0..2000 {
+        let queue = if rng.next(3) == 0 {
+            Queue::Compute
+        } else {
+            Queue::Graphics
+        };
+        let buffers = linked_submission(&mut rng, queue);
+        for (address, words) in &buffers {
+            put(&m, *address, words);
+        }
+        let len = buffers[0].1.len() as u32;
+        let one_shot = decode(&m, queue, GuestVa(BASE), len);
+        let mut fresh = Decoder::new();
+        assert_eq!(
+            fresh.decode(&m, queue, GuestVa(BASE), len).cloned(),
+            one_shot
+        );
+        assert_eq!(
+            reused.decode(&m, queue, GuestVa(BASE), len).cloned(),
+            one_shot
+        );
+        assert_eq!(reused.pipeline_keys(), fresh.pipeline_keys());
+        if let Ok(d) = &one_shot {
+            ok += 1;
+            linked += usize::from(d.buffers.len() > 2);
+            keyed += reused.pipeline_keys().len();
+        } else {
+            assert!(reused.pipeline_keys().is_empty());
+        }
+    }
+    assert!(
+        ok > 500 && linked > 200 && keyed > 500,
+        "{ok} {linked} {keyed}"
+    );
+}
+
 /// Decision: every submission starts with no register written. A dispatch
 /// whose program registers were set only by an earlier submission fails
 /// with `MissingState`, as with one-shot decoding.
@@ -562,9 +739,12 @@ fn steady_state_decoding_does_not_allocate_per_packet() {
     assert!(cold.stats().buffer_growths > 0);
 }
 
-/// Allocations of one steady-state submission: the mapping snapshot, the
-/// span list, and one node each of the lease map, the fetched-backing map
-/// and that backing's interval set.
+/// Allocations of one steady-state submission of a single buffer with no
+/// writes: the mapping snapshot, the span list, and one node each of the
+/// lease map, the fetched-backing map and that backing's interval set. A
+/// tripwire: the property is that the count doesn't grow with the frame,
+/// asserted above, but a change here (including in how std's maps allocate)
+/// should be looked at.
 const STEADY_ALLOCATIONS: u64 = 5;
 
 fn percentile(sorted: &[u64], p: usize) -> u64 {

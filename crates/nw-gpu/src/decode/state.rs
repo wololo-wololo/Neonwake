@@ -41,8 +41,10 @@ const SH_COMPUTE: u32 = 0x200;
 type Ranges = &'static [(RegSpace, u32, u32)];
 
 /// Named groups: half-open register offset ranges in their space, following
-/// AMD's public GFX10 register map. Each group stays in one space.
-const NAMED: [(&str, Ranges); 17] = {
+/// AMD's public GFX10 register map. Each group stays in one space. State that
+/// changes per draw (user data, viewports) is kept in small groups, so a draw
+/// rehashes few registers.
+const NAMED: [(&str, Ranges); 40] = {
     use RegSpace::{Context as C, Sh as S, Uconfig as U};
     [
         // DB_* surface and control, stencil control and reference masks,
@@ -56,12 +58,12 @@ const NAMED: [(&str, Ranges); 17] = {
                 (C, 0x203, 0x204),
             ],
         ),
-        // Window offset and scissors, per-viewport scissors and depth
-        // ranges, viewport transforms and user clip planes.
-        (
-            "viewport",
-            &[(C, 0x080, 0x08E), (C, 0x090, 0x0D4), (C, 0x10F, 0x187)],
-        ),
+        // Window offset and scissors, per-viewport scissors and depth ranges.
+        ("scissor", &[(C, 0x080, 0x08E), (C, 0x090, 0x0D4)]),
+        // PA_CL_VPORT_XSCALE..ZOFFSET for 16 viewports.
+        ("viewport", &[(C, 0x10F, 0x16F)]),
+        // PA_CL_UCP_0..5.
+        ("clip-planes", &[(C, 0x16F, 0x187)]),
         // CB_TARGET_MASK, CB_SHADER_MASK, blend constants, CB_BLEND0..7_CONTROL
         // and CB_COLOR_CONTROL.
         (
@@ -81,26 +83,47 @@ const NAMED: [(&str, Ranges); 17] = {
         // CB_COLOR0..7 surface registers.
         ("render-targets", &[(C, 0x318, 0x390)]),
         // Each graphics stage has 64 SH registers: program and resource
-        // registers, then 32 user-data registers at +0x0C.
+        // registers, then 32 user-data registers at +0x0C, grouped by eight.
         ("ps-program", &[(S, 0x000, 0x00C), (S, 0x02C, 0x040)]),
-        ("ps-user-data", &[(S, 0x00C, 0x02C)]),
+        ("ps-user-data", &[(S, 0x00C, 0x014)]),
+        ("ps-user-data", &[(S, 0x014, 0x01C)]),
+        ("ps-user-data", &[(S, 0x01C, 0x024)]),
+        ("ps-user-data", &[(S, 0x024, 0x02C)]),
         ("vs-program", &[(S, 0x040, 0x04C), (S, 0x06C, 0x080)]),
-        ("vs-user-data", &[(S, 0x04C, 0x06C)]),
+        ("vs-user-data", &[(S, 0x04C, 0x054)]),
+        ("vs-user-data", &[(S, 0x054, 0x05C)]),
+        ("vs-user-data", &[(S, 0x05C, 0x064)]),
+        ("vs-user-data", &[(S, 0x064, 0x06C)]),
         // GS and ES.
         (
             "gs-program",
             &[(S, 0x080, 0x08C), (S, 0x0AC, 0x0CC), (S, 0x0EC, 0x100)],
         ),
-        ("gs-user-data", &[(S, 0x08C, 0x0AC), (S, 0x0CC, 0x0EC)]),
+        ("gs-user-data", &[(S, 0x08C, 0x094)]),
+        ("gs-user-data", &[(S, 0x094, 0x09C)]),
+        ("gs-user-data", &[(S, 0x09C, 0x0A4)]),
+        ("gs-user-data", &[(S, 0x0A4, 0x0AC)]),
+        ("es-user-data", &[(S, 0x0CC, 0x0D4)]),
+        ("es-user-data", &[(S, 0x0D4, 0x0DC)]),
+        ("es-user-data", &[(S, 0x0DC, 0x0E4)]),
+        ("es-user-data", &[(S, 0x0E4, 0x0EC)]),
         // HS and LS.
         (
             "hs-program",
             &[(S, 0x100, 0x10C), (S, 0x12C, 0x14C), (S, 0x16C, 0x180)],
         ),
-        ("hs-user-data", &[(S, 0x10C, 0x12C), (S, 0x14C, 0x16C)]),
+        ("hs-user-data", &[(S, 0x10C, 0x114)]),
+        ("hs-user-data", &[(S, 0x114, 0x11C)]),
+        ("hs-user-data", &[(S, 0x11C, 0x124)]),
+        ("hs-user-data", &[(S, 0x124, 0x12C)]),
+        ("ls-user-data", &[(S, 0x14C, 0x154)]),
+        ("ls-user-data", &[(S, 0x154, 0x15C)]),
+        ("ls-user-data", &[(S, 0x15C, 0x164)]),
+        ("ls-user-data", &[(S, 0x164, 0x16C)]),
         // COMPUTE_* dispatch, program and resource registers.
         ("compute-program", &[(S, 0x200, 0x240)]),
-        ("compute-user-data", &[(S, 0x240, 0x250)]),
+        ("compute-user-data", &[(S, 0x240, 0x248)]),
+        ("compute-user-data", &[(S, 0x248, 0x250)]),
         // VGT_PRIMITIVE_TYPE, VGT_INDEX_TYPE, VGT_NUM_INSTANCES and GE_CNTL.
         ("primitive", &[(U, 0x240, 0x260)]),
     ]
@@ -192,6 +215,8 @@ const fn members_of(g: usize) -> (usize, usize) {
 const fn keys_of(g: usize) -> u8 {
     let (first, end) = members_of(g);
     if first == end {
+        // A chunk wholly covered by named groups: never written, so its
+        // contribution is a constant.
         return BOTH;
     }
     let flat = MEMBERS.regs[first] as usize;
@@ -300,6 +325,23 @@ const ZERO: ([u64; GROUPS], [u64; 2]) = {
     (contrib, keys)
 };
 
+/// The groups of context registers, which `CLEAR_STATE` unwrites.
+const CONTEXT_GROUPS: [u64; WORDS] = {
+    let mut mask = [0u64; WORDS];
+    let mut g = 0;
+    while g < GROUPS {
+        let (first, end) = members_of(g);
+        if first < end {
+            let flat = MEMBERS.regs[first] as usize;
+            if flat >= flat_base(RegSpace::Context) && flat < flat_base(RegSpace::Uconfig) {
+                mask[g / 64] |= 1 << (g % 64);
+            }
+        }
+        g += 1;
+    }
+    mask
+};
+
 /// Which work a key is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -361,7 +403,8 @@ impl Shadow {
         flat_base(space) + offset as usize
     }
 
-    /// Every register becomes unwritten. O(touched registers).
+    /// Every register becomes unwritten. O(WORDS + members of touched
+    /// groups).
     pub(super) fn reset(&mut self) {
         let Self {
             values,
@@ -375,10 +418,8 @@ impl Shadow {
 
     /// `CLEAR_STATE`: context registers become unwritten. Their defaults
     /// aren't modelled, so a later read of one finds no value rather than a
-    /// guessed default. O(touched context registers).
+    /// guessed default. O(WORDS + members of touched context groups).
     pub(super) fn clear_context(&mut self) {
-        let context = flat_base(RegSpace::Context)..flat_base(RegSpace::Uconfig);
-        let mut kept = [0; WORDS];
         let Self {
             values,
             written,
@@ -386,15 +427,16 @@ impl Shadow {
             touched,
             ..
         } = self;
-        drain(touched, |g| {
-            let (first, _) = members_of(g);
-            if context.contains(&(MEMBERS.regs[first] as usize)) {
-                unwrite(values, written, dirty, g);
-            } else {
-                set(&mut kept, g);
-            }
-        });
-        *touched = kept;
+        let mut context = [0; WORDS];
+        for ((c, t), &mask) in context
+            .iter_mut()
+            .zip(touched.iter_mut())
+            .zip(&CONTEXT_GROUPS)
+        {
+            *c = *t & mask;
+            *t &= !mask;
+        }
+        drain(&mut context, |g| unwrite(values, written, dirty, g));
     }
 
     /// O(1). Rewriting a register's current value changes nothing.

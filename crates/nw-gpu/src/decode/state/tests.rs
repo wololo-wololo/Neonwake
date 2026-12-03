@@ -107,6 +107,12 @@ fn groups_partition_every_register() {
     assert!(seen.iter().all(|&s| s));
     let (first, end) = members_of(NAMED.iter().position(|n| n.0 == "blend").unwrap());
     assert_eq!(end - first, 2 + 4 + 8 + 1);
+    // The sizes docs/GPU_COMMANDS.md states.
+    assert_eq!(GROUPS, 376);
+    let largest = (0..NAMED.len())
+        .map(|g| members_of(g).1 - members_of(g).0)
+        .max();
+    assert_eq!(largest, Some(140));
 }
 
 /// Only the dirty groups are rehashed; rewriting a current value dirties
@@ -152,4 +158,33 @@ fn written_zero_differs_from_unwritten() {
     shadow.key(Kind::Graphics);
     assert_eq!(shadow.keys, initial);
     assert_eq!(shadow.touched, [0; WORDS]);
+}
+
+/// `CLEAR_STATE` visits only touched context groups: other touched groups
+/// keep their registers and stay touched, untouched ones are never visited.
+#[test]
+fn clear_state_visits_only_context_groups() {
+    let mut shadow = Shadow::new();
+    shadow.write(RegSpace::Sh, 0x0C, 1);
+    shadow.write(RegSpace::Uconfig, 0x3000, 2);
+    shadow.write(RegSpace::Context, 0x1E0, 3);
+    shadow.key(Kind::Graphics);
+    let touched = shadow.touched;
+    shadow.clear_context();
+    let blend = GROUP_OF[Shadow::index(RegSpace::Context, 0x1E0)] as usize;
+    let mut expected = touched;
+    expected[blend / 64] &= !(1 << (blend % 64));
+    assert_eq!(shadow.touched, expected);
+    let mut dirty = [0; WORDS];
+    set(&mut dirty, blend);
+    assert_eq!(shadow.dirty, dirty);
+    assert_eq!(shadow.get(RegSpace::Sh, 0x0C), Some(1));
+    assert_eq!(shadow.get(RegSpace::Uconfig, 0x3000), Some(2));
+    assert_eq!(shadow.get(RegSpace::Context, 0x1E0), None);
+    // Every context register, and nothing else, is in a context group.
+    for (i, &g) in GROUP_OF.iter().enumerate() {
+        let g = g as usize;
+        let context = (flat_base(RegSpace::Context)..flat_base(RegSpace::Uconfig)).contains(&i);
+        assert_eq!(CONTEXT_GROUPS[g / 64] >> (g % 64) & 1 == 1, context);
+    }
 }
