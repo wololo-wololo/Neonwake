@@ -89,12 +89,18 @@ exists for this result.
 | Mesh and wave support | Reconcile launch records, subgroup formation, bound storage and pipelines; supply the required Paired wave64 mesh path on subgroup-32 hardware. Native-only mesh and separate #8 fixtures do not establish the combined path. |
 | Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. A host-authored presentation check does not prove a guest frame. |
 
-The graphics survey covers the #8/#88 stack and #15 optimizations: #96 at
-`2c1ffac3` remains Native-only mesh, #95 supplies separate subgroup formation,
-#92 at `39147106` validates authored host pipeline work, and #106 adds authored
-wave/quad behavior. Cache and descriptor-ring PRs #114, #116, #118 and #119 do not
-create a guest submission or presentation caller. Coordinate changes to those
-interfaces with their owners; do not infer a target frame from those tests.
+The graphics survey covers the #8/#88 stack and #15 optimizations. At the reviewed
+heads, #96 `661b0e7a` fixes wave-count bounds and allocation symmetry but remains
+Native-only mesh; #95 `f8c5b778` supplies separate subgroup formation; #93
+`0610e686` fixes malformed register indexing. #92 `39147106` validates authored
+host pipeline work, and #106 adds authored wave/quad behavior. Cache and
+descriptor-ring PRs #114, #116, #118 and #119 do not create a guest submission or
+presentation caller. #120 `a13dc1fd` retains the upload path after a host-import
+experiment. #122 `e2f4b687` adds reusable decoding, state shadows and pipeline keys;
+its returned result has final state and releases command leases. It still needs
+an ordered submission adapter retaining the exact state and canonical ownership
+for each operation. A cache key cannot replace that authority. Coordinate changes
+to those interfaces with their owners; do not infer a target frame from those tests.
 
 After the first real frame, shader calls, required image formats and atomics,
 ray traversal, input, audio, saves/progression, loading and endurance still need
