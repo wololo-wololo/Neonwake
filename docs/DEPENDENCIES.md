@@ -76,8 +76,14 @@ do not enable that feature. It adds no third-party package or OS binding.
 `nw-loader` has a `test-fixtures` feature that exposes its authored synthetic
 container builders (`container::test_fixtures`) for other crates' tests. Its own
 tests use the same module. `nw-exec` enables it only as a dev dependency, for the
-#67 preflight tests over real linkage reports. Runtime builds never enable it,
-and it adds no third-party package.
+#67 preflight tests over real linkage reports, and so does the `neonwake` CLI, for
+the `startup-check` tests. Runtime builds never enable it, and it adds no
+third-party package.
+
+The `startup-check` command (#66) adds a workspace path dependency from the
+`neonwake` CLI to `nw-host`, only to run its contained worker
+(`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`). The CLI calls no OS binding
+directly and adds no third-party package.
 
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay

@@ -165,7 +165,7 @@ impl Record {
             || counts[1] > MAX_INPUT
             || counts[2] > linkage::MAX_DECLARATIONS as u64
             || counts[3] > MAX_INPUT
-            || counts[4] > 262_144
+            || counts[4] > linkage::Limits::default().symbols as u64
         {
             return None;
         }
@@ -395,6 +395,20 @@ mod tests {
             bad[index] = value;
             assert!(Record::decode(&bad).is_none());
         }
+        // Each count is bounded by the producer's own limit, not a copy of it.
+        let weak = linkage::Limits::default().symbols as u64;
+        let at_limit = Record {
+            reason: Reason::MissingDependency,
+            cleanup_failed: false,
+            counts: [3, 1024, 2, 1, weak],
+        };
+        let over = Record {
+            counts: [3, 1024, 2, 1, weak + 1],
+            ..at_limit
+        }
+        .encode();
+        assert_eq!(Record::decode(&at_limit.encode()), Some(at_limit));
+        assert!(Record::decode(&over).is_none());
         assert!(Record::decode(&good[..55]).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
     }
