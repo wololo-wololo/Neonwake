@@ -65,7 +65,9 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     ///
     /// `request` must be an [`EntryKind::Call`](crate::tls::EntryKind::Call)
     /// entry for the native runtime ([`Runtime::run_entry`]). Errors:
-    /// admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
+    /// [`Error::StaleCapability`] when the pool belongs to another Memory
+    /// (checked before admission or writes), `UnsupportedProfile` when the port
+    /// cannot prove memory identity; admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
     /// participants, `Closed`/`Cancelled`), `Tls(Exhausted)` with every slot
     /// running, `Tls(..)` for an invalid request (including one rejected
     /// after the slot was taken), and the participant's write errors
@@ -82,8 +84,11 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         request: &EntryRequest,
         tag: u64,
     ) -> Result<Self, Error> {
+        let mut slots = lock(pool);
+        coordinator.check_memory(slots.memory())?;
         let mut participant = coordinator.enter()?;
-        let built = lock(pool).start_entry_by(request, |at, bytes| participant.write(at, bytes));
+        let built = slots.start_entry_by(request, |at, bytes| participant.write(at, bytes));
+        drop(slots);
         Self::finish(pool, tag, participant, built)
     }
 
@@ -96,7 +101,8 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     /// next successful `resume`: hand the thread to its host thread after
     /// that and before the next quiesce, or drop it (which exits the
     /// participant and frees the slot). Same costs and errors as `start`,
-    /// without admission's `Busy`.
+    /// without admission's `Busy`. Canonical pool identity is checked before
+    /// reservation or service writes, exactly as for `start`.
     pub fn start_reserved(
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
@@ -104,8 +110,9 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         request: &EntryRequest,
         tag: u64,
     ) -> Result<Self, Error> {
-        let participant = coordinator.reserve(sealed)?;
         let mut slots = lock(pool);
+        coordinator.check_memory(slots.memory())?;
+        let participant = coordinator.reserve(sealed)?;
         let built = coordinator.service(sealed, |access| {
             slots.start_entry_by(request, |at, bytes| access.write(at, bytes))
         });

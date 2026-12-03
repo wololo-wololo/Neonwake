@@ -115,12 +115,23 @@ wrongly sized templates return `Template`; zeroes are never substituted.
 
 Creation publishes nothing until every slot is mapped and a mapping-table read
 shows the window holds only the pool's own mappings, so every guard gap is a hole.
-Any failure unmaps and frees everything already created. If cleanup also fails the
-result is `Rollback { cause, cleanup }`; the pool does not retry, and only
-`Memory::shutdown` reclaims the leftovers. They never become a usable pool.
-Creation also fails with `Memory(Busy)` while another thread is building a mapping
-or holds a mapping snapshot. That failure is rolled back and transient: retry once
-the other operation finishes.
+On failure, `ThreadPool::new` returns `PoolCreateError`. Its `error()` reports the
+original error, or `Rollback { cause, cleanup }` when cleanup also failed. The
+error retains every unfinished backing/mapping record: `pending_regions()` counts
+them and `retry_cleanup()` retries without waiting. After the blocking mapping
+snapshot or backing lease is released, finish cleanup before retrying pool
+creation at the same addresses. Successfully released records are removed; an
+unmapped backing whose free failed stays owned for the next attempt. This costs
+O(T) metadata traversal and at most 2T unmap/free calls per retry, with O(T)
+retained metadata for at most 128 regions. Memory's tree operations add
+O(T(log M + log B)) for M mappings and B backings, plus host release costs.
+
+No failed construction becomes a usable pool. Dropping `PoolCreateError` makes one
+best-effort cleanup attempt; if that is still blocked, the resources remain in
+`Memory` until shutdown. Dropping the error does not prove rollback completed.
+There is deliberately no automatic conversion that discards cleanup ownership
+into the Copy TLS `Error`. Callers that abort the whole memory may report
+`error()` explicitly; callers that continue must retain and retry the owner.
 
 `start()` takes the lowest free slot (64-bit busy mask), copies the shared block
 image (templates, explicit zero tail and padding, DTV generation, and the zeroed
@@ -460,6 +471,16 @@ check, a check against RSP instead of RSP + 8, and an unbalanced return
 reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
 
 ## Guest threads: `nw_exec::thread::GuestThread` (slice 6)
+
+Before admission/reservation or any TLS/frame write, `GuestThread::start` and
+`GuestThread::start_reserved` require the pool's
+canonical `Memory` identity to match the coordinator's port. `ModelPort` compares
+the shared address-space owner in O(1); clones match, independently created
+memories do not even when their guest VA layouts coincide. A mismatch is
+`StaleCapability`; ports that cannot prove identity default to
+`UnsupportedProfile`. Rejection consumes no participant or pool slot and cannot
+overwrite another address space's same-address TLS. This check grants no byte
+access: existing epoch leases and range/permission checks still govern writes.
 
 A guest thread is one pool slot (TLS block and guest stack) bound to one
 coordinator `Participant` and run on the native runtime (Windows x64 only,

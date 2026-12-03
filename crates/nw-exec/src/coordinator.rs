@@ -70,6 +70,11 @@ impl QuiescedEpoch {
 /// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
 pub trait MemoryPort: Send {
     fn kind(&self) -> PortKind;
+    /// Proves that writes through this port target the pool's canonical Memory.
+    /// Ports without this capability reject thread-pool starts before writing.
+    fn check_memory(&self, _memory: &Memory) -> Result<(), Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Freezes mappings and permissions; returns the frozen space identity.
     fn prepare_address_space(&mut self, mode: AddressMode) -> Result<u64, Error>;
     /// Reserves CPU ownership of every accessible backing without waiting, or
@@ -451,6 +456,14 @@ impl Sealed {
 }
 
 impl<P: MemoryPort> Coordinator<P> {
+    /// Checks canonical address-space identity without admitting a participant
+    /// or changing the epoch. O(1) for ModelPort; matching VAs do not suffice.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        let state = self.inner.lock();
+        state.live()?;
+        state.port.check_memory(memory)
+    }
     /// Freezes the address space and begins the first CPU epoch. A model port
     /// cannot be started in [`AddressMode::ExactNative`].
     pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
@@ -1407,6 +1420,13 @@ impl ModelPort {
 }
 
 impl MemoryPort for ModelPort {
+    fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        if self.memory.same_address_space(memory) {
+            Ok(())
+        } else {
+            Err(Error::StaleCapability)
+        }
+    }
     fn kind(&self) -> PortKind {
         PortKind::Model
     }
