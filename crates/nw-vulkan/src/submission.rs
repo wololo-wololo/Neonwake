@@ -1,0 +1,586 @@
+//! Executes one decoded guest submission, in command order, on the
+//! scheduler's queue against canonical guest memory (#142).
+//!
+//! Each command is taken with the authority it had when the command
+//! processor reached it: register state from [`nw_gpu::ordered::Ordered`],
+//! code and descriptors read from canonical memory only once every earlier
+//! command that could write them has been published. Commands are grouped
+//! into scheduler batches; within a batch the scheduler derives barriers
+//! from each operation's accesses, and batches publish in order before the
+//! next is admitted. Anything this slice does not execute is refused with
+//! the command's index: draws, waits that are not already satisfied,
+//! descriptors produced by GPU work that has not run, images, samplers and
+//! device-address accesses.
+
+use crate::schedule::{
+    Binding, Error as ScheduleError, GuestGroups, GuestLaunch, MAX_BINDINGS, MAX_BYTES,
+    MAX_OPERATIONS, Operation, Scheduler, Status, Token,
+};
+use nw_gpu::decode::{Compare, Decoded, Groups, Op};
+use nw_gpu::ordered::{ComputeLaunch, LaunchError, Ordered};
+use nw_memory::{ByteRange, GuestVa, Memory};
+use nw_shader::module_cache::{self, Lowering, ModuleCache};
+use nw_shader::ssa::Stage;
+use nw_shader::ssa::SystemValue;
+use nw_shader::translate::{FloatMode, InitialExec, InputValue, TranslateOptions};
+use nw_shader::wave::{self, DeviceWaves};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Code bytes captured for a program whose length only its decode finds:
+/// the compiler's 16,384-instruction budget, cut at the end of its mapping.
+pub const MAX_PROGRAM_BYTES: u64 = 64 * 1024;
+/// Largest group count per axis every Vulkan device accepts.
+pub const MAX_GROUPS: u32 = 65_535;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The command's launch registers are missing or unmodelled.
+    Launch { command: usize, error: LaunchError },
+    /// The device cannot run the guest wave and workgroup.
+    Wave { command: usize },
+    Module {
+        command: usize,
+        error: module_cache::Error,
+    },
+    /// The program's resources are outside what this slice binds.
+    Resources { command: usize, what: &'static str },
+    /// The command is not executed by this slice.
+    Unsupported { command: usize, what: &'static str },
+    /// A wait whose condition is false once all earlier work published:
+    /// nothing on this queue can make it true.
+    WaitUnsatisfied { command: usize },
+    Memory {
+        command: usize,
+        error: nw_memory::Error,
+    },
+    /// Admission, execution or publication failed for the batch ending
+    /// before `command` (or at the end of the submission).
+    Schedule {
+        command: usize,
+        error: ScheduleError,
+    },
+    /// The batch ending before `command` was not published in time.
+    Timeout { command: usize },
+}
+
+/// What a completed submission did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// One per scheduler batch, in order; each was published before the
+    /// next was admitted.
+    pub tokens: Vec<Token>,
+    pub dispatches: usize,
+    /// Commands executed as buffer writes, copies or fills.
+    pub transfers: usize,
+    /// Command indices of interrupting releases, each reported only after
+    /// its write (if any) and all earlier work were published.
+    pub interrupts: Vec<usize>,
+}
+
+/// Executes decoded submissions on one scheduler. Keeps the module cache
+/// between submissions; the cache is subordinate to canonical memory (a
+/// code write invalidates it) and to each batch, which retains its modules
+/// until it retires.
+pub struct Executor {
+    cache: ModuleCache,
+    waves: DeviceWaves,
+    timeout: Duration,
+}
+
+/// The binding set, operations and side tables of the batch being built.
+#[derive(Default)]
+struct Batch {
+    bindings: Vec<Binding>,
+    /// Bound ranges by start: (end, binding index).
+    ranges: BTreeMap<u64, (u64, usize)>,
+    bytes: usize,
+    operations: Vec<Operation>,
+    launches: Vec<GuestLaunch>,
+    writes: Vec<Vec<u32>>,
+    interrupts: Vec<usize>,
+}
+
+enum Bound {
+    Index(usize),
+    /// Partially overlaps a range of the batch, or the batch is full.
+    Flush,
+}
+
+impl Batch {
+    /// The index of a binding of exactly `range`, adding one if no bound
+    /// range overlaps it. O(log b) for b bindings.
+    fn bind(
+        &mut self,
+        memory: &Memory,
+        range: ByteRange,
+        write: bool,
+    ) -> Result<Bound, nw_memory::Error> {
+        let (start, end) = (range.start().0, range.start().0 + range.len());
+        if let Some((&s, &(e, index))) = self.ranges.range(..=start).next_back()
+            && e > start
+        {
+            if s == start && e == end {
+                self.bindings[index].write |= write;
+                return Ok(Bound::Index(index));
+            }
+            return Ok(Bound::Flush);
+        }
+        if self.ranges.range(start..end).next().is_some() {
+            return Ok(Bound::Flush);
+        }
+        let len = usize::try_from(range.len()).unwrap_or(usize::MAX);
+        if self.bindings.len() == MAX_BINDINGS || self.bytes.saturating_add(len) > MAX_BYTES {
+            return Ok(Bound::Flush);
+        }
+        let mapping = memory.resolve(range)?;
+        self.ranges.insert(start, (end, self.bindings.len()));
+        self.bytes += len;
+        self.bindings.push(Binding {
+            mapping,
+            range,
+            write,
+        });
+        Ok(Bound::Index(self.bindings.len() - 1))
+    }
+
+    /// Whether an output of this batch overlaps `[start, end)`. O(log b).
+    fn outputs_overlap(&self, start: u64, end: u64) -> bool {
+        let before = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &(e, i))| e > start && self.bindings[i].write);
+        before
+            || self
+                .ranges
+                .range(start..end)
+                .any(|(_, &(_, i))| self.bindings[i].write)
+    }
+
+    /// Removes the bindings from index `len` on.
+    fn truncate(&mut self, len: usize) {
+        for binding in self.bindings.drain(len..) {
+            self.ranges.remove(&binding.range.start().0);
+            self.bytes -= binding.range.len() as usize;
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.operations.len() == MAX_OPERATIONS
+    }
+}
+
+/// Byte range of a word-aligned guest V#: its base and records times its
+/// stride (or records bytes without one), rounded up to a word.
+fn buffer_range(v: &[u32]) -> Option<ByteRange> {
+    let base = u64::from(v[0]) | u64::from(v[1] & 0xFFFF) << 32;
+    let stride = u64::from(v[1] >> 16 & 0x3FFF);
+    let bytes = u64::from(v[2]) * stride.max(1);
+    ByteRange::new(GuestVa(base), bytes.next_multiple_of(4)).ok()
+}
+
+/// Translation options for a launch: user data from s0, then the enabled
+/// workgroup-ID SGPRs, thread IDs in v0 up to the launch's count.
+fn options(launch: &ComputeLaunch, wave_size: u32, threads: u32) -> TranslateOptions {
+    let mut options = TranslateOptions::compute(wave_size, u32::from(launch.user_sgprs));
+    let mut sgprs: Vec<(u8, InputValue)> = (0..launch.user_sgprs)
+        .map(|i| (i, InputValue::UserData(u32::from(i))))
+        .collect();
+    let mut next = launch.user_sgprs;
+    for (axis, &enabled) in (0u8..).zip(&launch.workgroup_ids) {
+        if enabled {
+            sgprs.push((next, InputValue::System(SystemValue::WorkgroupId(axis))));
+            next += 1;
+        }
+    }
+    options.sgprs = sgprs;
+    options.vgprs = (0..u16::from(launch.thread_id_components))
+        .map(|a| {
+            (
+                a,
+                InputValue::System(SystemValue::LocalInvocationId(a as u8)),
+            )
+        })
+        .collect();
+    options.shared_vgpr_blocks = launch.shared_vgprs;
+    options.float_mode =
+        FloatMode::from_rsrc1(launch.rsrc1, FloatMode::fp16_overflow_bit(Stage::Compute));
+    options.initial_exec = InitialExec::compute(wave_size, threads);
+    // The strict compiler boundary refuses unmodelled MODE writes.
+    options.strict_mode_writes = true;
+    options
+}
+
+impl Executor {
+    pub fn new(waves: DeviceWaves) -> Self {
+        Self {
+            cache: ModuleCache::new(),
+            waves,
+            timeout: Duration::from_secs(10),
+        }
+    }
+
+    pub fn cache(&self) -> &ModuleCache {
+        &self.cache
+    }
+
+    /// Executes `decoded` to completion: every command's effect is published
+    /// to canonical memory, in order, or the first command that cannot be
+    /// executed is refused. Work before a refusal stays published; nothing
+    /// after it runs.
+    ///
+    /// For C commands, V register values, B bindings per batch and O
+    /// operations: O(V log V + C log V + C log B) host work, plus each
+    /// program's compilation on a module-cache miss and each batch's
+    /// scheduler admission.
+    pub fn execute(
+        &mut self,
+        scheduler: &mut Scheduler,
+        decoded: &Decoded,
+    ) -> Result<Report, Error> {
+        let ordered = Ordered::new(decoded).ok_or(Error::Unsupported {
+            command: 0,
+            what: "submission size",
+        })?;
+        let mut report = Report::default();
+        let mut batch = Batch::default();
+        for command in 0..decoded.commands.len() {
+            if batch.is_full() {
+                self.flush(scheduler, &mut batch, command, &mut report)?;
+            }
+            if let Err(error) = self.command(scheduler, &mut batch, &ordered, command, &mut report)
+            {
+                // The command processor stops at the refused command; what
+                // it already passed still executes, in order.
+                if !matches!(error, Error::Schedule { .. } | Error::Timeout { .. }) {
+                    self.flush(scheduler, &mut batch, command, &mut report)?;
+                }
+                return Err(error);
+            }
+        }
+        self.flush(scheduler, &mut batch, decoded.commands.len(), &mut report)?;
+        Ok(report)
+    }
+
+    /// Executes or queues command `command`.
+    fn command(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        ordered: &Ordered<'_>,
+        command: usize,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let decoded = ordered.decoded();
+        let entry = &decoded.commands[command];
+        match &entry.op {
+            Op::SetRegisters { .. } | Op::ClearState => {}
+            // Every operation already waits for the earlier accesses it
+            // conflicts with, and batches publish in order: these only
+            // order and flush caches the host does not have.
+            Op::Event { .. } | Op::Acquire => {}
+            Op::WriteData { dst, values } => {
+                let words = decoded.data[values.clone()].to_vec();
+                self.write(scheduler, batch, command, *dst, words, report)?;
+            }
+            Op::Release {
+                write, interrupt, ..
+            } => {
+                if let Some((dst, value)) = *write {
+                    let words = if dst.len() == 4 {
+                        vec![value as u32]
+                    } else {
+                        vec![value as u32, (value >> 32) as u32]
+                    };
+                    self.write(scheduler, batch, command, dst, words, report)?;
+                }
+                if *interrupt {
+                    batch.interrupts.push(command);
+                }
+            }
+            Op::Copy { src, dst } => {
+                let i = self.bind_ranges(
+                    scheduler,
+                    batch,
+                    command,
+                    &[(*src, false), (*dst, true)],
+                    report,
+                )?;
+                batch.operations.push(Operation::Copy {
+                    source: i[0],
+                    target: i[1],
+                });
+                report.transfers += 1;
+            }
+            Op::Fill { dst, value } => {
+                let i = self.bind_ranges(scheduler, batch, command, &[(*dst, true)], report)?;
+                batch.operations.push(Operation::Fill {
+                    target: i[0],
+                    value: *value,
+                });
+                report.transfers += 1;
+            }
+            Op::Wait {
+                address,
+                compare,
+                reference,
+                mask,
+            } => {
+                self.flush(scheduler, batch, command, report)?;
+                let mut word = [0; 4];
+                scheduler
+                    .memory()
+                    .read_exact(address.start(), &mut word)
+                    .map_err(|error| Error::Memory { command, error })?;
+                if !satisfied(*compare, u32::from_le_bytes(word) & mask, *reference) {
+                    return Err(Error::WaitUnsatisfied { command });
+                }
+            }
+            Op::Dispatch { .. } => {
+                self.dispatch(scheduler, batch, ordered, command, report)?;
+                report.dispatches += 1;
+            }
+            Op::Draw(_) => {
+                return Err(Error::Unsupported {
+                    command,
+                    what: "draw",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        dst: ByteRange,
+        words: Vec<u32>,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let target = self.bind_ranges(scheduler, batch, command, &[(dst, true)], report)?[0];
+        batch.operations.push(Operation::Write {
+            target,
+            data: batch.writes.len(),
+        });
+        batch.writes.push(words);
+        report.transfers += 1;
+        Ok(())
+    }
+
+    /// Binds every range in one batch, flushing the batch first when one
+    /// of them cannot join it. Bindings added by a failed attempt are
+    /// removed before the flush.
+    fn bind_ranges(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        ranges: &[(ByteRange, bool)],
+        report: &mut Report,
+    ) -> Result<Vec<usize>, Error> {
+        for attempt in 0..2 {
+            let mark = batch.bindings.len();
+            let mut indices = Vec::with_capacity(ranges.len());
+            for &(range, write) in ranges {
+                match batch
+                    .bind(scheduler.memory(), range, write)
+                    .map_err(|error| Error::Memory { command, error })?
+                {
+                    Bound::Index(i) => indices.push(i),
+                    Bound::Flush => break,
+                }
+            }
+            if indices.len() == ranges.len() {
+                return Ok(indices);
+            }
+            batch.truncate(mark);
+            if attempt == 0 {
+                self.flush(scheduler, batch, command, report)?;
+            }
+        }
+        Err(Error::Unsupported {
+            command,
+            what: "overlapping or oversized ranges within one command",
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        ordered: &Ordered<'_>,
+        command: usize,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let launch = ordered
+            .compute_launch(command)
+            .map_err(|error| Error::Launch { command, error })?;
+        let wave_size = if launch.wave32 { 32 } else { 64 };
+        let threads = launch.threads.iter().product::<u32>();
+        let lowering = wave::select(Stage::Compute, wave_size, threads, &self.waves)
+            .map_err(|_| Error::Wave { command })?;
+        let memory_error = |error| Error::Memory { command, error };
+        let code = scheduler
+            .memory()
+            .resolve(ByteRange::new(launch.shader, 4).map_err(memory_error)?)
+            .map_err(memory_error)?;
+        let end = code.range().start().0 + code.range().len();
+        let len = (end - launch.shader.0).min(MAX_PROGRAM_BYTES) & !3;
+        let code_range = ByteRange::new(launch.shader, len).map_err(memory_error)?;
+        // Code an earlier command of this batch writes is read after that
+        // command publishes.
+        if batch.outputs_overlap(launch.shader.0, launch.shader.0 + len) {
+            self.flush(scheduler, batch, command, report)?;
+        }
+        let lowered = self
+            .cache
+            .module(
+                scheduler.memory(),
+                code,
+                code_range,
+                &options(&launch, wave_size, threads),
+                Lowering::Compute {
+                    local_size: launch.threads,
+                    lds_bytes: launch.lds_bytes,
+                    wave: lowering,
+                },
+            )
+            .map_err(|error| Error::Module { command, error })?;
+        let resources = loop {
+            let reads = Mutex::new(Vec::new());
+            let memory = scheduler.memory();
+            let read = |address: u64| {
+                let mut word = [0; 4];
+                memory.read_exact(GuestVa(address), &mut word).ok()?;
+                reads.lock().ok()?.push(address);
+                Some(u32::from_le_bytes(word))
+            };
+            let (resources, _) =
+                nw_shader::memory::materialize_with(&lowered.plan, launch.user_data(), &read)
+                    .map_err(|_| Error::Resources {
+                        command,
+                        what: "descriptors",
+                    })?;
+            let reads = reads.into_inner().unwrap_or_default();
+            // Descriptors written by unpublished work of this batch are read
+            // again once it has published.
+            if !batch.operations.is_empty()
+                && reads.iter().any(|&a| batch.outputs_overlap(a, a + 4))
+            {
+                self.flush(scheduler, batch, command, report)?;
+                continue;
+            }
+            break resources;
+        };
+        let unsupported = |what| Error::Resources { command, what };
+        if !resources.images.is_empty() || !resources.samplers.is_empty() {
+            return Err(unsupported("images or samplers"));
+        }
+        if !resources.device_address_ranges.is_empty() {
+            return Err(unsupported("device addresses"));
+        }
+        if !resources.deferred_table_reads.is_empty() || !resources.bindless_tables.is_empty() {
+            return Err(unsupported("deferred or bindless tables"));
+        }
+        let interface = lowered.module.interface();
+        if resources.buffers.len() != interface.buffers as usize {
+            return Err(unsupported("candidate buffers"));
+        }
+        let mut ranges = Vec::with_capacity(resources.buffers.len() + 1);
+        for v in &resources.buffers {
+            let range = buffer_range(v.as_slice()).ok_or(unsupported("empty buffer"))?;
+            ranges.push((range, true));
+        }
+        if let Groups::Indirect(args) = launch.groups {
+            ranges.push((args, false));
+        } else if let Groups::Direct(groups) = launch.groups
+            && groups.iter().any(|&g| g > MAX_GROUPS)
+        {
+            return Err(Error::Unsupported {
+                command,
+                what: "group count",
+            });
+        }
+        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let bases: Vec<u64> = ranges[..resources.buffers.len()]
+            .iter()
+            .map(|(r, _)| r.start().0)
+            .collect();
+        let control = crate::guest::control(
+            interface,
+            launch.user_data(),
+            &resources.flattened_resource_table,
+            &bases,
+        )
+        .map_err(|_| unsupported("control words"))?;
+        let groups = match launch.groups {
+            Groups::Direct(g) => GuestGroups::Direct(g),
+            Groups::Indirect(_) => GuestGroups::Indirect(indices[resources.buffers.len()]),
+        };
+        batch.operations.push(Operation::Guest {
+            launch: batch.launches.len(),
+        });
+        batch.launches.push(GuestLaunch {
+            module: lowered,
+            control,
+            buffers: indices[..resources.buffers.len()].to_vec(),
+            groups,
+        });
+        Ok(())
+    }
+
+    /// Admits the batch and waits until it is published. A batch whose
+    /// bindings no operation uses yet is dropped without admission.
+    fn flush(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let taken = std::mem::take(batch);
+        if taken.operations.is_empty() {
+            report.interrupts.extend(taken.interrupts);
+            return Ok(());
+        }
+        let schedule = |error| Error::Schedule { command, error };
+        let token = scheduler
+            .submit_guest(
+                &taken.bindings,
+                &taken.operations,
+                taken.launches,
+                taken.writes,
+            )
+            .map_err(schedule)?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            scheduler.poll().map_err(schedule)?;
+            if scheduler.status(token).map_err(schedule)? == Status::CpuVisible {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Timeout { command });
+            }
+            std::thread::yield_now();
+        }
+        report.tokens.push(token);
+        report.interrupts.extend(taken.interrupts);
+        Ok(())
+    }
+}
+
+fn satisfied(compare: Compare, value: u32, reference: u32) -> bool {
+    match compare {
+        Compare::Always => true,
+        Compare::Less => value < reference,
+        Compare::LessEqual => value <= reference,
+        Compare::Equal => value == reference,
+        Compare::NotEqual => value != reference,
+        Compare::GreaterEqual => value >= reference,
+        Compare::Greater => value > reference,
+    }
+}

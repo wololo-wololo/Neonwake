@@ -36,6 +36,13 @@ pub enum Error {
     DeviceLost,
     CompletionUnknown,
     Publication,
+    /// A guest program's [`nw_shader::spirv::status`] bits were not zero:
+    /// it did not run as the guest requires. Its batch is cancelled
+    /// unpublished; the scheduler and memory stay usable.
+    GuestStatus(u32),
+    /// A guest indirect dispatch asked for more groups than the host runs
+    /// on an axis. Its batch is cancelled unpublished.
+    GuestGroups,
 }
 impl Error {
     /// Whether this is a walk's own result rather than a failure of the run:
@@ -45,7 +52,11 @@ impl Error {
     fn is_walk_outcome(self) -> bool {
         matches!(
             self,
-            Self::NoHit | Self::TraversalLimit | Self::TraversalDepth
+            Self::NoHit
+                | Self::TraversalLimit
+                | Self::TraversalDepth
+                | Self::GuestStatus(_)
+                | Self::GuestGroups
         )
     }
 }
@@ -107,6 +118,44 @@ pub enum Operation {
         words: usize,
         arguments: usize,
     },
+    /// A translated guest compute program: `launch` indexes the
+    /// submission's [`GuestLaunch`]es. Only admitted by `submit_guest`.
+    Guest {
+        launch: usize,
+    },
+    /// Writes the words of the submission's `data`th write list to binding
+    /// `target`, whose length they fill exactly.
+    Write {
+        target: usize,
+        data: usize,
+    },
+}
+
+/// One guest program launch. Its module stays retained by the batch until
+/// the batch retires, whatever the caller's cache does meanwhile.
+#[derive(Clone, Debug)]
+pub struct GuestLaunch {
+    pub module: std::sync::Arc<nw_shader::module_cache::Lowered>,
+    /// The module's control words ([`nw_shader::spirv::Interface`]).
+    pub control: Vec<u32>,
+    /// The binding of each of the module's buffers, in order.
+    pub buffers: Vec<usize>,
+    pub groups: GuestGroups,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestGroups {
+    Direct([u32; 3]),
+    /// A binding of exactly three dwords of group counts, read when the
+    /// dispatch executes.
+    Indirect(usize),
+}
+
+/// The side tables of guest operations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Guest {
+    pub launches: Vec<GuestLaunch>,
+    pub writes: Vec<Vec<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,12 +174,17 @@ pub enum Access {
     VertexRead,
     IndirectRead,
     ImageCopyWrite,
+    UpdateWrite,
 }
 impl Access {
     fn writes(self) -> bool {
         matches!(
             self,
-            Self::FillWrite | Self::CopyWrite | Self::ComputeReadWrite | Self::ImageCopyWrite
+            Self::FillWrite
+                | Self::CopyWrite
+                | Self::ComputeReadWrite
+                | Self::ImageCopyWrite
+                | Self::UpdateWrite
         )
     }
 }
@@ -157,6 +211,7 @@ pub(crate) struct Plan {
     pub slices: Vec<Slice>,
     pub operations: Vec<Operation>,
     pub barriers: Vec<Vec<Dependency>>,
+    pub guest: Guest,
 }
 struct Part {
     group: usize,
@@ -238,8 +293,24 @@ impl Submitted {
     }
 }
 
-fn accesses(op: Operation) -> Vec<(usize, Access)> {
+fn accesses(op: Operation, guest: &Guest) -> Vec<(usize, Access)> {
     match op {
+        Operation::Guest { launch } => match guest.launches.get(launch) {
+            Some(l) => {
+                let mut a: Vec<_> = l
+                    .buffers
+                    .iter()
+                    .map(|&b| (b, Access::ComputeReadWrite))
+                    .collect();
+                if let GuestGroups::Indirect(i) = l.groups {
+                    a.push((i, Access::IndirectRead));
+                }
+                a
+            }
+            // `validate_operations` rejects it.
+            None => Vec::new(),
+        },
+        Operation::Write { target, .. } => vec![(target, Access::UpdateWrite)],
         Operation::Walk { output, .. } => vec![(output, Access::ComputeReadWrite)],
         Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
         Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
@@ -270,16 +341,27 @@ fn accesses(op: Operation) -> Vec<(usize, Access)> {
 
 /// Conservative per-backing hazards; remember every read since the last write.
 /// A single last-read record is insufficient when different consumers read it.
+#[cfg(test)]
 pub(crate) fn dependencies(
     slices: &[Slice],
     operations: &[Operation],
+    groups: usize,
+) -> Result<Vec<Vec<Dependency>>, Error> {
+    dependencies_with(slices, operations, &Guest::default(), groups)
+}
+
+/// [`dependencies`] for operations that may include guest launches.
+pub(crate) fn dependencies_with(
+    slices: &[Slice],
+    operations: &[Operation],
+    guest: &Guest,
     groups: usize,
 ) -> Result<Vec<Vec<Dependency>>, Error> {
     let mut previous = vec![vec![Access::CopyWrite]; groups];
     let mut result = Vec::with_capacity(operations.len());
     for &op in operations {
         let mut current: BTreeMap<usize, Vec<Access>> = BTreeMap::new();
-        for (index, access) in accesses(op) {
+        for (index, access) in accesses(op, guest) {
             let s = slices.get(index).ok_or(Error::Invalid)?;
             if access.writes() && !s.write {
                 return Err(Error::Invalid);
@@ -318,6 +400,7 @@ fn prepare(
     memory: &Memory,
     bindings: &[Binding],
     operations: &[Operation],
+    guest: Guest,
     budget: usize,
 ) -> Result<(Plan, Ownership, usize), Error> {
     if bindings.is_empty()
@@ -376,6 +459,7 @@ fn prepare(
         ],
         operations: operations.to_vec(),
         barriers: Vec::new(),
+        guest,
     };
     let mut ownership = Ownership {
         table_lease: None,
@@ -436,7 +520,7 @@ fn prepare(
         }
         plan.inputs.push(input);
     }
-    plan.barriers = dependencies(&plan.slices, operations, plan.inputs.len())?;
+    plan.barriers = dependencies_with(&plan.slices, operations, &plan.guest, plan.inputs.len())?;
     validate_operations(&plan)?;
     Ok((plan, ownership, total))
 }
@@ -488,6 +572,37 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
             Operation::DispatchIndirect { words, arguments } => {
                 slice(words)?;
                 if slice(arguments)?.len != 12 {
+                    return Err(Error::Invalid);
+                }
+            }
+            Operation::Guest { launch } => {
+                let l = plan.guest.launches.get(launch).ok_or(Error::Invalid)?;
+                let interface = l.module.module.interface();
+                if l.buffers.len() != interface.buffers as usize
+                    || l.control.len() != interface.control_words() as usize
+                    || interface.stage != nw_shader::ssa::Stage::Compute
+                {
+                    return Err(Error::Invalid);
+                }
+                for &b in &l.buffers {
+                    if !slice(b)?.write {
+                        // A guest program may write any buffer it binds.
+                        return Err(Error::Invalid);
+                    }
+                }
+                match l.groups {
+                    GuestGroups::Direct(g) if g.iter().any(|&n| n > 65_535) => {
+                        return Err(Error::Unsupported);
+                    }
+                    GuestGroups::Indirect(i) if slice(i)?.len != 12 => {
+                        return Err(Error::Invalid);
+                    }
+                    _ => {}
+                }
+            }
+            Operation::Write { target, data } => {
+                let words = plan.guest.writes.get(data).ok_or(Error::Invalid)?;
+                if words.is_empty() || words.len() * 4 != slice(target)?.len {
                     return Err(Error::Invalid);
                 }
             }
@@ -609,6 +724,15 @@ impl<D: Driver> Core<D> {
         operations: &[Operation],
         snapshot: Option<nw_memory::MappingSnapshot>,
     ) -> Result<Token, Error> {
+        self.submit_planned(bindings, operations, snapshot, Guest::default())
+    }
+    pub(crate) fn submit_planned(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+        snapshot: Option<nw_memory::MappingSnapshot>,
+        guest: Guest,
+    ) -> Result<Token, Error> {
         let walks = operations
             .iter()
             .filter(|o| matches!(o, Operation::Walk { .. }))
@@ -633,7 +757,7 @@ impl<D: Driver> Core<D> {
         }
         let available = self.budget.saturating_sub(self.stats.live_bytes);
         let (mut plan, mut ownership, bytes) =
-            prepare(&self.memory, bindings, operations, available / 3)?;
+            prepare(&self.memory, bindings, operations, guest, available / 3)?;
         if let Some(snapshot) = snapshot {
             plan.table = Some(crate::residency::AddressTable::build(
                 &snapshot, &plan, bindings,
@@ -657,6 +781,15 @@ impl<D: Driver> Core<D> {
                     64 * 64 * 4 + if arguments.is_some() { 40 } else { 0 }
                 }
                 Operation::DispatchIndirect { .. } => 40,
+                // The control buffer, and an indirect guard with its readback.
+                Operation::Guest { launch } => plan.guest.launches.get(*launch).map_or(0, |l| {
+                    l.control.len() * 4
+                        + if matches!(l.groups, GuestGroups::Indirect(_)) {
+                            40
+                        } else {
+                            0
+                        }
+                }),
                 Operation::Walk { .. } => {
                     // Atlas, table words/encoding/device copy, and guard/device/
                     // CPU readback. Metadata and allocation padding are separate.
@@ -919,6 +1052,28 @@ impl Scheduler {
         operations: &[Operation],
     ) -> Result<Token, Error> {
         self.core.submit(bindings, operations)
+    }
+    /// [`Self::submit`] with guest launches and write lists, which
+    /// [`Operation::Guest`] and [`Operation::Write`] index. Every binding a
+    /// launch names must be writable: a guest program may write any buffer
+    /// it binds, and its outputs are published only if its status is zero.
+    pub fn submit_guest(
+        &mut self,
+        bindings: &[Binding],
+        operations: &[Operation],
+        launches: Vec<GuestLaunch>,
+        writes: Vec<Vec<u32>>,
+    ) -> Result<Token, Error> {
+        self.core
+            .submit_planned(bindings, operations, None, Guest { launches, writes })
+    }
+    /// The canonical memory this scheduler binds and publishes.
+    pub fn memory(&self) -> &Memory {
+        &self.core.memory
+    }
+    /// The device's wave facts, for selecting guest wave lowerings.
+    pub fn device_waves(&self) -> nw_shader::wave::DeviceWaves {
+        self.core.driver.device_waves()
     }
     pub fn poll(&mut self) -> Result<Stats, Error> {
         self.core.poll()
