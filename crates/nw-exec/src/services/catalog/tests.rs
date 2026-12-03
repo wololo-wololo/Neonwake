@@ -392,12 +392,14 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
-    // A variant missing from ALL is not covered by `fits`: its bit past the
-    // width is refused, never wrapped onto another service's bit.
-    assert_eq!(bit_at(Mask::BITS - 1), Some(1 << (Mask::BITS - 1)));
-    assert_eq!(bit_at(Mask::BITS), None);
-    assert_eq!(bit_at(Mask::BITS + 1), None);
-    assert_eq!(bit_at(u32::MAX), None);
+    // A variant missing from ALL has an index of at least ALL.len(), below
+    // the width or past it: it is refused, never wrapped onto another
+    // service's bit nor used as an index past COMPLETE.
+    let len = Service::ALL.len();
+    assert_eq!(bit_at(len - 1), Some(1 << (len - 1)));
+    assert_eq!(bit_at(len), None);
+    assert_eq!(bit_at(Mask::BITS as usize), None);
+    assert_eq!(bit_at(usize::MAX), None);
 }
 
 /// Every family leader, in declaration order.
