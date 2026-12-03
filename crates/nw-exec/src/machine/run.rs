@@ -21,6 +21,16 @@ impl<P: MemoryPort> Drop for Running<P> {
     }
 }
 
+/// The return-address slot for a nested host-initiated call below `rsp`: it
+/// skips the 128-byte red zone, aligns to 16 and leaves `slot + 8` 16-aligned
+/// as the SysV ABI requires at function entry. Shared by callbacks and
+/// initializer calls so both preserve the suspended frame identically. O(1).
+pub(crate) fn call_frame(rsp: u64) -> Result<u64, Error> {
+    (rsp.checked_sub(128).ok_or(Error::Stack)? & !15)
+        .checked_sub(8)
+        .ok_or(Error::Stack)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopReason {
     Returned,
@@ -148,9 +158,7 @@ impl Machine {
                             // Preserve the suspended guest frame and its red zone.
                             // Only the logical sentinel is written; host continuation
                             // metadata stays in this bounded host Vec.
-                            let at = (r.gpr[4].checked_sub(128).ok_or(Error::Stack)? & !15)
-                                .checked_sub(8)
-                                .ok_or(Error::Stack)?;
+                            let at = call_frame(r.gpr[4])?;
                             p.write(guest_range(at, 8)?, &RETURN_SENTINEL.0.to_le_bytes())?;
                             frames.push(Continuation {
                                 saved: r,
@@ -215,5 +223,32 @@ impl Machine {
             Err(Error::Limit)
         })();
         result.map_err(|error| trace.failure(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Behaviour-preservation check for the extracted helper: compare it with
+    // the previous inline expression on edge and varied stack pointers.
+    #[test]
+    fn call_frame_matches_the_previous_inline_expression() {
+        let old = |rsp: u64| -> Result<u64, Error> {
+            (rsp.checked_sub(128).ok_or(Error::Stack)? & !15)
+                .checked_sub(8)
+                .ok_or(Error::Stack)
+        };
+        let mut inputs = vec![0, 1, 8, 127, 128, 129, 135, 136, 143, 144, 145, u64::MAX];
+        inputs.extend((0..4096u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        for rsp in inputs {
+            let (new, old) = (call_frame(rsp), old(rsp));
+            assert_eq!(new.as_ref().ok(), old.as_ref().ok(), "rsp {rsp:#x}");
+            assert_eq!(new.is_err(), old.is_err(), "rsp {rsp:#x}");
+            if let Ok(at) = new {
+                assert_eq!((at + 8) % 16, 0);
+                assert!(at + 8 + 128 <= rsp);
+            }
+        }
     }
 }

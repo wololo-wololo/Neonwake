@@ -13,6 +13,7 @@ use crate::{
 };
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
 pub use report::{Failure, Phase, Summary};
+pub(crate) use run::call_frame;
 pub use run::{Outcome, StopReason};
 use std::collections::BTreeMap;
 

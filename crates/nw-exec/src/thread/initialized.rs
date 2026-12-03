@@ -1,7 +1,7 @@
 //! Explicit scalar initializer calls on the thread that will enter the process.
 use super::*;
 use crate::init::{self, Lifecycle};
-use crate::machine::{Machine, StopReason};
+use crate::machine::{Machine, StopReason, call_frame};
 use crate::tls::RETURN_SENTINEL;
 
 /// Initialization policy failure, with execution evidence only when a Machine
@@ -87,9 +87,7 @@ impl<P: MemoryPort> GuestThread<P> {
             let mut execution = None;
             let result = (|| {
                 budget = budget.checked_sub(1).ok_or(Error::Limit)?;
-                let rsp = (self.entry.rsp.0.checked_sub(128).ok_or(Error::Stack)? & !15)
-                    .checked_sub(8)
-                    .ok_or(Error::Stack)?;
+                let rsp = call_frame(self.entry.rsp.0)?;
                 if rsp
                     .checked_sub(128)
                     .is_none_or(|redzone| redzone < self.block.stack().start().0)
