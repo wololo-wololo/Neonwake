@@ -59,6 +59,58 @@ fn inputs() -> Vec<Vec<u8>> {
     vec![bytes(&import, Role::Main)]
 }
 #[test]
+fn one_image_retains_guest_tls_and_service_owners_together() {
+    let mut import = Spec::importer();
+    import.attrs.clear();
+    import.names.extend([
+        (MOD_IN, 4, 0x102, b"tlsmodule".to_vec()),
+        (LIB_IN, 3, 7, b"tlslibrary".to_vec()),
+    ]);
+    import.symbols.push(Sym {
+        name: b"LMNOPQRSTUV#D#E".to_vec(),
+        kind: 6,
+        ..Sym::import()
+    });
+    import.relocs.push((16, 2));
+    let mut provider = Spec::provider();
+    provider.names[0].3 = b"tlsmodule".to_vec();
+    provider.names[1].3 = b"tlslibrary".to_vec();
+    provider.tls = true;
+    provider.symbols[0].name = b"LMNOPQRSTUV#B#C".to_vec();
+    provider.symbols[0].kind = 6;
+    provider.symbols[0].value = 0;
+    let inputs = pair(&import, &provider);
+    let tls = crate::linking::StaticTls::new(
+        crate::tls::TlsLayout::FREEBSD_AMD64,
+        crate::tls::TlsCaps::MAX,
+        crate::linking::TlsProfile::CommonSubset,
+    );
+    let image = checked(&inputs)
+        .link_diagnostic_with_services(Default::default(), tls, catalog(), layout())
+        .unwrap();
+    let relocations = image.plan().modules()[0].metadata().relocations();
+    let mut word = [0; 8];
+    image
+        .memory()
+        .read_exact(GuestVa(relocations[0].target), &mut word)
+        .unwrap();
+    let service = image
+        .service_target(GuestVa(u64::from_le_bytes(word)))
+        .unwrap();
+    assert_eq!(
+        service.catalog().handler(service.token()),
+        Ok(Service::FileOpen)
+    );
+    image
+        .memory()
+        .read_exact(GuestVa(relocations[1].target), &mut word)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(word), 1);
+    assert_eq!(image.tls_resolver().module_id(1).unwrap().index(), 1);
+    assert_eq!(image.tls_templates()[0].bytes(), &[0; 8]);
+    image.close().unwrap();
+}
+#[test]
 fn exact_service_tokens_are_stable_retained_non_native_and_generation_checked() {
     let input = inputs();
     let image = checked(&input)
