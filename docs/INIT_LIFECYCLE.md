@@ -274,9 +274,12 @@ budget across constructors and entry; each constructor setup consumes another un
 Only the process entry's ordinary completion uses the thread-exit callback protocol.
 The whole owner is consumed on every path, so failed callback depth cannot be reused.
 
-Planning/prechecks are O(C log R) for C calls and R retained code ranges; execution
+Planning/prechecks are O(C(log R + log I)) for C calls, R retained code ranges
+and I import entries; execution
 adds O(C) bounded frame writes and the budgeted instruction work. Callback storage
-is bounded at eight frames. No pool lock is held during execution or service waits.
+is bounded at eight frames. The existing Machine loop allocates that bounded
+continuation Vec once per call (O(C) allocations, O(8) peak frame storage); calls
+are not allocation-free. No pool lock is held during execution or service waits.
 Tests execute authored instructions on checked and exact-native canonical providers,
 including shared TLS, persistent argument mutation, constructor imports, deferred
 exit notification, explicit early exit and cumulative-budget failure.

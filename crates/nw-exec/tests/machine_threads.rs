@@ -414,3 +414,51 @@ fn actual_constructor_work_and_shared_budget_scale_at_three_sizes() {
         }
     }
 }
+
+#[test]
+fn constructor_faults_preserve_prefix_and_never_execute_main() {
+    use nw_exec::init::{Error as InitError, State};
+    for native in [false, true] {
+        for (bad, expected) in [
+            (
+                &[0xc2, 8, 0][..],
+                Error::Tls(nw_exec::tls::Error::UnbalancedReturn),
+            ),
+            (&[0x0f, 0x0b][..], Error::UnsupportedInstruction),
+            (&[0xeb, 0xfe][..], Error::Limit),
+        ] {
+            let mut code = vec![0x90; 64];
+            // In this independent one-module TLS layout errno is TP+48.
+            // Only main would set it to99; failed constructors must not reach it.
+            code[..14]
+                .copy_from_slice(&[0x64, 0x48, 0xc7, 0x04, 0x25, 48, 0, 0, 0, 99, 0, 0, 0, 0xc3]);
+            code[32..32 + bad.len()].copy_from_slice(bad);
+            code[48] = 0xc3;
+            let s = setup(&code, native, 1);
+            let mut life = make_lifecycle(&s, &[32, 48]);
+            let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 1).unwrap();
+            assert_eq!(t.errno().0 - t.tp().0, 48);
+            let errno = t.errno();
+            let result = t.run_initialized(&s.machine, &mut life, [0; 6], 20);
+            assert!(
+                matches!(result,Err(InitError::Failed(f)) if f.error==expected && f.call.module==0),
+                "{result:?}"
+            );
+            assert_eq!(life.completed(), [1]);
+            assert!(matches!(life.state(), State::InitFailed(_)));
+            assert_eq!(s.pool.lock().unwrap().running(), 0);
+            let mut sealed = s
+                .coordinator
+                .seal(s.coordinator.quiesce(Duration::from_secs(3)).unwrap())
+                .map_err(|e| e.1)
+                .unwrap();
+            let mut bytes = [0; 8];
+            s.coordinator
+                .service(&mut sealed, |access| access.read(errno, &mut bytes))
+                .unwrap();
+            assert_eq!(bytes, [0; 8]);
+            s.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+            s.pool.lock().unwrap().close().unwrap();
+        }
+    }
+}
