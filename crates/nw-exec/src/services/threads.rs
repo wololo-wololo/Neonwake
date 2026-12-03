@@ -7,8 +7,9 @@
 //! thread's provider state: which participant slot runs it, whether it is
 //! joinable, its errno word and its thread-key values. A thread that a
 //! service creates is reserved and written inside the creator's sealed
-//! epoch (see [`Spawn`]); its end arrives as the #66 `Exit` (its tag is the
-//! handle) through [`Threads::exited`].
+//! epoch (see [`Spawn`]). Every thread, the attached main thread included,
+//! ends through [`Threads::exited`], keyed by its handle: a participant slot
+//! may already run another thread when an exit arrives.
 use super::errno::Errno;
 use super::keys::{Keys, Values};
 use super::waits::{Handle, Kind, WaitError, Waits};
@@ -57,8 +58,8 @@ pub(super) struct Pending {
 /// A live guest thread's provider state.
 struct Record {
     joinable: bool,
-    slot: Option<ParticipantId>,
-    errno: Option<GuestVa>,
+    slot: ParticipantId,
+    errno: GuestVa,
     values: Values,
 }
 
@@ -86,31 +87,34 @@ impl Threads {
         }
     }
 
-    /// Gives `participant` a new joinable guest thread. `Busy` if the slot
-    /// already has one; `Limit` at the object cap. O(log N + log T).
+    /// Gives `participant` a new guest thread with `errno` as its errno
+    /// word (the main thread, started by the host). `Busy` if the slot
+    /// already runs a live thread; `Limit` at the object cap.
+    /// O(log N + log T).
     pub(super) fn attach<T>(
         &mut self,
         waits: &mut Waits<T>,
         participant: ParticipantId,
-        errno: Option<GuestVa>,
+        errno: GuestVa,
+        joinable: bool,
     ) -> Result<Handle, WaitError> {
         if self.by_slot[participant.index()].is_some() {
             return Err(WaitError::Busy);
         }
         let thread = waits.thread()?;
-        self.adopt(thread, participant, errno, true);
+        self.adopt(thread, participant, errno, joinable);
         Ok(thread)
     }
     /// Binds a thread object to the participant that runs it. A slot still
     /// naming an older thread is reused: the coordinator only hands out a
     /// free slot, so that thread's participant has already left and only
-    /// its `Exit` (keyed by handle) is still on its way; `forget` then
+    /// its exit (keyed by handle) is still on its way; `forget` then
     /// leaves the new binding alone. O(log T).
     pub(super) fn adopt(
         &mut self,
         thread: Handle,
         participant: ParticipantId,
-        errno: Option<GuestVa>,
+        errno: GuestVa,
         joinable: bool,
     ) {
         self.by_slot[participant.index()] = Some(thread);
@@ -118,7 +122,7 @@ impl Threads {
             thread,
             Record {
                 joinable,
-                slot: Some(participant),
+                slot: participant,
                 errno,
                 values: Values::default(),
             },
@@ -138,14 +142,16 @@ impl Threads {
     pub(super) fn detached(&self, thread: Handle) -> bool {
         self.records.get(&thread).is_some_and(|r| !r.joinable)
     }
+    /// A thread a `ThreadCreate` of this sealed epoch made, not started
+    /// yet: the guest has not been told its handle, so a guessed handle is
+    /// ESRCH. O(P) for P creates in this epoch.
+    pub(super) fn unstarted(&self, thread: Handle) -> bool {
+        self.pending.iter().any(|p| p.handle == thread)
+    }
 
-    /// The calling thread's errno word. A thread without one (attached with
-    /// no pool slot) is a driver bug. O(log T).
+    /// The calling thread's errno word. O(log T).
     pub(super) fn errno(&mut self, participant: ParticipantId) -> Result<u64, Error> {
-        self.record(participant)?
-            .errno
-            .map(|at| at.0)
-            .ok_or(Error::Host)
+        Ok(self.record(participant)?.errno.0)
     }
     /// `KeySetValue` for the calling thread. O(log T).
     pub(super) fn set(
@@ -165,11 +171,15 @@ impl Threads {
         Ok(self.keys.get(&record.values, key))
     }
 
-    /// `ThreadDetach`: ESRCH unless `raw` names a live or exited joinable
-    /// thread; EINVAL if it is already detached or another thread is
+    /// `ThreadDetach`, as FreeBSD `pthread_detach`: EINVAL for 0 (NULL),
+    /// ESRCH unless `raw` names a started thread, live or exited and
+    /// joinable; EINVAL if it is already detached or another thread is
     /// joining it. A running thread is released at its exit; an exited one
     /// is released now. O(log N + log T).
     pub(super) fn detach<T>(&mut self, waits: &mut Waits<T>, raw: u64) -> Result<u64, Errno> {
+        if raw == 0 {
+            return Err(Errno::EINVAL);
+        }
         let thread = Handle::from_raw(raw)
             .filter(|&t| waits.kind(t) == Some(Kind::Thread))
             .ok_or(Errno::ESRCH)?;
@@ -182,32 +192,22 @@ impl Threads {
                 record.joinable = false;
                 Ok(0)
             }
-            // Exited and joinable: nobody waits for it, so closing it wakes
-            // nobody and cannot be refused.
+            // No record: exited and joinable, so nobody waits for it and
+            // closing it reaps it; or unstarted (its create is pending in
+            // this epoch), which close refuses as a thread with no exit:
+            // ESRCH, as for a handle the guest was never given.
             None => waits.close(thread).map(|_| 0).map_err(|_| Errno::ESRCH),
         }
     }
 
-    /// The end of `participant`'s attached thread with exit `value` (the
-    /// driver's `detach`). See [`Self::finish`].
-    pub(super) fn detach_slot<T>(
-        &mut self,
-        waits: &mut Waits<T>,
-        participant: ParticipantId,
-        value: u64,
-        joinable: bool,
-    ) -> Result<usize, Error> {
-        let thread = self.caller(participant)?;
-        self.finish(waits, thread, value, joinable)
-    }
-
-    /// The end of a started thread, from its #66 `Exit`: `tag` is the
-    /// handle and `result` the run's result. A value (a return or a
-    /// thread-exit service) is the thread's exit ([`Self::finish`]).
-    /// Cancellation and a closed session end the thread with no value: it
-    /// is forgotten and its wait-table object stays unexited (the session
-    /// is over; no joiner is told an invented value). Any other failure (a
-    /// guest fault ended the run) is returned, and the driver ends the
+    /// The end of a thread: `tag` is its handle (a created thread's
+    /// `Exit::tag`, or the main thread's attach handle) and `result` its
+    /// run's result. A value (a return or a thread-exit service) is the
+    /// thread's exit ([`Self::finish`]). Cancellation and a closed session
+    /// end the thread with no value: it is forgotten and its wait-table
+    /// object stays unexited (the session is over; no joiner is told an
+    /// invented value). Any other failure (a guest fault ended the run, or
+    /// the driver could not run it) is returned, and the driver ends the
     /// contained process with `Coordinator::abort`, as FreeBSD ends a
     /// process whose thread faults. An unknown tag is a driver bug.
     pub(super) fn exited<T>(
@@ -220,7 +220,7 @@ impl Threads {
             .filter(|thread| self.records.contains_key(thread))
             .ok_or(Error::Host)?;
         match result {
-            Ok(value) => self.finish(waits, thread, value, true),
+            Ok(value) => self.finish(waits, thread, value),
             Err(Error::Cancelled | Error::Closed) => {
                 self.forget(thread);
                 Ok(0)
@@ -229,24 +229,29 @@ impl Threads {
         }
     }
 
-    /// Records a thread's exit: its key values are cleared (a destructor
-    /// that would run is [`Error::UnsupportedProfile`]: no guest callbacks
-    /// exist in participant runs yet), then `Waits::exit` abandons its
-    /// mutexes and hands `value` to a joiner, and a detached thread (or one
-    /// whose owner says it is not `joinable`) is released. Returns the
-    /// waiters woken. O(log T + KEYS_MAX x ITERATIONS) plus `Waits::exit`.
+    /// Records a thread's exit. A key destructor that would have to run is
+    /// [`Error::KeyDestructor`] (no guest callbacks exist in participant
+    /// runs yet), found before anything changes, so the refusal leaves the
+    /// thread as it was. Otherwise its key values are cleared, then
+    /// `Waits::exit` abandons its mutexes and hands `value` to a joiner,
+    /// and a detached thread is released. Returns the waiters woken.
+    /// O(log T + KEYS_MAX x ITERATIONS) plus `Waits::exit`.
     fn finish<T>(
         &mut self,
         waits: &mut Waits<T>,
         thread: Handle,
         value: u64,
-        joinable: bool,
     ) -> Result<usize, Error> {
+        let record = self.records.get(&thread).ok_or(Error::Host)?;
+        if let Some(destructor) = self.keys.due(&record.values) {
+            return Err(Error::KeyDestructor(destructor));
+        }
         let mut record = self.forget(thread).ok_or(Error::Host)?;
-        self.keys
-            .exit(&mut record.values, |_, _| Err(Error::UnsupportedProfile))?;
+        self.keys.exit(&mut record.values, |destructor, _| {
+            Err(Error::KeyDestructor(destructor))
+        })?;
         let woken = waits.exit(thread, value).map_err(host)?;
-        if !(record.joinable && joinable) && waits.kind(thread).is_some() {
+        if !record.joinable && waits.kind(thread).is_some() {
             waits.close(thread).map_err(host)?;
         }
         Ok(woken)
@@ -254,10 +259,9 @@ impl Threads {
     /// Removes a thread's record and its slot binding. O(log T).
     fn forget(&mut self, thread: Handle) -> Option<Record> {
         let record = self.records.remove(&thread)?;
-        if let Some(slot) = record.slot
-            && self.by_slot[slot.index()] == Some(thread)
-        {
-            self.by_slot[slot.index()] = None;
+        let slot = &mut self.by_slot[record.slot.index()];
+        if *slot == Some(thread) {
+            *slot = None;
         }
         Some(record)
     }

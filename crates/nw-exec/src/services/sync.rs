@@ -71,30 +71,16 @@ impl Objects {
         }
     }
 
-    /// Gives `participant` a joinable guest thread: the caller identity of
-    /// its waits and of mutex ownership, with `errno` as its errno word if it
-    /// has one.
+    /// Gives `participant` a guest thread: the caller identity of its
+    /// waits and of mutex ownership, with `errno` as its errno word.
     pub(super) fn attach(
         &mut self,
         participant: ParticipantId,
-        errno: Option<GuestVa>,
-    ) -> Result<Handle, WaitError> {
-        self.threads.attach(&mut self.waits, participant, errno)
-    }
-    /// Records the exit of `participant`'s attached thread (its owned
-    /// mutexes become abandoned) and frees the slot. A detached thread's
-    /// object is released now (unless a joiner already took it), so
-    /// attaching and detaching never accumulate objects; a joinable one
-    /// keeps its exit value until a join releases it, as FreeBSD keeps an
-    /// exited joinable thread until `pthread_join`.
-    pub(super) fn detach(
-        &mut self,
-        participant: ParticipantId,
-        value: u64,
+        errno: GuestVa,
         joinable: bool,
-    ) -> Result<usize, Error> {
+    ) -> Result<Handle, WaitError> {
         self.threads
-            .detach_slot(&mut self.waits, participant, value, joinable)
+            .attach(&mut self.waits, participant, errno, joinable)
     }
     fn caller(&self, participant: ParticipantId) -> Result<Handle, Error> {
         self.threads.caller(participant)
@@ -151,11 +137,13 @@ impl Objects {
         }
     }
 
-    /// Joins the thread `raw` with no timeout: ESRCH unless it names a
-    /// live or exited joinable thread, EINVAL for a detached thread or a
-    /// second joiner, EDEADLK for a self-join. An exited thread answers at
-    /// once with its value (and is released); otherwise `block` parks the
-    /// caller until its exit. O(log N + log W).
+    /// Joins the thread `raw` with no timeout, in FreeBSD `join_common`
+    /// order: EINVAL for 0 (NULL), EDEADLK for a self-join, ESRCH unless it
+    /// names a started thread (live, or exited and joinable), EINVAL for a
+    /// detached thread, EOPNOTSUPP (FreeBSD's ENOTSUP) while another thread
+    /// joins it. An exited thread answers at once with its value (and is
+    /// released); otherwise `block` parks the caller until its exit.
+    /// O(log N + log T + log W + P).
     pub(super) fn join(
         &mut self,
         participant: ParticipantId,
@@ -164,8 +152,14 @@ impl Objects {
         block: impl FnOnce() -> Result<WaitToken, Error>,
     ) -> Result<Step, Error> {
         let caller = self.caller(participant)?;
-        let Some(thread) =
-            Handle::from_raw(raw).filter(|&t| self.waits.kind(t) == Some(Kind::Thread))
+        if raw == 0 {
+            return Ok(Step::Answer(Err(Errno::EINVAL)));
+        }
+        if raw == caller.raw() {
+            return Ok(Step::Answer(Err(Errno::EDEADLK)));
+        }
+        let Some(thread) = Handle::from_raw(raw)
+            .filter(|&t| self.waits.kind(t) == Some(Kind::Thread) && !self.threads.unstarted(t))
         else {
             return Ok(Step::Answer(Err(Errno::ESRCH)));
         };
@@ -184,7 +178,7 @@ impl Objects {
                 Ok(None) => return Ok(Step::Blocked),
                 Ok(Some(Outcome::Joined(value))) => Ok(value),
                 Ok(Some(_)) => return Err(Error::Host),
-                Err(WaitError::Busy) => Err(Errno::EINVAL),
+                Err(WaitError::Busy) => Err(Errno::EOPNOTSUPP),
                 Err(error) => Err(refused(error)?),
             },
         ))

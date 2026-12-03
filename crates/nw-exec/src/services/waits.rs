@@ -320,6 +320,25 @@ impl<T> Waits<T> {
         }
         Ok(woken)
     }
+    /// Removes a thread object that never ran: no exit is recorded and no
+    /// value invented. `Busy` if anyone waits on or joins it, `WrongKind`
+    /// for another object or an exited thread. O(log N).
+    pub fn discard(&mut self, thread: Handle) -> Result<(), WaitError> {
+        match *self.entry(thread)? {
+            Object::Thread {
+                exit: None,
+                waiting: false,
+                joined: false,
+            } => {}
+            Object::Thread { exit: None, .. } => return Err(WaitError::Busy),
+            _ => return Err(WaitError::WrongKind),
+        }
+        if self.first(thread).is_some() {
+            return Err(WaitError::Busy);
+        }
+        self.objects.remove(&thread);
+        Ok(())
+    }
     /// Deletes an object. Waiters on an event wake with `Deleted`. An owned
     /// mutex and a running thread are `Busy` (detach is unsupported); an
     /// exited thread that was never joined is reaped. Returns the waiters

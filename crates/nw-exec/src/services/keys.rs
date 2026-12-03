@@ -122,6 +122,21 @@ impl Keys {
         }
     }
 
+    /// The first destructor [`Self::exit`] would call for these values (a
+    /// non-null value under a live key with a destructor), without changing
+    /// anything. O(KEYS_MAX).
+    pub(super) fn due(&self, values: &Values) -> Option<u64> {
+        let slots = values.slots.as_ref()?;
+        slots
+            .iter()
+            .enumerate()
+            .find_map(|(index, &(value, seqno))| {
+                let live = self.is_allocated(index) && seqno == self.seqno[index];
+                let destructor = self.destructor[index];
+                (value != 0 && live && destructor != 0).then_some(destructor)
+            })
+    }
+
     /// Clears a thread's values at its exit, as libthr's
     /// `_thread_cleanupspecific`: up to [`DESTRUCTOR_ITERATIONS`] passes in
     /// key order while values remain. Each non-null value is cleared; if its
@@ -225,6 +240,20 @@ mod tests {
     }
 
     #[test]
+    fn a_value_under_a_recreated_key_has_no_destructor_due() {
+        let mut keys = Keys::new();
+        let key = keys.create(0xaa).unwrap();
+        let mut values = Values::default();
+        keys.set(&mut values, key, 1).unwrap();
+        assert_eq!(keys.due(&values), Some(0xaa));
+        // The same index again, with a destructor: the old value is stale.
+        keys.delete(key).unwrap();
+        assert_eq!(keys.create(0xbb), Ok(key));
+        assert_eq!(keys.due(&values), None);
+        assert_eq!(calls(&keys, &mut values), []);
+    }
+
+    #[test]
     fn exit_calls_live_destructors_in_key_order_and_clears_everything() {
         let mut keys = Keys::new();
         let plain = keys.create(0).unwrap();
@@ -242,7 +271,12 @@ mod tests {
         keys.delete(stale).unwrap();
         assert_eq!(keys.create(0xee), Ok(stale));
         assert_eq!(values.count, 4);
+        // `due` names the first call and changes nothing.
+        assert_eq!(keys.due(&values), Some(0xd1));
+        assert_eq!(keys.due(&values), Some(0xd1));
+        assert_eq!(values.count, 4);
         assert_eq!(calls(&keys, &mut values), [(0xd1, 2), (0xd4, 5)]);
+        assert_eq!(keys.due(&values), None);
         assert_eq!(values.count, 0);
         for key in [plain, first, stale, unset, last] {
             assert_eq!(keys.get(&values, key), 0);

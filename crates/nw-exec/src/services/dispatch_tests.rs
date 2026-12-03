@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 const DATA: u64 = 0x10000;
 const STACK: u64 = DATA + 0xf00;
+/// The errno word every attached test thread is given.
+const ERRNO: u64 = DATA + 0xef8;
 const ROM: u64 = 0x20000;
 const HOLE: u64 = 0x30000;
 const BUF: u64 = 0x100000;
@@ -169,6 +171,8 @@ fn memory(huge: usize) -> Memory {
 
 struct Guest {
     participant: Participant<ModelPort>,
+    /// Its guest thread: the tag of its end in `Dispatcher::exited`.
+    thread: Handle,
 }
 impl Guest {
     fn call(&mut self, service: Service, args: &[u64]) -> Result<i64, Error> {
@@ -272,8 +276,14 @@ impl Driver {
         (0..count)
             .map(|_| {
                 let participant = self.coordinator.enter().unwrap();
-                self.dispatcher.attach(participant.id()).unwrap();
-                Guest { participant }
+                let thread = self
+                    .dispatcher
+                    .attach(participant.id(), GuestVa(ERRNO), false)
+                    .unwrap();
+                Guest {
+                    participant,
+                    thread,
+                }
             })
             .collect()
     }
@@ -371,13 +381,13 @@ impl Driver {
         body: impl FnOnce(&mut Guest) -> T + Send + 'static,
     ) -> T {
         let guest = self.guests(1).pop().unwrap();
-        let id = guest.participant.id();
+        let id = guest.thread;
         // Counted before the spawn: a body that ends at once is still seen.
         let done = self.finished.load(Ordering::SeqCst) + 1;
         let worker = self.spawn(guest, body);
         self.run(done).unwrap();
         let result = worker.join().unwrap();
-        self.dispatcher.detach(id, 0, false).unwrap();
+        self.dispatcher.exited(id.raw(), Ok(0)).unwrap();
         result
     }
     /// Ends the session (no guest code runs again) so the test can read
@@ -998,7 +1008,7 @@ fn mutex_lock_trylock_unlock_timeouts_and_abandonment() {
     let mut d = Driver::new(true);
     let m = create(&mut d, &[None])[0];
     let [a, b]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
-    let b_id = b.participant.id();
+    let b_id = b.thread;
     let step = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
     let (a_step, a_done) = (step.clone(), done.clone());
@@ -1053,7 +1063,7 @@ fn mutex_lock_trylock_unlock_timeouts_and_abandonment() {
     d.run(first + 1).unwrap();
     let b = b.join().unwrap();
     // B's thread exits owning M: M is abandoned for A, now and later.
-    assert_eq!(d.dispatcher.detach(b_id, 0, false), Ok(1));
+    assert_eq!(d.dispatcher.exited(b_id.raw(), Ok(0)), Ok(1));
     d.run(first + 2).unwrap();
     assert_eq!(
         b,
@@ -1088,7 +1098,7 @@ fn contended_mutex_keeps_exactly_one_owner() {
     let m = create(&mut d, &[None])[0];
     let counter = DATA + 0x800;
     let guests = d.guests(THREADS);
-    let ids: Vec<_> = guests.iter().map(|g| g.participant.id()).collect();
+    let ids: Vec<_> = guests.iter().map(|g| g.thread).collect();
     let workers: Vec<_> = guests
         .into_iter()
         .map(|guest| {
@@ -1112,7 +1122,7 @@ fn contended_mutex_keeps_exactly_one_owner() {
         assert_eq!(worker.join().unwrap(), Ok(()));
     }
     for id in ids {
-        d.dispatcher.detach(id, 0, false).unwrap();
+        d.dispatcher.exited(id.raw(), Ok(0)).unwrap();
     }
     let total = d.solo(move |g| g.word(counter));
     assert_eq!(total, THREADS as u64 * ROUNDS);
@@ -1331,7 +1341,7 @@ fn reads_at_one_descriptor_offset_are_serialized() {
     let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
     let fd = open_solo(&mut d, b"/app/sub/big.bin");
     let guests = d.guests(2);
-    let ids: Vec<_> = guests.iter().map(|g| g.participant.id()).collect();
+    let ids: Vec<_> = guests.iter().map(|g| g.thread).collect();
     let readers: Vec<_> = guests
         .into_iter()
         .zip([BUF, BUF + HALF])
@@ -1343,7 +1353,7 @@ fn reads_at_one_descriptor_offset_are_serialized() {
         assert_eq!(reader.join().unwrap(), Ok(HALF as i64));
     }
     for id in ids {
-        d.dispatcher.detach(id, 0, false).unwrap();
+        d.dispatcher.exited(id.raw(), Ok(0)).unwrap();
     }
     let offset = d.solo(move |g| g.call(Service::FileSeek, &[fd, 0, SEEK_CUR as u64]));
     assert_eq!(offset, Ok(2 * HALF as i64));
@@ -1390,7 +1400,7 @@ fn a_small_read_waits_behind_a_read_at_the_same_offset() {
     let mut d = Driver::with(false, limits, Limits::DEFAULT, 0);
     let fd = open_solo(&mut d, b"/app/sub/big.bin");
     let [first, second]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
-    let ids = [first.participant.id(), second.participant.id()];
+    let ids = [first.thread, second.thread];
     let step = Arc::new(AtomicUsize::new(0));
     let b_step = step.clone();
     let done = d.finished.load(Ordering::SeqCst);
@@ -1413,7 +1423,7 @@ fn a_small_read_waits_behind_a_read_at_the_same_offset() {
     assert_eq!(a.join().unwrap(), Ok(HALF as i64));
     assert_eq!(b.join().unwrap(), Ok((4096, (HALF + 4096) as i64)));
     for id in ids {
-        d.dispatcher.detach(id, 0, false).unwrap();
+        d.dispatcher.exited(id.raw(), Ok(0)).unwrap();
     }
     d.end();
     let mut bytes = vec![0; 4096];
@@ -1431,7 +1441,7 @@ fn concurrent_reads_share_one_slice_budget_per_epoch() {
     let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
     let fd = open_solo(&mut d, b"/app/sub/big.bin");
     let guests = d.guests(2);
-    let ids: Vec<_> = guests.iter().map(|g| g.participant.id()).collect();
+    let ids: Vec<_> = guests.iter().map(|g| g.thread).collect();
     let len = 256 << 10;
     let readers: Vec<_> = guests
         .into_iter()
@@ -1452,7 +1462,7 @@ fn concurrent_reads_share_one_slice_budget_per_epoch() {
         assert_eq!(reader.join().unwrap(), Ok(len as i64));
     }
     for id in ids {
-        d.dispatcher.detach(id, 0, false).unwrap();
+        d.dispatcher.exited(id.raw(), Ok(0)).unwrap();
     }
     assert_eq!(d.dispatcher.max_epoch_copy(), SLICED.slice);
     d.end();
@@ -1672,10 +1682,16 @@ fn a_joinable_thread_keeps_its_object_until_joined() {
     let exiting = d.coordinator.enter().unwrap();
     let joiner = d.coordinator.enter().unwrap();
     let (exiting_id, joiner_id) = (exiting.id(), joiner.id());
-    let handle = d.dispatcher.attach(exiting_id).unwrap();
-    let joiner_handle = d.dispatcher.attach(joiner_id).unwrap();
+    let handle = d
+        .dispatcher
+        .attach(exiting_id, GuestVa(ERRNO), true)
+        .unwrap();
+    let joiner_handle = d
+        .dispatcher
+        .attach(joiner_id, GuestVa(ERRNO), false)
+        .unwrap();
     exiting.exit();
-    d.dispatcher.detach(exiting_id, 42, true).unwrap();
+    d.dispatcher.exited(handle.raw(), Ok(42)).unwrap();
     // Exited, not yet joined: the object and its value stay.
     assert_eq!(d.dispatcher.waits().kind(handle), Some(Kind::Thread));
     let now = super::super::waits::now(d.dispatcher.clock()).unwrap();
@@ -1689,7 +1705,7 @@ fn a_joinable_thread_keeps_its_object_until_joined() {
     // The join released it.
     assert_eq!(d.dispatcher.waits().kind(handle), None);
     joiner.exit();
-    d.dispatcher.detach(joiner_id, 0, false).unwrap();
+    d.dispatcher.exited(joiner_handle.raw(), Ok(0)).unwrap();
     assert_eq!(d.dispatcher.waits().kind(joiner_handle), None);
 }
 

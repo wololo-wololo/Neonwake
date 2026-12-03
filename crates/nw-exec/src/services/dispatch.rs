@@ -356,44 +356,37 @@ impl Dispatcher {
         self.by_import.get(import.0 as usize).copied().flatten()
     }
 
-    /// Gives a participant its guest thread (see [`Waits::thread`]). Call
-    /// it once per participant before its first sync call.
-    pub fn attach(&mut self, participant: ParticipantId) -> Result<Handle, WaitError> {
-        self.sync.attach(participant, None)
-    }
-    /// [`Self::attach`] for a thread with an errno word (a #66 guest
-    /// thread's `errno()`), which `ErrnoLocation` returns.
-    pub fn attach_thread(
+    /// Gives a participant the host-started guest thread it runs (the main
+    /// thread; see [`Waits::thread`]), with `errno` as its errno word (a #66
+    /// guest thread's `errno()`, which `ErrnoLocation` returns). Call it
+    /// before the participant's first service call. Its handle is the tag
+    /// its end must carry in [`Self::exited`]. `Busy` if the slot already
+    /// runs a live thread; `Limit` at the object cap.
+    pub fn attach(
         &mut self,
         participant: ParticipantId,
         errno: GuestVa,
-    ) -> Result<Handle, WaitError> {
-        self.sync.attach(participant, Some(errno))
-    }
-    /// Records the exit of a participant's attached guest thread: its key
-    /// values are cleared, every mutex it still owns becomes abandoned
-    /// (ENOTRECOVERABLE for its waiters) and a joiner gets `value`. A
-    /// detached thread's object is released now; a `joinable` one (unless
-    /// `ThreadDetach` detached it) stays until a join takes its exit value.
-    /// `Host` for a participant with no thread; `UnsupportedProfile` when a
-    /// key destructor would have to run (see `Keys::exit`). Returns the
-    /// waiters woken.
-    pub fn detach(
-        &mut self,
-        participant: ParticipantId,
-        value: u64,
         joinable: bool,
-    ) -> Result<usize, Error> {
-        self.sync.detach(participant, value, joinable)
+    ) -> Result<Handle, WaitError> {
+        self.sync.attach(participant, errno, joinable)
     }
-    /// The #66 exit hook for a thread started by `ThreadCreate`: `tag` is
-    /// its `Exit::tag` and `result` its `Exit::result`. A value is the
-    /// thread's exit, as [`Self::detach`] with the thread's own joinable
-    /// state. Cancellation or a closed session forgets the thread. Any
-    /// other failure (a guest fault ended the thread) is returned: the
-    /// driver ends the contained process with `Coordinator::abort`. Call it
-    /// on the driver thread whenever an exit arrives; it needs no sealed
-    /// epoch (a woken joiner completes in the next one, see `has_ready`).
+    /// The end of a guest thread, for every thread: `tag` is its handle (a
+    /// created thread's #66 `Exit::tag`, or the handle [`Self::attach`]
+    /// returned) and `result` its run's result. Exits are keyed by handle,
+    /// never by participant slot, because a slot can run a newly created
+    /// thread before the old thread's exit reaches the driver.
+    ///
+    /// A value is the thread's exit: its key values are cleared, every
+    /// mutex it still owns becomes abandoned (ENOTRECOVERABLE for its
+    /// waiters) and a joiner gets the value; a detached thread is released
+    /// now, a joinable one stays until a join takes its value. Cancellation
+    /// or a closed session forgets the thread. Any other failure (a guest
+    /// fault ended the thread; [`Error::KeyDestructor`] when a key
+    /// destructor would have to run, which changes nothing) is returned:
+    /// the driver ends the contained process with `Coordinator::abort`. An
+    /// unknown tag is `Host`. Call it on the driver thread whenever an exit
+    /// arrives; it needs no sealed epoch (a woken joiner completes in the
+    /// next one, see `has_ready`).
     pub fn exited(&mut self, tag: u64, result: Result<u64, Error>) -> Result<usize, Error> {
         let sync = &mut self.sync;
         sync.threads.exited(&mut sync.waits, tag, result)
@@ -416,7 +409,10 @@ impl Dispatcher {
     /// with `Spawn::handle` as the tag and `Spawn::entry`/`arg` as the
     /// entry); the driver hands each started thread to its own host thread
     /// after `resume` and before the next quiesce, and later reports its
-    /// end with [`Self::exited`]. `start` errors: `Limit` (every
+    /// end with [`Self::exited`]. A driver that cannot give a started
+    /// thread its host thread exits its participant, frees its slot and
+    /// reports `exited(handle, Err(Error::Host))`, which ends the process.
+    /// `start` errors: `Limit` (every
     /// participant slot taken) and `Tls(Exhausted)` (every pool slot) are
     /// EAGAIN; `MissingFunction`, `UnsupportedProfile` and other `Tls`
     /// errors (no such entry, a rejected entry request) are EINVAL; either
@@ -446,7 +442,7 @@ impl Dispatcher {
                     self.sync.threads.adopt(
                         spawn.handle,
                         started.participant,
-                        Some(started.errno),
+                        started.errno,
                         spawn.joinable,
                     );
                     Ok(spawn.handle.raw())
@@ -459,11 +455,13 @@ impl Dispatcher {
                         }
                         error => return Err(error),
                     };
-                    // Never seen by the guest, so nobody joins it: exiting
-                    // then closing it cannot wake or be refused.
-                    let waits = &mut self.sync.waits;
-                    waits.exit(spawn.handle, 0).map_err(|_| Error::Host)?;
-                    waits.close(spawn.handle).map_err(|_| Error::Host)?;
+                    // Never seen by the guest, and a guessed handle is
+                    // ESRCH, so nobody waits on it: it goes with no exit
+                    // and no invented value.
+                    self.sync
+                        .waits
+                        .discard(spawn.handle)
+                        .map_err(|_| Error::Host)?;
                     Err(errno)
                 }
             };

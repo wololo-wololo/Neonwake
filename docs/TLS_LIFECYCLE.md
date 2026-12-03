@@ -626,7 +626,9 @@ FXSAVE state), unchanged by this slice.
    Cancellation ends every thread with `Cancelled`; a failed or closed
    session ends them with `Closed`; neither is a guest exit value, so
    `Exit::value()` is `None` and the owner must not call `Waits::exit` with an
-   invented value.
+   invented value. The #67 owner decides to end the contained process on any
+   such fault (STARTUP_SERVICES.md, threads: "a guest fault aborts the
+   process").
 7. **Decision: the exit hook is the returned `Exit`, delivered after
    release** — because #67's `Waits` is owned by the driver (mutated in sealed
    epochs), so a guest thread's host thread cannot call it directly; returning

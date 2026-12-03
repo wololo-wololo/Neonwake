@@ -187,9 +187,19 @@ struct Launch {
 
 /// The main thread: attached with its own pool slot, run by the test.
 struct Main {
-    id: ParticipantId,
+    /// Its guest thread: the tag of its end in `Dispatcher::exited`.
+    thread: u64,
     errno: GuestVa,
     worker: JoinHandle<Result<u64, End>>,
+}
+
+/// What a body's end reports to `Dispatcher::exited`: a thread-exit reply
+/// is the thread's value like a return.
+fn outcome(result: Result<u64, End>) -> Result<u64, Error> {
+    match result {
+        Ok(value) | Err(End::Exit(value)) => Ok(value),
+        Err(End::Fail(error)) => Err(error),
+    }
 }
 
 type Exit = (u64, Result<u64, Error>);
@@ -243,10 +253,7 @@ fn launch(
             tag,
         } = launch;
         let mut guest = Guest { participant };
-        let result = match body(&mut guest, arg) {
-            Ok(value) | Err(End::Exit(value)) => Ok(value),
-            Err(End::Fail(error)) => Err(error),
-        };
+        let result = outcome(body(&mut guest, arg));
         guest.participant.exit();
         pool.lock().unwrap().release(&block).unwrap();
         let _ = exits.send((tag, result));
@@ -397,9 +404,17 @@ impl Driver {
         });
     }
 
-    /// Admits and attaches the main thread with its own pool slot and
-    /// runs `body` on a host thread.
+    /// Admits and attaches a detached main thread with its own pool slot
+    /// and runs `body` on a host thread.
     fn main(&mut self, body: impl FnOnce(&mut Guest) -> Result<u64, End> + Send + 'static) -> Main {
+        self.main_with(false, body)
+    }
+    /// [`Self::main`], joinable or not.
+    fn main_with(
+        &mut self,
+        joinable: bool,
+        body: impl FnOnce(&mut Guest) -> Result<u64, End> + Send + 'static,
+    ) -> Main {
         let mut participant = self.coordinator.enter().unwrap();
         let (block, _) = self
             .pool
@@ -409,9 +424,12 @@ impl Driver {
                 participant.write(at, bytes)
             })
             .unwrap();
-        let id = participant.id();
         let errno = block.errno();
-        self.dispatcher.attach_thread(id, errno).unwrap();
+        let thread = self
+            .dispatcher
+            .attach(participant.id(), errno, joinable)
+            .unwrap()
+            .raw();
         let pool = self.pool.clone();
         let notifier = self.coordinator.notifier();
         let worker = thread::spawn(move || {
@@ -422,7 +440,11 @@ impl Driver {
             notifier.notify();
             result
         });
-        Main { id, errno, worker }
+        Main {
+            thread,
+            errno,
+            worker,
+        }
     }
 
     /// Starts this epoch's created threads as `GuestThread::start_reserved`
@@ -572,12 +594,17 @@ impl Driver {
             }
         }
     }
-    /// Runs until `main` has finished, then records its exit with value 0.
+    /// Runs until `main` has finished, then reports its end, with its
+    /// real result, by handle.
     fn finish(&mut self, main: Main) -> Result<u64, End> {
         let finished = self.run_while(|_| !main.worker.is_finished());
         let result = main.worker.join().unwrap();
-        if finished.is_ok() && result.is_ok() {
-            self.dispatcher.detach(main.id, 0, false).unwrap();
+        if finished.is_ok() {
+            let end = match &result {
+                Ok(value) | Err(End::Exit(value)) => Ok(*value),
+                Err(End::Fail(error)) => Err(*error),
+            };
+            self.dispatcher.exited(main.thread, end).unwrap();
         }
         result
     }
@@ -640,7 +667,8 @@ fn create_and_join_return_values_through_returns_and_thread_exit() {
         assert_eq!(g.join(ret as u64, OUT)?, err(Errno::ESRCH));
         // Self, null, unknown and non-thread handles.
         assert_eq!(g.join(me, OUT)?, err(Errno::EDEADLK));
-        assert_eq!(g.join(0, OUT)?, err(Errno::ESRCH));
+        assert_eq!(g.join(0, OUT)?, err(Errno::EINVAL), "NULL");
+        assert_eq!(g.call(Service::ThreadDetach, &[0])?, err(Errno::EINVAL));
         assert_eq!(g.join(1 << 40, OUT)?, err(Errno::ESRCH));
         let event = g.event(RESET_MANUAL)?;
         assert_eq!(g.join(event, OUT)?, err(Errno::ESRCH));
@@ -682,7 +710,7 @@ fn a_thread_exiting_while_another_joins_it_hands_over_its_value() {
             g.call(Service::ThreadDetach, &[target])?,
             err(Errno::EINVAL)
         );
-        assert_eq!(g.join(target, OUT)?, err(Errno::EINVAL), "one joiner");
+        assert_eq!(g.join(target, OUT)?, err(Errno::EOPNOTSUPP), "one joiner");
         assert_eq!(g.call(Service::EventSignal, &[event])?, 0);
         assert_eq!(g.join(joiner, OUT)?, 0);
         assert_eq!(g.word(OUT)?, 0xabd);
@@ -749,7 +777,7 @@ fn detached_threads_release_their_objects() {
         assert_eq!(g.call(Service::ThreadDetach, &[h])?, 0);
         assert_eq!(g.call(Service::ThreadDetach, &[h])?, err(Errno::ESRCH));
         assert_eq!(g.join(h, OUT)?, err(Errno::ESRCH));
-        assert_eq!(g.call(Service::ThreadDetach, &[0])?, err(Errno::ESRCH));
+        assert_eq!(g.call(Service::ThreadDetach, &[0])?, err(Errno::EINVAL));
         // Room for more objects again.
         assert!(g.event(RESET_MANUAL)? > 0);
         Ok(0)
@@ -899,8 +927,10 @@ fn key_destructors_that_would_run_stop_the_session_and_others_do_not() {
         Ok(0)
     });
     let ran = d.run_while(|_| !main.worker.is_finished());
-    assert_eq!(ran, Err(Error::UnsupportedProfile));
-    assert_eq!(d.coordinator.failure(), Some(Error::UnsupportedProfile));
+    assert_eq!(ran, Err(Error::KeyDestructor(0xd0d0)));
+    assert_eq!(d.coordinator.failure(), Some(Error::KeyDestructor(0xd0d0)));
+    // The refusal changed nothing: the thread is still live.
+    assert_eq!(d.dispatcher.threads(), 2);
     assert!(matches!(
         main.worker.join().unwrap(),
         Err(End::Fail(Error::Closed))
@@ -993,7 +1023,7 @@ fn end_with_joins_blocked(close: bool) {
     assert!(d.ended.iter().all(|(_, result)| *result == Err(expected)));
     assert_eq!(d.coordinator.failure(), None);
     assert_eq!(d.pool.lock().unwrap().running(), 0);
-    d.dispatcher.detach(main.id, 0, false).unwrap();
+    d.dispatcher.exited(main.thread, Err(expected)).unwrap();
     assert_eq!(d.dispatcher.threads(), 0);
     if !close {
         let quiesced = d.coordinator.quiesce(LONG).unwrap();
@@ -1071,18 +1101,20 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
     let mut threads = Threads::new();
     let slot = |i| ParticipantId::for_test(i);
-    let a = threads.attach(&mut waits, slot(0), None).unwrap();
+    let a = threads
+        .attach(&mut waits, slot(0), GuestVa(0x80), true)
+        .unwrap();
     assert_eq!(
-        threads.attach(&mut waits, slot(0), None),
+        threads.attach(&mut waits, slot(0), GuestVa(0x80), true),
         Err(WaitError::Busy)
     );
     assert_eq!(threads.caller(slot(0)), Ok(a));
     assert_eq!(threads.caller(slot(1)), Err(Error::Host));
-    assert_eq!(threads.errno(slot(0)), Err(Error::Host), "no errno word");
+    assert_eq!(threads.errno(slot(0)), Ok(0x80));
     // A started thread adopted on a slot whose old thread's exit has not
     // arrived yet: the slot moves, and the old exit still finds its thread.
     let b = waits.thread().unwrap();
-    threads.adopt(b, slot(0), Some(GuestVa(0x88)), true);
+    threads.adopt(b, slot(0), GuestVa(0x88), true);
     assert_eq!(threads.caller(slot(0)), Ok(b));
     assert_eq!(threads.errno(slot(0)), Ok(0x88));
     assert_eq!(threads.exited(&mut waits, a.raw(), Ok(5)), Ok(0));
@@ -1105,7 +1137,122 @@ fn attach_adopt_exit_and_detach_keep_slots_and_records_consistent() {
     assert_eq!(threads.caller(slot(0)), Err(Error::Host));
     assert_eq!(threads.live(), 0);
     // A guest fault is returned for the driver to abort with.
-    let c = threads.attach(&mut waits, slot(2), None).unwrap();
+    let c = threads
+        .attach(&mut waits, slot(2), GuestVa(0x90), false)
+        .unwrap();
     let fault = Error::Memory(MemoryError::Permission);
     assert_eq!(threads.exited(&mut waits, c.raw(), Err(fault)), Err(fault));
+}
+
+#[test]
+fn a_refused_key_destructor_changes_nothing() {
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let mut threads = Threads::new();
+    let slot = ParticipantId::for_test(3);
+    let thread = threads
+        .attach(&mut waits, slot, GuestVa(0x80), true)
+        .unwrap();
+    let key = threads.keys.create(0xd0).unwrap();
+    assert_eq!(threads.set(slot, key, 9), Ok(Ok(0)));
+    assert_eq!(
+        threads.exited(&mut waits, thread.raw(), Ok(1)),
+        Err(Error::KeyDestructor(0xd0))
+    );
+    // Still live, bound, holding its value, and not exited in the table.
+    assert_eq!(threads.live(), 1);
+    assert_eq!(threads.caller(slot), Ok(thread));
+    assert_eq!(threads.get(slot, key), Ok(9));
+    assert_eq!(waits.close(thread), Err(WaitError::Busy));
+    // With the value cleared, the same exit goes through.
+    assert_eq!(threads.set(slot, key, 0), Ok(Ok(0)));
+    assert_eq!(threads.exited(&mut waits, thread.raw(), Ok(1)), Ok(0));
+    assert_eq!(threads.live(), 0);
+}
+
+/// Review finding 1: an exit is keyed by handle. Main 1 ends and its slot
+/// runs a newly created thread before main 1's end reaches the driver; that
+/// end must finish main 1 (whose joiner gets its value), not the new thread.
+#[test]
+fn an_exit_reported_after_its_slot_was_reused_ends_the_right_thread() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let first = d.main_with(true, |_| Ok(7));
+    let one = first.thread;
+    let (started, ended) = (d.gate(), d.gate());
+    let (s, e) = (started.clone(), ended.clone());
+    let second = d.main(move |g| {
+        g.wait_for(&s)?;
+        let created = g.create(E_SELF, 0, 0)? as u64;
+        g.wait_for(&e)?;
+        assert_eq!(g.join(one, OUT)?, 0);
+        assert_eq!(g.word(OUT)?, 7, "main 1's own value");
+        assert_eq!(g.join(created, OUT)?, 0);
+        assert_eq!(g.word(OUT)?, created);
+        Ok(0)
+    });
+    d.run_while(|_| !first.worker.is_finished()).unwrap();
+    started.store(true, Ordering::SeqCst);
+    d.run_while(|d| d.errnos.is_empty()).unwrap();
+    // The created thread runs on main 1's slot (its errno word).
+    assert_eq!(d.errnos.values().next(), Some(&first.errno.0));
+    let result = outcome(first.worker.join().unwrap());
+    assert_eq!(result, Ok(7));
+    d.dispatcher.exited(one, result).unwrap();
+    ended.store(true, Ordering::SeqCst);
+    d.finish(second).unwrap();
+    d.close_clean();
+}
+
+/// Review finding 2: a handle guessed while its create is still pending
+/// in the same epoch is ESRCH, and a failed start leaves no object and
+/// invents no value. Every epoch holds one call of each main (quiescence
+/// waits for every running participant), and main 1 is served first: its
+/// first create meets main 2's join, its second create main 2's detach.
+#[test]
+fn a_guessed_handle_of_an_unstarted_thread_is_esrch() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let creator = d.main(|g| {
+        let first = g.create(0x6666_0000, 1, 0)?;
+        assert_eq!(g.create(0x6666_0000, 1, 0)?, first);
+        Ok(first as u64)
+    });
+    // Objects are numbered in order: main 1, main 2, then the creates'.
+    let guess = creator.thread + 2;
+    let joiner = d.main(move |g| {
+        let joined = g.join(guess, OUT)?;
+        let detached = g.call(Service::ThreadDetach, &[guess + 1])?;
+        Ok((joined as u64) << 32 | detached as u32 as u64)
+    });
+    assert_eq!(joiner.thread + 1, guess);
+    assert_eq!(d.finish(creator).unwrap(), err(Errno::EINVAL) as u64);
+    let both = d.finish(joiner).unwrap();
+    assert_eq!(both >> 32, err(Errno::ESRCH) as u32 as u64);
+    assert_eq!(both as u32, err(Errno::ESRCH) as u32);
+    for handle in [guess, guess + 1] {
+        let handle = Handle::from_raw(handle).unwrap();
+        assert_eq!(d.dispatcher.waits().kind(handle), None);
+    }
+    d.close_clean();
+}
+
+/// Review finding 3: failed creates release their objects. Ten failures
+/// under a three-object cap, then a thread and an event still fit.
+#[test]
+fn failed_creates_leave_no_object_behind() {
+    let limits = Limits {
+        objects: 3,
+        waiters: 64,
+    };
+    let mut d = Driver::new(limits);
+    let main = d.main(|g| {
+        for _ in 0..10 {
+            assert_eq!(g.create(0x6666_0000, 1, 0)?, err(Errno::EINVAL));
+        }
+        let h = g.create(E_RET, 2, 0)? as u64;
+        assert!(g.event(RESET_MANUAL)? > 0);
+        assert_eq!(g.join(h, OUT)?, 0);
+        assert_eq!(g.word(OUT)?, 7);
+        Ok(0)
+    });
+    d.finish(main).unwrap();
+    d.close_clean();
 }
