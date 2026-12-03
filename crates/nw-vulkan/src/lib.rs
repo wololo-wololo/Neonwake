@@ -133,10 +133,16 @@ pub struct MeshLimits {
 }
 
 impl Details {
+    /// Whether the device has the named feature from [`Details::features`].
+    /// O(f) for the constant number f of recorded features.
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|&(n, on)| n == name && on)
+    }
+
     /// The facts [`nw_shader::wave::select`] reads. Stage and operation bits
     /// are Vulkan's, which `nw_shader::wave` uses as well.
     pub fn waves(&self) -> nw_shader::wave::DeviceWaves {
-        let feature = |name| self.features.iter().any(|&(n, on)| n == name && on);
+        let feature = |name| self.has_feature(name);
         nw_shader::wave::DeviceWaves {
             min_subgroup_size: self.min_subgroup_size,
             max_subgroup_size: self.max_subgroup_size,

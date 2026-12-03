@@ -328,7 +328,7 @@ fn check_support(
 }
 
 fn has_feature(details: &Details, name: &str) -> bool {
-    details.features.iter().any(|&(n, on)| n == name && on)
+    details.has_feature(name)
 }
 
 /// Whether `stages` run `interface`'s subgroup operations with maximal
