@@ -137,10 +137,20 @@ shaders. `nw_vulkan::mesh` holds the device side:
   `subgroupSizeControl`, `MESH` in `requiredSubgroupSizeStages`, a power of two in the
   device's range and `maxComputeWorkgroupSubgroups` (which Vulkan also applies to mesh
   stages); with full subgroups, `computeFullSubgroups` and an X size that is a multiple
-  of the subgroup size; with subgroup operations, `MESH` in the supported stages and
-  every operation; then `shaderMaximalReconvergence`. Output memory pads the vertex and
-  primitive counts to the device's granularities, then multiplies by the caller's
-  per-element bytes. The check reads only the profile, in O(1).
+  of the required subgroup size, or of `maxSubgroupSize` without one; with subgroup
+  operations, `MESH` in the supported stages and every operation; then
+  `shaderMaximalReconvergence`. Output memory pads the vertex and primitive counts to
+  the device's granularities, then multiplies by the caller's per-element bytes. The
+  check reads only the profile, in O(1). Without a required size it uses
+  `maxSubgroupSize`, because SPIR-V 1.6 modules may run with a varying subgroup size,
+  and a multiple of the maximum is also one of the default size.
+- `maxMeshWorkGroupCount` and `maxMeshWorkGroupTotalCount` limit the workgroups of one
+  draw, not a pipeline, so the gate does not check them. The draw path must split
+  draws that exceed them.
+- On the RTX 5090, the Paired shape at subgroup size 32 (128 invocations, 256 vertices
+  and primitives) has 32768 output bytes, or 128 bytes per vertex and primitive pair.
+  `CullPrimitiveEXT` takes 16 of them, which leaves 112 per vertex: `Position` and six
+  params. More exports need a smaller guest subgroup.
 - `meshShader` and `computeFullSubgroups` are enabled at device creation only when a
   caller asks, after the gate accepted the device; other checks never enable them.
   Mesh pipelines have mesh and fragment stages, no vertex input or input assembly, and
@@ -178,7 +188,9 @@ reported an AMD device without `VK_EXT_mesh_shader` as `untested` with
 
 Not tested on hardware: a device whose subgroups can be partial (the RTX 5090 runs 32
 invocations as one full subgroup either way, so dropping the full-subgroups flag is not
-caught there), a race on the workgroup memory (one subgroup on this device), task
+caught there), dropping the required subgroup size (the device's minimum and maximum
+are both 32, so the size is 32 either way), a race on the workgroup memory (one
+subgroup on this device), task
 shaders, and guest NGG programs, which have no lowering yet.
 
 **Failure paths.** After proving that validation is on, the GPU tests make the first

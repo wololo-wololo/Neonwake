@@ -158,6 +158,22 @@ fn run_vulkan_info() -> ExitCode {
     }
 }
 
+/// A check's error. A mesh rejection is shown with its text, which names the
+/// failing constraint, such as `maxMeshOutputVertices 128 < required 256`.
+fn error_text(error: &nw_vulkan::Error) -> String {
+    match error {
+        nw_vulkan::Error::UnsupportedMesh(rejection) => format!("UnsupportedMesh: {rejection}"),
+        error => format!("{error:?}"),
+    }
+}
+
+fn result_text(result: &Result<bool, nw_vulkan::Error>) -> String {
+    match result {
+        Ok(matched) => format!("Ok({matched})"),
+        Err(error) => format!("Err({})", error_text(error)),
+    }
+}
+
 fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
     let checks = list(&run.results, |check| {
         let verdict = match check.tested() {
@@ -169,12 +185,12 @@ fn run_vulkan_check(run: nw_vulkan::CheckRun) -> ExitCode {
             r#"{{"check":{},"verdict":{},"result":{},"validation_messages":{},"profile":{}}}"#,
             quote(check.name),
             quote(verdict.name()),
-            quote(&format!("{:?}", check.result)),
+            quote(&result_text(&check.result)),
             list(&check.messages, |message| quote(message)),
             profile_json(&check.profile)
         )
     });
-    let error = optional(run.error, |error| quote(&format!("{error:?}")));
+    let error = optional(run.error, |error| quote(&error_text(&error)));
     println!(r#"{{"setup_error":{error},"checks":{checks}}}"#);
     match run.passed() {
         Some(true) => ExitCode::SUCCESS,
@@ -338,4 +354,31 @@ fn main() -> ExitCode {
         _ => return unsupported_command(),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_vulkan::Error;
+    use nw_vulkan::mesh::Rejection;
+
+    #[test]
+    fn check_results_name_the_failing_mesh_constraint() {
+        let limit = Rejection::Limit {
+            name: "maxMeshOutputVertices",
+            device: 128,
+            required: 256,
+        };
+        assert_eq!(
+            result_text(&Err(Error::UnsupportedMesh(limit))),
+            "Err(UnsupportedMesh: maxMeshOutputVertices 128 < required 256)"
+        );
+        assert_eq!(
+            error_text(&Error::UnsupportedMesh(Rejection::Feature("meshShader"))),
+            "UnsupportedMesh: meshShader is not supported"
+        );
+        // Other results keep their previous text.
+        assert_eq!(result_text(&Ok(true)), "Ok(true)");
+        assert_eq!(result_text(&Err(Error::Validation)), "Err(Validation)");
+    }
 }

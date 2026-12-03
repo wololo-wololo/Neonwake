@@ -620,7 +620,7 @@ pub(crate) enum Geometry<'a> {
 /// `requiredSubgroupSizeStages`, a power of two in the device's subgroup size
 /// range and a workgroup of at most `maxComputeWorkgroupSubgroups` subgroups
 /// of it. Full subgroups need `computeFullSubgroups` enabled and a workgroup
-/// X size that is a multiple of the required, or else default, subgroup size.
+/// X size that is a multiple of the required, or else maximum, subgroup size.
 /// [`crate::mesh::check`] checks all of these against the profile.
 ///
 /// If this succeeds, the pipeline is live until `gpu` is dropped.
@@ -1548,6 +1548,131 @@ mod tests {
         assert_eq!(required.local_size, [32, 1, 1]);
         // No device: the size is 0 and the gate rejects it.
         assert_eq!(required.subgroup_size, Some(0));
+
+        let module = MeshModule::parse(&instructions);
+        assert_eq!(required.shared_memory_bytes, module.shared_bytes);
+        // Each output counts as a whole location: 4 components, 16 bytes.
+        let [vertex, primitive] = module.outputs;
+        assert_eq!((vertex, primitive), (1, 1));
+        assert_eq!(required.output_components, 4 * (vertex + primitive));
+        assert_eq!(required.vertex_output_bytes, 16 * vertex);
+        assert_eq!(required.primitive_output_bytes, 16 * primitive);
+        assert_eq!(required.subgroup_operations, module.subgroup_operations);
+    }
+
+    /// What [`mesh_requirements`] must state about a mesh module.
+    struct MeshModule {
+        /// Bytes of all `Workgroup` variables.
+        shared_bytes: u32,
+        /// Per-vertex and per-primitive outputs, without primitive indices.
+        outputs: [u32; 2],
+        /// `VkSubgroupFeatureFlags` bits of the declared subgroup capabilities.
+        subgroup_operations: u32,
+    }
+
+    impl MeshModule {
+        /// Types are declared before use, so one pass sizes them. Only the
+        /// scalar, vector, array and unpadded struct types the module uses
+        /// are handled; anything else panics, so the test must be extended.
+        fn parse(instructions: &[(u32, &[u32])]) -> Self {
+            use std::collections::HashMap;
+            const CAPABILITY: u32 = 17;
+            const TYPE_BOOL: u32 = 20;
+            const TYPE_INT: u32 = 21;
+            const TYPE_FLOAT: u32 = 22;
+            const TYPE_VECTOR: u32 = 23;
+            const TYPE_ARRAY: u32 = 28;
+            const TYPE_STRUCT: u32 = 30;
+            const TYPE_POINTER: u32 = 32;
+            const CONSTANT: u32 = 43;
+            const VARIABLE: u32 = 59;
+            const DECORATE: u32 = 71;
+            const MEMBER_DECORATE: u32 = 72;
+            const OUTPUT: u32 = 3;
+            const WORKGROUP: u32 = 4;
+            const BUILT_IN: u32 = 11;
+            const PRIMITIVE_INDICES: u32 = 5296;
+            const PER_PRIMITIVE: u32 = 5271;
+            // `GroupNonUniform` to `GroupNonUniformQuad` are consecutive, in
+            // the order of the `VkSubgroupFeatureFlags` bits.
+            const GROUP_NON_UNIFORM: u32 = 61;
+            const GROUP_NON_UNIFORM_QUAD: u32 = 68;
+
+            let mut sizes = HashMap::new();
+            let mut constants = HashMap::new();
+            let mut members: HashMap<u32, usize> = HashMap::new();
+            let mut elements = HashMap::new();
+            let mut pointers = HashMap::new();
+            let mut module = Self {
+                shared_bytes: 0,
+                outputs: [0; 2],
+                subgroup_operations: 0,
+            };
+            let decorated = |target: u32, decoration: &[u32]| {
+                instructions
+                    .iter()
+                    .any(|&(op, o)| op == DECORATE && o[0] == target && o[1..] == *decoration)
+            };
+            let member_per_primitive = |target: u32, member: u32| {
+                instructions.iter().any(|&(op, o)| {
+                    op == MEMBER_DECORATE && o[..3] == [target, member, PER_PRIMITIVE]
+                })
+            };
+            for &(op, o) in instructions {
+                match op {
+                    CAPABILITY if (GROUP_NON_UNIFORM..=GROUP_NON_UNIFORM_QUAD).contains(&o[0]) => {
+                        module.subgroup_operations |= 1 << (o[0] - GROUP_NON_UNIFORM);
+                    }
+                    TYPE_BOOL => {
+                        sizes.insert(o[0], 4);
+                    }
+                    TYPE_INT | TYPE_FLOAT => {
+                        sizes.insert(o[0], o[1] / 8);
+                    }
+                    TYPE_VECTOR => {
+                        sizes.insert(o[0], sizes[&o[1]] * o[2]);
+                    }
+                    CONSTANT => {
+                        constants.insert(o[1], o[2]);
+                    }
+                    TYPE_ARRAY => {
+                        sizes.insert(o[0], sizes[&o[1]] * constants[&o[2]]);
+                        elements.insert(o[0], o[1]);
+                    }
+                    TYPE_STRUCT => {
+                        sizes.insert(o[0], o[1..].iter().map(|t| sizes[t]).sum());
+                        members.insert(o[0], o.len() - 1);
+                    }
+                    TYPE_POINTER => {
+                        pointers.insert(o[0], o[2]);
+                    }
+                    VARIABLE if o[2] == WORKGROUP => {
+                        module.shared_bytes += sizes[&pointers[&o[0]]];
+                    }
+                    VARIABLE
+                        if o[2] == OUTPUT && !decorated(o[1], &[BUILT_IN, PRIMITIVE_INDICES]) =>
+                    {
+                        // Mesh outputs are arrays of one element per vertex
+                        // or primitive.
+                        let element = elements[&pointers[&o[0]]];
+                        match members.get(&element) {
+                            Some(&count) => {
+                                for member in 0..count as u32 {
+                                    let primitive = member_per_primitive(element, member);
+                                    module.outputs[usize::from(primitive)] += 1;
+                                }
+                            }
+                            None => {
+                                let primitive = decorated(o[1], &[PER_PRIMITIVE]);
+                                module.outputs[usize::from(primitive)] += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            module
+        }
     }
 
     #[test]

@@ -13,6 +13,10 @@ use crate::{Details, Profile};
 
 /// `VK_EXT_mesh_shader` features and properties, as queried from the device.
 /// Fields keep their Vulkan names in `snake_case`.
+///
+/// `max_mesh_work_group_count` and `max_mesh_work_group_total_count` limit
+/// the workgroups of one draw, not a pipeline, so [`check`] does not use them:
+/// the draw path must split a draw whose workgroups exceed them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MeshProfile {
     pub mesh_shader: bool,
@@ -278,9 +282,15 @@ pub fn check(profile: &Profile, required: &Requirements) -> Result<(), Rejection
     }
     if required.full_subgroups {
         feature(details, "computeFullSubgroups")?;
-        // Without a required size, the X size must be a multiple of the
-        // default `subgroupSize` (VUID 02759); with one, of that (02757).
-        let size = required.subgroup_size.unwrap_or(details.subgroup_size);
+        // With a required size, the X size must be a multiple of it (VUID
+        // 02757). Decision: without one, require a multiple of
+        // `maxSubgroupSize`, the rule when the size may vary (02758), because
+        // SPIR-V 1.6 modules, which `nw-shader` emits, may run with a varying
+        // subgroup size as if `ALLOW_VARYING_SUBGROUP_SIZE` were set. A
+        // multiple of the maximum is also a multiple of the default size
+        // (02759), as both are powers of two, so the stricter rule is always
+        // valid.
+        let size = required.subgroup_size.unwrap_or(details.max_subgroup_size);
         if size == 0 || x % size != 0 {
             return Err(Rejection::PartialSubgroup { local_x: x, size });
         }
@@ -341,14 +351,21 @@ mod tests {
         profile
     }
 
+    /// The Paired shape at host subgroup size 32: four guest wave64 waves in
+    /// 128 invocations, 256 vertices and primitives. On the RTX 5090 its
+    /// 32768 output bytes leave 128 bytes per vertex and primitive pair at
+    /// 256/256. `CullPrimitiveEXT` takes 16 bytes per primitive, so each
+    /// vertex has 112: `Position` and six params. More exports need a smaller
+    /// guest subgroup.
     fn requirements() -> Requirements {
         Requirements {
             local_size: [128, 1, 1],
             output_vertices: 256,
             output_primitives: 256,
-            output_components: 64,
-            vertex_output_bytes: 64,
-            primitive_output_bytes: 0,
+            // `Position`, six params and `CullPrimitiveEXT`, 4 each.
+            output_components: 32,
+            vertex_output_bytes: 112,
+            primitive_output_bytes: 16,
             shared_memory_bytes: 16384,
             subgroup_size: Some(32),
             full_subgroups: true,
@@ -370,8 +387,22 @@ mod tests {
     }
 
     #[test]
-    fn the_paired_wave64_shape_fits_the_recorded_device() {
+    fn the_paired_shape_at_subgroup_32_fits_the_recorded_device() {
         assert_eq!(check(&device(), &requirements()), Ok(()));
+    }
+
+    #[test]
+    fn a_seventh_param_needs_a_smaller_subgroup() {
+        let mut required = requirements();
+        required.vertex_output_bytes += 16;
+        required.output_components += 4;
+        assert_eq!(
+            rejected(&device(), &required),
+            "maxMeshOutputMemorySize 32768 < required 36864"
+        );
+        required.output_vertices = 128;
+        required.output_primitives = 128;
+        assert_eq!(check(&device(), &required), Ok(()));
     }
 
     #[test]
@@ -449,9 +480,9 @@ mod tests {
                 "maxMeshOutputPrimitives 255 < required 256",
             ),
             (
-                |m| m.max_mesh_output_components = 63,
+                |m| m.max_mesh_output_components = 31,
                 |_| {},
-                "maxMeshOutputComponents 63 < required 64",
+                "maxMeshOutputComponents 31 < required 32",
             ),
             (
                 |m| m.max_mesh_shared_memory_size = 16383,
@@ -464,33 +495,33 @@ mod tests {
                 "maxMeshPayloadAndSharedMemorySize 1 < required 16384",
             ),
             (
-                |m| m.max_mesh_output_memory_size = 16383,
+                |m| m.max_mesh_output_memory_size = 32767,
                 |_| {},
-                "maxMeshOutputMemorySize 16383 < required 16384",
+                "maxMeshOutputMemorySize 32767 < required 32768",
             ),
             (
                 |m| m.max_mesh_payload_and_output_memory_size = 100,
                 |_| {},
-                "maxMeshPayloadAndOutputMemorySize 100 < required 16384",
+                "maxMeshPayloadAndOutputMemorySize 100 < required 32768",
             ),
-            // 3 vertices pad to 32 at 32-vertex granularity: 32 * 64 + 0.
+            // 3 vertices pad to 32 at 32-vertex granularity: 32 * 112 + 0.
             (
-                |m| m.max_mesh_output_memory_size = 2047,
+                |m| m.max_mesh_output_memory_size = 3583,
+                |r| {
+                    r.output_vertices = 3;
+                    r.output_primitives = 1;
+                    r.primitive_output_bytes = 0;
+                },
+                "maxMeshOutputMemorySize 3583 < required 3584",
+            ),
+            // Per-primitive bytes count too: 32 * 112 + 32 * 16.
+            (
+                |m| m.max_mesh_output_memory_size = 4095,
                 |r| {
                     r.output_vertices = 3;
                     r.output_primitives = 1;
                 },
-                "maxMeshOutputMemorySize 2047 < required 2048",
-            ),
-            // Per-primitive bytes count too: 32 * 64 + 32 * 16.
-            (
-                |m| m.max_mesh_output_memory_size = 2559,
-                |r| {
-                    r.output_vertices = 3;
-                    r.output_primitives = 1;
-                    r.primitive_output_bytes = 16;
-                },
-                "maxMeshOutputMemorySize 2559 < required 2560",
+                "maxMeshOutputMemorySize 4095 < required 4096",
             ),
         ];
         for (device_change, requirement_change, message) in cases {
@@ -538,7 +569,7 @@ mod tests {
             rejected(&device(), &required),
             "full subgroups: local size X 48 is not a multiple of subgroup size 32"
         );
-        // Without a required size, the default subgroup size applies.
+        // Without a required size, the maximum subgroup size applies.
         required.subgroup_size = None;
         assert_eq!(
             rejected(&device(), &required),
@@ -546,6 +577,19 @@ mod tests {
         );
         required.full_subgroups = false;
         assert_eq!(check(&device(), &required), Ok(()));
+        // A multiple of the default size is not enough when the size can
+        // reach 64.
+        let mut profile = device();
+        details(&mut profile).max_subgroup_size = 64;
+        let mut required = requirements();
+        required.subgroup_size = None;
+        required.local_size = [32, 1, 1];
+        assert_eq!(
+            rejected(&profile, &required),
+            "full subgroups: local size X 32 is not a multiple of subgroup size 64"
+        );
+        required.local_size = [64, 1, 1];
+        assert_eq!(check(&profile, &required), Ok(()));
 
         let mut profile = device();
         details(&mut profile).subgroup_stages = vk::ShaderStageFlags::COMPUTE.as_raw();
