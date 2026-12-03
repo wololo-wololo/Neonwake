@@ -171,6 +171,19 @@ impl Setup {
     }
 
     fn dispatcher(&self, services: &[Service], trap: bool) -> Dispatcher {
+        let clock = GuestClock::new(
+            self.kernel.services(),
+            NonZeroU64::new(1_000_000_000).unwrap(),
+        );
+        self.dispatcher_with_clock(services, trap, clock)
+    }
+
+    fn dispatcher_with_clock(
+        &self,
+        services: &[Service],
+        trap: bool,
+        clock: GuestClock,
+    ) -> Dispatcher {
         const NIDS: [&[u8]; 8] = [
             b"service0000",
             b"service0001",
@@ -215,7 +228,6 @@ impl Setup {
             })
             .collect();
         let files = self.kernel.services();
-        let clock = GuestClock::new(files.clone(), NonZeroU64::new(1_000_000_000).unwrap());
         Dispatcher::new(
             &registry,
             &bindings,
@@ -721,3 +733,6 @@ fn session_closes_its_open_files_after_return_and_abort() {
         assert_eq!(kernel.open_files().unwrap(), 0);
     }
 }
+
+#[path = "machine_services/clock.rs"]
+mod posix_clock;
