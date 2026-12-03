@@ -12,6 +12,13 @@ fn main() {
     std::process::exit(2);
 }
 
+/// The longest the probe waits for any one event (a worker reaching its
+/// first import, a quiescence): microseconds normally, so this only bounds
+/// a failure, and a loaded machine never reaches it. It stays below the
+/// process tests' 120 s deadline, so the probe reports its own error first.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn worker() -> Result<(), nw_exec::Error> {
     use nw_exec::{Error, Runtime, audit, fixture as f};
@@ -22,7 +29,7 @@ fn worker() -> Result<(), nw_exec::Error> {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        time::{Duration, Instant},
+        time::Instant,
     };
     let handler = FaultHandler::install().map_err(|_| Error::Host)?;
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -129,7 +136,7 @@ fn worker() -> Result<(), nw_exec::Error> {
             let entry = declarations[0].address;
             scope.spawn(move || runtime.run(entry, [6, 0, 0, 0, 0, 0], &[], cancel))
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT;
         while runtime.import_calls() == 0 && Instant::now() < deadline {
             std::thread::yield_now();
         }
@@ -207,7 +214,7 @@ fn worker() -> Result<(), nw_exec::Error> {
                         scope.spawn(move || runtime.run(entry, [6, 0, 0, 0, 0, 0], &[], cancel)),
                     );
                 }
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + WAIT;
                 while runtime.import_calls() < before + count as u64 && Instant::now() < deadline {
                     std::thread::yield_now();
                 }
@@ -263,7 +270,7 @@ fn worker() -> Result<(), nw_exec::Error> {
             let cancel2 = cancel.clone();
             let runtime = &runtime;
             let signal = scope.spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + WAIT;
                 while runtime.import_calls() == before && Instant::now() < deadline {
                     std::thread::yield_now();
                 }
@@ -346,7 +353,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
         },
         time::{Duration, Instant},
     };
-    const LONG: Duration = Duration::from_secs(10);
+    const LONG: Duration = WAIT;
     let at = |index: u64| f::TEXT + index * 4096;
     let functions = vec![
         f::counted_loop(false, false),
@@ -609,7 +616,7 @@ mod driver {
     use nw_memory::GuestVa;
     use std::time::Duration;
 
-    pub const LONG: Duration = Duration::from_secs(10);
+    pub const LONG: Duration = super::WAIT;
 
     /// One participant run: entry, arguments, participant and entry RSP.
     pub type Run = (GuestVa, [u64; 6], Participant<ModelPort>, GuestVa);

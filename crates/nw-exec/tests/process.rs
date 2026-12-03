@@ -1,54 +1,121 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 use std::{
-    io::BufRead,
-    process::{Command, Stdio},
+    io::{BufRead, Read},
+    process::{Command, ExitStatus, Stdio},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-fn run(mode: &str, rounds: &str) -> std::process::Output {
+/// Hang detector for one probe process. Unloaded, each 100-round mode takes
+/// about 1 s (debug or release), so this is over 100 times that: a slow,
+/// loaded machine passes, and a real hang (which never ends) is still killed
+/// and reported. It exceeds the probe's own waits (`WAIT`, 30 s), so a probe
+/// that times out internally reports its own error before this kills it.
+const PROCESS_DEADLINE: Duration = Duration::from_secs(120);
+/// How long a hanging probe may take to print `ready`: process start only.
+const READY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A finished probe process: its status, everything it printed and how long
+/// it ran, all of which every failure message carries.
+struct Probe {
+    mode: String,
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+impl Probe {
+    fn report(&self) -> String {
+        format!(
+            "probe `{}`: {} after {:.2?} (deadline {:?})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            self.mode, self.status, self.elapsed, PROCESS_DEADLINE, self.stdout, self.stderr
+        )
+    }
+    fn success(&self) -> bool {
+        self.status.success()
+    }
+}
+
+/// Reads a pipe to its end on its own thread.
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Runs the probe in `mode`. Both pipes are drained while it runs, so its
+/// output can never block it. Past `PROCESS_DEADLINE` it is killed and the
+/// test fails with everything it printed.
+fn run(mode: &str, rounds: &str) -> Probe {
+    let start = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nw-exec-probe"))
         .args([mode, rounds])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let killed = loop {
         if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+            break false;
         }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            panic!("worker deadline exceeded: {:?}", output.status.code());
+        if start.elapsed() >= PROCESS_DEADLINE {
+            let _ = child.kill();
+            break true;
         }
         std::thread::sleep(Duration::from_millis(5));
-    }
+    };
+    let status = child.wait().unwrap();
+    let probe = Probe {
+        mode: format!("{mode} {rounds}"),
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+        elapsed: start.elapsed(),
+    };
+    assert!(!killed, "deadline exceeded, killed; {}", probe.report());
+    probe
+}
+
+/// Runs the probe and requires success with `line` in its stdout.
+fn passes(mode: &str, rounds: &str, line: &str) -> Probe {
+    let probe = run(mode, rounds);
+    assert!(
+        probe.success() && probe.stdout.contains(line),
+        "expected success and `{line}`; {}",
+        probe.report()
+    );
+    probe
 }
 
 #[test]
 fn windows_execution_abi_callbacks_tls_and_cancellation_repeat_100_times() {
-    let output = run("suite", "100");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let probe = passes(
+        "suite",
+        "100",
+        "suite passed rounds=100 return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0",
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("suite passed rounds=100 return=42 args=21 callback=42 redzone=42 alignment=8 tls_threads=8 cleanup=0"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("authored import panic probe"));
+    assert!(
+        probe.stderr.contains("authored import panic probe"),
+        "{}",
+        probe.report()
+    );
 }
 
 #[test]
 fn actual_native_faults_have_stable_categories_and_do_not_escape_worker() {
     for _ in 0..100 {
         for (mode, category) in [("access", 1), ("illegal", 2), ("divide", 3), ("stack", 4)] {
-            let output = run(mode, "1");
-            assert_eq!(
-                output.status.code().unwrap() as u32,
-                nw_host::fault::FATAL_EXIT_BASE | category,
-                "{mode}"
+            let probe = run(mode, "1");
+            let code = probe.status.code().map(|c| c as u32);
+            assert!(
+                code == Some(nw_host::fault::FATAL_EXIT_BASE | category) && probe.stdout.is_empty(),
+                "expected fault category {category} and no stdout; {}",
+                probe.report()
             );
-            assert!(output.stdout.is_empty());
         }
     }
 }
@@ -69,7 +136,7 @@ fn stuck_worker_is_killed_and_reaped_after_readiness_100_times() {
             let result = std::io::BufReader::new(stdout).read_line(&mut line);
             let _ = tx.send((result, line));
         });
-        let ready = rx.recv_timeout(Duration::from_secs(10));
+        let ready = rx.recv_timeout(READY_DEADLINE);
         if ready.is_ok() {
             let deadline = Instant::now() + Duration::from_millis(10);
             while Instant::now() < deadline {
@@ -91,29 +158,20 @@ fn stuck_worker_is_killed_and_reaped_after_readiness_100_times() {
 
 #[test]
 fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
-    let output = run("loops", "100");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=2")
+    passes(
+        "loops",
+        "100",
+        "loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=2",
     );
 }
 
 #[test]
 fn participant_imports_are_coordinator_requests_repeat_100_times() {
-    let output = run("imports", "100");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    passes(
+        "imports",
+        "100",
+        "imports passed rounds=100 exact=2 loop=20x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 reuse=20 spaces=2 one-way=1 fixture-rdx=0",
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains(
-        "imports passed rounds=100 exact=2 loop=20x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 reuse=20 spaces=2 one-way=1 fixture-rdx=0"
-    ));
 }
 
 /// Prints the poll benchmark (see docs/EXECUTION_COORDINATOR.md). Timing
@@ -122,11 +180,7 @@ fn participant_imports_are_coordinator_requests_repeat_100_times() {
 #[test]
 #[ignore = "benchmark; timing, not a correctness check"]
 fn poll_benchmark() {
-    let output = run("bench", "1");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    let probe = run("bench", "1");
+    assert!(probe.success(), "{}", probe.report());
+    print!("{}", probe.stdout);
 }
