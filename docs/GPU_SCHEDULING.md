@@ -286,7 +286,10 @@ native CPU interception and all title gameplay/performance gates remain #4-#6,
   the synchronous submit helper, and draw recording shares the existing
   image/pipeline helpers.
 
-Rendering completion is not presentation completion. The CLI keeps #40's
+Rendering completion is not presentation completion. `poll_observed` reports each
+publication with the canonical version it created for every output backing, so a
+consumer such as a guest flip (#144, [GUEST_PRESENTATION.md](GUEST_PRESENTATION.md))
+can read exactly that version before any later publication. The CLI keeps #40's
 `matrix` and #41's `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API is already included
 here as the small prerequisite; its loader/executor changes remain on that PR.
 Independent review of costs, unsafe ownership and integration is required before

@@ -28,6 +28,11 @@ struct Rig {
 
 /// Two adjacent buffers of the window's current size in one backing.
 fn rig(format: PixelFormat) -> Rig {
+    pitched_rig(format, 0)
+}
+
+/// As [`rig`], with `padding` extra pixels at the end of every row.
+fn pitched_rig(format: PixelFormat, padding: u32) -> Rig {
     let memory = Memory::new(64 << 20);
     let mut screen = WindowScreen::new(0, SIZE, true).unwrap();
     let (width, height) = screen.surface_extent().unwrap();
@@ -37,7 +42,7 @@ fn rig(format: PixelFormat) -> Rig {
         tiling: Tiling::Linear,
         width,
         height,
-        pitch: width,
+        pitch: width + padding,
     };
     let bytes = attributes.bytes().unwrap() as u64;
     let id = memory.allocate(2 * bytes as usize).unwrap();
@@ -147,6 +152,7 @@ fn changing_buffers_present_exact_published_versions() {
     let mut rig = rig(PixelFormat::Bgra8Srgb);
     let frames = 8u32;
     let mut expected = Vec::new();
+    let mut retained = Vec::new();
     for frame in 0..frames {
         let index = (frame % 2) as usize;
         rig.until(|rig, _| !rig.display.in_use(index));
@@ -162,7 +168,15 @@ fn changing_buffers_present_exact_published_versions() {
             .write_exact(GuestVa(BASE + index as u64 * bytes), &junk)
             .unwrap();
         expected.push(value);
+        // Per-frame objects are freed when their slot retires: once both
+        // slots have staging, idle screens hold the same objects.
+        rig.until(|_, status| status.pending == 0);
+        retained.push(rig.display.screen().retained_objects());
     }
+    assert!(
+        retained[1..].iter().all(|&n| n == retained[1]),
+        "objects grow per frame: {retained:?}"
+    );
     let status = rig.until(|_, status| status.pending == 0);
     assert_eq!(
         (status.completed, status.presented, status.argument),
@@ -234,6 +248,41 @@ fn queued_flips_complete_in_order_and_keep_buffers_in_use() {
         let want = pixel(value, PixelFormat::Bgra8Srgb, capture.format);
         assert!(capture.pixels.as_chunks::<4>().0.iter().all(|p| *p == want));
     }
+    rig.finish();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn pitched_rows_never_show_their_padding() {
+    let padding = 24;
+    let mut rig = pitched_rig(PixelFormat::Bgra8Srgb, padding);
+    let token = rig.fill(0, color(1));
+    rig.until(|rig, _| rig.scheduler.status(token) == Ok(Status::CpuVisible));
+    let Attributes {
+        width,
+        height,
+        pitch,
+        ..
+    } = rig.attributes;
+    let junk = vec![0x77; padding as usize * 4];
+    for row in 0..u64::from(height) {
+        let address = BASE + (row * u64::from(pitch) + u64::from(width)) * 4;
+        rig.memory.write_exact(GuestVa(address), &junk).unwrap();
+    }
+    rig.flip(0, FlipSource::Current, 1);
+    rig.until(|_, status| status.pending == 0);
+    let captures = rig.display.screen_mut().take_captures();
+    assert_eq!(captures[0].extent, (width, height));
+    let want = pixel(color(1), PixelFormat::Bgra8Srgb, captures[0].format);
+    assert!(
+        captures[0]
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == want)
+    );
+    assert_eq!(rig.display.screen().stats().direct, 1);
     rig.finish();
 }
 

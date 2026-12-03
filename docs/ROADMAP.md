@@ -65,6 +65,11 @@ ownership, actual timeline completion, exact publication, deferred retirement an
 Vulkan replay. See the contract for hardware evidence and integration limits;
 synthetic completion does not establish title playability.
 
+#144 adds [guest presentation](GUEST_PRESENTATION.md): a scheduler publication
+observer, a display model that captures each flip at its exact canonical version
+and keeps buffers in use until they are replaced, and a window screen that retires
+flips through present fences. Authored buffers only; no title frame is claimed.
+
 NW-03 (#4) adds [bounded first-access backing](FIRST_ACCESS.md): frozen mapping
 epochs, complete readable mapped-byte materialization, checked GPU pointer loads,
 and actual cold BVH/alias/remap/atomic checks. This remains a bounded authored

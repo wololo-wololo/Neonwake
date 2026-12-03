@@ -71,9 +71,10 @@ struct Chain {
 /// A slot's reusable staging buffer and, for scaled frames, image.
 struct Staging {
     buffer: Buffer,
-    image: Option<(vk::Image, vk::Extent2D, vk::Format)>,
-    /// Retained batches holding these resources.
-    batches: Vec<u64>,
+    /// The retained batch holding `buffer`.
+    batch: u64,
+    /// The image, its size and format, and the batch holding it.
+    image: Option<(vk::Image, vk::Extent2D, vk::Format, u64)>,
 }
 
 struct Busy {
@@ -314,6 +315,11 @@ impl WindowScreen {
         self.messages.snapshot()
     }
 
+    /// Objects held by retained batches: staging resources and frames in flight.
+    pub fn retained_objects(&self) -> usize {
+        self.gpu.retained_objects()
+    }
+
     pub fn take_captures(&mut self) -> Vec<Capture> {
         self.captures.drain(..).collect()
     }
@@ -527,7 +533,8 @@ impl WindowScreen {
             return Ok(staging.buffer);
         }
         if let Some(staging) = self.slots[index].staging.take() {
-            for batch in staging.batches {
+            let image = staging.image.map(|image| image.3);
+            for batch in image.into_iter().chain([staging.batch]) {
                 // SAFETY: the slot is idle, so no pending work uses its staging.
                 unsafe { self.gpu.retire(batch) };
             }
@@ -554,8 +561,8 @@ impl WindowScreen {
         };
         self.slots[index].staging = Some(Staging {
             buffer,
+            batch,
             image: None,
-            batches: vec![batch],
         });
         Ok(buffer)
     }
@@ -568,14 +575,19 @@ impl WindowScreen {
         size: vk::Extent2D,
         format: vk::Format,
     ) -> Result<vk::Image, Error> {
-        let Some(staging) = &self.slots[index].staging else {
+        debug_assert!(self.slots[index].busy.is_none());
+        let Some(staging) = &mut self.slots[index].staging else {
             return Err(Error::InvalidRequest);
         };
-        if let Some((image, s, f)) = staging.image
+        if let Some((image, s, f, _)) = staging.image
             && s == size
             && f == format
         {
             return Ok(image);
+        }
+        if let Some((.., old)) = staging.image.take() {
+            // SAFETY: the slot is idle, so no pending work uses its image.
+            unsafe { self.gpu.retire(old) };
         }
         let checkpoint = self.gpu.checkpoint();
         let created = self.create_image(size, format);
@@ -590,10 +602,7 @@ impl WindowScreen {
             }
         };
         if let Some(staging) = &mut self.slots[index].staging {
-            // An older image stays in its batch until the staging buffer is
-            // replaced; images change only with the frame size or format.
-            staging.image = Some((image, size, format));
-            staging.batches.push(batch);
+            staging.image = Some((image, size, format, batch));
         }
         Ok(image)
     }
