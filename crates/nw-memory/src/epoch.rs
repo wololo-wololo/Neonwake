@@ -240,7 +240,7 @@ impl Drop for CpuEpoch {
         if !self.sealed {
             self.close_admission();
             for h in &self.held {
-                h.backing.release(!h.write);
+                let _ = h.backing.release(!h.write, false);
             }
         }
     }

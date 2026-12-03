@@ -4,13 +4,16 @@
 //! It never creates native pointers: memory access goes through a
 //! [`MemoryPort`]. See docs/EXECUTION_COORDINATOR.md.
 //!
-//! [`ModelPort`] is the only port today. It is explicitly tagged
-//! [`PortKind::Model`], supports only [`AddressMode::CheckedTranslated`] and
-//! proves coordinator behavior, never native execution or GPU completion.
+//! [`ModelPort`] records coordinator behavior. [`CheckedCanonicalPort`] uses
+//! canonical CPU epochs across all alias windows. Both support checked access;
+//! neither grants native pointers or proves GPU completion.
 #![forbid(unsafe_code)]
 
 use crate::Error;
+mod canonical;
+mod transitions;
 pub use crate::stack_frame::StackFrameClaim;
+pub use canonical::CheckedCanonicalPort;
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
 use nw_memory::{Error as MemoryError, Protection};
 use std::{
@@ -44,6 +47,8 @@ pub enum AddressMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PortKind {
     Model,
+    /// Canonical epoch ownership and checked copies; no native pointer evidence.
+    CheckedCanonical,
 }
 
 /// Proof that every participant of `epoch` is parked. Only the coordinator
@@ -68,7 +73,9 @@ impl QuiescedEpoch {
 /// Identities are opaque counters issued by the port, never addresses. Every
 /// method rejects a call in the wrong phase with [`Error::OutOfOrder`], a
 /// mismatched identity with [`Error::StaleCapability`] and any call after close
-/// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
+/// with [`Error::Closed`]. Admission errors leave the phase unchanged. An
+/// irreversible copy/seal failure may close a checked provider and its Memory;
+/// native providers must instead retain any ownership whose quiescence is unproved.
 pub trait MemoryPort: Send {
     fn kind(&self) -> PortKind;
     /// Proves that writes through this port target the pool's canonical Memory.
@@ -96,7 +103,8 @@ pub trait MemoryPort: Send {
         Err(Error::UnsupportedProfile)
     }
     /// Ends CPU ownership. Returns the sorted version of every backing the
-    /// epoch could write. On failure the port keeps ownership (quarantine).
+    /// epoch could write. Native failure retains unproved ownership; a checked
+    /// provider with no escaping pointers may close Memory before releasing it.
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
     /// Lends checked copy-only access to a service of a sealed epoch.
     fn lend_service_access(&mut self, epoch: u64) -> Result<(), Error>;
@@ -222,6 +230,7 @@ enum Phase {
     Quiesced,
     Sealed,
     Service,
+    Editing,
     Failed(Error),
     Closed,
 }
@@ -439,7 +448,8 @@ pub struct Sealed {
     requests: Vec<(ParticipantId, Request, Option<Answer>)>,
 }
 impl Sealed {
-    /// Sorted versions of every backing the epoch could write.
+    /// Sorted versions at CPU seal time. Service/GPU writes can supersede them;
+    /// this historical report is not current-input or GPU-completion evidence.
     pub fn versions(&self) -> &[(BackingId, u64)] {
         &self.versions
     }
@@ -1341,21 +1351,7 @@ impl ModelPort {
         len: usize,
         write: bool,
     ) -> Result<(), Error> {
-        let end = address.0 + ByteRange::new(address, len as u64)?.len();
-        let entries = space.entries();
-        let mut cursor = address.0;
-        for info in &entries[Self::containing(space, address)?..] {
-            let range = info.mapping.range();
-            if range.start().0 > cursor {
-                break; // a hole
-            }
-            Self::permits(info, write)?;
-            cursor = range.start().0 + range.len();
-            if cursor >= end {
-                return Ok(());
-            }
-        }
-        Err(Error::Memory(MemoryError::OutOfBounds))
+        Ok(space.check_access(address, len, write)?)
     }
 
     /// Validates an access in the current phase: in a CPU epoch, the held

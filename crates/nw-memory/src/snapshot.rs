@@ -26,6 +26,51 @@ impl MappingSnapshot {
     pub fn entries(&self) -> &[MappingInfo] {
         &self.entries
     }
+
+    /// Resolve the mapping containing one guest byte. This grants no byte access.
+    pub fn mapping_at(&self, address: GuestVa) -> Result<&MappingInfo, Error> {
+        let index = self
+            .entries
+            .partition_point(|e| e.mapping.range.start <= address);
+        let info = index
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .ok_or(Error::OutOfBounds)?;
+        if address.0 - info.mapping.range.start.0 >= info.mapping.range.len() {
+            return Err(Error::OutOfBounds);
+        }
+        Ok(info)
+    }
+
+    /// Validate complete coverage and permissions, including adjacent mappings.
+    /// O(log M + K) for M mappings and K crossed intervals. No byte ownership is
+    /// granted; callers still acquire leases or an epoch before copying.
+    pub fn check_access(&self, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        let range = ByteRange::new(address, u64::try_from(len).map_err(|_| Error::Overflow)?)?;
+        let end = address.0 + range.len();
+        let start = self
+            .entries
+            .partition_point(|e| e.mapping.range.start <= address)
+            .checked_sub(1)
+            .ok_or(Error::OutOfBounds)?;
+        let mut cursor = address.0;
+        for info in &self.entries[start..] {
+            let mapping = info.mapping.range;
+            if mapping.start.0 > cursor || cursor >= mapping.start.0 + mapping.len() {
+                return Err(Error::OutOfBounds);
+            }
+            if info.protection == Protection::None
+                || (write && info.protection != Protection::ReadWrite)
+            {
+                return Err(Error::Permission);
+            }
+            cursor = mapping.start.0 + mapping.len();
+            if cursor >= end {
+                return Ok(());
+            }
+        }
+        Err(Error::OutOfBounds)
+    }
 }
 impl Drop for MappingSnapshot {
     fn drop(&mut self) {
