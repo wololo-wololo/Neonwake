@@ -153,6 +153,11 @@ impl Registry {
     pub fn get(&self, id: ProviderId) -> Option<&Provider> {
         self.providers.get(id.0 as usize)
     }
+    /// The provider registered under exactly `key`, for a binding built
+    /// without a linkage report (authored drivers). O(log P).
+    pub fn id(&self, key: ProviderKey<'_>) -> Option<ProviderId> {
+        self.find(key).ok()
+    }
     /// Exact key lookup, else whether the same names and NID exist at another
     /// version. O(log P) key comparisons.
     fn find(&self, key: ProviderKey<'_>) -> Result<ProviderId, Missing> {

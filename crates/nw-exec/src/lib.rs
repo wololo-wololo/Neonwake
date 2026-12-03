@@ -60,10 +60,15 @@ pub enum Error {
     /// frames like any sticky error, and the run then reports `Ok` with
     /// the exit value instead. No run or service returns it.
     Exited,
-    /// An exiting guest thread holds a value under a thread key whose
-    /// destructor (this guest address) would have to run. Guest callbacks
-    /// do not exist yet, so the session stops rather than skip it (#67).
+    /// A guest thread's end was reported holding a value under a thread
+    /// key whose destructor (this guest address) never ran: its run ended
+    /// without the exit calls that run destructors (a participant not run
+    /// by the native runtime, or a driver that bypassed them). The session
+    /// stops rather than skip it (#67).
     KeyDestructor(u64),
+    /// A [`coordinator::Reply::Callback`] would nest deeper than
+    /// [`coordinator::MAX_CALLBACK_DEPTH`] callbacks on one participant.
+    CallbackDepth,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -108,6 +113,7 @@ impl Error {
             Self::Tls(error) => error.code(),
             Self::Exited => "guest-thread-exited",
             Self::KeyDestructor(_) => "key-destructor",
+            Self::CallbackDepth => "callback-depth",
         }
     }
 }

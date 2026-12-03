@@ -60,7 +60,7 @@ fn worker() -> Result<(), nw_exec::Error> {
             threads_bench()?;
             return handler.close().map_err(|_| Error::Host);
         }
-        Some("suite" | "loops" | "imports" | "threads") => {}
+        Some("suite" | "loops" | "imports" | "threads" | "callbacks") => {}
         _ => return Err(Error::UnsupportedInstruction),
     }
     let rounds = args
@@ -81,6 +81,10 @@ fn worker() -> Result<(), nw_exec::Error> {
     }
     if args[0] == "threads" {
         threads(rounds)?;
+        return handler.close().map_err(|_| Error::Host);
+    }
+    if args[0] == "callbacks" {
+        callbacks(rounds)?;
         return handler.close().map_err(|_| Error::Host);
     }
     let functions = vec![
@@ -1652,6 +1656,648 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
     println!(
         "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo{ECHOES}+poll reuse={REUSE}+{REUSE_LATER}x return-slot=1 thread-exit=1 reserved=2 dropped=1 exhausted=1 late-reject=1 process=rejected exits={exits}"
     );
+    Ok(())
+}
+
+/// Guest callbacks in participant runs (#66/#67), natively, through the
+/// real dispatcher: thread-key destructors run on the exiting guest thread
+/// (a return from its entry or `ThreadExit`), in libthr order and passes,
+/// with imports inside them, a polled loop inside one (quiescence stays
+/// bounded), a cancel while one loops, and eight threads at once; then the
+/// nesting bound, an exit inside a callback and an untranslated callback.
+///
+/// The guest thread is one import loop; the driver binds each of its
+/// imports (and each import a destructor makes) to the thread's next
+/// scripted service call, so the guest code needs no import table per
+/// service. Callbacks are real translated functions.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
+    use driver::{LONG, epoch};
+    use nw_exec::coordinator::{
+        AddressMode, Call, Coordinator, ImportId, MAX_CALLBACK_DEPTH, ModelPort, ParticipantId,
+        Reply, Request, Sealed,
+    };
+    use nw_exec::services::waits::Limits;
+    use nw_exec::services::{
+        Bound, Dispatcher, ProviderKey, ReadLimits, ReadPath, Registry, Service,
+    };
+    use nw_exec::thread::{Exit, GuestThread};
+    use nw_exec::tls::{
+        Arg, EntryKind, EntryRequest, PoolConfig, StaticTlsPlan, ThreadPool, TlsCaps, TlsLayout,
+    };
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_kernel::{GuestClock, Kernel};
+    use nw_loader::container::dynamic::Tls;
+    use nw_memory::{Backend, GuestVa, Memory, MemoryStats};
+    use std::collections::VecDeque;
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    let at = |index: u64| f::TEXT + index * 4096;
+    // `mov rax, rdi; add rax, k; ret`: a destructor that returns value + k.
+    let adder = |k: u8| vec![0x48, 0x89, 0xf8, 0x48, 0x83, 0xc0, k, 0xc3];
+    let functions = vec![
+        f::tls_import_loop(at(0)),
+        adder(1),
+        adder(2),
+        adder(3),
+        // One import with the destructor's value in RDI; returns its RAX.
+        f::service_function(at(4)),
+        // A polled loop until the TLS word below tp is nonzero; returns it.
+        f::tls_spin(),
+        // `L: dec rdi; jnz L`: with RDI = u64::MAX it ends only at a stop.
+        f::spin(at(6), false, false),
+    ];
+    let (program, declarations) = f::load(&functions)?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let target = declarations[0].address;
+    let adders = [1, 2, 3].map(|i| declarations[i].address.0);
+    let importing = declarations[4].address;
+    let (looping, spinning) = (declarations[5].address.0, declarations[6].address.0);
+
+    // Every service under a synthetic key; import id i is Service::ALL[i].
+    const NIDS: [&[u8]; 26] = [
+        b"nid-cbk-00-",
+        b"nid-cbk-01-",
+        b"nid-cbk-02-",
+        b"nid-cbk-03-",
+        b"nid-cbk-04-",
+        b"nid-cbk-05-",
+        b"nid-cbk-06-",
+        b"nid-cbk-07-",
+        b"nid-cbk-08-",
+        b"nid-cbk-09-",
+        b"nid-cbk-10-",
+        b"nid-cbk-11-",
+        b"nid-cbk-12-",
+        b"nid-cbk-13-",
+        b"nid-cbk-14-",
+        b"nid-cbk-15-",
+        b"nid-cbk-16-",
+        b"nid-cbk-17-",
+        b"nid-cbk-18-",
+        b"nid-cbk-19-",
+        b"nid-cbk-20-",
+        b"nid-cbk-21-",
+        b"nid-cbk-22-",
+        b"nid-cbk-23-",
+        b"nid-cbk-24-",
+        b"nid-cbk-25-",
+    ];
+    let catalog: Vec<(ProviderKey<'static>, Service)> = NIDS
+        .iter()
+        .zip(Service::ALL)
+        .map(|(&nid, service)| {
+            let key = ProviderKey {
+                module: b"cbk-module",
+                library: b"cbk-library",
+                nid,
+                module_version: 1,
+                library_version: 1,
+            };
+            (key, service)
+        })
+        .collect();
+    let providers: Vec<_> = catalog.iter().map(|&(k, s)| s.provider(k)).collect();
+    let registry = Registry::new(&providers).map_err(|_| Error::Host)?;
+    let bindings = catalog
+        .iter()
+        .enumerate()
+        .map(|(requirement, &(key, _))| {
+            let provider = registry.id(key)?;
+            Some(Bound {
+                requirement,
+                provider,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Host)?;
+    let import = |service: Service| {
+        Service::ALL
+            .iter()
+            .position(|&s| s == service)
+            .map(|i| ImportId(i as u32))
+            .ok_or(Error::Host)
+    };
+
+    const TEMPLATE: u64 = 0x7715_cafe_0000_0001;
+    let module = Tls {
+        address: 0,
+        initialized_bytes: 8,
+        memory_bytes: 16,
+        alignment: 16,
+    };
+    let call = |target: GuestVa| EntryRequest {
+        target,
+        kind: EntryKind::Call,
+        args: [Arg::Value(0); 6],
+        block: None,
+    };
+    struct Space {
+        memory: Memory,
+        pool: Arc<Mutex<ThreadPool>>,
+        coordinator: Coordinator<ModelPort>,
+        dispatcher: Dispatcher,
+        _kernel: Kernel,
+        baseline: MemoryStats,
+    }
+    let space = || -> Result<Space, Error> {
+        let memory = Memory::with_backend(64 << 20, Backend::Model);
+        let baseline = memory.stats()?;
+        let plan = StaticTlsPlan::new(&[&module], TlsLayout::FREEBSD_AMD64, TlsCaps::MAX)?;
+        let config = PoolConfig {
+            base: GuestVa(0x1000_0000),
+            slots: 16,
+            stack_bytes: 16 << 10,
+            guard_bytes: 16 << 10,
+        };
+        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)?;
+        let coordinator = Coordinator::start(
+            ModelPort::new(memory.clone()),
+            AddressMode::CheckedTranslated,
+        )?;
+        let kernel = Kernel::new(true);
+        let clock = GuestClock::new(
+            kernel.services(),
+            NonZeroU64::new(1_000_000_000).ok_or(Error::Host)?,
+        );
+        let reads = ReadPath {
+            limits: ReadLimits::DEFAULT,
+            notifier: coordinator.notifier(),
+        };
+        let dispatcher = Dispatcher::new(
+            &registry,
+            &bindings,
+            &catalog,
+            kernel.services(),
+            clock,
+            Limits::DEFAULT,
+            reads,
+        )
+        .map_err(|_| Error::Host)?;
+        Ok(Space {
+            memory,
+            pool: Arc::new(Mutex::new(pool)),
+            coordinator,
+            dispatcher,
+            _kernel: kernel,
+            baseline,
+        })
+    };
+    // Closes the session, then the pool: no failure, no thread, no slot,
+    // the space back at its baseline.
+    let finish = |space: Space| -> Result<(), Error> {
+        let coordinator = &space.coordinator;
+        ensure(space.dispatcher.threads() == 0)?;
+        coordinator.close(epoch(coordinator)?).map_err(|e| e.1)?;
+        ensure(coordinator.failure().is_none())?;
+        let mut pool = space.pool.lock().map_err(|_| Error::Thread)?;
+        ensure(pool.running() == 0)?;
+        pool.close()?;
+        drop(pool);
+        ensure(space.memory.stats()? == space.baseline)
+    };
+
+    /// One scripted import: a service call (with the RDI the guest must
+    /// have passed, if given), or the end of the thread's import loop with
+    /// its return value.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Serve(Service, [u64; 6], Option<u64>),
+        Finish(u64),
+    }
+    let serve = |service, args: &[u64]| {
+        let mut regs = [0; 6];
+        regs[..args.len()].copy_from_slice(args);
+        Step::Serve(service, regs, None)
+    };
+    /// A started thread as the driver sees it.
+    struct Live {
+        tp: GuestVa,
+        errno: u64,
+        steps: VecDeque<Step>,
+        /// Every `Call::Returned` RAX, in order: the destructors' results.
+        returned: Vec<u64>,
+        exiting: Option<u64>,
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Mode {
+        /// Seal epochs even without a request (a destructor loops).
+        epochs: bool,
+        /// Cancel once this many epochs found a thread at a poll.
+        cancel: Option<usize>,
+        /// Zero an exiting thread's TLS word (`tp - 8`) when its exit is
+        /// answered, and set it to `HELD` once this many epochs found a
+        /// thread at a poll.
+        hold: Option<usize>,
+    }
+    /// The word a held destructor returns once released.
+    const HELD: u64 = 9;
+    #[derive(Default)]
+    struct Stats {
+        /// Epochs after an exit began whose roster had a thread parked
+        /// at a poll and no call: inside a destructor.
+        polled: usize,
+        slowest: Duration,
+    }
+    // Starts one guest thread per script, attached to the dispatcher, runs
+    // each on its own host thread and drives epochs until every thread has
+    // ended (each end reported to the dispatcher). A driver error cancels
+    // first. Returns each thread's exit and view, in tag order.
+    let run = |space: &mut Space,
+               scripts: Vec<Vec<Step>>,
+               mode: Mode|
+     -> Result<(Vec<(Exit, Live)>, Stats), Error> {
+        let Space {
+            coordinator,
+            dispatcher,
+            pool,
+            ..
+        } = space;
+        let mut table: Vec<Option<Live>> = (0..64).map(|_| None).collect();
+        let (mut handles, mut slots, mut started) = (Vec::new(), Vec::new(), Vec::new());
+        for (tag, steps) in scripts.into_iter().enumerate() {
+            let thread = GuestThread::start(coordinator, pool, &call(target), tag as u64)?;
+            let handle = dispatcher
+                .attach(thread.id(), thread.errno(), false)
+                .map_err(|_| Error::Host)?;
+            table[thread.id().index()] = Some(Live {
+                tp: thread.tp(),
+                errno: thread.errno().0,
+                steps: steps.into(),
+                returned: Vec::new(),
+                exiting: None,
+            });
+            handles.push(handle.raw());
+            slots.push(thread.id().index());
+            started.push(thread);
+        }
+        let count = started.len();
+        let (exits, received) = mpsc::channel();
+        let mut stats = Stats::default();
+        let mut ended = Vec::new();
+        let coordinator = &*coordinator;
+        let driven = std::thread::scope(|scope| {
+            for thread in started {
+                let (exits, runtime) = (exits.clone(), &runtime);
+                let notifier = coordinator.notifier();
+                scope.spawn(move || {
+                    let _ = exits.send(thread.run(runtime));
+                    // Wakes the driver at once to take the exit.
+                    notifier.notify();
+                });
+            }
+            let mut drive = || -> Result<(), Error> {
+                let deadline = Instant::now() + LONG;
+                let (mut cancelled, mut released) = (false, false);
+                loop {
+                    ensure(Instant::now() < deadline)?;
+                    while let Ok(exit) = received.try_recv() {
+                        dispatcher.exited(handles[exit.tag as usize], exit.result)?;
+                        ended.push(exit);
+                    }
+                    if ended.len() == count {
+                        return Ok(());
+                    }
+                    if cancelled {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    // A looping destructor makes no request: seal epochs
+                    // back to back (each quiescence waits for its poll).
+                    if !mode.epochs && !coordinator.wait_for_request(LONG)?.is_request() {
+                        continue;
+                    }
+                    let begun = Instant::now();
+                    let quiesced = coordinator.quiesce(LONG)?;
+                    stats.slowest = stats.slowest.max(begun.elapsed());
+                    let exiting = table.iter().flatten().any(|l| l.exiting.is_some());
+                    if exiting && quiesced.calls().is_empty() && quiesced.roster() != 0 {
+                        stats.polled += 1;
+                    }
+                    let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1)?;
+                    let calls: Vec<(ParticipantId, Call)> = sealed.calls().collect();
+                    for (id, call) in calls {
+                        let live = table[id.index()].as_mut().ok_or(Error::Host)?;
+                        let Call::Import(request) = call else {
+                            match call {
+                                Call::Returned { rax } => live.returned.push(rax),
+                                Call::Exiting { value } => live.exiting = Some(value),
+                                Call::Import(_) => {}
+                            }
+                            dispatcher.answer(coordinator, &mut sealed, id, call)?;
+                            if mode.hold.is_some() && matches!(call, Call::Exiting { .. }) {
+                                let at = GuestVa(live.tp.0 - 8);
+                                coordinator
+                                    .service(&mut sealed, |access| access.write(at, &[0; 8]))?;
+                            }
+                            continue;
+                        };
+                        match live.steps.pop_front().ok_or(Error::Host)? {
+                            Step::Serve(service, args, rdi) => {
+                                ensure(rdi.is_none_or(|rdi| request.args[0] == rdi))?;
+                                let request = Request {
+                                    import: import(service)?,
+                                    args,
+                                    rsp: request.rsp,
+                                };
+                                dispatcher.serve(coordinator, &mut sealed, id, request)?;
+                            }
+                            Step::Finish(value) => {
+                                let at = GuestVa(live.tp.0 - 8);
+                                coordinator.service(&mut sealed, |access| {
+                                    access.write(at, &value.to_le_bytes())
+                                })?;
+                                let reply = Reply::Return {
+                                    rax: u64::MAX,
+                                    rdx: 0,
+                                };
+                                coordinator.respond(&mut sealed, id, reply)?;
+                            }
+                        }
+                    }
+                    if !released && mode.hold.is_some_and(|k| stats.polled >= k) {
+                        released = true;
+                        for live in table.iter().flatten().filter(|l| l.exiting.is_some()) {
+                            let at = GuestVa(live.tp.0 - 8);
+                            coordinator.service(&mut sealed, |access| {
+                                access.write(at, &HELD.to_le_bytes())
+                            })?;
+                        }
+                    }
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                    if mode.cancel.is_some_and(|k| stats.polled >= k) {
+                        coordinator.cancel();
+                        cancelled = true;
+                    }
+                }
+            };
+            let driven = drive();
+            if driven.is_err() {
+                coordinator.cancel();
+            }
+            driven
+        });
+        driven?;
+        ended.sort_by_key(|exit| exit.tag);
+        let mut all = Vec::new();
+        for exit in ended {
+            let live = table[slots[exit.tag as usize]].take().ok_or(Error::Host)?;
+            // Every scripted import was made.
+            ensure(live.steps.is_empty() || exit.result.is_err())?;
+            all.push((exit, live));
+        }
+        Ok((all, stats))
+    };
+    let create = |destructor: u64| serve(Service::KeyCreate, &[destructor]);
+    let set = |key: u64, value: u64| serve(Service::KeySetValue, &[key, value]);
+    let value = |tag: u64| 0x5eed_0000_0000_0000 | tag;
+    // Runs one setup thread that creates a key per destructor (keys 1, 2,
+    // ... in a fresh session), then `scripts`.
+    let keyed = |space: &mut Space,
+                 destructors: &[u64],
+                 scripts: Vec<Vec<Step>>,
+                 mode: Mode|
+     -> Result<(Vec<(Exit, Live)>, Stats), Error> {
+        let mut setup: Vec<Step> = destructors.iter().map(|&d| create(d)).collect();
+        setup.push(Step::Finish(0));
+        let (all, _) = run(space, vec![setup], Mode::default())?;
+        ensure(all.len() == 1 && all[0].0.result == Ok(0) && all[0].1.exiting.is_none())?;
+        run(space, scripts, mode)
+    };
+
+    let mut slowest = Duration::ZERO;
+    for _ in 0..rounds {
+        // One key, a return: the destructor runs once with the value and
+        // the joiner-facing exit value is the thread's.
+        {
+            let mut space = space()?;
+            let script = vec![set(1, 0x101), Step::Finish(value(1))];
+            let (all, _) = keyed(&mut space, &adders[..1], vec![script], Mode::default())?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Ok(value(1)) && live.exiting == Some(value(1)))?;
+            ensure(live.returned == [0x102])?;
+            finish(space)?;
+        }
+        // Three keys set in reverse order: destructors in key order, each
+        // with its own value; a return and a ThreadExit alike.
+        for exit_call in [false, true] {
+            let mut space = space()?;
+            let mut script = vec![set(3, 0x303), set(2, 0x202), set(1, 0x101)];
+            script.push(match exit_call {
+                true => serve(Service::ThreadExit, &[value(3)]),
+                false => Step::Finish(value(3)),
+            });
+            let (all, _) = keyed(&mut space, &adders, vec![script], Mode::default())?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Ok(value(3)))?;
+            ensure(live.exiting == (!exit_call).then_some(value(3)))?;
+            ensure(live.returned == [0x102, 0x204, 0x306])?;
+            finish(space)?;
+        }
+        // A destructor that sets its key again from inside (an import in a
+        // callback): one call per pass, four passes, each with the value
+        // the previous pass set; the fifth value is dropped.
+        {
+            let mut space = space()?;
+            let mut script = vec![set(1, 0x10), Step::Finish(value(4))];
+            for v in 0x10..0x14 {
+                let Step::Serve(service, args, _) = set(1, v + 1) else {
+                    return Err(Error::Host);
+                };
+                script.push(Step::Serve(service, args, Some(v)));
+            }
+            let (all, _) = keyed(&mut space, &[importing.0], vec![script], Mode::default())?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Ok(value(4)) && live.returned == [0; 4])?;
+            finish(space)?;
+        }
+        // Destructors whose imports run as the exiting thread: its errno
+        // location, and its own key's value, already cleared.
+        {
+            let mut space = space()?;
+            let script = vec![
+                set(1, 0x21),
+                set(2, 0x22),
+                Step::Finish(value(5)),
+                Step::Serve(Service::ErrnoLocation, [0; 6], Some(0x21)),
+                Step::Serve(Service::KeyGetValue, [2, 0, 0, 0, 0, 0], Some(0x22)),
+            ];
+            let destructors = [importing.0, importing.0];
+            let (all, _) = keyed(&mut space, &destructors, vec![script], Mode::default())?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Ok(value(5)) && live.returned == [live.errno, 0])?;
+            finish(space)?;
+        }
+        // A destructor running a polled loop (until its thread's TLS word,
+        // zeroed when the exit is answered, is set): three epochs sealed
+        // meanwhile find the thread at its poll, each quiescence bounded;
+        // the fourth sets the word, and the loop returns it.
+        {
+            let mut space = space()?;
+            let script = vec![set(1, 1), Step::Finish(value(6))];
+            let mode = Mode {
+                epochs: true,
+                cancel: None,
+                hold: Some(3),
+            };
+            let (all, stats) = keyed(&mut space, &[looping], vec![script], mode)?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Ok(value(6)) && live.returned == [HELD])?;
+            ensure(stats.polled >= 3)?;
+            slowest = slowest.max(stats.slowest);
+            finish(space)?;
+        }
+        // A destructor that loops until a stop: cancelled after three
+        // epochs found it at its poll. The run ends Cancelled, the thread
+        // is forgotten, and the session has no failure.
+        {
+            let mut space = space()?;
+            let script = vec![set(1, u64::MAX), Step::Finish(value(7))];
+            let mode = Mode {
+                epochs: true,
+                cancel: Some(3),
+                hold: None,
+            };
+            let (all, stats) = keyed(&mut space, &[spinning], vec![script], mode)?;
+            let (exit, live) = &all[0];
+            ensure(exit.result == Err(Error::Cancelled) && live.exiting == Some(value(7)))?;
+            ensure(live.returned.is_empty() && stats.polled >= 3)?;
+            slowest = slowest.max(stats.slowest);
+            finish(space)?;
+        }
+        // Eight threads with three keys each exit at once (odd ones through
+        // ThreadExit): every one runs its own destructors on its own thread.
+        {
+            let mut space = space()?;
+            let scripts = (0..8u64)
+                .map(|t| {
+                    let mut script =
+                        vec![set(2, t << 8 | 2), set(1, t << 8 | 1), set(3, t << 8 | 3)];
+                    script.push(match t % 2 {
+                        1 => serve(Service::ThreadExit, &[value(t)]),
+                        _ => Step::Finish(value(t)),
+                    });
+                    script
+                })
+                .collect();
+            let (all, _) = keyed(&mut space, &adders, scripts, Mode::default())?;
+            ensure(all.len() == 8)?;
+            for (t, (exit, live)) in all.iter().enumerate() {
+                let t = t as u64;
+                ensure(exit.tag == t && exit.result == Ok(value(t)))?;
+                ensure(live.returned == [t << 8 | 2, t << 8 | 4, t << 8 | 6])?;
+            }
+            finish(space)?;
+        }
+        // Without the dispatcher: callbacks nest through their own imports
+        // to the bound, the one beyond is refused, and each result unwinds
+        // one level; an exit inside a callback ends the thread; an
+        // untranslated callback entry fails the run.
+        {
+            let space = space()?;
+            let coordinator = &space.coordinator;
+            let direct = |answer: &mut dyn FnMut(
+                &mut Sealed,
+                ParticipantId,
+                Call,
+            ) -> Result<(), Error>|
+             -> Result<Exit, Error> {
+                let thread = GuestThread::start(coordinator, &space.pool, &call(importing), 0)?;
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| thread.run(&runtime));
+                    let deadline = Instant::now() + LONG;
+                    let mut driven = Ok(());
+                    while !worker.is_finished() && driven.is_ok() {
+                        driven = ensure(Instant::now() < deadline).and_then(|()| {
+                            if !coordinator
+                                .wait_for_request(Duration::from_millis(1))?
+                                .is_request()
+                            {
+                                return Ok(());
+                            }
+                            let mut sealed = epoch(coordinator)?;
+                            let calls: Vec<_> = sealed.calls().collect();
+                            for (id, call) in calls {
+                                answer(&mut sealed, id, call)?;
+                            }
+                            coordinator.resume(sealed).map_err(|e| e.1)
+                        });
+                    }
+                    if driven.is_err() {
+                        coordinator.cancel();
+                    }
+                    let exit = worker.join().map_err(|_| Error::Thread)?;
+                    driven.map(|()| exit)
+                })
+            };
+            let callback = Reply::Callback {
+                entry: importing,
+                args: [0; 6],
+            };
+            let (mut depth, mut refused, mut returned) = (0, 0, Vec::new());
+            let exit = direct(&mut |sealed, id, call| {
+                let reply = match call {
+                    Call::Import(_) if depth < MAX_CALLBACK_DEPTH => {
+                        depth += 1;
+                        callback
+                    }
+                    Call::Import(_) => {
+                        let refusal = coordinator.respond(sealed, id, callback);
+                        ensure(refusal == Err(Error::CallbackDepth))?;
+                        refused += 1;
+                        Reply::Return { rax: 100, rdx: 0 }
+                    }
+                    Call::Returned { rax } => {
+                        depth -= 1;
+                        returned.push(rax);
+                        Reply::Return {
+                            rax: rax + 1,
+                            rdx: 0,
+                        }
+                    }
+                    Call::Exiting { .. } => return Err(Error::Host),
+                };
+                coordinator.respond(sealed, id, reply)
+            })?;
+            ensure(exit.result == Ok(108) && refused == 1 && depth == 0)?;
+            ensure(returned == (100..108).collect::<Vec<_>>())?;
+            let mut imports = 0;
+            let exit = direct(&mut |sealed, id, call| {
+                imports += 1;
+                let reply = match (call, imports) {
+                    (Call::Import(_), 1) => callback,
+                    (Call::Import(_), 2) => Reply::Exit { value: 0x5eed },
+                    _ => return Err(Error::Host),
+                };
+                coordinator.respond(sealed, id, reply)
+            })?;
+            ensure(exit.result == Ok(0x5eed) && imports == 2)?;
+            let exit = direct(&mut |sealed, id, call| {
+                let entry = GuestVa(at(9));
+                match call {
+                    Call::Import(_) => coordinator.respond(
+                        sealed,
+                        id,
+                        Reply::Callback {
+                            entry,
+                            args: [0; 6],
+                        },
+                    ),
+                    _ => Err(Error::Host),
+                }
+            })?;
+            ensure(exit.result == Err(Error::MissingFunction))?;
+            finish(space)?;
+        }
+    }
+    runtime.close()?;
+    println!(
+        "callbacks passed rounds={rounds} one-key=1 three-keys=return+exit iterations=4 imports=errno+key loop=polled cancel=1 concurrent=8 depth={MAX_CALLBACK_DEPTH}+refused exit-in-callback=1 missing=1"
+    );
+    eprintln!("slowest quiescence during a destructor loop: {slowest:?}");
     Ok(())
 }
 

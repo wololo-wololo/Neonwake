@@ -2,8 +2,9 @@
 //! Model evidence only: no native access, no GPU. See EXECUTION_COORDINATOR.md.
 use nw_exec::Error;
 use nw_exec::coordinator::{
-    AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, MemoryPort, ModelPort, Operation,
-    PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken, Wakeup,
+    AddressMode, Call, Coordinator, ImportId, MAX_CALLBACK_DEPTH, MAX_PARTICIPANTS, MemoryPort,
+    ModelPort, Operation, Participant, PortKind, QuiescedEpoch, Reply, Request, Sealed, WaitToken,
+    Wakeup,
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -77,7 +78,7 @@ fn model_port_is_never_native_and_logs_the_full_cycle() {
         guest
     });
     let quiesced = coordinator.quiesce(LONG).unwrap();
-    assert_eq!(quiesced.requests(), []);
+    assert_eq!(quiesced.calls(), []);
     let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
     assert_eq!(sealed.versions().len(), 1);
     coordinator
@@ -802,7 +803,7 @@ fn a_blocked_wait_lets_others_run_and_completes_after_a_later_epoch() {
     // Quiescence waits for the writer only.
     let quiesced = coordinator.quiesce(LONG).unwrap();
     assert_eq!(quiesced.roster(), 1 << writer_id.index());
-    assert!(quiesced.requests().is_empty());
+    assert!(quiesced.calls().is_empty());
     let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
     // Revalidate under this epoch's access and copy the result out.
     let latest = coordinator
@@ -920,7 +921,7 @@ fn one_eight_and_sixty_four_blocked_waiters() {
         coordinator.resume(sealed).map_err(|e| e.1).unwrap();
         // Every participant is blocked: quiescence has nobody to wait for.
         let quiesced = coordinator.quiesce(Duration::ZERO).unwrap();
-        assert_eq!((quiesced.roster(), quiesced.requests().len()), (0, 0));
+        assert_eq!((quiesced.roster(), quiesced.calls().len()), (0, 0));
         let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
         for (token, index) in tokens {
             coordinator
@@ -1211,4 +1212,204 @@ fn reservations_count_toward_the_limit_and_need_a_sealed_epoch() {
     coordinator.close(sealed).map_err(|e| e.1).unwrap();
     assert_eq!(coordinator.failure(), None);
     other.close(foreign).map_err(|e| e.1).unwrap();
+}
+
+/// A scripted participant's callbacks, as the native runtime runs them: a
+/// callback's body makes one import (import 1, with the callback's
+/// arguments) and returns that import's RAX. Returns the first answer that
+/// is not a callback.
+fn follow(guest: &mut Participant<ModelPort>, mut reply: Reply) -> Result<Reply, Error> {
+    while let Reply::Callback { args, .. } = reply {
+        let inner = guest.call(request(1, args))?;
+        let rax = match follow(guest, inner)? {
+            Reply::Return { rax, .. } => rax,
+            other => return Ok(other),
+        };
+        reply = guest.returned(rax)?;
+    }
+    Ok(reply)
+}
+
+#[test]
+fn callbacks_nest_to_the_bound_and_each_result_continues_the_sequence() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    // No callback is in progress: a result is out of order, nothing parks.
+    assert_eq!(guest.returned(0), Err(Error::OutOfOrder));
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]))?;
+        let reply = follow(&mut guest, reply);
+        guest.exit();
+        reply
+    });
+    // Import 0 starts a callback; each callback's import (its depth in
+    // args[0]) starts the next, up to the bound; the one beyond it is
+    // refused and answered with 100; each result r is answered r + 1.
+    let callback = |depth: u64| Reply::Callback {
+        entry: CODE,
+        args: [depth, 0, 0, 0, 0, 0],
+    };
+    let (mut refused, mut returned) = (0, Vec::new());
+    while !worker.is_finished() {
+        let Ok(quiesced) = coordinator.quiesce(LONG) else {
+            break;
+        };
+        let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        let calls: Vec<_> = sealed.calls().collect();
+        for (id, call) in calls {
+            let reply = match call {
+                Call::Import(r) if r.import == ImportId(0) => callback(1),
+                Call::Import(r) if r.args[0] < u64::from(MAX_CALLBACK_DEPTH) => {
+                    callback(r.args[0] + 1)
+                }
+                Call::Import(r) => {
+                    let refusal = coordinator.respond(&mut sealed, id, callback(r.args[0] + 1));
+                    assert_eq!(refusal, Err(Error::CallbackDepth));
+                    refused += 1;
+                    value(100)
+                }
+                Call::Returned { rax } => {
+                    returned.push(rax);
+                    value(rax + 1)
+                }
+                Call::Exiting { .. } => panic!("no exit call was asked for"),
+            };
+            coordinator.respond(&mut sealed, id, reply).unwrap();
+        }
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    }
+    // Eight results unwound the eight callbacks; import 0 got 108.
+    assert_eq!(worker.join().unwrap(), Ok(value(108)));
+    assert_eq!(refused, 1);
+    assert_eq!(returned, [100, 101, 102, 103, 104, 105, 106, 107]);
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
+}
+
+#[test]
+fn exit_calls_are_opt_in_and_answered_only_by_callbacks_or_exit() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    // Not asked for: the end is not a call, and nothing parks.
+    let mut plain = coordinator.enter().unwrap();
+    assert_eq!(plain.exiting(5), Ok(None));
+    let slot = plain.id();
+    plain.exit();
+    let mut guest = coordinator.enter().unwrap();
+    assert_eq!(guest.id(), slot);
+    let extra = coordinator.enter().unwrap();
+    let free = extra.id();
+    extra.exit();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        tx.send(reply).unwrap();
+        let reply = guest.exiting(9).map(|reply| reply.unwrap());
+        let reply = reply.and_then(|reply| follow(&mut guest, reply));
+        // An exit-level call is posted once.
+        let again = guest.exiting(9);
+        guest.exit();
+        (reply, again)
+    });
+    let mut sealed = seal_now(&coordinator);
+    let (id, call) = sealed.calls().next().unwrap();
+    assert!(matches!(call, Call::Import(_)));
+    // Only a slot of this epoch, of this session, can be asked.
+    let other = start(&self::memory());
+    let foreign = seal_now(&other);
+    assert_eq!(
+        coordinator.call_at_exit(&foreign, id),
+        Err(Error::StaleCapability)
+    );
+    assert_eq!(
+        coordinator.call_at_exit(&sealed, free),
+        Err(Error::OutOfOrder)
+    );
+    coordinator.call_at_exit(&sealed, id).unwrap();
+    coordinator.call_at_exit(&sealed, id).unwrap();
+    coordinator.respond(&mut sealed, id, value(0)).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(rx.recv().unwrap(), Ok(value(0)));
+    // The end is a call: Return has no import to return to.
+    let mut sealed = seal_now(&coordinator);
+    let calls: Vec<_> = sealed.calls().collect();
+    assert_eq!(calls, [(id, Call::Exiting { value: 9 })]);
+    assert_eq!(sealed.requests().count(), 0);
+    assert_eq!(
+        coordinator.respond(&mut sealed, id, value(1)),
+        Err(Error::OutOfOrder)
+    );
+    let callback = Reply::Callback {
+        entry: CODE,
+        args: [7, 0, 0, 0, 0, 0],
+    };
+    coordinator.respond(&mut sealed, id, callback).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    // The callback's import, then its result: still exit-level.
+    let mut sealed = seal_now(&coordinator);
+    let calls: Vec<_> = sealed.calls().collect();
+    assert_eq!(calls, [(id, Call::Import(request(1, [7, 0, 0, 0, 0, 0])))]);
+    coordinator.respond(&mut sealed, id, value(3)).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let mut sealed = seal_now(&coordinator);
+    let calls: Vec<_> = sealed.calls().collect();
+    assert_eq!(calls, [(id, Call::Returned { rax: 3 })]);
+    assert_eq!(
+        coordinator.respond(&mut sealed, id, value(1)),
+        Err(Error::OutOfOrder)
+    );
+    coordinator
+        .respond(&mut sealed, id, Reply::Exit { value: 9 })
+        .unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let (reply, again) = worker.join().unwrap();
+    assert_eq!(reply, Ok(Reply::Exit { value: 9 }));
+    assert_eq!(again, Err(Error::OutOfOrder));
+    // The slot's next participant starts without the request.
+    let mut next = coordinator.enter().unwrap();
+    assert_eq!((next.id(), next.exiting(1)), (id, Ok(None)));
+    next.exit();
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
+    other.close(foreign).map_err(|e| e.1).unwrap();
+}
+
+#[test]
+fn a_blocked_wait_can_complete_with_a_callback() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        let reply = reply.and_then(|reply| follow(&mut guest, reply));
+        guest.exit();
+        reply
+    });
+    let mut sealed = seal_now(&coordinator);
+    let (id, _) = sealed.calls().next().unwrap();
+    let token = coordinator.block(&mut sealed, id).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let mut sealed = seal_now(&coordinator);
+    let callback = Reply::Callback {
+        entry: CODE,
+        args: [5, 0, 0, 0, 0, 0],
+    };
+    coordinator.complete(&mut sealed, token, callback).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    for (expected, reply) in [
+        (Call::Import(request(1, [5, 0, 0, 0, 0, 0])), value(3)),
+        (Call::Returned { rax: 3 }, value(4)),
+    ] {
+        let mut sealed = seal_now(&coordinator);
+        assert_eq!(sealed.calls().collect::<Vec<_>>(), [(id, expected)]);
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    }
+    assert_eq!(worker.join().unwrap(), Ok(value(4)));
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
 }

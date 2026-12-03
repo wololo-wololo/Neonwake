@@ -183,6 +183,15 @@ fn guest_threads_are_participants_with_their_own_slots_repeat_100_times() {
     );
 }
 
+#[test]
+fn key_destructors_run_as_callbacks_on_exiting_threads_repeat_100_times() {
+    passes(
+        "callbacks",
+        "100",
+        "callbacks passed rounds=100 one-key=1 three-keys=return+exit iterations=4 imports=errno+key loop=polled cancel=1 concurrent=8 depth=8+refused exit-in-callback=1 missing=1",
+    );
+}
+
 /// Prints the poll benchmark (see docs/EXECUTION_COORDINATOR.md). Timing
 /// only, so it never fails on a slow machine: run with `--ignored
 /// --nocapture`, preferably in release.

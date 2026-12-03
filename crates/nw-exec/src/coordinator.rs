@@ -29,6 +29,11 @@ pub const MAX_PARTICIPANTS: usize = 64;
 pub const MAX_MAPPINGS: usize = 1024;
 /// Phase operations the model port records before setting `log_overflow`.
 pub const MAX_LOG: usize = 1024;
+/// Guest callbacks one participant may have in progress at once: a
+/// [`Reply::Callback`] whose result is not posted yet, nested through the
+/// callbacks' own imports. One more is [`Error::CallbackDepth`] at
+/// `respond`/`complete`. See docs/EXECUTION_COORDINATOR.md, guest callbacks.
+pub const MAX_CALLBACK_DEPTH: u8 = 8;
 
 /// How guest addresses reach memory. Requested explicitly; never inferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,26 +117,59 @@ pub struct Request {
     pub rsp: GuestVa,
 }
 
-/// The guest-visible answer to an import call: the RAX and RDX the guest
-/// sees on return. Guest error codes are ordinary return values chosen by
+/// The answer to a participant's [`Call`]: for an import, the RAX and RDX
+/// the guest sees on return. Guest error codes are ordinary return values chosen by
 /// the service; no host [`Error`] ever reaches the guest. A host failure
 /// ends the session with [`Coordinator::abort`]. A blocking answer is
 /// [`Coordinator::block`], which hands the driver a [`WaitToken`]. A thread
 /// that a service creates is admitted with [`Coordinator::reserve`].
-/// Callback answers are future work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
-    Return {
-        rax: u64,
-        rdx: u64,
-    },
+    /// The pending import returns RAX:RDX to the guest.
+    Return { rax: u64, rdx: u64 },
     /// Ends the calling guest thread with `value` as its exit value (a
     /// thread-exit service, #67): no guest instruction of the caller runs
     /// after the import returns, and its run ends with `Ok(value)` as if
     /// the entry had returned it. The participant still exits as usual.
-    Exit {
-        value: u64,
-    },
+    /// Inside a callback it ends every guest frame of the thread.
+    Exit { value: u64 },
+    /// A continuation: the participant calls the guest function at `entry`
+    /// with `args` (SysV, the six integer registers) on its own thread and
+    /// stack, in a CPU epoch, then posts its RAX as [`Call::Returned`],
+    /// whose answer continues the sequence: `Return` gives the pending
+    /// import its result, another `Callback` runs the next function, and
+    /// `Exit` ends the thread. Imports inside the callback are ordinary
+    /// calls. At most [`MAX_CALLBACK_DEPTH`] callbacks of one participant
+    /// are in progress at once.
+    Callback { entry: GuestVa, args: [u64; 6] },
+}
+
+/// What a parked participant asks the driver: an import call, or the next
+/// step of a callback sequence. Every call is answered exactly once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    /// A guest import call.
+    Import(Request),
+    /// The callback that the last answer to this participant asked for
+    /// returned `rax` (RDX is not kept). The sequence continues with the
+    /// answer to this call.
+    Returned { rax: u64 },
+    /// The guest thread's entry returned `value`, and its end was asked
+    /// for with [`Coordinator::call_at_exit`]: the participant has not
+    /// exited and can still run callbacks (#67 key destructors). Answer
+    /// with `Callback` or `Exit`; `Return` has no import to return to and
+    /// is [`Error::OutOfOrder`], here and for the `Returned` calls of the
+    /// sequence it starts.
+    Exiting { value: u64 },
+}
+impl Call {
+    /// The import request, if this is an import call.
+    pub fn import(&self) -> Option<Request> {
+        match self {
+            Self::Import(request) => Some(*request),
+            _ => None,
+        }
+    }
 }
 
 /// The part of a session a [`WaitToken`] can end, without its port type.
@@ -232,7 +270,7 @@ enum Slot {
     Free,
     Running,
     Parked {
-        request: Option<Request>,
+        call: Option<Call>,
     },
     /// Admitted by `resume`; the participant has not woken yet.
     Readmitted {
@@ -263,8 +301,33 @@ struct State<P> {
     cancelled: bool,
     /// Set by [`Notifier::notify`]; taken by `wait_for_request`.
     notified: bool,
+    /// Callbacks in progress per slot: `Reply::Callback` answers whose
+    /// `Call::Returned` is not posted yet.
+    depth: [u8; MAX_PARTICIPANTS],
+    /// One bit per slot whose end posts `Call::Exiting` (`call_at_exit`).
+    exit_calls: u64,
+    /// One bit per slot that posted `Call::Exiting`: at depth 0 its
+    /// pending call is exit-level, which `Return` cannot answer.
+    exiting: u64,
 }
 impl<P> State<P> {
+    /// Checks an answer for `slot` and records the callback it starts.
+    /// O(1).
+    fn admit(&mut self, slot: usize, reply: Reply) -> Result<(), Error> {
+        match reply {
+            Reply::Callback { .. } if self.depth[slot] >= MAX_CALLBACK_DEPTH => {
+                Err(Error::CallbackDepth)
+            }
+            Reply::Callback { .. } => {
+                self.depth[slot] += 1;
+                Ok(())
+            }
+            Reply::Return { .. } if self.exiting & 1 << slot != 0 && self.depth[slot] == 0 => {
+                Err(Error::OutOfOrder)
+            }
+            _ => Ok(()),
+        }
+    }
     /// Terminal and cancellation checks shared by every operation.
     fn live(&self) -> Result<(), Error> {
         match self.phase {
@@ -420,11 +483,18 @@ pub struct Coordinator<P: MemoryPort> {
 pub struct Quiesced {
     coordinator: u64,
     epoch: QuiescedEpoch,
-    requests: Vec<(ParticipantId, Request)>,
+    calls: Vec<(ParticipantId, Call)>,
 }
 impl Quiesced {
-    pub fn requests(&self) -> &[(ParticipantId, Request)] {
-        &self.requests
+    /// The import calls of [`Self::calls`].
+    pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
+        self.calls
+            .iter()
+            .filter_map(|&(id, call)| Some((id, call.import()?)))
+    }
+    /// Every parked participant's pending call, by slot.
+    pub fn calls(&self) -> &[(ParticipantId, Call)] {
+        &self.calls
     }
     /// One bit per parked participant slot; blocked participants are absent.
     pub fn roster(&self) -> u64 {
@@ -438,15 +508,23 @@ pub struct Sealed {
     coordinator: u64,
     epoch: u64,
     versions: Vec<(BackingId, u64)>,
-    requests: Vec<(ParticipantId, Request, Option<Answer>)>,
+    requests: Vec<(ParticipantId, Call, Option<Answer>)>,
 }
 impl Sealed {
     /// Sorted versions of every backing the epoch could write.
     pub fn versions(&self) -> &[(BackingId, u64)] {
         &self.versions
     }
+    /// The import calls of [`Self::calls`]. A driver that never answers
+    /// with `Callback` or `call_at_exit` sees only these.
     pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
-        self.requests.iter().map(|&(id, request, _)| (id, request))
+        self.requests
+            .iter()
+            .filter_map(|&(id, call, _)| Some((id, call.import()?)))
+    }
+    /// Every call to answer in this epoch, by slot.
+    pub fn calls(&self) -> impl Iterator<Item = (ParticipantId, Call)> + '_ {
+        self.requests.iter().map(|&(id, call, _)| (id, call))
     }
 }
 
@@ -472,6 +550,9 @@ impl<P: MemoryPort> Coordinator<P> {
                     lost: false,
                     cancelled: false,
                     notified: false,
+                    depth: [0; MAX_PARTICIPANTS],
+                    exit_calls: 0,
+                    exiting: 0,
                 }),
                 changed: Condvar::new(),
                 generation: AtomicU64::new(0),
@@ -611,12 +692,12 @@ impl<P: MemoryPort> Coordinator<P> {
             return Err(self.inner.fail(&mut state, Error::ParticipantLost));
         }
         let mut roster = 0;
-        let mut requests = Vec::new();
+        let mut calls = Vec::new();
         for (index, slot) in state.slots.iter().enumerate() {
-            if let Slot::Parked { request } = slot {
+            if let Slot::Parked { call } = slot {
                 roster |= 1 << index;
-                if let Some(request) = request {
-                    requests.push((ParticipantId(index), *request));
+                if let Some(call) = call {
+                    calls.push((ParticipantId(index), *call));
                 }
             }
         }
@@ -627,7 +708,7 @@ impl<P: MemoryPort> Coordinator<P> {
                 epoch: state.epoch,
                 roster,
             },
-            requests,
+            calls,
         })
     }
 
@@ -657,7 +738,7 @@ impl<P: MemoryPort> Coordinator<P> {
             epoch: quiesced.epoch.epoch,
             versions,
             requests: quiesced
-                .requests
+                .calls
                 .into_iter()
                 .map(|(id, request)| (id, request, None))
                 .collect(),
@@ -705,17 +786,49 @@ impl<P: MemoryPort> Coordinator<P> {
         result
     }
 
-    /// Records the reply returned to the participant's import call. Every
-    /// request is answered exactly once, by `respond` or `block`, before
-    /// `resume`. O(R) for R <= P requests.
+    /// Records the reply returned to the participant's call. Every call is
+    /// answered exactly once, by `respond` or `block`, before `resume`. A
+    /// `Callback` beyond [`MAX_CALLBACK_DEPTH`] is [`Error::CallbackDepth`]
+    /// and a `Return` to an exit-level call (see [`Call::Exiting`]) is
+    /// [`Error::OutOfOrder`]; either leaves the call unanswered. O(R) for
+    /// R <= P calls.
     pub fn respond(
         &self,
         sealed: &mut Sealed,
         participant: ParticipantId,
         reply: Reply,
     ) -> Result<(), Error> {
-        let state = self.inner.lock();
-        *self.unanswered(&state, sealed, participant)? = Some(Answer::Reply(reply));
+        let mut state = self.inner.lock();
+        let answer = self.unanswered(&state, sealed, participant)?;
+        state.admit(participant.0, reply)?;
+        *answer = Some(Answer::Reply(reply));
+        Ok(())
+    }
+
+    /// Makes `participant`'s end post [`Call::Exiting`] instead of exiting
+    /// at once, so a service can run callbacks on the exiting thread (#67
+    /// key destructors). Only the native runtime's runs post it (at a
+    /// return from the entry); an import answered with `Exit` never does,
+    /// the service answering it runs its exit work first. Idempotent; the
+    /// mark ends with the participant. `OutOfOrder` unless the slot is
+    /// parked, blocked or reserved in this sealed epoch. O(1).
+    pub fn call_at_exit(&self, sealed: &Sealed, participant: ParticipantId) -> Result<(), Error> {
+        let mut state = self.inner.lock();
+        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        let slot = state
+            .slots
+            .get(participant.0)
+            .ok_or(Error::StaleCapability)?;
+        if state.phase != Phase::Sealed
+            || !matches!(
+                slot,
+                Slot::Parked { .. } | Slot::Blocked { .. } | Slot::Reserved
+            )
+        {
+            return Err(Error::OutOfOrder);
+        }
+        state.exit_calls |= 1 << participant.0;
         Ok(())
     }
 
@@ -759,7 +872,8 @@ impl<P: MemoryPort> Coordinator<P> {
     /// mid-epoch. A rejected token is handed back: [`Error::OutOfOrder`]
     /// while the wait has not started (blocked in this same epoch),
     /// [`Error::StaleCapability`] for another coordinator's token,
-    /// [`Error::Cancelled`] after cancellation. O(1); O(R) when rejected.
+    /// [`Error::Cancelled`] after cancellation, and the reply checks of
+    /// [`Self::respond`]. O(1); O(R) when rejected.
     pub fn complete(
         &self,
         sealed: &mut Sealed,
@@ -777,9 +891,13 @@ impl<P: MemoryPort> Coordinator<P> {
         if token.coordinator != self.inner.id {
             return Err((token, Error::StaleCapability));
         }
-        match &mut state.slots[token.participant.0] {
-            Slot::Blocked { reply: slot @ None } => {
-                *slot = Some(reply);
+        let index = token.participant.0;
+        match state.slots[index] {
+            Slot::Blocked { reply: None } => {
+                if let Err(error) = state.admit(index, reply) {
+                    return Err((token, error));
+                }
+                state.slots[index] = Slot::Blocked { reply: Some(reply) };
                 token.session = None;
                 Ok(())
             }
@@ -1030,22 +1148,55 @@ impl<P: MemoryPort> Participant<P> {
     /// the roster and without memory access, until `complete` and a later
     /// `resume`. `Err` is terminal (cancelled, closed or failed session).
     pub fn call(&mut self, request: Request) -> Result<Reply, Error> {
-        self.park(Some(request))?.ok_or(Error::OutOfOrder)
+        self.park(Some(Call::Import(request)))?
+            .ok_or(Error::OutOfOrder)
     }
 
-    fn park(&mut self, request: Option<Request>) -> Result<Option<Reply>, Error> {
+    /// Posts the result of the callback the last reply asked for
+    /// ([`Reply::Callback`]) as [`Call::Returned`], and waits for the
+    /// answer like [`Self::call`]. [`Error::OutOfOrder`] if no callback is
+    /// in progress. O(1) plus the wait.
+    pub fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        self.park(Some(Call::Returned { rax }))?
+            .ok_or(Error::OutOfOrder)
+    }
+
+    /// The end of the guest thread's entry with `value`. Without
+    /// [`Coordinator::call_at_exit`] this is `Ok(None)` at once: exit as
+    /// usual. Otherwise it posts [`Call::Exiting`] and waits for the
+    /// answer like [`Self::call`] (`Callback` or `Exit`).
+    /// [`Error::OutOfOrder`] inside a callback or after an earlier exit
+    /// call. O(1) plus the wait.
+    pub fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        if self.inner.lock().exit_calls & 1 << self.slot == 0 {
+            return Ok(None);
+        }
+        self.park(Some(Call::Exiting { value }))?
+            .ok_or(Error::OutOfOrder)
+            .map(Some)
+    }
+
+    fn park(&mut self, call: Option<Call>) -> Result<Option<Reply>, Error> {
         let inner = &*self.inner;
         let mut state = inner.lock();
         state.live()?;
         if !matches!(state.slots[self.slot], Slot::Running) {
             return Err(Error::OutOfOrder);
         }
-        if request.is_none() && !inner.stop.load(Ordering::Acquire) {
-            return Ok(None);
+        let (slot, bit) = (self.slot, 1u64 << self.slot);
+        match call {
+            None if !inner.stop.load(Ordering::Acquire) => return Ok(None),
+            Some(Call::Returned { .. }) if state.depth[slot] == 0 => return Err(Error::OutOfOrder),
+            Some(Call::Returned { .. }) => state.depth[slot] -= 1,
+            Some(Call::Exiting { .. }) if state.depth[slot] != 0 || state.exiting & bit != 0 => {
+                return Err(Error::OutOfOrder);
+            }
+            Some(Call::Exiting { .. }) => state.exiting |= bit,
+            _ => {}
         }
         // The lock's release on wait publishes this participant's prior guest
         // writes to the driver, which observes the acknowledgment under it.
-        state.slots[self.slot] = Slot::Parked { request };
+        state.slots[self.slot] = Slot::Parked { call };
         state.running -= 1;
         inner.stop.store(true, Ordering::Release);
         inner.notify();
@@ -1109,6 +1260,11 @@ impl<P: MemoryPort> Participant<P> {
         if matches!(to, Slot::Lost) {
             state.lost = true;
         }
+        // The next participant in this slot starts with no callback
+        // sequence and no exit call.
+        state.depth[self.slot] = 0;
+        state.exit_calls &= !(1 << self.slot);
+        state.exiting &= !(1 << self.slot);
         state.slots[self.slot] = to;
         self.inner.notify();
     }
@@ -1127,6 +1283,10 @@ pub(crate) trait Safepoint: Send {
     fn stop_flag(&self) -> &AtomicBool;
     fn safepoint(&mut self) -> Result<(), Error>;
     fn call(&mut self, request: Request) -> Result<Reply, Error>;
+    /// [`Participant::returned`]: a guest callback's result.
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error>;
+    /// [`Participant::exiting`]: the entry returned `value`.
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error>;
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
     /// Guest thread TLS loads at `tp + displacement` (#66 guest threads).
     fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
@@ -1143,6 +1303,12 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     }
     fn call(&mut self, request: Request) -> Result<Reply, Error> {
         Participant::call(self, request)
+    }
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        Participant::returned(self, rax)
+    }
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        Participant::exiting(self, value)
     }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         Participant::write(self, address, bytes)

@@ -6,7 +6,8 @@
 //! frees its index for reuse, and a per-key sequence number makes every
 //! value set under the old key invisible to the new one. Destructors are
 //! recorded per key and run, in key order and for at most
-//! [`DESTRUCTOR_ITERATIONS`] passes, only through [`Keys::exit`]'s callback.
+//! [`DESTRUCTOR_ITERATIONS`] passes, one call at a time through [`Keys::next`],
+//! so each can run as a guest callback on the exiting thread.
 use super::errno::Errno;
 
 /// FreeBSD `PTHREAD_KEYS_MAX`.
@@ -137,30 +138,31 @@ impl Keys {
             })
     }
 
-    /// Clears a thread's values at its exit, as libthr's
-    /// `_thread_cleanupspecific`: up to [`DESTRUCTOR_ITERATIONS`] passes in
-    /// key order while values remain. Each non-null value is cleared; if its
-    /// key is still allocated with the same sequence number and has a
-    /// destructor, `destroy(destructor, value)` is called after the clear.
-    /// A value under a deleted key is cleared without a call. The first
-    /// `Err` from `destroy` stops and is returned. O(ITERATIONS x KEYS_MAX)
-    /// plus the calls.
-    pub(super) fn exit<E>(
-        &self,
-        values: &mut Values,
-        mut destroy: impl FnMut(u64, u64) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let Some(slots) = values.slots.as_mut() else {
-            return Ok(());
-        };
-        for _ in 0..DESTRUCTOR_ITERATIONS {
-            if values.count == 0 {
-                break;
-            }
-            for index in 0..KEYS_MAX {
-                if values.count == 0 {
-                    break;
-                }
+    /// Whether setting `key` to `value` can make a destructor due at exit:
+    /// a nonzero value under an allocated key with a destructor. O(1).
+    pub(super) fn destroys(&self, key: i64, value: u64) -> bool {
+        index(key).is_some_and(|i| value != 0 && self.is_allocated(i) && self.destructor[i] != 0)
+    }
+
+    /// The next destructor call of a thread's exit, as libthr's
+    /// `_thread_cleanupspecific` with the call cut out, so the caller can
+    /// run it as a guest callback and resume: up to
+    /// [`DESTRUCTOR_ITERATIONS`] passes in key order while values remain.
+    /// Each non-null value is cleared before anything else; if its key is
+    /// still allocated with the same sequence number and has a destructor,
+    /// `(destructor, value)` is returned and `cleanup` points past it. A
+    /// value under a deleted key is cleared without a call. Values set
+    /// between calls (by a destructor) count: a key after the cursor is
+    /// seen in this pass, one before it in the next. `None` when done; any
+    /// values still set after the last pass are dropped, as libthr frees
+    /// its table. O(KEYS_MAX) per call, O(ITERATIONS x KEYS_MAX) per exit
+    /// beyond the calls.
+    pub(super) fn next(&self, values: &mut Values, cleanup: &mut Cleanup) -> Option<(u64, u64)> {
+        let slots = values.slots.as_mut()?;
+        while cleanup.pass < DESTRUCTOR_ITERATIONS && values.count > 0 {
+            while cleanup.key < KEYS_MAX && values.count > 0 {
+                let index = cleanup.key;
+                cleanup.key += 1;
                 let (value, seqno) = slots[index];
                 if value == 0 {
                     continue;
@@ -170,12 +172,23 @@ impl Keys {
                 let live = self.is_allocated(index) && seqno == self.seqno[index];
                 let destructor = self.destructor[index];
                 if live && destructor != 0 {
-                    destroy(destructor, value)?;
+                    return Some((destructor, value));
                 }
             }
+            cleanup.pass += 1;
+            cleanup.key = 0;
         }
-        Ok(())
+        *values = Values::default();
+        None
     }
+}
+
+/// Where a thread's exit stands in [`Keys::next`]: the pass and the next
+/// key index.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Cleanup {
+    pass: usize,
+    key: usize,
 }
 
 #[cfg(test)]
@@ -183,13 +196,8 @@ mod tests {
     use super::*;
 
     fn calls(keys: &Keys, values: &mut Values) -> Vec<(u64, u64)> {
-        let mut seen = Vec::new();
-        keys.exit(values, |destructor, value| {
-            seen.push((destructor, value));
-            Ok::<(), ()>(())
-        })
-        .unwrap();
-        seen
+        let mut cleanup = Cleanup::default();
+        std::iter::from_fn(|| keys.next(values, &mut cleanup)).collect()
     }
 
     #[test]
@@ -288,19 +296,45 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_destructor_stops_the_exit() {
+    fn values_set_by_destructors_follow_libthr_passes() {
         let mut keys = Keys::new();
-        let a = keys.create(0xa).unwrap();
-        let b = keys.create(0xb).unwrap();
+        let (a, b, c) = (
+            keys.create(0xa).unwrap(),
+            keys.create(0xb).unwrap(),
+            keys.create(0xc).unwrap(),
+        );
+        assert!(keys.destroys(a, 1) && !keys.destroys(a, 0) && !keys.destroys(99, 1));
+        let mut values = Values::default();
+        keys.set(&mut values, b, 2).unwrap();
+        let mut cleanup = Cleanup::default();
+        // Pass 1 at b: the value is cleared before the call.
+        assert_eq!(keys.next(&mut values, &mut cleanup), Some((0xb, 2)));
+        assert_eq!(keys.get(&values, b), 0);
+        // The destructor sets a (before the cursor) and c (after it): c is
+        // seen in this pass, a only in the next.
+        keys.set(&mut values, a, 10).unwrap();
+        keys.set(&mut values, c, 30).unwrap();
+        assert_eq!(keys.next(&mut values, &mut cleanup), Some((0xc, 30)));
+        assert_eq!(keys.next(&mut values, &mut cleanup), Some((0xa, 10)));
+        // A destructor that sets its own key every time runs once per pass:
+        // passes 2 (above), 3 and 4, then the leftover value is dropped.
+        for value in [11, 12] {
+            keys.set(&mut values, a, value).unwrap();
+            assert_eq!(keys.next(&mut values, &mut cleanup), Some((0xa, value)));
+        }
+        keys.set(&mut values, a, 13).unwrap();
+        assert_eq!(keys.next(&mut values, &mut cleanup), None);
+        assert_eq!((keys.get(&values, a), values.count), (0, 0));
+        assert!(values.slots.is_none(), "the table is freed, as libthr does");
+        assert_eq!(keys.next(&mut values, &mut cleanup), None);
+        // A deleted key's value is cleared without a call, mid-exit too.
         let mut values = Values::default();
         keys.set(&mut values, a, 1).unwrap();
         keys.set(&mut values, b, 2).unwrap();
-        let mut seen = Vec::new();
-        let result = keys.exit(&mut values, |d, v| {
-            seen.push((d, v));
-            Err("no callbacks")
-        });
-        assert_eq!(result, Err("no callbacks"));
-        assert_eq!(seen, [(0xa, 1)]);
+        let mut cleanup = Cleanup::default();
+        assert_eq!(keys.next(&mut values, &mut cleanup), Some((0xa, 1)));
+        keys.delete(b).unwrap();
+        assert_eq!(keys.next(&mut values, &mut cleanup), None);
+        assert_eq!(values.count, 0);
     }
 }

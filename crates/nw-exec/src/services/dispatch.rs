@@ -19,7 +19,7 @@ use super::{
 };
 use crate::Error;
 use crate::coordinator::{
-    Coordinator, ImportId, MemoryPort, ParticipantId, Reply, Request, Sealed, ServiceAccess,
+    Call, Coordinator, ImportId, MemoryPort, ParticipantId, Request, Sealed, ServiceAccess,
     WaitToken,
 };
 use nw_kernel::{GuestClock, Services};
@@ -555,6 +555,31 @@ impl Dispatcher {
         Ok(tokens)
     }
 
+    /// Answers one call of a sealed epoch ([`Sealed::calls`]): an import
+    /// is [`Self::serve`]; the other calls are steps of a thread's exit,
+    /// whose key destructors run as guest callbacks on the exiting thread
+    /// (libthr `_thread_cleanupspecific`). `Exiting` (the entry returned)
+    /// begins the exit like a `ThreadExit` call; `Returned` (a destructor
+    /// returned; its RAX is ignored) answers the next destructor or `Exit`.
+    /// Errors as `serve`; a `Returned` of a thread not exiting, or an exit
+    /// begun twice (`pthread_exit` inside a destructor: `Reentry`), is
+    /// returned for `Coordinator::abort`. O(1) dispatch, then the import's
+    /// cost or O(log T + KEYS_MAX) per exit step.
+    pub fn answer<P: MemoryPort + 'static>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        call: Call,
+    ) -> Result<(), Error> {
+        let step = match call {
+            Call::Import(request) => return self.serve(coordinator, sealed, participant, request),
+            Call::Exiting { value } => self.sync.threads.begin_exit(participant, value)?,
+            Call::Returned { .. } => self.sync.threads.unwind(participant)?,
+        };
+        coordinator.respond(sealed, participant, step)
+    }
+
     /// Serves one import call of a sealed epoch: decodes it against the
     /// bound service's signature, runs the provider and answers with
     /// [`Coordinator::respond`] (a value or a negated guest error) or, for
@@ -660,7 +685,24 @@ impl Dispatcher {
                     coordinator.service(sealed, |access| decode(access, &signature, &request))?;
                 // A 64-bit integer argument cannot fault.
                 let value = int(&args.map_err(|_| Error::Host)?, 0)? as u64;
-                return coordinator.respond(sealed, participant, Reply::Exit { value });
+                // Key destructors run first, as callbacks on this thread.
+                let step = self.sync.threads.begin_exit(participant, value)?;
+                return coordinator.respond(sealed, participant, step);
+            }
+            Service::KeySetValue => {
+                let args =
+                    coordinator.service(sealed, |access| decode(access, &signature, &request))?;
+                // Two integer arguments cannot fault.
+                let args = args.map_err(|_| Error::Host)?;
+                let (key, value) = (int(&args, 0)?, int(&args, 1)? as u64);
+                let set = self.sync.threads.set(participant, key, value)?;
+                // A value that can need a destructor makes the thread's
+                // end (a return from its entry) a call, so the destructor
+                // runs on it (`answer`'s `Call::Exiting`).
+                if set.is_ok() && self.sync.threads.keys.destroys(key, value) {
+                    coordinator.call_at_exit(sealed, participant)?;
+                }
+                set
             }
             Service::ThreadJoin => {
                 let decoded =
@@ -749,11 +791,6 @@ impl Dispatcher {
                 .create(int(&args, 0)? as u64)
                 .map(|key| key as u64)),
             Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
-            Service::KeySetValue => {
-                self.sync
-                    .threads
-                    .set(participant, int(&args, 0)?, int(&args, 1)? as u64)
-            }
             Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
             Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
             Service::EventWait
@@ -764,7 +801,8 @@ impl Dispatcher {
             | Service::FilePread
             | Service::ThreadCreate
             | Service::ThreadExit
-            | Service::ThreadJoin => Err(Error::Host),
+            | Service::ThreadJoin
+            | Service::KeySetValue => Err(Error::Host),
         }
     }
 

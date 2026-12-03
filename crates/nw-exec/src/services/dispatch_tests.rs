@@ -188,7 +188,7 @@ impl Guest {
         };
         match self.participant.call(request)? {
             Reply::Return { rax, .. } => Ok(rax as i64),
-            Reply::Exit { .. } => Err(Error::Host),
+            Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
         }
     }
     /// Writes a NUL-terminated path at DATA and returns its address.
