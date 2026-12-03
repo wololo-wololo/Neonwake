@@ -247,7 +247,14 @@ impl Runtime {
     /// guest's stack slot). The copy is one-way: a service write to it is not
     /// seen by the guest. The reply's RAX and RDX are the guest's on return.
     /// An `Err` from the call or the copy ends the run with that error.
-    /// Guest callbacks are not available: a reply cannot call guest code.
+    /// A [`Reply::Callback`] runs its guest function on this thread, below
+    /// the import's frames, and posts its RAX ([`Participant::returned`]);
+    /// the answer continues the import (see `follow`). The callback's own
+    /// imports write the same frame copy, so a service that needs the
+    /// pending import's stack words reads them when first served. A run
+    /// whose end was asked for ([`crate::coordinator::Coordinator::call_at_exit`])
+    /// posts [`Participant::exiting`] after the entry returns and runs the
+    /// callbacks of the answer before the participant exits.
     ///
     /// `stack` must be distinct for each concurrent run in one address space
     /// (each run's frame copy lives there): a second live participant run of
