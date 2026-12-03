@@ -155,6 +155,13 @@ const PRIM_TARGET: u8 = 20;
 /// The `s_sendmsg` immediate of `GS_ALLOC_REQ`.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// The M0 of a passthrough vertex's `GS_ALLOC_REQ` (vertices | primitives
+/// << 12, the NGG contract of #88): one vertex and one primitive, the
+/// subgroup
+/// [`TranslateOptions::ngg_passthrough`](crate::translate::TranslateOptions::ngg_passthrough)
+/// launches.
+pub const PASSTHROUGH_ALLOC: u32 = 1 | 1 << 12;
+
 /// What the host must provide to run a module. A compute pipeline must
 /// require the subgroup size of its `wave_lowering`
 /// (`VK_EXT_subgroup_size_control`, core in 1.3; today always `wave_size`,
@@ -414,6 +421,11 @@ fn emit(
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
+    }
+    if function.one_lane && lowering != Some(WaveLowering::LaneWave) {
+        return Err(Error::Invalid(
+            "a function optimised for one-lane waves under another lowering".into(),
+        ));
     }
     let invocations = local_size
         .iter()
@@ -3668,10 +3680,8 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
             SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,
             _ => false,
         },
-        // The passthrough primitive: one dword (`check_passthrough`).
-        Op::Export(e) if stage == Stage::Vertex && e.target == PRIM_TARGET => {
-            !e.compressed && e.enable == 1 && e.done
-        }
+        // The passthrough primitive, whose format `check_passthrough` checks.
+        Op::Export(e) if stage == Stage::Vertex && e.target == PRIM_TARGET => true,
         // Partly enabled exports would leave components Vulkan calls
         // undefined.
         Op::Export(e) => {
@@ -3695,56 +3705,77 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
     }
 }
 
-/// The passthrough NGG rules of [`emit_vertex`]: the launch primitive
-/// ([`SystemValue::NggPrimitive`]) is read only as the unmodified data of
-/// exactly one primitive export, which sits in the entry block with EXEC
-/// folded to true; a function without the launch primitive exports none.
+/// The passthrough NGG rules of [`emit_vertex`], with the reason
+/// [`Error::Passthrough`] names when one fails:
+///
+/// - the launch primitive ([`SystemValue::NggPrimitive`]) is read only as the
+///   x component of exactly one primitive export, unmodified;
+/// - that export is one done dword, in the entry block, with EXEC folded to
+///   true;
+/// - the function sends `GS_ALLOC_REQ` exactly once, in the entry block, with
+///   M0 folded to one vertex and one primitive ([`PASSTHROUGH_ALLOC`]);
+/// - a function without the launch primitive has no primitive export and
+///   sends no `GS_ALLOC_REQ`.
+///
 /// O(n) time for n values.
 fn check_passthrough(function: &Function) -> Result<(), Error> {
+    let fail = |reason| Err(Error::Passthrough(reason));
     let primitive = |v: Value| function.op(v) == Op::SystemValue(SystemValue::NggPrimitive);
-    let (mut reads, mut exports) = (false, 0);
+    let (mut reads, mut exports, mut allocations) = (false, 0, 0);
     for &block in &function.order {
         for &v in &function.block(block).insts {
             let data = function.value(v);
-            let export = matches!(data.op, Op::Export(e) if e.target == PRIM_TARGET);
             reads |= primitive(v);
-            if export {
+            if let Op::SendMessage {
+                message: GS_ALLOC_REQ,
+            } = data.op
+            {
+                allocations += 1;
+                if block != function.entry
+                    || function.as_const(data.args[0]) != Some(u64::from(PASSTHROUGH_ALLOC))
+                {
+                    return fail(
+                        "GS_ALLOC_REQ is not one vertex and one primitive in the entry block",
+                    );
+                }
+            }
+            let export = match data.op {
+                Op::Export(e) if e.target == PRIM_TARGET => Some(e),
+                _ => None,
+            };
+            if let Some(e) = export {
                 exports += 1;
                 if !primitive(data.args[0]) {
-                    return Err(Error::Passthrough(
-                        "the primitive export is not the launch primitive, unmodified",
-                    ));
+                    return fail("the primitive export is not the launch primitive, unmodified");
+                }
+                if e.compressed || e.enable != 1 || !e.done {
+                    return fail("the primitive export is not one done dword");
                 }
                 if block != function.entry || function.as_const(data.args[4]) != Some(1) {
-                    return Err(Error::Passthrough(
-                        "the primitive export is not unconditional in the entry block",
-                    ));
+                    return fail("the primitive export is not unconditional in the entry block");
                 }
             }
             // The export's disabled components y, z and w may name it too
             // (its enable mask is x only); its EXEC and any other value's
             // operands may not.
-            let others = if export {
+            let others = if export.is_some() {
                 &data.args[4..]
             } else {
                 &data.args[..]
             };
             if others.iter().any(|&a| primitive(a)) {
-                return Err(Error::Passthrough(
-                    "the launch primitive is read other than by its export",
-                ));
+                return fail("the launch primitive is read other than by its export");
             }
         }
     }
-    match (reads, exports) {
-        (false, 0) | (true, 1) => Ok(()),
-        (true, 0) => Err(Error::Passthrough("the launch primitive is not exported")),
-        (true, _) => Err(Error::Passthrough(
-            "the primitive is exported more than once",
-        )),
-        (false, _) => Err(Error::Passthrough(
-            "a primitive export without a passthrough launch primitive",
-        )),
+    // An export's x is the launch primitive (checked above), so an export
+    // implies a read.
+    match (reads, exports, allocations) {
+        (false, 0, 0) | (true, 1, 1) => Ok(()),
+        (true, 0, _) => fail("the launch primitive is not exported"),
+        (true, 1, _) => fail("a passthrough primitive without exactly one GS_ALLOC_REQ"),
+        (true, _, _) => fail("the primitive is exported more than once"),
+        (false, _, _) => fail("GS_ALLOC_REQ without a passthrough launch primitive"),
     }
 }
 

@@ -499,6 +499,12 @@ impl<'a> Machine<'a> {
     /// Run the function. Errors on undefined behaviour, divergent branches
     /// or unsupported operations.
     pub fn run(&mut self, func: &Function) -> Result<(), InterpError> {
+        if func.one_lane && self.lanes != 1 {
+            return Err(InterpError::Unsupported(format!(
+                "a function optimised for one-lane waves run with {} lanes",
+                self.lanes
+            )));
+        }
         let group = self.group.clone();
         if let Some(g) = &group {
             g.acquire(self);

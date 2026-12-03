@@ -422,10 +422,12 @@ impl TranslateOptions {
             (6, unprovided(6)),
             (7, unprovided(7)),
         ];
-        // An index past the SGPR file makes `memory::compile` refuse the
-        // options instead of wrapping.
+        // `USER_SGPR` is at most 63, so user data ends at s70. A larger count
+        // would reach VCC (s106) and beyond: its words get register 255, past
+        // the SGPR file, which `memory::compile` refuses instead of wrapping.
         options.sgprs.extend((0..launch.user_sgprs).map(|i| {
-            let reg = u8::try_from(8 + i).unwrap_or(u8::MAX);
+            let reg = 8u32.saturating_add(i);
+            let reg = if reg < 106 { reg as u8 } else { u8::MAX };
             (reg, InputValue::UserData(i))
         }));
         let instance = if launch.es_vgpr_comp_cnt >= 3 {

@@ -1192,7 +1192,8 @@ pub fn project_lane_masks(func: &mut Function) -> usize {
 /// word; an own-lane mask bit is bit 0 of the low word; a read of lane 0 is
 /// the value itself. Reads of other lanes stay for the emitter, which
 /// reports them. Folding then removes the EXEC selects these leave
-/// constant. Returns the number of values replaced.
+/// constant. Marks the function [`Function::one_lane`]. Returns the number
+/// of values replaced.
 ///
 /// O(n) time and memory for n values.
 pub fn single_lane(func: &mut Function) -> usize {
@@ -1220,7 +1221,10 @@ pub fn single_lane(func: &mut Function) -> usize {
                     let low = add(func, Op::And, Type::U32, vec![args[0], one]);
                     Some(add(func, Op::ICmp(ICmp::Ne), Type::BOOL, vec![low, zero]))
                 }
-                Op::ReadLane | Op::Shuffle if func.as_const(args[1]) == Some(0) => Some(args[0]),
+                // Resolved through earlier replacements, so no chain forms.
+                Op::ReadLane | Op::Shuffle if func.as_const(args[1]) == Some(0) => {
+                    Some(*replace.get(&args[0]).unwrap_or(&args[0]))
+                }
                 _ => None,
             };
             if let Some(r) = replacement {
@@ -1232,6 +1236,7 @@ pub fn single_lane(func: &mut Function) -> usize {
     }
     let n = replace.len();
     func.replace_uses(&replace);
+    func.one_lane = true;
     n
 }
 

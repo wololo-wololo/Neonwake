@@ -4,12 +4,14 @@
 //! guest wave whose only lane is lane 0. Expected values are the triangle's
 //! hand-written positions and attribute 0 from `graphics_programs`.
 
-use nw_shader::interp::ExportRecord;
+use nw_shader::interp::{ExportRecord, Machine};
 use nw_shader::spirv::{Error, Module};
 use nw_shader::ssa::{Function, Op, SystemValue};
 use nw_shader::testing::asm::*;
-use nw_shader::testing::graphics_programs::{PARAMS, POSITIONS};
+use nw_shader::testing::compile_planned;
+use nw_shader::testing::graphics_programs::{CODE_ADDRESS, PARAMS, POSITIONS};
 use nw_shader::testing::vertex_waves as w;
+use nw_shader::translate::{PassthroughLaunch, TranslateOptions};
 use nw_shader::wave::WaveLowering;
 
 /// The words each vertex exports to `target`, with its EXEC bit.
@@ -227,6 +229,27 @@ fn the_primitive_export_must_be_unconditional() {
     assert!(error.contains("unconditional"), "{error}");
 }
 
+/// A branch before the export puts it in a later block, with EXEC restored
+/// to the launch value.
+#[test]
+fn the_primitive_export_must_be_in_the_entry_block() {
+    let error = passthrough_error(edited(|code| {
+        let at = primitive_export();
+        let region = [
+            sop1(0x04, 6, EXEC_LO),        // s_mov_b64 s[6:7], exec
+            vopc(0xD2, inline_u32(1), 5),  // v_cmpx_eq_u32 1, v5
+            branch(0x08, 1),               // s_cbranch_execz past the move
+            vop1(0x01, 14, inline_u32(0)), // v_mov_b32 v14, 0
+            sop1(0x04, EXEC_LO, 6),        // s_mov_b64 exec, s[6:7]
+        ];
+        code.splice(at..at, region);
+    }));
+    assert!(
+        error.contains("unconditional in the entry block"),
+        "{error}"
+    );
+}
+
 #[test]
 fn the_primitive_is_exported_once() {
     let error = passthrough_error(edited(|code| {
@@ -251,7 +274,11 @@ fn a_primitive_export_needs_the_launch_primitive() {
     let mut code = w::absent_lane();
     code.splice(0..0, exp(20, 1, [0; 4], true, false));
     let error = passthrough_error(w::module(&code, &w::vertex_options(64)));
-    assert!(error.contains("launch primitive"), "{error}");
+    // v0 is the vertex index here, so the first rule refuses it.
+    assert!(
+        error.contains("not the launch primitive, unmodified"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -276,4 +303,112 @@ fn passthrough_errors_name_their_rule() {
     // `Error::Passthrough` carries the reason.
     let error = Error::Passthrough("the primitive is exported more than once");
     assert!(format!("{error:?}").contains("more than once"));
+}
+
+/// Index of `GS_ALLOC_REQ` (`s_sendmsg 9`) in [`w::passthrough`].
+fn allocation() -> usize {
+    w::passthrough()
+        .iter()
+        .position(|&word| word == sopp(0x10, 9))
+        .unwrap()
+}
+
+#[test]
+fn gs_alloc_req_is_sent_once_for_one_vertex_and_one_primitive() {
+    let missing = passthrough_error(edited(|code| {
+        code.remove(allocation());
+    }));
+    assert!(missing.contains("exactly one GS_ALLOC_REQ"), "{missing}");
+    let twice = passthrough_error(edited(|code| {
+        let at = allocation();
+        code.insert(at, sopp(0x10, 9));
+    }));
+    assert!(twice.contains("exactly one GS_ALLOC_REQ"), "{twice}");
+    // M0 asking for no vertex and no primitive.
+    let empty = passthrough_error(edited(|code| {
+        let at = allocation();
+        code.insert(at, s_mov_b32(M0, inline_u32(0)));
+    }));
+    assert!(empty.contains("one vertex and one primitive"), "{empty}");
+}
+
+#[test]
+fn gs_alloc_req_needs_the_launch_primitive() {
+    let mut code = w::absent_lane();
+    code.splice(0..0, [s_mov_b32(M0, LITERAL), 1 | 1 << 12, sopp(0x10, 9)]);
+    let error = passthrough_error(w::module(&code, &w::vertex_options(64)));
+    assert!(
+        error.contains("GS_ALLOC_REQ without a passthrough launch primitive"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_primitive_export_is_one_done_dword() {
+    for (enable, done) in [(3, true), (1, false)] {
+        let error = passthrough_error(edited(|code| {
+            let at = primitive_export();
+            let prim = exp(20, enable, [0; 4], done, false);
+            code[at..at + 2].copy_from_slice(&prim);
+        }));
+        assert!(error.contains("one done dword"), "{error}");
+    }
+}
+
+/// User data starts at s8 in a passthrough launch, and the resource plan
+/// takes it from there.
+#[test]
+fn passthrough_user_data_starts_at_s8() {
+    let mut code = w::passthrough();
+    let at = w::prologue().len() + w::probes().len();
+    code.insert(at, vop2(0x1C, 18, 9, 18)); // v_or_b32 v18, s9, v18
+    let mut options = TranslateOptions::ngg_passthrough(PassthroughLaunch {
+        user_sgprs: 2,
+        ..w::LAUNCH
+    });
+    options.strict_mode_writes = true;
+    let (f, plan) = compile_planned(&code, CODE_ADDRESS, &options).unwrap();
+    assert!(
+        f.values
+            .iter()
+            .any(|d| d.block.is_some() && d.op == Op::UserData(1))
+    );
+    assert_eq!((plan.user_data_base(), plan.user_data_count()), (8, 2));
+    w::module(&code, &options).unwrap();
+}
+
+/// An optimised vertex function is a one-lane wave's: the interpreter
+/// refuses to run it with more lanes.
+#[test]
+fn an_optimised_vertex_function_runs_only_as_a_one_lane_wave() {
+    let f = passthrough();
+    assert!(f.one_lane);
+    let mut m = Machine::new(64, 3);
+    let error = m.run(&f).unwrap_err().to_string();
+    assert!(error.contains("one-lane"), "{error}");
+    let mut options = w::passthrough_options();
+    options.optimize = false;
+    assert!(!w::compile(&w::passthrough(), &options).unwrap().one_lane);
+}
+
+/// `v_readlane` masks its lane to the wave, so lane 64 is lane 0: each
+/// vertex adds its own index to the bits of attribute 0's x and y.
+#[test]
+fn a_lane_past_the_wave_is_masked_to_lane_zero() {
+    for wave in [32, 64] {
+        let f = w::compile(&w::read_lane(64), &w::vertex_options(wave)).unwrap();
+        assert!(
+            !f.values
+                .iter()
+                .any(|d| d.block.is_some() && d.op == Op::ReadLane)
+        );
+        let exports = w::run_lanes(&f, 3, |_| Vec::new()).unwrap();
+        let [positions, params] = triangle();
+        assert_eq!(target(&exports, 12), positions);
+        for (vertex, (got, want)) in target(&exports, 32).iter().zip(&params).enumerate() {
+            let raised = [want.0[0] + vertex as u32, want.0[1] + vertex as u32];
+            assert_eq!(got.0[..2], raised, "wave{wave} vertex {vertex}");
+            assert_eq!(got.0[2..], want.0[2..], "wave{wave} vertex {vertex}");
+        }
+    }
 }

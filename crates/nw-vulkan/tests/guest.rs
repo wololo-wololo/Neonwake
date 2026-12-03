@@ -1422,7 +1422,9 @@ fn guest_triangles_match_the_interpreter() {
 /// emitter lowers the lane operations itself) give the plain vertex
 /// program's targets word for word with status 0. The read of a lane the
 /// wave does not have gives them too, with `ABSENT_LANE` in the vertex
-/// status only. None of them needs vertex-stage subgroup support.
+/// status only. A read of lane 64 is masked to the wave, as on the guest, so
+/// it reads lane 0, the vertex's own index: the targets differ and the
+/// status is 0. None of them needs vertex-stage subgroup support.
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn vertex_waves_draw_the_plain_triangle() {
@@ -1434,22 +1436,28 @@ fn vertex_waves_draw_the_plain_triangle() {
     let clear = [0xDEAD_BEEF; 4];
     let pixel = g::module(64, Stage::Pixel).unwrap();
     let plain = g::module(64, Stage::Vertex).unwrap();
+    // (name, vertex module, vertex status, whether the targets are the
+    // plain program's).
     let mut cases = vec![(
         "ngg-passthrough".to_string(),
         w::module(&w::passthrough(), &w::passthrough_options()).unwrap(),
         0,
+        true,
     )];
     for wave in [32, 64] {
         for optimize in [true, false] {
             let module = w::module(&w::lane_probes(), &w::probe_options(wave, optimize)).unwrap();
-            cases.push((format!("probes-wave{wave}-{optimize}"), module, 0));
+            cases.push((format!("probes-wave{wave}-{optimize}"), module, 0, true));
         }
         let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
         cases.push((
             format!("absent-lane-wave{wave}"),
             module,
             status::ABSENT_LANE,
+            true,
         ));
+        let module = w::module(&w::read_lane(64), &w::vertex_options(wave)).unwrap();
+        cases.push((format!("lane-64-masked-wave{wave}"), module, 0, false));
     }
     let mut ran = 0;
     for device in 0..devices() {
@@ -1470,14 +1478,15 @@ fn vertex_waves_draw_the_plain_triangle() {
             continue;
         }
         assert_eq!(reference.status, [0, 0], "device {device}");
-        for (name, vertex, vertex_status) in &cases {
+        for (name, vertex, vertex_status, same) in &cases {
             let run = run_graphics(device, vertex, &pixel, clear)
                 .unwrap_or_else(|error| panic!("device {device} {name}: {error:?}"));
             assert!(run.messages.is_empty(), "{name}: {:?}", run.messages);
             assert_eq!(run.status, [*vertex_status, 0], "device {device} {name}");
-            assert!(
+            assert_eq!(
                 run.targets == reference.targets,
-                "device {device} {name}: targets differ from the plain vertex program's"
+                *same,
+                "device {device} {name}: targets compared with the plain vertex program's"
             );
         }
         ran += 1;

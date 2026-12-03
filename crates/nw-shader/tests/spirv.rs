@@ -419,8 +419,6 @@ fn partial_wave_fixtures_validate_for_vulkan_1_3() {
     }
 }
 
-/// Every wave64 fixture lowered for 32-lane hosts, and the fixtures that
-/// cross the 32-lane halves under both lowerings.
 /// The Lane-wave vertex modules (#8 WP4a): the passthrough NGG program, the
 /// probes with and without optimisation (the emitter's own lane operations)
 /// and the read of a lane the wave does not have.
@@ -439,9 +437,13 @@ fn vertex_wave_fixtures_validate_for_vulkan_1_3() {
         }
         let module = w::module(&w::absent_lane(), &w::vertex_options(wave)).unwrap();
         validate(&format!("absent-lane-wave{wave}"), &module);
+        let module = w::module(&w::read_lane(64), &w::vertex_options(wave)).unwrap();
+        validate(&format!("lane-64-wave{wave}"), &module);
     }
 }
 
+/// Every wave64 fixture lowered for 32-lane hosts, and the fixtures that
+/// cross the 32-lane halves under both lowerings.
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn paired_fixtures_validate_for_vulkan_1_3() {
@@ -973,8 +975,18 @@ fn pixels_reject_operations_that_observe_wave_packing() {
     )];
     let (function, plan) =
         compile_planned(&vertex, graphics_programs::CODE_ADDRESS, &options).unwrap();
+    // The read of lane 0 is the value itself, so no lane read is left.
+    assert!(
+        !function
+            .values
+            .iter()
+            .any(|v| v.block.is_some() && v.op == Op::ReadLane)
+    );
     let module = spirv::emit_vertex(&function, &plan).unwrap();
-    assert!(!module.interface().shuffle);
+    assert_eq!(
+        module.interface().wave_lowering,
+        Some(nw_shader::wave::WaveLowering::LaneWave)
+    );
 }
 
 /// The pixel program on the interpreter: what each lane writes, against values

@@ -130,6 +130,12 @@ pub struct Function {
     /// refuses a workgroup whose thread count is not a multiple of the wave
     /// size.
     pub partial_waves: bool,
+    /// Optimised for a wave whose only lane is lane 0
+    /// ([`crate::opt::lanes::single_lane`], vertex functions): its lane
+    /// operations were replaced by their lane-0 values, so it is valid only
+    /// in a one-lane wave. The interpreter and the emitter refuse it in any
+    /// other.
+    pub one_lane: bool,
     consts: HashMap<(Type, u64), Value>,
     undefs: HashMap<Type, Value>,
 }
@@ -146,6 +152,7 @@ impl Function {
             code_address,
             lazy_selects: Default::default(),
             partial_waves: false,
+            one_lane: false,
             consts: HashMap::default(),
             undefs: HashMap::default(),
         }

@@ -214,13 +214,21 @@ interface component limits to cover each stage, including its built-ins. Distinc
 fragment output locations plus the fragment status buffer must also fit
 `maxFragmentCombinedOutputResources`.
 
-Graphics supports per-lane programs whose optimized SSA does not observe wave
+A vertex module is a one-lane guest wave per vertex (`LaneWave`,
+`docs/WAVE_LOWERING.md`): lane operations take their lane-0 meaning, the module
+uses no subgroup operation and has no `WAVE_LAYOUT` check, so any host packing
+runs it. Passthrough NGG programs are vertex modules too
+(`TranslateOptions::ngg_passthrough`, user data from s8); the emitter drops their
+`GS_ALLOC_REQ` and their primitive export only when both describe exactly the
+one-vertex, one-primitive launch (`Error::Passthrough` otherwise).
+
+Pixel modules support per-lane programs whose optimized SSA does not observe wave
 packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
-rejected until guest graphics packing is modeled. For this subset, a host subgroup
-no larger than the wave may run its present lanes; a larger subgroup sets
-`WAVE_LAYOUT`. This does not establish general graphics wave64 support. The
-AMD device tested runs vertex and fragment shaders in 64-lane subgroups, so its
-wave32 pair reports `WAVE_LAYOUT` and is skipped. Per-vertex inputs are read one
+rejected until guest pixel packing is modeled (`QuadWave`). For this subset, a
+host subgroup no larger than the wave may run its present lanes; a larger
+subgroup sets `WAVE_LAYOUT`. This does not establish general graphics wave64
+support. The AMD device tested runs fragment shaders in 64-lane subgroups, so a
+wave32 pixel module reports `WAVE_LAYOUT` there and is skipped. Per-vertex inputs are read one
 element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`
 when a module loads a whole per-vertex array, with or without validation.
 
@@ -273,7 +281,8 @@ address computation is still lowered, a program with `s_load` needs `shaderInt64
 including buffer accesses, so a function built or edited outside the translator is
 rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
 SPIR-V. A lane read past the wave sets `UNDEFINED` in compute (`ABSENT_LANE` in a
-graphics stage) and reads lane 0.
+graphics stage) and reads lane 0. In a vertex module lanes 1 to W - 1 are absent:
+a read of one gives 0 and sets `ABSENT_LANE`.
 
 `guest::run_compute` binds guest memory: bindings with the same base, length and
 words share one host buffer, so a store through one is seen through the other, and

@@ -227,10 +227,15 @@ impl ModuleCache {
 }
 
 /// The resource plan of `program` translated with `options`: its stage, and
-/// its dense user data starting at s0 and ending before VCC. Entry EXEC
-/// words unknown to the host cannot supply a descriptor or prune a branch.
+/// its dense user data in consecutive SGPRs from one base register and
+/// ending before VCC. The base is s0 for compute and pixel launches and s8
+/// for a passthrough NGG launch
+/// ([`TranslateOptions::ngg_passthrough`](crate::translate::TranslateOptions::ngg_passthrough)).
+/// Entry EXEC words unknown to the host cannot supply a descriptor or prune
+/// a branch.
 pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResourcePlan, Error> {
     let mut user_data = 0;
+    let mut base = None;
     let mut seen = [None; 128];
     for &(register, value) in &options.sgprs {
         if matches!(u32::from(register), VCC_LO | VCC_HI) {
@@ -243,14 +248,18 @@ pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResour
             return Err(Error::UserDataLayout);
         }
         if let InputValue::UserData(i) = value {
-            if u32::from(register) != i {
+            // Every user data word is at the same offset from its index.
+            let at = u32::from(register).checked_sub(i);
+            if at.is_none() || base.is_some_and(|b| Some(b) != at) {
                 return Err(Error::UserDataLayout);
             }
+            base = at;
             user_data = user_data.max(i + 1);
         }
     }
+    let base = base.unwrap_or(0);
     for i in 0..user_data {
-        if seen[i as usize] != Some(InputValue::UserData(i)) {
+        if seen.get((base + i) as usize) != Some(&Some(InputValue::UserData(i))) {
             return Err(Error::UserDataLayout);
         }
     }
@@ -262,7 +271,7 @@ pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResour
     crate::stack::with_large_stack(|| {
         let graph = ScalarValueGraph::build_with_initial_exec(
             program,
-            0,
+            base,
             user_data,
             None,
             options.wave_size,

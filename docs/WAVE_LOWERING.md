@@ -60,10 +60,10 @@ never compile it as 0.
 | `Native { subgroup }` | compute | One guest lane per invocation, host subgroup = guest wave | Yes; since WP2 a host workgroup of one full subgroup per guest wave |
 | `Paired` | compute, W = 64 on S = 32 | Two guest lanes per invocation | Yes, since WP3: a host workgroup of one 32-lane subgroup per guest wave |
 | `QuadWave` | pixel | Each 2x2 quad is one guest wave | No (WP4) |
-| `LaneWave` | hardware vertex | Each vertex is one guest wave | No (WP4) |
+| `LaneWave` | hardware vertex, passthrough NGG | Each vertex is one guest wave | Yes, since WP4a (modules only; no guest draw uses it yet) |
 
-Graphics modules are still emitted with the pre-WP4 per-lane subset. Their interface
-records no wave lowering, and `run_graphics` is unchanged.
+Pixel modules are still emitted with the pre-WP4 per-lane subset. Their interface
+records no wave lowering. Since WP4a vertex modules record `LaneWave` (below).
 
 Selection tries the candidates in order and picks the first whose constraints all hold.
 
@@ -81,7 +81,8 @@ Selection tries the candidates in order and picks the first whose constraints al
 - **Hardware vertex → `LaneWave`.** Needs nothing from subgroups. `select` takes the
   guest hardware stage: an NGG program that shades vertices is a geometry-stage program.
 - **Geometry (NGG), hull, domain.** Rejected as not designed here. The mesh path for NGG
-  is #88; passthrough NGG as a host vertex shader is a later #8 package.
+  is #88. Passthrough NGG runs as a host vertex shader under `LaneWave` since WP4a; the
+  caller chooses it from the guest registers (`TranslateOptions::ngg_passthrough`).
 
 A wave size other than 32 or 64 is reported before the stage.
 
@@ -409,6 +410,144 @@ subgroups, the reverse. The module cache already keys variants on the lowering.
   O(64 + d) for `d` distinct dwords (retries aside), as for `Native { 64 }`.
 - Emission stays linear in the function: each value is emitted at most twice.
 - Selection, the device check and the cache key: unchanged O(1).
+
+## Work package 4a (WP4a): vertex waves (`LaneWave`) and passthrough NGG
+
+WP4a runs vertex programs as one-lane guest waves and adds passthrough NGG as a host
+vertex shader. Design: #8 part 4 (passthrough NGG, Lane-wave). The pixel half of WP4
+(`QuadWave`) is not part of it.
+
+**Lane-wave.** Each host vertex invocation is a guest wave whose only lane is lane 0.
+This is the interpreter's one-lane `Machine`, so a module and the interpreter agree
+whatever the host packs into a subgroup. The guest hardware can also launch a wave that
+holds only one vertex (its primitive degenerate on that vertex), so each vertex's result
+is one the console could give. A program whose per-vertex results do not depend on
+packing therefore gets the console's results. A program whose results do depend on
+packing, for example through `v_readfirstlane` of a per-vertex value, gets the one-lane
+result. That is not detected or reported. Lane operations take their lane-0 meaning:
+
+| Operation | Lane-wave value |
+|---|---|
+| `LaneId` | 0 |
+| `Ballot(c)` | `(c ? 1 : 0, 0)` |
+| `InverseBallot(lo, hi)` | bit 0 of `lo` |
+| `ReadLane` / `Shuffle(v, l)` | `v` when `l` is 0. Otherwise 0, and `status::ABSENT_LANE` is set. Translation masks a lane to the wave, as the guest does, so `l` is below W; a hand-built `l` at or past W reads lane 0 and sets the flag, as in every graphics module |
+
+The module declares no `GroupNonUniform` capability and no maximal-reconvergence mode.
+The prologue reads no subgroup built-in and has no `WAVE_LAYOUT` check. A device needs
+no vertex-stage subgroup support to run it. `run_graphics` checks the vertex module
+against the vertex stage only and the pixel module against the fragment stage only.
+`wave::select` already chose `LaneWave` for a hardware vertex stage; it is now
+implemented, and `vulkan-info` reports it so.
+
+The optimizer folds each lane operation of a vertex function to the values above
+(`opt::lanes::single_lane`, run in place of `project_lane_masks` for
+`Stage::Vertex`). An optimised vertex function is valid only as a one-lane wave. A read
+of a nonzero lane is kept, so the emitter flags it. Two new folds evaluate a 64-bit
+value built from two constant words, and a word of a 64-bit constant. Without them an
+EXEC computed from launch counts stays symbolic.
+
+**Passthrough NGG.** A guest NGG program with `PRIMGEN_PASSTHRU_EN` shades one vertex
+per lane and exports the primitive the hardware gave it. Under Lane-wave such a vertex
+is a host vertex invocation. `TranslateOptions::ngg_passthrough(PassthroughLaunch)`
+gives it a launch of one wave with one vertex and one primitive. The register layout
+follows the NGG contract of #88:
+
+| Register | Value |
+|---|---|
+| s2 `gs_tg_info` | `1 << 12 \| 1 << 22`: one vertex, one primitive, wave 0 |
+| s3 `merged_wave_info` | `1 \| 1 << 8 \| 1 << 28`: one vertex, one primitive, wave 0 of 1 |
+| s8 and up | user data (`USER_SGPR`) |
+| v0 | the launch primitive (`SystemValue::NggPrimitive`) |
+| v5 | vertex index |
+| v8 | instance index, when `ES_VGPR_COMP_CNT` is 3 |
+| s0, s1, s4-s7, v1-v4, v6, v7, v8 below count 3 | `SystemValue::Unprovided` |
+
+The host has no value for an `Unprovided` register, so a module that still reads one
+after optimisation is refused (`Error::Unsupported`). The emitter emits nothing for
+two things, because the host draw allocates the vertex and assembles the primitive:
+- `s_sendmsg GS_ALLOC_REQ` (message 9). Any other message is refused.
+- The primitive export (target 20).
+
+They may be dropped only when they describe exactly the launch. `Error::Passthrough`
+names the rule that fails:
+- the primitive export's x component is the unmodified `NggPrimitive`;
+- it is one done dword (enable x only, not compressed, `done`);
+- it is in the entry block, with EXEC folded to true;
+- there is exactly one;
+- nothing else reads `NggPrimitive`;
+- `GS_ALLOC_REQ` is sent exactly once, in the entry block, with M0 folded to one
+  vertex and one primitive (`1 | 1 << 12`, `spirv::PASSTHROUGH_ALLOC`);
+- a function without `NggPrimitive` sends no `GS_ALLOC_REQ`. It has no primitive
+  export either: an export of anything else fails the first rule.
+
+**One-lane functions.** `single_lane` marks the function `one_lane`. The interpreter
+refuses to run such a function with more than one lane, and the emitter refuses it
+under any lowering but `LaneWave`. Translating with `optimize = false` keeps a vertex
+function valid for any packing, as the packed interpreter test does.
+
+**User data base.** A passthrough launch has user data from s8. `module_cache::plan`
+now accepts user data in consecutive SGPRs from any one base register (s0 for the
+other launches), and passes that base to resource planning. It still refuses gaps,
+duplicates, mixed bases and VCC. A count that would reach VCC gets an out-of-range
+register, which translation refuses.
+
+The caller must draw so that the host vertex index equals the guest's v5, with the
+primitive topology and connectivity the guest gave. The caller also decides from the
+guest registers that a program is passthrough; the emitter checks only the code.
+
+**Not in WP4a.**
+- `QuadWave` for pixel shaders.
+- Non-passthrough NGG, which is #88's mesh path.
+- WP5 (`Native`/`Paired` inside mesh shaders).
+- WP6 optimisations.
+- Wiring a guest draw to `ngg_passthrough`. No guest draw path exists yet.
+- The launch primitive's flags (null primitive, edge flags). The program exports them
+  unmodified, so they are the draw's: the caller's host draw must reproduce them.
+
+### WP4a tests
+
+- **Interpreter.** The authored passthrough program and two hardware vertex programs run
+  as one-lane waves. Their position and attribute 0 equal the triangle's hand-written
+  values, and the primitive export is the launch primitive. The probe program computes
+  five values that are 0 in a one-lane wave:
+  - the EXEC population minus 1;
+  - `v_mbcnt`;
+  - `v_readfirstlane` of the vertex index, XOR the index;
+  - v8;
+  - a guarded region's count minus 1.
+
+  The probes are added into attribute 0. The same program packed three vertices to a
+  wave changes only the probed components.
+- **Optimisation.** No lane operation and no `Unprovided` value is left in the
+  passthrough function, and its primitive export's EXEC is the constant 1. Without
+  optimisation the probes' lane operations reach the emitter and still give 0. A read
+  of lane 5 is kept and gives 0.
+- **Modules.** Vertex modules declare no capability 61-68 and no execution mode 6023.
+  Each passthrough rule has a test that breaks it and checks the reason, as do a read
+  of v2 and message 2. A passthrough program reading user data s9 plans with base 8
+  and two words. The interpreter refuses an optimised vertex function in a
+  three-lane wave.
+- **SPIR-V validation** (ignored by default): every vertex fixture validates for
+  Vulkan 1.3.
+- **Device** (ignored by default): each fixture is drawn with the existing pixel module
+  and compared, word for word, with the plain vertex program's targets:
+  - passthrough;
+  - the probes at wave32 and wave64, optimised and not.
+
+  The status must be `[0, 0]`. The lane-5 read gives the same targets and status
+  `[ABSENT_LANE, 0]`. A read of lane 64 is masked to the wave, as on the guest, so it
+  reads lane 0: its targets differ (the vertex index is added) and its status is
+  `[0, 0]`. The interpreter gives the same exports.
+
+### WP4a costs
+
+- `single_lane`: O(n) time and O(n) memory for n values. It adds at most two values per
+  lane operation.
+- The passthrough check: O(n) time, O(1) memory.
+- Emission: each lane operation is O(1) host operations, with no subgroup operation.
+  The prologue is O(1).
+- The two folds are O(1) per value.
 
 ## Validation (WP1)
 

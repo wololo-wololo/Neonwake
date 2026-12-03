@@ -3551,7 +3551,14 @@ pub mod vertex_waves {
     /// its vertex index (`v_readlane_b32`) into v18: lane 5 does not exist,
     /// so the read gives 0 and the device sets `ABSENT_LANE`.
     pub fn absent_lane() -> Vec<u32> {
-        let mut code = vop3(0x360, 4, vgpr(0), inline_u32(5), 0); // v_readlane_b32 s4, v0, 5
+        read_lane(5)
+    }
+
+    /// [`absent_lane`] reading `lane` (at most 64). The lane is masked to
+    /// the wave size, as on the guest, so lane 64 is lane 0: the vertex's
+    /// own index.
+    pub fn read_lane(lane: u32) -> Vec<u32> {
+        let mut code = vop3(0x360, 4, vgpr(0), inline_u32(lane), 0); // v_readlane_b32 s4, v0, lane
         code.push(vop1(0x01, 18, 4)); // v_mov_b32 v18, s4
         code.extend(triangle(0));
         code
