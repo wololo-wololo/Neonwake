@@ -59,11 +59,12 @@ never compile it as 0.
 |---|---|---|---|
 | `Native { subgroup }` | compute | One guest lane per invocation, host subgroup = guest wave | Yes; since WP2 a host workgroup of one full subgroup per guest wave |
 | `Paired` | compute, W = 64 on S = 32 | Two guest lanes per invocation | Yes, since WP3: a host workgroup of one 32-lane subgroup per guest wave |
-| `QuadWave` | pixel | Each 2x2 quad is one guest wave | No (WP4) |
+| `QuadWave` | pixel | Each 2x2 quad is one guest wave | Yes, since WP4b (modules and authored draws; no guest draw path uses it yet) |
 | `LaneWave` | hardware vertex, passthrough NGG | Each vertex is one guest wave | Yes, since WP4a (modules only; no guest draw uses it yet) |
 
-Pixel modules are still emitted with the pre-WP4 per-lane subset. Their interface
-records no wave lowering. Since WP4a vertex modules record `LaneWave` (below).
+Every module records its lowering: compute `Native` or `Paired`, vertex `LaneWave`
+(since WP4a) and pixel `QuadWave` (since WP4b, below). Until WP4b pixel modules used a
+per-lane subset that rejected lane operations and recorded no lowering.
 
 Selection tries the candidates in order and picks the first whose constraints all hold.
 
@@ -548,6 +549,131 @@ guest registers that a program is passthrough; the emitter checks only the code.
 - Emission: each lane operation is O(1) host operations, with no subgroup operation.
   The prologue is O(1).
 - The two folds are O(1) per value.
+
+## Work package 4b (WP4b): pixel quads (`QuadWave`)
+
+WP4b runs pixel programs with each 2x2 quad as one guest wave. Design: #8 part 3
+(§10.2-10.4, Quad-wave) and part 4.
+
+**Quad-wave.** Each quad is a guest wave of W lanes. Lanes 0-3 are its four
+invocations, helpers included, in `SubgroupLocalInvocationId & 3` order: lane
+`(x & 1) + 2 * (y & 1)` for the pixel at (x, y), the guest's quad order. Lanes 4 and
+up are absent. This is the interpreter's four-lane `Machine`, with
+`SystemValue::HelperInvocation` per lane. The console can launch a wave that holds a
+single quad, so each pixel's result is one the console could give. A program whose
+per-pixel results do not depend on how quads are packed into waves gets the console's
+results. One whose results do depend on it, for example a ballot count across quads,
+gets the one-quad result. That is not detected or reported.
+
+| Operation | Quad-wave value |
+|---|---|
+| `LaneId` | `SubgroupLocalInvocationId & 3` |
+| `Ballot(c)` | quad lane k's `c` in bit k of the low word (four `OpGroupNonUniformQuadBroadcast`); high word 0 |
+| `InverseBallot(lo, hi)` | bit `LaneId` of `lo` |
+| `ReadLane` / `Shuffle(v, l)` | quad lane `l`'s `v` for `l` below 4 (four quad broadcasts, then a select on `l`, so a lane that differs between invocations, such as a DPP `quad_perm`, needs no dynamic broadcast). For `l` from 4 to W - 1: 0, and `status::ABSENT_LANE` is set. A hand-built `l` at or past W reads lane 0 and sets the flag, as in every graphics module |
+| `SystemValue::HelperInvocation` | the `HelperInvocation` built-in (Volatile), as 1 or 0 |
+| status | each invocation reports the OR of its quad's four status words |
+
+**Initial EXEC.** On the console a pixel wave starts with EXEC set for the covered
+pixels; helpers join only when the program enables them (`s_wqm`), and its exports
+then run under the saved live mask. `TranslateOptions::with_user_data` now gives pixel
+options `InitialExec::NotSystem(HelperInvocation)`, so EXEC starts with the lanes that
+are not helpers. Other stages keep `InitialExec::All`.
+
+**Status.** A helper invocation's stores and atomics have no effect, so a failure only
+a helper sees (for example a helper's lane read past the quad) would be lost. Before
+the status flush each invocation ORs its quad's four status words. The interpreter
+reports such failures for every lane, helpers included, so the two agree.
+
+**Module.** The module declares `GroupNonUniform`, `GroupNonUniformQuad` and
+`QuadControlKHR` (`SPV_KHR_quad_control`), and the execution modes
+`MaximallyReconvergesKHR`, `QuadDerivativesKHR` and `RequireFullQuadsKHR`:
+- `RequireFullQuadsKHR` launches all four invocations of every quad, helpers included,
+  so lanes 0-3 always exist;
+- `QuadDerivativesKHR` makes quad operations and derivatives need only quad-uniform
+  control flow. The guest's branches are on wave-uniform values, and a wave is a quad,
+  so the host's control flow is quad-uniform wherever a quad operation is emitted. The
+  emitter introduces per-invocation branches only around stores, exports and status
+  writes, which hold no lane operation.
+
+The prologue reads only `SubgroupLocalInvocationId`. There is no `WAVE_LAYOUT` check and
+no required subgroup size: any fragment subgroup size runs the module, as selection
+already assumed. Demotion stays the last thing the module does, after the status
+flush.
+
+**Device.** `run_graphics` runs a pixel module only where `wave::select` picks
+`QuadWave` for the fragment stage: fragment subgroup support with BASIC and QUAD
+operations, `shaderMaximalReconvergence`, `shaderQuadControl`,
+`shaderDemoteToHelperInvocation` and `fragmentStoresAndAtomics`. It enables
+`VK_KHR_shader_quad_control` with `shaderQuadControl`; otherwise it fails with
+`Error::UnsupportedWave`. `nw_vulkan::gpu::Features` gains `quad_control`.
+
+**Not in WP4b.**
+- Buffer accesses with `addtid` (the lane id added to the address, as scratch uses):
+  WP4c lowers them to private memory.
+- Scalar memory loads in pixel modules: graphics modules bind no guest memory yet.
+- Implicit-LOD sampling: graphics modules bind no images yet.
+- Depth exports, sample-rate shading, variable rate shading and ordered pixel
+  operations.
+- Packing several quads into one guest wave.
+- WP5 and WP6.
+
+### WP4b tests
+
+`nw_shader::testing::quad_waves` has eight authored pixel programs in the shapes
+compilers emit. Each saves the live mask, enables helpers with `s_wqm`, computes in
+whole-quad mode and exports under the live mask. Every value is an integer function of
+the fragment coordinate, so a helper's inputs are known:
+- **derivatives**: DPP `quad_perm` reads of the horizontal and vertical neighbour and of
+  the quad's top-left pixel (fine and coarse derivative operands), then, with only the
+  live pixels, the diagonal neighbour without `bound_ctrl`, which keeps the old value
+  where that neighbour is a helper;
+- **ballots**: a `v_cmp` ballot with `v_mbcnt`, `s_bcnt1`, `s_ff1` and `s_quadmask`,
+  `v_readfirstlane` (the first live pixel) and `v_readlane` of lane 2 (a helper's value
+  when that pixel is not covered);
+- **branches**: an `if` on a quad-varying ballot (`s_and_saveexec`,
+  `s_cbranch_execz`) holding a quad read and an EXEC count, and a loop whose trip count
+  differs between pixels and between quads, reading a neighbour's counter each turn;
+- **waterfall**: a `v_readfirstlane` waterfall loop over per-pixel keys;
+- **spill**: an SGPR spilled with `v_writelane` to lane 37 (wave64) or 21 (wave32) and
+  reloaded with `v_readlane`; the optimizer forwards it, so no absent lane is read;
+- **lane-two**: `v_readlane` of lanes 2 and 3;
+- **absent-lane**: `v_readlane` of lane 5;
+- **helper-absent**: `ds_bpermute_b32` where live pixels read their own lane and helpers
+  read lane 5, so only helpers read an absent lane.
+
+- **Interpreter** (`tests/quad_waves.rs`): every program, at wave32 and wave64, runs on
+  five quads as one four-lane wave for each of the 15 helper patterns that leave a live
+  pixel. Each written word is checked against a closed-form model of the program
+  computed from the pixel positions alone. The models differ between quads and helper
+  patterns.
+- **Modules**: each program lowers to a pixel module that records `QuadWave`, declares
+  capabilities 61, 68 and 5087, execution modes 5088, 5089 and 6023 and the
+  extension, decorates `HelperInvocation` Volatile, and reads no `SubgroupSize`. The
+  spill leaves no read of a lane past the quad. Pixel options start EXEC with the live
+  pixels; other stages with every lane.
+- **SPIR-V validation** (ignored by default): every quad module validates for Vulkan
+  1.3.
+- **Device** (ignored by default): `quad_waves_match_the_interpreter_per_quad` draws
+  each program at wave32 and wave64 over the existing triangle. Pixels clearly inside
+  the triangle must be written and pixels clearly outside must not. For every quad the
+  device launched, the written pixels are its live ones and the others its helpers;
+  each written pixel must equal the interpreter's four-lane run of that quad, word for
+  word. The pixel status must be 0, or `ABSENT_LANE` for absent-lane and
+  helper-absent. For helper-absent only helpers read an absent lane, so the device
+  reports what a helper saw. Each draw covers 359 quads, 55 of them with helpers.
+- The existing triangle and vertex-wave device tests run the graphics pixel program as
+  `QuadWave`. Their `WAVE_LAYOUT` skips are removed: a pixel module no longer depends
+  on the subgroup size.
+
+### WP4b costs
+
+- Emission: a ballot is four quad broadcasts, four shifts and four ORs; a lane read or
+  shuffle is four quad broadcasts, four compares and four selects; the exit adds four
+  quad broadcasts and ORs. Each is O(1) host operations. The prologue is O(1).
+- The interpreter oracle runs one four-lane `Machine` per quad: O(q * n) time for q
+  quads and n executed values.
+- No new optimizer pass.
 
 ## Validation (WP1)
 

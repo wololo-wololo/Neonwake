@@ -21,7 +21,10 @@ pub enum WaveLowering {
     /// Guest wave64 compute on host subgroups of 32: invocation `j` carries
     /// guest lanes `j` and `j + 32`.
     Paired,
-    /// Pixel: each 2x2 quad is one guest wave. Not implemented yet (WP4).
+    /// Pixel: each 2x2 quad is one guest wave whose lanes 0-3 are the quad's
+    /// invocations (helpers included) and whose other lanes are absent.
+    /// Needs quad operations, quad control and maximal reconvergence in
+    /// the fragment stage, but no particular subgroup size.
     QuadWave,
     /// Vertex stage (hardware VS, and passthrough NGG translated as a host
     /// vertex shader): each vertex is one guest wave whose only lane is
@@ -40,11 +43,13 @@ impl WaveLowering {
         }
     }
 
-    /// Whether the emitter implements this lowering: `Native`, `Paired` for
-    /// compute, and `LaneWave` for vertex modules. `QuadWave` is a design
-    /// target.
+    /// Whether the emitter implements this lowering: `Native` and `Paired`
+    /// for compute, `QuadWave` for pixel and `LaneWave` for vertex modules.
     pub const fn implemented(self) -> bool {
-        matches!(self, Self::Native { .. } | Self::Paired | Self::LaneWave)
+        matches!(
+            self,
+            Self::Native { .. } | Self::Paired | Self::QuadWave | Self::LaneWave
+        )
     }
 
     /// Guest lanes each invocation carries: 2 for `Paired`, else 1.

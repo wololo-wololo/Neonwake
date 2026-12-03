@@ -841,7 +841,8 @@ fn graphics_programs_lower_with_their_interfaces() {
         assert_eq!((i.stage, i.params, i.targets), (Stage::Pixel, 1, 0b111));
         assert!(i.barycentric);
         assert_eq!(i.descriptor_set(), 1);
-        // Two subgroup scalars, FragCoord, and both barycentric triples.
+        // The subgroup lane, HelperInvocation, FragCoord, and both
+        // barycentric triples.
         assert_eq!(i.pixel_builtin_components, 12);
         // The interpreter runs both: the vertices get their positions.
         let f = graphics_programs::compile(wave, Stage::Vertex).unwrap();
@@ -865,6 +866,12 @@ fn graphics_programs_validate() {
             validate(
                 &format!("{stage:?}-wave{wave}"),
                 &graphics_programs::module(wave, stage).unwrap(),
+            );
+        }
+        for program in nw_shader::testing::quad_waves::all() {
+            validate(
+                &format!("quad-{}-wave{wave}", program.name),
+                &nw_shader::testing::quad_waves::module(&program, wave).unwrap(),
             );
         }
     }
@@ -950,19 +957,21 @@ fn graphics_reject_missing_required_exports() {
     }
 }
 
-/// A pixel module rejects what observes wave packing. A vertex module runs
-/// each vertex as a one-lane wave (`LaneWave`), so its lane-0 read is its own
-/// value and the module is emitted.
+/// What observes wave packing is defined by the stage's lowering: a pixel
+/// module runs each quad as a wave (`QuadWave`), so its EXEC high word is
+/// read as a ballot of the quad; a vertex module runs each vertex as a
+/// one-lane wave (`LaneWave`), so its lane-0 read is its own value.
 #[test]
-fn pixels_reject_operations_that_observe_wave_packing() {
+fn wave_packing_follows_the_stage_lowering() {
     let mut exec_hi = vec![vop1(OP_V_MOV_B32, 0, EXEC_HI)];
     exec_hi.extend(exp(0, 0xF, [0; 4], true, true));
     exec_hi.push(S_ENDPGM);
     let (function, plan) = compile_stage(&exec_hi, 64, Stage::Pixel);
-    assert!(matches!(
-        spirv::emit_pixel(&function, &plan),
-        Err(Error::Unsupported { .. })
-    ));
+    let module = spirv::emit_pixel(&function, &plan).unwrap();
+    assert_eq!(
+        module.interface().wave_lowering,
+        Some(nw_shader::wave::WaveLowering::QuadWave)
+    );
 
     let mut vertex = vop3(0x360, 0, vgpr(0), inline_u32(0), 0).to_vec(); // v_readlane_b32
     vertex.push(vop1(OP_V_MOV_B32, 0, 0));

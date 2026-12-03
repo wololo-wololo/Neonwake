@@ -172,8 +172,8 @@ workgroup is one full subgroup per guest wave, and the prologue derives each gue
 lane's thread, presence and launch values from `SubgroupId` and
 `SubgroupLocalInvocationId`. Lanes past the workgroup's threads exist, start with EXEC
 clear and have launch values 0 (see WAVE_LOWERING.md, WP2). A subgroup of another size
-sets `WAVE_LAYOUT`. In a graphics stage, a lane read from a lane the host didn't launch
-sets `ABSENT_LANE`. Modules declare `MaximallyReconvergesKHR`
+sets `WAVE_LAYOUT`. In a graphics stage, a lane read from a lane the guest wave doesn't
+have sets `ABSENT_LANE`. Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
 whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
@@ -222,13 +222,14 @@ runs it. Passthrough NGG programs are vertex modules too
 `GS_ALLOC_REQ` and their primitive export only when both describe exactly the
 one-vertex, one-primitive launch (`Error::Passthrough` otherwise).
 
-Pixel modules support per-lane programs whose optimized SSA does not observe wave
-packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
-rejected until guest pixel packing is modeled (`QuadWave`). For this subset, a
-host subgroup no larger than the wave may run its present lanes; a larger
-subgroup sets `WAVE_LAYOUT`. This does not establish general graphics wave64
-support. The AMD device tested runs fragment shaders in 64-lane subgroups, so a
-wave32 pixel module reports `WAVE_LAYOUT` there and is skipped. Per-vertex inputs are read one
+A pixel module runs each 2x2 quad as one guest wave (`QuadWave`,
+`docs/WAVE_LOWERING.md`): lanes 0-3 are the quad's invocations, helpers included
+(`RequireFullQuadsKHR`), and lanes 4 and up are absent. Ballots and lane reads are
+quad broadcasts, `HelperInvocation` gives the guest's initial EXEC, and each
+invocation reports its quad's status. The module needs quad operations and
+`shaderQuadControl` in the fragment stage, but no subgroup size, and has no
+`WAVE_LAYOUT` check. Results that depend on packing several quads into one wave
+get the one-quad result. Per-vertex inputs are read one
 element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`
 when a module loads a whole per-vertex array, with or without validation.
 

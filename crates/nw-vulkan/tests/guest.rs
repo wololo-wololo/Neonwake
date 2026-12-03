@@ -1287,7 +1287,6 @@ fn ordered_lds_appends_keep_each_waves_result() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn guest_triangles_match_the_interpreter() {
-    use nw_shader::spirv::status;
     use nw_shader::ssa::Stage;
     use nw_shader::testing::graphics_programs as g;
     use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
@@ -1327,13 +1326,8 @@ fn guest_triangles_match_the_interpreter() {
                 Err(error) => panic!("device {device}: {error:?}"),
             };
             assert!(run.messages.is_empty(), "{:?}", run.messages);
-            // The driver picks graphics subgroup sizes: a larger one than the
-            // wave is an explicit skip, never a pass.
-            if run.status.iter().any(|&s| s & status::WAVE_LAYOUT != 0) {
-                eprintln!("device {device}: wave{wave} subgroups larger than the wave, skipped");
-                assert!(run.status.iter().all(|&s| s & !status::WAVE_LAYOUT == 0));
-                continue;
-            }
+            // Each quad is a guest wave, whatever subgroup size the driver
+            // picks.
             assert_eq!(run.status, [0, 0], "device {device} wave{wave}");
             let f = g::compile(wave, Stage::Vertex).unwrap();
             let params = g::run_vertex(&f).unwrap()[1]
@@ -1417,6 +1411,114 @@ fn guest_triangles_match_the_interpreter() {
     assert!(ran > 0, "no device drew the guest triangle");
 }
 
+/// Whether pixel `(x, y)`'s centre is clearly inside (`Some(true)`) or
+/// clearly outside (`Some(false)`) the triangle of
+/// `nw_shader::testing::graphics_programs`, `None` near an edge.
+fn triangle_coverage(x: u32, y: u32) -> Option<bool> {
+    use nw_shader::testing::graphics_programs::POSITIONS;
+    let half = f64::from(nw_vulkan::guest::TARGET_EXTENT) / 2.0;
+    let window = POSITIONS.map(|[x, y, _, w]| {
+        let (x, y, w) = (f64::from(x), f64::from(y), f64::from(w));
+        ((x / w + 1.0) * half, (y / w + 1.0) * half)
+    });
+    let [(x0, y0), (x1, y1), (x2, y2)] = window;
+    let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    let b1 = ((px - x0) * (y2 - y0) - (x2 - x0) * (py - y0)) / area;
+    let b2 = ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)) / area;
+    let min = (1.0 - b1 - b2).min(b1).min(b2);
+    let margin = 0.03;
+    if min > margin {
+        Some(true)
+    } else if min < -margin {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Quad-wave pixel modules (#8 WP4b) draw the triangle: each 2x2 quad is a
+/// guest wave of four lanes, helpers included. For every quad the device
+/// launched, its live pixels are the ones it wrote (checked against the
+/// triangle away from its edges), and each written pixel matches the
+/// interpreter's four-lane run of that quad, with the others as helpers,
+/// word for word: whole-quad mode and quad reads, ballots and their
+/// counts, lane reads, a quad-divergent branch and loop, a waterfall loop
+/// and a spill. The read of lane 5 gives the interpreter's 0 with
+/// `ABSENT_LANE` in the pixel status; every other run reports status 0.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn quad_waves_match_the_interpreter_per_quad() {
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::{graphics_programs as g, quad_waves as q};
+    use nw_vulkan::guest::{TARGET_EXTENT, run_graphics};
+
+    let clear = [0xDEAD_BEEF; 4];
+    let extent = TARGET_EXTENT;
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            let vertex = g::module(wave, Stage::Vertex).unwrap();
+            for program in q::all() {
+                let name = format!("device {device} {} wave{wave}", program.name);
+                let pixel = q::module(&program, wave).unwrap();
+                let run = match run_graphics(device, &vertex, &pixel, clear) {
+                    Ok(run) => run,
+                    Err(Error::UnsupportedWave | Error::UnsupportedDevice) => {
+                        eprintln!("{name}: skipped");
+                        continue;
+                    }
+                    Err(error) => panic!("{name}: {error:?}"),
+                };
+                assert!(run.messages.is_empty(), "{name}: {:?}", run.messages);
+                assert_eq!(run.status, [0, program.status], "{name}");
+                let f = q::compile(&program, wave).unwrap();
+                let target = &run.targets[0];
+                let at = |x: u32, y: u32| (y * extent + x) as usize;
+                let written = |x: u32, y: u32| target[at(x, y)] != clear;
+                for y in 0..extent {
+                    for x in 0..extent {
+                        if let Some(inside) = triangle_coverage(x, y) {
+                            assert_eq!(written(x, y), inside, "{name}: ({x}, {y})");
+                        }
+                    }
+                }
+                let (mut quads, mut partial) = (0, 0);
+                for y in (0..extent).step_by(2) {
+                    for x in (0..extent).step_by(2) {
+                        let helpers: [bool; 4] = std::array::from_fn(|k| {
+                            let (px, py) = q::pixel(x, y, k as u32);
+                            !written(px, py)
+                        });
+                        if helpers.iter().all(|&h| h) {
+                            continue;
+                        }
+                        quads += 1;
+                        partial += usize::from(helpers.iter().any(|&h| h));
+                        let expected = q::run_quad(&f, x, y, helpers)
+                            .unwrap_or_else(|e| panic!("{name}: quad ({x}, {y}): {e}"));
+                        for (k, expected) in expected.iter().enumerate() {
+                            let (px, py) = q::pixel(x, y, k as u32);
+                            let got = written(px, py).then(|| target[at(px, py)]);
+                            assert_eq!(
+                                got, *expected,
+                                "{name}: quad ({x}, {y}) helpers {helpers:?} lane {k}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    quads > 100 && partial > 10,
+                    "{name}: {quads} quads, {partial} partial"
+                );
+                eprintln!("{name}: {quads} quads, {partial} with helpers");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no device ran the quad programs");
+}
+
 /// Lane-wave vertex modules (#8 WP4a) draw the plain triangle: the
 /// passthrough NGG program and the probes (optimised, and unoptimised so the
 /// emitter lowers the lane operations itself) give the plain vertex
@@ -1470,13 +1572,6 @@ fn vertex_waves_draw_the_plain_triangle() {
             Err(error) => panic!("device {device}: {error:?}"),
         };
         assert!(reference.messages.is_empty(), "{:?}", reference.messages);
-        // A fragment subgroup larger than the pixel wave is an explicit
-        // skip; the vertex modules never set the bit.
-        assert_eq!(reference.status[0], 0, "device {device}");
-        if reference.status[1] & status::WAVE_LAYOUT != 0 {
-            eprintln!("device {device}: fragment subgroups larger than the wave, skipped");
-            continue;
-        }
         assert_eq!(reference.status, [0, 0], "device {device}");
         for (name, vertex, vertex_status, same) in &cases {
             let run = run_graphics(device, vertex, &pixel, clear)

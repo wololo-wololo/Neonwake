@@ -62,11 +62,13 @@ pub const MAX_LDS_BYTES: u32 = 65536;
 pub mod status {
     /// An in-range buffer access reached past the bound host buffer.
     pub const BINDING_RANGE: u32 = 1;
-    /// The host subgroup is not the guest wave: its size differs from the
-    /// guest wave size (compute), or is larger than it (graphics).
+    /// Compute: the host subgroup is not the guest wave (its size differs
+    /// from the one the lowering requires). Graphics modules do not depend
+    /// on the host subgroup's size.
     pub const WAVE_LAYOUT: u32 = 2;
-    /// Graphics: a lane read named a lane the host did not launch (a
-    /// partially filled wave; in a vertex module, any lane but 0). Compute
+    /// Graphics: a lane read named a lane the guest wave does not have (in a
+    /// vertex module, any lane but 0; in a pixel module, lanes 4 and up,
+    /// past the quad). Compute
     /// launches every lane of its waves, so a compute lane read sets
     /// [`UNDEFINED`] only for a lane past the wave.
     pub const ABSENT_LANE: u32 = 4;
@@ -169,9 +171,9 @@ pub const PASSTHROUGH_ALLOC: u32 = 1 | 1 << 12;
 /// `host_local_size`: one subgroup per guest wave, so guest lane identity
 /// comes from the subgroup built-ins. A vertex module runs each vertex as a
 /// one-lane wave (`LaneWave`) and uses no subgroup operation. A pixel module
-/// runs in subgroups of at most `wave_size` (a larger one sets
-/// [`status::WAVE_LAYOUT`]), and its operations that still depend on wave
-/// packing after translation are rejected.
+/// runs each 2x2 quad as one guest wave (`QuadWave`): it needs quad
+/// operations and `VK_KHR_shader_quad_control` (`shaderQuadControl`) in the
+/// fragment stage, with maximal reconvergence, but no subgroup size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub stage: Stage,
@@ -179,8 +181,8 @@ pub struct Interface {
     pub wave_size: u32,
     /// How guest lanes map onto host invocations. Compute: `Native` or
     /// `Paired`, which also gives the subgroup size the pipeline must require
-    /// ([`WaveLowering::required_subgroup`]). Vertex: `LaneWave`. `None` for
-    /// pixel modules, which still use the per-lane subset described above.
+    /// ([`WaveLowering::required_subgroup`]). Vertex: `LaneWave`. Pixel:
+    /// `QuadWave`.
     pub wave_lowering: Option<WaveLowering>,
     /// The guest workgroup. `[1, 1, 1]` for a graphics stage.
     pub local_size: [u32; 3],
@@ -375,8 +377,29 @@ pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Mod
 /// location n, `exp mrtN` writes the `u32x4` output at location n, and an
 /// invocation whose EXEC is off at its last valid-mask export is demoted:
 /// it writes no target. A path missing a valid-mask or `done` export fails.
+///
+/// Each 2x2 quad is one guest wave ([`WaveLowering::QuadWave`], the
+/// interpreter's four-lane `Machine`): lanes 0-3 are the quad's invocations
+/// in `SubgroupLocalInvocationId & 3` order (helpers included,
+/// `RequireFullQuadsKHR`), and lanes 4 and up are absent. A ballot gathers
+/// the four predicates with quad broadcasts; a lane read of lane 0-3 is a
+/// quad broadcast, and one of lanes 4 and up gives 0 and sets
+/// [`status::ABSENT_LANE`]. `SystemValue::HelperInvocation` is the
+/// `HelperInvocation` built-in, so a function translated with
+/// `InitialExec::NotSystem(HelperInvocation)` starts with the guest's
+/// EXEC (live pixels only). Each invocation reports its quad's status. The
+/// module declares `QuadDerivativesKHR`, so derivatives and quad
+/// operations need only quad-uniform control flow, which the guest's
+/// branches on wave-uniform values give.
 pub fn emit_pixel(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
-    emit(function, plan, Stage::Pixel, [1; 3], 0, None)
+    emit(
+        function,
+        plan,
+        Stage::Pixel,
+        [1; 3],
+        0,
+        Some(WaveLowering::QuadWave),
+    )
 }
 
 fn emit(
@@ -1105,6 +1128,20 @@ impl<'f> Emitter<'f> {
                 return self.builtin(builtin::INSTANCE_INDEX, Type::U32);
             }
             SystemValue::FragCoord(c) => (builtin::FRAG_COORD, Type::F32X4, c),
+            // The initial EXEC reads it in the entry block, before any
+            // demotion; Volatile, as SPIR-V 1.6 requires of it in a module
+            // that can demote.
+            SystemValue::HelperInvocation => {
+                let fresh = !self.inputs.contains_key(&builtin::HELPER_INVOCATION);
+                let helper = self.builtin(builtin::HELPER_INVOCATION, Type::BOOL)?;
+                if fresh {
+                    let variable = self.inputs[&builtin::HELPER_INVOCATION];
+                    self.decorate(variable, &[decoration::VOLATILE]);
+                }
+                let one = self.u32(1)?;
+                let zero = self.u32(0)?;
+                return self.select(Type::U32, helper, one, zero);
+            }
             // The guest's i and j weight vertices 1 and 2 (`InterpParam`).
             SystemValue::Barycentric(n) => {
                 self.capabilities
@@ -1298,6 +1335,29 @@ impl<'f> Emitter<'f> {
                 }
             }
         }
+        if self.quad_wave() {
+            // Each quad is a guest wave whose lanes 0-3 are its four
+            // invocations, in the guest's order; RequireFullQuadsKHR launches
+            // all four, so lanes 4 and up are the absent ones. Nothing about
+            // the host subgroup is checked.
+            self.capabilities.insert(capability::GROUP_NON_UNIFORM);
+            self.capabilities.insert(capability::GROUP_NON_UNIFORM_QUAD);
+            self.capabilities.insert(capability::QUAD_CONTROL_KHR);
+            let host = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
+            let lane = self.iop_imm(op::BITWISE_AND, host, 3)?;
+            let quad = self.u32(0xF)?;
+            let zero = self.u32(0)?;
+            let launched = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[quad, zero])?;
+            self.builtins = Some(Builtins {
+                lane,
+                lanes: [lane, lane],
+                launched: Some(launched),
+                compute: None,
+            });
+            let first = self.label(self.f.entry);
+            inst(&mut self.body, op::BRANCH, &[first]);
+            return Ok(());
+        }
         if self.lane_wave() {
             // Lane 0 of a one-lane wave: nothing to check, and no subgroup
             // operation in the module.
@@ -1317,8 +1377,12 @@ impl<'f> Emitter<'f> {
         self.capabilities.insert(capability::GROUP_NON_UNIFORM);
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
-        let wave_size = self.u32(self.interface.wave_size)?;
-        let bad = if let Some(lowering) = self.interface.wave_lowering {
+        // Compute: graphics modules returned above.
+        let lowering = self
+            .interface
+            .wave_lowering
+            .ok_or(Error::Stage(self.interface.stage))?;
+        let bad = {
             // Full subgroups of the required size S, with X = S and
             // ceil(T / W) of them, so the pair (SubgroupId,
             // SubgroupLocalInvocationId) is a dense index of the
@@ -1345,20 +1409,6 @@ impl<'f> Emitter<'f> {
                 .ok_or(Error::WaveLowering(lowering))?;
             let subgroup = self.u32(subgroup)?;
             self.icmp(op::I_NOT_EQUAL, size, subgroup)?
-        } else {
-            // Every invocation is active here, so this is the launched
-            // lanes. The guest packs vertices and pixels into waves as it
-            // likes, so a subgroup no larger than the wave is a partial
-            // guest wave.
-            let true_id = self.constant(Type::BOOL, 1)?;
-            let launched = self.ballot(true_id)?;
-            self.builtins = Some(Builtins {
-                lane,
-                lanes: [lane, lane],
-                launched: Some(launched),
-                compute: None,
-            });
-            self.icmp(op::U_GREATER_THAN, size, wave_size)?
         };
         self.flag(bad, status::WAVE_LAYOUT)?;
         let first = self.label(self.f.entry);
@@ -1519,6 +1569,14 @@ impl<'f> Emitter<'f> {
                 &words::string("SPV_KHR_fragment_shader_barycentric"),
             );
         }
+        let quads = self.quad_wave();
+        if quads {
+            inst(
+                &mut header,
+                op::EXTENSION,
+                &words::string("SPV_KHR_quad_control"),
+            );
+        }
         header.extend(imports);
         inst(
             &mut header,
@@ -1559,6 +1617,16 @@ impl<'f> Emitter<'f> {
                 op::EXECUTION_MODE,
                 &[main, words::EXECUTION_MODE_MAXIMALLY_RECONVERGES],
             );
+        }
+        // Derivatives and quad operations need only quad-uniform control
+        // flow, and every quad starts with four invocations (helpers).
+        if quads {
+            for mode in [
+                words::EXECUTION_MODE_QUAD_DERIVATIVES,
+                words::EXECUTION_MODE_REQUIRE_FULL_QUADS,
+            ] {
+                inst(&mut header, op::EXECUTION_MODE, &[main, mode]);
+            }
         }
         if self.interface.float32 {
             for mode in [
@@ -1691,8 +1759,18 @@ impl<'f> Emitter<'f> {
             self.flag(missing, status::UNDEFINED)?;
         }
         let u32_type = self.ty(Type::U32)?;
-        let status = self.fresh();
+        let mut status = self.fresh();
         self.emit_to(op::LOAD, u32_type, status, &[self.status]);
+        // A quad is one guest wave: each invocation reports the quad's
+        // status, so a failure in a helper lane, whose atomic has no
+        // effect, is reported by the live ones.
+        if self.quad_wave() {
+            let own = status;
+            for k in 0..4 {
+                let lane = self.quad_broadcast(own, k)?;
+                status = self.iop(op::BITWISE_OR, status, lane)?;
+            }
+        }
         let zero = self.u32(0)?;
         let failed = self.icmp(op::I_NOT_EQUAL, status, zero)?;
         self.guarded(failed, |e| {
@@ -2356,6 +2434,23 @@ impl<'f> Emitter<'f> {
     /// A vertex module: each invocation is a one-lane wave.
     fn lane_wave(&self) -> bool {
         self.interface.wave_lowering == Some(WaveLowering::LaneWave)
+    }
+
+    /// A pixel module: each quad is a guest wave of four lanes.
+    fn quad_wave(&self) -> bool {
+        self.interface.wave_lowering == Some(WaveLowering::QuadWave)
+    }
+
+    /// `value` (a `u32`) of quad lane `index` (0-3), a constant as the
+    /// derivative-group rules of `OpGroupNonUniformQuadBroadcast` allow.
+    fn quad_broadcast(&mut self, value: u32, index: u32) -> Result<u32, Error> {
+        let scope = self.u32(words::SCOPE_SUBGROUP)?;
+        let index = self.u32(index)?;
+        self.emit(
+            op::GROUP_NON_UNIFORM_QUAD_BROADCAST,
+            Type::U32,
+            &[scope, value, index],
+        )
     }
 
     fn builtins(&self) -> &Builtins {
@@ -3098,9 +3193,21 @@ impl<'f> Emitter<'f> {
 
     /// The guest wave's ballot (a `u32x2`) of each slot's condition: the
     /// subgroup's under `Native`, under `Paired` the 32-lane ballot of slot 0
-    /// in word 0 and of slot 1 in word 1, and under `LaneWave` the condition
-    /// in bit 0.
+    /// in word 0 and of slot 1 in word 1, under `LaneWave` the condition
+    /// in bit 0, and under `QuadWave` quad lane k's condition in bit k.
     fn wave_ballot(&mut self, conditions: &[u32]) -> Result<u32, Error> {
+        if self.quad_wave() {
+            let one = self.u32(1)?;
+            let zero = self.u32(0)?;
+            let bit = self.select(Type::U32, conditions[0], one, zero)?;
+            let mut mask = zero;
+            for k in 0..4 {
+                let lane = self.quad_broadcast(bit, k)?;
+                let shifted = self.iop_imm(op::SHIFT_LEFT_LOGICAL, lane, k)?;
+                mask = self.iop(op::BITWISE_OR, mask, shifted)?;
+            }
+            return self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X2, &[mask, zero]);
+        }
         if self.lane_wave() {
             let one = self.u32(1)?;
             let zero = self.u32(0)?;
@@ -3124,6 +3231,20 @@ impl<'f> Emitter<'f> {
     /// each slot's value. Under `Paired`, lane `l` is host lane `l & 31`'s
     /// value in slot `l >> 5`.
     fn wave_read(&mut self, values: &[u32], lane: u32) -> Result<u32, Error> {
+        if self.quad_wave() {
+            // Lanes past the quad do not exist; the caller flags the read.
+            // Every invocation runs all four broadcasts, so a lane that
+            // differs between invocations (a quad permute) is still read in
+            // quad-uniform control flow.
+            let mut value = self.u32(0)?;
+            for k in 0..4 {
+                let read = self.quad_broadcast(values[0], k)?;
+                let index = self.u32(k)?;
+                let this = self.icmp(op::I_EQUAL, lane, index)?;
+                value = self.select(Type::U32, this, read, value)?;
+            }
+            return Ok(value);
+        }
         if self.lane_wave() {
             // Lanes past lane 0 do not exist; the caller flags the read.
             let zero = self.u32(0)?;
@@ -3646,17 +3767,17 @@ fn dwords(n: u8) -> Type {
 /// synchronization and compute system values in compute only, and each
 /// graphics stage's own inputs and exports: the vertex and instance index,
 /// position and params in a vertex module; the fragment coordinate,
-/// barycentrics, f32 attribute parameters and uncompressed color (or null)
-/// exports in a pixel module.
+/// barycentrics, `HelperInvocation`, f32 attribute parameters and
+/// uncompressed color (or null) exports in a pixel module. Lane operations
+/// in every stage.
 fn stage_supports(stage: Stage, op: Op) -> bool {
     let compute = stage == Stage::Compute;
     match op {
-        // Pixel subgroup packing is implementation-dependent: the lane
-        // optimizer can remove EXEC/VCC mask operations whose results only
-        // depend on the current invocation, and the operations it leaves are
-        // rejected. A vertex invocation is a one-lane wave (`LaneWave`).
+        // Every stage has a wave lowering: a vertex invocation is a
+        // one-lane wave (`LaneWave`) and a pixel quad a four-lane wave
+        // (`QuadWave`).
         Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => {
-            compute || stage == Stage::Vertex
+            matches!(stage, Stage::Compute | Stage::Vertex | Stage::Pixel)
         }
         // The host allocates a vertex's output space itself.
         Op::SendMessage { message } => stage == Stage::Vertex && message == GS_ALLOC_REQ,
@@ -3677,6 +3798,7 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
             // Read only by its primitive export (`check_passthrough`).
             SystemValue::NggPrimitive => stage == Stage::Vertex,
             SystemValue::FragCoord(c) => stage == Stage::Pixel && c < 4,
+            SystemValue::HelperInvocation => stage == Stage::Pixel,
             SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,
             _ => false,
         },

@@ -3430,6 +3430,438 @@ pub mod graphics_programs {
     }
 }
 
+/// Authored pixel programs for Quad-wave (#8 WP4b, `docs/WAVE_LOWERING.md`):
+/// each 2x2 quad is a guest wave whose lanes 0-3 are its pixels (lane
+/// `(x & 1) + 2 * (y & 1)`) and whose other lanes are absent. Every value is
+/// an integer function of the fragment coordinate, so a helper pixel's
+/// inputs are known. Each program saves the live mask, enables the quad's
+/// helpers with `s_wqm` as compilers do, computes in whole-quad mode and
+/// exports target 0 under the live mask.
+pub mod quad_waves {
+    use super::asm::*;
+    use super::graphics_programs::CODE_ADDRESS;
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, Stage, SystemValue};
+    use crate::translate::{InputValue, TranslateOptions};
+
+    /// An authored quad program: its name, its code for a guest wave size,
+    /// and the status bits a device run must report.
+    pub struct QuadProgram {
+        pub name: &'static str,
+        pub code: fn(u32) -> Vec<u32>,
+        pub status: u32,
+    }
+
+    /// Every quad program.
+    pub fn all() -> [QuadProgram; 8] {
+        use crate::spirv::status::ABSENT_LANE;
+        [
+            QuadProgram {
+                name: "derivatives",
+                code: derivatives,
+                status: 0,
+            },
+            QuadProgram {
+                name: "ballots",
+                code: ballots,
+                status: 0,
+            },
+            QuadProgram {
+                name: "branches",
+                code: branches,
+                status: 0,
+            },
+            QuadProgram {
+                name: "waterfall",
+                code: waterfall,
+                status: 0,
+            },
+            QuadProgram {
+                name: "spill",
+                code: spill,
+                status: 0,
+            },
+            QuadProgram {
+                name: "lane-two",
+                code: lane_two,
+                status: 0,
+            },
+            QuadProgram {
+                name: "absent-lane",
+                code: absent_lane,
+                status: ABSENT_LANE,
+            },
+            QuadProgram {
+                name: "helper-absent",
+                code: helper_absent,
+                status: ABSENT_LANE,
+            },
+        ]
+    }
+
+    /// The scalar opcodes of a wave size's mask width.
+    struct Mask {
+        /// SOP1 s_mov.
+        mov: u32,
+        /// SOP1 s_wqm.
+        wqm: u32,
+        /// SOP1 s_and_saveexec.
+        and_saveexec: u32,
+        /// SOP1 s_bcnt1_i32.
+        bcnt1: u32,
+        /// SOP1 s_ff1_i32.
+        ff1: u32,
+        /// SOP1 s_quadmask.
+        quadmask: u32,
+        /// SOP2 s_and.
+        and: u32,
+        /// SOP2 s_xor.
+        xor: u32,
+    }
+
+    fn mask(wave: u32) -> Mask {
+        if wave == 32 {
+            Mask {
+                mov: 0x03,
+                wqm: 0x09,
+                and_saveexec: 0x3C,
+                bcnt1: 0x0F,
+                ff1: 0x13,
+                quadmask: 0x2C,
+                and: 0x0E,
+                xor: 0x12,
+            }
+        } else {
+            Mask {
+                mov: 0x04,
+                wqm: 0x0A,
+                and_saveexec: 0x24,
+                bcnt1: 0x10,
+                ff1: 0x14,
+                quadmask: 0x2D,
+                and: 0x0F,
+                xor: 0x13,
+            }
+        }
+    }
+
+    /// `quad_perm` DPP control: lane k reads lane `select[k]` of its quad.
+    pub const fn quad_perm(select: [u32; 4]) -> u32 {
+        select[0] | select[1] << 2 | select[2] << 4 | select[3] << 6
+    }
+
+    /// `v_mov_b32_dpp dst, src quad_perm:select` with full row and bank
+    /// masks. With `bound_ctrl` a disabled source lane reads 0; without it
+    /// the destination keeps its value.
+    fn quad_mov(dst: u32, src: u32, select: [u32; 4], bound_ctrl: bool) -> [u32; 2] {
+        [
+            vop1(OP_V_MOV_B32, dst, 0xFA),
+            dpp(src, quad_perm(select), 0xF, 0xF, bound_ctrl, false),
+        ]
+    }
+
+    /// The live mask into s[10:11] (s10 in wave32), whole-quad mode, then
+    /// v2 = x, v3 = y and v4 = the pixel's id `y << 16 | x` in every lane of
+    /// the quad.
+    fn prologue(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        vec![
+            sop1(m.mov, 10, EXEC_LO),
+            sop1(m.wqm, EXEC_LO, EXEC_LO),
+            vop1(0x07, 2, vgpr(0)),           // v_cvt_u32_f32 v2, v0
+            vop1(0x07, 3, vgpr(1)),           // v_cvt_u32_f32 v3, v1
+            vop2(0x1A, 4, inline_u32(16), 3), // v_lshlrev_b32 v4, 16, v3
+            vop2(0x1C, 4, vgpr(4), 2),        // v_or_b32 v4, v4, v2
+        ]
+    }
+
+    /// Back to the live mask, export `sources` to target 0 with the valid
+    /// mask and done, and end.
+    fn epilogue(wave: u32, sources: [u32; 4]) -> Vec<u32> {
+        let mut code = vec![sop1(mask(wave).mov, EXEC_LO, 10)];
+        code.extend(exp(0, 0xF, sources, true, true));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// v5 = bit 1 of x + y, and VCC = the lanes (under EXEC) where it is set.
+    fn condition() -> Vec<u32> {
+        vec![
+            vop2(0x25, 5, vgpr(2), 3),       // v_add_nc_u32 v5, v2, v3
+            vop2(0x1B, 5, inline_u32(2), 5), // v_and_b32 v5, 2, v5
+            vopc(0xC5, inline_u32(0), 5),    // v_cmp_ne_u32 vcc, 0, v5
+        ]
+    }
+
+    /// Derivative idioms in whole-quad mode: the horizontal and vertical
+    /// neighbour's id (fine ddx/ddy operands) and the quad's top-left id
+    /// (coarse); then, with only the live pixels, the diagonal
+    /// neighbour's id, or 0x77 where that neighbour is a helper.
+    pub fn derivatives(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend(quad_mov(5, 4, [1, 0, 3, 2], true));
+        code.extend(quad_mov(6, 4, [2, 3, 0, 1], true));
+        code.extend(quad_mov(7, 4, [0, 0, 0, 0], true));
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend([vop1(OP_V_MOV_B32, 8, LITERAL), 0x77]);
+        code.extend(quad_mov(8, 4, [3, 2, 1, 0], false));
+        code.extend(epilogue(wave, [5, 6, 7, 8]));
+        code
+    }
+
+    /// With only the live pixels: a `v_cmp` ballot, its `v_mbcnt` prefix,
+    /// `s_bcnt1`, `s_ff1` and `s_quadmask` (bytes 0, 1 and 2 of one word),
+    /// `v_readfirstlane` of the id (the first live pixel's) and `v_readlane`
+    /// of lane 2's id, a helper's when that pixel is not covered.
+    pub fn ballots(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(condition());
+        code.push(sop1(m.bcnt1, 12, VCC_LO));
+        code.push(sop1(m.ff1, 13, VCC_LO));
+        code.push(sop1(m.quadmask, 14, VCC_LO));
+        code.extend(vop3(0x365, 6, VCC_LO, inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v6, vcc_lo, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 6, VCC_HI, vgpr(6), 0)); // v_mbcnt_hi_u32_b32 v6, vcc_hi, v6
+        }
+        code.push(vop1(0x02, 16, vgpr(4))); // v_readfirstlane_b32 s16, v4
+        code.extend(vop3(0x360, 17, vgpr(4), inline_u32(2), 0)); // v_readlane_b32 s17, v4, 2
+        code.extend([sop2(0x0E, 13, 13, LITERAL), 0xFF]); // s_and_b32 s13, s13, 0xff
+        code.push(sop2(0x1E, 13, 13, inline_u32(8))); // s_lshl_b32 s13, s13, 8
+        code.push(sop2(0x1E, 14, 14, inline_u32(16))); // s_lshl_b32 s14, s14, 16
+        code.push(sop2(0x00, 12, 12, 13)); // s_add_u32 s12, s12, s13
+        code.push(sop2(0x00, 12, 12, 14)); // s_add_u32 s12, s12, s14
+        code.push(vop1(OP_V_MOV_B32, 7, 12));
+        code.push(vop1(OP_V_MOV_B32, 8, 16));
+        code.push(vop1(OP_V_MOV_B32, 9, 17));
+        code.extend(epilogue(wave, [6, 7, 8, 9]));
+        code
+    }
+
+    /// Quad-divergent control flow with only the live pixels: an `if` on the
+    /// ballot of [`condition`] (`s_and_saveexec`, `s_cbranch_execz`) holding
+    /// a quad read and an EXEC count, then a loop whose trip count differs
+    /// per pixel and per quad (`(x >> 1) + (y >> 1) + x`, modulo 4) that
+    /// reads the vertical neighbour's counter and counts EXEC each turn.
+    pub fn branches(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        // v9 = the trip count, computed in whole-quad mode.
+        code.push(vop2(0x16, 9, inline_u32(1), 2)); // v_lshrrev_b32 v9, 1, v2
+        code.push(vop2(0x16, 10, inline_u32(1), 3)); // v_lshrrev_b32 v10, 1, v3
+        code.push(vop2(0x25, 9, vgpr(9), 10)); // v_add_nc_u32 v9, v9, v10
+        code.push(vop2(0x25, 9, vgpr(9), 2)); // v_add_nc_u32 v9, v9, v2
+        code.push(vop2(0x1B, 9, inline_u32(3), 9)); // v_and_b32 v9, 3, v9
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(condition());
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.push(sop1(m.and_saveexec, 20, VCC_LO));
+        let mut then = Vec::new();
+        then.extend(quad_mov(6, 4, [1, 0, 3, 2], true));
+        then.push(sop1(m.bcnt1, 12, EXEC_LO));
+        then.push(vop2(0x25, 6, 12, 6)); // v_add_nc_u32 v6, s12, v6
+        code.push(branch(SOPP_CBRANCH_EXECZ, then.len() as i32));
+        code.extend(then);
+        code.push(sop1(m.mov, EXEC_LO, 20));
+        code.push(vop1(OP_V_MOV_B32, 7, inline_u32(0)));
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(0)));
+        code.push(sop1(m.mov, 22, EXEC_LO));
+        let mut body = vec![
+            vopc(0xC1, vgpr(7), 9),                // v_cmp_lt_u32 vcc, v7, v9
+            sop2(m.and, EXEC_LO, EXEC_LO, VCC_LO), // s_and exec, exec, vcc
+        ];
+        let mut turn = vec![vop2(0x25, 7, inline_u32(1), 7)]; // v_add_nc_u32 v7, 1, v7
+        turn.extend(quad_mov(10, 7, [2, 3, 0, 1], true));
+        turn.push(vop2(0x25, 8, vgpr(8), 10)); // v_add_nc_u32 v8, v8, v10
+        turn.push(sop1(m.bcnt1, 12, EXEC_LO));
+        turn.push(vop2(0x25, 8, 12, 8)); // v_add_nc_u32 v8, s12, v8
+        body.push(branch(SOPP_CBRANCH_EXECZ, turn.len() as i32 + 1));
+        body.extend(turn);
+        let back = -(body.len() as i32 + 1);
+        body.push(branch(SOPP_BRANCH, back));
+        code.extend(body);
+        code.push(sop1(m.mov, EXEC_LO, 22));
+        code.extend(epilogue(wave, [6, 7, 8, 9]));
+        code
+    }
+
+    /// A waterfall loop with only the live pixels: each turn takes the first
+    /// remaining pixel's key ((x + y) modulo 4) with `v_readfirstlane`,
+    /// handles every pixel with that key, and clears them from EXEC until
+    /// none is left. Each pixel gets `key + 16 * turn`; the last word is
+    /// the number of turns.
+    pub fn waterfall(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.push(vop2(0x1B, 5, inline_u32(3), 5)); // v_and_b32 v5, 3, v5
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(0)));
+        code.push(s_mov_b32(24, inline_u32(0)));
+        code.push(sop1(m.mov, 22, EXEC_LO));
+        let body = vec![
+            vop1(0x02, 20, vgpr(5)),           // v_readfirstlane_b32 s20, v5
+            vopc(0xC2, 20, 5),                 // v_cmp_eq_u32 vcc, s20, v5
+            sop1(m.and_saveexec, 26, VCC_LO),  // s_and_saveexec s[26], vcc
+            sop2(0x1E, 25, 24, inline_u32(4)), // s_lshl_b32 s25, s24, 4
+            sop2(0x00, 25, 25, 20),            // s_add_u32 s25, s25, s20
+            vop1(OP_V_MOV_B32, 6, 25),         // v_mov_b32 v6, s25
+            sop2(0x00, 24, 24, inline_u32(1)), // s_add_u32 s24, s24, 1
+            sop2(m.xor, EXEC_LO, 26, EXEC_LO), // s_xor exec, s[26], exec
+        ];
+        let back = -(body.len() as i32 + 1);
+        code.extend(body);
+        code.push(branch(SOPP_CBRANCH_EXECNZ, back));
+        code.push(sop1(m.mov, EXEC_LO, 22));
+        code.push(vop1(OP_V_MOV_B32, 7, 24));
+        code.extend(epilogue(wave, [6, 7, 5, 4]));
+        code
+    }
+
+    /// The lane an SGPR spill uses: past the quad, as a compiler's spill
+    /// lanes usually are.
+    pub const fn spill_lane(wave: u32) -> u32 {
+        if wave == 64 { 37 } else { 21 }
+    }
+
+    /// An SGPR spilled to a VGPR lane past the quad with `v_writelane` and
+    /// reloaded with `v_readlane`: the first live pixel's id comes back.
+    pub fn spill(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.push(vop1(0x02, 12, vgpr(4))); // v_readfirstlane_b32 s12, v4
+        let lane = inline_u32(spill_lane(wave));
+        code.extend(vop3(0x361, 40, 12, lane, 0)); // v_writelane_b32 v40, s12, lane
+        code.push(s_mov_b32(12, inline_u32(0)));
+        code.extend(vop3(0x360, 13, vgpr(40), lane, 0)); // v_readlane_b32 s13, v40, lane
+        code.push(vop1(OP_V_MOV_B32, 6, 13));
+        code.extend(epilogue(wave, [6, 4, 3, 2]));
+        code
+    }
+
+    /// `v_readlane` of lane 2's id and of lane 3's (x + y), whatever EXEC.
+    pub fn lane_two(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(vop2(0x25, 5, vgpr(2), 3)); // v_add_nc_u32 v5, v2, v3
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend(vop3(0x360, 12, vgpr(4), inline_u32(2), 0)); // v_readlane_b32 s12, v4, 2
+        code.extend(vop3(0x360, 13, vgpr(5), inline_u32(3), 0)); // v_readlane_b32 s13, v5, 3
+        code.push(vop1(OP_V_MOV_B32, 6, 12));
+        code.push(vop1(OP_V_MOV_B32, 7, 13));
+        code.extend(epilogue(wave, [6, 7, 4, 5]));
+        code
+    }
+
+    /// `v_readlane` of lane 5, which a quad's wave does not have: 0, and
+    /// the device run reports [`crate::spirv::status::ABSENT_LANE`].
+    pub fn absent_lane(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.push(sop1(mask(wave).mov, EXEC_LO, 10));
+        code.extend(vop3(0x360, 12, vgpr(4), inline_u32(5), 0)); // v_readlane_b32 s12, v4, 5
+        code.push(vop1(OP_V_MOV_B32, 6, 12));
+        code.extend(epilogue(wave, [6, 4, 4, 4]));
+        code
+    }
+
+    /// `ds_bpermute_b32` in whole-quad mode where each live pixel reads its
+    /// own lane and each helper reads lane 5, which a quad's wave does not
+    /// have: only helpers read an absent lane, so a device run that reports
+    /// [`crate::spirv::status::ABSENT_LANE`] reports what a helper saw. A live
+    /// pixel exports its id, its id read back, its address and its lane.
+    pub fn helper_absent(wave: u32) -> Vec<u32> {
+        let mut code = prologue(wave);
+        code.extend(vop3(0x365, 8, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v8, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 8, inline_neg(1), vgpr(8), 0)); // v_mbcnt_hi_u32_b32 v8, -1, v8
+        }
+        code.push(vop2(0x1A, 7, inline_u32(2), 8)); // v_lshlrev_b32 v7, 2, v8
+        code.push(vop1(OP_V_MOV_B32, 6, inline_u32(20)));
+        code.extend(vop3(0x101, 6, vgpr(6), vgpr(7), 10)); // v_cndmask_b32 v6, v6, v7, s[10]
+        code.extend(ds(0xB3, 9, 6, 4, 0, 0, 0)); // ds_bpermute_b32 v9, v6, v4
+        code.extend(epilogue(wave, [9, 4, 6, 8]));
+        code
+    }
+
+    /// Pixel options: v0 and v1 are the fragment coordinate's x and y, and
+    /// EXEC starts with the pixels that are not helpers.
+    pub fn options(wave: u32) -> TranslateOptions {
+        let mut o = TranslateOptions::with_user_data(wave, Stage::Pixel, 0);
+        o.vgprs = (0..2u8)
+            .map(|c| (u16::from(c), InputValue::System(SystemValue::FragCoord(c))))
+            .collect();
+        o.strict_mode_writes = true;
+        o
+    }
+
+    /// Translates `program` for `wave`.
+    pub fn compile(program: &QuadProgram, wave: u32) -> Result<Function, String> {
+        compile_code(&(program.code)(wave), CODE_ADDRESS, &options(wave))
+    }
+
+    /// `program`'s pixel module for `wave`.
+    pub fn module(program: &QuadProgram, wave: u32) -> Result<crate::spirv::Module, String> {
+        let (function, plan) =
+            compile_planned(&(program.code)(wave), CODE_ADDRESS, &options(wave))?;
+        crate::spirv::emit_pixel(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// The pixel of quad lane `lane` in the quad whose top-left pixel is
+    /// `(x, y)`.
+    pub const fn pixel(x: u32, y: u32, lane: u32) -> (u32, u32) {
+        (x + (lane & 1), y + (lane >> 1))
+    }
+
+    /// Runs `f` on the quad whose top-left pixel is `(x, y)` (both even) as
+    /// one guest wave of four lanes (lane `k` is [`pixel`]`(x, y, k)`), with
+    /// lane `k` a helper where `helpers[k]`: what each lane writes to
+    /// target 0, `None` for helpers and pixels that write nothing.
+    pub fn run_quad(
+        f: &Function,
+        x: u32,
+        y: u32,
+        helpers: [bool; 4],
+    ) -> Result<[Option<[u32; 4]>; 4], String> {
+        let mut m = Machine::new(f.wave_size, 4);
+        let at = |lane: u32| pixel(x, y, lane);
+        let centre = |c: u32| (c as f32 + 0.5).to_bits();
+        m.system.insert(
+            SystemValue::FragCoord(0),
+            (0..4).map(|k| centre(at(k).0)).collect(),
+        );
+        m.system.insert(
+            SystemValue::FragCoord(1),
+            (0..4).map(|k| centre(at(k).1)).collect(),
+        );
+        m.system.insert(
+            SystemValue::HelperInvocation,
+            helpers.iter().map(|&h| u32::from(h)).collect(),
+        );
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(std::array::from_fn(|lane| {
+            (!helpers[lane])
+                .then(|| written(&m.exports, lane))
+                .flatten()
+        }))
+    }
+
+    /// What `lane` writes to target 0: its last export there with EXEC set,
+    /// if its last valid-mask export had EXEC set.
+    fn written(exports: &[ExportRecord], lane: usize) -> Option<[u32; 4]> {
+        let alive = exports
+            .iter()
+            .rev()
+            .find(|e| e.attr.valid_mask)
+            .is_some_and(|e| e.lanes[lane].1);
+        exports
+            .iter()
+            .rev()
+            .filter(|e| alive && e.attr.target == 0)
+            .find_map(|e| e.lanes[lane].1.then_some(e.lanes[lane].0))
+    }
+}
+
 /// Authored vertex-side programs for Lane-wave (#8 WP4a, `docs/WAVE_LOWERING.md`):
 /// each host vertex is a guest wave whose only lane is lane 0. They draw the
 /// triangle of [`graphics_programs`] with its pixel program, so a correct

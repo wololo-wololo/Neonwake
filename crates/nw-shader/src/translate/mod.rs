@@ -364,7 +364,11 @@ impl TranslateOptions {
         }
     }
 
-    /// Generic options with only user data (no system values).
+    /// Generic options with only user data (no system values in registers).
+    /// A pixel wave starts with EXEC set for the lanes that are not helper
+    /// invocations (`InitialExec::NotSystem(HelperInvocation)`): helpers
+    /// join only when the guest enables them (`s_wqm`); every other stage
+    /// starts with every lane.
     pub fn with_user_data(wave_size: u32, stage: Stage, user_sgprs: u32) -> Self {
         let sgprs = (0..user_sgprs)
             .map(|i| (i as u8, InputValue::UserData(i)))
@@ -375,7 +379,11 @@ impl TranslateOptions {
             stage,
             sgprs,
             vgprs: Vec::new(),
-            initial_exec: InitialExec::All,
+            initial_exec: if stage == Stage::Pixel {
+                InitialExec::NotSystem(SystemValue::HelperInvocation)
+            } else {
+                InitialExec::All
+            },
             optimize: true,
             fold_code_address: true,
             float_mode: FloatMode::default(),

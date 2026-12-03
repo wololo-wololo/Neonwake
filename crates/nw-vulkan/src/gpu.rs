@@ -129,6 +129,10 @@ pub struct Features {
     /// interpolation). The caller must also pass
     /// `VK_KHR_fragment_shader_barycentric` in the extensions.
     pub fragment_barycentric: bool,
+    /// Lets a fragment shader declare `QuadDerivativesKHR` and
+    /// `RequireFullQuadsKHR` (guest pixel quads as waves). The caller must
+    /// also pass `VK_KHR_shader_quad_control` in the extensions.
+    pub quad_control: bool,
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -281,9 +285,9 @@ impl Gpu {
     /// extension that the device `extensions` depend on, that it supports every
     /// feature `optional` requests, and that `extensions` holds
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
-    /// reconvergence and `VK_KHR_fragment_shader_barycentric` if it requests
-    /// fragment barycentrics. Unsupported presentation extensions are an
-    /// error.
+    /// reconvergence, `VK_KHR_fragment_shader_barycentric` if it requests
+    /// fragment barycentrics and `VK_KHR_shader_quad_control` if it requests
+    /// quad control. Unsupported presentation extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
@@ -353,6 +357,11 @@ impl Gpu {
             .fragment_shader_barycentric(true);
         if optional.fragment_barycentric {
             info = info.push_next(&mut barycentric);
+        }
+        let mut quad_control =
+            vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default().shader_quad_control(true);
+        if optional.quad_control {
+            info = info.push_next(&mut quad_control);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.

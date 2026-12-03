@@ -336,10 +336,28 @@ fn has_feature(details: &Details, name: &str) -> bool {
 /// Whether `stages` run `interface`'s subgroup operations with maximal
 /// reconvergence, and its 64-bit integers.
 fn runs_waves(details: &Details, interface: &Interface, stages: vk::ShaderStageFlags) -> bool {
-    // A vertex module runs each vertex as a one-lane wave: no subgroup
-    // operation, no reconvergence requirement.
-    if interface.wave_lowering == Some(nw_shader::wave::WaveLowering::LaneWave) {
-        return !interface.int64 || has_feature(details, "shaderInt64");
+    use nw_shader::wave::{self, WaveLowering};
+    let int64 = !interface.int64 || has_feature(details, "shaderInt64");
+    match interface.wave_lowering {
+        // A vertex module runs each vertex as a one-lane wave: no subgroup
+        // operation, no reconvergence requirement.
+        Some(WaveLowering::LaneWave) => return int64,
+        // A pixel module runs each quad as a wave: selection checks the
+        // fragment stage's quad operations, quad control, reconvergence,
+        // demotion and stores.
+        Some(WaveLowering::QuadWave) => {
+            let selected = wave::select(
+                nw_shader::ssa::Stage::Pixel,
+                interface.wave_size,
+                0,
+                &details.waves(),
+            );
+            return stages == vk::ShaderStageFlags::FRAGMENT
+                && selected == Ok(WaveLowering::QuadWave)
+                && WaveLowering::QuadWave.implemented()
+                && int64;
+        }
+        _ => {}
     }
     let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
     if interface.shuffle {
@@ -510,11 +528,11 @@ pub const TARGET_EXTENT: u32 = EXTENT;
 /// interpolates) fragment barycentrics, or the color attachments and interface
 /// components the modules use fails with
 /// [`Error::UnsupportedDevice`], and one whose fragment stage lacks the
-/// subgroup operations or reconvergence the pixel module uses with
-/// [`Error::UnsupportedWave`]: explicit skips, never a pass. The vertex module
-/// runs each vertex as a one-lane wave and needs no subgroup support. A host
-/// fragment subgroup larger than the pixel module's wave sets
-/// [`nw_shader::spirv::status::WAVE_LAYOUT`] in its status.
+/// quad operations, quad control or reconvergence the pixel module's
+/// Quad-wave lowering needs with [`Error::UnsupportedWave`]: explicit skips,
+/// never a pass. The vertex module runs each vertex as a one-lane wave and
+/// needs no subgroup support; the pixel module runs each 2x2 quad as a
+/// guest wave, whatever the host subgroup size.
 ///
 /// O(t) time and memory for t target pixels, plus one draw.
 pub fn run_graphics(
@@ -569,18 +587,23 @@ pub fn run_graphics(
         graphics_stores: true,
         demote_to_helper: true,
         fragment_barycentric: p.barycentric,
+        quad_control: true,
         ..Features::default()
     };
-    let mut extensions = vec![ash::khr::shader_maximal_reconvergence::NAME];
+    let mut extensions = vec![
+        ash::khr::shader_maximal_reconvergence::NAME,
+        ash::khr::shader_quad_control::NAME,
+    ];
     if p.barycentric {
         extensions.push(ash::khr::fragment_shader_barycentric::NAME);
     }
     // SAFETY: `open` gives a `physical` from `context` with a supported
     // profile, which means Vulkan 1.3 with the features `Gpu::new` always
     // enables, and a graphics and compute family of it. The checks above
-    // found the requested features supported, the reconvergence and
-    // barycentric ones only when the device has their extensions, which need
-    // no instance extension.
+    // found the requested features supported (quad control through the
+    // pixel module's Quad-wave selection), the reconvergence, quad control
+    // and barycentric ones only when the device has their extensions, which
+    // need no instance extension.
     let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
     // SAFETY: `draw` needs a device that supports both modules with the
     // features they use enabled, which the checks above established, control
