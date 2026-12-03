@@ -10,6 +10,7 @@ pub(crate) mod files;
 mod keys;
 pub mod manifest;
 mod marshal;
+pub mod network;
 mod preflight;
 mod process_exit;
 mod reads;

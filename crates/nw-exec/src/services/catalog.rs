@@ -103,13 +103,29 @@ fn family(service: Service) -> u8 {
         PosixClockGettime => 4,
         StaticTlsGetAddr => 5,
         CxaExitRegister | CxaExitFinalize => 6,
+        // Offline network (#138): queries are single-service families; a
+        // family shares one table and must be bound whole in one scope.
+        NetStateGet => 7,
+        NetInfoGet => 8,
+        NetCallbackRegister | NetCallbackUnregister | NetCallbackCheck => 9,
+        NpStateGet => 10,
+        NpOnlineIdGet => 11,
+        NpAccountIdGet => 12,
+        NpRequestCreate | NpRequestDelete | NpRequestPoll | NpRequestAbort
+        | NpReachabilityCheck | NpAccountAgeGet => 13,
+        NpAuthRequestCreate | NpAuthCodeGet | NpAuthIdTokenGet | NpAuthRequestPoll
+        | NpAuthRequestAbort | NpAuthRequestDelete => 14,
     }
 }
-fn complete(f: u8) -> u32 {
-    Service::ALL
-        .iter()
-        .filter(|s| family(**s) == f)
-        .fold(0, |bits, s| bits | (1 << *s as u32))
+// One completeness bit per service.
+const _: () = assert!(Service::ALL.len() + Service::NETWORK.len() <= u128::BITS as usize);
+fn bit(service: Service) -> u128 {
+    1 << service as u32
+}
+fn complete(f: u8) -> u128 {
+    Service::each()
+        .filter(|s| family(*s) == f)
+        .fold(0, |bits, s| bits | bit(s))
 }
 fn key(identity: Identity<'_>) -> ProviderKey<'_> {
     ProviderKey {
@@ -204,7 +220,7 @@ impl Catalog {
             let mut end = start;
             let mut bits = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= 1 << handlers[order[end]].expect("checked handler") as u32;
+                bits |= bit(handlers[order[end]].expect("checked handler"));
                 end += 1;
             }
             if bits != complete(g.0) {

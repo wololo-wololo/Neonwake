@@ -111,7 +111,9 @@ guest-needed <soname> <module> <version>
   `MutexClose`, `ThreadCreate`, `ThreadExit`, `ThreadJoin`, `ThreadDetach`,
   `ThreadSelf`, `KeyCreate`, `KeyDelete`, `KeySetValue`, `KeyGetValue`,
   `ErrnoLocation`, `PosixClockGettime`, `StaticTlsGetAddr`, `CxaExitRegister`
-  and `CxaExitFinalize`. Matching is exact and case-sensitive.
+  and `CxaExitFinalize`, plus the 20 offline network services of
+  [offline network services](NETWORK_SERVICES.md#services) (`Service::NETWORK`).
+  Matching is exact and case-sensitive.
 - Versions are `0x` followed by one to four hexadecimal digits (`0x102`).
 - A NID is exactly 11 identity-alphabet bytes (`is_nid`).
 - Names are 1 to 255 printable non-blank bytes. Any other byte, including

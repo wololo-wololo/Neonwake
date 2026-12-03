@@ -10,6 +10,7 @@ use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
+use super::network::Network;
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
@@ -94,6 +95,47 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    // Offline network family (#138, `network.rs`): console result codes.
+    /// `(state out) -> 0`, writing the disconnected state.
+    NetStateGet,
+    /// `(code, info out) -> not connected`; writes nothing.
+    NetInfoGet,
+    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
+    NetCallbackRegister,
+    /// `(id) -> 0`.
+    NetCallbackUnregister,
+    /// `() -> 0`; no state change is ever owed offline.
+    NetCallbackCheck,
+    /// `(user, state out) -> 0`, writing the signed-out state.
+    NpStateGet,
+    /// `(user, online id out) -> signed out`; writes nothing.
+    NpOnlineIdGet,
+    /// `(user, account id out) -> signed out`; writes nothing.
+    NpAccountIdGet,
+    /// `(parameter) -> request id`.
+    NpRequestCreate,
+    /// `(request) -> 0`.
+    NpRequestDelete,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpRequestPoll,
+    /// `(request) -> 0`.
+    NpRequestAbort,
+    /// `(request, user) -> 0`; the poll reports signed out.
+    NpReachabilityCheck,
+    /// `(request, user, age out) -> 0`; the poll reports signed out.
+    NpAccountAgeGet,
+    /// `(parameter) -> request id`.
+    NpAuthRequestCreate,
+    /// `(request, parameter, code out, issuer out) -> 0`; signed out.
+    NpAuthCodeGet,
+    /// `(request, parameter, token out) -> 0`; signed out.
+    NpAuthIdTokenGet,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpAuthRequestPoll,
+    /// `(request) -> 0`.
+    NpAuthRequestAbort,
+    /// `(request) -> 0`.
+    NpAuthRequestDelete,
 }
 
 const I32: Arg = Arg::Int {
@@ -190,6 +232,35 @@ impl Service {
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
     ];
+    /// The offline network family (#138), kept apart from [`Self::ALL`] so
+    /// tables indexed by core services stay unchanged.
+    pub const NETWORK: [Self; 20] = [
+        Self::NetStateGet,
+        Self::NetInfoGet,
+        Self::NetCallbackRegister,
+        Self::NetCallbackUnregister,
+        Self::NetCallbackCheck,
+        Self::NpStateGet,
+        Self::NpOnlineIdGet,
+        Self::NpAccountIdGet,
+        Self::NpRequestCreate,
+        Self::NpRequestDelete,
+        Self::NpRequestPoll,
+        Self::NpRequestAbort,
+        Self::NpReachabilityCheck,
+        Self::NpAccountAgeGet,
+        Self::NpAuthRequestCreate,
+        Self::NpAuthCodeGet,
+        Self::NpAuthIdTokenGet,
+        Self::NpAuthRequestPoll,
+        Self::NpAuthRequestAbort,
+        Self::NpAuthRequestDelete,
+    ];
+
+    /// Every service: [`Self::ALL`], then [`Self::NETWORK`].
+    pub fn each() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(Self::NETWORK)
+    }
 
     /// The stable repository name a provider manifest selects this service by.
     /// It is the variant name, never a console identity. O(1).
@@ -225,11 +296,32 @@ impl Service {
             Self::StaticTlsGetAddr => "StaticTlsGetAddr",
             Self::CxaExitRegister => "CxaExitRegister",
             Self::CxaExitFinalize => "CxaExitFinalize",
+            Self::NetStateGet => "NetStateGet",
+            Self::NetInfoGet => "NetInfoGet",
+            Self::NetCallbackRegister => "NetCallbackRegister",
+            Self::NetCallbackUnregister => "NetCallbackUnregister",
+            Self::NetCallbackCheck => "NetCallbackCheck",
+            Self::NpStateGet => "NpStateGet",
+            Self::NpOnlineIdGet => "NpOnlineIdGet",
+            Self::NpAccountIdGet => "NpAccountIdGet",
+            Self::NpRequestCreate => "NpRequestCreate",
+            Self::NpRequestDelete => "NpRequestDelete",
+            Self::NpRequestPoll => "NpRequestPoll",
+            Self::NpRequestAbort => "NpRequestAbort",
+            Self::NpReachabilityCheck => "NpReachabilityCheck",
+            Self::NpAccountAgeGet => "NpAccountAgeGet",
+            Self::NpAuthRequestCreate => "NpAuthRequestCreate",
+            Self::NpAuthCodeGet => "NpAuthCodeGet",
+            Self::NpAuthIdTokenGet => "NpAuthIdTokenGet",
+            Self::NpAuthRequestPoll => "NpAuthRequestPoll",
+            Self::NpAuthRequestAbort => "NpAuthRequestAbort",
+            Self::NpAuthRequestDelete => "NpAuthRequestDelete",
         }
     }
-    /// The service with exactly this stable name. O(|ALL|) bounded comparisons.
+    /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
+    /// comparisons.
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.name().as_bytes() == name)
+        Self::each().find(|s| s.name().as_bytes() == name)
     }
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -269,6 +361,28 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            // Network: integer arguments only, so decoding never faults and
+            // each provider checks its own nulls in the console's order.
+            Self::NetStateGet | Self::NpRequestCreate | Self::NpAuthRequestCreate => {
+                signature(&[U64], STATUS)
+            }
+            Self::NetInfoGet
+            | Self::NpStateGet
+            | Self::NpOnlineIdGet
+            | Self::NpAccountIdGet
+            | Self::NpRequestPoll
+            | Self::NpAuthRequestPoll => signature(&[I32, U64], STATUS),
+            Self::NetCallbackRegister => signature(&[U64, U64, U64], STATUS),
+            Self::NetCallbackUnregister
+            | Self::NpRequestDelete
+            | Self::NpRequestAbort
+            | Self::NpAuthRequestAbort
+            | Self::NpAuthRequestDelete => signature(&[I32], STATUS),
+            Self::NetCallbackCheck => signature(&[], STATUS),
+            Self::NpReachabilityCheck => signature(&[I32, I32], STATUS),
+            Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
+            Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
+            Self::NpAuthIdTokenGet => signature(&[I32, U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -342,6 +456,8 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// Offline network registrations and requests (#138): fixed tables.
+    network: Network,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -447,6 +563,7 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            network: Network::new(),
         })
     }
 
@@ -596,6 +713,11 @@ impl Dispatcher {
     }
     pub fn clock(&self) -> &GuestClock {
         &self.sync.clock
+    }
+    /// Live offline network state: (connection callbacks, identity requests,
+    /// authorization requests).
+    pub fn network_live(&self) -> (usize, usize, usize) {
+        self.network.live()
     }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
@@ -1064,6 +1186,30 @@ impl Dispatcher {
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
+            Service::NetStateGet
+            | Service::NetInfoGet
+            | Service::NetCallbackRegister
+            | Service::NetCallbackUnregister
+            | Service::NetCallbackCheck
+            | Service::NpStateGet
+            | Service::NpOnlineIdGet
+            | Service::NpAccountIdGet
+            | Service::NpRequestCreate
+            | Service::NpRequestDelete
+            | Service::NpRequestPoll
+            | Service::NpRequestAbort
+            | Service::NpReachabilityCheck
+            | Service::NpAccountAgeGet
+            | Service::NpAuthRequestCreate
+            | Service::NpAuthCodeGet
+            | Service::NpAuthIdTokenGet
+            | Service::NpAuthRequestPoll
+            | Service::NpAuthRequestAbort
+            | Service::NpAuthRequestDelete => {
+                // A console result code, not a negated errno.
+                let code = self.network.call(access, service, &args)?;
+                Ok(Ok(u64::from(code)))
+            }
         }
     }
 
