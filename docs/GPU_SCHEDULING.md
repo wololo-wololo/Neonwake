@@ -262,6 +262,100 @@ commands/shaders, first-access residency, broader alias/image conversions,
 native CPU interception and all title gameplay/performance gates remain #4-#6,
 #17/#19/#21 and the [playability contract](PLAYABILITY.md).
 
+## Resource binding without per-dispatch allocation (#111)
+
+`nw_vulkan::binding` binds translated modules' resources with O(1) host work
+per dispatch and no descriptor pool or set created per dispatch. The #22
+driver above still uses per-dispatch pools; moving it is a follow-up.
+
+**Measurement.** `binding::measure`'s ignored test records 4,096 dispatches
+whose two bindings (a control record and the next of 64 data buffers) change
+every dispatch, with 16 user-data words, and times only the recording. Release
+build, median of 9 runs (fastest in parentheses), nanoseconds per dispatch, on
+Windows x64 with an NVIDIA GeForce RTX 4070 Ti SUPER (driver 621.24, Vulkan
+1.4.357) and an AMD Radeon integrated GPU (1002:164e, Vulkan 1.4.315):
+
+| Model | NVIDIA | AMD integrated |
+| --- | ---: | ---: |
+| Today: a new pool and set per dispatch | 18,464 (17,505) | 1,030 (835) |
+| (a) one bindless array, update-after-bind, partially bound, push base | 271 (219) | 48 (46) |
+| (a) + (c) user data in push constants | 279 (245) | 166 (98) |
+| (b) `VK_EXT_descriptor_buffer` | 232 (206) | 62 (54) |
+| (b) + (c) user data in push constants | 260 (185) | 73 (62) |
+
+Repeated runs move each figure by up to about 30%; (a) and (b) stay 16-80
+times cheaper than per-dispatch pools, (b) is at or below (a) on NVIDIA and
+within noise of it on AMD, and (c) never helps. Each model also runs once
+under validation first: no core message for any of them. The recordings race on
+the data buffers by design; synchronization validation reports those hazards
+(10 messages) only for the pool path, and none for (a) or (b).
+
+**Decision: (b), descriptor buffers, with user data kept in the control
+record** — because the translated modules' set layout (control binding, then
+plan buffers) binds unchanged, so `nw-shader` emission needs no change, while
+(a) needs every buffer access lowered through an indexed array; and (b)
+measured as cheap as or cheaper than (a). (c) is rejected because pushing user
+data was never cheaper: the control record is written anyway for the status
+word, and a push is one more command. `run_compute_batch`'s GPU test enforces
+the unchanged layout by running an emitter-lowered module through the ring.
+
+**Decision: no fallback; the profile gate is required** — because a silent
+fallback to per-dispatch pools would hide an 80-fold cost. `binding::check`
+needs Vulkan 1.3, `bufferDeviceAddress`, `VK_EXT_descriptor_buffer` with
+`descriptorBuffer`, at least one (resource) descriptor-buffer binding, and
+`maxResourceDescriptorBufferRange` and
+`resourceDescriptorBufferAddressSpaceSize` covering the ring. A device that
+fails returns `Error::UnsupportedBinding(rejection)` naming the first missing
+item. Only `check` creates the `Supported` proof that
+`Features::descriptor_buffer` needs, so no device enables the model without
+passing the gate. `the_gate_names_the_first_missing_requirement` enforces each
+rejection. Both devices above pass.
+
+**Decision: fixed-size records retired by timeline value** — because
+completion is in submission order on the single queue, so a FIFO of records
+tagged with the submission's timeline value frees exactly the completed ones,
+in O(1) each, as the scheduler's `poll` retires its prefix. A record holds one
+dispatch's control words, at `minStorageBufferOffsetAlignment`, and its
+descriptor set, at `descriptorBufferOffsetAlignment`. When every record is
+live, the runner waits for the oldest value; it never overwrites a record whose
+submission may still run. `a_record_is_reused_only_after_its_submission_completes`
+and a randomized aliasing test enforce this.
+
+**Runner.** `binding::run_compute_batch` runs one emitter-lowered compute module
+once per dispatch, each with its own user data, table and buffers. Buffers are
+packed into one host buffer at aligned offsets; descriptors address ranges of it
+and of the persistently mapped, host-coherent control and descriptor buffers.
+Each submission binds the descriptor buffer once and sets one offset per
+dispatch, then a shader-write to host-read barrier, and signals the next
+timeline value; its command buffer is a sealed batch retired by that value.
+Bindings of one dispatch may not alias (`Error::GuestInterface`).
+
+Costs: per dispatch O(b + c) host time for b bindings and c control words, all
+bounded by the module's interface: one fixed-size `vkGetDescriptorEXT` per
+binding, one control-word copy, one offsets command and the dispatch. Ring
+reservation and retirement are O(1). Memory is O(r (b + c)) for r records,
+plus the packed buffers. A submission adds one command buffer.
+
+**Evidence.** `batched_dispatches_rebind_through_the_descriptor_ring` runs 256
+dispatches of the `int_ops` fixture with random inputs through 16 records, 4
+per submission: 64 submissions, every record reused 15 times after waiting for
+its retirement, 768 descriptor writes. Each dispatch's output equals the
+interpreter's, with zero status bits and zero validation messages, on both
+devices. Mutations were each caught: retiring records before their value
+completes, reserving into a full ring, reusing records without waiting (GPU
+outputs differ), creating the device without `descriptorBuffer`, dropping the
+`descriptorBuffer` or `bufferDeviceAddress` gate check, and accepting more
+dispatches per submission than records.
+
+**Limits.** Synchronization validation does not see accesses through
+descriptor buffers (measured above; also a deliberate hazard injected into the
+runner went unreported), so hazards there are excluded by construction and the
+tracked barriers, and found by exact output comparison, not by syncval.
+RenderDoc capture of descriptor-buffer work is not covered here. Only compute
+is wired: graphics stages (sets 0 and 1) take one offset per set the same way
+but have no runner yet. Images and samplers are not bound by translated modules
+yet. No threads are involved. Timings are host-dependent and asserted nowhere.
+
 ## Integration with concurrent work
 
 #38-#41 are merged into `main`, and this branch merges them:

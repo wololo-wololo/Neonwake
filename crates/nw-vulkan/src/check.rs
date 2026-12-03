@@ -237,6 +237,29 @@ pub(crate) unsafe fn storage_set_layout(
     bindings: u32,
     stages: vk::ShaderStageFlags,
 ) -> Result<vk::DescriptorSetLayout, Error> {
+    // SAFETY: the same precondition; no flags.
+    unsafe {
+        storage_set_layout_with(
+            gpu,
+            bindings,
+            stages,
+            vk::DescriptorSetLayoutCreateFlags::empty(),
+        )
+    }
+}
+
+/// [`storage_set_layout`] with creation `flags`.
+///
+/// # Safety
+///
+/// As for [`storage_set_layout`]. `DESCRIPTOR_BUFFER_EXT` also needs
+/// `descriptorBuffer` enabled.
+pub(crate) unsafe fn storage_set_layout_with(
+    gpu: &mut Gpu,
+    bindings: u32,
+    stages: vk::ShaderStageFlags,
+    flags: vk::DescriptorSetLayoutCreateFlags,
+) -> Result<vk::DescriptorSetLayout, Error> {
     let kind = vk::DescriptorType::STORAGE_BUFFER;
     let list: Vec<_> = (0..bindings)
         .map(|binding| {
@@ -247,10 +270,12 @@ pub(crate) unsafe fn storage_set_layout(
                 .stage_flags(stages)
         })
         .collect();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
+    let info = vk::DescriptorSetLayoutCreateInfo::default()
+        .flags(flags)
+        .bindings(&list);
     // SAFETY: `vkCreateDescriptorSetLayout` needs a live device and valid
     // bindings: distinct numbers, within `maxPerStageDescriptorStorageBuffers`
-    // by the precondition.
+    // by the precondition, and flags whose features are enabled.
     let set_layout = unsafe { gpu.device().create_descriptor_set_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `set_layout` is.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
@@ -326,9 +351,9 @@ pub(crate) unsafe fn storage_set(
 /// objects are owned by the `Gpu` that created it, so it can be reused.
 #[derive(Clone, Copy)]
 pub(crate) struct ComputePipeline {
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) pipeline: vk::Pipeline,
     bindings: u32,
     push: u32,
 }
@@ -358,8 +383,37 @@ pub(crate) unsafe fn compute_pipeline(
     push: u32,
     subgroup: Option<u32>,
 ) -> Result<ComputePipeline, Error> {
-    // SAFETY: the precondition bounds `bindings`.
-    let set_layout = unsafe { storage_set_layout(gpu, bindings, vk::ShaderStageFlags::COMPUTE) }?;
+    // SAFETY: the same precondition, without descriptor buffers.
+    unsafe { compute_pipeline_with(gpu, code, bindings, push, subgroup, false) }
+}
+
+/// [`compute_pipeline`], whose set layout and pipeline bind through a
+/// descriptor buffer when `descriptor_buffer` is set.
+///
+/// # Safety
+///
+/// As for [`compute_pipeline`]. `descriptor_buffer` also needs
+/// `descriptorBuffer` enabled on `gpu`'s device.
+pub(crate) unsafe fn compute_pipeline_with(
+    gpu: &mut Gpu,
+    code: &[u8],
+    bindings: u32,
+    push: u32,
+    subgroup: Option<u32>,
+    descriptor_buffer: bool,
+) -> Result<ComputePipeline, Error> {
+    let (set_flags, pipeline_flags) = if descriptor_buffer {
+        (
+            vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT,
+            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT,
+        )
+    } else {
+        Default::default()
+    };
+    let stages = vk::ShaderStageFlags::COMPUTE;
+    // SAFETY: the precondition bounds `bindings` and enables the feature the
+    // flags need.
+    let set_layout = unsafe { storage_set_layout_with(gpu, bindings, stages, set_flags) }?;
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push)];
@@ -379,6 +433,7 @@ pub(crate) unsafe fn compute_pipeline(
         stage = stage.push_next(&mut required);
     }
     let infos = [vk::ComputePipelineCreateInfo::default()
+        .flags(pipeline_flags)
         .layout(layout)
         .stage(stage)];
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
@@ -386,7 +441,8 @@ pub(crate) unsafe fn compute_pipeline(
     // limits. The precondition gives the entry point, workgroup and resources,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
-    // `required` outlives the call.
+    // `required` outlives the call. A descriptor-buffer pipeline has its
+    // feature, and its set layout has the matching flag.
     let pipeline = single(unsafe {
         gpu.device()
             .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)

@@ -15,6 +15,7 @@ use nw_shader::{
 };
 use nw_vulkan::{
     Error,
+    binding::{Dispatch, RingStats, run_compute_batch},
     guest::{GuestBuffer, GuestRun, ResolvedTable, run_compute},
 };
 
@@ -1384,4 +1385,113 @@ fn fused_multiply_add_matches_native_oracle() {
         }
     }
     assert!(ran > 0, "no device ran the fma oracle");
+}
+
+/// `DISPATCHES` dispatches of one lowered program, each with its own input,
+/// output and control record, and the interpreter's output for each.
+fn batch(wave: u32, dispatches: usize) -> (Lowered, Vec<Dispatch>, Vec<Vec<u32>>) {
+    let program = int_programs::int_ops(wave);
+    let lowered = lower_program(&program, wave, [program.lanes as u32, 1, 1]);
+    let test = program.io_test(wave);
+    let mut seed = 0x2545_F491u32;
+    let mut expected = Vec::with_capacity(dispatches);
+    let list = (0..dispatches)
+        .map(|_| {
+            let input: Vec<u32> = (0..program.input.len())
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                })
+                .collect();
+            expected.push(test.run_workgroup(&input).unwrap());
+            Dispatch {
+                user_data: lowered.user_data.clone(),
+                table: lowered.table.clone(),
+                buffers: buffers(&lowered, &input, program.lanes),
+            }
+        })
+        .collect();
+    (lowered, list, expected)
+}
+
+#[test]
+fn batch_inputs_are_checked_before_any_device_work() {
+    // Each rejection happens before a Vulkan loader or device is touched, so
+    // this runs without one.
+    let (lowered, list, _) = batch(32, 2);
+    let reject = |dispatches: &[Dispatch], groups, records, per_submit| {
+        run_compute_batch(0, &lowered.module, dispatches, groups, records, per_submit).unwrap_err()
+    };
+    assert_eq!(reject(&[], 1, 4, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 0, 4, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, 0, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, 4, 0), Error::GuestInterface);
+    // A submission's records must all fit the ring at once.
+    assert_eq!(reject(&list, 1, 4, 5), Error::GuestInterface);
+    // Bindings of one dispatch may not alias: each is a separate range.
+    let mut aliased = list.clone();
+    let input = aliased[0].buffers[0].clone();
+    aliased[0].buffers[1] = input;
+    assert_eq!(reject(&aliased, 1, 4, 1), Error::GuestInterface);
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn batched_dispatches_rebind_through_the_descriptor_ring() {
+    // 16 records for 256 dispatches, 4 per submission: every record is
+    // reused 15 times, each only after the submission that used it retired.
+    const DISPATCHES: usize = 256;
+    const RECORDS: usize = 16;
+    const PER_SUBMIT: usize = 4;
+    let mut ran = 0;
+    for device in 0..devices() {
+        let (lowered, list, expected) = batch(32, DISPATCHES);
+        let out = lowered
+            .bases
+            .iter()
+            .position(|&b| b == OUTPUT_BASE)
+            .unwrap();
+        let run = match run_compute_batch(device, &lowered.module, &list, 1, RECORDS, PER_SUBMIT) {
+            Ok(run) => run,
+            Err(Error::UnsupportedWave) => {
+                eprintln!("device {device}: skipped, cannot run wave32");
+                continue;
+            }
+            Err(Error::UnsupportedBinding(rejection)) => {
+                eprintln!("device {device}: skipped, {rejection}");
+                continue;
+            }
+            Err(error) => panic!("device {device}: {error:?}"),
+        };
+        assert!(run.messages.is_empty(), "{:?}", run.messages);
+        for (k, expected) in expected.iter().enumerate() {
+            assert_eq!(run.status[k], 0, "device {device}: dispatch {k}");
+            assert_eq!(
+                &run.buffers[k][out], expected,
+                "device {device}: dispatch {k}"
+            );
+        }
+        let bindings = 1 + lowered.bases.len() as u64;
+        assert_eq!(
+            RingStats {
+                waits: 0,
+                ..run.stats
+            },
+            RingStats {
+                records: RECORDS,
+                submissions: (DISPATCHES / PER_SUBMIT) as u64,
+                waits: 0,
+                reused: (DISPATCHES - RECORDS) as u64,
+                descriptor_writes: DISPATCHES as u64 * bindings,
+            }
+        );
+        // The ring only frees records by waiting, so a full ring waited.
+        assert!(run.stats.waits > 0);
+        assert!(run.passed());
+        eprintln!("device {device} {:?}: {:?}", run.profile.api, run.stats);
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran the batch");
 }

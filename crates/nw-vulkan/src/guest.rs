@@ -83,7 +83,7 @@ impl ResolvedTable {
 }
 
 /// Largest storage buffer every device can bind (`maxStorageBufferRange`).
-const MAX_BUFFER_BYTES: usize = 1 << 27;
+pub(crate) const MAX_BUFFER_BYTES: usize = 1 << 27;
 
 /// Runs `module` as `groups` workgroups on the device at `index` in
 /// [`crate::discover`] order. `user_data` must hold the module's user-data
@@ -124,13 +124,7 @@ pub fn run_compute(
         messages,
     } = open(index)?;
     check_support(&profile, &limits, interface)?;
-    let features = Features {
-        subgroup_size_control: true,
-        shader_int64: interface.int64,
-        maximal_reconvergence: true,
-        zero_initialize_workgroup_memory: interface.lds_bytes > 0,
-        ..Features::default()
-    };
+    let features = compute_features(interface);
     let extensions = [ash::khr::shader_maximal_reconvergence::NAME];
     // SAFETY: `open` gives a `physical` from `context` with a supported
     // profile, which means Vulkan 1.3 with the features `Gpu::new` always
@@ -157,21 +151,33 @@ pub fn run_compute(
     })
 }
 
+/// The device features a compute module with `interface` needs, once
+/// [`check_support`] found them supported.
+pub(crate) fn compute_features(interface: &Interface) -> Features {
+    Features {
+        subgroup_size_control: true,
+        shader_int64: interface.int64,
+        maximal_reconvergence: true,
+        zero_initialize_workgroup_memory: interface.lds_bytes > 0,
+        ..Features::default()
+    }
+}
+
 /// A device [`open`] found: the one profiled at its index, with Vulkan 1.3
 /// and a graphics and compute queue family.
-struct Opened {
-    context: Context,
-    physical: vk::PhysicalDevice,
-    profile: Profile,
-    family: u32,
-    limits: vk::PhysicalDeviceLimits,
-    messages: Messages,
+pub(crate) struct Opened {
+    pub(crate) context: Context,
+    pub(crate) physical: vk::PhysicalDevice,
+    pub(crate) profile: Profile,
+    pub(crate) family: u32,
+    pub(crate) limits: vk::PhysicalDeviceLimits,
+    pub(crate) messages: Messages,
 }
 
 /// Opens the device at `index` in [`crate::discover`] order, under
 /// validation. Fails with [`Error::UnsupportedDevice`] unless its profile is
 /// supported and it has a graphics and compute queue family.
-fn open(index: usize) -> Result<Opened, Error> {
+pub(crate) fn open(index: usize) -> Result<Opened, Error> {
     let expected = profiles(true)?;
     let context = Context::new(true, false)?;
     let devices = context.devices()?;
@@ -201,7 +207,7 @@ fn open(index: usize) -> Result<Opened, Error> {
 
 /// The control binding's words: status, user data, each bound base, then the
 /// flattened table.
-fn control_words(
+pub(crate) fn control_words(
     interface: &Interface,
     user_data: &[u32],
     table: &[u32],
@@ -233,7 +239,7 @@ fn control_words(
 /// For each binding, the index of the first binding naming the same guest
 /// range, which it shares a host buffer with. O(b log b + w) time and O(b)
 /// memory for b bindings and w words. Callers reject empty bindings first.
-fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
+pub(crate) fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
     // A binding holds at most 2^27 bytes, so its end fits in a u128.
     let range = |b: &GuestBuffer| {
         let start = u128::from(b.base);
@@ -274,7 +280,7 @@ fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
 /// module's wave size for compute, reconverge maximally, and has every
 /// subgroup operation and feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
 /// the workgroup and bindings.
-fn check_support(
+pub(crate) fn check_support(
     profile: &Profile,
     limits: &vk::PhysicalDeviceLimits,
     interface: &Interface,

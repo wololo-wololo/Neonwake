@@ -182,6 +182,13 @@ SDK, and is also ignored by default:
 cargo test -p nw-shader --locked --test spirv -- --include-ignored
 ```
 
+The binding-model measurement (#111, see [GPU scheduling](GPU_SCHEDULING.md)) is
+an ignored test that prints its timings; run it in release:
+
+```powershell
+cargo test -p nw-vulkan --release --locked --lib binding::measure -- --include-ignored --nocapture
+```
+
 Compiled shaders are committed next to their GLSL source, so building does not need
 shader tools. After editing a shader, rebuild and validate it, then commit both files.
 The current ones were built with `glslc` from Vulkan SDK 1.4.363.0 (shaderc v2026.4).

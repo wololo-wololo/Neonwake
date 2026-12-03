@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// The binding-model measurement's bindless layout: one array of every
+// buffer, indexed from a push constant (control, then data).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Words { uint words[]; } buffers[];
+layout(push_constant) uniform Push { uint base; } push;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < buffers[push.base + 1].words.length()) {
+        buffers[push.base + 1].words[i] += buffers[push.base].words[1];
+    }
+}
