@@ -41,7 +41,9 @@ other crates' notices still need to be added before any binary release.
 - **`windows-sys` features:** `Win32_Foundation`, `Win32_Security` (a type needed by the
   mapping API), `Win32_System_Memory`, `Win32_System_SystemInformation`, and for
   executable memory and the fatal fault handler `Win32_System_Diagnostics_Debug`,
-  `Win32_System_Threading` and `Win32_System_Kernel`.
+  `Win32_System_Threading` and `Win32_System_Kernel`; `Win32_UI_Input_XboxController`
+  for the host gamepad source (`xinput`, #136). It adds no crate: the binding links
+  `xinput1_4.dll`, a Windows system library present since Windows 8.
 - **`windows-sys` features in `nw-vulkan`:** `Win32_Foundation`, `Win32_Graphics_Gdi` (a
   type needed by the window class), `Win32_System_LibraryLoader` and
   `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.

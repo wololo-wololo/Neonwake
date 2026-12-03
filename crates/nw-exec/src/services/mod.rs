@@ -7,6 +7,7 @@ mod clock;
 mod dispatch;
 mod errno;
 pub(crate) mod files;
+pub mod input;
 mod keys;
 mod marshal;
 mod preflight;
