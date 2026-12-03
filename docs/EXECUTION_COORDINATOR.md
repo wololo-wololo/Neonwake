@@ -515,7 +515,8 @@ unchanged: its imports are still served on the guest thread.
   memory before #64's native placement, but its target is the thread's own
   canonical stack: `stack` is the entry RSP, so `[rsp + 16]` is the entry's
   sentinel there, and their TLS loads read `tp + displacement` through the
-  participant.
+  participant, once per displacement and CPU epoch (then from a per-run
+  cache cleared after every import and slow poll).
 - **Decision: the stack is checked and claimed before entry**, because an
   unusable or shared copy target would otherwise fail only at the first
   import, after guest code ran, or mix two runs' frames. `stack` must be

@@ -465,7 +465,7 @@ like `Runtime`). The module (`src/thread.rs`) is `#![forbid(unsafe_code)]`.
 ```rust
 let thread = GuestThread::start(&coordinator, &pool, &request, tag)?; // pool: Arc<Mutex<ThreadPool>>
 let (id, tp, stack, entry) = (thread.id(), thread.tp(), thread.stack(), thread.entry());
-let exit: Exit = thread.run(&runtime); // on the thread's own host thread
+let exit: Exit = thread.run(&runtime); // runs on the calling host thread
 // exit.tag, exit.result: Result<u64, Error>, exit.value(): Option<u64>
 ```
 
@@ -474,23 +474,24 @@ let exit: Exit = thread.run(&runtime); // on the thread's own host thread
   explicit zero tail, self word, DTV) and then the entry frame
   (`prepare_entry`: the sentinel for a call entry) in two checked writes
   through `Participant::write`. Nothing runs yet. Every error (admission
-  `Busy`/`Limit`/`Cancelled`/`Closed`, `Tls(Exhausted)`, `Tls(Entry)`, a write
-  error) exits the participant and leaves the slot free.
-- **`run`** calls `Runtime::run_entry(&entry, participant)`: the entry's PC and
-  argument registers; every FS-relative load reads `tp + displacement` through
-  `Participant::read` (a checked access in the participant's epoch; no fixture
-  page is mapped and no host FS/GS is touched); every import is a coordinator
-  request whose frame copy is written at `[entry.rsp - 16, entry.rsp)` on the
-  slot's canonical stack, right under the entry's return target; the stack
-  claim is the slot's `entry.rsp`. On a clean native return the run reads
-  `[entry.rsp]` back through the participant and accepts it only if
-  `Entry::is_return(target, entry.rsp + 8)` is true, then returns RAX. The
-  participant exits, and only then is the slot returned to the pool, before
-  `run` returns.
+  `Busy`/`Limit`/`Cancelled`/`Closed`, `Tls(Exhausted)`, a request rejected
+  after the slot was taken such as `Tls(Stack)`, a write error `Memory(..)`)
+  returns the slot and exits the participant.
+- **`run`** hands the thread itself to `Runtime::run_entry` as its
+  participant view and runs on the calling host thread: the entry's PC and
+  argument registers; FS-relative loads read `tp + displacement` (decision 3);
+  every import is a coordinator request whose frame copy is written at
+  `[entry.rsp - 16, entry.rsp)` on the slot's canonical stack, right under the
+  entry's return target; the stack claim is the slot's `entry.rsp`. On a clean
+  native return the run reads `[entry.rsp]` back through the participant and
+  accepts it only if `Entry::is_return(target, entry.rsp + 8)` is true, then
+  returns RAX. The runtime ends the run by exiting its participant, which for
+  a guest thread is its `Drop`: the participant leaves the roster, then the
+  slot is returned, before `run` returns.
 - **Every path releases.** `run` on success, error or cancellation; a thread
   dropped without `run`, or unwound through by a panic, exits its participant
   (so the session never sees `ParticipantLost`) and frees its slot in `Drop`.
-  A runtime panic inside guest code is already caught by the runtime (sticky
+  A panic inside guest services is already caught by the runtime (sticky
   `ImportPanic`).
 - **Exit hook for #67.** `Exit { tag, result }` is returned after the slot is
   free. `tag` is the creator's (the #67 thread handle); `Exit::value()` is
@@ -506,57 +507,105 @@ let exit: Exit = thread.run(&runtime); // on the thread's own host thread
 
 `Entry` (`tls::Entry`, from `EntryContext::entry()`) is the context's plain
 register values (PC, RSP, arguments, tp, return target) for a runner that owns
-the thread itself; `EntryContext::is_return` now delegates to `Entry::is_return`.
+the thread itself; `EntryContext::is_return` delegates to `Entry::is_return`.
 `ThreadPool::start_by` and `prepare_entry_by` (crate-internal) are `start` and
 `prepare_entry` with the single write done by a caller-supplied writer; the
 `Memory` versions call them, so every existing pool and entry test covers the
-shared code. `nw_exec::Error::Tls(tls::Error)` carries pool and entry errors.
+shared code. `nw_exec::Error::Tls(tls::Error)` carries pool and entry errors
+other than memory ones (decision 10).
 
 **Costs.** `start`: O(P) admission scan (P <= 64), O(1) slot pick (busy mask),
 O(S + K) block image copy plus one O(log M + S + K) checked write, O(n + b)
 frame encoding plus one checked write; the pool lock is held for the two
 writes. `run`: the per-import and poll costs of `run_participant` are
 unchanged (O(1) on the participant side plus the coordinator's phase
-transfer); a TLS load is O(1) plus one 8-byte port read instead of a
-`Memory` read; the return check is one 8-byte read. Exit: O(1) participant
-exit, O(1) `ThreadPool::exit`, and the stack claim's O(log R) removal from a
-set of at most R = 64 live runs (bounded, so O(1)). No guest memory is
-allocated or mapped per thread: the slot already exists.
+transfer), plus clearing the 57-entry TLS cache after each import and slow
+poll. A TLS load is O(1): the first load of a displacement in each CPU epoch
+takes the coordinator lock for one 8-byte checked port read (O(log M + log B)),
+every later one in that epoch reads the run's cache with no lock. The return
+check is one 8-byte read. Exit: O(1) participant exit, O(1) slot release, and
+the stack claim's O(log R) removal from a set of at most R = 64 live runs
+(bounded, so O(1)). No guest memory is allocated or mapped per thread, and no
+host thread is spawned per run.
+
+**Performance** (`nw-exec-probe threads-bench`, release, Windows 11, AMD
+Ryzen 7 9800X3D (8 cores, 16 hardware threads), best of five, other agents'
+builds running; test `guest_thread_benchmark`, ignored by default). A TLS load
+loop is `L: mov rax, fs:[-8]; dec rdi; jnz L`, 200,000 loads per thread, all
+threads concurrent; "per thread" is wall time / loads per thread, "aggregate"
+is wall time / all loads:
+
+| Measurement | Before (every load through the coordinator lock; a worker spawned per run) | After (per-epoch cache; run on the calling thread) |
+| --- | --- | --- |
+| TLS load, 1 thread | 118 ns | 77 to 79 ns |
+| TLS load, 16 threads, per thread / aggregate | 2,556 ns / 160 ns | 232 to 236 ns / 14.5 to 14.8 ns |
+| TLS load, 64 threads, per thread / aggregate | 10,477 ns / 164 ns | 790 to 794 ns / 12.4 ns |
+| Start, run (one TLS load) and exit of one thread | 63,449 ns | 595 to 636 ns |
+
+Before, 64 threads cost 89x the single-thread per-load time and the
+aggregate stayed at the single-lock rate (about 160 ns per load whatever the
+thread count): every load serialized on the coordinator mutex. After, the
+aggregate scales with the hardware threads (12.4 ns at 64 threads against
+78 ns alone, 6.3x on 8 cores); per-thread time at 16 and 64 threads is the
+16 hardware threads being shared, not a lock. The remaining ~77 ns per load is
+the translated helper call (saving every volatile register and the full
+FXSAVE state), unchanged by this slice.
 
 **Decisions:**
 
-1. **Decision: the native frame stays on the worker's host stack; the slot's
-   canonical guest stack holds the entry's return target and the import frame
-   copy** — because the #17 native runtime executes translated code with the
-   host RSP, and running it on a guest-memory stack needs that stack's guest
-   address to be its host address (ExactNative placement, #64), which the
-   CheckedTranslated model port does not provide. This is the smallest correct
-   step: the one-way copy now targets the thread's own canonical stack
-   (`entry.rsp - 16`, so `Request::rsp + 16` is the sentinel), not a
-   caller-chosen window, and the return target is read from it. The copy is
-   removed when #64 places stacks natively. Implemented: `Runtime::run_entry`;
-   probe `threads` checks `request.rsp == entry.rsp - 16`, the range, and the
-   sentinel at `rsp + 16` for every import.
+1. **Decision: the native frame stays on the calling thread's host stack; the
+   slot's canonical guest stack holds the entry's return target and the
+   import frame copy** — because the #17 native runtime executes translated
+   code with the host RSP, and running it on a guest-memory stack needs that
+   stack's guest address to be its host address (ExactNative placement, #64),
+   which the CheckedTranslated model port does not provide. This is the
+   smallest correct step: the one-way copy now targets the thread's own
+   canonical stack (`entry.rsp - 16`, so `Request::rsp + 16` is the
+   sentinel), not a caller-chosen window, and the return target is read from
+   it. The copy is removed when #64 places stacks natively. Implemented:
+   `Runtime::run_entry`; probe `threads` checks `request.rsp == entry.rsp -
+   16`, the range, and the sentinel at `rsp + 16` for every import.
 2. **Decision: block and frame are written through the participant** —
    because a running session's epoch holds the port's leases on every
    backing, so a plain `Memory` write would be `Busy`, and a write outside the
    epoch would bypass sealing. Implemented: `GuestThread::start` with
    `start_by`/`prepare_entry_by`.
-3. **Decision: FS loads of a guest thread read `tp + displacement` through
-   `Participant::read`** — because the thread pointer is a guest value and
-   guest access goes through the epoch; the fixture's per-run TLS page is not
-   used. The translator's admitted range (`-64..=-8`) is unchanged.
-   Implemented: `runtime::thread_tls`, through the new
-   `Safepoint::read`.
+3. **Decision: a guest thread's FS load reads `tp + displacement` through
+   `Participant::read` once per displacement and CPU epoch, then from a
+   per-run cache cleared after every import and every slow poll** — because
+   the thread pointer is a guest value and guest access goes through the
+   epoch, and because measured, reading every load under the coordinator-wide
+   mutex serialized all threads (table above: 64 threads at 89x the
+   single-thread cost, against the review's 2x / 200 ns threshold). The cache
+   is coherent: only a sealed epoch's services write guest TLS (no admitted
+   instruction stores through FS, and other participants' native code writes
+   only their own host stacks), a sealed epoch needs every running
+   participant parked, and a participant parks only inside an import call or
+   a slow poll, after both of which the cache is cleared. A fast poll means no
+   stop was requested, so no epoch can have ended. A miss's errors are the
+   port's, unchanged. The translator's admitted range (`-64..=-8`) is
+   unchanged, so the cache has one entry per displacement (57). Implemented:
+   `runtime::thread_tls` and `State::tls_cache`, cleared in `import` and
+   `poll`; probe cases `tls-cache`: the echo thread's second import of each
+   pair receives the word the first import's service wrote (read right after
+   that import, with the driver waiting for the request so the poll in
+   between takes its fast path), a thread held at a back-edge poll sees a
+   word another thread's service wrote, and two displacements in one epoch
+   are two entries.
 4. **Decision: a clean return is accepted only if `Entry::is_return` accepts
-   `[entry.rsp]` with `entry.rsp + 8`; any other target is `Stack`** — because
-   the translation returns natively only at stack depth 0, so the native stack
-   is balanced, and the guest-visible return slot is the canonical one (a
-   service may write it). Implemented: `runtime::returned`.
+   `[entry.rsp]`; any other target is `Stack`; the balance is the
+   translator's invariant, not observed** — because the guest RSP is a host
+   value in this profile and `audit` admits `RET` only at stack depth 0, so
+   `rsp_after` is `entry.rsp + 8` by construction and `UnbalancedReturn`
+   cannot arise on this path. The call keeps the argument so #63's
+   derived-code dispatch, which will observe RSP, uses the same check; the
+   guest-visible return slot is the canonical one, which a service may
+   write. Implemented and documented in `runtime::returned`; probe case
+   `return-slot`.
 5. **Decision: the native runtime runs only call entries; a process entry is
    `UnsupportedProfile`** — because a process entry has no return target and
    must not return, while the native frame ends with a return. Implemented
-   at the start of `run_entry` (the participant exits first).
+   at the start of `run_thread` (the participant exits first).
 6. **Decision (failure policy): a checked guest fault ends only its thread**
    — because the coordinator's failure table treats a checked access error as
    an operation error, not a session failure. The thread's `Exit` is
@@ -580,6 +629,25 @@ allocated or mapped per thread: the slot already exists.
    the creator must hand the thread to its host thread before the driver
    quiesces (otherwise quiescence times out). Spawning from inside a service
    (`Reply::Spawn`) is #67's.
+9. **Decision: a guest thread runs on the calling host thread; fixture runs
+   keep their 1 MiB `guest-fixture` worker** — because the guest thread
+   already has its own host thread (the caller made one to run it), so a
+   second, scoped worker only added a spawn and join per run (63 us of the
+   64 us start-to-exit cost above). The run state is thread-local and set
+   only while the guest frame runs; if the calling thread is already running
+   guest code (`STATE` set), the run falls back to the worker. A guard clears
+   the state if the run unwinds, so a later run on the same thread is not
+   `Reentry`. The calling thread's stack holds the native frame (at most the
+   red zone, one stack slot and the import or poll helper's frame), so any
+   ordinary Rust thread stack suffices. Implemented: `Runtime::execute`;
+   the 1,000-reuse and concurrency cases run every thread this way.
+10. **Decision: a guest-memory failure is `Error::Memory` whichever layer
+    reports it** — because a participant write already fails with
+    `Memory(..)`, while the pool's own range arithmetic surfaced as
+    `Tls(Memory(..))`, so callers had to match two variants for one cause.
+    `From<tls::Error>` maps `tls::Error::Memory(e)` to `Error::Memory(e)` and
+    everything else to `Tls(..)`. Implemented in `lib.rs`; test
+    `tls_memory_errors_are_memory_errors`.
 
 **Evidence** (Windows x64, `nw-exec-probe threads 100` under the process
 supervisor, test `guest_threads_are_participants_with_their_own_slots_repeat_100_times`;
@@ -592,36 +660,51 @@ each round runs every case, on the Model backend):
 | Stacks of concurrent threads | Pairwise disjoint |
 | Cancel all: 64 threads served for 3 epochs, then `cancel` | All 64 `Err(Cancelled)`; no session failure; a later `start` is `Cancelled`; pool empty |
 | 8 threads, one loading `fs:[-64]` (below its block, in the guard gap) | That one `Err(Memory(..))`; the other seven return their values; no session failure |
+| TLS cache: 6 echoed imports; a thread spinning on its TLS word set by another thread's service; `fs:[-16]` + `fs:[-8]` in one epoch | Each import sees the previous service's word; the spinner returns 7; the sum is the template |
 | One slot reused 1,000 times (round 1; 20 in later rounds) | Same `tp` every time; zero tail rewritten; every exit frees the slot; memory statistics back to baseline after close |
-| A started thread dropped; a second start on a full pool; a process entry | Slot freed, no `ParticipantLost` (the next quiesce succeeds); `Tls(Exhausted)`; `UnsupportedProfile` |
+| A service overwrites the entry's return slot | `Err(Stack)` |
+| A started thread dropped; a second start on a full pool; a request rejected after the slot pick (argument block larger than the stack); a process entry | Slot freed, no `ParticipantLost` (the next quiesce succeeds); `Tls(Exhausted)`; `Tls(Stack)`, slot free, the next start takes the same slot; `UnsupportedProfile` |
 
 Every space closes with no session failure, an empty pool and memory
 statistics equal to the baseline. The whole probe process (100 rounds each)
 passed 100 consecutive runs in release and 100 in debug on Windows, each run
-under a 120 s timeout, every exit code 0. Worst run: 6.3 s debug; 37.5 s
-release, measured while a full workspace build and test ran alongside (about
-3 s unloaded).
+under a 120 s timeout, every exit code 0, for the first version and again
+after the review fixes. Worst run after the fixes: 3.2 s release, 5.3 s debug
+(first version: 37.5 s release while a workspace build ran alongside, 6.3 s
+debug).
 
-Fourteen deliberate breaks were each caught and then restored exactly: TLS
-block not written at start, entry frame not written, TLS load off by 8, TLS
-load with its sign flipped, frame copy 16 bytes below the entry, return target
-not checked, process entry admitted, `run` not freeing the slot, release not
-exiting the participant (`ParticipantLost`), `Exit::value()` on a failure,
-the slot freed before the run (caught by the running-slot check added for
-it, after it first survived), a failed pool write ignored (pool unit tests),
-the balanced-return offset changed to +16, and TLS loads read from `Memory`
-instead of the participant (`Busy` under the epoch).
+Mutations, each caught and then restored exactly. First version (fourteen):
+TLS block not written at start, entry frame not written, TLS load off by 8,
+TLS load with its sign flipped, frame copy 16 bytes below the entry, return
+target not checked, process entry admitted, `run` not freeing the slot,
+release not exiting the participant (`ParticipantLost`), `Exit::value()` on a
+failure, the slot freed before the run (caught by the running-slot check
+added for it, after it first survived), a failed pool write ignored (pool
+unit tests), the balanced-return offset changed to +16, and TLS loads read
+from `Memory` instead of the participant (`Busy` under the epoch). Review
+revision (ten): a request rejected after the slot pick keeping the slot, the
+cache not cleared after an import (survived until the echo case read right
+after the import with the driver waiting for the request), the cache not
+cleared after a slow poll, one cache entry for every displacement (survived
+until the two-displacement case), `Tls(Memory)` kept by the conversion, the
+drop not freeing the slot, the drop not exiting the participant, a start
+failure before the frame keeping its participant (`QuiescenceTimeout`), the
+TLS load sign flipped and the return target not checked (both still caught
+after the restructuring).
 
 **Limits:**
 
 - The native frame is still on the host stack (decision 1): guest code cannot
-  address its own stack through the canonical copy, and stack arguments past
-  the seventh are not visible.
+  address its own stack through the canonical copy, stack arguments past the
+  seventh are not visible, and any stack local whose address the guest
+  passes to an import is a host address until #64's native placement.
 - TLS loads are 8-byte, `fs:[-64..=-8]` only (the #17 translator); `fs:0` and
-  stores are not admitted yet.
+  stores are not admitted yet. A TLS store, once admitted, must update or
+  clear the cache.
 - No callbacks into guest code, no `Reply::Spawn`; thread creation from a
   guest import is #67's dispatcher.
 - Threads beyond the pool need #64's refreeze (see the pool decision).
+- The benchmark covers one machine under load from other builds.
 - Linux builds without the `thread` module (no native runtime).
 
 ## Decisions made, and why
@@ -662,9 +745,12 @@ instead of the participant (`Busy` under the epoch).
 6. **Guest threads (slice 6, guest-thread section).** The native frame stays
    on the host stack and the slot's canonical stack holds the return target
    and import frame copy; block and frame written through the participant;
-   FS loads through `Participant::read`; returns checked with
-   `Entry::is_return` on `[entry.rsp]`; call entries only; a checked guest
-   fault ends only its thread; the exit hook is the returned `Exit`.
+   FS loads through `Participant::read` once per displacement and epoch,
+   then from a cache cleared whenever the thread may have parked; returns
+   checked with `Entry::is_return` on `[entry.rsp]` (balance by the
+   translator's invariant); call entries only; a checked guest fault ends
+   only its thread; the exit hook is the returned `Exit`; runs on the calling
+   host thread; guest-memory failures are always `Error::Memory`.
 
 Also decided in this slice: treat `p_align` 0 as
 1; `tcb_align` at least 16; one backing per thread block and one per stack; 16 KiB
