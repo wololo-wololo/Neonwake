@@ -10,6 +10,7 @@ use crate::{
     coordinator::{ImportId, MemoryPort, Participant},
 };
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
+pub(crate) use run::call_frame;
 pub use run::{Outcome, StopReason};
 use std::collections::BTreeMap;
 
