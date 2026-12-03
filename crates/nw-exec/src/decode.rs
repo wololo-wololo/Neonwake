@@ -213,7 +213,7 @@ fn resolve(target: u64, next: u64) -> Result<GuestVa, Flow> {
         .ok_or(Flow::OutOfRange)
 }
 
-fn unsupported(instruction: &Instruction) -> bool {
+pub(crate) fn unsupported(instruction: &Instruction) -> bool {
     // 66-prefixed near branches are 16-bit on AMD and 64-bit on Intel. The
     // other kinds cannot decode in 64-bit mode and are listed defensively.
     matches!(

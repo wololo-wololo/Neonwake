@@ -1,0 +1,291 @@
+use nw_exec::{
+    Error,
+    coordinator::{AddressMode, CheckedCanonicalPort, Coordinator, ImportId, Reply},
+    machine::{Machine, Registers},
+    tls::{Entry, RETURN_SENTINEL},
+};
+use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+static NEXT: AtomicU64 = AtomicU64::new(0x0000_0060_0000_0000);
+
+struct Setup {
+    memory: Memory,
+    machine: Machine,
+    c: Coordinator<CheckedCanonicalPort>,
+    entry: Entry,
+    base: u64,
+    stack: u64,
+}
+fn setup(bytes: &[u8], native: bool, imports: &[(GuestVa, ImportId)]) -> Setup {
+    let base = NEXT.fetch_add(0x100000, Ordering::Relaxed);
+    let memory = Memory::with_backend(
+        0x30000,
+        if native {
+            Backend::Host
+        } else {
+            Backend::Model
+        },
+    );
+    let code = memory.allocate(65536).unwrap();
+    let map = memory
+        .map(
+            ByteRange::new(GuestVa(base), 65536).unwrap(),
+            code,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    memory.write_exact(GuestVa(base), bytes).unwrap();
+    memory.protect(map, Protection::Read).unwrap();
+    let data = memory.allocate(65536).unwrap();
+    memory
+        .map(
+            ByteRange::new(GuestVa(base + 0x10000), 65536).unwrap(),
+            data,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    memory
+        .map(
+            ByteRange::new(GuestVa(base + 0x30000), 65536).unwrap(),
+            data,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let backing = memory.allocate(65536).unwrap();
+    let stack = base + 0x20000;
+    memory
+        .map(
+            ByteRange::new(GuestVa(stack), 65536).unwrap(),
+            backing,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let rsp = stack + 65536 - 8;
+    memory
+        .write_exact(GuestVa(rsp), &RETURN_SENTINEL.0.to_le_bytes())
+        .unwrap();
+    let machine = Machine::from_ranges(
+        &memory,
+        &[ByteRange::new(GuestVa(base), bytes.len() as u64).unwrap()],
+        imports,
+    )
+    .unwrap();
+    let c = Coordinator::start(
+        if native {
+            CheckedCanonicalPort::native(memory.clone())
+        } else {
+            CheckedCanonicalPort::new(memory.clone())
+        },
+        if native {
+            AddressMode::ExactNative
+        } else {
+            AddressMode::CheckedTranslated
+        },
+    )
+    .unwrap();
+    Setup {
+        memory,
+        machine,
+        c,
+        entry: Entry {
+            pc: GuestVa(base),
+            rsp: GuestVa(rsp),
+            args: [0; 6],
+            tp: GuestVa(base + 0x10000),
+            return_to: Some(RETURN_SENTINEL),
+        },
+        base,
+        stack,
+    }
+}
+fn close(s: &Setup) {
+    let sealed =
+        s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
+            .map_err(|e| e.1)
+            .unwrap();
+    s.c.close(sealed).map_err(|e| e.1).unwrap();
+}
+
+#[test]
+fn guest_frames_nested_calls_and_stack_pointers_are_canonical() {
+    // main: arbitrary 256-byte frame, stack pointer passed to a second function;
+    // function reads canonical bytes, returns through a logical guest PC.
+    let mut code = vec![
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, 0, 1, 0, 0, 0x48, 0x8d, 0xbc, 0x24, 0x80, 0, 0,
+        0, 0x48, 0xc7, 0x07, 41, 0, 0, 0, 0xe8, 2, 0, 0, 0, 0xc9, 0xc3,
+    ];
+    code.extend_from_slice(&[0x48, 0x8b, 0x07, 0x48, 0x83, 0xc0, 1, 0xc3]);
+    for native in [false, true] {
+        let s = setup(&code, native, &[]);
+        let outcome = s.machine.run(s.c.enter().unwrap(), s.entry, 100).unwrap();
+        assert_eq!(outcome.registers.gpr[0], 42);
+        assert_eq!(outcome.registers.gpr[4], s.entry.rsp.0 + 8);
+        close(&s);
+        let mut bytes = [0; 8];
+        s.memory
+            .read_exact(GuestVa(s.entry.rsp.0 - 8 - 256 + 128), &mut bytes)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), 41);
+        s.memory
+            .read_exact(GuestVa(s.entry.rsp.0 - 8 - 256 - 8), &mut bytes)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), s.base + 31);
+    }
+}
+
+#[test]
+fn stack_instruction_address_timing_and_faults_are_precise() {
+    for native in [false, true] {
+        for (code, case) in [
+            (&[0x54][..], 0),
+            (&[0x5c][..], 1),
+            (&[0x8f, 0x04, 0x24][..], 2),
+            (&[0xff, 0x14, 0x24][..], 3),
+            (&[0xc2, 0x10, 0][..], 4),
+        ] {
+            let s = setup(code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            let rsp = s.stack + 0x1000;
+            let value = if case == 3 || case == 4 {
+                s.base
+            } else {
+                0x1234
+            };
+            p.write(GuestVa(rsp), &value.to_le_bytes()).unwrap();
+            let mut r = Registers {
+                rip: s.base,
+                ..Registers::default()
+            };
+            r.gpr[4] = rsp;
+            s.machine.step(&mut p, &mut r).unwrap();
+            let mut out = [0; 8];
+            match case {
+                0 => {
+                    p.read(GuestVa(rsp - 8), &mut out).unwrap();
+                    assert_eq!(u64::from_le_bytes(out), rsp);
+                }
+                1 => assert_eq!(r.gpr[4], value),
+                2 => {
+                    p.read(GuestVa(rsp + 8), &mut out).unwrap();
+                    assert_eq!(u64::from_le_bytes(out), value);
+                }
+                3 => {
+                    assert_eq!(r.rip, s.base);
+                    p.read(GuestVa(rsp - 8), &mut out).unwrap();
+                    assert_eq!(u64::from_le_bytes(out), s.base + 3);
+                }
+                _ => assert_eq!(r.gpr[4], rsp + 24),
+            }
+            p.exit();
+            close(&s);
+        }
+        let s = setup(&[0x48, 0x89, 0x07], native, &[]);
+        let mut p = s.c.enter().unwrap();
+        let mut r = Registers {
+            rip: s.base,
+            ..Registers::default()
+        };
+        r.gpr[7] = s.stack - 4;
+        r.gpr[0] = u64::MAX;
+        let before = r;
+        assert!(s.machine.step(&mut p, &mut r).is_err());
+        assert_eq!(r, before);
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn services_modify_the_real_stack_and_callbacks_keep_host_frames_private() {
+    let service = GuestVa(0x70000000);
+    // sub rsp,24; mov [rsp],41; mov eax,service; call rax;
+    // mov rax,[rsp]; add rsp,24; ret; callback: mov eax,7; ret
+    let code = [
+        0x48, 0x83, 0xec, 24, 0x48, 0xc7, 0x04, 0x24, 41, 0, 0, 0, 0xb8, 0, 0, 0, 0x70, 0xff, 0xd0,
+        0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 24, 0xc3, 0xb8, 7, 0, 0, 0, 0xc3,
+    ];
+    for native in [false, true] {
+        let s = setup(&code, native, &[(service, ImportId(1))]);
+        std::thread::scope(|scope| {
+            let p = s.c.enter().unwrap();
+            let worker = scope.spawn(|| s.machine.run(p, s.entry, 100));
+            let mut sealed =
+                s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
+                    .map_err(|e| e.1)
+                    .unwrap();
+            // A driver stop may precede the import. Keep allowing progress.
+            while sealed.requests().next().is_none() {
+                s.c.resume(sealed).map_err(|e| e.1).unwrap();
+                std::thread::yield_now();
+                sealed =
+                    s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
+                        .map_err(|e| e.1)
+                        .unwrap();
+            }
+            let (id, request) = sealed.requests().next().unwrap();
+            assert_eq!(request.rsp.0, s.entry.rsp.0 - 32);
+            s.c.service(&mut sealed, |a| {
+                a.write(GuestVa(request.rsp.0 + 8), &42u64.to_le_bytes())
+            })
+            .unwrap();
+            s.c.respond(
+                &mut sealed,
+                id,
+                Reply::Callback {
+                    entry: GuestVa(s.base + 28),
+                    args: [0; 6],
+                },
+            )
+            .unwrap();
+            s.c.resume(sealed).map_err(|e| e.1).unwrap();
+            loop {
+                let mut sealed =
+                    s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
+                        .map_err(|e| e.1)
+                        .unwrap();
+                let call = sealed.calls().next();
+                if let Some((id, nw_exec::coordinator::Call::Returned { rax })) = call {
+                    assert_eq!(rax, 7);
+                    s.c.respond(&mut sealed, id, Reply::Return { rax: 0, rdx: 0 })
+                        .unwrap();
+                    s.c.resume(sealed).map_err(|e| e.1).unwrap();
+                    break;
+                }
+                s.c.resume(sealed).map_err(|e| e.1).unwrap();
+            }
+            assert_eq!(worker.join().unwrap().unwrap().registers.gpr[0], 42);
+        });
+        close(&s);
+    }
+}
+
+#[test]
+fn indirect_control_flow_and_instruction_budget_use_logical_addresses() {
+    for native in [false, true] {
+        let s = setup(&[0xff, 0xd7, 0xc3, 0xb8, 42, 0, 0, 0, 0xc3], native, &[]);
+        let mut entry = s.entry;
+        entry.args[0] = s.base + 3;
+        assert_eq!(
+            s.machine
+                .run(s.c.enter().unwrap(), entry, 20)
+                .unwrap()
+                .registers
+                .gpr[0],
+            42
+        );
+        close(&s);
+        let s = setup(&[0xeb, 0xfe], native, &[]);
+        assert!(matches!(
+            s.machine.run(s.c.enter().unwrap(), s.entry, 100),
+            Err(Error::Limit)
+        ));
+        close(&s);
+    }
+}

@@ -1,0 +1,177 @@
+//! Canonical scalar x86-64 execution with logical guest RIP/RSP. Rust helpers
+//! never run on the guest stack. Every access uses the current coordinator epoch.
+#![forbid(unsafe_code)]
+mod flags;
+mod ir;
+mod run;
+mod step;
+use crate::{
+    Error,
+    coordinator::{ImportId, MemoryPort, Participant},
+};
+use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
+pub use run::Outcome;
+use std::collections::BTreeMap;
+
+pub const MAX_CODE_RANGES: usize = 4096;
+pub const MAX_IMAGE_BYTES: u64 = 64 << 20;
+
+/// Architectural integer state. GPR order is RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
+/// R8..R15. FS/GS are logical guest bases, never host TLS or host pointers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Registers {
+    pub gpr: [u64; 16],
+    pub rip: u64,
+    pub flags: u64,
+    pub fs: u64,
+    pub gs: u64,
+}
+impl Default for Registers {
+    fn default() -> Self {
+        Self {
+            gpr: [0; 16],
+            rip: 0,
+            flags: 2,
+            fs: 0,
+            gs: 0,
+        }
+    }
+}
+impl Registers {
+    pub fn args(&self) -> [u64; 6] {
+        [
+            self.gpr[7],
+            self.gpr[6],
+            self.gpr[2],
+            self.gpr[1],
+            self.gpr[8],
+            self.gpr[9],
+        ]
+    }
+    pub fn set_args(&mut self, args: [u64; 6]) {
+        for (index, value) in [7, 6, 2, 1, 8, 9].into_iter().zip(args) {
+            self.gpr[index] = value;
+        }
+    }
+}
+
+struct CodeRange {
+    range: ByteRange,
+    lease: CpuLease,
+}
+/// Pins executing source backings across CPU, service and GPU phases. No writable
+/// alias can acquire them. Instructions are fetched/decoded on demand, so callers
+/// need executable extents, not a complete list of fixture function boundaries.
+pub struct Machine {
+    memory: Memory,
+    code: Vec<CodeRange>,
+    imports: BTreeMap<GuestVa, ImportId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Continue,
+    Import(ImportId),
+    Return,
+}
+
+impl Machine {
+    pub fn new(
+        program: &nw_loader::LoadedProgram,
+        imports: &[(GuestVa, ImportId)],
+    ) -> Result<Self, Error> {
+        let ranges: Result<Vec<_>, _> = program
+            .modules()
+            .iter()
+            .flat_map(|m| m.segments())
+            .filter(|s| s.segment().executable() && s.segment().initialized_bytes() != 0)
+            .map(|s| {
+                ByteRange::new(
+                    s.segment().range().start(),
+                    s.segment().initialized_bytes() as u64,
+                )
+            })
+            .collect();
+        Self::from_ranges(program.memory(), &ranges?, imports)
+    }
+    /// Explicit executable extents for authored inputs. The interpreter checks
+    /// instructions and memory itself; declaring a range never executes raw bytes.
+    pub fn from_ranges(
+        memory: &Memory,
+        ranges: &[ByteRange],
+        imports: &[(GuestVa, ImportId)],
+    ) -> Result<Self, Error> {
+        if ranges.is_empty() || ranges.len() > MAX_CODE_RANGES || imports.len() > MAX_CODE_RANGES {
+            return Err(Error::Limit);
+        }
+        let total = ranges
+            .iter()
+            .try_fold(0u64, |sum, r| sum.checked_add(r.len()))
+            .ok_or(Error::Limit)?;
+        if total > MAX_IMAGE_BYTES {
+            return Err(Error::Limit);
+        }
+        let mut ranges = ranges.to_vec();
+        ranges.sort_unstable_by_key(|r| r.start());
+        if ranges
+            .windows(2)
+            .any(|p| p[0].start().0 + p[0].len() > p[1].start().0)
+        {
+            return Err(Error::Range);
+        }
+        let mut code = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let mapping = memory.resolve(range)?;
+            let lease = memory.try_lease_read(mapping)?;
+            code.push(CodeRange { range, lease });
+        }
+        let mut table = BTreeMap::new();
+        for &(address, id) in imports {
+            if table.insert(address, id).is_some() {
+                return Err(Error::MissingImport);
+            }
+        }
+        Ok(Self {
+            memory: memory.clone(),
+            code,
+            imports: table,
+        })
+    }
+    fn range(&self, ip: u64) -> Result<&CodeRange, Error> {
+        let i = self.code.partition_point(|c| c.range.start().0 <= ip);
+        let c = i
+            .checked_sub(1)
+            .and_then(|i| self.code.get(i))
+            .ok_or(Error::Range)?;
+        if ip >= c.range.start().0 + c.range.len() {
+            return Err(Error::Range);
+        }
+        Ok(c)
+    }
+    fn target(&self, ip: u64) -> Result<(), Error> {
+        if self.imports.contains_key(&GuestVa(ip)) {
+            Ok(())
+        } else {
+            self.range(ip).map(|_| ())
+        }
+    }
+    fn decode(&self, ip: u64) -> Result<ir::Decoded, Error> {
+        let c = self.range(ip)?;
+        let size = (c.range.start().0 + c.range.len() - ip).min(15) as usize;
+        let mut bytes = [0; 15];
+        c.lease.read(GuestVa(ip), &mut bytes[..size])?;
+        ir::decode(ip, &bytes[..size])
+    }
+    /// One instruction, committing registers only after its memory operation.
+    /// Returns logical import/return events; no native callback or host PC leaks.
+    pub fn step<P: MemoryPort>(
+        &self,
+        p: &mut Participant<P>,
+        r: &mut Registers,
+    ) -> Result<Event, Error> {
+        p.check_memory(&self.memory)?;
+        p.safepoint()?;
+        let instruction = self.decode(r.rip)?;
+        step::execute(self, p, r, instruction)
+    }
+}

@@ -1,0 +1,293 @@
+//! Validated scalar instruction records. No iced type crosses the public API.
+use super::{Error, Registers};
+use iced_x86::{
+    Code, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic as M, OpKind, Register,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reg {
+    pub index: usize,
+    pub width: usize,
+    pub shift: u32,
+}
+impl Reg {
+    pub fn from(r: Register) -> Result<Self, Error> {
+        let index = match r.full_register() {
+            Register::RAX => 0,
+            Register::RCX => 1,
+            Register::RDX => 2,
+            Register::RBX => 3,
+            Register::RSP => 4,
+            Register::RBP => 5,
+            Register::RSI => 6,
+            Register::RDI => 7,
+            Register::R8 => 8,
+            Register::R9 => 9,
+            Register::R10 => 10,
+            Register::R11 => 11,
+            Register::R12 => 12,
+            Register::R13 => 13,
+            Register::R14 => 14,
+            Register::R15 => 15,
+            _ => return Err(Error::UnsupportedInstruction),
+        };
+        Ok(Self {
+            index,
+            width: r.size(),
+            shift: if matches!(r, Register::AH | Register::CH | Register::DH | Register::BH) {
+                8
+            } else {
+                0
+            },
+        })
+    }
+    pub fn get(self, r: &Registers) -> u64 {
+        (r.gpr[self.index] >> self.shift) & mask(self.width)
+    }
+    pub fn set(self, r: &mut Registers, value: u64) {
+        let value = value & mask(self.width);
+        if self.width >= 4 {
+            r.gpr[self.index] = value;
+        } else {
+            let m = mask(self.width) << self.shift;
+            r.gpr[self.index] = (r.gpr[self.index] & !m) | (value << self.shift);
+        }
+    }
+}
+pub(super) fn mask(width: usize) -> u64 {
+    u64::MAX >> (64 - width * 8)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Operand {
+    Reg(Reg),
+    Imm(u64),
+    Memory {
+        instruction: Instruction,
+        operand: u32,
+        width: usize,
+    },
+}
+impl Operand {
+    pub fn width(self) -> usize {
+        match self {
+            Self::Reg(r) => r.width,
+            Self::Memory { width, .. } => width,
+            Self::Imm(_) => 8,
+        }
+    }
+    pub fn address(self, r: &Registers) -> Result<u64, Error> {
+        let Self::Memory {
+            instruction,
+            operand,
+            ..
+        } = self
+        else {
+            return Err(Error::UnsupportedInstruction);
+        };
+        instruction
+            .virtual_address(operand, 0, |register, _, _| match register {
+                Register::FS => Some(r.fs),
+                Register::GS => Some(r.gs),
+                Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
+                _ => Reg::from(register).ok().map(|reg| reg.get(r)),
+            })
+            .ok_or(Error::Range)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    Mov,
+    Extend(bool),
+    Lea,
+    Add,
+    Adc,
+    Sub,
+    Sbb,
+    And,
+    Or,
+    Xor,
+    Cmp,
+    Test,
+    Inc,
+    Dec,
+    Neg,
+    Not,
+    Shl,
+    Shr,
+    Sar,
+    Imul,
+    Push,
+    Pop,
+    Leave,
+    Call,
+    Jump,
+    Branch(u8),
+    Set(u8),
+    Cmov(u8),
+    Ret(u16),
+    Exchange,
+    Xadd,
+    CompareExchange,
+    Nop,
+}
+pub(super) struct Decoded {
+    pub op: Op,
+    pub operands: [Operand; 3],
+    pub count: usize,
+    pub next: u64,
+    pub locked: bool,
+}
+
+pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::AMD);
+    let i = decoder.decode();
+    if decoder.last_error() != DecoderError::None || i.is_invalid() {
+        return Err(Error::UnsupportedInstruction);
+    }
+    if super::super::decode::unsupported(&i) || i.has_rep_prefix() || i.has_repne_prefix() {
+        return Err(Error::UnsupportedInstruction);
+    }
+    let condition = i.condition_code() as u8;
+    let op = match i.mnemonic() {
+        M::Mov => Op::Mov,
+        M::Movzx => Op::Extend(false),
+        M::Movsx | M::Movsxd => Op::Extend(true),
+        M::Lea => Op::Lea,
+        M::Add => Op::Add,
+        M::Adc => Op::Adc,
+        M::Sub => Op::Sub,
+        M::Sbb => Op::Sbb,
+        M::And => Op::And,
+        M::Or => Op::Or,
+        M::Xor => Op::Xor,
+        M::Cmp => Op::Cmp,
+        M::Test => Op::Test,
+        M::Inc => Op::Inc,
+        M::Dec => Op::Dec,
+        M::Neg => Op::Neg,
+        M::Not => Op::Not,
+        M::Shl | M::Sal => Op::Shl,
+        M::Shr => Op::Shr,
+        M::Sar => Op::Sar,
+        M::Imul if i.op_count() >= 2 => Op::Imul,
+        M::Push => Op::Push,
+        M::Pop => Op::Pop,
+        M::Leave if i.code() == Code::Leaveq => Op::Leave,
+        M::Call if i.code() == Code::Call_rel32_64 || i.code() == Code::Call_rm64 => Op::Call,
+        M::Jmp
+            if matches!(
+                i.code(),
+                Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64
+            ) =>
+        {
+            Op::Jump
+        }
+        M::Ret if matches!(i.code(), Code::Retnq | Code::Retnq_imm16) => {
+            Op::Ret(if i.op_count() == 0 {
+                0
+            } else {
+                i.immediate16()
+            })
+        }
+        M::Xchg => Op::Exchange,
+        M::Xadd => Op::Xadd,
+        M::Cmpxchg => Op::CompareExchange,
+        M::Nop => Op::Nop,
+        _ if i.is_jcc_short_or_near() => Op::Branch(condition),
+        M::Seta
+        | M::Setae
+        | M::Setb
+        | M::Setbe
+        | M::Sete
+        | M::Setg
+        | M::Setge
+        | M::Setl
+        | M::Setle
+        | M::Setne
+        | M::Setno
+        | M::Setnp
+        | M::Setns
+        | M::Seto
+        | M::Setp
+        | M::Sets => Op::Set(condition),
+        M::Cmova
+        | M::Cmovae
+        | M::Cmovb
+        | M::Cmovbe
+        | M::Cmove
+        | M::Cmovg
+        | M::Cmovge
+        | M::Cmovl
+        | M::Cmovle
+        | M::Cmovne
+        | M::Cmovno
+        | M::Cmovnp
+        | M::Cmovns
+        | M::Cmovo
+        | M::Cmovp
+        | M::Cmovs => Op::Cmov(condition),
+        _ => return Err(Error::UnsupportedInstruction),
+    };
+    let count = i.op_count() as usize;
+    if count > 3 { return Err(Error::UnsupportedInstruction); }
+    let mut operands = [Operand::Imm(0); 3];
+    if !matches!(op, Op::Ret(_) | Op::Nop | Op::Leave) {
+        for n in 0..i.op_count() {
+            operands[n as usize] = match i.op_kind(n) {
+                OpKind::Register => Operand::Reg(Reg::from(i.op_register(n))?),
+                OpKind::Memory => {
+                    for r in [i.memory_base(), i.memory_index()] {
+                        if !matches!(r, Register::None | Register::RIP | Register::EIP) {
+                            Reg::from(r)?;
+                        }
+                    }
+                    let width = if matches!(op, Op::Lea) {
+                        8
+                    } else {
+                        i.memory_size().size()
+                    };
+                    if !matches!(width, 1 | 2 | 4 | 8) {
+                        return Err(Error::UnsupportedInstruction);
+                    }
+                    let mut address_instruction = i;
+                    if matches!(op, Op::Lea) {
+                        address_instruction.set_segment_prefix(Register::None);
+                    }
+                    Operand::Memory {
+                        instruction: address_instruction,
+                        operand: n,
+                        width,
+                    }
+                }
+                OpKind::NearBranch64 => Operand::Imm(i.near_branch64()),
+                OpKind::Immediate8 => Operand::Imm(i.immediate8() as u64),
+                OpKind::Immediate16 => Operand::Imm(i.immediate16() as u64),
+                OpKind::Immediate32 => Operand::Imm(i.immediate32() as u64),
+                OpKind::Immediate64 => Operand::Imm(i.immediate64()),
+                OpKind::Immediate8to16 => Operand::Imm(i.immediate8to16() as u64),
+                OpKind::Immediate8to32 => Operand::Imm(i.immediate8to32() as u64),
+                OpKind::Immediate8to64 => Operand::Imm(i.immediate8to64() as u64),
+                OpKind::Immediate32to64 => Operand::Imm(i.immediate32to64() as u64),
+                _ => return Err(Error::UnsupportedInstruction),
+            };
+        }
+    }
+    if matches!(op, Op::Push | Op::Pop) && !matches!(i.stack_pointer_increment(), 8 | -8) {
+        return Err(Error::UnsupportedProfile);
+    }
+    if i.has_lock_prefix()
+        && (!matches!(op, Op::Exchange | Op::Xadd | Op::CompareExchange | Op::Add)
+            || !matches!(operands.first(), Some(Operand::Memory { .. })))
+    {
+        return Err(Error::UnsupportedInstruction);
+    }
+    Ok(Decoded {
+        op,
+        operands,
+        count,
+        next: ip.checked_add(i.len() as u64).ok_or(Error::Range)?,
+        locked: i.has_lock_prefix(),
+    })
+}

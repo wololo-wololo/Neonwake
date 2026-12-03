@@ -109,3 +109,44 @@ fn failed_or_abandoned_native_epoch_never_reopens_memory() {
         assert!(m.shutdown().is_err());
     }
 }
+
+#[test]
+fn native_workers_join_before_seal_and_shutdown_cannot_release_their_bytes() {
+    let m = Memory::with_backend(4096, Backend::Host);
+    let b = m.allocate(4096).unwrap();
+    let a = NEXT.fetch_add(0x100000, Ordering::Relaxed);
+    let mapping = m
+        .map(
+            ByteRange::new(GuestVa(a), 4096).unwrap(),
+            b,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let snapshot = Arc::new(m.snapshot_mappings(2).unwrap());
+    let mut epoch = m.begin_cpu_epoch(&snapshot).unwrap();
+    epoch.enable_native().unwrap();
+    // SAFETY: disjoint eight-byte stores, no Rust references into guest bytes,
+    // both scoped workers are joined before callback return (also on panic).
+    unsafe {
+        epoch.native_space().unwrap().with_pointers(|p| {
+            let address = p.pointer(a as usize, 16, true).unwrap() as usize;
+            std::thread::scope(|scope| {
+                let (send, recv) = std::sync::mpsc::channel();
+                let worker = scope.spawn(move || {
+                    recv.recv().unwrap();
+                    (address as *mut u64).write(17);
+                });
+                assert!(m.try_lease(mapping).is_err());
+                assert!(m.shutdown().is_err());
+                (address as *mut u64).add(1).write(23);
+                send.send(()).unwrap();
+                worker.join().unwrap();
+            });
+        })
+    }
+    .unwrap();
+    assert_eq!(epoch.seal().unwrap().len(), 1);
+    // Session shutdown remains terminal, even after the writers joined.
+    assert_eq!(m.read_exact(GuestVa(a), &mut [0; 16]), Err(Error::Shutdown));
+}

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 mod epoch;
 mod finalize;
-pub use epoch::{CpuEpoch, MAX_CPU_EPOCH_MAPPINGS};
+pub use epoch::{CpuEpoch, CpuSeal, MAX_CPU_EPOCH_MAPPINGS, NativeMappings};
 pub mod native_plan;
 mod snapshot;
 mod storage;

@@ -1348,6 +1348,9 @@ pub struct Participant<P: MemoryPort> {
     _not_sync: PhantomData<Cell<()>>,
 }
 impl<P: MemoryPort> Participant<P> {
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        self.admitted()?.port.check_memory(memory)
+    }
     pub fn id(&self) -> ParticipantId {
         ParticipantId(self.slot)
     }

@@ -5,6 +5,7 @@ pub mod coordinator;
 mod decode;
 pub mod fixture;
 pub mod init;
+pub mod machine;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]

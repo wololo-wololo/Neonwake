@@ -136,4 +136,19 @@ fn partial_failures_clean_owned_pieces_and_preserve_secondary_errors() {
             NativeSpace::new(regions).unwrap().close().unwrap();
         }
     }
+    let b = Backing::new(65536).unwrap();
+    let a = address();
+    let foreign =
+        NativeSpace::new(vec![region(&b, a + 65536, 0, 65536, Protection::Read)]).unwrap();
+    let (result, _) = nw_host::fault_injection::with_fault("native_release", 1, || {
+        NativeSpace::new(vec![
+            region(&b, a, 0, 65536, Protection::Read),
+            region(&b, a + 65536, 0, 65536, Protection::Read),
+        ])
+    });
+    let failure = result.err().expect("collision");
+    assert!(failure.primary.raw_os_error().is_some());
+    assert_eq!(failure.cleanup.len(), 1);
+    // The injected cleanup failure intentionally leaks this one reserved view.
+    foreign.close().unwrap();
 }

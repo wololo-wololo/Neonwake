@@ -22,6 +22,7 @@ pub struct CheckedCanonicalPort {
     space: Option<Arc<MappingSnapshot>>,
     state: State,
     mode: AddressMode,
+    native: Option<nw_memory::NativeMappings>,
 }
 
 impl CheckedCanonicalPort {
@@ -35,6 +36,7 @@ impl CheckedCanonicalPort {
             space: None,
             state: State::Idle,
             mode: AddressMode::CheckedTranslated,
+            native: None,
         }
     }
 
@@ -47,10 +49,14 @@ impl CheckedCanonicalPort {
         }
     }
 
-    fn acquire(&self) -> Result<CpuEpoch, Error> {
+    fn acquire(&mut self) -> Result<CpuEpoch, Error> {
         let mut epoch = self.memory.begin_cpu_epoch(self.snapshot()?)?;
         if self.mode == AddressMode::ExactNative {
-            epoch.enable_native()?;
+            if let Some(native) = self.native.take() {
+                epoch.attach_native(native)?;
+            } else {
+                epoch.enable_native()?;
+            }
         }
         Ok(epoch)
     }
@@ -103,6 +109,9 @@ impl CheckedCanonicalPort {
     pub(super) fn begin_edit(&mut self, epoch: u64) -> Result<Memory, Error> {
         self.sealed(epoch, false)?;
         self.state = State::Editing;
+        if let Some(native) = self.native.take() {
+            native.close()?;
+        }
         self.space = None;
         Ok(self.memory.clone())
     }
@@ -254,12 +263,13 @@ impl MemoryPort for CheckedCanonicalPort {
         let State::Active(epoch) = std::mem::replace(&mut self.state, State::Closed) else {
             unreachable!("active epoch checked above")
         };
-        let versions = epoch.seal()?;
+        let seal = epoch.seal_retaining_native()?;
+        self.native = seal.native;
         self.state = State::Sealed {
             epoch: quiesced.epoch(),
             lent: false,
         };
-        Ok(versions)
+        Ok(seal.versions)
     }
 
     fn lend_service_access(&mut self, epoch: u64) -> Result<(), Error> {
@@ -285,6 +295,9 @@ impl MemoryPort for CheckedCanonicalPort {
     fn close(&mut self, epoch: u64) -> Result<(), Error> {
         self.sealed(epoch, false)?;
         self.state = State::Closed;
+        if let Some(native) = self.native.take() {
+            native.close()?;
+        }
         self.space = None;
         Ok(())
     }

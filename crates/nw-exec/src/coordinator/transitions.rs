@@ -40,7 +40,14 @@ impl Coordinator<CheckedCanonicalPort> {
             if state.slots.iter().any(|slot| !matches!(slot, Slot::Free)) {
                 return Err(Error::Busy);
             }
-            let memory = state.port.begin_edit(sealed.epoch)?;
+            let memory = match state.port.begin_edit(sealed.epoch) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    state.port.terminal();
+                    self.inner.fail(&mut state, error);
+                    return Err(error);
+                }
+            };
             state.phase = Phase::Editing;
             memory
         };

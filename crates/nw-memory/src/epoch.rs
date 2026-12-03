@@ -9,6 +9,38 @@ struct Held {
     write: bool,
 }
 
+/// Inaccessible native aliases retained between CPU phases. No byte or pointer
+/// access is exposed; only a fresh CpuEpoch of this same frozen table can attach.
+pub struct NativeMappings {
+    memory: Memory,
+    snapshot: Arc<MappingSnapshot>,
+    space: Option<Box<nw_host::native::NativeSpace>>,
+}
+pub struct CpuSeal {
+    pub versions: Vec<(BackingId, u64)>,
+    pub native: Option<NativeMappings>,
+}
+impl NativeMappings {
+    pub fn close(mut self) -> Result<(), Error> {
+        if let Some(space) = self.space.take() {
+            (*space)
+                .close()
+                .map_err(|e| self.memory.record_native_failure(e))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for NativeMappings {
+    fn drop(&mut self) {
+        if let Some(space) = self.space.take()
+            && let Err(e) = (*space).close()
+        {
+            self.memory.close_admission();
+            self.memory.record_native_failure(e);
+        }
+    }
+}
+
 /// Exclusive checked CPU phase for writable backings, shared for read-only ones.
 ///
 /// No pointer or reference into guest storage escapes. Writes modify canonical
@@ -25,7 +57,7 @@ pub struct CpuEpoch {
     versions: Vec<(BackingId, u64)>,
     failed: bool,
     sealed: bool,
-    native: Option<nw_host::native::NativeSpace>,
+    native: Option<Box<nw_host::native::NativeSpace>>,
 }
 
 impl Memory {
@@ -118,6 +150,49 @@ impl Memory {
 }
 
 impl CpuEpoch {
+    pub fn attach_native(&mut self, mut mappings: NativeMappings) -> Result<(), Error> {
+        if self.native.is_some()
+            || !self.memory.same_address_space(&mappings.memory)
+            || self.snapshot.version() != mappings.snapshot.version()
+        {
+            return Err(Error::StaleMapping);
+        }
+        self.native = mappings.space.take();
+        if let Err(e) = self
+            .native
+            .as_mut()
+            .ok_or(Error::InvalidOperation)?
+            .set_active(true)
+        {
+            self.fail();
+            return Err(self.memory.record_native_failure(e.into()));
+        }
+        Ok(())
+    }
+
+    /// Revoke aliases, retain their VA reservations, and publish the CPU epoch.
+    /// Services and GPU phases cannot reuse these addresses; reattachment needs
+    /// fresh canonical byte ownership. No pointer access exists while retained.
+    pub fn seal_retaining_native(
+        mut self,
+    ) -> Result<CpuSeal, Error> {
+        if self.failed {
+            return Err(Error::Shutdown);
+        }
+        if let Some(space) = &mut self.native
+            && let Err(e) = space.set_active(false)
+        {
+            self.fail();
+            return Err(self.memory.record_native_failure(e.into()));
+        }
+        let native = self.native.take().map(|space| NativeMappings {
+            memory: self.memory.clone(),
+            snapshot: self.snapshot.clone(),
+            space: Some(space),
+        });
+        let versions = self.seal()?;
+        Ok(CpuSeal { versions, native })
+    }
     /// Add exact fixed-address section aliases. CPU ownership is already held;
     /// all aliases activate before a native operation can be requested. Model
     /// storage and unrepresentable layouts reject. Failure closes this epoch.
@@ -148,12 +223,17 @@ impl CpuEpoch {
                 protection: region.protection.host(),
             });
         }
-        let space = nw_host::native::NativeSpace::new(regions)
-            .map_err(|e| self.memory.record_native_failure(e))?;
-        self.native = Some(space);
+        let space = match nw_host::native::NativeSpace::new(regions) {
+            Ok(space) => space,
+            Err(e) => {
+                self.fail();
+                return Err(self.memory.record_native_failure(e));
+            }
+        };
+        self.native = Some(Box::new(space));
         if let Err(e) = self.native.as_mut().expect("installed").set_active(true) {
             self.fail();
-            return Err(host(e));
+            return Err(self.memory.record_native_failure(e.into()));
         }
         Ok(())
     }
@@ -244,11 +324,14 @@ impl CpuEpoch {
         // &mut/consuming authority and the host callback contract prove all raw
         // users stopped, including on unwind. Revoke every native alias before
         // releasing canonical ownership. Failed revocation quarantines on Drop.
-        if let Some(native) = &mut self.native {
-            native.set_active(false).map_err(host)?;
+        if let Some(native) = &mut self.native
+            && let Err(e) = native.set_active(false)
+        {
+            self.fail();
+            return Err(self.memory.record_native_failure(e.into()));
         }
         if let Some(native) = self.native.take()
-            && let Err(e) = native.close()
+            && let Err(e) = (*native).close()
         {
             self.fail();
             return Err(self.memory.record_native_failure(e));
