@@ -35,7 +35,9 @@ extent; padding, the TCB, the DTV and errno do not. Empty modules, one-past
 addresses and modules added after the plan was built are unsupported.
 
 The session driver binds resolver authority from the actual `GuestThread`
-after attachment/adoption and before root or child execution. Constructors
+after attachment/adoption and before root or child execution. The participant's
+issuing coordinator must match the dispatcher owner; equal slot numbers or
+equal Memory do not establish session identity. Constructors
 share the root's authority. Each existing thread record retains the pool and
 a read-only identity: slot, globally unique start token and plan generation.
 Every query rechecks these against the live pool. Only `GuestThread` owns the

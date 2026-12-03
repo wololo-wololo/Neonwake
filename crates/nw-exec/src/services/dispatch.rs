@@ -655,7 +655,7 @@ impl Dispatcher {
     ) -> Result<(), Error> {
         self.sync
             .threads
-            .bind_tls(guest.id(), guest.tls_resolver()?)
+            .bind_tls(guest.id(), guest.tls_resolver(&self.owner)?)
     }
 
     /// Drivers answer through [`Self::answer`], which sees every call: an

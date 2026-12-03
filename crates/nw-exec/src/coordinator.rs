@@ -1364,6 +1364,14 @@ pub struct Participant<P: MemoryPort> {
     _not_sync: PhantomData<Cell<()>>,
 }
 impl<P: MemoryPort> Participant<P> {
+    /// A participant slot has meaning only within its issuing session. O(1).
+    pub(crate) fn check_owner(&self, owner: &Notifier) -> Result<(), Error> {
+        if self.inner.id != owner.coordinator {
+            return Err(Error::StaleCapability);
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
         self.admitted()?.port.check_memory(memory)
     }

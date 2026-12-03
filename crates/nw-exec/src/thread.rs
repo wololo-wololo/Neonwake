@@ -76,7 +76,11 @@ fn lock(pool: &Mutex<ThreadPool>) -> MutexGuard<'_, ThreadPool> {
 }
 
 impl<P: MemoryPort + 'static> GuestThread<P> {
-    pub(crate) fn tls_resolver(&self) -> Result<TlsResolver, Error> {
+    pub(crate) fn tls_resolver(
+        &self,
+        owner: &crate::coordinator::Notifier,
+    ) -> Result<TlsResolver, Error> {
+        self.participant.check_owner(owner)?;
         Ok(TlsResolver {
             identity: lock(&self.pool).identity(&self.block)?,
             pool: Arc::clone(&self.pool),

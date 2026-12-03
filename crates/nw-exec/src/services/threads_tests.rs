@@ -1604,3 +1604,27 @@ fn static_tls_plain_attachment_has_no_resolver_authority() {
     ));
     d.join_workers();
 }
+
+#[test]
+fn static_tls_binding_rejects_foreign_coordinator_at_same_slot() {
+    let mut owner = Driver::new(Limits::DEFAULT);
+    let other = Driver::new(Limits::DEFAULT);
+    let foreign =
+        crate::thread::GuestThread::start(&other.coordinator, &other.pool, &request(E_MAIN, 0), 0)
+            .unwrap();
+    // Two independent fresh coordinators issue their first participant slot.
+    assert_eq!(foreign.id().index(), 0);
+    let main = owner.main(|g| {
+        g.put(DATA, 1)?;
+        g.put(DATA + 8, 0)?;
+        Ok(g.call(Service::StaticTlsGetAddr, &[DATA])? as u64)
+    });
+    let binding = owner.dispatcher.bind_tls(&foreign);
+    let result = owner.run_while(|_| !main.worker.is_finished());
+    let guest = main.worker.join().unwrap();
+    owner.join_workers();
+    drop(foreign);
+    assert_eq!(binding, Err(Error::StaleCapability));
+    assert_eq!(result, Err(Error::UnsupportedProfile));
+    assert!(matches!(guest, Err(End::Fail(Error::Closed))));
+}
