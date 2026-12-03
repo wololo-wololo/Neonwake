@@ -365,7 +365,7 @@ guest memory and a model `GuestCaller`, no native execution):
 - a `compile_fail` doctest: two live contexts on one thread do not compile; the
   same calls one after the other do.
 
-All eight entry tests (including the 64-thread test) passed 100 consecutive runs
+All eight original entry tests (including the 64-thread test) passed 100 consecutive runs
 in debug and 100 in release on Windows, every exit code 0. Sixteen deliberate
 breaks were each caught and then restored exactly: no sentinel pushed, block padded
 to 8 instead of 16, envp register off by one word, auxv register off by one word,
@@ -391,22 +391,37 @@ instead of `&mut` (caught by the `compile_fail` doctest).
   slice.
 - The context is not yet bound to a coordinator participant (slice 6).
 
-**[WOLOLO] decisions for this slice:**
+**Decisions for this slice:**
 
-1. Which entry kind, block contents and registers the target's process entry
-   uses (the console convention). This code supports both psABI process entry
-   and "block pointer in a register"; the choice needs the #63 entry research
-   and must not come from a donor constant. For comparison, the FreeBSD amd64
-   process start was checked against its source: `exec_setregs` sets
-   `rsp = ((stack - 8) & ~0xF) + 8` and `rdi = stack` (the argc word), and
-   `rtld_start` passes the exit procedure in RSI. That is expressible here as
-   `EntryKind::Call` + an `ArgBlock` + `[Arg::Block, Arg::Value(exit), ...]`:
-   the block is at RSP + 8, 16-byte aligned, and the sentinel occupies `[rsp]`.
-   A variant with argc at `[rsp]` and RSP ≡ 8 mod 16 is deliberately not
-   expressible: neither psABI form puts it there.
-2. The sentinel value and how the #63 bridge recognises a return (trap on the
-   non-canonical address, or a checked compare in translated code).
-3. Whether process parameters / SDK metadata parsing belongs to #66 or #65.
+1. **Process entry: the FreeBSD amd64 start, `EntryRequest::freebsd_amd64_process`.**
+   A call entry with the argument block's address (argc word) in RDI, the exit
+   procedure in RSI and the other argument registers 0, so RSP + 8 is the block
+   and `RSP = ((RDI - 8) & !0xF) + 8`. Because the guest runtime is a
+   FreeBSD-derived amd64 ELF runtime and its own startup code expects what
+   FreeBSD's `exec_setregs` and `rtld_start` produce (checked against that
+   source); psABI process entry stays available as `EntryKind::Process` but is
+   not the default. Implemented in `tls/entry.rs`; test
+   `call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start`. A variant with
+   argc at `[rsp]` and RSP ≡ 8 mod 16 stays inexpressible: neither psABI form
+   puts it there.
+2. **Return recognition: `RETURN_SENTINEL` (`0x8000_0000_0000_0000`) and a checked
+   compare, `EntryContext::is_return`, before the derived-code lookup of every
+   `RET` or indirect target.** Because a fault-based trap would need native
+   fault recovery, which the #17 boundary does not do (native faults end the
+   worker), while a compare is O(1) and deterministic. The value stays
+   non-canonical, so even a missed compare faults instead of running guest
+   bytes. Implemented: `EntryContext::is_return`, used by the model caller; test
+   `only_the_sentinel_of_a_call_entry_is_a_return`. #63's translator calls it
+   in its RET dispatch.
+3. **Process parameters and SDK metadata are parsed by #65, not here.** Because
+   they live in the container metadata that `nw-loader` (#65's area) already
+   decodes; this module takes finished values as `ArgBlock` and parses nothing.
+   Implemented: `tls/entry.rs` has no loader dependency.
+
+Each new behaviour was mutation-checked and restored exactly: RDI as `Argv`
+instead of `Block`, a process instead of a call entry, the exit value dropped,
+`is_return` ignoring the entry kind, and `is_return` true for any target each
+failed a test.
 
 ## Decisions made, and why
 
@@ -428,6 +443,12 @@ instead of `&mut` (caught by the `compile_fail` doctest).
    image (above). Implemented by `TlsRelocation` and `relocation_value`, tested by
    `tls_relocation_kinds_are_exactly_16_17_and_18` and
    `tls_relocation_values_follow_rtld_amd64`; applying them is #65's.
+4. **Entry convention, return sentinel and parameter parsing (entry section).**
+   The FreeBSD amd64 start as `EntryRequest::freebsd_amd64_process`; returns
+   recognised by `EntryContext::is_return` before any derived-code lookup;
+   #65 parses process parameters. Tested by
+   `call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start` and
+   `only_the_sentinel_of_a_call_entry_is_a_return`.
 
 Also decided in this slice: reject `p_vaddr % p_align != 0`; treat `p_align` 0 as
 1; `tcb_align` at least 16; one backing per thread block and one per stack; 16 KiB

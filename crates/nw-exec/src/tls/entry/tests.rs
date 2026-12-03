@@ -28,8 +28,9 @@ impl GuestCaller for ModelCaller<'_> {
         }
         let rsp = context.rsp().0;
         match context.return_to() {
-            // A call: `ret` would pop the sentinel; RSP + 8 is 16-aligned.
-            Some(sentinel) if load(rsp)? == sentinel.0 && rsp % 16 == 8 => {}
+            // A call: `ret` pops the sentinel, which the bridge's compare
+            // recognises as the return; RSP + 8 is 16-aligned.
+            Some(_) if context.is_return(GuestVa(load(rsp)?)) && rsp % 16 == 8 => {}
             // A process entry: argc at an aligned RSP.
             None if rsp.is_multiple_of(16) && load(rsp).is_ok() => {}
             _ => return Err(crate::Error::Stack),
@@ -613,26 +614,57 @@ fn call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start() {
         envp: &envp,
         auxv: &[(6, 0x4000)],
     };
-    let args = [
-        Arg::Block,
-        Arg::Value(EXIT),
-        Arg::Value(0),
-        Arg::Value(0),
-        Arg::Value(0),
-        Arg::Value(0),
-    ];
     fill_stack(&memory, s);
-    let context = pool
-        .prepare_entry(&mut thread, &request(EntryKind::Call, args, Some(block)))
-        .unwrap();
+    let start = EntryRequest::freebsd_amd64_process(GuestVa(0x1000_0040), block, EXIT);
+    assert_eq!(start.kind, EntryKind::Call);
+    let context = pool.prepare_entry(&mut thread, &start).unwrap();
     let [rdi, rsi, ..] = context.args();
     let rsp = context.rsp().0;
     assert_eq!(rdi, rsp + 8);
     assert!(rdi.is_multiple_of(16));
     assert_eq!(rsp, ((rdi - 8) & !0xf) + 8);
     assert_eq!(rsi, EXIT);
+    assert_eq!(context.args()[2..], [0; 4]);
+    assert_eq!(context.pc(), GuestVa(0x1000_0040));
     let argc = read(&memory, ByteRange::new(GuestVa(rdi), 8).unwrap());
     assert_eq!(word(&argc, 0), 1);
     assert_frame(&memory, s, &context, Some(&block), EntryKind::Call);
+    pool.exit(thread).unwrap();
+}
+
+/// The bridge's return check: only the sentinel, only for a call entry.
+#[test]
+fn only_the_sentinel_of_a_call_entry_is_a_return() {
+    let memory = Memory::with_backend(16 << 20, nw_memory::Backend::Model);
+    let mut pool = pool(&memory, 1).unwrap();
+    let mut thread = pool.start().unwrap();
+    let argv: [&[u8]; 1] = [b"p"];
+    let block = ArgBlock {
+        argv: &argv,
+        ..ArgBlock::default()
+    };
+    {
+        let call = pool
+            .prepare_entry(&mut thread, &request(EntryKind::Call, VALUES, None))
+            .unwrap();
+        assert!(call.is_return(RETURN_SENTINEL));
+        for other in [
+            0,
+            1,
+            call.rsp().0,
+            call.pc().0,
+            RETURN_SENTINEL.0 - 1,
+            u64::MAX,
+        ] {
+            assert!(!call.is_return(GuestVa(other)), "{other:#x}");
+        }
+    }
+    let process = pool
+        .prepare_entry(
+            &mut thread,
+            &request(EntryKind::Process, VALUES, Some(block)),
+        )
+        .unwrap();
+    assert!(!process.is_return(RETURN_SENTINEL));
     pool.exit(thread).unwrap();
 }

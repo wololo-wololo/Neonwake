@@ -18,7 +18,9 @@ pub const MAX_ENTRY_AUXV: usize = 64;
 pub const MAX_ENTRY_FRAME_BYTES: u64 = 64 << 10;
 /// Return address of a call entry. Non-canonical under 48- and 57-bit
 /// addressing, so it is never a mapped guest address, and a native `ret` to it
-/// faults. Provisional: the #63 CPU bridge owns how a return is recognised.
+/// faults. The #63 bridge recognises a return with a checked compare
+/// ([`EntryContext::is_return`]) before the derived-code lookup of a `RET` or
+/// indirect target; it never relies on the fault.
 pub const RETURN_SENTINEL: GuestVa = GuestVa(0x8000_0000_0000_0000);
 const STACK_ALIGN: u64 = 16;
 
@@ -66,6 +68,27 @@ pub struct EntryRequest<'a> {
     pub args: [Arg; 6],
     pub block: Option<ArgBlock<'a>>,
 }
+impl<'a> EntryRequest<'a> {
+    /// The first-profile process entry, the FreeBSD amd64 start: a call entry
+    /// (the sentinel at `[rsp]`, RSP + 8 16-byte aligned) with the argument
+    /// block's address (its argc word) in RDI and the exit procedure in RSI,
+    /// as `exec_setregs` and `rtld_start` do. Other registers are 0.
+    pub fn freebsd_amd64_process(target: GuestVa, block: ArgBlock<'a>, exit: u64) -> Self {
+        Self {
+            target,
+            kind: EntryKind::Call,
+            args: [
+                Arg::Block,
+                Arg::Value(exit),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+            ],
+            block: Some(block),
+        }
+    }
+}
 
 /// The ABI-defined initial state of an outermost guest entry: PC, argument
 /// registers, RSP, FS base and the stack frame. The rest of the SysV entry
@@ -100,6 +123,12 @@ impl EntryContext<'_> {
     /// [`RETURN_SENTINEL`] for a call entry, `None` for a process entry.
     pub fn return_to(&self) -> Option<GuestVa> {
         self.return_to
+    }
+    /// Whether a `RET` or indirect transfer to `target` is this entry's
+    /// return: true only for a call entry and only for [`RETURN_SENTINEL`].
+    /// The bridge checks this before any derived-code lookup. O(1).
+    pub fn is_return(&self, target: GuestVa) -> bool {
+        self.return_to == Some(target)
     }
     /// Stack bytes written for this entry: `[rsp, stack end)`.
     pub fn frame(&self) -> ByteRange {
