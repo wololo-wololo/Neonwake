@@ -208,7 +208,9 @@ participant roster, safepoints, import phase transfers and the #64 memory-port c
 
 Console-specific containers/modules, complete required import services, broader
 instruction and data-pointer translation, ELF/console TLS metadata/relocations and
-module lifecycle still need their own validated profiles. Native unwinding, dynamic
+module lifecycle still need their own validated profiles. A bounded iced-x86 decoder
+adapter for that broader decoding exists as an experiment that admits nothing; see
+[CPU_DECODER.md](CPU_DECODER.md). Native unwinding, dynamic
 code mutation and unconstrained guest callbacks are rejected. Integration with CPU
 services and guest GPU submission must preserve canonical ownership and ordered
 writeback; these tests do not establish GPU unified-memory coherence. Real title
