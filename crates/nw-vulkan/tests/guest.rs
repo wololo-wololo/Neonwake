@@ -15,7 +15,7 @@ use nw_shader::{
 };
 use nw_vulkan::{
     Error,
-    binding::{Dispatch, RingStats, run_compute_batch},
+    binding::{Dispatch, MAX_RECORDS, RingStats, run_compute_batch},
     guest::{GuestBuffer, GuestRun, ResolvedTable, run_compute},
 };
 
@@ -1427,6 +1427,7 @@ fn batch_inputs_are_checked_before_any_device_work() {
     assert_eq!(reject(&[], 1, 4, 1), Error::GuestInterface);
     assert_eq!(reject(&list, 0, 4, 1), Error::GuestInterface);
     assert_eq!(reject(&list, 1, 0, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, MAX_RECORDS + 1, 1), Error::GuestInterface);
     assert_eq!(reject(&list, 1, 4, 0), Error::GuestInterface);
     // A submission's records must all fit the ring at once.
     assert_eq!(reject(&list, 1, 4, 5), Error::GuestInterface);
@@ -1442,17 +1443,26 @@ fn batch_inputs_are_checked_before_any_device_work() {
 fn batched_dispatches_rebind_through_the_descriptor_ring() {
     // 16 records for 256 dispatches, 4 per submission: every record is
     // reused 15 times, each only after the submission that used it retired.
+    // Every third dispatch binds its output 4 KiB away from the base its V#
+    // names, so its status must be `BINDING_BASE` and its output untouched:
+    // a status read from the wrong record, or before it retired, differs.
     const DISPATCHES: usize = 256;
     const RECORDS: usize = 16;
     const PER_SUBMIT: usize = 4;
     let mut ran = 0;
     for device in 0..devices() {
-        let (lowered, list, expected) = batch(32, DISPATCHES);
+        let (lowered, mut list, expected) = batch(32, DISPATCHES);
         let out = lowered
             .bases
             .iter()
             .position(|&b| b == OUTPUT_BASE)
             .unwrap();
+        let moved = |k: usize| k % 3 == 1;
+        for (k, dispatch) in list.iter_mut().enumerate() {
+            if moved(k) {
+                dispatch.buffers[out].base += 0x1000;
+            }
+        }
         let run = match run_compute_batch(device, &lowered.module, &list, 1, RECORDS, PER_SUBMIT) {
             Ok(run) => run,
             Err(Error::UnsupportedWave) => {
@@ -1467,7 +1477,12 @@ fn batched_dispatches_rebind_through_the_descriptor_ring() {
         };
         assert!(run.messages.is_empty(), "{:?}", run.messages);
         for (k, expected) in expected.iter().enumerate() {
-            assert_eq!(run.status[k], 0, "device {device}: dispatch {k}");
+            let (status, expected) = if moved(k) {
+                (status::BINDING_BASE, &list[k].buffers[out].words)
+            } else {
+                (0, expected)
+            };
+            assert_eq!(run.status[k], status, "device {device}: dispatch {k}");
             assert_eq!(
                 &run.buffers[k][out], expected,
                 "device {device}: dispatch {k}"
@@ -1489,7 +1504,6 @@ fn batched_dispatches_rebind_through_the_descriptor_ring() {
         );
         // The ring only frees records by waiting, so a full ring waited.
         assert!(run.stats.waits > 0);
-        assert!(run.passed());
         eprintln!("device {device} {:?}: {:?}", run.profile.api, run.stats);
         ran += 1;
     }

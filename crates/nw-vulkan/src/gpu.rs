@@ -1003,8 +1003,9 @@ impl Gpu {
         ash::ext::descriptor_buffer::Device::new(&self.context.instance, &self.device)
     }
 
-    /// Waits until the timeline reaches `value`, or [`TIMEOUT_NS`] passes, and
-    /// returns the completed value.
+    /// Waits until the timeline reaches `value`, at most the last submitted
+    /// one, and returns the completed value. After [`TIMEOUT_NS`] it fails
+    /// with `Vulkan(TIMEOUT)`, and the work stays pending.
     pub fn wait(&mut self, value: u64) -> Result<u64, Error> {
         injected(Call::Wait)?;
         let semaphores = [self.timeline];

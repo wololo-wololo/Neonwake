@@ -3,13 +3,15 @@
 //!
 //! Decision: bind through `VK_EXT_descriptor_buffer`, because it keeps the
 //! translated shaders' layout (one storage-buffer set per stage: the control
-//! binding, then the plan buffers) unchanged and measured cheapest per
-//! dispatch; see `docs/GPU_SCHEDULING.md` for the measurement.
+//! binding, then the plan buffers) unchanged, so emission needs no change,
+//! and per dispatch it measured cheaper than a bindless array on NVIDIA and
+//! about equal on an AMD integrated GPU; see `docs/GPU_SCHEDULING.md`.
 //!
 //! [`check`] gates the model on the device profile and names the first
 //! missing feature or limit. Only it makes the [`Supported`] proof that
 //! [`crate::gpu::Features::descriptor_buffer`] needs, so a device is never
-//! created for this model without the gate. There is no fallback to
+//! created for this model without the gate. The proof is not tied to one
+//! device: callers pair it with the device whose profile they checked. There is no fallback to
 //! per-dispatch descriptor pools.
 //!
 //! [`Ring`] hands out fixed-size records. Each holds one dispatch's control
@@ -123,8 +125,8 @@ fn limit(name: &'static str, device: u64, required: u64) -> Result<(), Rejection
     }
 }
 
-/// Checks `required` against `profile`, in a fixed order: version, features,
-/// extension, then limits. Returns the first failure. O(f) for the f
+/// Checks `required` against `profile`, in a fixed order: version,
+/// `bufferDeviceAddress`, the extension, `descriptorBuffer`, then limits. Returns the first failure. O(f) for the f
 /// features the profile lists, which is a fixed list.
 pub fn check(profile: &Profile, required: &Requirements) -> Result<Supported, Rejection> {
     let details = profile.details.as_ref().ok_or(Rejection::Vulkan13)?;
@@ -220,6 +222,10 @@ impl<T> Ring<T> {
         }
     }
 }
+
+/// Most records one ring may have. Keeps every ring size product far from
+/// overflow.
+pub const MAX_RECORDS: usize = 1 << 16;
 
 /// One dispatch of [`run_compute_batch`]: its control inputs and bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,13 +326,15 @@ fn align(value: u64, alignment: u64) -> u64 {
 /// Inputs are checked as [`crate::guest::run_compute`] checks them, except
 /// that bindings within one dispatch must not overlap: aliases are rejected
 /// with [`Error::GuestInterface`], as are an empty batch, `groups` outside
-/// `1..=65535`, `records == 0`, `per_submit` outside `1..=records` and more
+/// `1..=65535`, `records` outside `1..=MAX_RECORDS`, `per_submit` outside
+/// `1..=records` and more
 /// than `2^27` bytes of buffers in all. A device without the descriptor
 /// buffer model fails with [`Error::UnsupportedBinding`], naming what it
 /// lacks: an explicit skip, never a pass.
 ///
-/// O(d (b + c) + w) host time for d dispatches of b bindings and c control
-/// words, and w buffer words; O(r (b + c) + w) memory for r records. No
+/// O(d (b + c) + w) host time and memory for d dispatches of b bindings and c
+/// control words, and w buffer words; O(r (b + c) + w) device memory for r
+/// records. No
 /// descriptor set, pool or other Vulkan object is created per dispatch; one
 /// command buffer is created per submission and freed when it retires.
 pub fn run_compute_batch(
@@ -340,7 +348,7 @@ pub fn run_compute_batch(
     let interface = module.interface();
     if dispatches.is_empty()
         || !(1..=65535).contains(&groups)
-        || records == 0
+        || !(1..=MAX_RECORDS).contains(&records)
         || !(1..=records).contains(&per_submit)
     {
         return Err(Error::GuestInterface);
@@ -379,7 +387,8 @@ pub fn run_compute_batch(
             align(
                 u64::from(bindings) * db.storage_buffer_descriptor_size,
                 db.descriptor_buffer_offset_alignment,
-            ) * records as u64
+            )
+            .saturating_mul(records as u64)
         });
     let gate = |descriptor_bytes| {
         check(&profile, &Requirements { descriptor_bytes }).map_err(Error::UnsupportedBinding)
@@ -428,7 +437,8 @@ pub fn run_compute_batch(
         (size, offsets)
     };
     let descriptor_stride = align(set_bytes, db.descriptor_buffer_offset_alignment);
-    let descriptor_bytes = descriptor_stride * records as u64;
+    // Saturating: a product past the device's range fails the gate.
+    let descriptor_bytes = descriptor_stride.saturating_mul(records as u64);
     gate(descriptor_bytes)?;
     let storage_alignment = limits.min_storage_buffer_offset_alignment;
     let control_len = u64::from(interface.control_words()) * 4;
@@ -514,6 +524,8 @@ pub fn run_compute_batch(
     let mut batches = VecDeque::new();
     let mut value = 0u64;
     let status_offset = Interface::STATUS_WORD as usize * 4;
+    let device = gpu.device().clone();
+    let mut used = vec![false; records];
     let mut retire = |gpu: &mut Gpu,
                       ring: &mut Ring<usize>,
                       batches: &mut VecDeque<u64>,
@@ -530,14 +542,15 @@ pub fn run_compute_batch(
         }
     };
     for (chunk, first) in (0..dispatches.len()).step_by(per_submit).enumerate() {
+        // Nothing else was submitted on this new `Gpu`, so its timeline
+        // values are this loop's.
         value = chunk as u64 + 1;
         let checkpoint = gpu.checkpoint();
         let commands = gpu.begin()?;
-        let device = gpu.device().clone();
         let bind_point = vk::PipelineBindPoint::COMPUTE;
         let buffer_infos = [vk::DescriptorBufferBindingInfoEXT::default()
             .address(descriptor_address)
-            .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT)];
+            .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | address)];
         // SAFETY: `commands` is recording outside rendering, with exclusive
         // access through `&mut gpu`. The pipeline is live and was made for
         // descriptor buffers. The descriptor buffer's address is aligned, it
@@ -564,7 +577,7 @@ pub fn run_compute_batch(
                     completed,
                 );
             };
-            if k >= records {
+            if std::mem::replace(&mut used[slot], true) {
                 stats.reused += 1;
             }
             let control_offset = slot as u64 * control_stride;
@@ -593,7 +606,10 @@ pub fn run_compute_batch(
                 // device-address usage, aligned to and within the storage
                 // limits, and `storageBufferDescriptorSize` bytes of output.
                 // Offsets are aligned to `minStorageBufferOffsetAlignment`, and
-                // each range is at most 2^27 bytes, the minimum range limit.
+                // so are the buffers' base addresses: allocations meet every
+                // memory-requirements alignment, and a storage buffer's
+                // includes that limit. Each range is in its buffer and at
+                // most 2^27 bytes, the minimum range limit.
                 unsafe { functions.get_descriptor(&get, target) };
                 stats.descriptor_writes += 1;
             }

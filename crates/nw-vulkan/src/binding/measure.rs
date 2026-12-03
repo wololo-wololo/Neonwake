@@ -67,6 +67,8 @@ impl Model {
 
 struct Bench {
     gpu: Gpu,
+    /// Runs so far; each run's objects are a batch with its number.
+    runs: u64,
     messages: crate::messages::Messages,
     control: Buffer,
     control_map: Mapped,
@@ -120,15 +122,21 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
         .ok_or(Error::UnsupportedDevice)?;
     // SAFETY: as above.
     let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+    // SAFETY: as above.
+    if let Err(reason) = unsafe { bindless_support(&context, physical) } {
+        if !validate {
+            eprintln!("device {index}: skipped, {reason}");
+        }
+        return Ok(None);
+    }
     let features = Features {
         descriptor_buffer: Some(supported),
         bindless: true,
         ..Features::default()
     };
     // SAFETY: `physical` is a supported device of `context` with a graphics
-    // and compute family; `check` found the descriptor-buffer features, and
-    // every current desktop driver with them has the descriptor-indexing
-    // ones, whose absence fails creation rather than misbehaving.
+    // and compute family; `check` found the descriptor-buffer features and
+    // `bindless_support` the descriptor-indexing ones.
     let mut gpu = unsafe {
         Gpu::new(
             context,
@@ -198,6 +206,9 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
     // SAFETY: device-address usages with the feature enabled.
     let (control_address, descriptor_address) =
         unsafe { (gpu.address(control), gpu.address(descriptors)) };
+    if descriptor_address % db.descriptor_buffer_offset_alignment.max(1) != 0 {
+        return Err(Error::InvalidMemoryRange);
+    }
     // SAFETY: both new, unmapped and host-visible; mapped until `gpu` drops,
     // and each run waits for the device before the host writes again.
     let (control_map, descriptor_map) = unsafe {
@@ -210,6 +221,7 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
     let bindless = unsafe { bindless(&mut gpu) }?;
     Ok(Some(Bench {
         gpu,
+        runs: 0,
         messages,
         control,
         control_map,
@@ -227,12 +239,57 @@ fn open(index: usize, validate: bool) -> Result<Option<Bench>, Error> {
     }))
 }
 
+/// Whether the device has the bindless model's features, and update-after-bind
+/// limits for its array of `2 * DISPATCHES` storage buffers.
+///
+/// # Safety
+///
+/// `physical` must have been enumerated from `context` and support Vulkan 1.3.
+unsafe fn bindless_support(
+    context: &Context,
+    physical: vk::PhysicalDevice,
+) -> Result<(), &'static str> {
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+    let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut properties12);
+    // SAFETY: a device of this live 1.3 instance, with correctly typed chains
+    // exclusively borrowed for each call.
+    unsafe {
+        context
+            .instance
+            .get_physical_device_features2(physical, &mut features);
+        context
+            .instance
+            .get_physical_device_properties2(physical, &mut properties);
+    }
+    let dynamic = features
+        .features
+        .shader_storage_buffer_array_dynamic_indexing;
+    let count = 2 * DISPATCHES as u32;
+    let on = |b| b == vk::TRUE;
+    if !(on(features12.runtime_descriptor_array)
+        && on(features12.descriptor_binding_storage_buffer_update_after_bind)
+        && on(features12.descriptor_binding_partially_bound)
+        && on(dynamic))
+    {
+        return Err("bindless descriptor-indexing features are not supported");
+    }
+    if properties12.max_per_stage_descriptor_update_after_bind_storage_buffers < count
+        || properties12.max_descriptor_set_update_after_bind_storage_buffers < count
+    {
+        return Err("update-after-bind storage-buffer limits are below the array");
+    }
+    Ok(())
+}
+
 /// The bindless set, its layout and pipelines without and with pushed user
 /// data.
 ///
 /// # Safety
 ///
-/// `gpu` must have enabled the bindless features.
+/// `gpu` must have enabled the bindless features, on a device that
+/// `bindless_support` accepted.
 unsafe fn bindless(
     gpu: &mut Gpu,
 ) -> Result<
@@ -261,8 +318,8 @@ unsafe fn bindless(
         .bindings(&bindings)
         .push_next(&mut binding_flags);
     let device = gpu.device().clone();
-    // SAFETY: the features the flags need are enabled; the count is within
-    // the update-after-bind storage-buffer limits of desktop drivers.
+    // SAFETY: the features the flags need are enabled, and the count is
+    // within the update-after-bind storage-buffer limits, by the precondition.
     let set_layout = unsafe { device.create_descriptor_set_layout(&info, None) }?;
     // SAFETY: new, unowned child.
     unsafe { gpu.own(Object::SetLayout(set_layout)) };
@@ -319,6 +376,7 @@ impl Bench {
     /// Records `DISPATCHES` dispatches with `model`, returning the recording
     /// time in nanoseconds per dispatch, then runs them.
     fn run(&mut self, model: Model) -> Result<f64, Error> {
+        let checkpoint = self.gpu.checkpoint();
         let commands = self.gpu.begin()?;
         let device = self.gpu.device().clone();
         let functions = self.gpu.descriptor_buffer();
@@ -364,7 +422,10 @@ impl Bench {
                         commands,
                         &[vk::DescriptorBufferBindingInfoEXT::default()
                             .address(self.descriptor_address)
-                            .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT)],
+                            .usage(
+                                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
+                                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                            )],
                     );
                 }
                 Model::Pool => {}
@@ -492,6 +553,12 @@ impl Bench {
         // `gpu`; nothing else is pending. The dispatches' races on the data
         // buffers are unobserved: nothing reads them.
         unsafe { self.gpu.submit(commands, &[], &[]) }?;
+        // Free this run's command buffer and pools, so that later runs don't
+        // record against a growing object count.
+        self.runs += 1;
+        self.gpu.seal(checkpoint, self.runs)?;
+        // SAFETY: `submit` waited for the run, so nothing pending uses it.
+        unsafe { self.gpu.retire(self.runs) };
         Ok(nanos)
     }
 }
