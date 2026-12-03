@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{Arc, Barrier},
 };
 
@@ -47,7 +47,10 @@ fn config(slots: usize) -> PoolConfig {
 fn pool(memory: &Memory, slots: usize) -> Result<ThreadPool, Error> {
     let t = templates();
     let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
-    ThreadPool::new(memory, plan(), &refs, config(slots))
+    ThreadPool::new(memory, plan(), &refs, config(slots)).map_err(|error| {
+        assert_eq!(error.pending_regions(), 0);
+        error.error()
+    })
 }
 fn read(memory: &Memory, range: ByteRange) -> Vec<u8> {
     let mut out = vec![0; range.len() as usize];
@@ -340,7 +343,9 @@ fn invalid_configs_and_templates_reject_before_allocation() {
         },
     ] {
         assert_eq!(
-            ThreadPool::new(&memory, plan(), &refs, bad).err(),
+            ThreadPool::new(&memory, plan(), &refs, bad)
+                .err()
+                .map(|error| error.error()),
             Some(Error::Config),
             "{bad:?}"
         );
@@ -350,7 +355,9 @@ fn invalid_configs_and_templates_reject_before_allocation() {
         ..config(1)
     };
     assert_eq!(
-        ThreadPool::new(&memory, plan(), &refs, end).err(),
+        ThreadPool::new(&memory, plan(), &refs, end)
+            .err()
+            .map(|error| error.error()),
         Some(Error::Overflow)
     );
     // Missing, extra and wrongly sized templates never substitute zeroes.
@@ -361,7 +368,9 @@ fn invalid_configs_and_templates_reject_before_allocation() {
     extra.push(&[]);
     for templates in [short, wrong, extra] {
         assert_eq!(
-            ThreadPool::new(&memory, plan(), &templates, config(1)).err(),
+            ThreadPool::new(&memory, plan(), &templates, config(1))
+                .err()
+                .map(|error| error.error()),
             Some(Error::Template)
         );
     }
@@ -422,7 +431,7 @@ impl Port for Faulty<'_> {
         Port::free(self.memory, backing)
     }
 }
-fn pool_with(port: &Faulty, slots: usize) -> Result<ThreadPool, Error> {
+fn pool_with(port: &Faulty, slots: usize) -> Result<ThreadPool, PoolCreateError> {
     let t = templates();
     let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
     ThreadPool::new_with(port, port.memory, plan(), &refs, config(slots))
@@ -438,7 +447,7 @@ fn every_injected_creation_failure_rolls_back_to_baseline() {
         for fail_at in 0..steps {
             let port = Faulty::new(&memory, fail_at, false);
             assert_eq!(
-                pool_with(&port, slots).err(),
+                pool_with(&port, slots).err().map(|error| error.error()),
                 Some(Error::Memory(MemoryError::Host(-7))),
                 "{fail_at}"
             );
@@ -450,19 +459,134 @@ fn every_injected_creation_failure_rolls_back_to_baseline() {
         pool.close().unwrap();
         assert_eq!(memory.stats().unwrap(), MemoryStats::default());
 
-        // When cleanup fails too, both errors are reported and close() of the
-        // leftovers is the caller's job (here: Memory shutdown).
+        // When cleanup fails too, both errors and the remaining resources are
+        // retained. Retry through the real memory after the injected failures.
         let leaky = Memory::with_backend(16 << 20, backend);
         let port = Faulty::new(&leaky, 5, true);
+        let mut failure = pool_with(&port, slots).err().unwrap();
         assert_eq!(
-            pool_with(&port, slots).err(),
-            Some(Error::Rollback {
+            failure.error(),
+            Error::Rollback {
                 cause: MemoryError::Host(-7),
                 cleanup: MemoryError::Host(-7),
-            })
+            }
         );
+        assert!(failure.pending_regions() > 0);
         assert_ne!(leaky.stats().unwrap(), MemoryStats::default());
-        leaky.shutdown().unwrap();
+        failure.retry_cleanup().unwrap();
+        assert_eq!(failure.pending_regions(), 0);
+        assert_eq!(leaky.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+/// A real snapshot or read lease acquired after the first mapping makes
+/// rollback temporarily impossible. The error must keep that ownership.
+#[test]
+fn blocked_creation_cleanup_keeps_handles_until_retry_succeeds() {
+    struct Interposed<'a> {
+        memory: &'a Memory,
+        use_lease: bool,
+        mapped: Cell<bool>,
+        snapshot: RefCell<Option<nw_memory::MappingSnapshot>>,
+        lease: RefCell<Option<nw_memory::CpuLease>>,
+    }
+    impl Port for Interposed<'_> {
+        fn allocate(&self, n: usize) -> Result<BackingId, MemoryError> {
+            if self.use_lease && self.mapped.get() {
+                return Err(MemoryError::Busy);
+            }
+            Port::allocate(self.memory, n)
+        }
+        fn map(&self, range: ByteRange, backing: BackingId) -> Result<Mapping, MemoryError> {
+            let map = Port::map(self.memory, range, backing)?;
+            self.mapped.set(true);
+            if self.use_lease {
+                self.lease.replace(Some(self.memory.try_lease_read(map)?));
+            } else {
+                self.snapshot
+                    .replace(Some(self.memory.snapshot_mappings(128)?));
+            }
+            Ok(map)
+        }
+        fn write(&self, address: GuestVa, bytes: &[u8]) -> Result<(), MemoryError> {
+            Port::write(self.memory, address, bytes)
+        }
+        fn unmap(&self, map: Mapping) -> Result<(), MemoryError> {
+            Port::unmap(self.memory, map)
+        }
+        fn free(&self, backing: BackingId) -> Result<(), MemoryError> {
+            Port::free(self.memory, backing)
+        }
+    }
+    for backend in BACKENDS {
+        for use_lease in [false, true] {
+            let memory = Memory::with_backend(1 << 20, backend);
+            let port = Interposed {
+                memory: &memory,
+                use_lease,
+                mapped: Cell::new(false),
+                snapshot: RefCell::new(None),
+                lease: RefCell::new(None),
+            };
+            let t = templates();
+            let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+            let mut error = ThreadPool::new_with(&port, &memory, plan(), &refs, config(1))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.error(),
+                Error::Rollback {
+                    cause: MemoryError::Busy,
+                    cleanup: MemoryError::Busy
+                }
+            );
+            assert_eq!(error.pending_regions(), 1);
+            let blocked = memory.stats().unwrap();
+            assert_eq!((blocked.mappings, blocked.backings), (1, 1));
+            assert_eq!(error.retry_cleanup(), Err(Error::Memory(MemoryError::Busy)));
+            assert_eq!(error.pending_regions(), 1);
+            assert_eq!(memory.stats().unwrap(), blocked);
+            drop(port.snapshot.take());
+            drop(port.lease.take());
+            error.retry_cleanup().unwrap();
+            error.retry_cleanup().unwrap();
+            assert_eq!(error.pending_regions(), 0);
+            assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+            let mut retry = ThreadPool::new(&memory, plan(), &refs, config(1)).unwrap();
+            retry.close().unwrap();
+            assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+        }
+    }
+}
+
+#[test]
+fn creation_cleanup_retries_free_without_repeating_a_successful_unmap() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(1 << 20, backend);
+        let mut regions = Vec::new();
+        add_region(&memory, &mut regions, BASE.0, STACK).unwrap();
+        let port = Faulty::new(&memory, 1, false); // unmap succeeds, free fails
+        assert_eq!(
+            release_regions(&port, &mut regions),
+            Err(MemoryError::Host(-7))
+        );
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].mapping.is_none());
+        let mut error = PoolCreateError {
+            error: Error::Rollback {
+                cause: MemoryError::Busy,
+                cleanup: MemoryError::Host(-7),
+            },
+            cleanup: Some(Cleanup {
+                memory: memory.clone(),
+                regions,
+            }),
+        };
+        let before = memory.stats().unwrap();
+        assert_eq!((before.mappings, before.backings), (0, 1));
+        error.retry_cleanup().unwrap();
+        assert_eq!(error.pending_regions(), 0);
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
     }
 }
 
@@ -662,7 +786,9 @@ fn window_over_the_fixture_tls_range_is_rejected() {
         crate::SERVICE.0 - LAYOUT_PAGE * 4,
     ] {
         assert_eq!(
-            ThreadPool::new(&memory, plan(), &refs, at(base)).err(),
+            ThreadPool::new(&memory, plan(), &refs, at(base))
+                .err()
+                .map(|error| error.error()),
             Some(Error::Config),
             "{base:#x}"
         );
