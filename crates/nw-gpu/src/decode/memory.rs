@@ -28,6 +28,9 @@ pub(super) struct CommandMemory<'m> {
     fetched: BTreeMap<BackingId, Intervals>,
     written: BTreeMap<BackingId, Intervals>,
     translated: usize,
+    /// Reused by every fetch and write, so translating allocates at most
+    /// once per decode plus amortized growth.
+    spans: Vec<Span>,
 }
 
 impl<'m> CommandMemory<'m> {
@@ -46,14 +49,17 @@ impl<'m> CommandMemory<'m> {
             fetched: BTreeMap::new(),
             written: BTreeMap::new(),
             translated: 0,
+            spans: Vec::new(),
         })
     }
 
-    fn spans(&mut self, r: ByteRange, write: bool) -> Result<Vec<Span>, Reason> {
+    /// Translates `r` into `self.spans`, replacing its contents.
+    fn spans(&mut self, r: ByteRange, write: bool) -> Result<(), Reason> {
         let (mut guest, end) = bounds(r);
         let entries = self.table.entries();
         let mut index = entries.partition_point(|e| bounds(e.mapping.range()).1 <= guest);
-        let mut spans = Vec::new();
+        let spans = &mut self.spans;
+        spans.clear();
         while guest < end {
             // Charge before inspecting or allocating each span, including on
             // failure. Large repeated DMA ranges cannot multiply D by M.
@@ -92,12 +98,12 @@ impl<'m> CommandMemory<'m> {
             guest += len;
             index += 1;
         }
-        Ok(spans)
+        Ok(())
     }
 
     pub(super) fn fetch(&mut self, range: ByteRange, bytes: &mut [u8]) -> Result<(), Reason> {
-        let spans = self.spans(range, false)?;
-        for span in &spans {
+        self.spans(range, false)?;
+        for span in &self.spans {
             if let Some(offset) = self
                 .written
                 .get(&span.backing)
@@ -122,7 +128,7 @@ impl<'m> CommandMemory<'m> {
         }
         // All fetched backing leases remain pinned, including earlier buffers.
         // Thus every copied command byte coexists at the last lease acquisition.
-        for span in spans {
+        for span in &self.spans {
             let start = (span.guest - range.start().0) as usize;
             let end = start + span.bytes.len() as usize;
             self.leases[&span.mapping]
@@ -140,7 +146,8 @@ impl<'m> CommandMemory<'m> {
     }
 
     pub(super) fn record(&mut self, range: ByteRange) -> Result<(), Reason> {
-        for span in self.spans(range, true)? {
+        self.spans(range, true)?;
+        for span in &self.spans {
             if let Some(offset) = self
                 .fetched
                 .get(&span.backing)

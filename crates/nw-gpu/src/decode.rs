@@ -18,12 +18,15 @@
 //!   with a reason code, never skipped.
 use crate::{Packet, pm4, pm4::op};
 mod memory;
+mod state;
 use memory::CommandMemory;
 pub use memory::{MAX_MAPPINGS, MAX_TRANSLATED_SPANS};
 use nw_memory::{ByteRange, GuestVa, Memory};
+use state::{Kind, Shadow};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    time::{Duration, Instant},
 };
 
 /// The submitted buffer may call indirect buffers, which may not call further,
@@ -69,8 +72,6 @@ pub mod reg {
     pub const COMPUTE_PGM_LO: u32 = 0x20C;
     pub const COMPUTE_PGM_HI: u32 = 0x20D;
 }
-
-const COMPUTE_REGISTERS: Range<u32> = reg::COMPUTE_NUM_THREAD_X..reg::COMPUTE_PGM_HI + 1;
 
 /// Where a packet came from: an index into [`Decoded::buffers`] and the dword
 /// offset of its header in that buffer.
@@ -147,7 +148,7 @@ pub enum Reason {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decoded {
     /// The guest range of each fetched buffer, in fetch order. Their words are
     /// not kept: commands carry everything decoded from them.
@@ -323,84 +324,224 @@ impl Op {
 /// Mapping metadata and fetched backing contents stay pinned until return.
 /// The returned IR is not a reservation for later execution; its caller must
 /// provide submission ordering and execution-time memory ownership separately.
+///
+/// This is a one-shot [`Decoder`]. Decoding a stream of submissions with one
+/// `Decoder` reuses its buffers instead.
 pub fn decode(memory: &Memory, queue: Queue, root: GuestVa, dwords: u32) -> Result<Decoded, Error> {
-    let mut d = Decoder {
-        memory: CommandMemory::new(memory).map_err(|reason| Error { at: None, reason })?,
-        queue,
-        buffers: Vec::new(),
-        fetched_dwords: 0,
-        shader_work: false,
-        scratch: Vec::new(),
-        state: State::default(),
-        commands: Vec::new(),
-        data: Vec::new(),
-    };
-    let (buffer, words) = d
-        .fetch(root.0, dwords)
-        .map_err(|reason| Error { at: None, reason })?;
-    // Explicit stack: guest input never controls recursion.
-    let mut stack = vec![Frame {
-        buffer,
-        words,
-        position: 0,
-        chains: BTreeSet::new(),
-    }];
-    while let Some(frame) = stack.last_mut() {
-        if frame.position == frame.words.len() {
-            stack.pop();
-            continue;
-        }
-        let at = Location {
-            buffer: frame.buffer,
-            offset: frame.position,
-        };
-        let fail = |reason| Error {
-            at: Some(at),
-            reason,
-        };
-        let packet =
-            crate::packet_at(&frame.words, frame.position).map_err(|e| fail(Reason::Framing(e)))?;
-        let next = d.packet(&packet, at).map_err(fail)?;
-        frame.position += 1 + packet.payload.len();
-        match next {
-            Next::Continue => {}
-            Next::Call { address, dwords } => {
-                if stack.len() > MAX_CALL_DEPTH {
-                    return Err(fail(Reason::CallDepth));
-                }
-                let (buffer, words) = d.fetch(address, dwords).map_err(fail)?;
-                stack.push(Frame {
-                    buffer,
-                    words,
-                    position: 0,
-                    chains: BTreeSet::new(),
-                });
-            }
-            Next::Chain { address, dwords } => {
-                // A chain never returns, so the rest of this buffer is unused.
-                // Revisiting a target at the same level can only loop until the
-                // budget runs out. Each call starts a new level, so calling one
-                // chained buffer twice is not a cycle.
-                if !frame.chains.insert((address, dwords)) {
-                    return Err(fail(Reason::ChainCycle { address }));
-                }
-                let (buffer, words) = d.fetch(address, dwords).map_err(fail)?;
-                frame.buffer = buffer;
-                frame.words = words;
-                frame.position = 0;
-            }
+    let mut decoder = Decoder::new();
+    decoder.decode(memory, queue, root, dwords)?;
+    Ok(decoder.out)
+}
+
+/// Counters of one [`Decoder::decode`] call, successful or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Wall time of the call. Every other counter is deterministic.
+    pub time: Duration,
+    /// Packets framed, including fillers, NOPs and a rejected last packet.
+    pub packets: u64,
+    pub buffers: u64,
+    pub dwords: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    /// Register values written by `SET_*_REG` packets.
+    pub register_writes: u64,
+    /// Register groups rehashed for pipeline keys.
+    pub groups_rehashed: u64,
+    /// Times one of the decoder's reused buffers had to grow. Zero once the
+    /// decoder has seen a submission at least as large. The memory snapshot's
+    /// own per-call bookkeeping isn't included; see `docs/GPU_COMMANDS.md`.
+    pub buffer_growths: u64,
+}
+
+/// The register-state key at a draw or dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineKey {
+    /// Index of the draw or dispatch in [`Decoded::commands`].
+    pub command: usize,
+    /// For a draw, a hash of every register except compute SH registers; for
+    /// a dispatch, of every register except context and graphics SH
+    /// registers. Unwritten registers hash differently from written zeros.
+    /// Equal register state gives equal keys; different state gives
+    /// different keys up to 64-bit hash collisions.
+    pub key: u64,
+}
+
+/// Decodes submissions one after another, reusing its buffers, a shadow
+/// register file and pipeline keys.
+///
+/// Each submission starts from empty state, exactly as [`decode`] does: no
+/// register, index or instance state carries over from an earlier one.
+pub struct Decoder {
+    regs: Shadow,
+    /// Words of the buffer at each call level.
+    words: [Vec<u32>; MAX_CALL_DEPTH + 1],
+    /// Reused read buffer, so fetching doesn't allocate bytes per buffer.
+    scratch: Vec<u8>,
+    stack: Vec<Frame>,
+    out: Decoded,
+    keys: Vec<PipelineKey>,
+    stats: Stats,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self {
+            regs: Shadow::new(),
+            words: Default::default(),
+            scratch: Vec::new(),
+            stack: Vec::new(),
+            out: Decoded::default(),
+            keys: Vec::new(),
+            stats: Stats::default(),
         }
     }
-    Ok(Decoded {
-        buffers: d.buffers,
-        commands: d.commands,
-        data: d.data,
-    })
+
+    /// Decodes like [`decode`], with the same result. The output stays valid
+    /// until the next call.
+    ///
+    /// Cost: as [`decode`], plus O(1) per register value, and per draw or
+    /// dispatch O(members of the register groups written since the last
+    /// one). Resetting state costs O(registers written by the previous
+    /// submission). Register writes, draws and dispatches allocate nothing
+    /// once the buffers have grown to the submission's size.
+    pub fn decode(
+        &mut self,
+        memory: &Memory,
+        queue: Queue,
+        root: GuestVa,
+        dwords: u32,
+    ) -> Result<&Decoded, Error> {
+        let start = Instant::now();
+        let result = self.run(memory, queue, root, dwords);
+        self.stats.time = start.elapsed();
+        result.map(|()| &self.out)
+    }
+
+    /// The key at each draw and dispatch of the last successful decode, in
+    /// command order.
+    pub fn pipeline_keys(&self) -> &[PipelineKey] {
+        &self.keys
+    }
+
+    /// Counters of the last call.
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// A register's shadow value at the end of the last decode: `None` if
+    /// the submission didn't write it, `CLEAR_STATE` cleared it since, or the
+    /// offset is outside the space.
+    pub fn register(&self, space: RegSpace, offset: u32) -> Option<u32> {
+        (offset < space.bounds().1)
+            .then(|| self.regs.get(space, offset))
+            .flatten()
+    }
+
+    fn run(
+        &mut self,
+        memory: &Memory,
+        queue: Queue,
+        root: GuestVa,
+        dwords: u32,
+    ) -> Result<(), Error> {
+        let Self {
+            regs,
+            words,
+            scratch,
+            stack,
+            out,
+            keys,
+            stats,
+        } = self;
+        out.buffers.clear();
+        out.commands.clear();
+        out.data.clear();
+        keys.clear();
+        stack.clear();
+        regs.reset();
+        *stats = Stats::default();
+        let mut d = Pass {
+            memory: CommandMemory::new(memory).map_err(|reason| Error { at: None, reason })?,
+            queue,
+            fetched_dwords: 0,
+            shader_work: false,
+            scratch,
+            state: State::default(),
+            regs,
+            out,
+            keys,
+            stats,
+        };
+        let buffer = d
+            .fetch(root.0, dwords, &mut words[0])
+            .map_err(|reason| Error { at: None, reason })?;
+        // Explicit stack: guest input never controls recursion.
+        stack.push(Frame {
+            buffer,
+            position: 0,
+            chains: BTreeSet::new(),
+        });
+        while let Some(level) = stack.len().checked_sub(1) {
+            let frame = &mut stack[level];
+            let current = &words[level];
+            if frame.position == current.len() {
+                stack.pop();
+                continue;
+            }
+            let at = Location {
+                buffer: frame.buffer,
+                offset: frame.position,
+            };
+            let fail = |reason| Error {
+                at: Some(at),
+                reason,
+            };
+            let packet =
+                crate::packet_at(current, frame.position).map_err(|e| fail(Reason::Framing(e)))?;
+            d.stats.packets += 1;
+            let next = d.packet(&packet, at).map_err(fail)?;
+            frame.position += 1 + packet.payload.len();
+            match next {
+                Next::Continue => {}
+                Next::Call { address, dwords } => {
+                    if level == MAX_CALL_DEPTH {
+                        return Err(fail(Reason::CallDepth));
+                    }
+                    let buffer = d
+                        .fetch(address, dwords, &mut words[level + 1])
+                        .map_err(fail)?;
+                    stack.push(Frame {
+                        buffer,
+                        position: 0,
+                        chains: BTreeSet::new(),
+                    });
+                }
+                Next::Chain { address, dwords } => {
+                    // A chain never returns, so the rest of this buffer is unused.
+                    // Revisiting a target at the same level can only loop until the
+                    // budget runs out. Each call starts a new level, so calling one
+                    // chained buffer twice is not a cycle.
+                    if !frame.chains.insert((address, dwords)) {
+                        return Err(fail(Reason::ChainCycle { address }));
+                    }
+                    frame.buffer = d.fetch(address, dwords, &mut words[level]).map_err(fail)?;
+                    frame.position = 0;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Frame {
     buffer: usize,
-    words: Vec<u32>,
     position: usize,
     /// Chain targets taken at this call level.
     chains: BTreeSet<(u64, u32)>,
@@ -412,23 +553,35 @@ enum Next {
     Chain { address: u64, dwords: u32 },
 }
 
-struct Decoder<'m> {
+/// One decode call's state, borrowing the [`Decoder`]'s reused parts.
+struct Pass<'d, 'm> {
     memory: CommandMemory<'m>,
     queue: Queue,
-    buffers: Vec<ByteRange>,
     fetched_dwords: usize,
     /// A dispatch or draw has been decoded, so later fetches may see bytes a
     /// shader is yet to write.
     shader_work: bool,
-    /// Reused read buffer, so fetching doesn't allocate bytes per buffer.
-    scratch: Vec<u8>,
+    scratch: &'d mut Vec<u8>,
     state: State,
-    commands: Vec<Command>,
-    data: Vec<u32>,
+    regs: &'d mut Shadow,
+    out: &'d mut Decoded,
+    keys: &'d mut Vec<PipelineKey>,
+    stats: &'d mut Stats,
 }
 
-impl Decoder<'_> {
-    fn fetch(&mut self, address: u64, dwords: u32) -> Result<(usize, Vec<u32>), Reason> {
+/// Makes room for `additional` more items, counting a growth when `v` must
+/// reallocate. `Vec::reserve` grows by amortized doubling.
+fn reserve<T>(v: &mut Vec<T>, additional: usize, growths: &mut u64) {
+    if v.capacity() - v.len() < additional {
+        *growths += 1;
+        v.reserve(additional);
+    }
+}
+
+impl Pass<'_, '_> {
+    /// Fetches a buffer into `words`, replacing its contents, and returns its
+    /// index in [`Decoded::buffers`].
+    fn fetch(&mut self, address: u64, dwords: u32, words: &mut Vec<u32>) -> Result<usize, Reason> {
         if dwords == 0 {
             return Err(Reason::EmptyBuffer);
         }
@@ -437,29 +590,61 @@ impl Decoder<'_> {
         }
         let range = range(address, u64::from(dwords) * 4)?;
         let total = self.fetched_dwords + dwords as usize;
-        if total > MAX_SUBMISSION_DWORDS || self.buffers.len() == MAX_BUFFERS {
+        if total > MAX_SUBMISSION_DWORDS || self.out.buffers.len() == MAX_BUFFERS {
             return Err(Reason::Budget);
         }
         if self.shader_work {
             return Err(Reason::FetchAfterShaderWork { address });
         }
-        let bytes = &mut self.scratch;
+        let growths = &mut self.stats.buffer_growths;
+        let bytes = &mut *self.scratch;
+        bytes.clear();
+        reserve(bytes, dwords as usize * 4, growths);
         bytes.resize(dwords as usize * 4, 0);
         self.memory.fetch(range, bytes)?;
-        let words = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| u32::from_le_bytes(b))
-            .collect();
+        words.clear();
+        reserve(words, dwords as usize, growths);
+        words.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b)),
+        );
         self.fetched_dwords = total;
-        self.buffers.push(range);
-        Ok((self.buffers.len() - 1, words))
+        reserve(&mut self.out.buffers, 1, growths);
+        self.out.buffers.push(range);
+        self.stats.buffers += 1;
+        self.stats.dwords += u64::from(dwords);
+        Ok(self.out.buffers.len() - 1)
     }
 
     /// Records a write by a packet, rejecting writes to fetched commands.
     fn record(&mut self, range: ByteRange) -> Result<(), Reason> {
         self.memory.record(range)
+    }
+
+    /// Appends register or `WRITE_DATA` values to [`Decoded::data`].
+    fn data(&mut self, values: &[u32]) -> Range<usize> {
+        let start = self.out.data.len();
+        reserve(
+            &mut self.out.data,
+            values.len(),
+            &mut self.stats.buffer_growths,
+        );
+        self.out.data.extend_from_slice(values);
+        start..self.out.data.len()
+    }
+
+    /// Records the pipeline key of the draw or dispatch about to be pushed.
+    fn key(&mut self, kind: Kind) {
+        let (key, rehashed) = self.regs.key(kind);
+        self.stats.groups_rehashed += rehashed;
+        reserve(self.keys, 1, &mut self.stats.buffer_growths);
+        self.keys.push(PipelineKey {
+            command: self.out.commands.len(),
+            key,
+        });
     }
 }
 
@@ -527,11 +712,9 @@ mod initiator {
     pub const SUPPORTED: u32 = COMPUTE_SHADER_EN | FORCE_START_AT_000 | ORDER_MODE | CS_W32_EN;
 }
 
+/// Packet state other than registers, which live in the shadow.
 #[derive(Default)]
 struct State {
-    /// The SH registers the decoder reads, COMPUTE_NUM_THREAD_X through
-    /// COMPUTE_PGM_HI. Others are only passed on as commands.
-    compute: [Option<u32>; COMPUTE_REGISTERS.end as usize - COMPUTE_REGISTERS.start as usize],
     index_type: Option<IndexType>,
     index_base: Option<u64>,
     index_count: Option<u32>,
@@ -540,16 +723,17 @@ struct State {
     indirect_base: [Option<u64>; 2],
 }
 
-impl State {
-    fn register(&self, offset: u32, what: &'static str) -> Result<u32, Reason> {
-        self.compute[(offset - COMPUTE_REGISTERS.start) as usize]
+impl Shadow {
+    /// An SH register the decoder reads.
+    fn sh(&self, offset: u32, what: &'static str) -> Result<u32, Reason> {
+        self.get(RegSpace::Sh, offset)
             .ok_or(Reason::MissingState { what })
     }
 
     /// One `COMPUTE_NUM_THREAD_*` value: a full group size of 1 to 65,535
     /// threads, with no partial group.
     fn threads(&self, offset: u32, what: &'static str, opcode: u32) -> Result<u32, Reason> {
-        let value = self.register(offset, what)?;
+        let value = self.sh(offset, what)?;
         let field = match value {
             0 => "zero threads",
             0x1_0000.. => "partial thread group",
@@ -559,7 +743,7 @@ impl State {
     }
 }
 
-impl Decoder<'_> {
+impl Pass<'_, '_> {
     fn packet(&mut self, packet: &Packet<'_>, at: Location) -> Result<Next, Reason> {
         if pm4::packet_type(packet.header) == 2 {
             return Ok(Next::Continue);
@@ -619,21 +803,14 @@ impl Decoder<'_> {
                 if offset as usize + values.len() > size as usize {
                     return Err(Reason::RegisterRange { opcode });
                 }
-                if space == RegSpace::Sh {
-                    for (i, &value) in values.iter().enumerate() {
-                        let register = offset + i as u32;
-                        if COMPUTE_REGISTERS.contains(&register) {
-                            state.compute[(register - COMPUTE_REGISTERS.start) as usize] =
-                                Some(value);
-                        }
-                    }
+                for (register, &value) in (offset..).zip(values) {
+                    self.regs.write(space, register, value);
                 }
-                let start = self.data.len();
-                self.data.extend_from_slice(values);
+                self.stats.register_writes += values.len() as u64;
                 Op::SetRegisters {
                     space,
                     offset,
-                    values: start..self.data.len(),
+                    values: self.data(values),
                 }
             }
             op::CLEAR_STATE => {
@@ -642,6 +819,7 @@ impl Decoder<'_> {
                 if p[0] != 0 {
                     return Err(unsupported("clear state command"));
                 }
+                self.regs.clear_context();
                 Op::ClearState
             }
             op::INDIRECT_BUFFER => {
@@ -716,14 +894,17 @@ impl Decoder<'_> {
                 if initiator & !initiator::SUPPORTED != 0 {
                     return Err(unsupported("dispatch initiator"));
                 }
-                let lo = state.register(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
-                let hi = state.register(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
+                let regs = &*self.regs;
+                let lo = regs.sh(reg::COMPUTE_PGM_LO, "COMPUTE_PGM_LO")?;
+                let hi = regs.sh(reg::COMPUTE_PGM_HI, "COMPUTE_PGM_HI")?;
                 let threads = [
-                    state.threads(reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X", opcode)?,
-                    state.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
-                    state.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
+                    regs.threads(reg::COMPUTE_NUM_THREAD_X, "COMPUTE_NUM_THREAD_X", opcode)?,
+                    regs.threads(reg::COMPUTE_NUM_THREAD_Y, "COMPUTE_NUM_THREAD_Y", opcode)?,
+                    regs.threads(reg::COMPUTE_NUM_THREAD_Z, "COMPUTE_NUM_THREAD_Z", opcode)?,
                 ];
                 self.shader_work = true;
+                self.stats.dispatches += 1;
+                self.key(Kind::Compute);
                 Op::Dispatch {
                     groups,
                     shader: GuestVa(u64::from(hi & 0xFF) << 40 | u64::from(lo) << 8),
@@ -875,6 +1056,8 @@ impl Decoder<'_> {
                     return Err(unsupported("draw initiator"));
                 }
                 self.shader_work = true;
+                self.stats.draws += 1;
+                self.key(Kind::Graphics);
                 Op::Draw(draw)
             }
             op::WRITE_DATA => {
@@ -894,11 +1077,9 @@ impl Decoder<'_> {
                 let values = &p[3..];
                 let dst = aligned(address(p[1], p[2])?, values.len() as u64 * 4, 4)?;
                 self.record(dst)?;
-                let start = self.data.len();
-                self.data.extend_from_slice(values);
                 Op::WriteData {
                     dst,
-                    values: start..self.data.len(),
+                    values: self.data(values),
                 }
             }
             op::WAIT_REG_MEM => {
@@ -1043,7 +1224,8 @@ impl Decoder<'_> {
             }
             _ => return Err(Reason::UnsupportedOpcode(opcode)),
         };
-        self.commands.push(Command { at, op });
+        reserve(&mut self.out.commands, 1, &mut self.stats.buffer_growths);
+        self.out.commands.push(Command { at, op });
         Ok(Next::Continue)
     }
 }

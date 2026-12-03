@@ -8,12 +8,18 @@ public AMD PM4 packet layouts; no further RPS5E code was imported for it.
 Decoding is not execution. A `Decoded` value is neither submitted nor
 GPU-complete; those states belong to the [scheduler](GPU_SCHEDULING.md).
 
+`nw_gpu::decode::Decoder` decodes a stream of submissions with the same result
+as `decode`, reusing its buffers between them. It also keeps a shadow register
+file, a pipeline key for each draw and dispatch, and per-submission counters
+(see "Shadow registers and pipeline keys" and "Decode cost" below). `decode`
+is a one-shot `Decoder`.
+
 ## Supported subset
 
 | Packets | Result |
 | --- | --- |
-| `SET_CONFIG_REG`, `SET_SH_REG`, `SET_CONTEXT_REG`, `SET_UCONFIG_REG` | `SetRegisters`, checked against each space's size. Values are kept in `Decoded::data`. |
-| `CLEAR_STATE` with command zero | `ClearState`. Compute (SH) registers are unaffected; push/pop are rejected. |
+| `SET_CONFIG_REG`, `SET_SH_REG`, `SET_CONTEXT_REG`, `SET_UCONFIG_REG` | `SetRegisters`, checked against each space's size. Values are kept in `Decoded::data` and written to the shadow register file. |
+| `CLEAR_STATE` with command zero | `ClearState`. Context registers become unwritten in the shadow; their defaults aren't guessed. Other registers are unaffected; push/pop are rejected. |
 | `INDIRECT_BUFFER` | A call returns to the caller; a chain replaces the rest of the current buffer. Graphics reserves bit 23 (must be zero); compute requires that valid bit. Only size, chain and compute-valid controls are accepted. |
 | `DISPATCH_DIRECT`, `DISPATCH_INDIRECT` | `Dispatch` with direct or indirect group counts, the program address from `COMPUTE_PGM_LO/HI`, the thread counts and wave32. On the graphics queue an indirect dispatch takes an offset from `SET_BASE` (index 1); on the compute queue it carries the argument address itself, and `SET_BASE` is rejected. |
 | `INDEX_TYPE`, `INDEX_BASE`, `INDEX_BUFFER_SIZE`, `NUM_INSTANCES`, `DRAW_INDEX_AUTO`, `DRAW_INDEX_2`, `DRAW_INDIRECT`, `DRAW_INDEX_INDIRECT` | `Draw` with its vertex, index and argument ranges. |
@@ -109,9 +115,123 @@ Register writes cost O(1) per value. There is no recursion: nested
 buffers use an explicit stack, and each level keeps its own chain targets.
 
 Memory is the commands and data produced, which are O(D), plus the words of at
-most two buffers at once: a buffer's words are dropped once it has been decoded,
-and `Decoded::buffers` keeps only each buffer's guest range. One read buffer is
-reused for every fetch.
+most two buffers at once: one words buffer per call level, overwritten by the
+next buffer at that level. `Decoded::buffers` keeps only each buffer's guest
+range. One read buffer is reused for every fetch, and one span list for every
+address translation.
+
+## Shadow registers and pipeline keys
+
+Every `SET_*_REG` value is written to a shadow of all four register spaces
+(21,504 registers: 84 KiB of values plus a written bit each). The decoder reads
+`COMPUTE_NUM_THREAD_*` and `COMPUTE_PGM_LO/HI` from it, and
+`Decoder::register` returns a value at the end of a decode. Each submission
+starts with every register unwritten, as before: a dispatch whose program was
+set only by an earlier submission still fails with `MissingState`.
+
+Registers are partitioned into groups, each with a dirty bit. A write that
+changes a register's value, or writes it for the first time, marks its group
+dirty; rewriting the current value does nothing. At each draw or dispatch the
+dirty groups are rehashed and the key is updated: it is the wrapping sum of
+every group's hash, so a group's old hash is subtracted and its new one added.
+`Decoder::pipeline_keys` lists the key of each draw and dispatch with its
+command index.
+
+| Group | Registers (offsets in their space) |
+| --- | --- |
+| depth-stencil | context 0x000–0x01F, 0x10B–0x10E, 0x200–0x201, 0x203 |
+| viewport | context 0x080–0x08D, 0x090–0x0D3, 0x10F–0x186 (scissors, viewport transforms, clip planes) |
+| blend | context 0x08E–0x08F, 0x105–0x108, 0x1E0–0x1E7, 0x202 |
+| raster | context 0x204–0x20F, 0x280–0x2FF |
+| pixel-interface | context 0x191–0x1C5 (pixel shader inputs and export formats) |
+| render-targets | context 0x318–0x38F |
+| ps/vs/gs/hs-program | SH: each stage's 64-register block except its user data (GS includes ES, HS includes LS) |
+| ps/vs/gs/hs-user-data | SH: each stage's 32 user-data registers |
+| compute-program | SH 0x200–0x23F |
+| compute-user-data | SH 0x240–0x24F |
+| primitive | uconfig 0x240–0x25F (primitive type, index type, instances) |
+| other | every remaining register, in its aligned 64-register chunk |
+
+Ranges follow AMD's public GFX10 register map. A wrong boundary only moves a
+register to another group: every register belongs to exactly one group, so the
+key covers all state regardless. Unnamed registers are chunked so a write to one
+rehashes at most 64 values.
+
+A draw's key covers every register except compute SH registers; a dispatch's
+covers every register except context and graphics SH registers. Config and
+uconfig registers count for both. An unwritten register hashes differently from
+a written zero. Equal state gives equal keys; different state gives different
+keys up to 64-bit hash collisions, so a cache that must never alias two states
+has to confirm a hit.
+
+The key is deliberately conservative: it includes user data and surface
+addresses, which a pipeline doesn't depend on. Narrowing it waits for the
+binding model (#111's next slice), which decides what is bound per draw.
+
+## Decode cost
+
+`Decoder::stats` returns per-submission counters: wall time, packets, buffers,
+dwords, draws, dispatches, register values written, groups rehashed and reused
+buffer growths. Only the time is nondeterministic.
+
+| Operation | Cost |
+| --- | --- |
+| Register value | O(1): one store, one compare and two bit sets |
+| Draw or dispatch | O(G/64 + members of the dirty groups), for G = 353 groups; each named group has at most 202 registers and each chunk at most 64 |
+| Start of a submission | O(registers written by the previous one) to unwrite them |
+| `Decoder::new` | O(R) for R = 21,504 registers: one zeroed allocation. The unwritten state's group hashes are computed at compile time. |
+
+In steady state a reused `Decoder` allocates nothing for register writes, draws
+and dispatches: commands, data, keys, buffer ranges and fetched words go into
+buffers kept from the previous submission. A submission still allocates five
+times, whatever its size: the mapping snapshot, the span list, and one node each
+of the lease map, the fetched-backing map and that backing's interval set.
+`WRITE_DATA`, `DMA_DATA` and `RELEASE_MEM` destinations grow the written-range
+sets, amortized O(1) allocations per new disjoint range. `Stats::buffer_growths`
+counts the decoder's own buffer reallocations, which are zero once it has seen
+a submission at least as large; process-wide allocations are counted by the
+test binary's allocator.
+
+`tests/decode_cost.rs` checks that the one-shot decoder's output on 2,000
+random authored submissions matches a digest recorded from the decoder before
+#111, strict failures included. It checks that a reused `Decoder` returns the
+same results and keys as a fresh one, and that the counters of an authored frame
+are exact. It also asserts that a steady-state frame of 1,000, 4,000 or 16,000
+draws makes exactly five allocations with no buffer growth.
+`src/decode/state/tests.rs` checks that the incremental keys equal a full
+recompute across 200,000 random writes, resets, clears and key reads. Twenty
+deliberate mistakes were each caught by a test. They include a skipped dirty or
+touched bit, a stale group hash, a missing reset or `CLEAR_STATE`, a written
+zero hashing as unwritten, a dropped register space, keys kept between
+submissions and a missed growth count.
+
+The benchmark decodes an authored frame: per draw, four pixel user-data
+registers and `DRAW_INDEX_2`; blend every 4th draw, the viewport every 16th, the
+pixel program every 64th and a dispatch every 32nd. Run it in release:
+
+```powershell
+cargo test --release -p nw-gpu --test decode_cost -- --ignored --nocapture
+```
+
+These measurements are CPU-only, on an AMD Ryzen 5 7600 under Windows 11, in
+release. Each value is the p50 of 500 decodes after 50 warm-up decodes. The
+pre-#111 decoder was built from the same benchmark with the earlier source, and
+the two binaries ran one after the other. Of three alternating runs, this table
+is the quietest. The other runs varied by up to 2x, because other work was
+running on the host.
+
+| Draws (packets) | Before: one-shot | After: reused `Decoder` | After: one-shot | Allocations per frame: before → reused |
+| --- | --- | --- | --- | --- |
+| 1,000 (2,364) | 80 µs (80 ns/draw) | 83 µs (83 ns/draw) | 201 µs | 32 → 5 |
+| 4,000 (9,442) | 359 µs (90 ns/draw) | 341 µs (85 ns/draw) | 469 µs | 36 → 5 |
+| 16,000 (37,754) | 1,228 µs (77 ns/draw) | 1,357 µs (85 ns/draw) | 2,445 µs | 40 → 5 |
+
+A reused `Decoder` costs about 35 ns per packet, the same as before within
+the noise. It now also shadows every register and computes a key per draw, with
+1.33 groups rehashed per draw in this frame, and its allocations per frame no
+longer grow with the frame. One-shot `decode` is slower than before: each call
+builds the shadow, the key list and every buffer from nothing. No runtime caller
+uses it; per-frame callers keep a `Decoder`.
 
 ## Evidence
 
@@ -168,3 +288,5 @@ The fixes use independently written checks and authored fixtures.
 - Compute queue specifics beyond its indirect dispatch form and rejecting
   graphics-only packets.
 - Fetching buffers after shader work (see "Fetch timing").
+- Narrowing the pipeline key to pipeline state once the binding model is
+  chosen, and confirming key hits in a pipeline cache (#111).
