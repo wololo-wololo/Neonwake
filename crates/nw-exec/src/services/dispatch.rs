@@ -86,6 +86,9 @@ pub enum Service {
     ErrnoLocation,
     /// FreeBSD amd64 POSIX clock subset: (clock id, timespec output) -> int.
     PosixClockGettime,
+    /// `(pointer to { module: u64 LE, offset: u64 LE }) -> canonical TLS VA`.
+    /// Admitted static modules only; invalid input terminates the session.
+    StaticTlsGetAddr,
 }
 
 const I32: Arg = Arg::Int {
@@ -150,7 +153,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -178,6 +181,7 @@ impl Service {
         Self::KeyGetValue,
         Self::ErrnoLocation,
         Self::PosixClockGettime,
+        Self::StaticTlsGetAddr,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -215,6 +219,13 @@ impl Service {
             Self::KeyGetValue => signature(&[I32], WORD),
             // Decode the numeric VA first; clock selection precedes copy-out.
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
+            Self::StaticTlsGetAddr => signature(
+                &[Arg::In {
+                    len: Len::Fixed(16),
+                    null: Null::Rejected,
+                }],
+                WORD,
+            ),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -635,6 +646,18 @@ impl Dispatcher {
         coordinator.respond(sealed, participant, step)
     }
 
+    /// The session binds resolver authority from the exact GuestThread it just
+    /// attached/adopted, before launching it. External drivers do not gain it
+    /// merely by supplying a participant id and an errno address.
+    pub(crate) fn bind_tls<P: MemoryPort + 'static>(
+        &mut self,
+        guest: &crate::thread::GuestThread<P>,
+    ) -> Result<(), Error> {
+        self.sync
+            .threads
+            .bind_tls(guest.id(), guest.tls_resolver(&self.owner)?)
+    }
+
     /// Drivers answer through [`Self::answer`], which sees every call: an
     /// import served here can begin a thread's exit, whose later steps
     /// (`Call::Returned`, `Call::Exiting`) [`Sealed::requests`] does not show.
@@ -657,6 +680,19 @@ impl Dispatcher {
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
         let answer = match service {
+            Service::StaticTlsGetAddr => {
+                // Copy through sealed canonical access, then release its lock
+                // before taking the pool lock (thread admission takes pool first).
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::UnsupportedProfile)?;
+                let pair = args.input(0).ok_or(Error::Host)?;
+                let pair: &[u8; 16] = pair.try_into().map_err(|_| Error::Host)?;
+                let words = pair.as_chunks::<8>().0;
+                let module = u64::from_le_bytes(words[0]);
+                let offset = u64::from_le_bytes(words[1]);
+                Ok(self.sync.threads.tls_address(participant, module, offset)?)
+            }
             Service::EventWait | Service::MutexLock | Service::MutexTrylock => {
                 match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
                     Err(fault) => Err(Errno::of_fault(fault, false)),
@@ -875,7 +911,8 @@ impl Dispatcher {
             | Service::ThreadCreate
             | Service::ThreadExit
             | Service::ThreadJoin
-            | Service::KeySetValue => Err(Error::Host),
+            | Service::KeySetValue
+            | Service::StaticTlsGetAddr => Err(Error::Host),
         }
     }
 

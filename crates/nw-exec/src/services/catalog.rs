@@ -40,6 +40,7 @@ fn family(service: Service) -> u8 {
         ThreadCreate | ThreadExit | ThreadJoin | ThreadDetach | ThreadSelf | KeyCreate
         | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => 3,
         PosixClockGettime => 4,
+        StaticTlsGetAddr => 5,
     }
 }
 fn complete(f: u8) -> u32 {

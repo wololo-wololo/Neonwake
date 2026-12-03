@@ -825,3 +825,7 @@ failed at least one test. The review revision was checked the same way: the
 in-place word ignored for DTPMOD64 or DTPOFF64, added for TPOFF64, kind 21 or 36
 treated as not TLS, and the offset residue computed without `p_vaddr` or with
 its sign flipped; each was caught and the source restored exactly.
+
+The explicitly registered canonical static address provider is documented in
+[STATIC_TLS_SERVICE.md](STATIC_TLS_SERVICE.md). It resolves current-thread
+static module addresses without interpreting guest DTV contents.
