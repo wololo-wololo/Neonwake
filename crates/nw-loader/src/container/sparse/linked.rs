@@ -526,6 +526,8 @@ impl<'a> SparseProcessPlan<'a> {
 }
 
 #[cfg(test)]
+mod growth;
+#[cfg(test)]
 mod oracle;
 #[cfg(test)]
 mod tests;

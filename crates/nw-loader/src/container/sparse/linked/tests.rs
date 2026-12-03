@@ -244,3 +244,45 @@ fn finalization_failure_keeps_primary_and_actual_cleanup_error() {
         assert_eq!(report.suppressed_unmaps + report.suppressed_closes, 1);
     }
 }
+#[test]
+fn tls_calculation_capture_and_publication_faults_never_escape_storage() {
+    struct TestTls;
+    impl tls::Resolver for TestTls {
+        fn prepare(&mut self, _: &SparseProcessPlan<'_>, _: usize) -> Result<usize, tls::Error> {
+            Ok(0)
+        }
+        fn value(&self, _: tls::Request) -> Result<u64, tls::Error> {
+            Ok(1)
+        }
+    }
+    let mut import = Spec::importer();
+    import.attrs.clear();
+    import.symbols[0].kind = 6;
+    import.relocs = vec![(16, 1)];
+    let mut provider = Spec::provider();
+    provider.tls = true;
+    provider.symbols[0].kind = 6;
+    provider.symbols[0].value = 0;
+    let inputs = pair(&import, &provider);
+    for point in [
+        "tls-resolve",
+        "relocate",
+        "tls-snapshot",
+        "relro-protect",
+        "publish",
+    ] {
+        let (result, counts) = nw_host::fault_injection::with_fault("unused", 1, || {
+            process(&inputs, Backend::Host).link_tls_with(Default::default(), TestTls, |p| {
+                if p == point {
+                    Err(Error::Allocation)
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.cause, Error::Allocation);
+        assert_eq!(error.cleanup, None);
+        assert_eq!((counts.live_backings, counts.live_views), (0, 0));
+    }
+}
