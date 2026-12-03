@@ -1,0 +1,206 @@
+//! Event and mutex providers over the driver's wait table (#67 slice 7).
+//!
+//! Every object lives in one [`Waits`] table; this module only maps guest
+//! arguments to table operations and table results to guest codes. Timeouts
+//! are relative monotonic nanoseconds (`u64::MAX` is infinite, 0 polls), as
+//! FreeBSD's umtx operations take them without `UMTX_ABSTIME`.
+use super::errno::Errno;
+use super::waits::{Handle, Kind, Limits, Outcome, Timeout, Wait, WaitError, Waits, deadline};
+use crate::Error;
+use crate::coordinator::{MAX_PARTICIPANTS, ParticipantId, WaitToken};
+use nw_kernel::{Error as KernelError, GuestClock, Reset};
+use std::time::Duration;
+
+/// The timeout argument that never expires.
+pub const INFINITE: u64 = u64::MAX;
+/// The `reset` argument of event creation.
+pub const RESET_MANUAL: u64 = 0;
+pub const RESET_AUTO: u64 = 1;
+
+/// The guest code of a refused table operation. `Overflow` and a failed
+/// `block` are host failures, never guest codes.
+pub(super) fn refused(error: WaitError) -> Result<Errno, Error> {
+    Ok(match error {
+        WaitError::InvalidHandle | WaitError::WrongKind => Errno::EINVAL,
+        WaitError::Deadlock => Errno::EDEADLK,
+        WaitError::NotOwner => Errno::EPERM,
+        WaitError::Busy => Errno::EBUSY,
+        WaitError::Limit => Errno::EAGAIN,
+        WaitError::Overflow => return Err(Error::Host),
+        WaitError::Block(error) => return Err(error),
+    })
+}
+
+/// The guest code of a finished event wait or mutex lock. Join and sleep
+/// outcomes have no provider here; seeing one is a host failure.
+pub(super) fn finished(outcome: Outcome) -> Result<Result<u64, Errno>, Error> {
+    Ok(match outcome {
+        Outcome::Signaled | Outcome::Acquired => Ok(0),
+        Outcome::Timeout => Err(Errno::ETIMEDOUT),
+        Outcome::Deleted => Err(Errno::ECANCELED),
+        Outcome::Abandoned => Err(Errno::ENOTRECOVERABLE),
+        Outcome::Joined(_) | Outcome::Slept => return Err(Error::Host),
+    })
+}
+
+/// The wait table, the guest thread of each participant slot and the clock.
+pub(super) struct Objects {
+    pub(super) waits: Waits<WaitToken>,
+    threads: [Option<Handle>; MAX_PARTICIPANTS],
+    pub(super) clock: GuestClock,
+}
+
+/// What a sync call asks the dispatcher to do next.
+pub(super) enum Step {
+    /// Answer now.
+    Answer(Result<u64, Errno>),
+    /// The participant is blocked; [`Waits::complete_ready`] answers later.
+    Blocked,
+}
+
+impl Objects {
+    pub(super) fn new(clock: GuestClock, limits: Limits) -> Self {
+        Self {
+            waits: Waits::new(limits),
+            threads: [None; MAX_PARTICIPANTS],
+            clock,
+        }
+    }
+
+    /// Gives `participant` a guest thread: the caller identity of its waits
+    /// and of mutex ownership. A stand-in for the #66 thread lifecycle.
+    pub(super) fn attach(&mut self, participant: ParticipantId) -> Result<Handle, WaitError> {
+        let slot = &mut self.threads[participant.index()];
+        if slot.is_some() {
+            return Err(WaitError::Busy);
+        }
+        let thread = self.waits.thread()?;
+        *slot = Some(thread);
+        Ok(thread)
+    }
+    /// Records the exit of `participant`'s guest thread (its owned mutexes
+    /// become abandoned) and frees the slot.
+    pub(super) fn detach(
+        &mut self,
+        participant: ParticipantId,
+        value: u64,
+    ) -> Result<usize, WaitError> {
+        let slot = &mut self.threads[participant.index()];
+        let thread = slot.ok_or(WaitError::InvalidHandle)?;
+        let woken = self.waits.exit(thread, value)?;
+        *slot = None;
+        Ok(woken)
+    }
+    /// The guest thread of a calling participant. A participant that was
+    /// never attached is a driver bug, not a guest error.
+    fn caller(&self, participant: ParticipantId) -> Result<Handle, Error> {
+        self.threads[participant.index()].ok_or(Error::Host)
+    }
+
+    /// A handle argument of the expected kind, else EINVAL. O(log N).
+    fn object(&self, raw: u64, kind: Kind) -> Result<Handle, Errno> {
+        Handle::from_raw(raw)
+            .filter(|&handle| self.waits.kind(handle) == Some(kind))
+            .ok_or(Errno::EINVAL)
+    }
+
+    /// Creates an event; `reset` is RESET_MANUAL or RESET_AUTO, else
+    /// EINVAL. O(log N).
+    pub(super) fn event(&mut self, reset: u64, signaled: bool) -> Guest<Handle> {
+        let reset = match reset {
+            RESET_MANUAL => Reset::Manual,
+            RESET_AUTO => Reset::Auto,
+            _ => return Ok(Err(Errno::EINVAL)),
+        };
+        table(self.waits.event(reset, signaled))
+    }
+    /// Creates an unowned error-checking mutex. O(log N).
+    pub(super) fn mutex(&mut self) -> Guest<Handle> {
+        table(self.waits.mutex())
+    }
+    /// Undoes a creation whose handle could not be delivered.
+    pub(super) fn undo(&mut self, handle: Handle) -> Result<(), Error> {
+        self.waits.close(handle).map(drop).map_err(|_| Error::Host)
+    }
+    /// Signals an event (see [`Waits::signal`]). O(log N + k log W).
+    pub(super) fn signal(&mut self, raw: u64) -> Guest<u64> {
+        match self.object(raw, Kind::Event) {
+            Ok(event) => table(self.waits.signal(event).map(|_| 0)),
+            Err(errno) => Ok(Err(errno)),
+        }
+    }
+    /// Closes an event (its waiters get ECANCELED) or an unowned mutex
+    /// (an owned one is EBUSY). The handle is invalid afterward and never
+    /// reused. O(log N + k log W).
+    pub(super) fn close(&mut self, raw: u64, kind: Kind) -> Guest<u64> {
+        match self.object(raw, kind) {
+            Ok(handle) => table(self.waits.close(handle).map(|_| 0)),
+            Err(errno) => Ok(Err(errno)),
+        }
+    }
+    /// Unlocks a mutex the caller owns, handing it to the longest waiter.
+    /// O(log N + log W).
+    pub(super) fn unlock(&mut self, participant: ParticipantId, raw: u64) -> Guest<u64> {
+        let caller = self.caller(participant)?;
+        match self.object(raw, Kind::Mutex) {
+            Ok(mutex) => table(self.waits.unlock(mutex, caller).map(|_| 0)),
+            Err(errno) => Ok(Err(errno)),
+        }
+    }
+
+    /// Waits for an event or locks a mutex, with a relative timeout in
+    /// nanoseconds (`INFINITE` never expires), or tries a mutex once
+    /// (`timeout == None`: EBUSY when owned, by anyone). Answers at once
+    /// when ready, polled or expired; otherwise `block` parks the
+    /// participant and the answer comes from [`Waits::complete_ready`].
+    /// O(log N + log W).
+    pub(super) fn wait(
+        &mut self,
+        participant: ParticipantId,
+        kind: Kind,
+        raw: u64,
+        timeout: Option<u64>,
+        block: impl FnOnce() -> Result<WaitToken, Error>,
+    ) -> Result<Step, Error> {
+        let caller = self.caller(participant)?;
+        let handle = match self.object(raw, kind) {
+            Ok(handle) => handle,
+            Err(errno) => return Ok(Step::Answer(Err(errno))),
+        };
+        let on = match kind {
+            Kind::Mutex => Wait::Lock(handle),
+            _ => Wait::Event(handle),
+        };
+        let trylock = timeout.is_none();
+        let timeout = match timeout {
+            None => Timeout::After(Duration::ZERO),
+            Some(INFINITE) => Timeout::Infinite,
+            Some(ns) => Timeout::After(Duration::from_nanos(ns)),
+        };
+        let (now, deadline) = match deadline(&self.clock, timeout) {
+            Ok(times) => times,
+            Err(KernelError::Overflow) => return Ok(Step::Answer(Err(Errno::EINVAL))),
+            Err(_) => return Err(Error::Host),
+        };
+        Ok(Step::Answer(
+            match self.waits.wait(caller, on, deadline, now, 0, block) {
+                Ok(None) => return Ok(Step::Blocked),
+                Ok(Some(Outcome::Timeout)) if trylock => Err(Errno::EBUSY),
+                Err(WaitError::Deadlock) if trylock => Err(Errno::EBUSY),
+                Ok(Some(outcome)) => finished(outcome)?,
+                Err(error) => Err(refused(error)?),
+            },
+        ))
+    }
+}
+
+/// A guest result inside a host result.
+pub(super) type Guest<T> = Result<Result<T, Errno>, Error>;
+
+/// A table result as a guest result.
+fn table<T>(result: Result<T, WaitError>) -> Guest<T> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) => refused(error).map(Err),
+    }
+}

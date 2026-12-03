@@ -531,6 +531,271 @@ registry keeps their imports `Unsupported`.
 - Benchmarks (trap path versus direct bridge at 1/8/64 waiters) are a later
   slice.
 
+## Providers
+
+`nw_exec::services::Dispatcher` holds the first concrete providers:
+read-only files over nw-kernel capability mounts, and events and mutexes
+over the two-phase wait table. This section replaces the "Marshalling has no
+dispatcher yet" limit listed under Registry and clock limits. It is still
+proved on the model port only, and no real import is bound.
+
+### Which services, and why
+
+Issue #67's implementation sequence lists "thread creation/join and
+synchronization; read-only file/module operations" among the first
+slices. Design note sections 2.6 and 2.7 (slice 7) give the rows that reuse
+existing primitives: mutex and event over the wait table, and read-only files
+over `filesystem.rs` capability mounts. `Service` names the repository's own
+abstract services. They are not console names, and binding a console import
+to one is the private requirement matrix's job. The tests use only synthetic
+keys (`svc-module`, `svc-library`, `nid-*`).
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `FileOpen` | path (`Str`, 1,024 bytes with the NUL), flags (u32) | descriptor |
+| `FileClose` | fd (i32) | 0 |
+| `FileRead` | fd, buffer (`Buffer`, write, null allowed), len (u64) | bytes read (i64) |
+| `FilePread` | fd, buffer, len, offset (i64) | bytes read; the offset is unchanged |
+| `FileSeek` | fd, offset (i64), whence (i32) | new offset (i64) |
+| `FileStat` | fd, record (`Out`, 16 bytes) | 0 |
+| `PathStat` | path, record (`Out`, 16 bytes) | 0 |
+| `EventCreate` | handle (`Out`, 8 bytes), reset (0 manual, 1 auto), initially signalled | 0 |
+| `EventSignal`, `EventClose` | handle (u64) | 0 |
+| `EventWait` | handle, timeout (ns) | 0 |
+| `MutexCreate` | handle (`Out`, 8 bytes) | 0 |
+| `MutexLock` | handle, timeout (ns) | 0 |
+| `MutexTrylock`, `MutexUnlock`, `MutexClose` | handle | 0 |
+
+Every failure is the negated guest error number in RAX, sign-extended from
+the declared result width. The stat record is the file size (u64 LE), the mode
+`S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
+variables, joins, sleeps, directories and module loading have no service.
+Their imports stay `Unsupported` until the matrix shows a need for them.
+
+### Contract
+
+- **Building.** `Dispatcher::new(registry, bindings, catalog, files, clock,
+  limits)`. The bindings are the preflight result, and a binding's position is
+  its `ImportId`. The catalog pairs registry keys with services. Each catalog
+  key must be registered with exactly `Service::signature()`, and only once.
+  Every binding to an `Implemented` provider must have a handler, otherwise
+  building fails (`Unknown`, `Signature`, `Duplicate`, `Unhandled`). A weak
+  import bound to a `DiagnosticTrap` maps to no service.
+- **Serving.** `serve(coordinator, sealed, participant, request)` looks the
+  import up in a dense table, decodes the call with `services::decode`,
+  runs the provider inside `Coordinator::service` and answers with `respond`.
+  A wait that cannot finish answers with `block`, and `complete_ready`
+  answers it later. `Err` is a host failure, and the driver answers it with
+  `Coordinator::abort`. Host failures are: an unbound or trap import
+  (`MissingImport`), a copy failure or contention from marshalling, a kernel
+  failure, and a source file that ends before its size snapshot. None of them
+  ever reaches the guest as a code.
+- **Guest error table.** `services::Errno` (`errno.rs`) is the only table.
+  Its values come from FreeBSD `sys/sys/errno.h`, and a unit test pins each
+  one. `Errno::of_fault` maps marshalling faults: a bad pointer is EFAULT, an
+  unterminated path is ENAMETOOLONG and an oversized length is EINVAL.
+- **Paths.** `files::normalize` handles only absolute guest paths. It drops
+  empty and `.` components and refuses every `..` (ENOTCAPABLE). A relative
+  path is EOPNOTSUPP, an empty path ENOENT, and a component above 255 bytes
+  ENAMETOOLONG. A component that no manifest entry can name (not UTF-8, or
+  containing `\` or `:`) is ENOENT. The string ends at its first NUL. The
+  result goes to `Services::open_file`, which resolves only files of an
+  explicit manifest of already-open host files. No host path is ever built
+  from guest input.
+- **Open.** The checks run in FreeBSD's `kern_openat`/`vn_open` order.
+  Access mode 3 is EINVAL. A flag outside `O_ACCMODE | O_NONBLOCK | O_APPEND |
+  O_CREAT | O_TRUNC | O_EXCL | O_DIRECTORY | O_CLOEXEC` is EOPNOTSUPP. A full
+  descriptor table is EMFILE. A missing path is ENOENT, or EROFS with
+  `O_CREAT`. For an existing file, `O_CREAT | O_EXCL` is EEXIST,
+  `O_DIRECTORY` is ENOTDIR, and write access or `O_TRUNC` is EROFS. A refused
+  open closes its kernel handle.
+- **Descriptors** start at 3, are never reused and are capped at 256 open.
+  A closed, unknown or negative descriptor is EBADF. Only the low 32 bits of
+  the argument count.
+- **Read.** `read` uses the descriptor offset and `pread` uses an explicit
+  offset (negative is EINVAL) without moving it. The provider copies
+  `min(len, size - offset)` bytes in `MAX_COPY` (64 KiB) chunks: one kernel
+  `read_at` and one checked guest write per chunk. A short read writes only
+  that prefix, and at or past the end it returns 0. The whole destination is
+  checked at decode time and rechecked by `Args::write` before the first
+  byte. A null buffer is a 0-byte success only at length 0. Otherwise it is
+  EFAULT.
+- **Seek.** `SEEK_SET`, `SEEK_CUR` and `SEEK_END` are supported, and seeking
+  past the end is allowed. A negative result is EINVAL, overflow is
+  EOVERFLOW, an unknown whence is EINVAL, and `SEEK_DATA`/`SEEK_HOLE` are
+  EOPNOTSUPP.
+- **Sync.** `attach(participant)` gives each participant a wait-table thread
+  handle, and `detach(participant, value)` records its exit. That handle is
+  the caller identity and the mutex owner. Timeouts are relative monotonic
+  nanoseconds: `u64::MAX` is infinite, and 0 polls (ETIMEDOUT if not ready).
+  `MutexTrylock` is EBUSY whenever the mutex is owned, by anyone. A zero or
+  invalid handle, or one of the wrong kind, is EINVAL. Relocking is EDEADLK,
+  and a non-owner unlock is EPERM. Closing an owned mutex is EBUSY. Waiters
+  of a closed event get ECANCELED, and an abandoned mutex gives
+  ENOTRECOVERABLE to its waiters and to every later lock. Object and waiter
+  caps are EAGAIN. A create whose handle cannot be written closes the new
+  object again.
+
+### Costs
+
+For a path of length L, F mounted files, D open descriptors, n bytes read,
+N sync objects, W waiters and k woken waiters:
+
+| Operation | Time | Memory / cap |
+| --- | --- | --- |
+| `Dispatcher::new` | O(C log P + I + P) for C catalog entries, P providers, I bindings | O(I + P), fallible |
+| Import lookup per call | O(1) | none |
+| `normalize` | O(L) | O(L), L < 1,024 |
+| `FileOpen`, `PathStat` | O(L) + O(L log F) kernel lookup + O(log D) + one host metadata call | D <= 256 |
+| `FileRead`, `FilePread` | O(log D + n): ceil(n / 64 KiB) chunks, each one host read and one O(log M + k) checked write | n <= 64 MiB (`MAX_UNSTAGED`); one 64 KiB scratch, allocated once |
+| `FileSeek`, `FileStat`, `FileClose` | O(log D) (close adds an O(log H) kernel removal) | none |
+| `EventCreate`, `MutexCreate` | O(log N) | N <= 4,096 |
+| `EventSignal`, `EventClose`, `MutexClose` | O(log N + k log W) | none |
+| `EventWait`, `MutexLock`, `MutexTrylock`, `MutexUnlock` | O(log N + log W) | W <= 64 |
+
+The decode and recheck of a `Buffer` cost one range check each, never a copy.
+A 1 MiB + 37-byte read takes exactly 17 chunks, as the test counts.
+
+### Evidence
+
+`cargo test -p nw-exec`: `services::dispatch::tests` has 12 tests (10 over the
+model-port coordinator with real participant threads, plus the dispatch
+table and errno pins) and `services::files::tests` has 1 normalization test.
+Each test generates its read-only tree in a fresh temporary directory: a
+16-byte text file, an empty file and a 1 MiB + 37-byte patterned file in a
+subdirectory. It is never game or console data. The import table comes from
+real preflight (`preflight::check`) over synthetic requirements: one
+guest-defined symbol, 16 required imports and one weak trap import.
+
+| Proof | Test |
+| --- | --- |
+| Import ids follow the preflight bindings; unknown, mismatched, duplicate and unhandled catalogs are refused; trap and out-of-range ids have no service | `the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs` |
+| Calling a trap binding aborts with `MissingImport`; the guest sees `Closed`, never a code | `calling_a_trap_binding_aborts_and_never_answers_the_guest` |
+| Open, fstat record, read, a short read that leaves the tail (0xAA) unchanged, EOF, every seek whence and error, pread without moving the offset, a null buffer at zero and nonzero length, path stat, ENOENT, an empty file | `open_read_short_read_eof_seek_and_stat` |
+| 26 open cases: `..` escapes, relative, drive, UNC, stream and backslash forms, directories, `/`, empty, every refused flag, PATH_MAX at equality and one above; a NUL that hides `/../..`; null, unmapped and wrapping path pointers; refusals leak no descriptor | `escape_attempts_and_unsupported_opens_are_refused` |
+| Read-only, crossing-into-hole and wrapping buffers, a length above 64 MiB, and read-only or null records are all EFAULT/EINVAL with nothing written and the offset unmoved; failed creates leave no object | `bad_buffers_fault_without_partial_writes_or_side_effects` |
+| A 1 MiB + 37-byte read is correct byte for byte, in 17 chunks, and leaves the bytes after it unchanged | `a_one_mebibyte_read_copies_in_bounded_chunks` |
+| A closed descriptor is EBADF for read, seek, stat and close and is never reused; EMFILE at 257; closed and wrong-kind sync handles are EINVAL; handles are never reused | `handles_are_invalid_after_close_and_never_reused` |
+| Event waits across epochs: a poll, a 50 ms timeout that does not expire at 49 ms and expires at 50 ms, an infinite wait woken by a later signal, close while waiting is ECANCELED | `event_waits_block_across_epochs_time_out_and_cancel` |
+| Mutex: lock, self-trylock EBUSY, relock EDEADLK, close-owned EBUSY, foreign trylock EBUSY, foreign unlock EPERM, a 30 ms timed lock that expires, unlock handoff to a waiter blocked in an earlier epoch, abandonment by an exiting owner (ENOTRECOVERABLE, now and later) | `mutex_lock_trylock_unlock_timeouts_and_abandonment` |
+| 8 threads x 25 locked read-yield-write increments lose none | `contended_mutex_keeps_exactly_one_owner` |
+| A source file that shrinks after open aborts with `Error::Host` instead of a short read | `a_source_that_changes_under_a_read_aborts_instead_of_answering` |
+| Every table value equals FreeBSD's; a 32-bit status sign-extends the code | `guest_error_numbers_are_freebsd_errno_values` |
+
+The `services::dispatch` tests were run 100 times in debug and 100 times in
+release, as separate test-binary runs, each under a 120-second timeout. All
+200 runs passed, with no timeouts. Every driver loop also bounds itself
+(20 s).
+
+Twenty-two targeted mutations of `files.rs`, `sync.rs`, `dispatch.rs` and
+`errno.rs` were each caught by a failing test, never by a build error. The
+sources were then restored byte-identical (SHA-256):
+
+- path escape accepted (`..` skipped)
+- relative path resolved against the root
+- host drive or stream component accepted
+- short read overwrites the tail
+- host shortfall treated as EOF (fabricated success)
+- close does not invalidate the descriptor
+- closed descriptor numbers reused
+- unknown open flags ignored
+- write access opens a read-only file
+- descriptor cap off by one
+- pread moves the descriptor offset
+- null buffer with nonzero length succeeds
+- fake success for `SEEK_DATA`/`SEEK_HOLE`
+- negative seek accepted
+- wrong error code: non-owner unlock EBUSY
+- abandoned mutex reported as acquired
+- failed trylock reports ETIMEDOUT
+- handle kind not checked
+- wrong errno value in the table
+- unterminated path reported as EINVAL
+- catalog signature not checked
+- trap binding dispatched as a service
+
+### Decisions
+
+- **Decision: failures return the negated FreeBSD error number in RAX** —
+  because the thread-local errno word (#66) does not exist yet. FreeBSD
+  system calls return the error number in a register, and `pthread_*`
+  functions return it directly. Every success here (descriptor, count,
+  offset <= `i64::MAX`, 0) is non-negative, so the sign is unambiguous. A
+  guest ABI that wants `-1` plus errno translates in `Errno::ret` alone.
+- **Decision: one guest error table, FreeBSD `errno.h` values** — because
+  the guest's libc numbers errors the FreeBSD way. A unit test pins every
+  value.
+- **Decision: every `..` is refused with ENOTCAPABLE** — because FreeBSD
+  capability lookups (Capsicum, `O_RESOLVE_BENEATH`) refuse `..` escapes with
+  ENOTCAPABLE. The manifest has no directory objects to resolve `..`
+  against, and lexical resolution would be wrong once links exist. A guest
+  that uses `..` inside the tree fails clearly. It never escapes.
+- **Decision: relative paths are EOPNOTSUPP** — because no working directory
+  is modelled, and resolving one against any host directory would leak the
+  host layout. Host drive, UNC and stream forms are therefore either relative
+  (EOPNOTSUPP) or name a component no manifest entry can hold (ENOENT).
+- **Decision: write access, `O_TRUNC` and creation are EROFS, and unknown
+  flags are EOPNOTSUPP** — because FreeBSD `vn_open` refuses `FWRITE` and
+  `O_TRUNC` on a read-only mount with EROFS, and a flag without a defined
+  read-only effect must not be ignored silently. The order follows
+  `kern_openat`: EINVAL for access mode 3, then EMFILE, then lookup, then the
+  per-file checks.
+- **Decision: descriptors count up from 3 and are never reused** — because
+  #67 requires preventing stale-handle reuse. FreeBSD's lowest-free rule
+  would let a stale descriptor read another file. Descriptors 0 to 2 (the
+  standard streams) are not provided and are EBADF.
+- **Decision: the file size is snapshotted at open, and a host read that ends
+  early aborts the session** — because the mount is a read-only capability
+  for the session. A source that changes is a host-environment failure.
+  Inventing a short read, or an EIO the guest could act on, would hide it.
+- **Decision: argument faults win over handle errors, and the whole
+  destination must be writable** — because marshalling checks every guest
+  range before any provider side effect (Provider obligations). FreeBSD
+  reports EBADF before EFAULT and faults only on the copied prefix. Here a bad
+  descriptor with a bad buffer is EFAULT, and a buffer longer than the
+  remaining file must still be writable in full. Both are errors, and
+  neither is ever a success.
+- **Decision: a read above 64 MiB is EINVAL** — because `Buffer` is capped
+  at `MAX_UNSTAGED`, and FreeBSD answers an oversized `nbyte` with EINVAL. It
+  is never clamped into a short read.
+- **Decision: `SEEK_DATA` and `SEEK_HOLE` are EOPNOTSUPP** — because nothing
+  needs them for a first boot, and EOPNOTSUPP is the typed unsupported code.
+  It is never a fabricated offset.
+- **Decision: sync timeouts are relative monotonic nanoseconds, `u64::MAX`
+  is infinite and 0 polls** — because FreeBSD umtx operations take relative
+  timeouts without `UMTX_ABSTIME`, and the wait table's deadlines are
+  monotonic.
+- **Decision: trylock is EBUSY whenever the mutex is owned, by the caller
+  too** — because FreeBSD libthr returns EBUSY for an error-checking
+  mutex's self-trylock. A zero timeout lock stays ETIMEDOUT.
+- **Decision: invalid, closed or wrong-kind sync handles are EINVAL** —
+  because FreeBSD `pthread_*` operations on a destroyed object return
+  EINVAL.
+- **Decision: abandonment is ENOTRECOVERABLE and a close during a wait is
+  ECANCELED** — because nobody owns an abandoned mutex, permanently, which
+  is FreeBSD's unrecoverable state. EOWNERDEAD would tell the caller it now
+  owns the mutex. ECANCELED separates "the object went away" from a timeout.
+- **Decision: callers are identified by `attach`/`detach` per participant
+  slot** — because the #66 thread lifecycle is not here yet. A sync call
+  from an unattached participant is a host failure, never a guess.
+- **Decision: marshalling contention (`Memory(Busy)`) aborts instead of
+  retrying** — because retrying needs a block-and-redecode path that no
+  test demands yet. Aborting is correct, only slower to recover.
+
+### Limits
+
+- Model port only. No real import is bound, no native participant runs, and
+  the stat record layout is authored, not a guest ABI. Timestamps and inode
+  numbers are not reported, because they cannot be proved.
+- Directories are not objects. A directory path, `/` and a mount root are
+  ENOENT. `..` and relative paths are refused.
+- One read call reads at most 64 MiB. Reads run on the driver thread inside
+  the sealed epoch, so a large read stops every guest thread meanwhile. That
+  is the trap-path cost measured in slice 8.
+- `attach`/`detach` stand in for #66. The driver must call `detach` for
+  every exiting guest thread, or that slot cannot attach again.
+- Benchmarks (trap path versus a direct bridge) are slice 8.
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy

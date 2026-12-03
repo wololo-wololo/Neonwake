@@ -2,15 +2,21 @@
 //! A provider is immutable metadata addressed by `ProviderId`, never a host
 //! pointer. See docs/STARTUP_SERVICES.md for the contract and open decisions.
 #![forbid(unsafe_code)]
+mod dispatch;
+mod errno;
+pub mod files;
 mod marshal;
 mod preflight;
 mod signature;
+pub mod sync;
 #[cfg(test)]
 mod tests;
 pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
+pub use dispatch::{DispatchError, Dispatcher, Service};
+pub use errno::Errno;
 pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,

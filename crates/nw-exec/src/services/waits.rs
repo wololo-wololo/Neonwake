@@ -52,6 +52,14 @@ impl Handle {
     }
 }
 
+/// The kind of object a live handle names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Event,
+    Mutex,
+    Thread,
+}
+
 /// What a wait is for. `caller` (a thread handle) is passed separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
@@ -475,6 +483,15 @@ impl<T> Waits<T> {
     /// epoch even if no participant calls an import.
     pub fn has_ready(&self) -> bool {
         !self.ready.is_empty()
+    }
+    /// The kind of a live object; `None` for an unknown or closed handle.
+    /// O(log N).
+    pub fn kind(&self, handle: Handle) -> Option<Kind> {
+        self.objects.get(&handle).map(|object| match object {
+            Object::Event { .. } => Kind::Event,
+            Object::Mutex { .. } => Kind::Mutex,
+            Object::Thread { .. } => Kind::Thread,
+        })
     }
     /// Recorded waits, pending or resolved, not yet completed.
     pub fn waiting(&self) -> usize {
