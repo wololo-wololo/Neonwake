@@ -966,6 +966,26 @@ impl<P: MemoryPort> Drop for Participant<P> {
     }
 }
 
+/// The participant view the native runtime keeps for its inserted polls.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) trait Safepoint: Send {
+    /// The coordinator's stop request, read without a lock by inserted polls.
+    fn stop_flag(&self) -> &AtomicBool;
+    fn safepoint(&mut self) -> Result<(), Error>;
+    fn exit(self: Box<Self>);
+}
+impl<P: MemoryPort> Safepoint for Participant<P> {
+    fn stop_flag(&self) -> &AtomicBool {
+        &self.inner.stop
+    }
+    fn safepoint(&mut self) -> Result<(), Error> {
+        Participant::safepoint(self)
+    }
+    fn exit(self: Box<Self>) {
+        Participant::exit(*self)
+    }
+}
+
 /// A phase operation recorded by the model port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {

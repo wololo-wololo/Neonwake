@@ -173,3 +173,102 @@ fn growing_code_and_function_counts_have_exact_translation_sizes() {
         assert_eq!(plan.translated_bytes(), 22 * count);
     }
 }
+
+fn audited(bytes: Vec<u8>) -> Result<usize, Error> {
+    let (program, functions) = fixture::load(&[bytes]).unwrap();
+    audit(&program, &functions).map(|plan| plan.translated_bytes())
+}
+
+#[test]
+fn only_polled_backward_conditional_branches_to_same_depth_starts_are_admitted() {
+    for near in [false, true] {
+        for stack in [false, true] {
+            assert!(audited(fixture::counted_loop(stack, near)).is_ok());
+        }
+    }
+    assert!(audited(fixture::poll_preserves_flags()).is_ok());
+    // Every condition code is admitted: the poll preserves the flags.
+    for condition in 0x70..=0x7f {
+        assert!(audited(vec![0xff, 0xcf, condition, 0xfc, 0xc3]).is_ok());
+    }
+    for (bytes, error) in [
+        // Into the middle of `mov eax, 1`: not an instruction start.
+        (
+            vec![0xb8, 1, 0, 0, 0, 0xff, 0xcf, 0x75, 0xf9, 0xc3],
+            Error::Range,
+        ),
+        // From stack depth 8 back to depth 0.
+        (
+            vec![
+                0xff, 0xcf, 0x48, 0x83, 0xec, 8, 0x75, 0xf8, 0x48, 0x83, 0xc4, 8, 0xc3,
+            ],
+            Error::Stack,
+        ),
+        // Unconditional back-edges (short and near) are not admitted.
+        (
+            vec![0xff, 0xcf, 0xeb, 0xfc, 0xc3],
+            Error::UnsupportedInstruction,
+        ),
+        (
+            vec![0xff, 0xcf, 0xe9, 0xf9, 0xff, 0xff, 0xff, 0xc3],
+            Error::UnsupportedInstruction,
+        ),
+        // Forward conditional branches stay rejected (short and near).
+        (
+            vec![0xff, 0xcf, 0x75, 1, 0x90, 0xc3],
+            Error::UnsupportedInstruction,
+        ),
+        (
+            vec![0xff, 0xcf, 0x0f, 0x85, 1, 0, 0, 0, 0x90, 0xc3],
+            Error::UnsupportedInstruction,
+        ),
+        // A branch to itself, and one before the function's first byte.
+        (
+            vec![0xff, 0xcf, 0x75, 0xfe, 0xc3],
+            Error::UnsupportedInstruction,
+        ),
+        (vec![0x75, 0x80, 0xc3], Error::UnsupportedInstruction),
+        // Other loop instructions and DEC of a nonvolatile register or RSP.
+        (vec![0xe2, 0xfe, 0xc3], Error::UnsupportedInstruction),
+        (vec![0xe3, 0xfe, 0xc3], Error::UnsupportedInstruction),
+        (vec![0xff, 0xcb, 0xc3], Error::UnsupportedInstruction),
+        (vec![0x48, 0xff, 0xcc, 0xc3], Error::UnsupportedInstruction),
+        // A truncated near branch.
+        (
+            vec![0xff, 0xcf, 0x0f, 0x85, 0xf8, 0xff],
+            Error::UnsupportedInstruction,
+        ),
+    ] {
+        assert_eq!(audited(bytes.clone()), Err(error), "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn polled_loops_have_exact_bounded_translation_growth() {
+    // Each `dec edi; jnz` (4 bytes) becomes 2 + 65 bytes at depth 0, and
+    // 2 + 75 at depth 8; code without loops is unchanged (see above).
+    for (count, expected) in [(1, 84), (16, 1089), (128, 8593)] {
+        let mut code = Vec::new();
+        for _ in 0..count {
+            code.extend_from_slice(&[0xff, 0xcf, 0x75, 0xfc]);
+        }
+        code.push(0xc3);
+        assert_eq!(audited(code), Ok(expected));
+    }
+    for (count, expected) in [(1, 102), (16, 1257), (128, 9881)] {
+        let mut code = vec![0x48, 0x83, 0xec, 8];
+        for _ in 0..count {
+            code.extend_from_slice(&[0xff, 0xcf, 0x75, 0xfc]);
+        }
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+        assert_eq!(audited(code), Ok(expected));
+    }
+    // The per-function cap still bounds the worst case: 4 KiB of polled
+    // two-byte loops would need more than 32 KiB of translation.
+    let mut code = Vec::new();
+    for _ in 0..1023 {
+        code.extend_from_slice(&[0xff, 0xcf, 0x75, 0xfc]);
+    }
+    code.push(0xc3);
+    assert_eq!(audited(code), Err(Error::Limit));
+}
