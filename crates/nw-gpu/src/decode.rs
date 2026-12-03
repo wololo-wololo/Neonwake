@@ -608,9 +608,14 @@ impl Pass<'_, '_> {
         }
         let growths = &mut self.stats.buffer_growths;
         let bytes = &mut *self.scratch;
-        bytes.clear();
-        reserve(bytes, dwords as usize * 4, growths);
-        bytes.resize(dwords as usize * 4, 0);
+        let needed = dwords as usize * 4;
+        // Keep the initialized high-water mark: equal or smaller reads need
+        // no zero-fill pass before the canonical read overwrites the prefix.
+        reserve(bytes, needed.saturating_sub(bytes.len()), growths);
+        if bytes.len() < needed {
+            bytes.resize(needed, 0);
+        }
+        let bytes = &mut bytes[..needed];
         self.memory.fetch(range, bytes)?;
         words.clear();
         reserve(words, dwords as usize, growths);
@@ -1243,6 +1248,49 @@ impl Pass<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_reuse_keeps_initialized_bytes_and_reads_only_the_requested_prefix() {
+        use nw_memory::Protection;
+        let memory = Memory::new(4096);
+        let backing = memory.allocate(4096).unwrap();
+        let base = GuestVa(0x1000);
+        memory
+            .map(
+                ByteRange::new(base, 4096).unwrap(),
+                backing,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+        let data: Vec<u8> = (0..1024).flat_map(|_| pm4::FILLER.to_le_bytes()).collect();
+        memory.write_exact(base, &data).unwrap();
+        let mut decoder = Decoder::new();
+        for dwords in [64, 256, 1024] {
+            decoder
+                .decode(&memory, Queue::Graphics, base, dwords)
+                .unwrap();
+            let initialized = dwords as usize * 4;
+            assert_eq!(decoder.scratch.len(), initialized);
+            decoder.scratch.fill(0x5A);
+            // Translation fails before copying anything. Reusing an initialized
+            // prefix requires no zero-fill stores, regardless of its size.
+            assert!(
+                decoder
+                    .decode(&memory, Queue::Graphics, GuestVa(0x3000), dwords)
+                    .is_err()
+            );
+            assert!(decoder.scratch.iter().all(|&b| b == 0x5A));
+            // A shorter successful read must not consume the retained tail:
+            // 0x5A5A5A5A is not a supported PM4 header.
+            let decoded = decoder.decode(&memory, Queue::Graphics, base, 1).unwrap();
+            assert!(decoded.commands.is_empty());
+            assert_eq!(decoded.buffers, [ByteRange::new(base, 4).unwrap()]);
+            assert_eq!(decoder.scratch.len(), initialized);
+            assert!(decoder.scratch[4..].iter().all(|&b| b == 0x5A));
+            assert_eq!(decoder.stats().buffer_growths, 0);
+        }
+    }
 
     /// The merged interval set agrees with a naive list of every inserted
     /// range on random inserts and queries, including touching ranges.

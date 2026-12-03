@@ -118,7 +118,11 @@ Memory is the commands and data produced, which are O(D), plus the words of at
 most two buffers at once: one words buffer per call level, overwritten by the
 next buffer at that level. `Decoded::buffers` keeps only each buffer's guest
 range. One read buffer is reused for every fetch, and one span list for every
-address translation. A reused `Decoder` keeps its buffers at their largest size:
+address translation. The read buffer retains its initialized high-water length:
+only a newly grown tail is zero-filled, and each fetch reads and converts exactly
+its requested prefix. Equal or smaller fetches avoid a redundant zero-fill pass;
+they still require a complete successful canonical read before decoding.
+A reused `Decoder` keeps its buffers at their largest size:
 after a maximum-size submission, up to about 48 MiB of read and word buffers
 (16 MiB each) plus the largest output.
 
