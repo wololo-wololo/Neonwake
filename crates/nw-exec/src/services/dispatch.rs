@@ -8,19 +8,22 @@
 //! before the provider's own work.
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
+use super::marshal::checked;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
-use super::waits::{Handle, Kind, Limits, WaitError, Waits};
+use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
     Width, decode,
 };
 use crate::Error;
 use crate::coordinator::{
-    Coordinator, ImportId, MemoryPort, Notifier, ParticipantId, Request, Sealed, ServiceAccess,
-    WaitToken,
+    Call, Coordinator, ImportId, MemoryPort, Notifier, ParticipantId, Request, Sealed,
+    ServiceAccess, WaitToken,
 };
 use nw_kernel::{GuestClock, Services};
+use nw_memory::GuestVa;
 use std::fmt;
 
 /// An abstract startup service. Names are the repository's own; binding a
@@ -59,6 +62,27 @@ pub enum Service {
     MutexUnlock,
     /// `(handle) -> 0`.
     MutexClose,
+    /// `(entry, arg, attributes or null) -> thread handle`, answered in the
+    /// creator's sealed epoch once the driver started the thread.
+    ThreadCreate,
+    /// `(value)`: never returns; the calling thread ends with `value`.
+    ThreadExit,
+    /// `(handle, value out or null) -> 0`, blocking until the thread exits.
+    ThreadJoin,
+    /// `(handle) -> 0`.
+    ThreadDetach,
+    /// `() -> the calling thread's handle`.
+    ThreadSelf,
+    /// `(destructor or 0) -> key`.
+    KeyCreate,
+    /// `(key) -> 0`.
+    KeyDelete,
+    /// `(key, value) -> 0`, for the calling thread.
+    KeySetValue,
+    /// `(key) -> value`, 0 for an unset or invalid key.
+    KeyGetValue,
+    /// `() -> the calling thread's errno word address`.
+    ErrnoLocation,
 }
 
 const FD: Arg = Arg::Int {
@@ -93,6 +117,26 @@ const HANDLE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Rejected,
 };
+/// The thread-create attribute record; null means joinable.
+const ATTRS: Arg = Arg::In {
+    len: Len::Fixed(ATTR_LEN),
+    null: Null::Allowed,
+};
+/// A join's value destination; null means the value is not wanted.
+const VALUE_OUT: Arg = Arg::Out {
+    len: Len::Fixed(8),
+    null: Null::Allowed,
+};
+/// FreeBSD `pthread_key_t` is an `int`.
+const KEY: Arg = Arg::Int {
+    width: Width::W32,
+    signed: true,
+};
+/// A full 64-bit value: a handle, a key value or an address.
+const WORD: Ret = Ret::Int {
+    width: Width::W64,
+    signed: false,
+};
 /// `int`: 0 or a negated error.
 const STATUS: Ret = Ret::Int {
     width: Width::W32,
@@ -108,7 +152,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 26] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -125,6 +169,16 @@ impl Service {
         Self::MutexTrylock,
         Self::MutexUnlock,
         Self::MutexClose,
+        Self::ThreadCreate,
+        Self::ThreadExit,
+        Self::ThreadJoin,
+        Self::ThreadDetach,
+        Self::ThreadSelf,
+        Self::KeyCreate,
+        Self::KeyDelete,
+        Self::KeySetValue,
+        Self::KeyGetValue,
+        Self::ErrnoLocation,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -150,7 +204,16 @@ impl Service {
             | Self::EventClose
             | Self::MutexTrylock
             | Self::MutexUnlock
-            | Self::MutexClose => signature(&[U64], STATUS),
+            | Self::MutexClose
+            | Self::ThreadDetach => signature(&[U64], STATUS),
+            Self::ThreadCreate => signature(&[U64, U64, ATTRS], SIZE),
+            Self::ThreadExit => signature(&[U64], Ret::Void),
+            Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
+            Self::ThreadSelf | Self::ErrnoLocation => signature(&[], WORD),
+            Self::KeyCreate => signature(&[U64], STATUS),
+            Self::KeyDelete => signature(&[KEY], STATUS),
+            Self::KeySetValue => signature(&[KEY, U64], STATUS),
+            Self::KeyGetValue => signature(&[KEY], WORD),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -297,22 +360,135 @@ impl Dispatcher {
         self.by_import.get(import.0 as usize).copied().flatten()
     }
 
-    /// Gives a participant its guest thread (see [`Waits::thread`]). Call
-    /// it once per participant before its first sync call.
-    pub fn attach(&mut self, participant: ParticipantId) -> Result<Handle, WaitError> {
-        self.sync.attach(participant)
-    }
-    /// Records the exit of a participant's guest thread: every mutex it
-    /// still owns becomes abandoned (ENOTRECOVERABLE for its waiters). A
-    /// detached thread's object is released now; a `joinable` one stays
-    /// until a join takes its exit value (`Waits` releases it then).
-    pub fn detach(
+    /// Gives a participant the host-started guest thread it runs (the
+    /// process main thread; see [`Waits::thread`]), with `errno` as its
+    /// errno word (a #66 guest thread's `errno()`, which `ErrnoLocation`
+    /// returns). Call it before the participant's first service call. Its
+    /// handle is the tag its end must carry in [`Self::exited`]. As in
+    /// FreeBSD, the main thread's return is process exit: its key
+    /// destructors run only through `ThreadExit`. `Busy` if the slot
+    /// already runs a live thread; `Limit` at the object cap.
+    pub fn attach(
         &mut self,
         participant: ParticipantId,
-        value: u64,
+        errno: GuestVa,
         joinable: bool,
-    ) -> Result<usize, WaitError> {
-        self.sync.detach(participant, value, joinable)
+    ) -> Result<Handle, WaitError> {
+        self.sync.attach(participant, errno, joinable, true)
+    }
+    /// [`Self::attach`] for a host-started thread that stands in for a
+    /// created one (an authored driver that starts its own guest threads):
+    /// its return from the entry runs its key destructors, as a
+    /// `ThreadCreate` thread's does.
+    pub fn attach_created(
+        &mut self,
+        participant: ParticipantId,
+        errno: GuestVa,
+        joinable: bool,
+    ) -> Result<Handle, WaitError> {
+        self.sync.attach(participant, errno, joinable, false)
+    }
+    /// The end of a guest thread, for every thread: `tag` is its handle (a
+    /// created thread's #66 `Exit::tag`, or the handle [`Self::attach`]
+    /// returned) and `result` its run's result. Exits are keyed by handle,
+    /// never by participant slot, because a slot can run a newly created
+    /// thread before the old thread's exit reaches the driver.
+    ///
+    /// A value is the thread's exit: its key values are cleared, every
+    /// mutex it still owns becomes abandoned (ENOTRECOVERABLE for its
+    /// waiters) and a joiner gets the value; a detached thread is released
+    /// now, a joinable one stays until a join takes its value. Cancellation
+    /// or a closed session forgets the thread. Any other failure (a guest
+    /// fault ended the thread; [`Error::KeyDestructor`] when a key
+    /// destructor would have to run, which changes nothing) is returned:
+    /// the driver ends the contained process with `Coordinator::abort`. An
+    /// unknown tag is `Host`. Call it on the driver thread whenever an exit
+    /// arrives; it needs no sealed epoch (a woken joiner completes in the
+    /// next one, see `has_ready`).
+    pub fn exited(&mut self, tag: u64, result: Result<u64, Error>) -> Result<usize, Error> {
+        let sync = &mut self.sync;
+        sync.threads.exited(&mut sync.waits, tag, result)
+    }
+    /// Live guest threads: attached or started, not yet exited.
+    pub fn threads(&self) -> usize {
+        self.sync.threads.live()
+    }
+    /// Whether this sealed epoch has `ThreadCreate` calls for
+    /// [`Self::start_threads`] to answer.
+    pub fn has_spawns(&self) -> bool {
+        !self.sync.threads.pending.is_empty()
+    }
+    /// Starts the threads this sealed epoch's `ThreadCreate` calls asked
+    /// for, in call order, and answers each creator in this epoch. Call it
+    /// after serving the epoch's requests and before `resume` (an
+    /// unanswered creator makes `resume` fail with `OutOfOrder`). `start`
+    /// reserves a participant and writes the thread's initial state in this
+    /// sealed epoch (for #66 guest threads, `GuestThread::start_reserved`
+    /// with `Spawn::handle` as the tag and `Spawn::entry`/`arg` as the
+    /// entry); the driver hands each started thread to its own host thread
+    /// after `resume` and before the next quiesce, and later reports its
+    /// end with [`Self::exited`]. A driver that cannot give a started
+    /// thread its host thread exits its participant, frees its slot and
+    /// reports `exited(handle, Err(Error::Host))`, which ends the process.
+    /// `start` errors: `Limit` (every
+    /// participant slot taken) and `Tls(Exhausted)` (every pool slot) are
+    /// EAGAIN; `MissingFunction`, `UnsupportedProfile` and other `Tls`
+    /// errors (no such entry, a rejected entry request) are EINVAL; either
+    /// way the new handle is released. Any other error is a host failure,
+    /// returned for `Coordinator::abort`. O(T log N) plus the starts for T
+    /// threads. Validates the dispatcher's session and sealed epoch before
+    /// taking pending creates or invoking `start`, including an empty batch.
+    pub fn start_threads<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        mut start: impl FnMut(&mut Sealed, Spawn) -> Result<Started, Error>,
+    ) -> Result<usize, Error> {
+        coordinator.check_service(sealed, &self.owner)?;
+        let reply = Service::ThreadCreate.signature().ret;
+        let pending = std::mem::take(&mut self.sync.threads.pending);
+        let count = pending.len();
+        for spawn in pending {
+            let started = start(
+                sealed,
+                Spawn {
+                    handle: spawn.handle.raw(),
+                    entry: spawn.entry,
+                    arg: spawn.arg,
+                },
+            );
+            let answer = match started {
+                Ok(started) => {
+                    self.sync.threads.adopt(
+                        spawn.handle,
+                        started.participant,
+                        started.errno,
+                        spawn.joinable,
+                    );
+                    Ok(spawn.handle.raw())
+                }
+                Err(error) => {
+                    let errno = match error {
+                        Error::Limit | Error::Tls(crate::tls::Error::Exhausted) => Errno::EAGAIN,
+                        Error::MissingFunction | Error::UnsupportedProfile | Error::Tls(_) => {
+                            Errno::EINVAL
+                        }
+                        error => return Err(error),
+                    };
+                    // Never seen by the guest, and a guessed handle is
+                    // ESRCH, so nobody waits on it: it goes with no exit
+                    // and no invented value.
+                    self.sync
+                        .waits
+                        .discard(spawn.handle)
+                        .map_err(|_| Error::Host)?;
+                    Err(errno)
+                }
+            };
+            let rax = answer.unwrap_or_else(Errno::ret);
+            coordinator.respond(sealed, spawn.creator, reply.reply(rax))?;
+        }
+        Ok(count)
     }
     /// The wait table, for `expire` and `next_deadline` in the driver loop.
     pub fn waits(&mut self) -> &mut Waits<WaitToken> {
@@ -393,11 +569,43 @@ impl Dispatcher {
     /// `Waits::drain`). A read still in a host reader is dropped when it
     /// comes back; nothing is written after this.
     pub fn drain(&mut self) -> Result<Vec<WaitToken>, Error> {
+        self.sync.threads.pending.clear();
         let mut tokens = self.sync.waits.drain();
         tokens.extend(self.reads.drain(&mut self.files)?);
         Ok(tokens)
     }
 
+    /// Answers one call of a sealed epoch ([`Sealed::calls`]), the drivers'
+    /// only entry: an import is served (decoded, run, answered or
+    /// blocked); the other calls are steps of a thread's exit, whose key
+    /// destructors run as guest callbacks on the exiting thread
+    /// (libthr `_thread_cleanupspecific`). `Exiting` (the entry returned)
+    /// begins the exit like a `ThreadExit` call; `Returned` (a destructor
+    /// returned; its RAX is ignored) answers the next destructor or `Exit`.
+    /// A host failure (an import's, a `Returned` of a thread not exiting,
+    /// or an exit begun twice: `pthread_exit` inside a destructor,
+    /// `ExitInDestructor`) is returned for `Coordinator::abort`. O(1)
+    /// dispatch, then the import's cost or O(log T + KEYS_MAX) per exit
+    /// step.
+    pub fn answer<P: MemoryPort + 'static>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        call: Call,
+    ) -> Result<(), Error> {
+        coordinator.check_service(sealed, &self.owner)?;
+        let step = match call {
+            Call::Import(request) => return self.serve(coordinator, sealed, participant, request),
+            Call::Exiting { value } => self.sync.threads.begin_exit(participant, value)?,
+            Call::Returned { .. } => self.sync.threads.unwind(participant)?,
+        };
+        coordinator.respond(sealed, participant, step)
+    }
+
+    /// Drivers answer through [`Self::answer`], which sees every call: an
+    /// import served here can begin a thread's exit, whose later steps
+    /// (`Call::Returned`, `Call::Exiting`) [`Sealed::requests`] does not show.
     /// Serves one import call of a sealed epoch: decodes it against the
     /// bound service's signature, runs the provider and answers with
     /// [`Coordinator::respond`] (a value or a negated guest error) or, for
@@ -406,7 +614,7 @@ impl Dispatcher {
     /// an unbound import or a diagnostic trap (`MissingImport`), a copy
     /// failure, contention or a kernel failure. O(1) dispatch, then the
     /// provider's cost.
-    pub fn serve<P: MemoryPort + 'static>(
+    fn serve<P: MemoryPort + 'static>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
@@ -487,6 +695,72 @@ impl Dispatcher {
                     }
                 }
             }
+            Service::ThreadCreate => {
+                let args =
+                    coordinator.service(sealed, |access| decode(access, &signature, &request))?;
+                match args {
+                    Err(fault) => Err(Errno::of_fault(fault, false)),
+                    Ok(args) => match self.create(participant, &args)? {
+                        // Answered by `start_threads` in this epoch.
+                        None => return Ok(()),
+                        Some(errno) => Err(errno),
+                    },
+                }
+            }
+            Service::ThreadExit => {
+                let args =
+                    coordinator.service(sealed, |access| decode(access, &signature, &request))?;
+                // A 64-bit integer argument cannot fault.
+                let value = int(&args.map_err(|_| Error::Host)?, 0)? as u64;
+                // Key destructors run first, as callbacks on this thread.
+                let step = self.sync.threads.begin_exit(participant, value)?;
+                return coordinator.respond(sealed, participant, step);
+            }
+            Service::KeySetValue => {
+                let args =
+                    coordinator.service(sealed, |access| decode(access, &signature, &request))?;
+                // Two integer arguments cannot fault.
+                let args = args.map_err(|_| Error::Host)?;
+                let (key, value) = (int(&args, 0)?, int(&args, 1)? as u64);
+                let set = self.sync.threads.set(participant, key, value)?;
+                // A value that can need a destructor makes the thread's
+                // end (a return from its entry) a call, so the destructor
+                // runs on it (`answer`'s `Call::Exiting`). Not for the main
+                // thread, whose return is process exit.
+                let threads = &mut self.sync.threads;
+                if set.is_ok() && threads.keys.destroys(key, value) && !threads.main(participant)? {
+                    coordinator.call_at_exit(sealed, participant)?;
+                }
+                set
+            }
+            Service::ThreadJoin => {
+                let decoded =
+                    coordinator.service(sealed, |access| decode(access, &signature, &request))?;
+                match decoded {
+                    Err(fault) => Err(Errno::of_fault(fault, false)),
+                    Ok(args) => {
+                        let raw = int(&args, 0)? as u64;
+                        // The completion writes the value here (0: null).
+                        let cookie = match args.value(1) {
+                            Some(Value::Pointer(Some(at))) => at.0,
+                            _ => 0,
+                        };
+                        let step = self.sync.join(participant, raw, cookie, || {
+                            coordinator.block(sealed, participant)
+                        })?;
+                        match step {
+                            Step::Blocked => return Ok(()),
+                            Step::Answer(Err(errno)) => Err(errno),
+                            Step::Answer(Ok(value)) => coordinator.service(sealed, |access| {
+                                // A null destination takes no bytes.
+                                let bytes = value.to_le_bytes();
+                                let bytes = args.output_len(1).map_or(&[][..], |_| &bytes[..]);
+                                deliver(access, &args, bytes)
+                            })?,
+                        }
+                    }
+                }
+            }
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -534,13 +808,69 @@ impl Dispatcher {
             Service::EventClose => self.sync.close(int(&args, 0)? as u64, Kind::Event),
             Service::MutexClose => self.sync.close(int(&args, 0)? as u64, Kind::Mutex),
             Service::MutexUnlock => self.sync.unlock(participant, int(&args, 0)? as u64),
+            Service::ThreadDetach => {
+                let sync = &mut self.sync;
+                Ok(sync.threads.detach(&mut sync.waits, int(&args, 0)? as u64))
+            }
+            Service::ThreadSelf => Ok(Ok(self.sync.threads.caller(participant)?.raw())),
+            Service::KeyCreate => Ok(self
+                .sync
+                .threads
+                .keys
+                .create(int(&args, 0)? as u64)
+                .map(|key| key as u64)),
+            Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
+            Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
+            Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
             Service::EventWait
             | Service::MutexLock
             | Service::MutexTrylock
             | Service::FileRead
             | Service::FileSeek
-            | Service::FilePread => Err(Error::Host),
+            | Service::FilePread
+            | Service::ThreadCreate
+            | Service::ThreadExit
+            | Service::ThreadJoin
+            | Service::KeySetValue => Err(Error::Host),
         }
+    }
+
+    /// Checks a `ThreadCreate` call and records it for `start_threads`:
+    /// the attribute record (null is joinable) must hold a known detach
+    /// state and a zero reserved word, else EINVAL; the new thread object
+    /// is created now (EAGAIN at the object cap). `None` when recorded.
+    fn create(&mut self, participant: ParticipantId, args: &Args) -> Result<Option<Errno>, Error> {
+        self.sync.threads.caller(participant)?;
+        let joinable = match args.input(2) {
+            None => true,
+            Some(record) => {
+                let word = |at: usize| {
+                    record
+                        .get(at..at + 4)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .ok_or(Error::Host)
+                };
+                match (word(0)?, word(4)?) {
+                    (CREATE_JOINABLE, 0) => true,
+                    (CREATE_DETACHED, 0) => false,
+                    _ => return Ok(Some(Errno::EINVAL)),
+                }
+            }
+        };
+        let handle = match self.sync.waits.thread() {
+            Ok(handle) => handle,
+            Err(WaitError::Limit) => return Ok(Some(Errno::EAGAIN)),
+            Err(_) => return Err(Error::Host),
+        };
+        self.sync.threads.pending.push(Pending {
+            creator: participant,
+            handle,
+            entry: int(args, 0)? as u64,
+            arg: int(args, 1)? as u64,
+            joinable,
+        });
+        Ok(None)
     }
 
     /// Delivers a new handle through output 0. If the destination faults
@@ -582,7 +912,13 @@ impl Dispatcher {
         let waits = self
             .sync
             .waits
-            .complete_ready(coordinator, sealed, |_, completion| {
+            .complete_ready(coordinator, sealed, |access, completion| {
+                // Only a join ends with `Joined`; its cookie is the value
+                // destination (0 for none), revalidated here.
+                if let Outcome::Joined(value) = completion.outcome {
+                    let rax = joined(access, completion.cookie, value)?.unwrap_or_else(Errno::ret);
+                    return Ok(Service::ThreadJoin.signature().ret.reply(rax));
+                }
                 let rax = finished(completion.outcome)?.unwrap_or_else(Errno::ret);
                 let service = Service::ALL
                     .get(completion.cookie as usize)
@@ -594,6 +930,24 @@ impl Dispatcher {
             .map(|n| waits + n)
             .map_err(|(n, error)| (waits + n, error))
     }
+}
+
+/// Writes a completed join's value at `at` (nothing for 0) after a fresh
+/// check: a destination that is no longer mapped or writable is EFAULT, and
+/// the join stays done (completion never rolls back).
+fn joined<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    at: u64,
+    value: u64,
+) -> Result<Result<u64, Errno>, Error> {
+    if at == 0 {
+        return Ok(Ok(0));
+    }
+    if checked(access.check(GuestVa(at), 8, true))?.is_err() {
+        return Ok(Err(Errno::EFAULT));
+    }
+    access.write(GuestVa(at), &value.to_le_bytes())?;
+    Ok(Ok(0))
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.

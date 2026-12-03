@@ -76,14 +76,16 @@ and no donor offset is treated as console truth:
   to the guest's own thread library. Implemented: the constant in
   `crates/nw-exec/src/tls.rs`; tests `freebsd_amd64_layout_matches_struct_tcb`
   and `freebsd_amd64_layout_writes_only_self_and_dtv_words`.
-- **No emulator-written errno or handle words.** errno and thread handles belong
+- **No emulator-written errno or handle words in the TCB.** errno and thread handles belong
   to the guest's libc and thread library (FreeBSD keeps errno in the thread
   library's per-thread record, reached through the TCB). Writing guessed words
   would plant false console truth; a word is added to `TlsLayout` only when a
   loaded module is shown to read it before its own thread setup. Implemented:
   `TlsLayout` has no such field, and
   `freebsd_amd64_layout_writes_only_self_and_dtv_words` checks the thread
-  word stays zero.
+  word stays zero. The #67 `ErrnoLocation` word is outside the TCB: an
+  8-byte word after each slot's TLS block (`ThreadBlock::errno`,
+  `ERRNO_BYTES`), zeroed at every start and written only by the guest.
 - **No host FS/GS in any profile, ExactNative included.** Every FS-relative
   operand becomes a checked access at `tp + displacement` from the participant
   context. Windows offers no supported way to set a thread's FS base, and GS is
@@ -132,7 +134,8 @@ into the Copy TLS `Error`. Callers that abort the whole memory may report
 `error()` explicitly; callers that continue must retain and retry the owner.
 
 `start()` takes the lowest free slot (64-bit busy mask), copies the shared block
-image (templates, explicit zero tail and padding, DTV generation), patches the
+image (templates, explicit zero tail and padding, DTV generation, and the zeroed
+errno word after the block), patches the
 `tp`-dependent words (self-pointer, DTV address, DTV entries) and writes the whole
 block in one `write_exact`. Only then does it mark the slot busy and return a
 `ThreadBlock { tp, block, stack }`. A failed write leaves the slot free. The zero
@@ -469,7 +472,8 @@ reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
 
 ## Guest threads: `nw_exec::thread::GuestThread` (slice 6)
 
-Before admission or any TLS/frame write, `GuestThread::start` requires the pool's
+Before admission/reservation or any TLS/frame write, `GuestThread::start` and
+`GuestThread::start_reserved` require the pool's
 canonical `Memory` identity to match the coordinator's port. `ModelPort` compares
 the shared address-space owner in O(1); clones match, independently created
 memories do not even when their guest VA layouts coincide. A mismatch is
@@ -497,6 +501,12 @@ let exit: Exit = thread.run(&runtime); // runs on the calling host thread
   `Busy`/`Limit`/`Cancelled`/`Closed`, `Tls(Exhausted)`, a request rejected
   after the slot was taken such as `Tls(Stack)`, a write error `Memory(..)`)
   returns the slot and exits the participant.
+- **`start_reserved(coordinator, &mut sealed, pool, request, tag)`** is the
+  same start for a thread created by a service (#67 `ThreadCreate`): it takes
+  a reserved participant (`Coordinator::reserve`) and writes the TLS block and
+  entry frame through `Coordinator::service` inside the creator's sealed
+  epoch. The thread runs from the next `resume`. Errors return the slot and
+  exit the participant, as for `start`.
 - **`run`** hands the thread itself to `Runtime::run_entry` as its
   participant view and runs on the calling host thread: the entry's PC and
   argument registers; FS-relative loads read `tp + displacement` (decision 3);
@@ -637,7 +647,9 @@ FXSAVE state), unchanged by this slice.
    Cancellation ends every thread with `Cancelled`; a failed or closed
    session ends them with `Closed`; neither is a guest exit value, so
    `Exit::value()` is `None` and the owner must not call `Waits::exit` with an
-   invented value.
+   invented value. The #67 owner decides to end the contained process on any
+   such fault (STARTUP_SERVICES.md, threads: "a guest fault aborts the
+   process").
 7. **Decision: the exit hook is the returned `Exit`, delivered after
    release** — because #67's `Waits` is owned by the driver (mutated in sealed
    epochs), so a guest thread's host thread cannot call it directly; returning
@@ -721,8 +733,10 @@ after the restructuring).
 - TLS loads are 8-byte, `fs:[-64..=-8]` only (the #17 translator); `fs:0` and
   stores are not admitted yet. A TLS store, once admitted, must update or
   clear the cache.
-- No callbacks into guest code, no `Reply::Spawn`; thread creation from a
-  guest import is #67's dispatcher.
+- Guest callbacks (`Reply::Callback`, EXECUTION_COORDINATOR.md) run on the
+  participant's host stack below its frames, like the frame copy; nested
+  entries on the guest stack wait for #64. No `Reply::Spawn`; thread
+  creation from a guest import is #67's dispatcher.
 - Threads beyond the pool need #64's refreeze (see the pool decision).
 - The benchmark covers one machine under load from other builds.
 - Linux builds without the `thread` module (no native runtime).

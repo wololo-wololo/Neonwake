@@ -384,3 +384,23 @@ fn parked_stack_and_blocked_participants_prevent_refreeze() {
         worker.join().unwrap();
     });
 }
+
+#[test]
+fn reserved_participant_prevents_refreeze_until_released() {
+    let m = Memory::with_backend(64, Backend::Model);
+    let b = m.allocate(64).unwrap();
+    map(&m, b, 0x1000, 0, 64, Protection::ReadWrite);
+    let c =
+        Coordinator::start(CheckedCanonicalPort::new(m), AddressMode::CheckedTranslated).unwrap();
+    let mut sealed = seal(&c);
+    let reserved = c.reserve(&sealed).unwrap();
+    assert_eq!(
+        c.refreeze(&mut sealed, |_| panic!(
+            "reserved thread must retain its topology"
+        )),
+        Err::<(), _>(Error::Busy)
+    );
+    reserved.exit();
+    c.refreeze(&mut sealed, |_| Ok(())).unwrap();
+    c.close(sealed).map_err(|e| e.1).unwrap();
+}

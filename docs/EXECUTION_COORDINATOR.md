@@ -125,15 +125,17 @@ Import calls and their answers, all #63:
 | Rust | Contract |
 | --- | --- |
 | `Request { import: ImportId, args: [u64; 6], rsp: GuestVa }` | `ImportId(u32)` is an opaque callee index assigned by the linker; `rsp` is the guest RSP at import entry: `[rsp]` is the return address and the seventh argument is at `[rsp + 8]` (then `[rsp + 16]`, ...), read through checked service access |
-| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Return { rax, rdx })` is the guest-visible answer. Guest error codes are ordinary return values chosen by the service; no host `Error` reaches the guest. `Err` is terminal (cancelled, closed or failed session) |
+| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Return { rax, rdx })` is the guest-visible answer. `Ok(Reply::Exit { value })` (#67 `ThreadExit`) ends the calling guest thread: the native runtime runs no guest instruction after the import and the run returns `Ok(value)`. Guest error codes are ordinary return values chosen by the service; no host `Error` reaches the guest. `Err` is terminal (cancelled, closed or failed session) |
 | `Coordinator::respond(&mut Sealed, ParticipantId, Reply)` | Answers a request in this sealed epoch |
 | `Coordinator::block(&mut Sealed, ParticipantId) -> WaitToken` | Answers a request with a wait; at `resume` the participant becomes blocked |
 | `Coordinator::complete(&mut Sealed, WaitToken, Reply) -> Result<(), (WaitToken, Error)>` | Delivers the reply of a blocked wait in a later sealed epoch; the participant rejoins at the next `resume` |
+| `Coordinator::reserve(&Sealed) -> Result<Participant, Error>` | (#67 thread creation) Takes a free slot in a sealed epoch for a thread a service creates: `Limit` when all 64 are taken, `OutOfOrder` outside the sealed phase, `StaleCapability` for another session's seal. The reserved participant has no memory access and quiescence ignores it; the service writes its initial state through `service`, and the next successful `resume` makes it running. Exiting it before then frees the slot. `Coordinator::enter` would be `Busy` whenever any participant asks for a stop, so admission after resume could starve |
 | `Coordinator::abort(Sealed, Error) -> Result<(), (Sealed, Error)>` | The terminal path for a host failure found while serving: consumes the seal, fails the session with that error and wakes parked and blocked participants with `Closed`; the port keeps its ownership (quarantine) |
 
-Each request is answered exactly once, by `respond` or `block`. `Reply` has
-no spawn or callback variant yet; those and floating-point arguments and
-returns are future fields. `block` returns the token
+Each request is answered exactly once, by `respond` or `block`. Thread
+creation uses `reserve`, not a `Reply` variant. Guest callbacks are
+`Reply::Callback` continuations (see [Guest callbacks](#guest-callbacks-6667)).
+Floating-point arguments and returns are future fields. `block` returns the token
 instead of taking it inside `Reply`, because the driver needs the move-only
 token afterward to call `complete`.
 
@@ -349,11 +351,13 @@ the snapshot) and B accessible backings:
 
 `quiesce` waits at most its timeout (a timeout too large for the clock means
 no deadline). Every coordinator wait (the driver's and the participants')
-first releases the lock and spins up to 256 polls of a generation counter
-that each wakeup bumps under the lock (about 3.6 us of `PAUSE` on the
-benchmark machine), then sleeps on the condition variable; after the spin
-it re-locks and sleeps only if the generation has not moved, so no wakeup is
-lost, and callers re-check the state as after any wakeup. A parked or blocked participant's wait ends on readmission,
+waits on its own queue: the driver's, or its participant slot's (see
+"Targeted wakeups" below). It first releases the lock and spins up to 256
+polls of its queue's generation counter, which each wake of that queue
+bumps under the lock (about 3.6 us of `PAUSE` on the benchmark machine),
+then re-locks and, only if the generation has not moved, registers its
+thread and parks until it does; no wakeup is lost, and callers re-check the
+state as after any wakeup. A parked or blocked participant's wait ends on readmission,
 cancellation, close, failure or coordinator drop. No lock is held while a
 service closure runs or while a participant waits. A panic while the coordinator lock is held
 (a port bug) poisons it; the next locker, at the latest the coordinator's
@@ -394,6 +398,154 @@ its own stop flag every 10 ms. Proved by
 These mutations are each caught by those tests or by the #67 read tests:
 the flag is never set, the flag is never checked, and the flag is consumed
 without being reported.
+
+Review fix (callback slice): `Notifier::notify` set the flag and signalled
+the condition variable but did not bump the wait generation, so a notify
+that landed while `wait_for_request` spun with the lock released was
+missed at the re-lock and the driver slept until its timeout. It now bumps
+the generation like every other notify. With targeted wakeups (below)
+this is the notify path `wake(Driver)`, which bumps the driver queue's
+generation and unparks its sleepers. Proved by
+`a_notification_during_the_wait_spin_is_not_lost` (2,000 notifies sent as
+the driver starts waiting; a lost wakeup still returns `Notified` at the
+deadline, so the test asserts each wait took under 1 s, and a revert of
+the fix fails at its first lost wakeup, in 5 s). Found by the callback
+probe, whose driver waits with a 30 s timeout.
+
+## Targeted wakeups (#63)
+
+The coordinator used to wake every waiter on every change (one condition
+variable, `notify_all`): a park, an exit, a resume or a notification woke
+all 64 participant threads and the driver, and each re-took the session
+lock to find nothing for it. The startup-service benchmarks (#83) measured
+the cost: a mutex lock + unlock pair at 64 contenders took about 160 us of
+wall time and 860 us of CPU, against a few microseconds at 8.
+
+Now each wait queue wakes alone. There are 65 queues: the driver's
+(`quiesce`, `wait_for_request`) and one per participant slot (a parked or
+blocked participant waiting for readmission). A queue is a generation
+counter, aligned to its own cache line, plus the threads registered to
+sleep on it, which live in the coordinator state under the session lock.
+
+Protocol (no lost wakeup):
+
+1. A waiter checks its condition and reads its queue's generation under the
+   session lock, then releases the lock and spins up to 256 polls of the
+   generation.
+2. If the generation has not moved, it re-locks. If it has still not moved,
+   it registers its thread under that lock and parks until the generation
+   moves (a deadline ends the park; a stray unpark only makes it look
+   again). On return it unregisters, and its caller re-checks the state.
+3. A waker publishes every state change a waiter checks under the session
+   lock and then, still under it, bumps the generation of exactly the
+   queues whose waiters check that change and takes their registered
+   threads. It unparks them under the lock or after unlocking (`resume`
+   unparks after, so a woken participant does not wait for the lock that
+   woke it). An unpark that comes before the waiter's `park` is kept as the
+   thread's park token.
+
+Either the waker's critical section comes before the waiter's (and the
+waiter's check saw the change), or after it (and the waker sees the
+generation the waiter read, bumps it, and finds the registration, or the
+waiter sees the bump before it registers).
+
+| Change | Checked by | Queue woken |
+| --- | --- | --- |
+| A participant parks (slot `Parked`, `running` - 1, stop set) with any call: an import, `Call::Returned` or `Call::Exiting` | `quiesce`, `wait_for_request` | Driver |
+| A participant exits or is lost (`running`, `lost`) | `quiesce` | Driver |
+| `quiesce` sets stop | `wait_for_request` on another thread | Driver |
+| `Notifier::notify` sets `notified` | `wait_for_request` | Driver |
+| `resume` readmits a parked participant, or a blocked one whose wait was completed, with any reply (`Reply::Callback` included, delivered like `Return`) | That participant | Its slot |
+| Failure (including a poisoned lock and a dropped token), close, cancellation | Everyone (`live()`) | All 65 |
+
+`resume` wakes nobody else: a participant answered with `block` keeps
+waiting, a reserved participant is not waiting yet (its host thread starts
+it), and clearing stop satisfies no wait. `respond`, `block`, `complete`
+and `call_at_exit` (with their callback-depth and exit-call bits) change
+only sealed-epoch bookkeeping and wake nobody.
+
+Decision: threads sleep with `std::thread::park`/`unpark`, not on a
+condition variable per slot, because on this host (Rust 1.98.1, Windows) a
+condition-variable waiter returns spuriously while the mutex it waits with
+is busy, even when nobody notifies its own condition variable. Two
+standalone probes: four threads locking and unlocking that mutex in a
+tight loop gave 100,000 to 150,000 wait returns in 300 ms (0 without
+them); the independent review measured 0 under lighter contention alone,
+and 10,000 to 35,000 with eight per-slot condition variables sharing one
+mutex and being notified. A parked thread counted 0 in both setups. Every
+coordinator waiter shares the session mutex, so idle blocked participants
+kept waking anyway, and the wake-count test below failed 57 of 100 runs
+with per-slot condition variables. With park it passes 100 of 100.
+
+Decision: the spin bound stays 256 polls per wait, now on the waiter's own
+queue. Paired runs of the participant import round trip (`nw-exec-probe
+bench`, n = 10,000) and of the mutex rows: no spin costs 4.4 to 5.3 us per
+import (against 0.92 to 1.01 us at 256), and 1,024 polls gives the same
+wall time as 256 but 28 to 31 us of CPU per mutex pair at 8 and 64
+contenders against 15 to 20 us.
+
+Decision: the driver queue keeps a list of sleepers, not one slot, because
+`Coordinator` is `Sync`: nothing stops two host threads from calling
+`wait_for_request` at once, and both must wake (enforced by
+`every_sleeping_driver_thread_wakes`). The list starts with room for one,
+so a single driver thread never allocates.
+
+Costs: a wake of one queue is O(1) plus one unpark; `resume` is O(P) as
+before, plus one unpark per readmitted participant; a terminal wake is
+O(P). A wait adds one registration (an `Arc` clone of the thread handle)
+only when it sleeps.
+
+Benchmarks (release, Windows x64, 12 logical processors, other agents'
+builds running; three runs alternating a build of the parent commit with
+this one, ranges over the runs; startup-service suite from #83, model
+port):
+
+| Row | Before | After |
+| --- | --- | --- |
+| Mutex lock + unlock, 1 contender: wall per pair; CPU per pair | 3.3 to 3.4 us; 6.1 to 6.6 us | 3.0 to 4.5 us; 5.9 to 10.3 us |
+| Mutex, 8 contenders: wall per pair; CPU per pair; p99 | 7.5 to 8.0 us; 61 to 65 us; 213 to 237 us | 4.7 to 8.5 us; 15 to 20 us; 72 to 185 us |
+| Mutex, 64 contenders: wall per pair; CPU per pair; p99 | 159 to 176 us; 859 to 916 us; 13 to 19 ms | 5.9 to 9.8 us; 17 to 20 us; 0.54 to 2.7 ms |
+| Event wake, 8 waiters: p50; CPU per wake | 22.5 to 23.7 us; 21 to 24 us | 17.9 to 22.7 us; 16 to 31 us |
+| Event wake, 64 waiters: p50; p99; CPU per wake | 225 to 302 us; 620 to 711 us; 54 to 63 us | 151 to 186 us; 357 to 700 us; 48 to 49 us |
+| Participant import round trip (`nw-exec-probe bench`), n = 1,000; n = 10,000 | 1,106 to 1,239 ns; 970 to 1,282 ns | 1,083 to 1,164 ns; 923 to 1,011 ns |
+
+The 64-contender mutex pair now costs about what the 8-contender one does:
+each pair is one epoch whose work (one grant) no longer pays for 64 thread
+wakeups. The upper ends of the "after" ranges come from one run disturbed
+by other load. The independent review reproduced the shape on its own
+runs: the 64-contender mutex pair went from 160 to 5.6 us, and the import
+round trip from 1,206 to 851 ns. The 64-waiter event wake still serializes 64 readmissions
+behind one session lock and one resume, which is the work itself.
+
+Evidence:
+
+| Proof | Test |
+| --- | --- |
+| Over 51 epochs a resume wakes only slot 0 (one wake per resume), never 63 blocked waiters (wake count and wait returns both 0); the driver gets exactly two wakes per epoch (slot 0's park and the quiesce); a notification wakes only the driver; a completion's resume wakes only its participant; cancellation wakes all 64 slots and the driver | `a_resume_wakes_only_the_participants_it_readmits` (unit, `cfg(test)` counters) |
+| 2,000 notifications timed to land before, during the spin of, or during the park of a waiting driver: each returns `Notified` in under 1 s (a lost wake would also return `Notified`, but only at the 5 s deadline, so each round is timed) | `notifications_racing_a_waiting_driver_are_never_lost` (unit) |
+| Two threads asleep in `wait_for_request`: one participant's park wakes both in under 1 s | `every_sleeping_driver_thread_wakes` (unit) |
+| 64 participants, 16 seeded rounds of up to 200 epochs: random import calls, safepoint polls and early exits; random reply or block per call, random completion of earlier blocks, driver waits of up to 10 s that must end within 1 s while another thread notifies every few microseconds; each round ends in cancellation (CPU or sealed phase), close or abort. Every reply reaches its own caller, every quiesce completes within 10 s, every participant ends within 10 s | `sixty_four_participants_under_random_traffic_lose_no_wakeup` |
+
+The coordinator unit tests and the `coordinator` and `waits` integration
+binaries were each run 100 times in debug and in release under a 120 s
+timeout per run: 100/100 passed in all six, no timeouts.
+
+Seventeen targeted mutations of the wait and wake paths, each built in a
+separate target directory and restored with `git checkout`; 16 caught: a
+park, an exit or a `quiesce` that does not wake the driver; a driver wake
+that unparks one sleeper instead of all (`pop` for `drain`); a resume that
+does not bump a readmitted slot's generation, does not unpark it, wakes the
+wrong slot (slot + 1), or does not wake a completed blocked wait; a
+notification that does not wake the driver; a notification published in a
+second critical section after its wake (caught by the timed rounds of the
+race test; before they were timed it lost 2 to 7 wakeups a run and still
+passed); cancellation, close or failure that wakes only the driver; a
+participant or the driver that parks without registering; and a resume that
+bumps generations after unlocking (publish after wake: caught by the stress
+test). One survivor is a narrow race, not an equivalent: a wait that reads
+its generation just after unlocking instead of just before. It loses a
+wakeup only if a waker's whole critical section fits between that unlock
+and the load, a window of a few instructions; no test here widens it.
 
 ## Native safepoint polls
 
@@ -668,18 +820,17 @@ unchanged: its imports are still served on the guest thread.
 - **Waits.** A blocked import stays inside `call` on the guest thread, outside
   the roster, while other participants run; `complete` in a later epoch and
   the next `resume` return its reply to the guest.
-- **Decision: callbacks are not available in participant runs**, because a
-  participant import's service is the driver's `service` closure, which
-  cannot run guest code: `Reply` has no callback variant and
-  `Coordinator::enter` is `Reentry` while a service runs. A participant run
-  never calls the fixture dispatcher, so a fixture callback request
-  (operation 2) is forwarded as an ordinary request and the reply, not a
-  callback result, is what the guest sees. Enforced by the callback case of
-  `imports` (`enter` inside the service is `Reentry`; the guest returns the
-  reply; one import; mutation: forwarding operation 2 to the fixture
-  dispatcher). A `Reply::Callback` continuation run by the participant's own
-  thread in the CPU phase (the #66/#67 design note) is the later #66 slice.
-  `Runtime::run` keeps fixture callbacks.
+- **Decision: a service never calls guest code itself**, because its
+  `service` closure runs in a sealed epoch with every participant parked:
+  `Coordinator::enter` is `Reentry` while a service runs, and a participant
+  run never calls the fixture dispatcher, so a fixture callback request
+  (operation 2) is forwarded as an ordinary request. Enforced by the
+  callback case of `imports` (`enter` inside the service is `Reentry`; the
+  guest returns the reply; one import; mutation: forwarding operation 2 to
+  the fixture dispatcher). Guest code a service needs run is a
+  `Reply::Callback` continuation, run by the participant's own thread in a
+  CPU epoch (see [Guest callbacks](#guest-callbacks-6667)). `Runtime::run`
+  keeps fixture callbacks.
 
 Costs. Per import on the participant side: O(1) with no allocation (a
 bounds-checked site-table index, a 16-byte `Participant::write` and a
@@ -781,6 +932,84 @@ runs; and ignoring a failed frame copy at an import, which the pre-entry
 check now rules out (the frozen space cannot unmap the stack, and a closed
 or cancelled session also fails the `call` that follows).
 
+## Guest callbacks (#66/#67)
+
+A service that needs guest code run (the first one: thread-key destructors
+at thread exit) answers with a continuation instead of calling it. Signatures
+are in `crates/nw-exec/src/coordinator.rs`.
+
+| Rust | Contract |
+| --- | --- |
+| `Reply::Callback { entry: GuestVa, args: [u64; 6] }` | The participant calls the translated guest function `entry` with `args` in RDI..R9 on its own thread, below its current frames, in a CPU epoch. Its imports are ordinary calls through the coordinator; it parks at polls like any guest code |
+| `Call::{Import(Request), Returned { rax }, Exiting { value }}` | What a parked participant posted. `Returned` is a callback's result; `Exiting` a run's end that asked for exit calls |
+| `Quiesced::calls`, `Sealed::calls` | Every posted call. `requests()` yields the imports only: enough only for a driver that never answers `Callback` nor arms `call_at_exit` (directly or through a service). A driver of the `Dispatcher` must answer every call with `Dispatcher::answer` (its only entry; `serve` is crate-private), because key destructors make `Returned` and `Exiting` calls that `requests()` does not show and `resume` refuses while one is unanswered |
+| `Participant::returned(rax) -> Result<Reply, Error>` | Posts a callback's result; the answer continues the sequence: `Return` to the pending import, another `Callback`, or `Exit` |
+| `Participant::exiting(value) -> Result<Option<Reply>, Error>` | After the entry returns: `Ok(None)` unless armed; else posts `Exiting` and returns the answer (`Callback` or `Exit`) |
+| `Coordinator::call_at_exit(&Sealed, ParticipantId)` | Arms `Exiting` for that participant's run (O(1), idempotent); `OutOfOrder` outside a sealed epoch or for a slot that is not parked, blocked or reserved |
+| `MAX_CALLBACK_DEPTH` (8), `Error::CallbackDepth` | `respond` or `complete` with a `Callback` beyond 8 nested callbacks is refused in the driver's epoch; the participant stays parked and can be answered otherwise |
+
+The native runtime follows a callback in `follow`: it looks the entry up in
+the run's callbacks (`MissingFunction` if it was not translated), calls it
+with the run's poll cell, then posts `returned`. A sticky error (cancel,
+close, a fault, an `Exit`) set during the callback ends the run with it, so
+cancel or close during a callback ends cleanly. The frame copy is per run:
+a callback's imports overwrite it (limit below).
+
+- **Decision: callbacks are replies run by the participant, not calls made
+  by a service** — because the service runs with every participant parked
+  and the guest code must run on the calling thread's stack and TLS, with
+  its own imports and polls. Proved by
+  `callbacks_nest_to_the_bound_and_each_result_continues_the_sequence` and
+  the native `callbacks` probe (destructor imports, polled loop, cancel).
+- **Decision: a typed `Call` enum instead of new `Request` fields** —
+  because callback results and exits are not imports; `requests()`
+  filtering imports keeps drivers that make no callbacks unchanged.
+- **Decision: `Dispatcher::answer` is the only dispatcher entry (`serve`
+  is `pub(crate)`)** — because the dispatcher answers with callbacks and
+  arms exit calls for key destructors, so a driver that served
+  `requests()` alone would leave `Returned`/`Exiting` unanswered and
+  never resume (a review reproduced the hang). Enforced by the compiler:
+  the probe and every test driver go through `answer`.
+- **Decision: depth bound 8, checked at `respond`/`complete`** — because
+  the design note bounds nesting at 8, and checking where the driver
+  answers lets it refuse in the same epoch instead of failing the guest
+  later. Depth is per slot, O(1). Proved by
+  `callbacks_nest_to_the_bound_and_each_result_continues_the_sequence`
+  (8 nested, the 9th `CallbackDepth`, result 108) and the probe's
+  `depth=8+refused`.
+- **Decision: exit calls are opt-in (`call_at_exit`)** — because most
+  threads have no exit work and their runs must end without an extra
+  epoch. At exit level only `Callback` or `Exit` answers (`Return` is
+  `OutOfOrder`). Proved by
+  `exit_calls_are_opt_in_and_answered_only_by_callbacks_or_exit`.
+- **Decision: a blocked wait may complete with a `Callback`** — because a
+  wait's result is any reply. Proved by
+  `a_blocked_wait_can_complete_with_a_callback`.
+
+Costs. Per callback: O(1) coordinator work (depth, bits), one CPU epoch to
+run it and one sealed epoch to answer its result, plus an O(log C) entry
+lookup (C translated callbacks). Memory: 1 byte per slot for depth and two
+64-bit masks.
+An armed exit (`call_at_exit`) adds one sealed epoch for `Exiting`; a
+thread that ever set a destructor key therefore ends through at least one
+sealed epoch plus two per destructor (STARTUP_SERVICES.md, costs).
+
+Evidence: `tests/coordinator.rs` (the tests above, and
+`a_reused_slot_starts_without_callback_depth_or_exit_call`: a slot whose
+participant ended by `Exit` eight callbacks deep, then one that ended
+after its exit call, nests eight again and returns normally) and
+`nw-exec-probe callbacks` through
+`key_destructors_run_as_callbacks_on_exiting_threads_repeat_100_times`
+(100 rounds, debug and release). Slowest quiescence during a polled
+destructor loop: 36 to 130 us on one machine.
+
+Limits: a callback's RDX and floating-point results are not kept; a
+callback's imports overwrite the run's frame copy, so a service needing the
+pending import's stack words reads them when first served; callbacks run on
+the host stack below the participant's frames (guest-stack nesting waits
+for #64); every thread that ever set a destructor key pays the exit
+epochs above, even when its destructors do nothing.
+
 ## Next slices
 
 1. iced-x86 decoder adapter and admitted-instruction classification (separate
@@ -804,9 +1033,9 @@ or cancelled session also fails the `call` that follows).
    done (above): a participant run's imports are typed requests, so #67's
    services can be driven against native guest code. #66 guest threads run
    as participants on canonical stacks and TLS blocks (the frame copy now
-   targets the thread's stack). Next on this path: native stack placement
-   (#64, removing the frame copy), linker import ids from #65, and a
-   `Reply::Callback` continuation for #66 callbacks.
+   targets the thread's stack). Guest callbacks are `Reply::Callback`
+   continuations (above). Next on this path: native stack placement (#64,
+   removing the frame copy) and linker import ids from #65.
 
 Known limits of this slice, to resolve in those slices:
 
@@ -827,15 +1056,14 @@ Known limits of this slice, to resolve in those slices:
   `respond` instead), and `complete` cannot re-block. Results are copied
   before `complete`, so a destination that became invalid is the service's
   guest error code, not a coordinator one.
-- `Reply` has no spawn or callback variant and no floating-point arguments
-  or returns. Thread creation still needs admission of a
-  new participant from a service (#66), and per-participant CPU time is not
-  recorded.
+- `Reply` has no floating-point arguments or returns, and a callback's RDX
+  is not kept. Per-participant CPU time is not recorded.
 - `check` does not see contention; a copy failure after a landed write is
   terminal instead (see the model port).
-- Native polls: one participant serves one run (callbacks are not available
-  in participant runs: a callback request is forwarded as an ordinary
-  request, and `enter` inside a service is `Reentry`); a guest thread that makes several runs needs several participants for now.
+- Native polls: one participant serves one run (a service's guest code runs
+  as `Reply::Callback` on that run's thread; `enter` inside a service is
+  `Reentry`); a guest thread that makes several runs needs several
+  participants for now.
   A TLS helper failure leaves its frame at the next import poll, back-edge
   or return, not at once; services after it have no effect. The benchmark
   covers one machine and two loop shapes (`jnz` and `jmp` back-edges).
@@ -845,12 +1073,13 @@ Known limits of this slice, to resolve in those slices:
   a worst-case latency proof under arbitrary host scheduling.
 - Native participant imports: only one stack argument exists (admitted code
   calls imports at stack depth 8). No floating-point arguments or returns.
-  The frame copy, slot-rank ids and missing callbacks are decisions above,
-  each with its replacement. The benchmark measures the model port on one
+  The frame copy and slot-rank ids are decisions above, each with its
+  replacement. The benchmark measures the model port on one
   machine.
-- Coordinator waits wake every waiter (`notify_all`), and each waiter spins
-  up to 256 polls before sleeping. With many participants a per-slot wakeup
-  (one condition variable or generation per slot) is the scaling fix.
+- Coordinator wakeups are targeted (see "Targeted wakeups"), but every
+  coordinator operation still takes the one session lock, and every import
+  still stops every participant (next item), so 64 importing participants
+  serialize on that lock.
 - Every import stops all participants, O(P + B) per call. Decision: no fast
   path in this profile, clock reads included — because one stop rule keeps
   every service ordered against guest memory, and no measurement yet shows

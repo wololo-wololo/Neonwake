@@ -179,7 +179,16 @@ fn guest_threads_are_participants_with_their_own_slots_repeat_100_times() {
     passes(
         "threads",
         "100",
-        "threads passed rounds=100 concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo6+poll reuse=1000+20x return-slot=1 dropped=1 exhausted=1 late-reject=1 process=rejected exits=10280",
+        "threads passed rounds=100 concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo6+poll reuse=1000+20x return-slot=1 thread-exit=1 reserved=2 dropped=1 exhausted=1 late-reject=1 process=rejected exits=10280",
+    );
+}
+
+#[test]
+fn key_destructors_run_as_callbacks_on_exiting_threads_repeat_100_times() {
+    passes(
+        "callbacks",
+        "100",
+        "callbacks passed rounds=100 one-key=1 three-keys=return+exit iterations=4 imports=errno+key loop=polled cancel=1 concurrent=8 depth=8+refused exit-in-callback=1 missing=1",
     );
 }
 

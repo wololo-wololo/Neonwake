@@ -120,8 +120,10 @@ impl Guest {
             args: [a, b, c, d, e, self.thread.raw()],
             rsp: STACK,
         };
-        let Reply::Return { rax, .. } = self.participant.call(request)?;
-        Ok(rax)
+        match self.participant.call(request)? {
+            Reply::Return { rax, .. } => Ok(rax),
+            Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
+        }
     }
     fn read(&mut self, address: u64) -> Result<u64, Error> {
         let mut bytes = [0; 8];

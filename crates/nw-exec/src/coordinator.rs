@@ -23,9 +23,10 @@ use std::{
     collections::BTreeMap,
     marker::PhantomData,
     sync::{
-        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, LockResult, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 
@@ -35,6 +36,11 @@ pub const MAX_PARTICIPANTS: usize = 64;
 pub const MAX_MAPPINGS: usize = 1024;
 /// Phase operations the model port records before setting `log_overflow`.
 pub const MAX_LOG: usize = 1024;
+/// Guest callbacks one participant may have in progress at once: a
+/// [`Reply::Callback`] whose result is not posted yet, nested through the
+/// callbacks' own imports. One more is [`Error::CallbackDepth`] at
+/// `respond`/`complete`. See docs/EXECUTION_COORDINATOR.md, guest callbacks.
+pub const MAX_CALLBACK_DEPTH: u8 = 8;
 
 /// How guest addresses reach memory. Requested explicitly; never inferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,15 +140,59 @@ pub struct Request {
     pub rsp: GuestVa,
 }
 
-/// The guest-visible answer to an import call: the RAX and RDX the guest
-/// sees on return. Guest error codes are ordinary return values chosen by
+/// The answer to a participant's [`Call`]: for an import, the RAX and RDX
+/// the guest sees on return. Guest error codes are ordinary return values chosen by
 /// the service; no host [`Error`] ever reaches the guest. A host failure
 /// ends the session with [`Coordinator::abort`]. A blocking answer is
-/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. Spawn and
-/// callback answers are future work.
+/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. A thread
+/// that a service creates is admitted with [`Coordinator::reserve`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
+    /// The pending import returns RAX:RDX to the guest.
     Return { rax: u64, rdx: u64 },
+    /// Ends the calling guest thread with `value` as its exit value (a
+    /// thread-exit service, #67): no guest instruction of the caller runs
+    /// after the import returns, and its run ends with `Ok(value)` as if
+    /// the entry had returned it. The participant still exits as usual.
+    /// Inside a callback it ends every guest frame of the thread.
+    Exit { value: u64 },
+    /// A continuation: the participant calls the guest function at `entry`
+    /// with `args` (SysV, the six integer registers) on its own thread and
+    /// stack, in a CPU epoch, then posts its RAX as [`Call::Returned`],
+    /// whose answer continues the sequence: `Return` gives the pending
+    /// import its result, another `Callback` runs the next function, and
+    /// `Exit` ends the thread. Imports inside the callback are ordinary
+    /// calls. At most [`MAX_CALLBACK_DEPTH`] callbacks of one participant
+    /// are in progress at once.
+    Callback { entry: GuestVa, args: [u64; 6] },
+}
+
+/// What a parked participant asks the driver: an import call, or the next
+/// step of a callback sequence. Every call is answered exactly once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    /// A guest import call.
+    Import(Request),
+    /// The callback that the last answer to this participant asked for
+    /// returned `rax` (RDX is not kept). The sequence continues with the
+    /// answer to this call.
+    Returned { rax: u64 },
+    /// The guest thread's entry returned `value`, and its end was asked
+    /// for with [`Coordinator::call_at_exit`]: the participant has not
+    /// exited and can still run callbacks (#67 key destructors). Answer
+    /// with `Callback` or `Exit`; `Return` has no import to return to and
+    /// is [`Error::OutOfOrder`], here and for the `Returned` calls of the
+    /// sequence it starts.
+    Exiting { value: u64 },
+}
+impl Call {
+    /// The import request, if this is an import call.
+    pub fn import(&self) -> Option<Request> {
+        match self {
+            Self::Import(request) => Some(*request),
+            _ => None,
+        }
+    }
 }
 
 /// The part of a session a [`WaitToken`] can end, without its port type.
@@ -223,6 +273,11 @@ impl ParticipantId {
     pub fn index(self) -> usize {
         self.0
     }
+    /// A slot id for pure tests that need no session.
+    #[cfg(test)]
+    pub(crate) fn for_test(index: usize) -> Self {
+        Self(index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -244,7 +299,7 @@ enum Slot {
     Free,
     Running,
     Parked {
-        request: Option<Request>,
+        call: Option<Call>,
     },
     /// Admitted by `resume`; the participant has not woken yet.
     Readmitted {
@@ -258,6 +313,10 @@ enum Slot {
     },
     /// Dropped without `exit`: its stop is unproved.
     Lost,
+    /// Taken by [`Coordinator::reserve`] in a sealed epoch: not running, no
+    /// memory access and not waited for by quiescence until the next
+    /// `resume` makes it running.
+    Reserved,
 }
 
 struct State<P> {
@@ -271,8 +330,39 @@ struct State<P> {
     cancelled: bool,
     /// Set by [`Notifier::notify`]; taken by `wait_for_request`.
     notified: bool,
+    /// Callbacks in progress per slot: `Reply::Callback` answers whose
+    /// `Call::Returned` is not posted yet.
+    depth: [u8; MAX_PARTICIPANTS],
+    /// One bit per slot whose end posts `Call::Exiting` (`call_at_exit`).
+    exit_calls: u64,
+    /// One bit per slot that posted `Call::Exiting`: at depth 0 its
+    /// pending call is exit-level, which `Return` cannot answer.
+    exiting: u64,
+    /// Threads asleep in [`Inner::wait`], registered under the lock: at
+    /// most one per slot queue (its participant is not `Sync`).
+    sleeping: [Option<Thread>; MAX_PARTICIPANTS],
+    /// Normally the one driver thread; `Coordinator` is `Sync`, so any
+    /// number. Starts with room for one, so a single driver never allocates.
+    sleeping_driver: Vec<Thread>,
 }
 impl<P> State<P> {
+    /// Checks an answer for `slot` and records the callback it starts.
+    /// O(1).
+    fn admit(&mut self, slot: usize, reply: Reply) -> Result<(), Error> {
+        match reply {
+            Reply::Callback { .. } if self.depth[slot] >= MAX_CALLBACK_DEPTH => {
+                Err(Error::CallbackDepth)
+            }
+            Reply::Callback { .. } => {
+                self.depth[slot] += 1;
+                Ok(())
+            }
+            Reply::Return { .. } if self.exiting & 1 << slot != 0 && self.depth[slot] == 0 => {
+                Err(Error::OutOfOrder)
+            }
+            _ => Ok(()),
+        }
+    }
     /// Terminal and cancellation checks shared by every operation.
     fn live(&self) -> Result<(), Error> {
         match self.phase {
@@ -283,26 +373,97 @@ impl<P> State<P> {
     }
 }
 
+/// A wait queue of the session: the driver's (`quiesce`,
+/// `wait_for_request`) or one participant slot's (readmission).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Queue {
+    Driver,
+    Slot(usize),
+}
+
+/// The generation of one queue: bumped under the session lock by every
+/// wake of that queue. Waiters spin on it, then park until it moves.
+/// Aligned to a cache line, so a waiter spinning on its own generation is
+/// not disturbed by a wake of its neighbour.
+#[repr(align(64))]
+struct Generation {
+    value: AtomicU64,
+    /// Returns from [`Inner::wait`] on this queue, for wake-count tests.
+    #[cfg(test)]
+    woken: AtomicU64,
+}
+impl Generation {
+    fn new() -> Self {
+        Self {
+            value: AtomicU64::new(0),
+            #[cfg(test)]
+            woken: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Inner<P> {
     id: u64,
     /// Set while a stop is requested; read without the lock by safepoint polls.
     stop: AtomicBool,
     state: Mutex<State<P>>,
-    changed: Condvar,
-    /// Bumped (under the lock) by every [`Inner::notify`]: waiters spin on
-    /// it briefly before sleeping on `changed`.
-    generation: AtomicU64,
+    driver: Generation,
+    slots: [Generation; MAX_PARTICIPANTS],
 }
-/// Polls of `generation` a waiter makes before it sleeps on the condition
-/// variable. Bounded, so a wait costs at most a few microseconds of CPU
-/// before parking (see docs/EXECUTION_COORDINATOR.md).
+/// Polls of a queue's generation a waiter makes before it parks. Bounded,
+/// so a wait costs at most a few microseconds of CPU before sleeping (see
+/// docs/EXECUTION_COORDINATOR.md).
 const SPIN: u32 = 256;
+/// Wake protocol (docs/EXECUTION_COORDINATOR.md, "Targeted wakeups"). A
+/// waiter checks its condition and reads its queue's generation under the
+/// session lock, then waits for the generation to move ([`Inner::wait`]);
+/// before it sleeps it registers its thread under the lock, with the
+/// generation still unmoved. A waker publishes every state change a waiter
+/// checks under the session lock and then, still under it, bumps the
+/// generation of exactly the queues whose waiters check that change and
+/// takes their registered threads; it unparks them under the lock or after
+/// it. An unpark that precedes the waiter's `park` is kept as the thread's
+/// park token, so no wakeup is lost.
+///
+/// | Change | Checked by | Queue woken |
+/// | --- | --- | --- |
+/// | park with any [`Call`] (slot Parked, `running` - 1, stop set) | `quiesce`, `wait_for_request` | driver |
+/// | participant exit or loss (`running`, `lost`) | `quiesce` | driver |
+/// | `quiesce` sets stop | `wait_for_request` | driver |
+/// | [`Notifier`] sets `notified` | `wait_for_request` | driver |
+/// | `resume` readmits a slot (any reply, `Callback` included) | that participant | that slot |
+/// | failure, close, cancellation, poison (`live()` fails) | everyone | all |
+///
+/// Changes nobody waits on wake nobody: `resume` blocking a parked
+/// participant, admitting a reserved one or clearing stop; `complete`;
+/// `respond`, `block` and `call_at_exit` (sealed-epoch bookkeeping,
+/// callback depth and exit-call bits included).
 impl<P> Inner<P> {
-    /// Wakes every waiter. Called with the lock held, so a waiter that
-    /// re-locks and still sees its generation cannot have missed it.
-    fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        self.changed.notify_all();
+    fn generation(&self, queue: Queue) -> &Generation {
+        match queue {
+            Queue::Driver => &self.driver,
+            Queue::Slot(slot) => &self.slots[slot],
+        }
+    }
+    /// Bumps `queue`'s generation and unparks its sleepers. Call it with
+    /// the lock held, after publishing the change its waiters check.
+    fn wake(&self, state: &mut State<P>, queue: Queue) {
+        self.generation(queue).value.fetch_add(1, Ordering::Release);
+        match queue {
+            Queue::Driver => state.sleeping_driver.drain(..).for_each(|t| t.unpark()),
+            Queue::Slot(slot) => {
+                if let Some(thread) = state.sleeping[slot].take() {
+                    thread.unpark();
+                }
+            }
+        }
+    }
+    /// Terminal changes: every waiter must re-check `live()`. O(P).
+    fn wake_all(&self, state: &mut State<P>) {
+        self.wake(state, Queue::Driver);
+        for slot in 0..MAX_PARTICIPANTS {
+            self.wake(state, Queue::Slot(slot));
+        }
     }
     /// A panic under the lock (a port bug) poisons it. The next locker ends
     /// the session and wakes every waiter, so no parked participant hangs.
@@ -310,43 +471,70 @@ impl<P> Inner<P> {
         let state = self.state.lock();
         self.recover(state)
     }
-    /// Waits for a change until `deadline`, or without one if it is `None`.
-    /// Like a condition-variable wait it may return early; every caller
-    /// re-checks the state under the returned guard. It first releases the
-    /// lock and spins up to `SPIN` polls of `generation`, then re-locks:
-    /// if the generation moved (a notify ran, under the lock) it returns at
-    /// once, otherwise it sleeps on `changed`. No wakeup is lost: a notify
-    /// after the re-lock needs the lock, which the condition variable wait
-    /// releases atomically.
+    /// Waits on `queue` for a wake until `deadline`, or without one if it
+    /// is `None`. It may return early (at the deadline); every caller
+    /// re-checks the state under the returned guard. The caller holds the
+    /// lock from its check to this call, so the generation read here
+    /// predates any change the check missed. It releases the lock and spins
+    /// up to `SPIN` polls of the generation, then re-locks: if the
+    /// generation moved it returns; otherwise it registers its thread under
+    /// that lock (so the next wake, which needs the lock, unparks it), and
+    /// parks until the generation moves. An unpark that comes before the
+    /// `park` is kept as the thread's token; a stray one only makes it look
+    /// again.
     fn wait<'a>(
         &'a self,
-        state: MutexGuard<'a, State<P>>,
+        mut state: MutexGuard<'a, State<P>>,
+        queue: Queue,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, State<P>> {
-        let seen = self.generation.load(Ordering::Acquire);
+        let generation = self.generation(queue);
+        let seen = generation.value.load(Ordering::Acquire);
+        let moved = || generation.value.load(Ordering::Acquire) != seen;
         drop(state);
         for _ in 0..SPIN {
-            if self.generation.load(Ordering::Acquire) != seen {
+            if moved() {
                 break;
             }
             std::hint::spin_loop();
         }
-        let state = self.lock();
-        if self.generation.load(Ordering::Acquire) != seen {
+        state = self.lock();
+        if moved() {
+            #[cfg(test)]
+            generation.woken.fetch_add(1, Ordering::Relaxed);
             return state;
         }
-        match deadline {
-            None => self.recover(self.changed.wait(state)),
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                self.recover(
-                    self.changed
-                        .wait_timeout(state, left)
-                        .map(|r| r.0)
-                        .map_err(|poison| PoisonError::new(poison.into_inner().0)),
-                )
+        // Still unchanged under the lock: register to be unparked by the
+        // next wake, which needs this lock.
+        let me = thread::current();
+        match queue {
+            Queue::Driver => state.sleeping_driver.push(me),
+            Queue::Slot(slot) => state.sleeping[slot] = Some(me),
+        }
+        drop(state);
+        while !moved() {
+            match deadline {
+                None => thread::park(),
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => thread::park_timeout(left),
+                    _ => break,
+                },
             }
         }
+        let mut state = self.lock();
+        // Unregister if no wake took the registration (the deadline passed).
+        match queue {
+            Queue::Driver => {
+                let me = thread::current().id();
+                if let Some(at) = state.sleeping_driver.iter().position(|t| t.id() == me) {
+                    state.sleeping_driver.swap_remove(at);
+                }
+            }
+            Queue::Slot(slot) => state.sleeping[slot] = None,
+        }
+        #[cfg(test)]
+        generation.woken.fetch_add(1, Ordering::Relaxed);
+        state
     }
     fn recover<'a>(&self, state: LockResult<MutexGuard<'a, State<P>>>) -> MutexGuard<'a, State<P>> {
         state.unwrap_or_else(|poison| {
@@ -360,7 +548,7 @@ impl<P> Inner<P> {
             state.phase = Phase::Failed(error);
         }
         self.stop.store(true, Ordering::Release);
-        self.notify();
+        self.wake_all(state);
         error
     }
     fn check(&self, state: &State<P>, coordinator: u64, epoch: u64) -> Result<(), Error> {
@@ -382,7 +570,7 @@ impl<P: Send> Notify for Inner<P> {
     fn notify(&self) {
         let mut state = self.lock();
         state.notified = true;
-        self.changed.notify_all();
+        self.wake(&mut state, Queue::Driver);
     }
 }
 
@@ -431,11 +619,18 @@ pub struct Coordinator<P: MemoryPort> {
 pub struct Quiesced {
     coordinator: u64,
     epoch: QuiescedEpoch,
-    requests: Vec<(ParticipantId, Request)>,
+    calls: Vec<(ParticipantId, Call)>,
 }
 impl Quiesced {
-    pub fn requests(&self) -> &[(ParticipantId, Request)] {
-        &self.requests
+    /// The import calls of [`Self::calls`].
+    pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
+        self.calls
+            .iter()
+            .filter_map(|&(id, call)| Some((id, call.import()?)))
+    }
+    /// Every parked participant's pending call, by slot.
+    pub fn calls(&self) -> &[(ParticipantId, Call)] {
+        &self.calls
     }
     /// One bit per parked participant slot; blocked participants are absent.
     pub fn roster(&self) -> u64 {
@@ -449,7 +644,7 @@ pub struct Sealed {
     coordinator: u64,
     epoch: u64,
     versions: Vec<(BackingId, u64)>,
-    requests: Vec<(ParticipantId, Request, Option<Answer>)>,
+    requests: Vec<(ParticipantId, Call, Option<Answer>)>,
 }
 impl Sealed {
     /// Sorted versions at CPU seal time. Service/GPU writes can supersede them;
@@ -457,8 +652,19 @@ impl Sealed {
     pub fn versions(&self) -> &[(BackingId, u64)] {
         &self.versions
     }
+    /// The import calls of [`Self::calls`]. Only a driver that never
+    /// answers with `Callback` nor calls `call_at_exit` (itself or through
+    /// a service: the `Dispatcher` does both for key destructors) may
+    /// answer only these; any other would leave a `Returned` or `Exiting`
+    /// call unanswered, and `resume` refuses while one waits.
     pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
-        self.requests.iter().map(|&(id, request, _)| (id, request))
+        self.requests
+            .iter()
+            .filter_map(|&(id, call, _)| Some((id, call.import()?)))
+    }
+    /// Every call to answer in this epoch, by slot.
+    pub fn calls(&self) -> impl Iterator<Item = (ParticipantId, Call)> + '_ {
+        self.requests.iter().map(|&(id, call, _)| (id, call))
     }
 }
 
@@ -492,9 +698,14 @@ impl<P: MemoryPort> Coordinator<P> {
                     lost: false,
                     cancelled: false,
                     notified: false,
+                    depth: [0; MAX_PARTICIPANTS],
+                    exit_calls: 0,
+                    exiting: 0,
+                    sleeping: std::array::from_fn(|_| None),
+                    sleeping_driver: Vec::with_capacity(1),
                 }),
-                changed: Condvar::new(),
-                generation: AtomicU64::new(0),
+                driver: Generation::new(),
+                slots: std::array::from_fn(|_| Generation::new()),
             }),
         })
     }
@@ -538,6 +749,38 @@ impl<P: MemoryPort> Coordinator<P> {
         })
     }
 
+    /// Admits a participant inside a sealed epoch, for a thread that a
+    /// service creates (design gap G4(a)): the slot is taken now, so the
+    /// service knows the answer at once ([`Error::Limit`] with every slot
+    /// taken), and the next successful `resume` makes it running together
+    /// with the readmitted participants. Until then it has no memory access
+    /// and quiescence does not wait for it; the service writes its initial
+    /// state through [`Coordinator::service`]. The driver must hand it to
+    /// its host thread after that `resume` and before the next quiesce, or
+    /// exit it. [`Self::enter`] cannot do this: it is `Busy` whenever any
+    /// participant has requested a stop, so admission after `resume` could
+    /// fail or starve. O(P).
+    pub fn reserve(&self, sealed: &Sealed) -> Result<Participant<P>, Error> {
+        let mut state = self.inner.lock();
+        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        if state.phase != Phase::Sealed {
+            return Err(Error::OutOfOrder);
+        }
+        let slot = state
+            .slots
+            .iter()
+            .position(|s| matches!(s, Slot::Free))
+            .ok_or(Error::Limit)?;
+        state.slots[slot] = Slot::Reserved;
+        Ok(Participant {
+            inner: self.inner.clone(),
+            slot,
+            released: false,
+            _not_sync: PhantomData,
+        })
+    }
+
     /// Waits until a participant requests a stop (an import call), a
     /// [`Notifier`] is used, or `timeout` passes, and says which. A request
     /// wins over a notification, which stays pending for the next wait. Both
@@ -557,7 +800,7 @@ impl<P: MemoryPort> Coordinator<P> {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(Wakeup::Timeout);
             }
-            state = self.inner.wait(state, deadline);
+            state = self.inner.wait(state, Queue::Driver, deadline);
         }
     }
     /// A handle other host threads use to wake `wait_for_request`.
@@ -603,12 +846,14 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Quiescing;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        // Running participants see `stop` at their next poll; no one waits
+        // on it except a concurrent `wait_for_request`.
+        self.inner.wake(&mut state, Queue::Driver);
         while state.running > 0 && !state.lost {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(self.inner.fail(&mut state, Error::QuiescenceTimeout));
             }
-            state = self.inner.wait(state, deadline);
+            state = self.inner.wait(state, Queue::Driver, deadline);
             if matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
                 return Err(Error::Closed);
             }
@@ -617,12 +862,12 @@ impl<P: MemoryPort> Coordinator<P> {
             return Err(self.inner.fail(&mut state, Error::ParticipantLost));
         }
         let mut roster = 0;
-        let mut requests = Vec::new();
+        let mut calls = Vec::new();
         for (index, slot) in state.slots.iter().enumerate() {
-            if let Slot::Parked { request } = slot {
+            if let Slot::Parked { call } = slot {
                 roster |= 1 << index;
-                if let Some(request) = request {
-                    requests.push((ParticipantId(index), *request));
+                if let Some(call) = call {
+                    calls.push((ParticipantId(index), *call));
                 }
             }
         }
@@ -633,7 +878,7 @@ impl<P: MemoryPort> Coordinator<P> {
                 epoch: state.epoch,
                 roster,
             },
-            requests,
+            calls,
         })
     }
 
@@ -663,7 +908,7 @@ impl<P: MemoryPort> Coordinator<P> {
             epoch: quiesced.epoch.epoch,
             versions,
             requests: quiesced
-                .requests
+                .calls
                 .into_iter()
                 .map(|(id, request)| (id, request, None))
                 .collect(),
@@ -711,17 +956,49 @@ impl<P: MemoryPort> Coordinator<P> {
         result
     }
 
-    /// Records the reply returned to the participant's import call. Every
-    /// request is answered exactly once, by `respond` or `block`, before
-    /// `resume`. O(R) for R <= P requests.
+    /// Records the reply returned to the participant's call. Every call is
+    /// answered exactly once, by `respond` or `block`, before `resume`. A
+    /// `Callback` beyond [`MAX_CALLBACK_DEPTH`] is [`Error::CallbackDepth`]
+    /// and a `Return` to an exit-level call (see [`Call::Exiting`]) is
+    /// [`Error::OutOfOrder`]; either leaves the call unanswered. O(R) for
+    /// R <= P calls.
     pub fn respond(
         &self,
         sealed: &mut Sealed,
         participant: ParticipantId,
         reply: Reply,
     ) -> Result<(), Error> {
-        let state = self.inner.lock();
-        *self.unanswered(&state, sealed, participant)? = Some(Answer::Reply(reply));
+        let mut state = self.inner.lock();
+        let answer = self.unanswered(&state, sealed, participant)?;
+        state.admit(participant.0, reply)?;
+        *answer = Some(Answer::Reply(reply));
+        Ok(())
+    }
+
+    /// Makes `participant`'s end post [`Call::Exiting`] instead of exiting
+    /// at once, so a service can run callbacks on the exiting thread (#67
+    /// key destructors). Only the native runtime's runs post it (at a
+    /// return from the entry); an import answered with `Exit` never does,
+    /// the service answering it runs its exit work first. Idempotent; the
+    /// mark ends with the participant. `OutOfOrder` unless the slot is
+    /// parked, blocked or reserved in this sealed epoch. O(1).
+    pub fn call_at_exit(&self, sealed: &Sealed, participant: ParticipantId) -> Result<(), Error> {
+        let mut state = self.inner.lock();
+        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        let slot = state
+            .slots
+            .get(participant.0)
+            .ok_or(Error::StaleCapability)?;
+        if state.phase != Phase::Sealed
+            || !matches!(
+                slot,
+                Slot::Parked { .. } | Slot::Blocked { .. } | Slot::Reserved
+            )
+        {
+            return Err(Error::OutOfOrder);
+        }
+        state.exit_calls |= 1 << participant.0;
         Ok(())
     }
 
@@ -797,7 +1074,8 @@ impl<P: MemoryPort> Coordinator<P> {
     /// mid-epoch. A rejected token is handed back: [`Error::OutOfOrder`]
     /// while the wait has not started (blocked in this same epoch),
     /// [`Error::StaleCapability`] for another coordinator's token,
-    /// [`Error::Cancelled`] after cancellation. O(1); O(R) when rejected.
+    /// [`Error::Cancelled`] after cancellation, and the reply checks of
+    /// [`Self::respond`]. O(1); O(R) when rejected.
     pub fn complete(
         &self,
         sealed: &mut Sealed,
@@ -808,7 +1086,11 @@ impl<P: MemoryPort> Coordinator<P> {
         if let Err(error) = self.validate_completion(&state, sealed, &token) {
             return Err((token, error));
         }
-        state.slots[token.participant.0] = Slot::Blocked { reply: Some(reply) };
+        let index = token.participant.0;
+        if let Err(error) = state.admit(index, reply) {
+            return Err((token, error));
+        }
+        state.slots[index] = Slot::Blocked { reply: Some(reply) };
         token.session = None;
         Ok(())
     }
@@ -845,11 +1127,15 @@ impl<P: MemoryPort> Coordinator<P> {
             answers[id.0] = *answer;
         }
         let mut readmitted = 0;
-        for (slot, answer) in state.slots.iter_mut().zip(answers) {
+        // Slots whose waiting participant this resume readmits: only they
+        // are woken, after every change below is published (lock held).
+        let mut woken = 0u64;
+        for (index, (slot, answer)) in state.slots.iter_mut().zip(answers).enumerate() {
             *slot = match (*slot, answer) {
                 (Slot::Parked { .. }, Some(Answer::Block)) => Slot::Blocked { reply: None },
                 (Slot::Parked { .. }, answer) => {
                     readmitted += 1;
+                    woken |= 1 << index;
                     let reply = match answer {
                         Some(Answer::Reply(reply)) => Some(reply),
                         _ => None,
@@ -863,7 +1149,13 @@ impl<P: MemoryPort> Coordinator<P> {
                     _,
                 ) => {
                     readmitted += 1;
+                    woken |= 1 << index;
                     Slot::Readmitted { reply: Some(reply) }
+                }
+                // Not waiting: its host thread starts it after this resume.
+                (Slot::Reserved, _) => {
+                    readmitted += 1;
+                    Slot::Running
                 }
                 (slot, _) => slot,
             };
@@ -872,7 +1164,19 @@ impl<P: MemoryPort> Coordinator<P> {
         state.epoch = epoch;
         state.phase = Phase::Cpu;
         self.inner.stop.store(false, Ordering::Release);
-        self.inner.notify();
+        // `Inner::wake` for each readmitted slot, except that the unparks
+        // run after unlocking, so a woken participant does not contend for
+        // the lock this resume still holds.
+        let mut sleepers: [Option<Thread>; MAX_PARTICIPANTS] = std::array::from_fn(|_| None);
+        for slot in (0..MAX_PARTICIPANTS).filter(|slot| woken >> slot & 1 == 1) {
+            self.inner.slots[slot].value.fetch_add(1, Ordering::Release);
+            sleepers[slot] = state.sleeping[slot].take();
+        }
+        drop(state);
+        sleepers
+            .into_iter()
+            .flatten()
+            .for_each(|thread| thread.unpark());
         Ok(())
     }
 
@@ -892,7 +1196,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Closed;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        self.inner.wake_all(&mut state);
         Ok(())
     }
 
@@ -917,7 +1221,7 @@ impl<P: MemoryPort> Coordinator<P> {
         let mut state = self.inner.lock();
         state.cancelled = true;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.notify();
+        self.inner.wake_all(&mut state);
     }
 }
 
@@ -1045,25 +1349,58 @@ impl<P: MemoryPort> Participant<P> {
     /// the roster and without memory access, until `complete` and a later
     /// `resume`. `Err` is terminal (cancelled, closed or failed session).
     pub fn call(&mut self, request: Request) -> Result<Reply, Error> {
-        self.park(Some(request))?.ok_or(Error::OutOfOrder)
+        self.park(Some(Call::Import(request)))?
+            .ok_or(Error::OutOfOrder)
     }
 
-    fn park(&mut self, request: Option<Request>) -> Result<Option<Reply>, Error> {
+    /// Posts the result of the callback the last reply asked for
+    /// ([`Reply::Callback`]) as [`Call::Returned`], and waits for the
+    /// answer like [`Self::call`]. [`Error::OutOfOrder`] if no callback is
+    /// in progress. O(1) plus the wait.
+    pub fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        self.park(Some(Call::Returned { rax }))?
+            .ok_or(Error::OutOfOrder)
+    }
+
+    /// The end of the guest thread's entry with `value`. Without
+    /// [`Coordinator::call_at_exit`] this is `Ok(None)` at once: exit as
+    /// usual. Otherwise it posts [`Call::Exiting`] and waits for the
+    /// answer like [`Self::call`] (`Callback` or `Exit`).
+    /// [`Error::OutOfOrder`] inside a callback or after an earlier exit
+    /// call. O(1) plus the wait.
+    pub fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        if self.inner.lock().exit_calls & 1 << self.slot == 0 {
+            return Ok(None);
+        }
+        self.park(Some(Call::Exiting { value }))?
+            .ok_or(Error::OutOfOrder)
+            .map(Some)
+    }
+
+    fn park(&mut self, call: Option<Call>) -> Result<Option<Reply>, Error> {
         let inner = &*self.inner;
         let mut state = inner.lock();
         state.live()?;
         if !matches!(state.slots[self.slot], Slot::Running) {
             return Err(Error::OutOfOrder);
         }
-        if request.is_none() && !inner.stop.load(Ordering::Acquire) {
-            return Ok(None);
+        let (slot, bit) = (self.slot, 1u64 << self.slot);
+        match call {
+            None if !inner.stop.load(Ordering::Acquire) => return Ok(None),
+            Some(Call::Returned { .. }) if state.depth[slot] == 0 => return Err(Error::OutOfOrder),
+            Some(Call::Returned { .. }) => state.depth[slot] -= 1,
+            Some(Call::Exiting { .. }) if state.depth[slot] != 0 || state.exiting & bit != 0 => {
+                return Err(Error::OutOfOrder);
+            }
+            Some(Call::Exiting { .. }) => state.exiting |= bit,
+            _ => {}
         }
         // The lock's release on wait publishes this participant's prior guest
         // writes to the driver, which observes the acknowledgment under it.
-        state.slots[self.slot] = Slot::Parked { request };
+        state.slots[self.slot] = Slot::Parked { call };
         state.running -= 1;
         inner.stop.store(true, Ordering::Release);
-        inner.notify();
+        inner.wake(&mut state, Queue::Driver);
         loop {
             // A session that failed after readmission reports the failure,
             // not the reply. A blocked participant keeps waiting here.
@@ -1072,7 +1409,7 @@ impl<P: MemoryPort> Participant<P> {
                 state.slots[self.slot] = Slot::Running;
                 return Ok(reply);
             }
-            state = inner.wait(state, None);
+            state = inner.wait(state, Queue::Slot(self.slot), None);
         }
     }
 
@@ -1128,8 +1465,13 @@ impl<P: MemoryPort> Participant<P> {
         if matches!(to, Slot::Lost) {
             state.lost = true;
         }
+        // The next participant in this slot starts with no callback
+        // sequence and no exit call.
+        state.depth[self.slot] = 0;
+        state.exit_calls &= !(1 << self.slot);
+        state.exiting &= !(1 << self.slot);
         state.slots[self.slot] = to;
-        self.inner.notify();
+        self.inner.wake(&mut state, Queue::Driver);
     }
 }
 impl<P: MemoryPort> Drop for Participant<P> {
@@ -1146,6 +1488,10 @@ pub(crate) trait Safepoint: Send {
     fn stop_flag(&self) -> &AtomicBool;
     fn safepoint(&mut self) -> Result<(), Error>;
     fn call(&mut self, request: Request) -> Result<Reply, Error>;
+    /// [`Participant::returned`]: a guest callback's result.
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error>;
+    /// [`Participant::exiting`]: the entry returned `value`.
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error>;
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
     /// Guest thread TLS loads at `tp + displacement` (#66 guest threads).
     fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
@@ -1161,6 +1507,12 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     }
     fn call(&mut self, request: Request) -> Result<Reply, Error> {
         Participant::call(self, request)
+    }
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        Participant::returned(self, rax)
+    }
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        Participant::exiting(self, value)
     }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         Participant::write(self, address, bytes)
@@ -1923,5 +2275,213 @@ mod tests {
         coordinator.close(sealed).map_err(|e| e.1).unwrap();
         participant.exit();
         assert_eq!(coordinator.inner.lock().running, 0);
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// Wakes sent to and wait returns on each slot queue, then the driver's.
+    fn wakes(c: &Coordinator<ModelPort>) -> Vec<(u64, u64)> {
+        let inner = &c.inner;
+        inner
+            .slots
+            .iter()
+            .chain([&inner.driver])
+            .map(|w| {
+                (
+                    w.value.load(Ordering::Acquire),
+                    w.woken.load(Ordering::Acquire),
+                )
+            })
+            .collect()
+    }
+    fn call(import: u32) -> Request {
+        Request {
+            import: ImportId(import),
+            args: [import as u64; 6],
+            rsp: GuestVa(0x1800),
+        }
+    }
+    fn sealed_now(c: &Coordinator<ModelPort>) -> Sealed {
+        let quiesced = c.quiesce(LONG).unwrap();
+        c.seal(quiesced).map_err(|e| e.1).unwrap()
+    }
+
+    /// Slot 0 makes ROUNDS + 1 import calls while 63 participants stay
+    /// blocked: each resume wakes slot 0 alone, never a blocked waiter; a
+    /// notification wakes only the driver; a completion wakes only its own
+    /// participant; cancellation wakes everyone.
+    #[test]
+    fn a_resume_wakes_only_the_participants_it_readmits() {
+        const ROUNDS: u64 = 50;
+        let coordinator = std::sync::Arc::new(
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+        );
+        let (exit, gate) = std::sync::mpsc::channel::<()>();
+        // Admitted before any of them calls: a posted call closes admission.
+        let mut caller = coordinator.enter().unwrap();
+        let admitted: Vec<_> = (1..MAX_PARTICIPANTS)
+            .map(|_| coordinator.enter().unwrap())
+            .collect();
+        let looping = std::thread::spawn(move || {
+            for round in 0..=ROUNDS {
+                let reply = caller.call(call(0)).unwrap();
+                assert_eq!(reply, Reply::Return { rax: round, rdx: 0 });
+            }
+            gate.recv().unwrap();
+            caller.exit();
+        });
+        let waiters: Vec<_> = admitted
+            .into_iter()
+            .map(|mut participant| {
+                std::thread::spawn(move || {
+                    let result = participant.call(call(1));
+                    participant.exit();
+                    result
+                })
+            })
+            .collect();
+        // Every participant has parked with its request.
+        let mut sealed = sealed_now(&coordinator);
+        assert_eq!(sealed.requests().count(), MAX_PARTICIPANTS);
+        let mut tokens = Vec::new();
+        for (id, request) in sealed.requests().collect::<Vec<_>>() {
+            if request.import == ImportId(0) {
+                let reply = Reply::Return { rax: 0, rdx: 0 };
+                coordinator.respond(&mut sealed, id, reply).unwrap();
+            } else {
+                tokens.push(coordinator.block(&mut sealed, id).unwrap());
+            }
+        }
+        let before = wakes(&coordinator);
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        for round in 1..=ROUNDS {
+            let mut sealed = sealed_now(&coordinator);
+            let (id, _) = sealed.requests().next().unwrap();
+            assert_eq!(id.index(), 0);
+            let reply = Reply::Return { rax: round, rdx: 0 };
+            coordinator.respond(&mut sealed, id, reply).unwrap();
+            coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        }
+        let after = wakes(&coordinator);
+        // One wake per resume for slot 0; per round the driver got the
+        // quiesce's and slot 0's park wakes.
+        assert_eq!(after[0].0 - before[0].0, ROUNDS + 1);
+        assert_eq!(after[64].0 - before[64].0, 2 * ROUNDS);
+        // Blocked waiters were never woken, nor did their waits return.
+        for (slot, wakes) in after.iter().enumerate().take(MAX_PARTICIPANTS).skip(1) {
+            assert_eq!(*wakes, (0, 0), "slot {slot}");
+        }
+        // A notification wakes the driver only.
+        coordinator.notifier().notify();
+        let notified = wakes(&coordinator);
+        assert_eq!(notified[64].0, after[64].0 + 1);
+        assert!(notified[..64].iter().zip(&after).all(|(n, a)| n.0 == a.0));
+        assert_eq!(coordinator.wait_for_request(LONG), Ok(Wakeup::Notified));
+        // A completion readmits (and wakes) its own participant alone.
+        exit.send(()).unwrap();
+        looping.join().unwrap();
+        let mut sealed = sealed_now(&coordinator);
+        let token = tokens.remove(4);
+        let completed = token.participant().index();
+        let reply = Reply::Return { rax: 7, rdx: 0 };
+        coordinator.complete(&mut sealed, token, reply).unwrap();
+        let before = wakes(&coordinator);
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        let after = wakes(&coordinator);
+        for (slot, (a, b)) in after.iter().zip(&before).take(MAX_PARTICIPANTS).enumerate() {
+            assert_eq!(a.0 - b.0, u64::from(slot == completed), "slot {slot}");
+        }
+        let mut waiters = waiters;
+        let done = waiters.remove(completed - 1).join().unwrap();
+        assert_eq!(done, Ok(reply));
+        // Cancellation wakes everyone; the blocked waiters see it.
+        let before = wakes(&coordinator);
+        coordinator.cancel();
+        let after = wakes(&coordinator);
+        // (Woken waiters that exit at once wake the driver again.)
+        assert!(before[64].0 < after[64].0);
+        assert!(before[..64].iter().zip(&after).all(|(b, a)| a.0 == b.0 + 1));
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Err(Error::Cancelled));
+        }
+        let sealed = sealed_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        drop(tokens);
+    }
+
+    /// `Coordinator` is `Sync`: two host threads asleep in
+    /// `wait_for_request` both wake when one participant parks.
+    #[test]
+    fn every_sleeping_driver_thread_wakes() {
+        let coordinator = std::sync::Arc::new(
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap(),
+        );
+        let mut participant = coordinator.enter().unwrap();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let coordinator = coordinator.clone();
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let wakeup = coordinator.wait_for_request(LONG);
+                    (wakeup, started.elapsed())
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + LONG;
+        while coordinator.inner.lock().sleeping_driver.len() < 2 {
+            assert!(Instant::now() < deadline, "the waiters never slept");
+            std::thread::yield_now();
+        }
+        let caller = std::thread::spawn(move || {
+            let result = participant.call(call(0));
+            participant.exit();
+            result
+        });
+        for waiter in waiters {
+            let (wakeup, took) = waiter.join().unwrap();
+            assert_eq!(wakeup, Ok(Wakeup::Request));
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
+        let mut sealed = sealed_now(&coordinator);
+        let (id, _) = sealed.requests().next().unwrap();
+        let reply = Reply::Return { rax: 1, rdx: 0 };
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        assert_eq!(caller.join().unwrap(), Ok(reply));
+        let sealed = sealed_now(&coordinator);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    }
+
+    /// A notification that lands before the driver waits, while it spins or
+    /// while it is parked is never lost.
+    #[test]
+    fn notifications_racing_a_waiting_driver_are_never_lost() {
+        const ROUNDS: u32 = 2000;
+        let coordinator =
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
+        let notifier = coordinator.notifier();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let go = barrier.clone();
+        let sender = std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                go.wait();
+                // Lands before the wait, during its spin, or while it sleeps.
+                for _ in 0..(round * 7919) % 4096 {
+                    std::hint::spin_loop();
+                }
+                notifier.notify();
+            }
+        });
+        for round in 0..ROUNDS {
+            barrier.wait();
+            let started = Instant::now();
+            let wakeup = coordinator.wait_for_request(Duration::from_secs(5));
+            assert_eq!(wakeup, Ok(Wakeup::Notified), "round {round}");
+            // A lost wake still returns `Notified` at the deadline, because
+            // the flag is read first: only the time shows it.
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+        }
+        sender.join().unwrap();
     }
 }

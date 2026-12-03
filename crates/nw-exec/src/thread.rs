@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use nw_memory::{ByteRange, GuestVa};
 
 use crate::coordinator::{
-    Coordinator, MemoryPort, Participant, ParticipantId, Reply, Request, Safepoint, StackFrameClaim,
+    Coordinator, MemoryPort, Participant, ParticipantId, Reply, Request, Safepoint, Sealed,
+    StackFrameClaim,
 };
 use crate::tls::{Entry, EntryRequest, ThreadBlock, ThreadPool};
 use crate::{Error, Runtime};
@@ -87,34 +88,60 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         let mut slots = lock(pool);
         coordinator.check_memory(slots.memory())?;
         let mut participant = coordinator.enter()?;
-        let mut block = match slots.start_by(|at, bytes| participant.write(at, bytes)) {
-            Ok(block) => block,
-            Err(error) => {
-                participant.exit();
-                return Err(error);
-            }
-        };
-        let prepared = slots.prepare_entry_by(&mut block, request, |at, bytes| {
-            participant.write(at, bytes)
-        });
-        let entry = match prepared {
-            Ok(context) => context.entry(),
-            Err(error) => {
-                // The slot was taken: give it back before the participant
-                // leaves, as every other exit path does.
-                let _ = slots.exit(block);
-                participant.exit();
-                return Err(error);
-            }
-        };
+        let built = slots.start_entry_by(request, |at, bytes| participant.write(at, bytes));
         drop(slots);
-        Ok(Self {
-            pool: pool.clone(),
-            tag,
-            participant,
-            block,
-            entry,
-        })
+        Self::finish(pool, tag, participant, built)
+    }
+
+    /// [`Self::start`] for a thread that a service creates inside a sealed
+    /// epoch (#67 `ThreadCreate`): the participant is reserved
+    /// ([`Coordinator::reserve`], `Limit` with every slot taken) and the
+    /// TLS block and entry frame are written through one
+    /// [`Coordinator::service`] call, so the creator learns the exact
+    /// result in the same epoch. The participant becomes running at the
+    /// next successful `resume`: hand the thread to its host thread after
+    /// that and before the next quiesce, or drop it (which exits the
+    /// participant and frees the slot). Same costs and errors as `start`,
+    /// without admission's `Busy`. Canonical pool identity is checked before
+    /// reservation or service writes, exactly as for `start`.
+    pub fn start_reserved(
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        pool: &Arc<Mutex<ThreadPool>>,
+        request: &EntryRequest,
+        tag: u64,
+    ) -> Result<Self, Error> {
+        let mut slots = lock(pool);
+        coordinator.check_memory(slots.memory())?;
+        let participant = coordinator.reserve(sealed)?;
+        let built = coordinator.service(sealed, |access| {
+            slots.start_entry_by(request, |at, bytes| access.write(at, bytes))
+        });
+        drop(slots);
+        Self::finish(pool, tag, participant, built)
+    }
+
+    /// The thread, or on any error the participant exits (the slot was
+    /// already returned by `start_entry_by`).
+    fn finish(
+        pool: &Arc<Mutex<ThreadPool>>,
+        tag: u64,
+        participant: Participant<P>,
+        built: Result<(ThreadBlock, Entry), Error>,
+    ) -> Result<Self, Error> {
+        match built {
+            Ok((block, entry)) => Ok(Self {
+                pool: pool.clone(),
+                tag,
+                participant,
+                block,
+                entry,
+            }),
+            Err(error) => {
+                participant.exit();
+                Err(error)
+            }
+        }
     }
 
     /// Runs the entry on `runtime` as this thread's participant
@@ -155,6 +182,11 @@ impl<P: MemoryPort> GuestThread<P> {
     pub fn stack(&self) -> ByteRange {
         self.block.stack()
     }
+    /// The thread's errno word ([`ThreadBlock::errno`]), for the #67
+    /// errno-location service.
+    pub fn errno(&self) -> GuestVa {
+        self.block.errno()
+    }
 }
 
 /// The runtime holds a guest thread as its participant: every guest access,
@@ -169,6 +201,12 @@ impl<P: MemoryPort + 'static> Safepoint for GuestThread<P> {
     }
     fn call(&mut self, request: Request) -> Result<Reply, Error> {
         self.participant.call(request)
+    }
+    fn returned(&mut self, rax: u64) -> Result<Reply, Error> {
+        self.participant.returned(rax)
+    }
+    fn exiting(&mut self, value: u64) -> Result<Option<Reply>, Error> {
+        self.participant.exiting(value)
     }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         self.participant.write(address, bytes)

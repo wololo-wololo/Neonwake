@@ -326,6 +326,31 @@ impl ThreadPool {
             frame,
         })
     }
+    /// [`Self::start_by`] then [`Self::prepare_entry_by`], with every write
+    /// (the block, then the frame) done by `write`: a whole thread start
+    /// for a writer other than this pool's `Memory` (a participant, or a
+    /// service's checked access in a sealed epoch). On an error after the
+    /// slot was taken the slot is free again, so a failed start leaves
+    /// nothing. Returns the published block and its entry. O(S + K + n + b).
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn start_entry_by(
+        &mut self,
+        request: &EntryRequest,
+        mut write: impl FnMut(GuestVa, &[u8]) -> Result<(), crate::Error>,
+    ) -> Result<(ThreadBlock, Entry), crate::Error> {
+        let mut block = self.start_by(&mut write)?;
+        match self.prepare_entry_by(&mut block, request, &mut write) {
+            Ok(context) => {
+                let entry = context.entry();
+                Ok((block, entry))
+            }
+            Err(error) => {
+                // The slot was taken: give it back.
+                let _ = self.exit(block);
+                Err(error)
+            }
+        }
+    }
     /// Checks a request and encodes its frame. O(n + b).
     fn frame(
         &self,

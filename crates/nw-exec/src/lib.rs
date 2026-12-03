@@ -79,6 +79,24 @@ pub enum Error {
     /// A guest thread's TLS block, slot or entry frame failed (#66). Never
     /// `tls::Error::Memory`: guest-memory failures are [`Error::Memory`].
     Tls(tls::Error),
+    /// A run's guest thread ended through a [`coordinator::Reply::Exit`]
+    /// answer. Internal to the native runtime: it stops the run's guest
+    /// frames like any sticky error, and the run then reports `Ok` with
+    /// the exit value instead. No run or service returns it.
+    Exited,
+    /// A guest thread's end was reported holding a value under a thread
+    /// key whose destructor (this guest address) never ran: its run ended
+    /// without the exit calls that run destructors (a participant not run
+    /// by the native runtime, or a driver that bypassed them). The session
+    /// stops rather than skip it (#67).
+    KeyDestructor(u64),
+    /// A [`coordinator::Reply::Callback`] would nest deeper than
+    /// [`coordinator::MAX_CALLBACK_DEPTH`] callbacks on one participant.
+    CallbackDepth,
+    /// A guest thread called `ThreadExit` (`pthread_exit`) while its exit
+    /// was already running key destructors: libthr panics there, so the
+    /// session stops (#67).
+    ExitInDestructor,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -125,6 +143,10 @@ impl Error {
             Self::ParticipantLost => "participant-lost",
             Self::Closed => "closed",
             Self::Tls(error) => error.code(),
+            Self::Exited => "guest-thread-exited",
+            Self::KeyDestructor(_) => "key-destructor",
+            Self::CallbackDepth => "callback-depth",
+            Self::ExitInDestructor => "exit-in-destructor",
         }
     }
 }

@@ -16,10 +16,16 @@ impl Errno {
     pub const EPERM: Self = Self(1);
     /// No such file or directory.
     pub const ENOENT: Self = Self(2);
+    /// No such process: a thread handle that names no live or joinable
+    /// thread.
+    pub const ESRCH: Self = Self(3);
     /// Bad file descriptor: unknown, closed or negative.
     pub const EBADF: Self = Self(9);
-    /// Resource deadlock avoided: relocking an owned error-checking mutex.
+    /// Resource deadlock avoided: relocking an owned error-checking mutex,
+    /// or a thread joining itself.
     pub const EDEADLK: Self = Self(11);
+    /// Cannot allocate memory: a thread's key value table.
+    pub const ENOMEM: Self = Self(12);
     /// Permission denied: `O_EXEC` on a file without execute permission.
     pub const EACCES: Self = Self(13);
     /// Bad address: a null, unmapped, unwritable or wrapping guest pointer.
@@ -36,7 +42,8 @@ impl Errno {
     pub const EMFILE: Self = Self(24);
     /// Read-only file system: any write access, truncation or creation.
     pub const EROFS: Self = Self(30);
-    /// Resource temporarily unavailable: an object or waiter cap.
+    /// Resource temporarily unavailable: an object, waiter, key, thread
+    /// slot or participant cap.
     pub const EAGAIN: Self = Self(35);
     /// Operation not supported: a request outside the implemented subset.
     pub const EOPNOTSUPP: Self = Self(45);

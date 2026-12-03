@@ -293,7 +293,7 @@ fn slot_and_budget_exhaustion_start_no_thread() {
         pool.close().unwrap();
 
         // The memory budget runs out part way through creation.
-        let per_slot = STACK + plan().block_bytes();
+        let per_slot = STACK + thread_bytes(&plan()).unwrap().1;
         let small = Memory::with_backend((3 * per_slot) as usize, backend);
         assert!(matches!(
             self::pool(&small, 4),
@@ -700,8 +700,13 @@ fn costs_scale_linearly_in_threads_and_template_bytes() {
             for threads in [1usize, 8, 64] {
                 let memory = Memory::with_backend(64 << 20, backend);
                 let plan = StaticTlsPlan::new(&refs, LAYOUT, TlsCaps::MAX).unwrap();
-                let block = plan.block_bytes();
-                assert_eq!(block, 64 * modules as u64 + 64 + 8 * (modules as u64 + 2));
+                assert_eq!(
+                    plan.block_bytes(),
+                    64 * modules as u64 + 64 + 8 * (modules as u64 + 2)
+                );
+                // The block plus the 8-byte errno word (already 8-aligned).
+                let block = thread_bytes(&plan).unwrap().1;
+                assert_eq!(block, plan.block_bytes() + ERRNO_BYTES);
                 let port = Faulty::new(&memory, usize::MAX, false);
                 let mut pool =
                     ThreadPool::new_with(&port, &memory, plan, &templates, config(threads))
@@ -745,7 +750,7 @@ fn window_end(slots: usize) -> u64 {
     let p = plan();
     let unit = LAYOUT_PAGE.max(p.alignment());
     let block_offset = (2 * LAYOUT_PAGE + STACK).div_ceil(unit) * unit;
-    let stride = (block_offset + p.block_bytes()).div_ceil(unit) * unit;
+    let stride = (block_offset + thread_bytes(&p).unwrap().1).div_ceil(unit) * unit;
     BASE.0 + slots as u64 * stride
 }
 
@@ -904,4 +909,53 @@ fn freebsd_amd64_layout_writes_only_self_and_dtv_words() {
     assert_eq!(dtv, tp - block.block().start().0 + 24);
     pool.exit(block).unwrap();
     pool.close().unwrap();
+}
+
+#[test]
+fn every_thread_has_its_own_errno_word_zeroed_at_each_start() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(16 << 20, backend);
+        let plan = plan();
+        let (offset, bytes) = thread_bytes(&plan).unwrap();
+        // Right after the block, 8-aligned, never inside the TLS block.
+        assert_eq!(offset, plan.block_bytes().next_multiple_of(8));
+        assert_eq!(bytes, offset + ERRNO_BYTES);
+        let mut pool = pool(&memory, 3).unwrap();
+        let threads: Vec<_> = (0..3).map(|_| pool.start().unwrap()).collect();
+        let mut seen = Vec::new();
+        for thread in &threads {
+            let errno = thread.errno().0;
+            let block = thread.block();
+            assert_eq!(errno, block.start().0 + offset);
+            assert!(errno >= block.start().0 + block.len());
+            assert!(!seen.contains(&errno));
+            seen.push(errno);
+            let word = read(&memory, ByteRange::new(thread.errno(), 8).unwrap());
+            assert_eq!(word, [0; 8]);
+            // The guest's own errno write stays in this thread's word.
+            memory.write_exact(thread.errno(), &[0x5a; 8]).unwrap();
+        }
+        for thread in &threads {
+            let word = read(&memory, ByteRange::new(thread.errno(), 8).unwrap());
+            assert_eq!(word, [0x5a; 8]);
+        }
+        // A reused slot starts with a zero errno word again.
+        let errno = threads[1].errno();
+        let mut threads = threads.into_iter();
+        let (a, b, c) = (
+            threads.next().unwrap(),
+            threads.next().unwrap(),
+            threads.next().unwrap(),
+        );
+        pool.exit(b).unwrap();
+        let again = pool.start().unwrap();
+        assert_eq!(again.errno(), errno);
+        let word = read(&memory, ByteRange::new(errno, 8).unwrap());
+        assert_eq!(word, [0; 8]);
+        for thread in [a, again, c] {
+            pool.exit(thread).unwrap();
+        }
+        pool.close().unwrap();
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
 }
