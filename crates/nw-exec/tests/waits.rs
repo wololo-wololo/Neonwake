@@ -505,11 +505,16 @@ fn one_eight_and_sixty_four_waiters_wake_by_reset_mode() {
             let workers = block_on_event(&mut d, event, count);
             // The driver signals (as another service would) in a sealed epoch.
             let mut order = Vec::new();
-            while order.len() < count {
+            // Exactly as many signals as the mode needs: one manual, one
+            // auto signal per waiter. A wrong count fails instead of looping.
+            let signals = if reset == Reset::Manual { 1 } else { count };
+            for round in 0..signals {
                 let mut sealed = d.seal();
                 let woken = d.waits.signal(event).unwrap();
                 assert_eq!(woken, if reset == Reset::Manual { count } else { 1 });
-                order.extend(drain_order(&mut d, &mut sealed));
+                let completed = drain_order(&mut d, &mut sealed);
+                assert_eq!(completed.len(), woken, "round {round}");
+                order.extend(completed);
                 d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
             }
             // FIFO: block (slot) order, each waiter exactly once.
