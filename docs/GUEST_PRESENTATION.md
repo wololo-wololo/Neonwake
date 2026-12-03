@@ -195,7 +195,29 @@ representation, are performance work (#13/#15).
 
 ## Validation
 
-<!-- validation-results -->
+Source revision `11f36809`. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
+1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`).
+Khronos validation and synchronization validation are on, and every hardware
+test asserts zero messages.
+
+- **Formatting and lints.** `cargo fmt --check` passes. Clippy with
+  `-D warnings` passes for all targets on Windows and on
+  `x86_64-unknown-linux-gnu`.
+- **Workspace tests.** Debug and release each: 1168 passed, 0 failed, 77
+  ignored by default.
+- **Explicit GPU suites.** `cargo test -p nw-vulkan -p nw-replay -- --include-ignored --test-threads=1`
+  passes 155 tests, with none ignored, in debug and in release. That includes
+  the 10 hardware presentation tests.
+- **Replay and status.** `neonwake replay fixtures/synthetic/compute-alias.nwfix`
+  and `neonwake --status` pass.
+- **Mutations.** 21 compiled mutations are caught: 14 in the model and
+  scheduler, and 7 in the window screen.
+- **Stress.** 100 fresh processes per profile run the 27 display, scheduler
+  observer and screen tests, including hardware. That is 2,700 passes in debug
+  and 2,700 in release, with no failures or ignored tests, and the source and
+  executable hashes were unchanged.
+- **Independent review.** It found no blockers. Its findings are addressed in
+  `11f36809`.
 
 ## Not yet shown
 
