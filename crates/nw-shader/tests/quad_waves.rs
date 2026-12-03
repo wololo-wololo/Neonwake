@@ -426,11 +426,25 @@ fn pixel_lds_that_slots_cannot_hold_is_rejected() {
         body.extend(addtid(true, 4, wave_bytes));
         body.extend(addtid(false, 4, 0));
         assert_eq!(reason(wave, body), "lowered", "wave{wave}: a wave apart");
-        let cases: [(&str, Vec<u32>); 5] = [
+        let mut body = m0(0x1_0000 - wave_bytes).to_vec();
+        body.extend(addtid(true, 4, 0));
+        body.extend(addtid(false, 4, 0));
+        assert_eq!(
+            reason(wave, body),
+            "lowered",
+            "wave{wave}: ending at 64 KiB"
+        );
+        let cases: [(&str, Vec<u32>); 6] = [
             ("closer than one wave", {
                 let mut b = m0(SLOT_BASE).to_vec();
                 b.extend(addtid(true, 4, 0));
                 b.extend(addtid(false, 4, wave_bytes - 4));
+                b
+            }),
+            ("loaded but never stored", {
+                let mut b = m0(SLOT_BASE).to_vec();
+                b.extend(addtid(true, 4, 0));
+                b.extend(addtid(false, 4, wave_bytes));
                 b
             }),
             ("past 64 KiB", {

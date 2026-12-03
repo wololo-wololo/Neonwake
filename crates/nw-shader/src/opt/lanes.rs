@@ -1141,7 +1141,8 @@ pub fn insert_lds_barriers(func: &mut Function) -> usize {
 /// loop-carried EXEC phis) is the same arithmetic on the ballots'
 /// predicates: `inverse_ballot(and(ballot(a), ballot(b)))` becomes
 /// `a && b`, so no subgroup operation is left. Every leaf must be a ballot
-/// word or the constant 0 / all ones, and at least one a ballot.
+/// word or the constant 0 / all ones; a mask of constants alone becomes a
+/// constant (or `lane >= 32` in wave64).
 ///
 /// In wave64 a mask is two words, each its own arithmetic: word 0 (lanes
 /// 0-31) is projected over the ballots' word 0 and word 1 over their word
@@ -1150,7 +1151,11 @@ pub fn insert_lds_barriers(func: &mut Function) -> usize {
 /// merges them and that select folds away. Returns the number of inverse
 /// ballots replaced.
 ///
-/// O(n) time and memory for n values: each (value, word) is visited once.
+/// O(n) memory for n values. Time is O(n) when every inverse ballot is
+/// projected: a projected (value, word), or one found not projectable, is
+/// not walked again. A candidate that fails part way discards the words it
+/// walked before failing, so the worst case is O(n * c) for c inverse
+/// ballots; masks are a few operations deep in practice.
 pub fn project_lane_masks(func: &mut Function) -> usize {
     if func.stage == Stage::Vertex {
         return single_lane(func);

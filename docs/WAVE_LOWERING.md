@@ -727,9 +727,10 @@ per invocation (`spirv/lane_slots.rs`):
 
 | Rule | Why |
 |---|---|
-| Every `LdsLoad` / `LdsStore` reads or writes one dword at `K + 4 * LaneId`, with `K` a constant after optimization. The address is evaluated over constants, `LaneId`, `IAdd`, `IMul` and `Shl` by constants. | Each lane then touches only its own dword at that key. |
+| Every `LdsLoad` / `LdsStore` reads or writes one dword at `K + 4 * LaneId`, with `K` a constant. The address is evaluated over constants, `LaneId`, `IAdd`, `IMul`, `Shl` by constants and `And` of constants (an unoptimised `M0 & 0xFFFF`). | Each lane then touches only its own dword at that key. |
 | Two different keys are at least `4 * wave_size` bytes apart. | On the guest the whole wave (64 or 32 lanes) touches `K .. K + 4 * wave_size`; closer keys would let one lane read another lane's dword. |
-| The last key's range ends within 64 KiB. | The range a guest workgroup can address. |
+| The last key's range ends within 64 KiB. | The range a guest workgroup can address. The program's own LDS allocation is not known here, so a key past a smaller allocation keeps values the guest would drop. |
+| Every key is stored somewhere. | A slot starts at zero; a key only loaded would read that instead of what the guest's LDS holds. This does not prove that a store precedes each load. |
 | No LDS atomics, `ds_append`/`ds_consume` or workgroup barriers. | They stay compute-only (`Error::Unsupported`). |
 
 Anything else fails with `Error::LaneSlots` and the reason; no pixel LDS is lowered
@@ -745,9 +746,10 @@ another way.
   reloaded value that feeds a derivative carries the helper's value. Such a store is
   not a `HELPER_WRITE`: it has no effect outside the invocation.
 - **Oracle.** The function keeps its `LdsLoad` / `LdsStore`, so the interpreter runs real
-  LDS for the quad's four-lane wave; only the emitter maps them to slots. A slot read
-  before any store reads 0 in both. On the guest that read is undefined, and it is not
-  reported.
+  LDS for the quad's four-lane wave; only the emitter maps them to slots. A key that is
+  only loaded is rejected. A load that precedes a store of its key on some path reads 0
+  in both; on the guest that read is undefined, and it is not reported. In the captured
+  programs every `addtid` key is stored (aggregate census, not published).
 
 **SGPR spills past the quad.** Spills to lanes 4 and up are forwarded by the optimizer
 (WP4b). The new `spill-branch` fixture keeps the reload behind a quad-divergent `if`
@@ -769,8 +771,10 @@ that clobbers the scalar, and no lane read is left.
   variables.
 - `pixel_lds_that_slots_cannot_hold_is_rejected`, at wave32 and wave64:
   - keys exactly one wave apart are lowered;
+  - a range ending exactly at 64 KiB is lowered;
   - keys closer than that, a range past 64 KiB, M0 from a pixel's value, a `ds_write_b32`
-    at a per-pixel address and a `ds_read_b64` each fail with `Error::LaneSlots`;
+    at a per-pixel address, a `ds_read_b64` and a key that is only loaded each fail
+    with `Error::LaneSlots`;
   - an LDS atomic fails with `Error::Unsupported`.
 - `stages_reject_operations_of_other_stages`: a pixel `ds_read_b32` at a per-pixel
   address is `Error::LaneSlots`; LDS in a vertex module stays `Error::Unsupported`.
@@ -814,10 +818,29 @@ barrier and `v_mbcnt` belongs to the mesh lowering (WP5).
 
 ### WP4c costs
 
-- Planning: O(v + k log k) for v values and k distinct keys; the address walk is depth-
-  bounded (16).
+- Planning: O(v + k log k) for v values and k distinct keys. The address walk is
+  memoised per (value, depth) and bounded at 16 operations deep, so a value shared by
+  several addresses is walked once per depth.
 - Emission: one variable per key; a load is one `OpLoad`, a store a guarded `OpStore`.
   No barriers. Each pixel invocation holds k extra private dwords.
+
+## Work package 5 (WP5): waves inside mesh shaders (not done here)
+
+WP5 lowers guest waves inside the mesh workgroups that #88 builds for non-passthrough
+NGG. The mesh emitter and its selection (`mesh::select_mesh`,
+`module_cache::check_mesh_lowering`) exist only in #88's open pull requests, which
+are not merged. There `Native` is the only candidate, and `Paired` is refused with
+`MeshLowering`. So a wave64 NGG program has no lowering on a 32-lane host.
+
+`Paired` inside a mesh workgroup reuses this branch's pieces: two host subgroups per
+guest wave, cross-half lane reads through workgroup memory, and a guest thread
+`W * wave + lane` whose slot is unchanged. It also changes #88's launch layout and
+allocation barriers. Our passthrough NGG launch values (WP4a) and #88's NGG launch
+contract describe the same registers in different types, so those have to be
+reconciled first. A trial merge shows the two designs overlap in 8 files. WP5 is
+therefore left for after #88 merges, together with its owner, rather than built here
+on unmerged branches. Until then, wave64 NGG programs other than passthrough are
+rejected on a 32-lane host. They are not run incorrectly.
 
 ## Work package 6 (WP6): measured optimisations
 
@@ -834,7 +857,9 @@ ballots. A wave64 mask is two words, each its own arithmetic. Now word 0 is proj
 the ballots' word 0 and word 1 over their word 1, and the lane takes `select(lane < 32,
 word 0, word 1)`. When both words are the same arithmetic, CSE merges them and the select
 folds. A mask of constant words (0, all ones) becomes `lane >= 32` or a constant. The
-pass is O(n): each (value, word) is visited once. Measured:
+pass is O(n) when every inverse ballot is projected: a projected or rejected (value,
+word) is not walked again. A candidate that fails part way leaves the words it walked
+uncached, so the worst case is O(n * c) for c inverse ballots. Measured:
 - census, wave64 pixel programs: `InverseBallot` values left after optimisation fall
   from 269 to 184. Ballots stay at 6,807 of 6,809. Their predicates are compares under
   EXEC, and their words feed `s_wqm` and `s_quadmask` arithmetic (shifts and ORs), which

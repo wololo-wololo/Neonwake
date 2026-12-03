@@ -265,3 +265,44 @@ fn wave64_lane_masks_project_word_by_word() {
         );
     }
 }
+
+#[test]
+fn wave64_mask_words_project_from_their_own_word() {
+    let mut code = prologue();
+    code.push(vopc(0xC4, 256 + 2, 1)); // vcc = v2 > v1 (v_cmp_gt_u32)
+    code.extend(vop3(0xC1, 20, 256 + 2, inline_u32(20), 0)); // s[20:21] = v2 < 20
+    // Words of different arithmetic: s22 = vcc_lo & s20 (s_and_b32), s23 = s21.
+    code.push(sop2(0x0E, 22, VCC_LO, 20));
+    code.push(s_mov_b32(23, 21));
+    // Swapped words: lane l < 32 reads vcc's bit l + 32, and the reverse.
+    code.push(s_mov_b32(24, VCC_HI));
+    code.push(s_mov_b32(25, VCC_LO));
+    code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
+    code.extend(vop3(0x101, 5, inline_u32(0), inline_u32(2), 24)); // v5 = s[24:25] ? 2 : 0
+    code.push(vop2(0x25, 3, 256 + 3, 5)); // v3 += v5
+    code.extend(store(3));
+    code.push(S_ENDPGM);
+    let t = IoTest::with_wave(&code, 64, 64, 64);
+    let f = t.run.compile(true).unwrap();
+    // The first mask projects; the swapped one cannot, as its word 0 is a
+    // ballot's word 1.
+    assert_eq!(count(&f, |o| o == Op::InverseBallot), 1, "{f}");
+    let input: Vec<u32> = (0..64).map(|i| (i * 37 + 11) % 97 * 3).collect();
+    let a = |lane: usize| input[lane] > lane as u32 * 4;
+    let b = |lane: usize| input[lane] < 20;
+    let (mut differs, mut swapped_differs) = (false, false);
+    let out = t.run(&input).unwrap();
+    for (lane, &o) in out.iter().enumerate() {
+        let first = if lane < 32 {
+            a(lane) && b(lane)
+        } else {
+            b(lane)
+        };
+        let swapped = a(lane ^ 32);
+        differs |= first != (a(lane) && b(lane));
+        swapped_differs |= swapped != a(lane);
+        assert_eq!(o, first as u32 + 2 * swapped as u32, "lane {lane}");
+    }
+    // The input tells the words apart.
+    assert!(differs && swapped_differs);
+}
