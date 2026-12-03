@@ -388,3 +388,56 @@ fn planner_matches_independent_oracle_on_generated_inputs() {
     assert!(accepted > 1000, "{accepted}");
     assert_eq!(errors.len(), 5, "{errors:?}");
 }
+
+#[test]
+fn freebsd_amd64_layout_matches_struct_tcb() {
+    let l = TlsLayout::FREEBSD_AMD64;
+    // struct tcb { tcb_self; tcb_dtv; tcb_thread; }: three words, align 16.
+    assert_eq!(
+        (l.tcb_bytes, l.tcb_align, l.self_pointer, l.dtv_pointer),
+        (24, 16, Some(0), Some(8))
+    );
+    // 5 bytes @8 -> static 16 (tp aligned 16); DTV right after the 24-byte TCB.
+    let p = StaticTlsPlan::new(&[&tls(0, 5, 5, 8)], l, TlsCaps::MAX).unwrap();
+    assert_eq!(p.static_bytes(), 16);
+    assert_eq!(p.dtv_offset(), Some(16 + 24));
+    assert_eq!(p.block_bytes(), 16 + 24 + 8 * 3);
+}
+
+#[test]
+fn tls_relocation_kinds_are_exactly_16_17_and_18() {
+    assert_eq!(TlsRelocation::from_kind(16), Some(TlsRelocation::DtpMod64));
+    assert_eq!(TlsRelocation::from_kind(17), Some(TlsRelocation::DtpOff64));
+    assert_eq!(TlsRelocation::from_kind(18), Some(TlsRelocation::TpOff64));
+    for kind in [0, 1, 6, 7, 8, 15, 19, 20, 21, 22, 23, 36, u32::MAX] {
+        assert_eq!(TlsRelocation::from_kind(kind), None, "kind {kind}");
+    }
+}
+
+#[test]
+fn tls_relocation_values_follow_rtld_amd64() {
+    // Offsets 8 (5 @8) and 128 (round_up(8 + 100, 64)).
+    let p = plan(&[tls(0, 5, 5, 8), tls(64, 0, 100, 64)]).unwrap();
+    let (a, b) = (p.module_id(0).unwrap(), p.module_id(1).unwrap());
+    let v = |k, id, value, addend| p.relocation_value(k, id, value, addend);
+    use TlsRelocation::*;
+    // DTPMOD64 is TlsModuleId::index, whatever the symbol.
+    assert_eq!(v(DtpMod64, a, 0, 0), Ok(1));
+    assert_eq!(v(DtpMod64, b, 7, 3), Ok(2));
+    assert_eq!(v(DtpOff64, b, 40, 2), Ok(42));
+    assert_eq!(v(DtpOff64, b, 40, -40), Ok(0));
+    // TPOFF64: value + addend - tp_offset, as the two's complement of the
+    // distance below tp. The end of a block is allowed (one past).
+    assert_eq!(v(TpOff64, a, 1, 2), Ok((3i64 - 8) as u64));
+    assert_eq!(v(TpOff64, b, 0, 0), Ok((-128i64) as u64));
+    assert_eq!(v(TpOff64, b, 100, 0), Ok((-28i64) as u64));
+    // Outside the block, below zero or overflowing: Relocation.
+    assert_eq!(v(TpOff64, a, 5, 1), Err(Error::Relocation));
+    assert_eq!(v(DtpOff64, a, 0, -1), Err(Error::Relocation));
+    assert_eq!(v(DtpOff64, a, u64::MAX, 1), Err(Error::Relocation));
+    // Another plan's identity is stale for every kind.
+    let other = plan(&[tls(0, 5, 5, 8)]).unwrap().module_id(0).unwrap();
+    for k in [DtpMod64, DtpOff64, TpOff64] {
+        assert_eq!(v(k, other, 0, 0), Err(Error::StaleModule));
+    }
+}

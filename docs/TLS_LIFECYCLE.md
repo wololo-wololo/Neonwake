@@ -39,7 +39,7 @@ Rejections, all before any allocation: caps above their hard bounds or exceeded
 needs it. `p_align` 0 is treated as 1: ELF defines both as "no constraint", so this
 normalizes rather than reinterprets. Non-power-of-two alignment still rejects.
 
-### `TlsLayout` is a parameter, not a decision
+### `TlsLayout`: a parameter with a decided first-profile value
 
 `TlsLayout { tcb_bytes, tcb_align, self_pointer, dtv_pointer }` gives the TCB size,
 the `tp` alignment, the TCB offset of the word that holds `tp` (so `mov rax, fs:0`
@@ -52,11 +52,32 @@ Validated: `tcb_align` a power of two and at least 16 (amd64 `TLS_TCB_ALIGN`, so
 `tp` and every TCB word are always aligned whatever the modules need), nonzero TCB,
 words 8-byte aligned, inside the TCB and distinct.
 
-**[WOLOLO] Pending joint #63/#64/#66 decision:** the real TCB size and offsets,
-whether a DTV exists and its format (the FreeBSD format above is the working
-choice, not agreed console truth), the errno/handle words, and the native
-thread-pointer mechanism for an exact-native profile. Tests use several layouts on
-purpose; no donor offset is used as console truth.
+**First-profile layout decisions.** Tests still use several layouts on purpose,
+and no donor offset is treated as console truth:
+
+- **`TlsLayout::FREEBSD_AMD64`: a 24-byte TCB aligned to 16, self word at
+  offset 0, DTV word at offset 8, FreeBSD rtld DTV format.** Because Variant II
+  requires `fs:0` to yield `tp`, and the guest runtime is a FreeBSD-derived
+  amd64 ELF runtime: FreeBSD `sys/x86/include/tls.h` defines `struct tcb {
+  tcb_self; tcb_dtv; tcb_thread; }`, `TLS_TCB_SIZE = sizeof(struct tcb)` and
+  amd64 `TLS_TCB_ALIGN` 16. The `tcb_thread` word at 16 starts zero and belongs
+  to the guest's own thread library. Implemented: the constant in
+  `crates/nw-exec/src/tls.rs`; tests `freebsd_amd64_layout_matches_struct_tcb`
+  and `freebsd_amd64_layout_writes_only_self_and_dtv_words`.
+- **No emulator-written errno or handle words.** errno and thread handles belong
+  to the guest's libc and thread library (FreeBSD keeps errno in the thread
+  library's per-thread record, reached through the TCB). Writing guessed words
+  would plant false console truth; a word is added to `TlsLayout` only when a
+  loaded module is shown to read it before its own thread setup. Implemented:
+  `TlsLayout` has no such field, and
+  `freebsd_amd64_layout_writes_only_self_and_dtv_words` checks the thread
+  word stays zero.
+- **No host FS/GS in any profile, ExactNative included.** Every FS-relative
+  operand becomes a checked access at `tp + displacement` from the participant
+  context. Windows offers no supported way to set a thread's FS base, and GS is
+  the host TEB, so a native thread-pointer register would not be portable.
+  Implemented: `ThreadBlock::tp` is a `GuestVa` and the pool reads and writes
+  guest memory only through `nw-memory`; nothing in `tls` touches FS/GS.
 
 ## Pool: `nw_exec::tls::ThreadPool`
 
@@ -108,9 +129,15 @@ FS/GS register is read or written. Guest RSP is a guest address inside `stack`.
 
 `Memory::map` returns `Busy` while a mapping snapshot is pinned, and a checked
 execution session keeps one pinned. So stacks and TLS blocks must exist before the
-address space is frozen. **[WOLOLO]** whether this bounded pool is acceptable as the
-first gate, and who owns a later quiesce/unpin/edit/refreeze transition (#64) that
-heap/VM services and threads beyond the pool will need.
+address space is frozen. **Decision: the bounded pool is the first gate** — because
+it needs no new `nw-memory` API, its 64 slots match the coordinator's participant
+limit, and every stack and block is mapped and checked before guest code runs.
+Threads beyond the pool fail with `Exhausted` (`ThreadPool::new`, test
+`slot_and_budget_exhaustion_start_no_thread`). **Decision: #64 owns the later
+quiesce/unpin/edit/refreeze transition** that heap/VM services and threads beyond
+the pool will need — because mapping and freeze state live in `nw-memory`. That
+transition must require a sealed epoch and reject capabilities of the old space as
+stale; the pool keeps working unchanged across it.
 
 ## Caps
 
@@ -133,7 +160,7 @@ each allocation; exhausting it part way rolls back.
 | Operation | Time | Memory |
 | --- | --- | --- |
 | `StaticTlsPlan::new` | O(K) | O(K) |
-| `tp_offset`, `template_bytes` | O(1) | none |
+| `tp_offset`, `template_bytes`, `relocation_value` | O(1) | none |
 | `ThreadPool::new` | O(S+K) image, 2T allocate+map, O(M) table read, O(log M + T) gap count | O(S+K) host image; O(T(S+K+stack)) guest bytes reserved |
 | `start` | O(S+K) copy + one O(log M) checked write | O(S+K) transient |
 | `exit` | O(1) | none |
@@ -195,12 +222,24 @@ Failure injection wraps the memory service in the test only, through a private
 ## Limits
 
 - Templates are supplied by the caller. Snapshotting relocated template bytes from
-  canonical memory, all-or-fail, is the #65 joint slice; until then tests use
+  canonical memory, all-or-fail, is the slice shared with #65; until then tests use
   authored templates with no relocations inside them.
-- TLS relocations (DTPMOD64/DTPOFF64/TPOFF64) are not applied. The plan exposes
-  `module_id` and `tp_offset` for #65. **[WOLOLO/#65]** DTPMOD value =
-  `TlsModuleId::index`, kinds 17/18 counted as TLS, templates snapshotted after
-  relocation and before the first thread.
+- TLS relocations are computed here and applied by #65. **Decision:** DTPMOD
+  value = `TlsModuleId::index`; kinds 16, 17 and 18 (DTPMOD64, DTPOFF64,
+  TPOFF64) are the static TLS kinds; DTPOFF64 = `value + addend` and TPOFF64 =
+  `value + addend - tp_offset` (FreeBSD rtld amd64, `TLS_DTV_OFFSET` 0); a
+  target outside the module's block rejects with `Relocation`; templates are
+  snapshotted after relocation and before the first thread — because the
+  index is already the 1-based module number rtld uses, and relocations can
+  write into the TLS init image, so a snapshot taken before them would start
+  threads with unrelocated bytes. Implemented: `TlsRelocation::from_kind` and
+  `StaticTlsPlan::relocation_value` (tests
+  `tls_relocation_kinds_are_exactly_16_17_and_18`,
+  `tls_relocation_values_follow_rtld_amd64`); `ThreadPool::new` copies the
+  templates into its block image once, so every thread starts from the bytes
+  passed at creation. Interface for #65: the loader's linkage report counts
+  kinds 17 and 18 as TLS (it counts only 16 today), its relocator stores
+  `relocation_value` for each, and it finishes before `ThreadPool::new`.
 - Dynamic TLS (modules loaded after threads start, `__tls_get_addr` growth) is not
   supported; a later slice must reject it before publication.
 - A reused slot's stack is not cleared on start: that would cost O(stack) per start.
@@ -214,15 +253,32 @@ Failure injection wraps the memory service in the test only, through a private
   slice 4; coordinator integration and concurrent lifecycle repetition are slice 6.
 - Linux was checked with Clippy only; the pool tests have not been run on Linux.
 
-## Decisions needing wololo's agreement
+## Decisions made, and why
 
-1. **[WOLOLO]** TCB/DTV offsets, DTV format, errno/handle words and the native tp
-   mechanism (#63/#64). Kept as `TlsLayout`.
-2. **[WOLOLO]** The up-front bounded pool as the first gate versus #64's refreeze
-   transition, and who owns refreeze.
-3. **[WOLOLO/#65]** TLS relocation interface and template snapshot timing (above).
+1. **TCB/DTV layout: `TlsLayout::FREEBSD_AMD64` (24-byte `struct tcb`, self
+   word at 0, DTV word at 8, FreeBSD rtld DTV format); no errno/handle words; no
+   host FS/GS in any profile.** Variant II and FreeBSD `sys/x86/include/tls.h`
+   fix those words; anything else would be guessed console truth; Windows has no
+   supported FS-base setter. Implemented in `tls.rs`, tested by
+   `freebsd_amd64_layout_matches_struct_tcb` and
+   `freebsd_amd64_layout_writes_only_self_and_dtv_words`. Kept as a parameter so
+   a proven word is a value change.
+2. **The up-front bounded pool is the first gate; #64 owns a later refreeze
+   transition.** The pool needs no new `nw-memory` API and matches the 64-slot
+   roster; mapping and freeze state are `nw-memory`'s. Implemented by
+   `ThreadPool`; `slot_and_budget_exhaustion_start_no_thread`.
+3. **TLS relocations: DTPMOD = `TlsModuleId::index`; kinds 16/17/18 with rtld
+   amd64 values; out-of-block targets reject; templates snapshotted after
+   relocation, before the first thread.** Relocations may write into the init
+   image (above). Implemented by `TlsRelocation` and `relocation_value`, tested by
+   `tls_relocation_kinds_are_exactly_16_17_and_18` and
+   `tls_relocation_values_follow_rtld_amd64`; applying them is #65's.
 
-Decisions taken here without waiting: reject `p_vaddr % p_align != 0`; treat
-`p_align` 0 as 1; `tcb_align` at least 16; the FreeBSD DTV format as the working
-layout (still pending agreement, item 1); one backing per thread block and one per
-stack; 16 KiB guard minimum; reject the fixture TLS range; caps above.
+Also decided in this slice: reject `p_vaddr % p_align != 0`; treat `p_align` 0 as
+1; `tcb_align` at least 16; one backing per thread block and one per stack; 16 KiB
+guard minimum; reject the fixture TLS range; caps above.
+
+Each new behaviour was mutation-checked and restored exactly: TCB size 24 to
+32, DTV word 8 to 16, kind 17 unclassified, DTPMOD off by one, TPOFF64 sign
+flipped, and the block-range check widened to `tp_offset`. Every mutation
+failed at least one test.

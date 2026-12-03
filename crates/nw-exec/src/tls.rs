@@ -2,7 +2,7 @@
 //!
 //! The planner is pure: it reads checked loader descriptors and computes offsets.
 //! It never touches guest memory. TCB/DTV placement is a [`TlsLayout`] parameter,
-//! not a fixed console layout; that layout is a pending joint #63/#64/#66 decision.
+//! not a fixed console layout; the first-profile values are recorded in the doc.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +46,9 @@ pub enum Error {
     TemplateSize,
     /// The TCB/DTV layout parameter is inconsistent.
     Layout,
+    /// A TLS relocation's symbol value plus addend lies outside its module's
+    /// block.
+    Relocation,
     /// A module identity from another plan or outside this plan.
     StaleModule,
     /// Supplied template bytes do not match the plan's descriptors.
@@ -81,6 +84,7 @@ impl Error {
             Self::Misaligned => "tls-misaligned-template",
             Self::TemplateSize => "tls-template-size",
             Self::Layout => "tls-layout",
+            Self::Relocation => "tls-relocation-range",
             Self::StaleModule => "tls-stale-module",
             Self::Template => "tls-template-bytes",
             Self::Config => "thread-pool-config",
@@ -109,8 +113,8 @@ impl TlsModuleId {
     }
 }
 
-/// Thread control block parameters. Provisional: the real offsets, and whether a
-/// DTV exists, are a pending joint #63/#64/#66 decision. Offsets are bytes from tp.
+/// Thread control block parameters. The first-profile values (self and DTV
+/// words, FreeBSD DTV) are in docs/TLS_LIFECYCLE.md. Offsets are bytes from tp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TlsLayout {
     /// TCB bytes at and above tp. Nonzero.
@@ -124,6 +128,43 @@ pub struct TlsLayout {
     /// The DTV follows the FreeBSD rtld amd64 format: word 0 = generation,
     /// word 1 = highest module index, word m + 1 = module m's block address.
     pub dtv_pointer: Option<u64>,
+}
+
+impl TlsLayout {
+    /// The first-profile layout: FreeBSD amd64 `struct tcb { tcb_self; tcb_dtv;
+    /// tcb_thread; }` from `sys/x86/include/tls.h`, so `TLS_TCB_SIZE` is 24 bytes
+    /// and `TLS_TCB_ALIGN` 16. The self word is at 0 and the DTV word at 8; the
+    /// thread word at 16 belongs to the guest's thread library and starts zero.
+    /// No errno or handle word is written.
+    pub const FREEBSD_AMD64: Self = Self {
+        tcb_bytes: 24,
+        tcb_align: 16,
+        self_pointer: Some(0),
+        dtv_pointer: Some(8),
+    };
+}
+
+/// The x86-64 TLS relocation kinds (SysV psABI) whose values this plan
+/// computes. Every other kind is not a static TLS relocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsRelocation {
+    /// `R_X86_64_DTPMOD64` (16): the module's DTPMOD value.
+    DtpMod64,
+    /// `R_X86_64_DTPOFF64` (17): offset within the module's block.
+    DtpOff64,
+    /// `R_X86_64_TPOFF64` (18): offset from tp, negative in Variant II.
+    TpOff64,
+}
+impl TlsRelocation {
+    /// O(1). `None` for every kind that is not 16, 17 or 18.
+    pub fn from_kind(kind: u32) -> Option<Self> {
+        match kind {
+            16 => Some(Self::DtpMod64),
+            17 => Some(Self::DtpOff64),
+            18 => Some(Self::TpOff64),
+            _ => None,
+        }
+    }
 }
 
 /// Caller limits, checked before any per-module work.
@@ -291,6 +332,33 @@ impl StaticTlsPlan {
     pub fn template_bytes(&self, id: TlsModuleId) -> Result<(u64, u64), Error> {
         let slot = self.slot(id)?;
         Ok((slot.init, slot.memory))
+    }
+    /// The 64-bit word a TLS relocation stores, for a symbol at `value` bytes
+    /// into module `id`'s block plus `addend`. O(1). As FreeBSD rtld amd64:
+    /// DTPMOD64 is the module index, DTPOFF64 is `value + addend`
+    /// (`TLS_DTV_OFFSET` 0) and TPOFF64 is `value + addend - tp_offset`, two's
+    /// complement. `value + addend` must lie in `[0, memory_bytes]`, else
+    /// `Relocation`; a stale `id` is `StaleModule`.
+    pub fn relocation_value(
+        &self,
+        kind: TlsRelocation,
+        id: TlsModuleId,
+        value: u64,
+        addend: i64,
+    ) -> Result<u64, Error> {
+        let slot = self.slot(id)?;
+        if kind == TlsRelocation::DtpMod64 {
+            return Ok(u64::from(id.index));
+        }
+        let offset = value
+            .checked_add_signed(addend)
+            .filter(|&o| o <= slot.memory)
+            .ok_or(Error::Relocation)?;
+        Ok(match kind {
+            TlsRelocation::DtpOff64 => offset,
+            // offset <= memory <= tp_offset, so this is the negative distance.
+            _ => offset.wrapping_sub(slot.tp_offset),
+        })
     }
     /// Bytes below tp: the static TLS area, including padding. Also tp's
     /// offset within a thread block.

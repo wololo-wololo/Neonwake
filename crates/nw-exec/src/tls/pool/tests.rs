@@ -712,3 +712,26 @@ fn drop_closes_an_idle_pool_and_leaves_a_busy_one_to_shutdown() {
         assert_eq!(memory.stats().unwrap().backings, 0);
     }
 }
+
+/// The first-profile FreeBSD amd64 layout through the pool: self word at tp,
+/// DTV address at tp + 8, a zero thread word at tp + 16 and no other word.
+#[test]
+fn freebsd_amd64_layout_writes_only_self_and_dtv_words() {
+    let memory = Memory::with_backend(16 << 20, Backend::Model);
+    let m = modules();
+    let refs: Vec<&Tls> = m.iter().collect();
+    let plan = StaticTlsPlan::new(&refs, TlsLayout::FREEBSD_AMD64, TlsCaps::MAX).unwrap();
+    let dtv = plan.dtv_offset().unwrap();
+    let t = templates();
+    let t: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+    let mut pool = ThreadPool::new(&memory, plan, &t, config(1)).unwrap();
+    let block = pool.start().unwrap();
+    let tp = block.tp().0;
+    let tcb = read(&memory, ByteRange::new(block.tp(), 24).unwrap());
+    assert_eq!(word(&tcb, 0), tp);
+    assert_eq!(word(&tcb, 8), block.block().start().0 + dtv);
+    assert_eq!(word(&tcb, 16), 0, "tcb_thread is the guest's");
+    assert_eq!(dtv, tp - block.block().start().0 + 24);
+    pool.exit(block).unwrap();
+    pool.close().unwrap();
+}
