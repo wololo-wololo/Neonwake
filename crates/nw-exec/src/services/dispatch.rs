@@ -299,6 +299,17 @@ fn int(args: &Args, i: usize) -> Result<i64, Error> {
 }
 
 impl Dispatcher {
+    pub(super) fn check_start<P: MemoryPort>(
+        &self,
+        coordinator: &Coordinator<P>,
+    ) -> Result<(), Error> {
+        coordinator.check_driver_start(&self.owner)
+    }
+
+    pub(super) fn main_thread(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        self.sync.threads.main(participant)
+    }
+
     /// Builds the import table from preflight `bindings` (position = import
     /// id) and a `catalog` naming which registry key implements which
     /// service. Every catalog key must be registered with exactly the

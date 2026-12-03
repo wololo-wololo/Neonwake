@@ -89,6 +89,12 @@ impl GuestClock {
     pub fn rdtscp(&self) -> Result<(u64, u32), Error> {
         Ok((self.read(Domain::Tsc)?, TSC_AUX))
     }
+    /// Host delay until a guest monotonic deadline, or zero when already due.
+    /// A future manual-clock deadline returns None: advancing that clock must
+    /// notify the caller's driver because host time cannot make it due.
+    pub fn host_wait_until(&self, deadline: Duration) -> Result<Option<Duration>, Error> {
+        self.services.host_wait_until(deadline)
+    }
     /// Converts an absolute wall time to a monotonic deadline once, at wait start.
     /// A wall time already passed is the current instant, an expired deadline.
     /// Later `set_wall` calls do not move the returned deadline.

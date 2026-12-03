@@ -834,6 +834,23 @@ impl<P: MemoryPort> Coordinator<P> {
         }
     }
 
+    /// Checks the dispatcher owner and requires an idle roster before a driver
+    /// takes over a freshly prepared CPU session. O(MAX_PARTICIPANTS).
+    pub(crate) fn check_driver_start(&self, owner: &Notifier) -> Result<(), Error> {
+        if owner.coordinator != self.inner.id {
+            return Err(Error::StaleCapability);
+        }
+        let state = self.inner.lock();
+        state.live()?;
+        if state.phase != Phase::Cpu
+            || self.inner.stop.load(Ordering::Acquire)
+            || state.slots.iter().any(|slot| !matches!(slot, Slot::Free))
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Validates a notifier-bound service session before the dispatcher changes
     /// provider state or consumes a finished read. O(1), no allocation.
     pub(crate) fn check_service(&self, sealed: &Sealed, owner: &Notifier) -> Result<(), Error> {

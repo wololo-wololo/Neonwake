@@ -9,6 +9,7 @@ mod keys;
 mod marshal;
 mod preflight;
 mod reads;
+mod session;
 mod signature;
 pub(crate) mod sync;
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
 pub use reads::{ReadLimits, ReadPath};
+pub use session::{RunLimits, run_machine_session};
 pub use signature::{
     Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
     Signature, Value, Width,

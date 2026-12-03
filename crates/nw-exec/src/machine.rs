@@ -7,7 +7,7 @@ mod run;
 mod step;
 use crate::{
     Error,
-    coordinator::{ImportId, MemoryPort, Participant},
+    coordinator::{Coordinator, ImportId, MemoryPort, Participant},
 };
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
 pub use run::Outcome;
@@ -89,6 +89,23 @@ pub enum Event {
 }
 
 impl Machine {
+    pub(crate) fn check_session<P: MemoryPort>(
+        &self,
+        coordinator: &Coordinator<P>,
+    ) -> Result<(), Error> {
+        coordinator.check_memory(&self.memory)
+    }
+
+    /// Validates a thread start as guest code before creating a pool slot.
+    pub(crate) fn check_entry(&self, entry: GuestVa) -> Result<(), Error> {
+        if self.imports.contains_key(&entry) {
+            return Err(Error::MissingFunction);
+        }
+        self.range(entry.0)
+            .map(|_| ())
+            .map_err(|_| Error::MissingFunction)
+    }
+
     pub fn new(
         program: &nw_loader::LoadedProgram,
         imports: &[(GuestVa, ImportId)],
