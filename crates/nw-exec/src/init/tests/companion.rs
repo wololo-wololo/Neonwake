@@ -225,3 +225,70 @@ fn empty_shared_preinit_is_metadata_without_calls_reads_or_ownership() {
         assert!(matches!(plan(&specs), Err(Error::Cycle(_))));
     }
 }
+
+/// `Builder::span` replaced two inline checks (the loader array read and the
+/// delegated span). Both old forms are reproduced here as oracles over
+/// aligned, misaligned, biased, wrapping and edge-of-address-space inputs.
+#[test]
+fn shared_span_matches_both_replaced_inline_checks() {
+    let m = memory();
+    let words = [0, 1, 2, MAX_ARRAY_ENTRIES as u64];
+    let addresses = [
+        0,
+        1,
+        7,
+        8,
+        DATA,
+        DATA + 4,
+        u64::MAX - 7,
+        u64::MAX - 8,
+        u64::MAX - 15,
+        u64::MAX - 16,
+        u64::MAX,
+    ];
+    for bias in [0, 1, 8, 0x1000, u64::MAX - 7, u64::MAX] {
+        let mut specs = graph(&[&[]]);
+        specs[0].bias = bias;
+        let modules = modules(&specs);
+        let b = Builder {
+            modules: &modules,
+            memory: &m,
+            admit: |_| true,
+        };
+        for &address in &addresses {
+            for &count in &words {
+                let r = rec(DT_PREINIT_ARRAY, address, count as usize);
+                let bad = || Error::Address {
+                    module: 0,
+                    phase: Phase::Preinit,
+                };
+                let new = b.span(0, &r, Phase::Preinit);
+                // Old delegated form: bias, ByteRange, then alignment.
+                let delegated = bias.checked_add(address).ok_or_else(bad).and_then(|start| {
+                    let range = ByteRange::new(GuestVa(start), count * WORD).map_err(|_| bad())?;
+                    if start.is_multiple_of(WORD) {
+                        Ok(range)
+                    } else {
+                        Err(bad())
+                    }
+                });
+                assert_eq!(
+                    new, delegated,
+                    "bias {bias:#x} address {address:#x} count {count}"
+                );
+                if count != 0 {
+                    // Old array form (only reached for nonempty records).
+                    let array = bias.checked_add(address).ok_or_else(bad).and_then(|start| {
+                        let bytes = count * WORD;
+                        if !start.is_multiple_of(WORD) || start.checked_add(bytes).is_none() {
+                            Err(bad())
+                        } else {
+                            Ok((start, bytes))
+                        }
+                    });
+                    assert_eq!(new.map(|s| (s.start().0, s.len())), array);
+                }
+            }
+        }
+    }
+}
