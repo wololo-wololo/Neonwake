@@ -12,7 +12,6 @@ mod native;
 mod runtime;
 pub mod services;
 mod stack_frame;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod thread;
 pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]

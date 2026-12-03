@@ -706,7 +706,10 @@ fn costs_scale_linearly_in_threads_and_template_bytes() {
                 );
                 // The block plus the 8-byte errno word (already 8-aligned).
                 let block = thread_bytes(&plan).unwrap().1;
-                assert_eq!(block, plan.block_bytes() + ERRNO_BYTES);
+                assert_eq!(
+                    block,
+                    (plan.block_bytes() + ERRNO_BYTES).next_multiple_of(LAYOUT_PAGE)
+                );
                 let port = Faulty::new(&memory, usize::MAX, false);
                 let mut pool =
                     ThreadPool::new_with(&port, &memory, plan, &templates, config(threads))
@@ -919,7 +922,7 @@ fn every_thread_has_its_own_errno_word_zeroed_at_each_start() {
         let (offset, bytes) = thread_bytes(&plan).unwrap();
         // Right after the block, 8-aligned, never inside the TLS block.
         assert_eq!(offset, plan.block_bytes().next_multiple_of(8));
-        assert_eq!(bytes, offset + ERRNO_BYTES);
+        assert_eq!(bytes, (offset + ERRNO_BYTES).next_multiple_of(LAYOUT_PAGE));
         let mut pool = pool(&memory, 3).unwrap();
         let threads: Vec<_> = (0..3).map(|_| pool.start().unwrap()).collect();
         let mut seen = Vec::new();
@@ -957,5 +960,32 @@ fn every_thread_has_its_own_errno_word_zeroed_at_each_start() {
         }
         pool.close().unwrap();
         assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+    }
+}
+
+#[test]
+fn page_padding_is_charged_zeroed_and_reinitialized_on_slot_reuse() {
+    for backend in BACKENDS {
+        let memory = Memory::with_backend(1 << 20, backend);
+        let mut pool = pool(&memory, 1).unwrap();
+        let t = pool.start().unwrap();
+        let logical_end = t.errno().0 + ERRNO_BYTES;
+        let end = logical_end.next_multiple_of(LAYOUT_PAGE);
+        assert!(end > logical_end);
+        let pad = ByteRange::new(GuestVa(logical_end), end - logical_end).unwrap();
+        assert_eq!(read(&memory, pad), vec![0; pad.len() as usize]);
+        memory
+            .write_exact(pad.start(), &vec![0xa5; pad.len() as usize])
+            .unwrap();
+        pool.exit(t).unwrap();
+        let t = pool.start().unwrap();
+        assert_eq!(read(&memory, pad), vec![0; pad.len() as usize]);
+        assert_eq!(
+            memory.stats().unwrap().logical_bytes as u64,
+            STACK + LAYOUT_PAGE
+        );
+        assert!(memory.read_exact(GuestVa(end), &mut [0]).is_err());
+        pool.exit(t).unwrap();
+        pool.close().unwrap();
     }
 }

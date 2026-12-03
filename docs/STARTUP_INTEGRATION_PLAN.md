@@ -94,3 +94,14 @@ GPU transitions require actual canonical version publication and completed GPU
 ownership. Retain owners until workers/callbacks stop. Child-process containment is
 not a security sandbox. Public evidence uses only authored inputs; private evidence
 stays ignored/local. Control the game only through command-driven harnesses.
+
+## Integration findings before the thread bridge
+
+Independent source review found that pool TLS+errno mappings are usually shorter
+than one host page. NativePagePlan correctly rejects those partial pages. Round
+the owned allocation/mapping and start image to LAYOUT_PAGE, retain the logical
+ThreadBlock length, charge the full backing budget, and zero all padding on reuse.
+Do not relax native mapping validation or silently switch address modes.
+Sparse materialization currently budgets only module bytes; #65 integration must
+reserve explicit process headroom in the same Memory for stacks/TLS. No second
+Memory can stand in for that missing budget.

@@ -38,7 +38,18 @@ impl Machine {
         budget: u64,
     ) -> Result<Outcome, Error> {
         let mut running = Running(participant);
-        let p = &mut running.0;
+        self.run_participant(&mut running.0, entry, budget)
+    }
+
+    // The owning GuestThread or public run wrapper releases the participant on
+    // every path. Keep this borrow private so a failed run cannot be resumed by
+    // a caller while callback/exit state remains in the coordinator.
+    pub(crate) fn run_participant<P: MemoryPort>(
+        &self,
+        p: &mut Participant<P>,
+        entry: Entry,
+        budget: u64,
+    ) -> Result<Outcome, Error> {
         p.check_memory(&self.memory)?;
         let mut r = Registers {
             rip: entry.pc.0,
