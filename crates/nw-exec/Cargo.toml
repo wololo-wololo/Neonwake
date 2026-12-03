@@ -9,6 +9,10 @@ publish = false
 [dependencies]
 nw-loader = { path = "../nw-loader" }
 nw-memory = { path = "../nw-memory" }
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[dev-dependencies]
+nw-loader = { path = "../nw-loader", features = ["test-fixtures"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 nw-host = { path = "../nw-host" }

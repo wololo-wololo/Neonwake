@@ -70,7 +70,7 @@ coverage and license notices at those revisions.
 | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | Validator, optimizer and standalone tools; validation is explicitly incomplete. | Run a pinned `spirv-val` as a development tool. Validation is necessary but does not establish semantic equivalence. Prefer a tool invocation initially to a runtime native-library dependency. |
 | [winit](https://github.com/rust-windowing/winit) | Rust window/event handling. | Candidate presentation shell after headless rendering; avoid rebuilding the inherited launcher first. |
 | [goblin](https://github.com/m4b/goblin), [object](https://github.com/gimli-rs/object) | Object/binary parsing. | Evaluate one for standard ELF parsing, with separate checked console-format interpretation. Neither is a guest executable loader or decryption solution. |
-| [iced-x86](https://github.com/icedland/iced) | x86/x64 decoding and encoding. | Candidate for validated instruction rewriting/trampolines, not a full CPU emulator. |
+| [iced-x86](https://github.com/icedland/iced) | x86/x64 decoding and encoding. | 1.21.0 decoder and instruction info adopted behind a private `nw-exec` adapter (#63, [CPU decoder](CPU_DECODER.md)). Encoder/block encoder remain candidates for validated rewriting/trampolines once a patch strategy is admitted. Not a full CPU emulator. |
 
 Cargo replaces CMake for the active implementation. A C++/Rust bridge using Corrosion
 and cbindgen was evaluated for a graphics-only migration; the full Rust decision
