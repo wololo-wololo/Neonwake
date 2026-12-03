@@ -30,7 +30,9 @@ impl GuestCaller for ModelCaller<'_> {
         match context.return_to() {
             // A call: `ret` pops the sentinel, which the bridge's compare
             // recognises as the return; RSP + 8 is 16-aligned.
-            Some(_) if context.is_return(GuestVa(load(rsp)?)) && rsp % 16 == 8 => {}
+            Some(_)
+                if context.is_return(GuestVa(load(rsp)?), GuestVa(rsp + 8)) == Ok(true)
+                    && rsp % 16 == 8 => {}
             // A process entry: argc at an aligned RSP.
             None if rsp.is_multiple_of(16) && load(rsp).is_ok() => {}
             _ => return Err(crate::Error::Stack),
@@ -647,7 +649,16 @@ fn only_the_sentinel_of_a_call_entry_is_a_return() {
         let call = pool
             .prepare_entry(&mut thread, &request(EntryKind::Call, VALUES, None))
             .unwrap();
-        assert!(call.is_return(RETURN_SENTINEL));
+        let balanced = GuestVa(call.rsp().0 + 8);
+        assert_eq!(call.is_return(RETURN_SENTINEL, balanced), Ok(true));
+        // The sentinel with an unbalanced stack is a typed fault.
+        for rsp in [call.rsp().0, call.rsp().0 + 16, call.rsp().0 - 8, 0] {
+            assert_eq!(
+                call.is_return(RETURN_SENTINEL, GuestVa(rsp)),
+                Err(Error::UnbalancedReturn),
+                "{rsp:#x}"
+            );
+        }
         for other in [
             0,
             1,
@@ -656,7 +667,11 @@ fn only_the_sentinel_of_a_call_entry_is_a_return() {
             RETURN_SENTINEL.0 - 1,
             u64::MAX,
         ] {
-            assert!(!call.is_return(GuestVa(other)), "{other:#x}");
+            assert_eq!(
+                call.is_return(GuestVa(other), balanced),
+                Ok(false),
+                "{other:#x}"
+            );
         }
     }
     let process = pool
@@ -665,6 +680,7 @@ fn only_the_sentinel_of_a_call_entry_is_a_return() {
             &request(EntryKind::Process, VALUES, Some(block)),
         )
         .unwrap();
-    assert!(!process.is_return(RETURN_SENTINEL));
+    let after = GuestVa(process.rsp().0 + 8);
+    assert_eq!(process.is_return(RETURN_SENTINEL, after), Ok(false));
     pool.exit(thread).unwrap();
 }

@@ -69,6 +69,9 @@ pub enum Error {
     Entry,
     /// The entry frame does not fit the thread's stack.
     Stack,
+    /// A return to the entry's sentinel with a stack pointer other than the
+    /// entry RSP + 8: the guest left its stack unbalanced.
+    UnbalancedReturn,
     Memory(nw_memory::Error),
     /// The operation failed with `cause`, and releasing its partial work also
     /// failed with `cleanup`. The leftover memory is not retried by the pool;
@@ -100,6 +103,7 @@ impl Error {
             Self::StaleThread => "stale-thread-block",
             Self::Entry => "entry-request",
             Self::Stack => "entry-stack-overflow",
+            Self::UnbalancedReturn => "entry-unbalanced-return",
             Self::Memory(_) => "guest-memory-error",
             Self::Rollback { .. } => "thread-pool-rollback-failed",
         }

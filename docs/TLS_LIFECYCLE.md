@@ -417,21 +417,32 @@ instead of `&mut` (caught by the `compile_fail` doctest).
    procedure in RSI and the other argument registers 0, so RSP + 8 is the block
    and `RSP = ((RDI - 8) & !0xF) + 8`. Because the guest runtime is a
    FreeBSD-derived amd64 ELF runtime and its own startup code expects what
-   FreeBSD's `exec_setregs` and `rtld_start` produce (checked against that
-   source); psABI process entry stays available as `EntryKind::Process` but is
-   not the default. Implemented in `tls/entry.rs`; test
+   FreeBSD produces (checked against that source). This combines two FreeBSD
+   paths: the stack shape is the kernel's start without rtld (`exec_setregs`:
+   RDI = the argc word = RSP + 8), and the exit procedure in RSI is rtld's
+   handoff (`rtld_start`). FreeBSD's amd64 `crt1` reads only RDI (the argument
+   block) and RSI (the exit procedure) at entry, so for the guest's startup
+   code the combination is equivalent to either path. psABI process entry
+   stays available as `EntryKind::Process` but is not the default. Implemented in `tls/entry.rs`; test
    `call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start`. A variant with
    argc at `[rsp]` and RSP ≡ 8 mod 16 stays inexpressible: neither psABI form
    puts it there.
 2. **Return recognition: `RETURN_SENTINEL` (`0x8000_0000_0000_0000`) and a checked
-   compare, `EntryContext::is_return`, before the derived-code lookup of every
-   `RET` or indirect target.** Because a fault-based trap would need native
-   fault recovery, which the #17 boundary does not do (native faults end the
-   worker), while a compare is O(1) and deterministic. The value stays
-   non-canonical, so even a missed compare faults instead of running guest
-   bytes. Implemented: `EntryContext::is_return`, used by the model caller; test
-   `only_the_sentinel_of_a_call_entry_is_a_return`. #63's translator calls it
-   in its RET dispatch.
+   compare, `EntryContext::is_return(target, rsp_after)`, before the
+   derived-code lookup of every `RET` or indirect target; a return also needs a
+   balanced stack.** Because a fault-based trap would need native fault
+   recovery, which the #17 boundary does not do (native faults end the worker),
+   while a compare is O(1) and deterministic. `is_return` is `Ok(true)` only for
+   a call entry's sentinel with the stack pointer after the pop equal to the
+   entry RSP + 8; the sentinel with any other stack pointer is the typed fault
+   `UnbalancedReturn`, never a clean return. Implemented:
+   `EntryContext::is_return`, used by the model caller; test
+   `only_the_sentinel_of_a_call_entry_is_a_return` (balanced, three unbalanced
+   stack pointers, other targets, a process entry). Interface for #63: its RET
+   and indirect dispatch calls `is_return` with the popped target and the RSP
+   after the pop, and stops on a non-canonical target rather than masking or
+   translating it. Only under that rule does the non-canonical sentinel make a
+   missed compare fault instead of running guest bytes.
 3. **Process parameters and SDK metadata are parsed by #65, not here.** Because
    they live in the container metadata that `nw-loader` (#65's area) already
    decodes; this module takes finished values as `ArgBlock` and parses nothing.
@@ -440,7 +451,9 @@ instead of `&mut` (caught by the `compile_fail` doctest).
 Each new behaviour was mutation-checked and restored exactly: RDI as `Argv`
 instead of `Block`, a process instead of a call entry, the exit value dropped,
 `is_return` ignoring the entry kind, and `is_return` true for any target each
-failed a test.
+failed a test. The balanced-stack rule was checked the same way: no stack
+check, a check against RSP instead of RSP + 8, and an unbalanced return
+reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
 
 ## Decisions made, and why
 
@@ -471,8 +484,10 @@ failed a test.
    `planner_matches_independent_oracle_on_generated_inputs`.
 5. **Entry convention, return sentinel and parameter parsing (entry section).**
    The FreeBSD amd64 start as `EntryRequest::freebsd_amd64_process`; returns
-   recognised by `EntryContext::is_return` before any derived-code lookup;
-   #65 parses process parameters. Tested by
+   recognised by `EntryContext::is_return(target, rsp_after)` before any
+   derived-code lookup;
+   #65 parses process parameters; a sentinel return with an unbalanced stack is
+   `UnbalancedReturn`. Tested by
    `call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start` and
    `only_the_sentinel_of_a_call_entry_is_a_return`.
 

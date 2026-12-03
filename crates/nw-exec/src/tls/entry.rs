@@ -20,7 +20,9 @@ pub const MAX_ENTRY_FRAME_BYTES: u64 = 64 << 10;
 /// addressing, so it is never a mapped guest address, and a native `ret` to it
 /// faults. The #63 bridge recognises a return with a checked compare
 /// ([`EntryContext::is_return`]) before the derived-code lookup of a `RET` or
-/// indirect target; it never relies on the fault.
+/// indirect target; it never relies on the fault. That a missed compare still
+/// faults depends on #63 stopping on a non-canonical target rather than
+/// masking it.
 pub const RETURN_SENTINEL: GuestVa = GuestVa(0x8000_0000_0000_0000);
 const STACK_ALIGN: u64 = 16;
 
@@ -124,11 +126,23 @@ impl EntryContext<'_> {
     pub fn return_to(&self) -> Option<GuestVa> {
         self.return_to
     }
-    /// Whether a `RET` or indirect transfer to `target` is this entry's
-    /// return: true only for a call entry and only for [`RETURN_SENTINEL`].
-    /// The bridge checks this before any derived-code lookup. O(1).
-    pub fn is_return(&self, target: GuestVa) -> bool {
-        self.return_to == Some(target)
+    /// Whether a `RET` or indirect transfer to `target`, leaving the stack
+    /// pointer at `rsp_after` (after the return address was popped), is this
+    /// entry's return. `Ok(true)` only for a call entry, only for
+    /// [`RETURN_SENTINEL`] and only with `rsp_after == rsp() + 8`, the stack
+    /// as the entry left it. The sentinel with any other stack pointer is
+    /// [`Error::UnbalancedReturn`], never a clean return. Any other target, or
+    /// a process entry, is `Ok(false)`. The bridge checks this before any
+    /// derived-code lookup. O(1).
+    pub fn is_return(&self, target: GuestVa, rsp_after: GuestVa) -> Result<bool, Error> {
+        if self.return_to != Some(target) {
+            return Ok(false);
+        }
+        if self.rsp.0.checked_add(WORD) == Some(rsp_after.0) {
+            Ok(true)
+        } else {
+            Err(Error::UnbalancedReturn)
+        }
     }
     /// Stack bytes written for this entry: `[rsp, stack end)`.
     pub fn frame(&self) -> ByteRange {
