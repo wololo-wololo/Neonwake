@@ -159,3 +159,11 @@ forbidden.
 
 Fatal process OOM during Rust bookkeeping is not represented as a recoverable host
 allocation error. Explicit backing allocation failures are recoverable and tested.
+
+## Checked CPU epochs (#64)
+
+`Memory::begin_cpu_epoch` reserves the frozen table by canonical backing while
+`CpuEpoch` resolves each access through its own alias permissions and window.
+Explicit sealing publishes one conservative version per writable backing;
+unsealed drop closes admission. The API exposes checked synchronous copies only.
+See [CPU epochs](CPU_EPOCHS.md) for failure semantics, bounds and integration gates.
