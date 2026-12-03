@@ -36,7 +36,7 @@ A successful first registration arms the retained root participant's normal
 return notification. The authored main entry's actual return then runs all
 remaining entries before the session returns the original value or frees
 that thread's stack or TLS. Constructor returns do not start process
-finalization. Worker thread-key callbacks remain a separate protocol, and
+finalization. The authored main return drops the main thread's key values. Worker thread-key callbacks remain a separate protocol, and
 an explicit process finalization call can nest inside them. A guest fault,
 callback exhaustion, deadline or cancellation remains terminal. No extra
 guest cleanup is executed after such an abnormal stop, and host resource

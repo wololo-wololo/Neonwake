@@ -32,6 +32,15 @@ fn record(code: &mut Code, data: u64) {
     ]);
 }
 
+fn load_tp(code: &mut Code) {
+    code.emit(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]); // mov rax,fs:[0]
+}
+
+fn save_tp(code: &mut Code, address: u64) {
+    load_tp(code);
+    code.save_rax(address);
+}
+
 fn routine(code: &mut Code, data: u64) {
     code.at(ROUTINE);
     record(code, data);
@@ -214,6 +223,7 @@ fn process_exit_nests_inside_a_workers_key_cleanup() {
             let key_dtor = base + 0x800;
             let func = base + ROUTINE as u64;
             code.begin();
+            save_tp(&mut code, data + 0x200);
             code.imm(7, worker);
             code.imm(6, 0);
             code.imm(2, 0);
@@ -226,6 +236,7 @@ fn process_exit_nests_inside_a_workers_key_cleanup() {
 
             code.at(0x400);
             code.begin();
+            save_tp(&mut code, data + 0x208);
             register(&mut code, func, 1, DSO_A);
             register(&mut code, func, 2, DSO_B);
             code.imm(7, key_dtor);
@@ -243,12 +254,22 @@ fn process_exit_nests_inside_a_workers_key_cleanup() {
             code.imm(7, 4);
             record(&mut code, data);
             code.end();
-            routine(&mut code, data);
+            code.at(ROUTINE);
+            code.imm(1, data + 0x210);
+            load_tp(&mut code);
+            code.emit(&[0x48, 0x89, 0x04, 0xf9]); // mov [rcx+rdi*8],rax
+            record(&mut code, data);
+            code.emit(&[0xc3]);
             code
         });
         assert_eq!(s.run(s.dispatcher(&services, false), RUN), Ok(MARK));
         assert_eq!(s.word(0x100), 0x473);
         assert_log(&s, &[3, 1, 4, 2]);
+        let root_tp = s.word(0x200);
+        let worker_tp = s.word(0x208);
+        assert_ne!(root_tp, worker_tp);
+        assert_eq!(s.word(0x218), worker_tp);
+        assert_eq!(s.word(0x220), root_tp);
         s.done(None);
     }
 }
@@ -372,6 +393,56 @@ fn process_exit_constructor_registration_waits_for_normal_entry_return() {
         );
         assert_eq!(lifecycle.state(), State::Initialized);
         assert_log(&s, &[11, 22]);
+        s.done(None);
+    }
+}
+
+#[test]
+fn process_exit_rejects_null_despite_mapped_executable_zero() {
+    let s = Setup::new_at(false, 1, 2, &[], 0, |base, data, _| {
+        assert_eq!(base, 0);
+        let mut code = Code::default();
+        code.begin();
+        code.imm(0, MARK);
+        code.save_rax(data + 0x10);
+        register(&mut code, 0, 0, 0);
+        code.save_rax(data + 0x18);
+        code.end();
+        code
+    });
+    let failure = Error::MissingFunction;
+    assert_eq!(
+        s.run(s.dispatcher(&[REGISTER, FINALIZE], false), RUN),
+        Err(failure)
+    );
+    assert_eq!(s.word(0x10), MARK);
+    assert_eq!(s.word(0x18), 0);
+    s.done(Some(failure));
+}
+
+#[test]
+fn process_exit_main_return_keeps_authored_key_cleanup_policy() {
+    let services = [REGISTER, FINALIZE, Service::KeyCreate, Service::KeySetValue];
+    for native in [false, true] {
+        let s = Setup::new(native, 1, services.len(), &[], |base, data, _| {
+            let mut code = Code::default();
+            let func = base + ROUTINE as u64;
+            code.begin();
+            code.imm(7, func);
+            code.call(2); // KeyCreate
+            code.emit(&[0x48, 0x89, 0xc7]);
+            code.imm(6, 9);
+            code.call(3); // KeySetValue
+            register(&mut code, func, 1, 0);
+            code.imm(0, MARK);
+            code.end();
+            routine(&mut code, data);
+            code
+        });
+        assert_eq!(s.run(s.dispatcher(&services, false), RUN), Ok(MARK));
+        // Process callback ran. Normal process return does not run the main
+        // thread's pthread-key destructors in this authored session.
+        assert_log(&s, &[1]);
         s.done(None);
     }
 }

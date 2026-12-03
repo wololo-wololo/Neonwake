@@ -690,6 +690,9 @@ impl Dispatcher {
                         let machine = machine.ok_or(Error::UnsupportedProfile)?;
                         machine.check_session(coordinator)?;
                         let function = GuestVa(request.args[0]);
+                        if function.0 == 0 {
+                            return Err(Error::MissingFunction);
+                        }
                         machine.check_entry(function)?;
                         let (main, expected) = process.main.ok_or(Error::UnsupportedProfile)?;
                         if self.sync.threads.caller(main)? != expected {
