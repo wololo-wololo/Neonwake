@@ -1486,6 +1486,7 @@ fn compile_and_pipeline_creation_report() {
                         run(device, &lowered, &bound).map(|run| {
                             assert_eq!(run.status, 0, "{name}");
                             assert_eq!(output(&lowered, &run), program.expected, "{name}");
+                            assert!(run.pipeline > Duration::ZERO, "{name}");
                             run.pipeline
                         })
                     })
@@ -1517,6 +1518,7 @@ fn compile_and_pipeline_creation_report() {
                         |run| {
                             assert!(run.messages.is_empty(), "{:?}", run.messages);
                             assert!(run.status.iter().all(|&s| s & !status::WAVE_LAYOUT == 0));
+                            assert!(run.pipeline > Duration::ZERO, "{name}");
                             run.pipeline
                         },
                     )
