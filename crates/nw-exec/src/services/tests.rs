@@ -612,6 +612,9 @@ mod report {
         let buffers = pair(&importer(&extra), &Spec::provider());
         let plan = checked(&buffers);
         let report = LinkageReport::new(&plan, Limits::default()).unwrap();
+        // Neither has a relocation: an unreferenced undefined symbol is required.
+        assert_eq!(report.symbols()[6].relocation_uses, 0);
+        assert_eq!(report.symbols()[7].relocation_uses, 0);
         assert_eq!(
             preflight(&registry(), &report),
             Err(PreflightError::Blocked(Box::new([
