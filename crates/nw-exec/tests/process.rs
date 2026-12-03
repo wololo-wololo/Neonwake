@@ -157,11 +157,11 @@ fn stuck_worker_is_killed_and_reaped_after_readiness_100_times() {
 }
 
 #[test]
-fn polled_loops_stop_at_safepoints_without_imports_repeat_100_times() {
+fn polled_loops_of_every_admitted_form_stop_at_safepoints_repeat_100_times() {
     passes(
         "loops",
         "100",
-        "loops passed rounds=100 counts=12 preserved=9 cancelled=2 coordinator=3 sticky=2 exits=3 callback=1 tls-error=2",
+        "loops passed rounds=100 counts=26 preserved=18 cancelled=8 coordinator=12 sticky=2 exits=3 callback=1 tls-error=2 max-quiesce-us=",
     );
 }
 

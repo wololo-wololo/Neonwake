@@ -26,11 +26,32 @@ pub const MAX_FUNCTIONS: usize = 64;
 pub const MAX_CODE_BYTES: usize = 65536;
 pub const MAX_FUNCTION_BYTES: usize = 4096;
 
+/// A control-flow form the auditor refuses because it could run guest code
+/// without bound and without reaching an inserted safepoint poll (#63), so a
+/// quiesce could not complete. Admitted loops are polled instead: Jcc and JMP
+/// back-edges, including self-loops (docs/EXECUTION_COORDINATOR.md, "Native
+/// safepoint polls", has each decision and its cost).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unpolled {
+    /// `LOOP`, `LOOPE`, `LOOPNE`, `JRCXZ` or `JECXZ`.
+    CounterBranch,
+    /// A `CALL` or `JMP` through a register or memory, other than an
+    /// admitted import call.
+    Indirect,
+    /// A direct `CALL rel32`: an intra-image call, which permits recursion.
+    Call,
+    /// A `REP`/`REPNE` string instruction: up to 2^64 iterations in one
+    /// instruction, with no instruction boundary to poll at.
+    RepString,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Limit,
     Range,
     UnsupportedInstruction,
+    /// Refused control flow that no safepoint poll would bound.
+    Unpolled(Unpolled),
     Stack,
     MissingImport,
     MissingFunction,
@@ -82,6 +103,10 @@ impl Error {
             Self::Limit => "execution-limit",
             Self::Range => "execution-range",
             Self::UnsupportedInstruction => "unsupported-instruction",
+            Self::Unpolled(Unpolled::CounterBranch) => "unpolled-counter-branch",
+            Self::Unpolled(Unpolled::Indirect) => "unpolled-indirect-transfer",
+            Self::Unpolled(Unpolled::Call) => "unpolled-call",
+            Self::Unpolled(Unpolled::RepString) => "unpolled-rep-string",
             Self::Stack => "invalid-guest-stack",
             Self::MissingImport => "missing-import",
             Self::MissingFunction => "missing-function",
