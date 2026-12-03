@@ -64,9 +64,11 @@ reported by the link as `services-refused`.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-80-byte `NWSTART2` record with checked codes, a provider flag matching the request
-and bounded, mutually consistent counts (for example, uncovered records never
-exceed missing ones and weak rows never exceed unresolved symbol requirements). It never echoes arbitrary worker
+112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
+an attribute gate code and bounded, mutually consistent counts (for example,
+uncovered records never exceed missing ones, preflight weak rows never exceed the
+unresolved, catalog-bound and proven-absent rows together, and admitted attribute
+records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
 aggregate counts, provider mode (`none` or `manifest`), cleanup result and
 explicit zero guest instructions. Names,
@@ -82,6 +84,15 @@ rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
 coverage and service-binding rules. Without a manifest, or when the catalog refuses
 the guest set as a conflict, no coverage applies: uncovered equals missing and no
 symbol is catalog-bound. Counts stay zero for a phase that was not reached.
+
+The [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) is reported from the
+link's own classifiers, independently of the dependency gate: `attribute_gate`
+(`admitted`, `not-evaluated` or the first refusal code), `admitted_attribute_records`,
+`weak_bound_records` (weak definitions, weak-involved exact candidates and
+catalog-bound weak references), `weak_absent_records` (proven-absent weak
+functions resolving to zero) and `weak_blocked_records` (weak rows still refused).
+A link that passes the dependency gate and then refuses an attribute reports
+reason `attributes-refused`.
 
 ## Work and memory bounds
 
@@ -115,14 +126,15 @@ output-bound and retirement behavior. Neither fixture category proves game start
 
 The bounded real-file attempt stops at `missing-dependency` before storage
 allocation or guest execution. Input fingerprints remain unchanged. The supplied
-set also exposes uninterpreted attributes and unresolved weak-policy records;
-those are later gates, not silently accepted dependencies. No stopping guest PC
+set's attribute records are all admitted and its weak rows are classified
+independently (see [the policy](ATTRIBUTE_WEAK_POLICY.md)); the two unresolved weak
+references stay refused until their provider scopes are supplied or implemented. No stopping guest PC
 exists for this result.
 
 | Gate | Evidence still required |
 | --- | --- |
 | Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. Explicit module, ELF and SONAME-less coverage can now be declared in a private manifest ([dependency coverage](DEPENDENCY_COVERAGE.md)); it does not qualify any family. |
-| Linking policy | Interpret raw attributes, unresolved weak behavior, TLS and relocations without suppressing refusals; retain exact plan and provider identity through preparation. |
+| Linking policy | Observed attribute combinations and demonstrated weak cases are interpreted ([#129](ATTRIBUTE_WEAK_POLICY.md)); weak references in unsupplied scopes, TLS and relocations still need their providers; retain exact plan and provider identity through preparation. |
 | Runtime ownership | Transfer/share the exact TLS plan generation and retained service catalog into the thread pool and dispatcher; preserve storage ownership and final RELRO mapping boundaries. |
 | Executable admission | Derive initialized executable extents from final mappings; resolve the current aggregate 64 MiB Machine code limit with bounded evidence. Diagnostic linked storage has no executable capability. |
 | Initial thread and companions | Prove the required TCB fields and caller-specific companion arguments. Existing static negative TLS offsets and local fallback behavior do not prove a full TCB or every caller. See [the ABI research](STARTUP_ABI_RESEARCH.md) and [PR #117](https://github.com/wololo-wololo/Neonwake/pull/117). |

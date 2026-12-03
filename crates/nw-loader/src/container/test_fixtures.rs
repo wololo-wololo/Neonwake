@@ -204,6 +204,10 @@ fn append(strings: &mut Vec<u8>, name: &[u8]) -> u64 {
     offset as u64
 }
 pub fn bytes(spec: &Spec, role: Role) -> Vec<u8> {
+    bytes_with_addends(spec, role, &[])
+}
+/// As `bytes`, with explicit addends for the first relocation records.
+pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
     let mut strings = vec![0];
     let mut tags = Vec::new();
     for (tag, id, version, name) in &spec.names {
@@ -244,6 +248,9 @@ pub fn bytes(spec: &Spec, role: Role) -> Vec<u8> {
             rel_at + i * 24 + 8,
             u64::from(kind) | (u64::from(symbol) << 32),
         );
+        if let Some(&addend) = addends.get(i) {
+            put64(&mut payload, rel_at + i * 24 + 16, addend as u64);
+        }
     }
     tags.extend([
         (5, 0x18000 + str_at as u64),

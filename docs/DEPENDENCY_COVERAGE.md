@@ -155,7 +155,8 @@ parses the manifest before any module input, links with the catalog and a
 diagnostic service-entry base, and reports aggregate counts only: dependency
 records missing before and after coverage, unresolved undefined symbol
 requirements after guest and catalog lookup, catalog-bound symbol requirements,
-raw attributes and unresolved weak records. Running it with manifests that add
+raw attributes and unresolved weak records, plus the independently evaluated
+[attribute and weak gates](ATTRIBUTE_WEAK_POLICY.md). Running it with manifests that add
 one family at a time gives a per-family trend without publishing identities.
 
 ## Costs
@@ -208,8 +209,9 @@ request.
 
 - No real provider family is qualified. Binding a real identity to an existing
   service still needs that family's ABI evidence (#130-#141).
-- A successful strict diagnostic link for the target profile also needs #129's
-  attribute and weak policy; this work does not interpret either.
+- A successful strict diagnostic link for the target profile also needs the
+  [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) (#129); coverage does not
+  interpret either.
 - The relation between a SONAME and a module is the private manifest's claim with
   its own evidence. The structural pairing observed in the inputs is a lead, not
   a format contract, and the code does not infer it.

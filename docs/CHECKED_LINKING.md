@@ -39,9 +39,12 @@ of defined symbols. Section/category distinguishes definitions from undefined
 symbols; zero and SHN_ABS remain valid values. Protected/hidden/internal/local
 definitions retain their local identity; export eligibility is inherited from
 checked preflight. Default-visible definitions bind locally under this named
-no-interposition diagnostic choice. Weak cases, ambiguity, unsupported identity
-families and every uninterpreted dynamic attribute reject preparation. Every
-undefined symbol and dependency declaration is checked, including unused ones.
+no-interposition diagnostic choice. Only the demonstrated weak cases and the two
+observed library-attribute combinations are admitted; see
+[attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md). Other weak cases,
+ambiguity, unsupported identity families and every other dynamic attribute
+reject preparation. Every undefined symbol and dependency declaration is
+checked, including unused ones.
 
 The ordinary arithmetic profile implements NONE, ABS64=S+A, GLOB_DAT=S,
 eager JUMP_SLOT=S+A and RELATIVE=B+A, with checked signed addends and u64 results.

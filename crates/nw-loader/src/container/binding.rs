@@ -80,6 +80,11 @@ mod tests {
         assert_eq!((s.section, s.value), (0xfff1, 0));
     }
 }
+/// Weak with default visibility: preemptible, so binding would need an
+/// interposition policy the diagnostic linker does not implement.
+fn preemptible_weak(symbol: &super::dynamic::Symbol) -> bool {
+    symbol.binding == 2 && symbol.visibility == 0
+}
 /// Provenance is kept instead of replacing a symbol with a naked address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Resolution {
@@ -92,7 +97,24 @@ pub enum Resolution {
         slot: usize,
         entry: nw_memory::GuestVa,
     },
+    /// A weak function reference whose exact module/library scope is exported by
+    /// exactly one supplied module that has no such definition (gABI: value 0).
+    /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
+    AbsentWeak,
     Blocked(Blocker),
+}
+/// Weak rows by strict-policy result. `blocked` rows hold `Blocker::WeakPolicy`
+/// before any service binding; a catalog may later bind weak references.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WeakSummary {
+    /// Weak definitions with non-default visibility binding to themselves.
+    pub definitions: usize,
+    /// References bound to a unique exact candidate where either side is weak.
+    pub candidates: usize,
+    /// Proven-absent weak references resolving to zero.
+    pub absent: usize,
+    /// Weak rows the policy refuses.
+    pub blocked: usize,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -115,8 +137,12 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
     /// Strict diagnostic no-interposition policy: local/protected definitions
     /// bind internally, default strong definitions bind locally by this explicit
     /// diagnostic choice, unique strong external candidates bind by exact key.
-    /// Weak definitions/imports reject. All metadata/dependency obligations stay
-    /// available through report(); no declaration is implicitly discharged.
+    /// Weak definitions and weak exact candidates bind only with non-default
+    /// visibility (not preemptible); a weak reference binds to its unique exact
+    /// candidate and resolves to `AbsentWeak` only for a function whose exact
+    /// scope a single supplied module proves absent. Every other weak case is
+    /// refused. See docs/ATTRIBUTE_WEAK_POLICY.md. All metadata/dependency
+    /// obligations stay available through report(); none is implicitly discharged.
     /// O(N) time and memory after preflight, with O(1) candidate access.
     /// Reuses metadata validation of symbol kind, extent and initialized code.
     pub fn strict_diagnostic(report: &'r LinkageReport<'a>) -> Result<Self, Error> {
@@ -130,21 +156,31 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
         for (index, req) in report.symbols().iter().enumerate() {
             let resolution = if req.outcome == Outcome::NullSymbol {
                 Resolution::Null
-            } else if req.source.binding == 2 {
-                Resolution::Blocked(Blocker::WeakPolicy)
             } else if req.definition != Definition::Undefined {
-                Resolution::Definition {
-                    module: req.module_index,
-                    symbol: req.symbol_index,
+                if preemptible_weak(req.source) {
+                    Resolution::Blocked(Blocker::WeakPolicy)
+                } else {
+                    Resolution::Definition {
+                        module: req.module_index,
+                        symbol: req.symbol_index,
+                    }
                 }
             } else if req.outcome == Outcome::ExactCandidate {
                 match report.candidates(index) {
-                    Some([candidate]) if candidate.source.binding == 1 => Resolution::Definition {
-                        module: candidate.module_index,
-                        symbol: candidate.symbol_index,
-                    },
+                    Some([candidate]) if !preemptible_weak(candidate.source) => {
+                        Resolution::Definition {
+                            module: candidate.module_index,
+                            symbol: candidate.symbol_index,
+                        }
+                    }
                     Some([_]) => Resolution::Blocked(Blocker::WeakPolicy),
                     _ => Resolution::Blocked(Blocker::Preflight(Outcome::AmbiguousCandidates)),
+                }
+            } else if req.outcome == Outcome::UnresolvedWeakPolicy {
+                if req.absence_scope.is_some() && req.source.kind == 2 {
+                    Resolution::AbsentWeak
+                } else {
+                    Resolution::Blocked(Blocker::WeakPolicy)
                 }
             } else {
                 Resolution::Blocked(Blocker::Preflight(req.outcome))
@@ -155,6 +191,27 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             report,
             resolutions,
         })
+    }
+    /// O(N) classification of weak rows by their current strict resolution.
+    pub fn weak_summary(&self) -> WeakSummary {
+        let mut summary = WeakSummary::default();
+        for (req, resolution) in self.report.symbols().iter().zip(&self.resolutions) {
+            match *resolution {
+                Resolution::AbsentWeak => summary.absent += 1,
+                Resolution::Blocked(Blocker::WeakPolicy) => summary.blocked += 1,
+                Resolution::Definition { module, symbol } => {
+                    let own = (module, symbol) == (req.module_index, req.symbol_index);
+                    let target = &self.report.plan().modules()[module].metadata().symbols()[symbol];
+                    if own && req.source.binding == 2 {
+                        summary.definitions += 1;
+                    } else if !own && (req.source.binding == 2 || target.binding == 2) {
+                        summary.candidates += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        summary
     }
     pub fn policy_gate(&self) -> PolicyGate {
         PolicyGate::ConsoleBindingPolicyUnverified
@@ -179,7 +236,13 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             sparse::linked::services::{ENTRY_STRIDE, Error},
         };
         for (binding, req) in self.resolutions.iter_mut().zip(self.report.symbols()) {
-            if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) {
+            // A weak reference with no candidate may bind to an implemented
+            // service; a catalog lacking it never proves absence (stays blocked).
+            let weak = *binding == Resolution::Blocked(Blocker::WeakPolicy)
+                && req.outcome == Outcome::UnresolvedWeakPolicy;
+            if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider))
+                && !weak
+            {
                 continue;
             }
             let Some(identity) = req.identity else {

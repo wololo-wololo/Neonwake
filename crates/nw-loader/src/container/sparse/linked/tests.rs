@@ -158,7 +158,11 @@ fn dependency_attributes_and_preallocation_budgets_are_hard_gates() {
             .link_diagnostic(Limits::default())
             .unwrap_err()
             .cause,
-        Error::UninterpretedAttributes
+        Error::Attributes(crate::container::attributes::Refusal {
+            module_index: 0,
+            attribute_index: 0,
+            error: crate::container::attributes::Error::MissingLibrary,
+        })
     );
     let inputs = inputs();
     for limits in [

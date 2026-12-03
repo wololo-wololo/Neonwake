@@ -105,7 +105,7 @@ fn diagnostic_link_success_still_refuses_execution_at_increasing_module_counts()
             "{text}"
         );
         assert!(text.contains(&format!(r#""modules":{count},"input_bytes":{total}"#)));
-        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"cleanup_failed":false"#));
+        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#));
         for (input, original) in inputs.iter().zip(originals) {
             assert_eq!(fs::read(&input.0).unwrap(), original);
         }
@@ -210,7 +210,7 @@ fn provider_manifest_covers_both_namespaces_and_binds_the_service() {
         "{text}"
     );
     assert!(
-        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"cleanup_failed":false"#),
+        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":0,"cleanup_failed":false"#),
         "{text}"
     );
     assert_eq!(fs::read(&manifest.0).unwrap(), before);
@@ -326,4 +326,57 @@ fn providers_flag_requires_a_manifest_and_at_least_one_input() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(r#""providers":"manifest""#), "{text}");
     assert!(text.contains("execution-policy-unverified"), "{text}");
+}
+
+#[test]
+fn attribute_and_weak_gates_are_reported_independently_of_dependencies() {
+    // #129: the main module alone misses its provider, yet the admitted
+    // attribute and unproven weak rows are still classified and reported.
+    let mut main = Spec::importer();
+    main.attrs = vec![(0x6100_0019, 1 << 48 | 0x9)];
+    main.symbols[0].binding = 2;
+    main.relocs = vec![(6, 1), (7, 1)];
+    let input = Input::new(&bytes(&main, Role::Main));
+    let text = run(&[&input]);
+    assert!(text.contains(r#""reason":"missing-dependency""#), "{text}");
+    assert!(
+        text.contains(r#""raw_attribute_records":1,"unresolved_weak_records":1,"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""attribute_gate":"admitted","admitted_attribute_records":1,"weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":1,"#),
+        "{text}"
+    );
+    // With the provider supplied, its exact scope proves the weak function
+    // absent; both admitted attribute records are retained and linking succeeds.
+    let mut provider = Spec::provider();
+    provider.attrs = vec![(0x6100_0017, 1 << 48 | 0x1)];
+    provider.symbols[0].name = b"ZBCDEFGHIJK#B#C".to_vec();
+    let companion = Input::new(&bytes(&provider, Role::Shared));
+    let text = run(&[&input, &companion]);
+    assert!(
+        text.contains(r#""phase":"execution-admission","reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""attribute_gate":"admitted","admitted_attribute_records":2,"weak_bound_records":0,"weak_absent_records":1,"weak_blocked_records":0,"#),
+        "{text}"
+    );
+    // An unknown flag bit refuses at the attribute gate, reported by code even
+    // while the dependency gate refuses first.
+    main.attrs = vec![(0x6100_0019, 1 << 48 | 0xb)];
+    let refused = Input::new(&bytes(&main, Role::Main));
+    let text = run(&[&refused]);
+    assert!(text.contains(r#""reason":"missing-dependency""#), "{text}");
+    assert!(
+        text.contains(
+            r#""attribute_gate":"attribute-flags-unsupported","admitted_attribute_records":0,"#
+        ),
+        "{text}"
+    );
+    let text = run(&[&refused, &companion]);
+    assert!(
+        text.contains(r#""phase":"link","reason":"attributes-refused""#),
+        "{text}"
+    );
 }
