@@ -18,25 +18,6 @@ pub enum Phase {
     Budget,
 }
 
-impl Phase {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Admission => "admission",
-            Self::Safepoint => "safepoint",
-            Self::Fetch => "fetch",
-            Self::Decode => "decode",
-            Self::Instruction => "instruction",
-            Self::Import => "import",
-            Self::ServiceReply => "service-reply",
-            Self::CallbackEntry => "callback-entry",
-            Self::CallbackReturn => "callback-return",
-            Self::EntryReturn => "entry-return",
-            Self::ThreadExit => "thread-exit",
-            Self::Budget => "budget",
-        }
-    }
-}
-
 /// A stopped canonical run, not a resumable register checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Failure {
