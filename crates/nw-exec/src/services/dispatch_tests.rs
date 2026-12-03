@@ -632,6 +632,13 @@ fn escape_attempts_and_unsupported_opens_are_refused() {
         (b"/app/new".to_vec(), O_WRONLY, err(Errno::ENOENT)),
         (small(), O_CREAT | O_EXCL, err(Errno::EEXIST)),
         (small(), O_DIRECTORY, err(Errno::ENOTDIR)),
+        (small(), O_SHLOCK, err(Errno::EOPNOTSUPP)),
+        (small(), O_EXLOCK, err(Errno::EOPNOTSUPP)),
+        (
+            small(),
+            O_SHLOCK | O_EXLOCK | O_NONBLOCK,
+            err(Errno::EOPNOTSUPP),
+        ),
         // FreeBSD openflags(): access mode 3, O_EXEC with an access mode,
         // and any bit outside FUSERALLOWED are EINVAL.
         (small(), 3, err(Errno::EINVAL)),
@@ -664,8 +671,6 @@ fn escape_attempts_and_unsupported_opens_are_refused() {
         // regular file is accepted.
         let no_ops = O_NONBLOCK
             | O_APPEND
-            | O_SHLOCK
-            | O_EXLOCK
             | O_ASYNC
             | O_FSYNC
             | O_NOFOLLOW
@@ -1809,4 +1814,77 @@ fn measure_read_stall_and_small_read_latency() {
         "ordinary import call x{CALLS}: {:?} per call",
         started.elapsed() / CALLS
     );
+}
+
+#[test]
+fn files_do_not_resolve_as_directories() {
+    let mut driver = Driver::new(false);
+    let actual = driver.solo(|guest| {
+        [
+            guest.open(b"/app/small.txt/", 0),
+            guest.open(b"/app/small.txt/.", 0),
+            guest.open(b"/app/small.txt//./", 0),
+        ]
+    });
+    driver.end();
+    assert_eq!(actual, [err(Errno::ENOTDIR); 3]);
+}
+
+#[test]
+fn advisory_locks_cannot_both_be_successful() {
+    let mut driver = Driver::new(false);
+    let actual = driver.solo(|guest| {
+        let flags = O_EXLOCK | O_NONBLOCK;
+        [
+            guest.open(b"/app/small.txt", flags),
+            guest.open(b"/app/small.txt", flags),
+        ]
+    });
+    driver.end();
+    assert_eq!(actual, [err(Errno::EOPNOTSUPP); 2]);
+}
+
+#[test]
+fn read_slices_are_bound_to_the_waits_coordinator() {
+    let mut origin = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut origin, b"/app/sub/big.bin");
+    origin.dispatcher.hold_reads(true);
+    let reader = origin.guests(1).pop().unwrap();
+    let blocked = origin.spawn(reader, move |guest| {
+        guest.call(Service::FileRead, &[fd, BUF, BUF_LEN as u64])
+    });
+    origin
+        .run_while(|d| d.dispatcher.reads_in_flight() == 0)
+        .unwrap();
+    let until = Instant::now() + LONG;
+    while !origin.dispatcher.slice_landed() {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    let other = Driver::new(false);
+    let mut sealed = other.seal_idle();
+    origin.dispatcher.hold_reads(false);
+    let result = origin
+        .dispatcher
+        .complete_ready(&other.coordinator, &mut sealed);
+    other.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    let mut bytes = [0; 2];
+    other.memory.read_exact(GuestVa(BUF), &mut bytes).unwrap();
+    assert_eq!(origin.end(), 1);
+    assert_eq!(blocked.join().unwrap(), Err(Error::Cancelled));
+    assert_eq!((result, bytes), (Err((0, Error::StaleCapability)), [0; 2]));
+}
+#[test]
+fn an_empty_dispatcher_rejects_another_session_before_pumping() {
+    let mut origin = Driver::new(false);
+    let other = Driver::new(false);
+    let mut sealed = other.seal_idle();
+    assert_eq!(
+        origin
+            .dispatcher
+            .complete_ready(&other.coordinator, &mut sealed),
+        Err((0, Error::StaleCapability))
+    );
+    other.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(origin.end(), 0);
 }

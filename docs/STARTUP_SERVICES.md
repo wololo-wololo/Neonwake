@@ -640,7 +640,7 @@ fabricated offset is not.
   `O_CREAT | O_EXCL` is EEXIST, `O_DIRECTORY` is ENOTDIR, write access or
   `O_TRUNC` is EROFS, and `O_EXEC` is EACCES (mode 0444 has no execute
   bit). Every other defined flag is accepted with no effect: `O_NONBLOCK`,
-  `O_APPEND`, `O_SHLOCK`, `O_EXLOCK`, `O_ASYNC`, `O_FSYNC`/`O_SYNC`,
+  `O_APPEND`, `O_ASYNC`, `O_FSYNC`/`O_SYNC`,
   `O_NOFOLLOW`, `O_NOCTTY`, `O_DIRECT`, `O_TTY_INIT`, `O_CLOEXEC`,
   `O_RESOLVE_BENEATH`, `O_DSYNC`, `O_EMPTY_PATH` and `O_CLOFORK`. A refused
   open closes its kernel handle.
@@ -826,7 +826,7 @@ after each one:
   - an abandoned mutex is reported as acquired
 - Open flags and paths:
   - undefined open bits accepted
-  - no-op `O_EXLOCK` rejected
+  - historical no-op `O_EXLOCK` mutation (superseded by explicit unsupported-lock rejection)
   - `O_EXEC` with an access mode accepted
   - `O_PATH` keeps the access mode
   - `O_EXEC` opens a 0444 file
@@ -920,15 +920,13 @@ would give the same register value today.
   ask for objects this provider cannot make (a path-only descriptor,
   verified execution, a named attribute directory) and are EOPNOTSUPP.
   `O_EXEC` is EACCES on a 0444 file, as `vn_open`'s `VEXEC` access check.
-- **Decision: `O_SHLOCK` and `O_EXLOCK` are accepted as no-ops** — because
-  one process holds every descriptor of a read-only mount: no other
-  process can write or lock the file, so the advisory `flock` the flags
-  request would always be granted at once and can never be observed. The same
-  holds for `O_SYNC`/`O_DSYNC`/`O_DIRECT` (no writes), `O_NOFOLLOW` (no
-  links in the manifest), `O_NOCTTY`/`O_TTY_INIT` (no terminals),
-  `O_RESOLVE_BENEATH` (every lookup already stays in the manifest) and
-  `O_CLOEXEC`/`O_CLOFORK` (no exec or fork). When locks between guest
-  processes exist, `O_SHLOCK`/`O_EXLOCK` must take real locks.
+- **Decision: advisory locks are unsupported.** `O_SHLOCK` and `O_EXLOCK`
+  return EOPNOTSUPP before opening a descriptor. Independent opens within one
+  process can conflict: file-object lock ownership is not process ownership.
+  Supporting locks requires real ownership and wait semantics first. References:
+  [FreeBSD open](https://man.freebsd.org/cgi/man.cgi?query=open&sektion=2),
+  [FreeBSD flock](https://man.freebsd.org/cgi/man.cgi?query=flock&sektion=2).
+
 - **Decision: write access, `O_TRUNC` and creation are EROFS** — because
   FreeBSD `vn_open` refuses `FWRITE` and `O_TRUNC` on a read-only mount with
   EROFS. The order follows `kern_openat`: `openflags()` EINVAL, then
@@ -1285,3 +1283,19 @@ The new code of this revision was mutation-checked and restored exactly:
 `TSC_AUX` 1, `rdtscp` reading monotonic nanoseconds instead of ticks, and
 preflight skipping unreferenced imports each failed a test. The earlier
 decisions are covered by the mutation list in Evidence.
+
+### Review corrections: service ownership and directory requirements
+
+The dispatcher retains its reader notifier's coordinator identity. Both serving
+and completion validate that identity and the sealed epoch before provider state
+changes. Each read slice also checks its retained wait token before copying,
+including nonfinal slices. Refusing another session does not consume read work or
+invoke a wait callback. Session validation is O(1), with no allocation; wait
+validation is O(1) on success and bounded O(P), P <= 64, on rejection.
+
+Normalization preserves a terminal slash or dot as a directory requirement. A
+manifest regular file with that suffix returns ENOTDIR and closes the temporary
+kernel handle. Missing paths retain ENOENT. This keeps O(L) normalization and
+O(L log F) lookup for L < 1024 bytes and F mounted files. No directory enumeration
+or new host-path lookup is introduced. Advisory lock flags return EOPNOTSUPP.
+Relative deadlines must fit the guest clock's u64 nanosecond domain.

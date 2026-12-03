@@ -334,10 +334,13 @@ impl<P: Send> Notify for Inner<P> {
 /// pick up). It does not keep the session alive: once the coordinator is
 /// dropped, `notify` does nothing. O(1) plus one lock.
 #[derive(Clone)]
-pub struct Notifier(Weak<dyn Notify>);
+pub struct Notifier {
+    inner: Weak<dyn Notify>,
+    coordinator: u64,
+}
 impl Notifier {
     pub fn notify(&self) {
-        if let Some(inner) = self.0.upgrade() {
+        if let Some(inner) = self.inner.upgrade() {
             inner.notify();
         }
     }
@@ -496,7 +499,25 @@ impl<P: MemoryPort> Coordinator<P> {
         P: Send + 'static,
     {
         let inner: Arc<dyn Notify> = self.inner.clone();
-        Notifier(Arc::downgrade(&inner))
+        Notifier {
+            inner: Arc::downgrade(&inner),
+            coordinator: self.inner.id,
+        }
+    }
+
+    /// Validates a notifier-bound service session before the dispatcher changes
+    /// provider state or consumes a finished read. O(1), no allocation.
+    pub(crate) fn check_service(&self, sealed: &Sealed, owner: &Notifier) -> Result<(), Error> {
+        if owner.coordinator != self.inner.id {
+            return Err(Error::StaleCapability);
+        }
+        let state = self.inner.lock();
+        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        if state.phase != Phase::Sealed {
+            return Err(Error::OutOfOrder);
+        }
+        Ok(())
     }
 
     /// Closes admission and waits for every admitted participant to park.

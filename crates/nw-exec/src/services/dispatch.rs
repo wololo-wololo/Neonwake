@@ -17,7 +17,8 @@ use super::{
 };
 use crate::Error;
 use crate::coordinator::{
-    Coordinator, ImportId, MemoryPort, ParticipantId, Request, Sealed, ServiceAccess, WaitToken,
+    Coordinator, ImportId, MemoryPort, Notifier, ParticipantId, Request, Sealed, ServiceAccess,
+    WaitToken,
 };
 use nw_kernel::{GuestClock, Services};
 use std::fmt;
@@ -205,6 +206,9 @@ impl std::error::Error for DispatchError {}
 /// The driver's provider state: the import table, the descriptor table and
 /// the sync objects. Every call runs on the driver thread in a sealed epoch.
 pub struct Dispatcher {
+    /// The same session the host reader pool wakes. Provider state never moves
+    /// between coordinators, even when their guest addresses match.
+    owner: Notifier,
     /// `ImportId` -> service; `None` for a weak import bound to a
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
@@ -279,6 +283,7 @@ impl Dispatcher {
             };
         }
         Ok(Self {
+            owner: reads.notifier.clone(),
             by_import,
             reads: Reads::new(reads.limits, &files, reads.notifier)
                 .map_err(|_| DispatchError::Thread)?,
@@ -408,6 +413,7 @@ impl Dispatcher {
         participant: ParticipantId,
         request: Request,
     ) -> Result<(), Error> {
+        coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
         let answer = match service {
@@ -570,6 +576,9 @@ impl Dispatcher {
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
     ) -> Result<usize, (usize, Error)> {
+        coordinator
+            .check_service(sealed, &self.owner)
+            .map_err(|error| (0, error))?;
         let waits = self
             .sync
             .waits
