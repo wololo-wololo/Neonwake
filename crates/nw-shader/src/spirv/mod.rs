@@ -89,7 +89,8 @@ pub mod status {
     /// Mesh: the subgroup's GS_ALLOC_REQ was invalid, so every primitive of
     /// the workgroup is culled (`docs/NGG_CONTRACT.md` §9.4): a second
     /// request, counts above the subgroup's threads, no vertices with
-    /// primitives, or no request without `PRIMGEN_PASSTHRU_NO_MSG`. The
+    /// primitives, no request without `PRIMGEN_PASSTHRU_NO_MSG`, or a
+    /// request after an export of the same wave. The
     /// guest hardware hangs or misbehaves there; this is a diagnostic.
     pub const MESH_ALLOCATION: u32 = 128;
     /// Mesh: a primitive named a vertex slot at or past the allocated
@@ -1547,7 +1548,6 @@ impl<'f> Emitter<'f> {
                 if let Some(mesh) = self.interface.mesh {
                     let n = mesh.max_threads;
                     let primitive = match mesh.shape.primitive {
-                        crate::mesh::MeshPrimitive::Points => words::EXECUTION_MODE_OUTPUT_POINTS,
                         crate::mesh::MeshPrimitive::Lines => words::EXECUTION_MODE_OUTPUT_LINES_EXT,
                         crate::mesh::MeshPrimitive::Triangles => {
                             words::EXECUTION_MODE_OUTPUT_TRIANGLES_EXT

@@ -8,7 +8,10 @@
 //!
 //! 1. `OpSetMeshOutputsEXT(n, n)` once, in uniform control flow, with `n =
 //!    min(T, T_max)` for the subgroup's T launched threads, so exports
-//!    write their outputs in place (contract §9.5).
+//!    write their outputs in place (contract §9.5). Thread 0 zeroes the
+//!    allocation words, and an entry workgroup barrier publishes them
+//!    (§9.3): workgroup memory is not zero-initialised, which would need
+//!    `shaderZeroInitializeWorkgroupMemory`.
 //! 2. `guest()`. GS_ALLOC_REQ stores its counts and counts requests in
 //!    workgroup memory; `exp pos0`/`exp paramN` write vertex slot `t`;
 //!    `exp prim` keeps its value in a private variable (§9.4, §9.7-9.8).
@@ -26,7 +29,9 @@ use crate::mesh::{LaunchLayout, MeshPrimitive, MeshShape};
 const VERTICES: u32 = 0;
 const PRIMITIVES: u32 = 1;
 const REQUESTS: u32 = 2;
-pub(super) const ALLOCATION_WORDS: u32 = 3;
+/// Not zero once a wave sent GS_ALLOC_REQ after one of its own exports.
+const ORDER: u32 = 3;
+pub(super) const ALLOCATION_WORDS: u32 = 4;
 
 /// The variables a mesh module adds, declared before any function.
 pub(super) struct MeshState {
@@ -36,11 +41,17 @@ pub(super) struct MeshState {
     pub max_threads: u32,
     /// The launch buffer.
     pub launch: u32,
-    /// Workgroup `u32[3]`: allocated vertices, primitives, requests seen.
+    /// Workgroup `u32[4]`: allocated vertices, primitives, requests seen,
+    /// and an export-before-request flag. Zeroed by thread 0 at entry.
     pub allocation: u32,
     /// Workgroup `u32[T_max]`: whether vertex slot `t` has a usable
-    /// position.
+    /// position. Not initialised: each of the T_max invocations writes its
+    /// own word before the final barrier, and the epilogue reads only
+    /// words below T_max after it.
     pub usable: u32,
+    /// Private: whether this wave has executed an export instruction. Set
+    /// whatever EXEC holds, so it is uniform in the wave.
+    pub exported: u32,
     /// Private: the last `exp prim` value, and whether there was one.
     pub primitive: u32,
     pub primitive_written: u32,
@@ -98,17 +109,17 @@ impl Emitter<'_> {
         Ok(id)
     }
 
-    /// A zero-initialized workgroup array of `n` words.
+    /// A workgroup array of `n` words without an initializer (an
+    /// initializer needs `shaderZeroInitializeWorkgroupMemory`): its words
+    /// are undefined until written.
     fn workgroup_words(&mut self, n: u32) -> Result<u32, Error> {
         let array = self.type_key(TypeKey::Array(Type::U32, n))?;
-        let zero = self.fresh();
-        inst(&mut self.globals, op::CONSTANT_NULL, &[array, zero]);
         let pointer = self.pointer(storage::WORKGROUP, array)?;
         let id = self.fresh();
         inst(
             &mut self.globals,
             op::VARIABLE,
-            &[pointer, id, storage::WORKGROUP, zero],
+            &[pointer, id, storage::WORKGROUP],
         );
         self.variables.push(id);
         Ok(id)
@@ -155,6 +166,7 @@ impl Emitter<'_> {
         let primitive_written = self.private(Type::BOOL)?;
         let position_written = self.private(Type::BOOL)?;
         let position_usable = self.private(Type::BOOL)?;
+        let wave_exported = self.private(Type::BOOL)?;
         let positions = self.output_array(Type::F32X4, max_threads)?;
         self.decorate(positions, &[decoration::BUILT_IN, builtin::POSITION]);
         let mut params = BTreeMap::new();
@@ -175,6 +187,7 @@ impl Emitter<'_> {
             launch,
             allocation,
             usable,
+            exported: wave_exported,
             primitive,
             primitive_written,
             position_written,
@@ -242,15 +255,24 @@ impl Emitter<'_> {
     /// lane 0, which every wave has, records it once per wave: it counts the
     /// request and stores M0[10:0] and M0[22:12] (contract §3, §9.4).
     /// Control flow is wave-uniform, so lane 0 is here when its wave is.
+    /// A wave that has already executed an export sets the order word: its
+    /// exports came before the allocation (§9.4). That a wave exports
+    /// before another wave's request is not detected: the waves' order is
+    /// not observable without a barrier.
     pub(super) fn mesh_allocate(&mut self, m0: u32) -> Result<(), Error> {
         let lane = self.builtins().lane;
         let zero = self.u32(0)?;
         let first = self.icmp(op::I_EQUAL, lane, zero)?;
+        let exported = self.load(Type::BOOL, self.mesh().exported)?;
         self.guarded(first, |e| {
             let allocation = e.mesh().allocation;
             let scope = e.u32(words::SCOPE_WORKGROUP)?;
             let semantics = e.u32(words::SEMANTICS_RELAXED)?;
             let one = e.u32(1)?;
+            let early = e.select(Type::U32, exported, one, zero)?;
+            let index = e.u32(ORDER)?;
+            let order = e.workgroup_word(allocation, index)?;
+            e.emit(op::ATOMIC_OR, Type::U32, &[order, scope, semantics, early])?;
             let index = e.u32(REQUESTS)?;
             let requests = e.workgroup_word(allocation, index)?;
             e.emit(
@@ -281,6 +303,8 @@ impl Emitter<'_> {
         let exec = self.present_exec(args[4])?;
         let thread = self.mesh_builtins().thread;
         let true_id = self.constant(Type::BOOL, 1)?;
+        let wave_exported = self.mesh().exported;
+        inst(&mut self.body, op::STORE, &[wave_exported, true_id]);
         match attr.target {
             12 => {
                 let positions = self.mesh().positions;
@@ -370,6 +394,20 @@ impl Emitter<'_> {
             &[self.glsl, glsl::U_MIN, b.threads, max_threads],
         );
         inst(&mut self.body, op::SET_MESH_OUTPUTS_EXT, &[count, count]);
+        // Thread 0 zeroes the allocation words; the entry barrier makes
+        // them visible before any wave can request (§9.3).
+        let zero = self.u32(0)?;
+        let first = self.icmp(op::I_EQUAL, b.thread, zero)?;
+        let allocation = self.mesh().allocation;
+        self.guarded(first, |e| {
+            for word in 0..ALLOCATION_WORDS {
+                let index = e.u32(word)?;
+                let pointer = e.workgroup_word(allocation, index)?;
+                inst(&mut e.body, op::STORE, &[pointer, zero]);
+            }
+            Ok(())
+        })?;
+        self.control_barrier(words::SCOPE_WORKGROUP)?;
         let call = self.fresh();
         self.emit_to(op::FUNCTION_CALL, void, call, &[guest]);
         // Publish this vertex slot's usability for the primitives that
@@ -407,6 +445,7 @@ impl Emitter<'_> {
             e.load(Type::U32, pointer)
         };
         let requests = word(self, REQUESTS)?;
+        let order = word(self, ORDER)?;
         let mut vertices = word(self, VERTICES)?;
         let mut primitives = word(self, PRIMITIVES)?;
         let zero = self.u32(0)?;
@@ -426,6 +465,7 @@ impl Emitter<'_> {
         let mut bad = self.icmp(op::U_GREATER_THAN, requests, one)?;
         for condition in [
             missing,
+            self.icmp(op::I_NOT_EQUAL, order, zero)?,
             self.icmp(op::U_GREATER_THAN, vertices, b.threads)?,
             self.icmp(op::U_GREATER_THAN, primitives, b.threads)?,
         ] {
@@ -499,15 +539,10 @@ impl Emitter<'_> {
             indices.push(self.select(Type::U32, keep, corner, zero)?);
         }
         let (element, which) = match shape.primitive {
-            MeshPrimitive::Points => (Type::U32, builtin::PRIMITIVE_POINT_INDICES_EXT),
             MeshPrimitive::Lines => (Type::U32X2, builtin::PRIMITIVE_LINE_INDICES_EXT),
             MeshPrimitive::Triangles => (Type::U32X3, builtin::PRIMITIVE_TRIANGLE_INDICES_EXT),
         };
-        let index_value = if indices.len() == 1 {
-            indices[0]
-        } else {
-            self.emit(op::COMPOSITE_CONSTRUCT, element, &indices)?
-        };
+        let index_value = self.emit(op::COMPOSITE_CONSTRUCT, element, &indices)?;
         let index_output = self.output_array(element, max_threads)?;
         self.decorate(index_output, &[decoration::BUILT_IN, which]);
         let cull_output = self.output_array(Type::BOOL, max_threads)?;

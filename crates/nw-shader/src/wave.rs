@@ -153,10 +153,6 @@ pub enum Constraint {
     /// The host workgroup has more subgroups than
     /// `maxComputeWorkgroupSubgroups` allows.
     WorkgroupSubgroups(u32),
-    /// The emitter does not implement the candidate for this stage yet:
-    /// `Paired` mesh modules (#8 WP3). Listed so that a rejection names
-    /// both why `Native` failed and why `Paired` cannot stand in.
-    NotImplemented,
 }
 
 /// Why no lowering was selected.
@@ -229,44 +225,6 @@ pub fn select(
     Err(Rejection::Device(failed))
 }
 
-/// The lowering for an NGG program in guest waves of `wave_size` lanes
-/// lowered to mesh workgroups (#88) on `device`: `Native` with the guest's
-/// size, then, for wave64, `Paired`, each with the mesh stage's subgroup
-/// constraints (mesh in `requiredSubgroupSizeStages` and the
-/// subgroup-supported stages, `subgroupSizeControl`,
-/// `computeFullSubgroups`, which Vulkan applies to mesh stages too, BASIC
-/// and BALLOT, `shaderMaximalReconvergence`). `Paired` mesh emission is
-/// not implemented, so it always fails with [`Constraint::NotImplemented`]:
-/// a 32-lane-only device (RTX 5090) rejects a wave64 program, naming
-/// `SubgroupSize(64)` for `Native`, instead of selecting a lowering the
-/// emitter would refuse. The mesh limits (workgroup size, outputs, shared
-/// and output memory) are not device facts here: the module's
-/// [`crate::mesh::MeshRequirements`] carry them to the Vulkan gate.
-///
-/// O(1) time and memory.
-pub fn select_mesh(wave_size: u32, device: &DeviceWaves) -> Result<WaveLowering, Rejection> {
-    if !matches!(wave_size, 32 | 64) {
-        return Err(Rejection::GuestWave(wave_size));
-    }
-    let candidates: &[WaveLowering] = if wave_size == 64 {
-        &[WaveLowering::Native { subgroup: 64 }, WaveLowering::Paired]
-    } else {
-        &[WaveLowering::Native { subgroup: 32 }]
-    };
-    let mut failed = Vec::with_capacity(candidates.len());
-    for &candidate in candidates {
-        let mut constraints = stage_failures(candidate, stages::MESH, device);
-        if candidate == WaveLowering::Paired {
-            constraints.push(Constraint::NotImplemented);
-        }
-        if constraints.is_empty() {
-            return Ok(candidate);
-        }
-        failed.push((candidate, constraints));
-    }
-    Err(Rejection::Device(failed))
-}
-
 /// The compute limits a host workgroup of `size` (`[S, waves, 1]`) exceeds.
 fn workgroup_failures(size: [u32; 3], device: &DeviceWaves) -> Vec<Constraint> {
     let mut failed = Vec::new();
@@ -296,8 +254,13 @@ fn failures(lowering: WaveLowering, device: &DeviceWaves) -> Vec<Constraint> {
 }
 
 /// [`failures`] with `stage` ([`stages`]) as the stage a `Native` or
-/// `Paired` lowering runs in: compute, or mesh for NGG programs.
-fn stage_failures(lowering: WaveLowering, stage: u32, device: &DeviceWaves) -> Vec<Constraint> {
+/// `Paired` lowering runs in: compute, or mesh for NGG programs
+/// ([`crate::mesh::select_mesh`]).
+pub(crate) fn stage_failures(
+    lowering: WaveLowering,
+    stage: u32,
+    device: &DeviceWaves,
+) -> Vec<Constraint> {
     let mut failed = Vec::new();
     let mut need = |ok: bool, constraint| {
         if !ok {

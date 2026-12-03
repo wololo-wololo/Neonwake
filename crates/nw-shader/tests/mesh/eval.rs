@@ -9,6 +9,15 @@
 //! and panics on any other, on loops and on a barrier in divergent control
 //! flow. Running the subgroups in different orders makes a read of another
 //! subgroup's writes without a barrier in between observable.
+//!
+//! It enforces the rules the emitted modules rely on, panicking when one is
+//! broken: a workgroup variable without an initializer is undefined until
+//! written, so reading it first fails; a barrier must order workgroup
+//! memory (`AcquireRelease | WorkgroupMemory`, memory scope = execution
+//! scope); `OpSetMeshOutputsEXT` is called once, by every invocation, with
+//! uniform counts, before any output store; and output stores stay below
+//! the declared counts (vertex outputs below the vertex count, primitive
+//! outputs below the primitive count).
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
@@ -93,8 +102,17 @@ mod op {
 }
 
 const STORAGE_INPUT: u32 = 1;
+const STORAGE_OUTPUT: u32 = 3;
+const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_FUNCTION: u32 = 7;
 const STORAGE_PRIVATE: u32 = 6;
+
+/// `AcquireRelease | WorkgroupMemory`.
+const BARRIER_SEMANTICS: u64 = 0x8 | 0x100;
+
+/// The per-primitive output builtins: point, line and triangle indices and
+/// `CullPrimitiveEXT`.
+const PRIMITIVE_BUILTINS: [u32; 4] = [5294, 5295, 5296, 5299];
 
 #[derive(Clone, Debug)]
 enum Type {
@@ -446,6 +464,7 @@ pub fn run(
                             g: shared,
                             sub,
                             values: HashMap::new(),
+                            outputs: None,
                         };
                         let all = if wave == 64 {
                             u64::MAX
@@ -481,6 +500,8 @@ struct Subgroup<'a, 'm> {
     sub: u32,
     /// Per id, each lane's value.
     values: HashMap<u32, Vec<Option<Val>>>,
+    /// The subgroup's `OpSetMeshOutputsEXT` counts, once called.
+    outputs: Option<(u32, u32)>,
 }
 
 fn width_mask(module: &Module, ty: u32) -> u64 {
@@ -572,16 +593,57 @@ impl Subgroup<'_, '_> {
         if let Some(&v) = self.g.memory.lock().unwrap().get(&key) {
             return v;
         }
-        // Unwritten: the initializer, if a scalar one, else 0.
-        module
-            .globals
-            .get(&p.variable)
+        // Unwritten: the initializer, if a scalar one, else 0. A workgroup
+        // variable without one is undefined.
+        let global = module.globals.get(&p.variable);
+        if let Some(&(STORAGE_WORKGROUP, _, None)) = global {
+            panic!(
+                "%{} {:?} is read before any write (uninitialised workgroup memory)",
+                p.variable, key.2
+            );
+        }
+        global
             .and_then(|g| g.2)
             .and_then(|init| match module.constants.get(&init) {
                 Some(Val::Scalar(v)) if p.path.is_empty() => Some(*v),
                 _ => None,
             })
             .unwrap_or(0)
+    }
+
+    /// Every invocation of the subgroup.
+    fn all(&self) -> u64 {
+        if self.g.wave == 64 {
+            u64::MAX
+        } else {
+            (1 << self.g.wave) - 1
+        }
+    }
+
+    /// Panics on a store to output `p` before `OpSetMeshOutputsEXT` or at
+    /// or above its count.
+    fn check_output(&self, p: &Pointer) {
+        let module = self.module();
+        if !matches!(
+            module.globals.get(&p.variable),
+            Some(&(STORAGE_OUTPUT, _, _))
+        ) {
+            return;
+        }
+        let (vertices, primitives) = self
+            .outputs
+            .unwrap_or_else(|| panic!("an output store before OpSetMeshOutputsEXT"));
+        let primitive = module
+            .builtins
+            .get(&p.variable)
+            .is_some_and(|b| PRIMITIVE_BUILTINS.contains(b));
+        let count = if primitive { primitives } else { vertices };
+        let index = *p.path.first().expect("an arrayed output");
+        assert!(
+            index < count,
+            "output %{} slot {index} at or above the count {count}",
+            p.variable
+        );
     }
 
     fn write(&self, p: &Pointer, lane: u32, extra: Option<u32>, value: u64) {
@@ -684,9 +746,21 @@ impl Subgroup<'_, '_> {
                 return;
             }
             op::CONTROL_BARRIER => {
+                let first = mask.trailing_zeros();
+                let scope = self.scalar(w[0], first);
+                assert_eq!(
+                    self.scalar(w[1], first),
+                    scope,
+                    "a barrier's memory scope is not its execution scope"
+                );
+                assert_eq!(
+                    self.scalar(w[2], first) & BARRIER_SEMANTICS,
+                    BARRIER_SEMANTICS,
+                    "a barrier without AcquireRelease | WorkgroupMemory"
+                );
                 // A subgroup's invocations run in lockstep: only a
                 // workgroup barrier (execution scope 2) synchronizes.
-                if self.scalar(w[0], mask.trailing_zeros()) != 2 {
+                if scope != 2 {
                     return;
                 }
                 let wave = self.g.wave;
@@ -702,16 +776,31 @@ impl Subgroup<'_, '_> {
             }
             op::MEMORY_BARRIER => return,
             op::SET_MESH_OUTPUTS_EXT => {
+                assert_eq!(
+                    mask,
+                    self.all(),
+                    "OpSetMeshOutputsEXT in divergent control flow"
+                );
+                assert!(self.outputs.is_none(), "a second OpSetMeshOutputsEXT");
+                let first = mask.trailing_zeros();
+                let counts = (
+                    self.scalar(w[0], first) as u32,
+                    self.scalar(w[1], first) as u32,
+                );
                 let mut outputs = self.g.mesh_outputs.lock().unwrap();
                 for l in lanes(mask) {
-                    outputs.push((self.scalar(w[0], l) as u32, self.scalar(w[1], l) as u32));
+                    let lane = (self.scalar(w[0], l) as u32, self.scalar(w[1], l) as u32);
+                    assert_eq!(lane, counts, "non-uniform OpSetMeshOutputsEXT counts");
+                    outputs.push(lane);
                 }
+                self.outputs = Some(counts);
                 return;
             }
             op::STORE | op::ATOMIC_STORE => {
                 let value_id = if inst.op == op::STORE { w[1] } else { w[3] };
                 for l in lanes(mask) {
                     let p = self.pointer(w[0], l);
+                    self.check_output(&p);
                     match self.get(value_id, l) {
                         Val::Scalar(v) => self.write(&p, l, None, v),
                         Val::Vector(v) => {

@@ -60,7 +60,18 @@ fn evaluate(
 ) -> Result<ngg::MeshOutput, String> {
     let mesh = module.interface().mesh.expect("a mesh module");
     let parsed = eval::Module::parse(module.words());
-    let record = fixture.subgroup.record(waves);
+    let mut record = fixture.subgroup.record(waves);
+    // Threads at or past T are absent lanes: their launch values read 0
+    // whatever the record holds there.
+    let layout = nw_shader::mesh::LaunchLayout {
+        wave_size: ngg::WAVE,
+        waves,
+    };
+    for k in 0..9 {
+        for t in fixture.subgroup.threads()..waves * ngg::WAVE {
+            record[layout.vgpr(k, t) as usize] = 0xBAD0_0000 | k << 12 | t;
+        }
+    }
     // The control buffer: the status word, then the user data the module
     // reads.
     let interface = module.interface();
@@ -80,8 +91,9 @@ fn evaluate(
             (CONTROL_BINDING, &control[..]),
         ],
     )?;
-    // Every subgroup passes the program's s_barrier and the final barrier.
-    if run.barriers != 2 * waves {
+    // Every subgroup passes the entry barrier, the program's s_barrier and
+    // the final barrier.
+    if run.barriers != 3 * waves {
         return Err(format!("{} workgroup barriers", run.barriers));
     }
     let (count, primitives) = run.mesh_outputs[0];
@@ -105,7 +117,6 @@ fn evaluate(
     let positions_variable = parsed.builtin_variable(0);
     let params_variable = parsed.location_variable(0);
     let (index_builtin, corners) = match mesh.shape.primitive {
-        MeshPrimitive::Points => (5294, 1),
         MeshPrimitive::Lines => (5295, 2),
         MeshPrimitive::Triangles => (5296, 3),
     };
@@ -129,13 +140,8 @@ fn evaluate(
             != 0;
         let mut c = [0; 3];
         for (k, corner) in c.iter_mut().enumerate().take(corners) {
-            let path = if corners == 1 {
-                vec![t]
-            } else {
-                vec![t, k as u32]
-            };
             *corner = run
-                .word(indices, &path)
+                .word(indices, &[t, k as u32])
                 .ok_or(format!("primitive {t} unwritten"))? as u32;
         }
         if culled && c != [0; 3] {
@@ -230,12 +236,23 @@ fn fixtures_cover_the_contract() {
         fixture.expected(*waves)
     };
     let kept = |o: &ngg::MeshOutput| o.primitives.iter().flatten().count();
-    for name in ["two-requests", "no-request", "no-vertices"] {
+    for name in [
+        "two-requests",
+        "no-request",
+        "no-vertices",
+        "requested-vertices-above-threads",
+        "requested-primitives-above-threads",
+        "export-before-request",
+    ] {
         let o = output(name);
         assert_eq!(o.status, status::MESH_ALLOCATION, "{name}");
         assert_eq!(kept(&o), 0, "{name}");
     }
-    assert_eq!(output("launch-mismatch").status, status::MESH_LAUNCH);
+    for name in ["launch-mismatch", "launch-boundary"] {
+        let o = output(name);
+        assert_eq!(o.status, status::MESH_LAUNCH, "{name}");
+        assert_eq!(kept(&o), 0, "{name}");
+    }
     assert_eq!(output("fewer-vertices").status, status::MESH_INDEX);
     assert_eq!(output("unexported-parameter").status, status::UNDEFINED);
     for name in [
@@ -252,15 +269,35 @@ fn fixtures_cover_the_contract() {
         ("lds-barrier-65v-3p", 65, 3),
         ("zero-vertex-waves", 150, 150),
         ("passthrough-no-message", 60, 60),
+        ("no-message-256", 256, 256),
+        ("request-without-lane-0", 100, 100),
+        ("request-from-wave-1", 100, 100),
     ] {
         let o = output(name);
         assert_eq!((o.count, o.status), (count, 0), "{name}");
         assert_eq!(kept(&o), primitives, "{name}");
     }
+    // Infinite positions are kept: every primitive the NaN culls is kept.
+    let nan = output("nan-position");
+    for name in ["infinite-position", "negative-infinite-position"] {
+        let o = output(name);
+        assert_eq!(o.status, 0, "{name}");
+        assert!(kept(&o) > kept(&nan), "{name}");
+        assert!(
+            o.positions
+                .iter()
+                .flatten()
+                .any(|p| p[0] >> 23 & 0xFF == 0xFF)
+        );
+    }
+    // Absent lanes' launch values read 0: param0.z is v5 of each wave's
+    // last lane.
+    let partial = output("lds-barrier-65v-3p");
+    assert_eq!(partial.params[64].unwrap()[2], 0);
+    assert_ne!(partial.params[0].unwrap()[2], 0);
     // Provoking last rotates each primitive's corners.
     type Rotation = fn([u32; 3]) -> [u32; 3];
-    let rotations: [(&str, Rotation); 3] = [
-        ("PointList", |c| c),
+    let rotations: [(&str, Rotation); 2] = [
         ("LineStrip", |c| [c[1], c[0], 0]),
         ("TriStrip", |c| [c[2], c[0], c[1]]),
     ];
@@ -295,7 +332,6 @@ fn execution_modes(module: &Module) -> Vec<Vec<u32>> {
 #[test]
 fn modules_declare_their_limits_and_requirements() {
     for (output, mode) in [
-        (OutputPrimitive::PointList, 27),
         (OutputPrimitive::LineStrip, 5269),
         (OutputPrimitive::TriStrip, 5298),
     ] {
@@ -325,7 +361,7 @@ fn modules_declare_their_limits_and_requirements() {
             assert_eq!(r.vertex_output_bytes, 32);
             assert_eq!(r.primitive_output_bytes, 4);
             // LDS, the allocation words and one usability word per thread.
-            assert_eq!(r.shared_memory_bytes, ngg::LDS_BYTES + 4 * (3 + t_max));
+            assert_eq!(r.shared_memory_bytes, ngg::LDS_BYTES + 4 * (4 + t_max));
             assert_eq!(r.subgroup_size, Some(64));
             assert!(r.full_subgroups && r.maximal_reconvergence);
             let basic = operations::BASIC | operations::BALLOT;
@@ -415,8 +451,10 @@ fn unsupported_programs_and_shapes_are_rejected() {
         .err(),
         Some(Error::Stage(Stage::Compute))
     );
-    // No rectangle primitive in a mesh shader.
-    let mut rect = module;
-    rect.output = OutputPrimitive::RectList;
-    assert!(MeshShape::new(&rect, native(1)).is_none());
+    // No rectangle primitive in a mesh shader, and no points in slice 1.
+    for output in [OutputPrimitive::RectList, OutputPrimitive::PointList] {
+        let mut other = module;
+        other.output = output;
+        assert!(MeshShape::new(&other, native(1)).is_none());
+    }
 }

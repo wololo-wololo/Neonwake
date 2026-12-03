@@ -15,7 +15,7 @@
 //! ("Mesh lowering") records the design and its decisions;
 //! `docs/NGG_CONTRACT.md` §9 the guest contract it implements.
 
-use crate::wave::WaveLowering;
+use crate::wave::{DeviceWaves, Rejection, WaveLowering, stage_failures, stages};
 use nw_gpu::ngg::{NggModule, OutputPrimitive, Passthrough, ProvokingVertex};
 
 /// `s_sendmsg` GS_ALLOC_REQ: message ID 9, with no operation or stream
@@ -66,10 +66,40 @@ impl MeshLowering {
     }
 }
 
+/// The lowering for an NGG program in guest waves of `wave_size` lanes
+/// lowered to mesh workgroups (#88) on `device`: `Native` with the guest's
+/// size, under the mesh stage's subgroup constraints (mesh in
+/// `requiredSubgroupSizeStages` and the subgroup-supported stages,
+/// `subgroupSizeControl`, `computeFullSubgroups`, which Vulkan applies to
+/// mesh stages too, BASIC and BALLOT, `shaderMaximalReconvergence`).
+/// `Paired` is not a candidate: the mesh emitter does not implement it
+/// (`module_cache::Error::MeshLowering`), so a 32-lane-only device (RTX
+/// 5090) rejects a wave64 program naming `SubgroupSize(64)`. The mesh
+/// limits (workgroup size, outputs, shared and output memory) are not
+/// device facts here: [`MeshRequirements`] carry them to the Vulkan gate.
+///
+/// O(1) time and memory.
+pub fn select_mesh(wave_size: u32, device: &DeviceWaves) -> Result<WaveLowering, Rejection> {
+    if !matches!(wave_size, 32 | 64) {
+        return Err(Rejection::GuestWave(wave_size));
+    }
+    let native = WaveLowering::Native {
+        subgroup: wave_size,
+    };
+    let failed = stage_failures(native, stages::MESH, device);
+    if failed.is_empty() {
+        Ok(native)
+    } else {
+        Err(Rejection::Device(vec![(native, failed)]))
+    }
+}
+
 /// The primitive type a mesh module outputs (`VGT_GS_OUT_PRIM_TYPE`).
+/// Points are refused in slice 1 (`module_cache::check_mesh`): a point's
+/// size comes from `PA_SU_POINT_SIZE`, which is not decoded, and a mesh
+/// point without a `PointSize` write has an undefined size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MeshPrimitive {
-    Points,
     Lines,
     Triangles,
 }
@@ -78,7 +108,6 @@ impl MeshPrimitive {
     /// Vertex slots per primitive.
     pub const fn corners(self) -> u32 {
         match self {
-            Self::Points => 1,
             Self::Lines => 2,
             Self::Triangles => 3,
         }
@@ -103,13 +132,13 @@ pub struct MeshShape {
 
 impl MeshShape {
     /// The shape of `ngg` under `lowering`, or `None` for a rectangle list,
-    /// which has no mesh primitive (`check_mesh` rejects it first).
+    /// which has no mesh primitive, or a point list, which slice 1 does not
+    /// lower (`check_mesh` rejects both first).
     pub const fn new(ngg: &NggModule, lowering: MeshLowering) -> Option<Self> {
         let primitive = match ngg.output {
-            OutputPrimitive::PointList => MeshPrimitive::Points,
             OutputPrimitive::LineStrip => MeshPrimitive::Lines,
             OutputPrimitive::TriStrip => MeshPrimitive::Triangles,
-            OutputPrimitive::RectList => return None,
+            OutputPrimitive::PointList | OutputPrimitive::RectList => return None,
         };
         Some(Self {
             lowering,
@@ -160,6 +189,15 @@ impl LaunchLayout {
     /// Words per record.
     pub const fn words(self) -> u32 {
         self.vgpr(9, 0)
+    }
+
+    /// The most workgroups one dispatch may launch with these records: the
+    /// module computes word indices `WorkgroupId.x * words() + offset` in 32
+    /// bits, so every record must end at or below word `2^32 - 1`. The draw
+    /// path splits dispatches against this, as it must against
+    /// `maxMeshWorkGroupCount`.
+    pub const fn max_workgroups_per_dispatch(self) -> u32 {
+        u32::MAX / self.words()
     }
 
     /// One record from a subgroup's launch values: `gs_tg_info`, its
@@ -248,6 +286,98 @@ mod tests {
         assert_eq!(record[layout.vgpr(5, 69) as usize], 69 << 4 | 5);
         // Threads past T hold zeros.
         assert_eq!(record[layout.vgpr(5, 70) as usize], 0);
+    }
+
+    /// The last record of the largest dispatch ends within 32-bit word
+    /// indices; one more workgroup would wrap.
+    #[test]
+    fn dispatches_stay_within_32_bit_record_indices() {
+        for wave_size in [32, 64] {
+            for waves in 1..=MAX_THREADS / wave_size {
+                let layout = LaunchLayout { wave_size, waves };
+                let n = u64::from(layout.max_workgroups_per_dispatch());
+                let words = u64::from(layout.words());
+                assert!(n * words - 1 <= u64::from(u32::MAX));
+                assert!((n + 1) * words - 1 > u64::from(u32::MAX));
+            }
+        }
+    }
+
+    /// A device with every feature, subgroups of `min..=max` lanes, and
+    /// `stages` with subgroup operations and required sizes.
+    fn device(min: u32, max: u32, stages: u32) -> DeviceWaves {
+        DeviceWaves {
+            min_subgroup_size: min,
+            max_subgroup_size: max,
+            subgroup_stages: stages,
+            subgroup_operations: operations::BASIC | operations::BALLOT,
+            required_subgroup_stages: stages,
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            maximal_reconvergence: true,
+            quad_control: true,
+            demote_to_helper: true,
+            fragment_stores_and_atomics: true,
+            max_workgroup_size: [1024, 1024, 64],
+            max_workgroup_invocations: 1024,
+            max_workgroup_subgroups: 32,
+        }
+    }
+
+    /// A 32-lane-only device rejects a wave64 mesh program naming the
+    /// subgroup size; a 32..=64 device selects Native.
+    #[test]
+    fn mesh_selects_native_or_names_why_not() {
+        use crate::wave::Constraint::*;
+        let nvidia = device(32, 32, stages::COMPUTE | stages::MESH);
+        assert_eq!(
+            select_mesh(64, &nvidia),
+            Err(Rejection::Device(vec![(
+                WaveLowering::Native { subgroup: 64 },
+                vec![SubgroupSize(64)]
+            )]))
+        );
+        assert_eq!(
+            select_mesh(32, &nvidia),
+            Ok(WaveLowering::Native { subgroup: 32 })
+        );
+        let amd = device(32, 64, stages::COMPUTE | stages::MESH);
+        for wave in [32, 64] {
+            assert_eq!(
+                select_mesh(wave, &amd),
+                Ok(WaveLowering::Native { subgroup: wave })
+            );
+        }
+        assert_eq!(select_mesh(16, &amd), Err(Rejection::GuestWave(16)));
+    }
+
+    /// The mesh stage's own bits are checked, not compute's.
+    #[test]
+    fn mesh_needs_its_own_stage_bits_and_features() {
+        use crate::wave::Constraint::{self, *};
+        type Removal = (fn(&mut DeviceWaves), Constraint);
+        let removals: [Removal; 5] = [
+            (|d| d.subgroup_stages &= !stages::MESH, SubgroupStage),
+            (
+                |d| d.required_subgroup_stages &= !stages::MESH,
+                RequiredSizeStage,
+            ),
+            (|d| d.subgroup_size_control = false, SubgroupSizeControl),
+            (|d| d.compute_full_subgroups = false, ComputeFullSubgroups),
+            (|d| d.maximal_reconvergence = false, MaximalReconvergence),
+        ];
+        for (remove, constraint) in removals {
+            let mut d = device(32, 64, stages::COMPUTE | stages::MESH);
+            remove(&mut d);
+            assert_eq!(
+                select_mesh(64, &d),
+                Err(Rejection::Device(vec![(
+                    WaveLowering::Native { subgroup: 64 },
+                    vec![constraint]
+                )]))
+            );
+        }
+        assert!(select_mesh(64, &device(32, 64, stages::COMPUTE)).is_err());
     }
 
     #[test]

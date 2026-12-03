@@ -111,7 +111,8 @@ pub enum Error {
         registers: u8,
     },
     /// A decoded NGG field outside what the mesh lowering supports (contract
-    /// v1 policy); `field` names it.
+    /// v1 policy); `field` names it, or the undecoded register its lowering
+    /// needs (`PA_SU_POINT_SIZE`, value 0, for a point list).
     MeshPolicy {
         field: &'static str,
         value: u32,
@@ -375,6 +376,9 @@ fn lower(
 /// (`nw_gpu::ngg`) rejects only reserved, invalid or unmodelled hardware
 /// state; this policy rejects what decodes but has no lowering yet, so it can
 /// widen as the lowering grows.
+/// The register a lowering of point lists needs (`check_mesh`).
+const POINT_SIZE: &str = "PA_SU_POINT_SIZE";
+
 pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Error> {
     if options.stage != Stage::Geometry {
         return Err(Error::NggStage(options.stage));
@@ -440,6 +444,12 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
     // Each other output needs its own lowering and fixture (§9.8).
     if space == PositionSpace::Window {
         return policy("PA_CL_VTE_CNTL", 0x300);
+    }
+    // A point's size comes from PA_SU_POINT_SIZE, which is not decoded: a
+    // mesh point without a PointSize write has an undefined size, and a
+    // constant 1.0 would fake the guest's.
+    if ngg.output == OutputPrimitive::PointList {
+        return policy(POINT_SIZE, 0);
     }
     // A mesh vertex is its Position: without pos0 every primitive is culled.
     if exports.positions[0] != ExportFormat::FourComponents {
@@ -533,9 +543,15 @@ pub fn check_mesh_lowering(ngg: &NggModule, mesh: MeshLowering) -> Result<MeshSh
     if mesh.local_size(lanes).is_none() {
         return Err(Error::MeshWaves(mesh.waves));
     }
-    MeshShape::new(ngg, mesh).ok_or(Error::MeshPolicy {
-        field: "OUTPRIM_TYPE",
-        value: 3,
+    MeshShape::new(ngg, mesh).ok_or(match ngg.output {
+        OutputPrimitive::PointList => Error::MeshPolicy {
+            field: POINT_SIZE,
+            value: 0,
+        },
+        _ => Error::MeshPolicy {
+            field: "OUTPRIM_TYPE",
+            value: 3,
+        },
     })
 }
 

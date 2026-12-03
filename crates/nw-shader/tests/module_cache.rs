@@ -726,6 +726,18 @@ fn mesh_requests_are_checked_and_refused() {
     for waves in 1..=4 {
         assert!(check_mesh_lowering(&module, native(64, waves)).is_ok());
     }
+    // No mesh shape for what check_mesh refuses by output type.
+    for (output, field, value) in [
+        (OutputPrimitive::PointList, "PA_SU_POINT_SIZE", 0),
+        (OutputPrimitive::RectList, "OUTPRIM_TYPE", 3),
+    ] {
+        let mut other = module;
+        other.output = output;
+        assert_eq!(
+            check_mesh_lowering(&other, native(64, 1)),
+            Err(Error::MeshPolicy { field, value })
+        );
+    }
 }
 
 /// The mesh lowering's v1 policy rejects each unsupported decoded field by
@@ -745,6 +757,11 @@ fn mesh_policy_rejections_name_their_field() {
     rejected(&|m| m.fast_launch = true, "GS_FAST_LAUNCH", 1);
     rejected(&|m| m.wave = WaveSize::Wave32, "GS_W32_EN", 1);
     rejected(&|m| m.output = OutputPrimitive::RectList, "OUTPRIM_TYPE", 3);
+    rejected(
+        &|m| m.output = OutputPrimitive::PointList,
+        "PA_SU_POINT_SIZE",
+        0,
+    );
     rejected(
         &|m| {
             m.polygon_mode = PolygonMode::Dual {
@@ -852,7 +869,6 @@ fn mesh_policy_rejections_name_their_field() {
     };
     accepted(&|_| {});
     accepted(&|m| m.provoking = ProvokingVertex::Last);
-    accepted(&|m| m.output = OutputPrimitive::PointList);
     accepted(&|m| m.output = OutputPrimitive::LineStrip);
     accepted(&|m| m.passthrough = Passthrough::NoMessage);
     accepted(&|m| m.passthrough = Passthrough::On);
@@ -1009,8 +1025,8 @@ fn native_mesh_requests_compile_and_are_cached_per_lowering() {
         [64, 2, 1]
     );
     assert_eq!(interface.mesh.unwrap().max_threads, 128);
-    // User data from s8: six words.
-    assert_eq!(interface.user_data_words, 6);
+    // User data from s8: ten words.
+    assert_eq!(interface.user_data_words, 10);
     assert!(Arc::ptr_eq(&two, &request(&mut cache, 2)));
     let four = request(&mut cache, 4);
     assert!(!Arc::ptr_eq(&two, &four));

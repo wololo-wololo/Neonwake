@@ -28,7 +28,7 @@ pub const CODE_ADDRESS: u64 = 0x10_0000_0000;
 pub const LDS_BYTES: u32 = 2048;
 const ONE: u32 = 0x3F80_0000;
 
-/// A wave64 NGG stage with six user SGPRs, clip-space pos0, one parameter
+/// A wave64 NGG stage with ten user SGPRs, clip-space pos0, one parameter
 /// and a one-component `exp prim`, outputting `output`.
 pub fn module(
     output: OutputPrimitive,
@@ -40,7 +40,7 @@ pub fn module(
         fast_launch: false,
         passthrough,
         lds_bytes: LDS_BYTES,
-        user_sgprs: 6,
+        user_sgprs: 10,
         es_vgpr_components: 0,
         gs_vgpr_components: 1,
         float: FloatControls {
@@ -160,7 +160,7 @@ impl Subgroup {
     }
 }
 
-/// Knobs of the authored program, read from user SGPRs s8-s13.
+/// Knobs of the authored program, read from user SGPRs s8-s17.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Knobs {
     /// s8: subtracted from the input primitive count in the request.
@@ -171,10 +171,19 @@ pub struct Knobs {
     pub null_mask: u32,
     /// s11: requests wave 0 sends (0, 1 or 2).
     pub requests: u32,
-    /// s12: the thread whose pos0.x is a NaN.
-    pub nan_thread: u32,
+    /// s12: the thread whose pos0.x is `special_bits`.
+    pub special_thread: u32,
     /// s13: the thread that exports no parameter.
     pub unexported_thread: u32,
+    /// s14: not 0: the requesting wave sends its requests after its
+    /// exports instead of before them.
+    pub late_request: u32,
+    /// s15: the bits of `special_thread`'s pos0.x.
+    pub special_bits: u32,
+    /// s16: not 0: lane 0's EXEC bit is clear at the requests.
+    pub lane0_inactive: u32,
+    /// s17: the wave that sends the requests.
+    pub requesting_wave: u32,
 }
 
 impl Default for Knobs {
@@ -185,8 +194,12 @@ impl Default for Knobs {
             vertex_delta: 0,
             null_mask: 0,
             requests: 0,
-            nan_thread: u32::MAX,
+            special_thread: u32::MAX,
             unexported_thread: u32::MAX,
+            late_request: 0,
+            special_bits: NAN,
+            lane0_inactive: 0,
+            requesting_wave: 0,
         }
     }
 }
@@ -198,24 +211,31 @@ impl Knobs {
             self.vertex_delta,
             self.null_mask,
             self.requests,
-            self.nan_thread,
+            self.special_thread,
             self.unexported_thread,
+            self.late_request,
+            self.special_bits,
+            self.lane0_inactive,
+            self.requesting_wave,
         ]
     }
 }
 
 /// A quiet NaN.
 pub const NAN: u32 = 0x7FC0_0000;
+/// +infinity and -infinity, which are not culled.
+pub const INFINITY: u32 = 0x7F80_0000;
+pub const NEG_INFINITY: u32 = 0xFF80_0000;
 
 /// The program: workgroup thread ids from the wave index (s3[27:24]) × 64 +
 /// `v_mbcnt`; wave 0 broadcasts `gs_tg_info` through LDS word 0 while each
 /// vertex thread stores its vertex id at word `1 + t`; after `s_barrier`
 /// every thread reads the counts back, and wave 0 sends GS_ALLOC_REQ with
-/// `V - s9 | (P - s8) << 12` (`s11` times). Vertex threads (the wave's
+/// `V - s9 | (P - s8) << 12` ([`requests`]). Vertex threads (the wave's
 /// count, s3[7:0], as an EXEC mask built with `s_bfe_u64`, which is exact
 /// for 0 and 64) export pos0 = (id, id of vertex `V - 1 - t` read from LDS,
-/// t, 1.0), with x a NaN in thread s12, and param0 = (t, id, wave, M0),
-/// except thread s13; primitive threads (s3[15:8]) export their
+/// t, 1.0), with x = s15 in thread s12, and param0 = (t, id, v5 of the
+/// wave's last lane (`v_readlane`, 0 when absent), M0), except thread s13; primitive threads (s3[15:8]) export their
 /// connectivity, null when `t & s10 != 0`. With `passthrough`, v0 is
 /// exported as is.
 pub fn program(passthrough: bool) -> Vec<u32> {
@@ -255,18 +275,7 @@ pub fn program(passthrough: bool) -> Vec<u32> {
     code.push(sop2(0x1E, 31, 30, inline_u32(12))); // s_lshl_b32 s31, s30, 12
     code.push(sop2(0x10, M0, 29, 31)); // s_or_b32 m0, s29, s31
     if !passthrough {
-        // Wave 0 sends the request s11 times.
-        let send = [
-            sopc(0x07, 11, inline_u32(0)), // s_cmp_lg_u32 s11, 0
-            branch(SOPP_CBRANCH_SCC0, 1),
-            sopp(0x10, u32::from(GS_ALLOC_REQ)), // s_sendmsg GS_ALLOC_REQ
-            sopc(0x07, 11, inline_u32(2)),       // s_cmp_lg_u32 s11, 2
-            branch(SOPP_CBRANCH_SCC1, 1),
-            sopp(0x10, u32::from(GS_ALLOC_REQ)),
-        ];
-        code.push(sopc(0x06, 20, inline_u32(0))); // s_cmp_eq_u32 s20, 0
-        code.push(branch(SOPP_CBRANCH_SCC0, send.len() as i32));
-        code.extend(send);
+        code.extend(requests(false));
     }
     // Vertex exports.
     code.extend(wave_mask(0));
@@ -279,12 +288,13 @@ pub fn program(passthrough: bool) -> Vec<u32> {
     code.push(vop1(OP_V_MOV_B32, 22, vgpr(10)));
     code.push(vop1(OP_V_MOV_B32, 23, F_ONE));
     code.push(vopc(0xC2, 12, 10)); // v_cmp_eq_u32 vcc, s12, v10
-    code.extend([vop1(OP_V_MOV_B32, 36, LITERAL), NAN]);
+    code.push(vop1(OP_V_MOV_B32, 36, 15)); // v_mov_b32 v36, s15
     code.push(vop2(0x01, 20, vgpr(20), 36)); // v_cndmask_b32 v20, v20, v36, vcc
     code.extend(exp(12, 0xF, [20, 21, 22, 23], true, false)); // exp pos0
     code.push(vop1(OP_V_MOV_B32, 24, vgpr(10)));
     code.push(vop1(OP_V_MOV_B32, 25, vgpr(5)));
-    code.push(vop1(OP_V_MOV_B32, 26, 20));
+    code.extend(vop3(0x360, 40, vgpr(5), inline_u32(63), 0)); // v_readlane_b32 s40, v5, 63
+    code.push(vop1(OP_V_MOV_B32, 26, 40));
     code.push(vop1(OP_V_MOV_B32, 27, M0));
     code.push(vopc(0xC5, 13, 10)); // v_cmp_ne_u32 vcc, s13, v10
     code.push(sop1(0x24, 36, VCC_LO)); // s_and_saveexec_b64 s[36:37], vcc
@@ -309,7 +319,37 @@ pub fn program(passthrough: bool) -> Vec<u32> {
     code.push(vop2(0x1C, 30, vgpr(30), 34)); // v_or_b32 v30, v30, v34
     code.extend(exp(20, 0x1, [30, 0, 0, 0], true, false)); // exp prim
     code.push(sop1(0x04, EXEC_LO, 26));
+    if !passthrough {
+        code.extend(requests(true));
+    }
     code.push(S_ENDPGM);
+    code
+}
+
+/// Wave s17 sends GS_ALLOC_REQ s11 times (0, 1 or 2), at this point of
+/// the program if s14 says so (`late` after the exports, else before
+/// them), with lane 0's EXEC bit clear when s16 is not 0.
+fn requests(late: bool) -> Vec<u32> {
+    let mut send = vec![
+        vopc(0xC5, 21, 10),                  // v_cmp_ne_u32 vcc, s21, v10: not lane 0
+        sopc(0x06, 16, inline_u32(0)),       // s_cmp_eq_u32 s16, 0
+        sop2(0x0B, VCC_LO, EXEC_LO, VCC_LO), // s_cselect_b64 vcc, exec, vcc
+        sop1(0x24, 38, VCC_LO),              // s_and_saveexec_b64 s[38:39], vcc
+        sopc(0x07, 11, inline_u32(0)),       // s_cmp_lg_u32 s11, 0
+        branch(SOPP_CBRANCH_SCC0, 1),
+        sopp(0x10, u32::from(GS_ALLOC_REQ)), // s_sendmsg GS_ALLOC_REQ
+        sopc(0x07, 11, inline_u32(2)),       // s_cmp_lg_u32 s11, 2
+        branch(SOPP_CBRANCH_SCC1, 1),
+        sopp(0x10, u32::from(GS_ALLOC_REQ)),
+    ];
+    send.push(sop1(0x04, EXEC_LO, 38)); // s_mov_b64 exec, s[38:39]
+    let mut code = vec![
+        sopc(0x06, 20, 17), // s_cmp_eq_u32 s20, s17
+        branch(SOPP_CBRANCH_SCC0, send.len() as i32 + 2),
+        sopc(if late { 0x07 } else { 0x06 }, 14, inline_u32(0)), // s_cmp_{lg,eq}_u32 s14, 0
+        branch(SOPP_CBRANCH_SCC0, send.len() as i32),
+    ];
+    code.extend(send);
     code
 }
 
@@ -366,7 +406,6 @@ impl Fixture {
 
     pub fn primitive(&self) -> MeshPrimitive {
         match self.module.output {
-            OutputPrimitive::PointList => MeshPrimitive::Points,
             OutputPrimitive::LineStrip => MeshPrimitive::Lines,
             _ => MeshPrimitive::Triangles,
         }
@@ -381,8 +420,8 @@ impl Fixture {
         let max = waves * WAVE;
         let count = threads.min(max);
         let launch_bad = threads > max || threads <= max - WAVE;
-        let (requests, vertices, primitives) = if s.passthrough {
-            // The program sends nothing.
+        let (requests, vertices, primitives) = if s.passthrough || k.requesting_wave >= s.waves() {
+            // No wave sends anything.
             (0, vin, pin)
         } else {
             (
@@ -392,7 +431,10 @@ impl Fixture {
             )
         };
         let implicit = self.module.passthrough == Passthrough::NoMessage;
+        // Every wave executes its export instructions, so a late request
+        // follows them.
         let alloc_bad = requests > 1
+            || requests > 0 && k.late_request != 0
             || requests == 0 && !implicit
             || vertices > threads
             || primitives > threads
@@ -416,10 +458,16 @@ impl Fixture {
             }
             let id = s.vertices[t as usize];
             let partner = s.vertices[(vin - 1 - t) as usize];
-            let x = if t == k.nan_thread { NAN } else { id };
+            let x = if t == k.special_thread {
+                k.special_bits
+            } else {
+                id
+            };
+            let last = t - t % WAVE + WAVE - 1;
+            let last_id = s.vertices.get(last as usize).copied().unwrap_or(0);
             (
                 Some([x, partner, t, ONE]),
-                (t != k.unexported_thread).then_some([t, id, t / WAVE, m0]),
+                (t != k.unexported_thread).then_some([t, id, last_id, m0]),
             )
         };
         let corners = self.primitive().corners() as usize;
@@ -434,7 +482,7 @@ impl Fixture {
                 && t & k.null_mask == 0
                 && s.primitives[t as usize][..corners]
                     .iter()
-                    .all(|&c| c < vertices && c != k.nan_thread);
+                    .all(|&c| c < vertices && !(c == k.special_thread && is_nan(k.special_bits)));
             if t < primitives
                 && t < pin
                 && t & k.null_mask == 0
@@ -468,12 +516,15 @@ impl Fixture {
 pub struct WaveRuns {
     pub exports: Vec<Vec<ExportRecord>>,
     pub messages: Vec<Vec<(u16, u32)>>,
+    /// Per wave and message: the export instructions executed before it.
+    pub message_exports: Vec<Vec<usize>>,
     pub absent_access: bool,
     pub lds: Vec<u8>,
 }
 
-/// One wave's exports, messages and whether it touched an absent lane.
-type WaveRun = (Vec<ExportRecord>, Vec<(u16, u32)>, bool);
+/// One wave's exports, messages, the exports before each message, and
+/// whether it touched an absent lane.
+type WaveRun = (Vec<ExportRecord>, Vec<(u16, u32)>, Vec<usize>, bool);
 
 /// Runs `function` as the subgroup's waves (`waves` of them in the module,
 /// at least the subgroup's own), each with its launch values and the
@@ -530,6 +581,7 @@ pub fn run(function: &Function, fixture: &Fixture, waves: u32) -> Result<WaveRun
                             (
                                 std::mem::take(&mut m.exports),
                                 std::mem::take(&mut m.messages),
+                                std::mem::take(&mut m.message_exports),
                                 m.absent_access,
                             )
                         })
@@ -545,13 +597,15 @@ pub fn run(function: &Function, fixture: &Fixture, waves: u32) -> Result<WaveRun
     let mut runs = WaveRuns {
         exports: Vec::new(),
         messages: Vec::new(),
+        message_exports: Vec::new(),
         absent_access: false,
         lds: Vec::new(),
     };
     for result in results {
-        let (exports, messages, absent) = result?;
+        let (exports, messages, before, absent) = result?;
         runs.exports.push(exports);
         runs.messages.push(messages);
+        runs.message_exports.push(before);
         runs.absent_access |= absent;
     }
     let group = std::sync::Arc::into_inner(group).ok_or("a wave kept its group")?;
@@ -580,7 +634,19 @@ pub fn finish(fixture: &Fixture, runs: &WaveRuns, waves: u32) -> MeshOutput {
         None if implicit => (s.gs_tg_info() >> 12 & 0x1FF, s.gs_tg_info() >> 22 & 0x1FF),
         None => (0, 0),
     };
+    // A request after one of its own wave's exports (§9.4).
+    let late = runs
+        .messages
+        .iter()
+        .zip(&runs.message_exports)
+        .any(|(messages, before)| {
+            messages
+                .iter()
+                .zip(before)
+                .any(|(&(id, _), &n)| id == GS_ALLOC_REQ && n > 0)
+        });
     let alloc_bad = requests.len() > 1
+        || late
         || requests.is_empty() && !implicit
         || vertices > threads
         || primitives > threads
@@ -759,7 +825,6 @@ pub fn all() -> Vec<(Fixture, u32)> {
     ));
     // Each output primitive type, provoking first and last.
     for (output, corners) in [
-        (OutputPrimitive::PointList, 1),
         (OutputPrimitive::LineStrip, 2),
         (OutputPrimitive::TriStrip, 3),
     ] {
@@ -831,12 +896,31 @@ pub fn all() -> Vec<(Fixture, u32)> {
             tri(),
             list(70, 80, 3, false),
             Knobs {
-                nan_thread: 5,
+                special_thread: 5,
                 ..one
             },
         ),
         2,
     ));
+    // Infinite positions are not culled.
+    for (name, bits) in [
+        ("infinite-position", INFINITY),
+        ("negative-infinite-position", NEG_INFINITY),
+    ] {
+        all.push((
+            fixture(
+                name,
+                tri(),
+                list(70, 80, 3, false),
+                Knobs {
+                    special_thread: 5,
+                    special_bits: bits,
+                    ..one
+                },
+            ),
+            2,
+        ));
+    }
     all.push((
         fixture(
             "unexported-parameter",
@@ -849,10 +933,92 @@ pub fn all() -> Vec<(Fixture, u32)> {
         ),
         2,
     ));
-    // A record formed for another module's waves.
+    // A record formed for another module's waves: T <= T_max - W, here at
+    // the boundary too.
     all.push((
         fixture("launch-mismatch", tri(), list(40, 40, 3, false), one),
         2,
     ));
+    all.push((
+        fixture("launch-boundary", tri(), list(64, 64, 3, false), one),
+        2,
+    ));
+    // Requested counts above T (the deltas wrap to -1).
+    for (name, knobs) in [
+        (
+            "requested-vertices-above-threads",
+            Knobs {
+                vertex_delta: u32::MAX,
+                ..one
+            },
+        ),
+        (
+            "requested-primitives-above-threads",
+            Knobs {
+                primitive_delta: u32::MAX,
+                ..one
+            },
+        ),
+    ] {
+        all.push((fixture(name, tri(), list(40, 40, 3, false), knobs), 1));
+    }
+    // No message with 256 vertices and primitives: the 9-bit counts of s2.
+    all.push((
+        fixture(
+            "no-message-256",
+            module(
+                OutputPrimitive::TriStrip,
+                ProvokingVertex::First,
+                Passthrough::NoMessage,
+            ),
+            list(256, 256, 3, true),
+            Knobs::default(),
+        ),
+        4,
+    ));
+    // The request with lane 0's EXEC bit clear, and from wave 1: the
+    // message is the wave's whatever EXEC holds.
+    all.push((
+        fixture(
+            "request-without-lane-0",
+            tri(),
+            list(100, 100, 3, false),
+            Knobs {
+                lane0_inactive: 1,
+                ..one
+            },
+        ),
+        2,
+    ));
+    all.push((
+        fixture(
+            "request-from-wave-1",
+            tri(),
+            list(100, 100, 3, false),
+            Knobs {
+                requesting_wave: 1,
+                ..one
+            },
+        ),
+        2,
+    ));
+    // A request after the same wave's exports: culled with a diagnostic.
+    all.push((
+        fixture(
+            "export-before-request",
+            tri(),
+            list(100, 100, 3, false),
+            Knobs {
+                late_request: 1,
+                ..one
+            },
+        ),
+        2,
+    ));
     all
+}
+
+/// Whether `bits` is a NaN: an all-ones exponent with a nonzero mantissa.
+fn is_nan(bits: u32) -> bool {
+    bits & 0x7FFF_FFFF > 0x7F80_0000
 }
