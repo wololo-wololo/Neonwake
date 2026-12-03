@@ -25,7 +25,7 @@ this protocol. Preparation/commit cost is O(r log m + b) for r ranges, m mapping
 and b copied bytes, with r <= 64, and O(r) metadata. These tokens still do not
 prove actual GPU completion.
 
-## NW-23 host import windows
+## #111 host import windows
 
 `CpuLease::host_import(range, alignment, expected_version)` maps a separate OS
 window (`nw_host::HostWindow`) of a read lease's mapping, for a device to import

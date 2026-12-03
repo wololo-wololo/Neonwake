@@ -11,6 +11,13 @@ use crate::{Context, Error};
 
 pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
 
+/// Memory an import must use: the host writes guest bytes through another
+/// mapping and never flushes the imported one, so it must be coherent.
+const IMPORT_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
 /// A Vulkan call that tests can make fail. Real allocation failure, timeout
 /// and device loss can't be caused safely on demand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,8 +296,9 @@ impl Gpu {
     /// feature `optional` requests, and that `extensions` holds
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
     /// reconvergence and `VK_KHR_fragment_shader_barycentric` if it requests
-    /// fragment barycentrics. Unsupported presentation extensions are an
-    /// error.
+    /// fragment barycentrics, and that `physical` supports every entry of
+    /// `extensions` other than the presentation ones. Unsupported presentation
+    /// extensions are an error.
     pub unsafe fn new(
         context: Context,
         physical: vk::PhysicalDevice,
@@ -375,8 +383,9 @@ impl Gpu {
         if host_import {
             let mut query =
                 vk::PhysicalDeviceProperties2::default().push_next(&mut host_properties);
-            // SAFETY: physical belongs to this live Vulkan 1.3 context, and the
-            // caller enables the extension whose property structure is chained.
+            // SAFETY: physical belongs to this live Vulkan 1.3 context, and
+            // supports the extension whose property structure is chained, by
+            // the precondition on `extensions`.
             unsafe {
                 context
                     .instance
@@ -563,23 +572,30 @@ impl Gpu {
         })
     }
 
-    /// Imports `len` bytes of host memory at `address` as a buffer bound at
-    /// offset 0 of its own allocation. Fails with `NoMemoryType` when the
-    /// driver reports no memory type for the address that the buffer can
-    /// use, and with `InvalidExternalHandle` (as a Vulkan result) when the
-    /// driver rejects the import.
+    /// Imports `len` bytes of host memory at `address` as a transfer-source
+    /// buffer bound at offset 0 of its own allocation.
+    ///
+    /// # Errors
+    ///
+    /// - `NoMemoryType`: the extension is not enabled; `address` or `len` is
+    ///   not a nonzero multiple of `minImportedHostPointerAlignment`; the
+    ///   buffer needs more than `len` bytes; or no memory type that the driver
+    ///   reports for the address is both allowed by the buffer and
+    ///   `HOST_VISIBLE | HOST_COHERENT`. Coherence is needed because the host
+    ///   writes through another mapping and never flushes this one.
+    /// - A Vulkan error when the driver rejects the import, for example
+    ///   `ERROR_OUT_OF_DEVICE_MEMORY` (measured for read-only pages) or
+    ///   `ERROR_INVALID_EXTERNAL_HANDLE`.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `VK_EXT_external_memory_host` is enabled
-    /// on this device, that `address` and `len` are nonzero
-    /// multiples of that alignment, and that `address` is a mapping of
-    /// ordinary host memory readable for `len` bytes. It must stay mapped, and
-    /// unwritten, until this buffer's memory is freed: when its batch is
-    /// retired after completion, or when `self` is destroyed. If completion is
-    /// unknown, `self` leaks the memory, so the mapping must be leaked too.
-    /// `usage` must be a non-empty combination of transfer-source, vertex,
-    /// index and storage-buffer flags; the device must never write the buffer.
+    /// The caller must ensure that host-allocation handles are importable for
+    /// a transfer-source buffer on this device, and that `address` is a
+    /// mapping of ordinary host memory readable for `len` bytes. It must stay
+    /// mapped, and unwritten, until this buffer's memory is freed: when its
+    /// batch is retired after completion, or when `self` is destroyed. If
+    /// completion is unknown, `self` leaks the memory, so the mapping must be
+    /// leaked too.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "only the #111 host-import measurement imports")
@@ -588,18 +604,24 @@ impl Gpu {
         &mut self,
         address: std::ptr::NonNull<u8>,
         len: usize,
-        usage: vk::BufferUsageFlags,
     ) -> Result<Buffer, Error> {
-        let (properties, _) = self.host.ok_or(Error::NoMemoryType)?;
+        let (properties, alignment) = self.host.ok_or(Error::NoMemoryType)?;
+        if len == 0
+            || !(address.as_ptr().addr() as u64).is_multiple_of(alignment)
+            || !(len as u64).is_multiple_of(alignment)
+        {
+            return Err(Error::NoMemoryType);
+        }
         if self.usage.allocations >= self.max_allocations {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
         let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let mut host = vk::MemoryHostPointerPropertiesEXT::default();
         // SAFETY: `vkGetMemoryHostPointerPropertiesEXT` needs a live device
-        // with the extension enabled, a host-allocation handle type and an
-        // aligned host pointer, which the preconditions give. `host` is a
-        // live, correctly typed output structure.
+        // with the extension enabled (`self.host` is set only then), a
+        // host-allocation handle type and a pointer aligned to
+        // `minImportedHostPointerAlignment`, checked above. `host` is a live,
+        // correctly typed output structure.
         unsafe {
             properties(
                 self.device.handle(),
@@ -612,11 +634,12 @@ impl Gpu {
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
         let info = vk::BufferCreateInfo::default()
             .size(len as u64)
-            .usage(usage)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut external);
         // SAFETY: as in `buffer`; the chained structure names the handle type
-        // its memory is imported with, as binding it requires.
+        // its memory is imported with, as binding it requires, and the
+        // precondition makes that type importable for this usage.
         let handle = unsafe { self.device.create_buffer(&info, None) }?;
         // SAFETY: `own` needs a new, unowned child, which `handle` is.
         unsafe { self.own(Object::Buffer(handle)) };
@@ -628,7 +651,7 @@ impl Gpu {
         let index = memory_type(
             &self.memory,
             needs.memory_type_bits & host.memory_type_bits,
-            vk::MemoryPropertyFlags::empty(),
+            IMPORT_MEMORY,
         )
         .ok_or(Error::NoMemoryType)?;
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
@@ -640,7 +663,7 @@ impl Gpu {
             .push_next(&mut import);
         injected(Call::Allocate)?;
         // SAFETY: `vkAllocateMemory` with an imported host pointer needs an
-        // aligned pointer and size (preconditions), a memory type the driver
+        // aligned pointer and size (checked above), a memory type the driver
         // reported for this pointer and the buffer allows (checked above),
         // and a pointer that stays valid for the memory's lifetime (the
         // caller's obligation).
@@ -671,6 +694,7 @@ impl Gpu {
 
     /// The property flags of the memory type an import at `address` would
     /// use, for reports. `None` without the extension or a usable type.
+    /// Unlike `import`, this ignores the buffer's own memory-type bits.
     ///
     /// # Safety
     ///
@@ -696,11 +720,7 @@ impl Gpu {
         }
         .result()
         .ok()?;
-        let index = memory_type(
-            &self.memory,
-            host.memory_type_bits,
-            vk::MemoryPropertyFlags::empty(),
-        )?;
+        let index = memory_type(&self.memory, host.memory_type_bits, IMPORT_MEMORY)?;
         Some(self.memory.memory_types[index as usize].property_flags)
     }
 

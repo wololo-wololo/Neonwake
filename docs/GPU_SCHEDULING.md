@@ -52,8 +52,9 @@ Guest queue/wait/cache decoding remains #19; replay rejects queues other than ze
 
 Read-only groups are always uploaded, never imported as host memory.
 [Host memory import](HOST_MEMORY_IMPORT.md) records the #111 measurements and
-that decision. `AllocationUsage::imported_bytes` counts imports, and a hardware
-test asserts that it stays zero.
+that decision. The import code is compiled only for that measurement, so the
+scheduler cannot import. `AllocationUsage::imported_bytes` counts imports, and
+a hardware test asserting that it stays zero is a tripwire for wiring one in.
 
 ## Completion, retirement and failure
 

@@ -334,10 +334,9 @@ impl HostWindow {
     /// `self` lives. On Windows it is a multiple of the 64 KiB allocation
     /// granularity plus the offset's remainder modulo it; on Linux, of the page.
     pub fn address(&self) -> NonNull<u8> {
-        // SAFETY: `add` needs an in-bounds offset that fits in `isize`. The view
-        // is live, so `base` starts a mapping of `window` bytes, and
-        // `bias < bias + len == window`, which `Backing::new` bounds by `isize::MAX`.
-        unsafe { self.0.base.add(self.0.bias) }
+        // SAFETY: `at` needs an offset of at most `len`, and 0 is. Its result
+        // points into the view's live mapping, which is never null.
+        unsafe { NonNull::new_unchecked(self.0.at(0)) }
     }
     pub fn len(&self) -> usize {
         self.0.len

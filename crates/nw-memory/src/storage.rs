@@ -54,7 +54,8 @@ impl Storage {
             }
         }
     }
-    /// A read-only OS window for a device import. Model storage has none.
+    /// A read-write OS window for a device import, never written through.
+    /// Model storage has none.
     /// `offset + len` must be within the backing.
     pub fn host_window(&self, offset: usize, len: usize) -> Result<nw_host::HostWindow, Error> {
         failure("host_window")?;

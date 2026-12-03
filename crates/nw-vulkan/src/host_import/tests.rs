@@ -64,7 +64,27 @@ impl std::fmt::Display for Skip {
     }
 }
 
-fn open(validate: bool, index: usize) -> Result<(Gpu, u64, f64), Skip> {
+/// Keeps an import window alive and leaks it unless it is released, for
+/// example when the thread panics: `gpu` may still own device memory imported
+/// from it, which `Gpu::drop` frees later, and the window must outlive that.
+struct Retained<T>(Option<T>);
+impl<T> Retained<T> {
+    /// Drops the value once its device memory has been freed.
+    fn release(mut self) {
+        drop(self.0.take());
+    }
+}
+impl<T> Drop for Retained<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            std::mem::forget(value);
+        }
+    }
+}
+
+/// The device, its import alignment, the timestamp period in nanoseconds,
+/// and the mask of valid timestamp bits.
+fn open(validate: bool, index: usize) -> Result<(Gpu, u64, f64, u64), Skip> {
     let context = Context::new(validate, false).map_err(Skip::NoDevice)?;
     let devices = context.devices().map_err(Skip::NoDevice)?;
     let &physical = devices
@@ -84,6 +104,17 @@ fn open(validate: bool, index: usize) -> Result<(Gpu, u64, f64), Skip> {
     let period = unsafe { context.instance.get_physical_device_properties(physical) }
         .limits
         .timestamp_period as f64;
+    // SAFETY: as above.
+    let bits = unsafe {
+        context
+            .instance
+            .get_physical_device_queue_family_properties(physical)
+    }[family as usize]
+        .timestamp_valid_bits;
+    if bits == 0 {
+        return Err(Skip::NoDevice(crate::Error::UnsupportedDevice));
+    }
+    let mask = u64::MAX >> (64 - bits);
     println!(
         "validation={validate} vendor={:#x} device={:#x} driver={:#x} api={:?}",
         profile.vendor, profile.device, profile.driver, profile.api
@@ -100,7 +131,7 @@ fn open(validate: bool, index: usize) -> Result<(Gpu, u64, f64), Skip> {
         )
     }
     .map_err(Skip::NoDevice)?;
-    Ok((gpu, alignment, period))
+    Ok((gpu, alignment, period, mask))
 }
 
 /// The authored pattern at backing offset `i`.
@@ -110,7 +141,7 @@ fn pattern(i: usize) -> u8 {
 
 /// One iteration: make `len` bytes at `address` resident by `path`, read them
 /// `READS` times into a scratch buffer, and check the last copy.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one harness iteration's inputs")]
 fn iteration(
     gpu: &mut Gpu,
     memory: &Memory,
@@ -118,7 +149,7 @@ fn iteration(
     range: ByteRange,
     path: Path,
     alignment: usize,
-    queries: vk::QueryPool,
+    (queries, mask): (vk::QueryPool, u64),
     id: u64,
     cached: Option<(crate::gpu::Buffer, usize)>,
     persistent: crate::gpu::Buffer,
@@ -128,7 +159,7 @@ fn iteration(
     let started = Instant::now();
     let lease = memory.try_lease_read(mapping).unwrap();
     let (_, version) = lease.backing_version().unwrap();
-    let mut import = None;
+    let mut import = Retained(None);
     // The buffer reads come from, the offset in it, and how it gets there.
     let (source, offset, staging) = match path {
         Path::Upload => {
@@ -184,15 +215,14 @@ fn iteration(
         }
         Path::ImportCopy | Path::ImportDirect => {
             let window = lease.host_import(range, alignment, version).unwrap();
-            // SAFETY: the extension is enabled; the window's address and
-            // length are multiples of the device's alignment, and it is a
-            // read-only mapping of canonical storage that stays mapped and
-            // unwritten (its own read reservation) until it is dropped below,
-            // after this batch has completed and been retired.
-            let imported =
-                unsafe { gpu.import(window.address(), window.len(), IMPORT_USAGE) }.unwrap();
+            // SAFETY: `support` found host allocations importable for a
+            // transfer-source buffer. The window maps canonical storage,
+            // stays mapped and unwritten (its own read reservation) until it
+            // is released below, after this batch has completed and been
+            // retired, and is leaked instead if anything panics first.
+            let imported = unsafe { gpu.import(window.address(), window.len()) }.unwrap();
             let offset = window.offset();
-            import = Some(window);
+            import = Retained(Some(window));
             if path == Path::ImportDirect {
                 (imported, offset, None)
             } else {
@@ -307,10 +337,10 @@ fn iteration(
     // SAFETY: the submission above completed and nothing else uses the batch.
     unsafe { gpu.retire(id) };
     // The import's window outlives its device memory, freed just above.
-    drop(import);
+    import.release();
     drop(lease);
     let teardown = finished.elapsed();
-    let ns = |a: usize, b: usize| (stamps[b] - stamps[a]) as f64;
+    let ns = |a: usize, b: usize| (stamps[b].wrapping_sub(stamps[a]) & mask) as f64;
     let mut reads = [0.0; READS];
     for (i, r) in reads.iter_mut().enumerate() {
         *r = ns(i + 1, i + 2);
@@ -353,17 +383,23 @@ fn measure_upload_against_host_import() {
         );
     }
     for index in 0..count {
-        measure(true, index);
-        measure(false, index);
+        let validated = measure(true, index);
+        let unvalidated = measure(false, index);
+        // A device measured without validation must also be checked with it.
+        assert!(
+            validated || !unvalidated,
+            "device {index}: validation unavailable"
+        );
     }
 }
 
-fn measure(validate: bool, index: usize) {
-    let (mut gpu, alignment, period) = match open(validate, index) {
+/// Whether the device was measured; a skip prints its reason.
+fn measure(validate: bool, index: usize) -> bool {
+    let (mut gpu, alignment, period, mask) = match open(validate, index) {
         Ok(opened) => opened,
         Err(skip) => {
             println!("skipped: {skip}");
-            return;
+            return false;
         }
     };
     let messages = gpu.context().messages();
@@ -399,7 +435,6 @@ fn measure(validate: bool, index: usize) {
         let bytes: Vec<u8> = (0..size).map(pattern).collect();
         memory.write_exact(GuestVa(base), &bytes).unwrap();
         let range = ByteRange::new(GuestVa(base + 256), len as u64).unwrap();
-        // SAFETY: as in `iteration`, for a window that lives across the query.
         let window = memory.try_lease_read(mapping).unwrap();
         let (_, version) = window.backing_version().unwrap();
         let window = window
@@ -414,17 +449,21 @@ fn measure(validate: bool, index: usize) {
         let checkpoint = gpu.checkpoint();
         let lease = memory.try_lease_read(mapping).unwrap();
         let (_, version) = lease.backing_version().unwrap();
-        let window = lease
-            .host_import(range, alignment as usize, version)
-            .unwrap();
+        let window = Retained(Some(
+            lease
+                .host_import(range, alignment as usize, version)
+                .unwrap(),
+        ));
         drop(lease);
-        // SAFETY: as in `iteration`; the window outlives the retirement below.
-        let imported = unsafe { gpu.import(window.address(), window.len(), IMPORT_USAGE) }.unwrap();
+        let live = window.0.as_ref().unwrap();
+        // SAFETY: as in `iteration`; the window outlives the retirement below,
+        // and is leaked if anything panics first.
+        let imported = unsafe { gpu.import(live.address(), live.len()) }.unwrap();
         // SAFETY: nonzero size, mandatory usage.
         let persistent =
             unsafe { gpu.buffer(len, Usage::TRANSFER_SRC, Properties::HOST_VISIBLE) }.unwrap();
         gpu.seal(checkpoint, cache_id).unwrap();
-        let cached = Some((imported, window.offset()));
+        let cached = Some((imported, live.offset()));
         for path in [
             Path::CachedImportCopy,
             Path::Upload,
@@ -442,7 +481,7 @@ fn measure(validate: bool, index: usize) {
                         range,
                         path,
                         alignment as usize,
-                        queries,
+                        (queries, mask),
                         id,
                         cached,
                         persistent,
@@ -464,8 +503,9 @@ fn measure(validate: bool, index: usize) {
         }
         // SAFETY: every submission using the cached import has completed.
         unsafe { gpu.retire(cache_id) };
-        drop(window);
+        window.release();
         println!("memory_type_flags={:#x}", flags.map_or(0, |f| f.as_raw()));
     }
     assert_eq!(messages.take(), Vec::<String>::new());
+    true
 }

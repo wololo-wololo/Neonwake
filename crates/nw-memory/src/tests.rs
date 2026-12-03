@@ -1071,6 +1071,9 @@ fn a_host_import_excludes_every_change_until_it_drops() {
     m.shutdown().unwrap();
 }
 
+/// Failures before the OS mapping. The one after it, an address that is not a
+/// multiple of the alignment, can't be caused deterministically: OS windows are
+/// aligned to the allocation granularity plus the offset's remainder.
 #[test]
 fn failed_host_imports_release_their_reservation() {
     let model = Memory::with_backend(PAGE as usize, Backend::Model);

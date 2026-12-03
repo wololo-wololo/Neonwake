@@ -8,10 +8,10 @@ patterns only; no console data, title code or capture was used.
 **Decision: guest buffers are not imported, for any buffer class (constants,
 index or vertex data); every read-only group keeps the existing upload path —
 because per-batch imports, the only form that keeps the lease and retirement
-rules below, cost as much CPU time as uploading up to 64 KiB and more at
-8 MiB (the driver pins every page). Reading imported memory directly sends
-every GPU read across the bus: 11x slower at 1 MiB and 18x at 8 MiB on the
-measured discrete GPU.** The measurement harness and the lifetime-checked
+rules below, cost no less CPU time than uploading up to 64 KiB and more at
+8 MiB (each import maps a fresh window and the driver pins it). Reading
+imported memory directly sends every GPU read across the bus: 12x slower at
+1 MiB and 18x at 8 MiB on the measured discrete GPU.** The measurement harness and the lifetime-checked
 import primitive stay, so the decision can be measured again. The trigger is
 after #13 adds a persistent staging ring and #111's counters show that upload
 CPU time matters in real frames.
@@ -33,9 +33,12 @@ and [external memory handle types](https://docs.vulkan.org/refpages/latest/refpa
   aligned backing offset therefore gives a 4 KiB aligned address.
 - **Handle types.** Only `HOST_ALLOCATION_BIT_EXT` (ordinary host memory) and
   `HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT` (host mappings of foreign device memory)
-  are allowed (‑handleType-01748), and the type must be importable
-  (‑handleType-01747). Guest backings are page-file sections and memfds, which
-  are ordinary host memory, so the harness uses `HOST_ALLOCATION_BIT_EXT`. It
+  are allowed (VUID-VkImportMemoryHostPointerInfoEXT-handleType-01748), and the
+  type must be importable (VUID-VkImportMemoryHostPointerInfoEXT-handleType-01747).
+  Guest backings are views of page-file sections and memfds. The specification
+  does not promise that file-mapping views count as host allocations, but both
+  measured drivers accept them as such, so the harness uses
+  `HOST_ALLOCATION_BIT_EXT`. It
   checks `IMPORTABLE` with `vkGetPhysicalDeviceExternalBufferProperties` for a
   transfer-source buffer. A buffer bound to imported memory must name the handle
   type in `VkExternalMemoryBufferCreateInfo`.
@@ -46,7 +49,7 @@ and [external memory handle types](https://docs.vulkan.org/refpages/latest/refpa
   is `HOST_VISIBLE | HOST_COHERENT` (0x6): not cached, not device-local. The
   device reads it over the bus.
 - **Lifetime.** "Whether device memory objects imported from a host pointer hold
-  a reference to their payload is undefined", so "the application must ensure
+  a reference to their payload memory is undefined", so "the application must ensure
   that the imported memory range remains valid and accessible for the lifetime of
   the imported memory object". The host mapping must therefore outlive
   `vkFreeMemory`, not just the last submission.
@@ -69,7 +72,7 @@ The rules below enforce the contract.
 | --- | --- | --- |
 | Never let the device read unpublished bytes | Takes its own read reservation on the backing. A pending publication makes the backing busy, so no import starts while one exists, and none can begin while the import lives | `a_host_import_excludes_every_change_until_it_drops` |
 | Versions | Fails with `Conflict` unless the backing's version is the one admission validated. The reservation keeps that version fixed until the import drops | `host_imports_cover_only_aligned_windows_inside_the_leased_mapping` |
-| Leases | Only a read lease can import. The import keeps excluding writers after its lease drops, so it can outlive the batch's lease | both of the above |
+| Leases | Only a read lease can import. The import keeps excluding writers after its lease drops, so it can outlive the batch's lease | `a_host_import_excludes_every_change_until_it_drops`, `host_imports_cover_only_aligned_windows_inside_the_leased_mapping` |
 | Aliases | The window is the range widened to the alignment, and must lie inside the leased mapping's part of the backing. Otherwise the result is `OutOfBounds`, and the caller uses the upload path. The device is never given bytes outside the leased mapping | `…inside_the_leased_mapping` |
 | Unmap, protect, free, shutdown | All return Busy (free returns `BackingInUse`) while the import lives, so an import never outlives an unmap or a protection change | `a_host_import_excludes_every_change_until_it_drops` |
 | Protection `None` | Rejected with `Permission` | `…inside_the_leased_mapping` |
@@ -91,8 +94,10 @@ cargo test -p nw-vulkan --release --locked host_import -- --include-ignored --no
 ```
 
 The harness runs on every device. A device without the extension or a usable
-profile is skipped with a typed reason (`Skip::NoDevice`, `Skip::Unsupported`),
-never passed. Each device runs twice. The first pass is under core and
+profile is skipped with a typed reason (`Skip::NoDevice`, `Skip::Unsupported`).
+A skip prints that reason and is not evidence; a run where every device is
+skipped still reports ok, so read the printed lines. A device measured without
+validation but not with it fails the test. Each device runs twice. The first pass is under core and
 synchronization validation and asserts identical bytes on every path and zero
 messages. The second pass runs without the layer, which inflates CPU times. Each
 row is the median of 20 iterations, after 4 warm-up iterations. Every iteration
@@ -164,7 +169,7 @@ slowdown went away, so it was an effect of Windows residency, not of the path.
 
 ### AMD Radeon integrated GPU (1002:164e), driver 2.0.353, Vulkan 1.4.315, no validation
 
-| Class | Bytes | Upload prepare µs | ImportCopy | ImportDirect | CachedImportCopy | PersistentStaging | Later read, VRAM / direct µs |
+| Class | Bytes | Upload prepare µs | ImportCopy prepare µs | ImportDirect prepare µs | CachedImportCopy prepare µs | PersistentStaging prepare µs | Later read, VRAM / direct µs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | constant | 256 | 365.1 | 383.8 | 148.0 | 174.3 | 194.7 | 0.5 / 0.5 |
 | index | 65,536 | 361.5 | 352.7 | 185.9 | 199.5 | 192.4 | 2.6 / 2.7 |
@@ -177,15 +182,17 @@ authored bytes.
 ## Reading the numbers
 
 - Per-batch CPU cost is mostly fixed allocation overhead, about 130 µs on
-  NVIDIA, and not copying. Up to 64 KiB, the import's prepare time is within
-  noise of Upload's. ImportDirect looks cheaper only because it makes one
+  NVIDIA, and not copying. Up to 64 KiB, the import's prepare time is no better
+  than Upload's (128–166 µs against 128–130 µs, leaving out the 4 KiB
+  outlier). ImportDirect looks cheaper only because it makes one
   allocation instead of two. Reading a host-visible staging buffer directly
   would save the same allocation without an import, and needs no alignment or
   pinning.
 - At 8 MiB, a per-batch import is slower than uploading on both devices: 2.2 ms
   against 1.9 ms on NVIDIA, and 4.6 ms against 2.9 ms on the integrated GPU.
-  Freeing it costs more as well. Pinning 2,048 pages costs more than two 8 MiB
-  copies.
+  On NVIDIA, freeing it costs more as well (1.4 ms against 1.1 ms). Mapping a
+  fresh 8 MiB window and pinning its 2,048 pages costs more than two 8 MiB
+  copies. The harness does not time those two steps separately.
 - Direct reads cross the bus on every read. On NVIDIA they cost 315 µs against
   17.5 µs per 8 MiB read, 41 µs against 3.4 µs at 1 MiB, and 1.2–1.3 µs against
   0.8–0.9 µs for constants. Bus bytes grow with the number of reads, and a busy
@@ -212,5 +219,6 @@ authored bytes.
 - The upload path's cost here is a per-batch property of the current scheduler,
   not a budget. Allocation reuse is #13's work.
 - The Vulkan import code (`Gpu::import`) is compiled only for the harness. The
-  scheduler never enables the extension, and a hardware test asserts that
-  `AllocationUsage::imported_bytes` stays zero.
+  scheduler never enables the extension and cannot call it. A hardware test
+  asserts that `AllocationUsage::imported_bytes` stays zero; that is a tripwire
+  for anyone who wires an import in, not separate evidence.
