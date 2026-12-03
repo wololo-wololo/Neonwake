@@ -730,3 +730,13 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
         }
     }
 }
+
+#[test]
+fn mesh_user_data_index_cannot_wrap_the_register_bound() {
+    let mut request = geometry(64);
+    request.sgprs = vec![(8, InputValue::UserData(u32::MAX))];
+    assert!(matches!(
+        nw_shader::module_cache::check_mesh(&request, &ngg().module),
+        Err(Error::NggUserData { .. })
+    ));
+}
