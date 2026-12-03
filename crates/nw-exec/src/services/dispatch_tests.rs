@@ -383,8 +383,9 @@ impl Driver {
     ) -> T {
         let guest = self.guests(1).pop().unwrap();
         let id = guest.participant.id();
-        let worker = self.spawn(guest, body);
+        // Counted before the spawn: a body that ends at once is still seen.
         let done = self.finished.load(Ordering::SeqCst) + 1;
+        let worker = self.spawn(guest, body);
         self.run(done).unwrap();
         let result = worker.join().unwrap();
         self.dispatcher.detach(id, 0).unwrap();
@@ -1462,6 +1463,42 @@ fn landed_slices_wake_the_driver_instead_of_a_timer() {
     assert_eq!(d.timer_waits, 0);
     // Generous for debug builds; a timer per slice alone is 17 x 50 ms.
     assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+#[test]
+fn participant_calls_wake_the_driver_while_a_read_is_held() {
+    const CALLS: usize = 40;
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut d, b"/app/sub/big.bin");
+    let [reader, caller]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
+    let step = Arc::new(AtomicUsize::new(0));
+    let c_step = step.clone();
+    // No slice is copied while held: only the watch can wake the driver.
+    d.dispatcher.hold_reads(true);
+    let read = d.spawn(reader, move |g| {
+        g.call(Service::FileRead, &[fd, BUF, BUF_LEN as u64])
+    });
+    let calls = d.spawn(caller, move |g| {
+        await_step(g, &c_step, 1)?;
+        for _ in 0..CALLS {
+            assert_eq!(g.call(Service::FileClose, &[99])?, err(Errno::EBADF));
+        }
+        c_step.store(2, Ordering::SeqCst);
+        Ok::<_, Error>(())
+    });
+    d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
+        .unwrap();
+    let started = Instant::now();
+    step.store(1, Ordering::SeqCst);
+    d.run_while(|_| step.load(Ordering::SeqCst) < 2).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(calls.join().unwrap(), Ok(()));
+    // A timer per call alone would be 40 x 50 ms.
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    d.dispatcher.hold_reads(false);
+    let done = d.finished.load(Ordering::SeqCst);
+    d.run(done + 1).unwrap();
+    assert_eq!(read.join().unwrap(), Ok(BIG_LEN as i64));
 }
 
 /// A sparse file above 64 MiB with an 8-byte marker every MiB, mounted as
