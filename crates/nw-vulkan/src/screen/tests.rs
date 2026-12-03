@@ -353,6 +353,47 @@ fn resizing_with_a_presentation_pending_keeps_the_old_swapchain() {
     rig.finish();
 }
 
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn replacing_the_swapchain_waits_for_busy_slots() {
+    // Drives the screen directly, so the first slot is certainly still busy
+    // when the resize replaces the swapchain.
+    let mut screen = WindowScreen::new(0, SIZE, true).unwrap();
+    let (width, height) = screen.surface_extent().unwrap();
+    let attributes = Attributes {
+        format: PixelFormat::Bgra8Srgb,
+        tiling: Tiling::Linear,
+        width,
+        height,
+        pitch: width,
+    };
+    let frame = |value: u32| crate::display::Frame {
+        attributes: Some(attributes),
+        pixels: value.to_le_bytes().repeat((width * height) as usize),
+        version: None,
+    };
+    let first = crate::display::FlipId(1);
+    assert_eq!(screen.show(first, &frame(color(1))), Ok(Shown::Presented));
+    screen.resize_window((480, 300)).unwrap();
+    let second = crate::display::FlipId(2);
+    assert_eq!(screen.show(second, &frame(color(2))), Ok(Shown::Presented));
+    assert_eq!(screen.stats().recreated, 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        screen.retire(&mut done).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(done, [first, second]);
+    let captures = screen.take_captures();
+    let want = pixel(color(2), PixelFormat::Bgra8Srgb, captures[1].format);
+    let (w, h) = captures[1].extent;
+    assert_eq!(at(&captures[1], w / 2, h / 2), want);
+    screen.finish().unwrap();
+    assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+}
+
 /// Bytes of the pixel at `(x, y)` of a capture.
 fn at(capture: &Capture, x: u32, y: u32) -> [u8; 4] {
     let offset = ((y * capture.extent.0 + x) * 4) as usize;
