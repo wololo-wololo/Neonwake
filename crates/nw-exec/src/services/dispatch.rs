@@ -291,9 +291,6 @@ pub(super) fn catalog_handlers(
     registry: &Registry,
     catalog: &[(ProviderKey<'static>, Service)],
 ) -> Result<Box<[Option<Service>]>, DispatchError> {
-    if catalog.len() > super::MAX_PROVIDERS {
-        return Err(DispatchError::Limits);
-    }
     let mut handlers = table(registry.len(), None)?;
     for (i, &(key, service)) in catalog.iter().enumerate() {
         let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
