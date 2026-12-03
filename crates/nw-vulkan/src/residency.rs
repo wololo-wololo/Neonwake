@@ -7,6 +7,10 @@ use nw_memory::{ByteRange, GuestVa, MappingInfo, MappingSnapshot, Memory, Protec
 /// Vulkan allocations owned by this scheduler, including requirements padding.
 /// Resident bytes are unavailable through the portable Vulkan API; never infer
 /// them from allocation sizes. Uploads include tables and source staging.
+/// Imported bytes count host windows imported with `VK_EXT_external_memory_host`,
+/// cumulatively like `uploaded_bytes`; while live they are also in
+/// `allocated_bytes`. Only the #111 measurement imports, so the scheduler's
+/// count is a tripwire that stays zero until an import path is wired in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocationUsage {
     pub allocated_bytes: u64,
@@ -14,6 +18,7 @@ pub struct AllocationUsage {
     pub allocations: u32,
     pub peak_allocated_bytes: u64,
     pub uploaded_bytes: u64,
+    pub imported_bytes: u64,
     pub resident_bytes: Option<u64>,
 }
 

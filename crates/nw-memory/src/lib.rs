@@ -1128,6 +1128,109 @@ impl CpuLease {
     pub fn backing_offset(&self) -> usize {
         self.entry.offset
     }
+    /// Maps `range` of this read lease's mapping for a device to import by
+    /// address. The window is `range` widened to multiples of `alignment` in
+    /// the backing, and must lie inside this mapping's part of it, so a device
+    /// is never given bytes outside the leased mapping.
+    ///
+    /// The import holds its own read reservation, so while it lives no CPU
+    /// writer, publication, protection change, unmap or free can touch the
+    /// backing, whatever happens to this lease. Drop it only after the device
+    /// has finished every use of its address.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidOperation`: a write lease, an `alignment` that is not a power
+    ///   of two, a Model backend (no OS storage), or an OS address that is not
+    ///   a multiple of `alignment`.
+    /// - `OutOfBounds`: `range` or its aligned window leaves this mapping.
+    /// - `Permission`: the mapping allows no access.
+    /// - `Conflict`: the backing's version is not `expected_version`.
+    ///
+    /// O(1) and no allocation, plus one OS mapping. Takes only this backing's
+    /// access lock, never the address-space lock.
+    pub fn host_import(
+        &self,
+        range: ByteRange,
+        alignment: usize,
+        expected_version: u64,
+    ) -> Result<HostImport, Error> {
+        if !self.read_only || !alignment.is_power_of_two() {
+            return Err(Error::InvalidOperation);
+        }
+        let offset = self.resolve(range.start(), range.len() as usize, false)?;
+        let mapping = self.entry.mapping.range;
+        let start = self.entry.offset + offset;
+        let end = start + range.len() as usize;
+        let first = start & !(alignment - 1);
+        let window_end = end
+            .checked_next_multiple_of(alignment)
+            .ok_or(Error::Overflow)?;
+        if first < self.entry.offset || window_end > self.entry.offset + mapping.len() as usize {
+            return Err(Error::OutOfBounds);
+        }
+        let pin = {
+            let mut a = lock(&self.entry.backing.access)?;
+            if a.version != expected_version {
+                return Err(Error::Conflict);
+            }
+            // This lease's own reservation keeps writers, publications and
+            // edits out, so another reader can always join.
+            a.readers += 1;
+            CpuLease {
+                entry: self.entry.clone(),
+                read_only: true,
+            }
+        };
+        let window = self
+            .entry
+            .backing
+            .storage
+            .host_window(first, window_end - first)?;
+        if !window.address().as_ptr().addr().is_multiple_of(alignment) {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(HostImport {
+            window,
+            offset: start - first,
+            version: expected_version,
+            _pin: pin,
+        })
+    }
+}
+
+/// An OS window of a canonical backing for a device to import by address,
+/// from [`CpuLease::host_import`]. Safe code can't write through it. Fields
+/// drop in order: the window is unmapped before its read reservation ends.
+pub struct HostImport {
+    window: nw_host::HostWindow,
+    offset: usize,
+    version: u64,
+    _pin: CpuLease,
+}
+impl HostImport {
+    /// The window's first byte, a multiple of the requested alignment. Valid
+    /// for reads of [`Self::len`] bytes, unchanging, while `self` lives. This
+    /// crate never dereferences it.
+    pub fn address(&self) -> std::ptr::NonNull<u8> {
+        self.window.address()
+    }
+    /// Window bytes, a multiple of the requested alignment.
+    pub fn len(&self) -> usize {
+        self.window.len()
+    }
+    /// Never true: windows are not empty.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    /// Where the imported range starts in the window.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+    /// The backing's content version, fixed while this lives.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
 }
 impl Drop for CpuLease {
     fn drop(&mut self) {

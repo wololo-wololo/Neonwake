@@ -54,6 +54,16 @@ impl Storage {
             }
         }
     }
+    /// A read-write OS window for a device import, never written through.
+    /// Model storage has none.
+    /// `offset + len` must be within the backing.
+    pub fn host_window(&self, offset: usize, len: usize) -> Result<nw_host::HostWindow, Error> {
+        failure("host_window")?;
+        match self {
+            Self::Host(b) => b.host_window(offset, len).map_err(host),
+            Self::Model(_) => Err(Error::InvalidOperation),
+        }
+    }
     /// `offset + len` must be within the backing.
     pub fn view(&self, offset: usize, len: usize, p: Protection) -> Result<View, Error> {
         failure("map")?;

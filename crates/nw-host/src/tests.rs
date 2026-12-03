@@ -85,6 +85,34 @@ fn views_map_only_their_aligned_window() {
 }
 
 #[test]
+fn host_windows_alias_the_backing_and_outlive_other_views() {
+    let step = platform::granularity();
+    let b = Backing::new(step * 2).unwrap();
+    let view = b.view(0, step * 2, Protection::ReadWrite).unwrap();
+    view.write(step - 2, &[7, 8, 9, 10]).unwrap();
+    // A window that starts mid-granule keeps the offset's remainder.
+    let window = b.host_window(step - 4096, 8192).unwrap();
+    assert_eq!(window.len(), 8192);
+    assert_eq!(window.address().as_ptr().addr() % step, step - 4096);
+    view.close().unwrap();
+    let mut bytes = [0; 4];
+    // SAFETY: the window is live, and these four bytes, 4094 bytes in, lie
+    // inside its 8192. Nothing else accesses the backing now.
+    unsafe {
+        std::ptr::copy_nonoverlapping(window.address().as_ptr().add(4094), bytes.as_mut_ptr(), 4)
+    };
+    assert_eq!(bytes, [7, 8, 9, 10]);
+    assert_eq!(LIVE.get().1, 1, "the window is its own mapping");
+    window.close().unwrap();
+    assert!(b.host_window(step, step + 1).is_err(), "past the backing");
+    FAIL.set("host_window");
+    assert!(b.host_window(0, 1).is_err());
+    FAIL.set("");
+    b.close().unwrap();
+    assert_eq!(LIVE.get(), (0, 0));
+}
+
+#[test]
 fn unaligned_windows_alias_the_same_bytes() {
     let step = platform::granularity();
     let b = Backing::new(step * 3).unwrap();

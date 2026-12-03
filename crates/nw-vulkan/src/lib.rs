@@ -6,6 +6,7 @@ pub mod binding;
 mod check;
 mod gpu;
 pub mod guest;
+mod host_import;
 pub mod mesh;
 mod messages;
 pub mod pipeline_cache;

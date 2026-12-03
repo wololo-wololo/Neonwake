@@ -733,7 +733,7 @@ fn scope(access: Access) -> (Stage, Flags) {
 ///
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
 /// is recording outside rendering, with no active query.
-unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
+pub(crate) unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
     // SAFETY: `vkEndCommandBuffer` needs a command buffer in the recording state,
     // outside rendering and queries, and exclusive access to its pool. The
     // preconditions give the first two, and `&mut Gpu` the last, as `begin`
@@ -756,7 +756,7 @@ unsafe fn end(gpu: &mut Gpu, commands: vk::CommandBuffer) -> Result<(), Error> {
 /// - earlier commands that access these ranges are synchronized with transfer
 ///   reads of the source and transfer writes of the target, unless the
 ///   commands are never submitted.
-unsafe fn copy(
+pub(crate) unsafe fn copy(
     gpu: &mut Gpu,
     cmd: vk::CommandBuffer,
     source: Buffer,
