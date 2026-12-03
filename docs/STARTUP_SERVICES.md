@@ -8,7 +8,8 @@ first concrete providers (read-only files and events/mutexes behind an import
 dispatcher, `nw_exec::services::Dispatcher`). The first two are non-executing.
 Marshalling, waits and providers run over the execution coordinator's
 interface without changing it, and are proved on the model port only. None of
-them binds a relocation or closes #67 or #16.
+them binds a relocation or closes #67 or #16. A benchmark suite measures
+all of them (see Startup service benchmarks).
 
 ## Provider registry
 
@@ -168,7 +169,7 @@ bits and sets RDX to zero. `Void` returns zero.
 
 | Operation | Cost | Cap, checked first |
 | --- | --- | --- |
-| `Registry::new` | O(P log P) key comparisons of names up to 255 bytes, O(P) memory, two fallible allocations | P <= 4,096. Names are 1 to 255 bytes. Signatures are checked in O(A), A <= 16. |
+| `Registry::new` | O(P log P) key comparisons of names up to 255 bytes, O(P) memory, two fallible allocations; the sort is in place | P <= 4,096. Names are 1 to 255 bytes. Signatures are checked in O(A), A <= 16. |
 | Provider lookup | O(log P) key comparisons: two range searches and one version search | none |
 | `preflight` | O(I log P) for I report symbols, O(I) output memory with fallible growth | I <= 262,144, the #62 default symbol cap |
 | NID check | O(1), 11 bytes | none |
@@ -181,7 +182,8 @@ bits and sets RDX to zero. `Void` returns zero.
 The import cap is compared with the report's exact symbol count before any
 classification. These timings are from two runs of a throwaway, uncommitted
 release-build harness on one development machine, where every import binds.
-They are not a benchmark:
+They are not a benchmark, and the committed suite (see Startup service
+benchmarks) supersedes them:
 
 | Providers | Imports | Registry build (noise) | Preflight | Per import |
 | --- | --- | --- | --- | --- |
@@ -192,10 +194,17 @@ They are not a benchmark:
 The registry build column is dominated by fixed overhead and timer noise. It is
 not even monotonic between the two smaller sizes, so read it only as "well under
 a millisecond". Per-import preflight time grows with log P and cache size, not
-linearly with P.
+linearly with P. The suite's registry builds take 5.4-8.6 us, 52 us and
+0.55-0.59 ms at P = 64, 512 and 4,096 (still under a millisecond), with
+different synthetic keys, so the columns are not comparable.
 
 Marshalling memory per call is one staging buffer of at most 64 KiB, reserved
-once with a fallible allocation, plus fixed arrays of 16 entries. String
+once with a fallible allocation, plus fixed arrays of 16 entries. Every
+checked copy (an input, a string chunk, the stack slots) also makes five
+heap allocations inside `nw_memory::Memory`'s copy path on the model port
+today. PR #79 is expected to make copies within one mapping
+allocation-free. Checks alone (outputs, `Buffer`s) make none (measured in
+Startup service benchmarks). String
 copies were counted on the model port, with a 4 KiB maximum. These are
 counts, not timings:
 
@@ -232,7 +241,9 @@ overflow and never saturates, and an infinite guest timeout must reach the
 kernel wait as `None`. `wall_deadline(wall_ns)` converts an absolute wall time
 to a monotonic deadline once. Before a wall origin is set it is `NotStarted`,
 never an implied zero offset. A wall time that has already passed becomes the
-current instant. Readings take `&self`. Only the bootstrap mutates the start
+current instant. `rdtscp()` returns the `Tsc` reading and `TSC_AUX` (0) for a
+translated `RDTSCP`; a translated `RDPID` returns the same `TSC_AUX`. Readings
+take `&self`. Only the bootstrap mutates the start
 mark and the wall offset. All clock operations are O(1).
 
 ## Two-phase waits
@@ -530,8 +541,8 @@ registry keeps their imports `Unsupported`.
   are unsupported.
 - No remaining-time write-back. A service that needs it adds the deadline
   to `Completion` with its first user.
-- Benchmarks (trap path versus direct bridge at 1/8/64 waiters) are a later
-  slice.
+- Wait benchmarks at 1/8/64 waiters are in Startup service benchmarks. A
+  direct bridge does not exist yet, so only the trap path is measured.
 
 ## Providers
 
@@ -646,7 +657,7 @@ fabricated offset is not.
   `O_CREAT | O_EXCL` is EEXIST, `O_DIRECTORY` is ENOTDIR, write access or
   `O_TRUNC` is EROFS, and `O_EXEC` is EACCES (mode 0444 has no execute
   bit). Every other defined flag is accepted with no effect: `O_NONBLOCK`,
-  `O_APPEND`, `O_SHLOCK`, `O_EXLOCK`, `O_ASYNC`, `O_FSYNC`/`O_SYNC`,
+  `O_APPEND`, `O_ASYNC`, `O_FSYNC`/`O_SYNC`,
   `O_NOFOLLOW`, `O_NOCTTY`, `O_DIRECT`, `O_TTY_INIT`, `O_CLOEXEC`,
   `O_RESOLVE_BENEATH`, `O_DSYNC`, `O_EMPTY_PATH` and `O_CLOFORK`. A refused
   open closes its kernel handle.
@@ -723,7 +734,11 @@ phase, not the read: guests run between slices.
 
 Measured on the development machine (release, Windows, model port, a warm
 file; `measure_read_stall_and_small_read_latency`, `#[ignore]`; six runs
-each before the notify hook, three after):
+each before the notify hook, three after). The per-call and total columns
+time the whole guest body from the driver: thread start, open and the
+driver's idle wait after the guest exits (up to its 2 ms cap, about 10 us
+per call over 200 calls) are included. Steady-state per-call costs, timed
+by the guest, are in Startup service benchmarks:
 
 | 64 MiB read | Longest sealed phase | Total |
 | --- | --- | --- |
@@ -832,7 +847,7 @@ after each one:
   - an abandoned mutex is reported as acquired
 - Open flags and paths:
   - undefined open bits accepted
-  - no-op `O_EXLOCK` rejected
+  - historical no-op `O_EXLOCK` mutation (superseded by explicit unsupported-lock rejection)
   - `O_EXEC` with an access mode accepted
   - `O_PATH` keeps the access mode
   - `O_EXEC` opens a 0444 file
@@ -927,15 +942,13 @@ would give the same register value today.
   ask for objects this provider cannot make (a path-only descriptor,
   verified execution, a named attribute directory) and are EOPNOTSUPP.
   `O_EXEC` is EACCES on a 0444 file, as `vn_open`'s `VEXEC` access check.
-- **Decision: `O_SHLOCK` and `O_EXLOCK` are accepted as no-ops** — because
-  one process holds every descriptor of a read-only mount: no other
-  process can write or lock the file, so the advisory `flock` the flags
-  request would always be granted at once and can never be observed. The same
-  holds for `O_SYNC`/`O_DSYNC`/`O_DIRECT` (no writes), `O_NOFOLLOW` (no
-  links in the manifest), `O_NOCTTY`/`O_TTY_INIT` (no terminals),
-  `O_RESOLVE_BENEATH` (every lookup already stays in the manifest) and
-  `O_CLOEXEC`/`O_CLOFORK` (no exec or fork). When locks between guest
-  processes exist, `O_SHLOCK`/`O_EXLOCK` must take real locks.
+- **Decision: advisory locks are unsupported.** `O_SHLOCK` and `O_EXLOCK`
+  return EOPNOTSUPP before opening a descriptor. Independent opens within one
+  process can conflict: file-object lock ownership is not process ownership.
+  Supporting locks requires real ownership and wait semantics first. References:
+  [FreeBSD open](https://man.freebsd.org/cgi/man.cgi?query=open&sektion=2),
+  [FreeBSD flock](https://man.freebsd.org/cgi/man.cgi?query=flock&sektion=2).
+
 - **Decision: write access, `O_TRUNC` and creation are EROFS** — because
   FreeBSD `vn_open` refuses `FWRITE` and `O_TRUNC` on a read-only mount with
   EROFS. The order follows `kern_openat`: `openflags()` EINVAL, then
@@ -1080,7 +1093,184 @@ would give the same register value today.
   64 KiB, plus one slice copy.
 - The driver must report every thread's end, the main thread's included,
   to `exited` by handle, or the thread's slot stays bound.
-- Benchmarks (trap path versus a direct bridge) are slice 8.
+- Benchmarks are in Startup service benchmarks; a direct bridge does not
+  exist yet, so the trap path is measured against its own in-seal service
+  time.
+
+## Startup service benchmarks
+
+`crates/nw-exec/tests/service_bench.rs` (#67 slice 8) measures every
+service layer in release on the model port, with synthetic keys, NIDs,
+files and signatures. Every benchmark is `#[ignore]`, so no benchmark runs
+in CI (the binary is still built). The binary counts heap allocations and
+reads process counters process-wide, so run the benchmarks one at a time:
+
+```
+cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --test-threads=1
+```
+
+The suite prints one table per layer. This section keeps the ratios, the
+findings and one representative table. Rerun the suite for the full tables.
+
+**What a row reports.** Wall p50/p95/p99/max use nearest-rank percentiles;
+rows with fewer than 100 samples omit p95/p99. Very short operations are batched.
+Allocations/op counts alloc, alloc_zeroed and realloc process-wide.
+
+Windows CPU/op is the raw `QueryProcessCycleTime` delta in **cycles/op**, net of
+one estimated counter-read cost, with spread reported when material. CPU/wall is
+`-`: the API does not guarantee a common, fixed frequency. The former thread
+busy-wait calibration and invariant-TSC claim were invalid; the converted CPU
+numbers and core-utilization conclusions have been withdrawn from the tables
+below. Their wall latency and allocation measurements are independent.
+See [Microsoft's cycle-counter contract](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime).
+
+Linux uses `getrusage(RUSAGE_SELF)` CPU time (nanoseconds) and voluntary plus
+involuntary context switches; its CPU/wall ratio is time divided by time. Linux
+measurement execution is unverified here. Windows context switches are omitted.
+No dependency is added. Neither platform's process-wide counters isolate a single
+thread, and read-cost subtraction is an estimate, not exact per-operation accounting.
+
+**Machine and runs.** AMD Ryzen 5 7600 (6 cores, 12 threads), 31 GiB, on
+Windows 11 Pro 26300 with Rust 1.98.1, mains power and other desktop
+programs open. The suite ran five times, about 20 s each. A range is the
+lowest to highest value over the five suites. Per-call times are steady
+state: the guest times its calls after one warm-up call, so thread start
+and the driver's idle wait after the guest exits are excluded.
+
+**Representative table: one import round trip.** This is `FileClose` of a
+bad descriptor (EBADF), called through the last import of an I-entry table.
+It crosses park, quiesce, seal, serve, respond and resume. "In serve" is
+`Dispatcher::serve` alone (the O(1) lookup, decode, provider and respond),
+given as a mean because `Instant` rounds it. No direct bridge exists yet.
+"In serve" is the work a direct bridge would still do, so the trap's own
+cost is the round-trip p50 minus that mean. 14,000 calls per row.
+
+| Import table | p50 | p95 | p99 | In serve (mean) | Trap overhead | Allocations |
+| --- | --- | --- | --- | --- | --- | --- |
+| I = 16 | 1.5 us | 2.0-2.3 us | 2.4-2.6 us | 118-136 ns | 1.36-1.38 us | 5 |
+| I = 4,095 | 1.4-1.6 us | 2.1-2.2 us | 2.3-2.6 us | 120-130 ns | 1.27-1.47 us | 5 |
+| I = 262,140 | 1.5-1.7 us | 2.0-2.2 us | 2.4-2.7 us | 117-133 ns | 1.37-1.57 us | 5 |
+
+**Contended rows, five suites.** Event: W guests wait on one manual-reset
+event. The driver signals it between epochs with `Waits::signal`, the table
+operation `EventSignal` runs, because 64 waiters fill the participant cap.
+A sample is one waiter's latency from the signal to its return (31 runs).
+Mutex: C guests start together at a barrier and each runs 50 `MutexLock` +
+`MutexUnlock` pairs (7 runs). Wall per pair is the barrier-to-last-guest
+time over all pairs; a latency sample is one pair, lock waiting included.
+
+| Row | `signal` p50 | Wall per pair | Latency p50 | p99 |
+| --- | --- | --- | --- | --- |
+| Event, W = 1 | 0.8-0.9 us | | 9.4-10.8 us | (n = 31; max 15-24 us) |
+| Event, W = 8 | 1.2-1.4 us | | 31-38 us | 67-107 us |
+| Event, W = 64 | 5.3-5.6 us | | 211-263 us | 567-745 us |
+| Mutex, C = 1 | | 3.7-4.7 us | 3.1-4.1 us | 29-44 us |
+| Mutex, C = 8 | | 6.2-18.8 us | 41-136 us | 298-386 us |
+| Mutex, C = 64 | | 201-217 us | 13.1-13.9 ms | 16.5-18.9 ms |
+
+The single-waiter wake p50 was 6.3-6.9 us when the probe took one counter
+read before the signal. It is 9.4-10.8 us now that the probe first takes
+five more reads (about 0.1 ms) to measure their cost. This is probably a
+deeper idle state on the waiter's core, but it was not verified. Read the
+W = 1 wake as 6-11 us. C = 8 varies by a factor of three between suites,
+so it supports no finer claim.
+
+### Big O check
+
+| Claim | Measured (five suites) | Result |
+| --- | --- | --- |
+| `Registry::new` O(P log P) | p50 51-52 us at P = 512 and 549-629 us at 4,096: x10.5-12.3, where P log P predicts x10.7. At P = 64 (6.6-8.2 us) fixed costs dominate. | Consistent |
+| `preflight` O(I log P) | Per import 239-248 ns at P = 4,096 while I grows 64 times (4,095 to 262,140). 118-123 / 183-187 / 239-248 ns at P = 64 / 512 / 4,096: about 60 ns per eightfold P, linear in log P. | Verified |
+| Import lookup O(1) | Round trip and serve mean flat from I = 16 to 262,140 (table above). | Verified |
+| `decode` O(A + B); a `Buffer` is one check, not a copy | `Buffer` 45-49 ns from 4 KiB to 64 MiB. `In` grows with B (64 KiB: 1.7-3.8 us, bimodal). | Verified |
+| String: O(L) copy, O(log max) checks | 15 / 255 / 4,095 B: 1 / 3 / 7 checked reads (from allocations), 279-288 ns / 778-805 ns / 2.44-2.50 us. | Verified |
+| Clock reads O(1) | 28.5-29.1 ns against 23.0 ns for host `Instant::now`; `Tsc` 36.0-36.5 ns for its u128 conversion. | Verified |
+| `signal` O(log N + k log W) | p50 0.8-0.9 / 1.2-1.4 / 5.3-5.6 us at k = W = 1 / 8 / 64: about x4 from 8 to 64, below k log W growth. | Consistent |
+| Contention: wake and lock cost against participants | Not a test of the coordinator's O(P) quiesce and resume loop; superlinear |
+| Reads of 64 KiB or less: O(n) in the sealed phase | Verified |
+| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | Verified |
+
+### Findings
+
+No regressions were found. The 64 MiB longest sealed phase, 136-161 us,
+is close to the 135-137 us recorded after the notify hook. The in-crate
+`measure_read_stall_and_small_read_latency`, rerun on the same machine,
+gives the same ordinary call cost as before (4.87 us against 4.5-4.8 us).
+The earlier per-call tables included the driver's idle wait after the guest
+exits; this suite does not.
+
+- **Contention needs direct measurement.** The current coordinator uses a
+  shared Condvar with notify_all. The wall-latency observations are consistent
+  with oversubscription and extra wakeups, but cannot attribute CPU time to
+  spinning or prove a busy-core count. Per-participant wakeups need their own
+  correctness and performance checks.
+- **Allocations come from the epoch, not from `signal`.** `Waits::signal`
+  allocated 5-7 times in total over 31 signals, the amortized growth of
+  the wait table's ready queue, so 0 per signal in steady state. Each wake
+  takes one epoch, and that epoch makes 3.2-3.3 allocations whatever W is:
+  the coordinator's quiesce and seal request lists and the model port's
+  per-epoch version and lease lists. An import round trip makes 5 for the
+  same reason.
+- **Each checked copy allocates five times; PR #79 should remove that.**
+  `nw_memory::Memory::copy_exact` allocates segment, backing, access, pin
+  and view lists per copy. That affects stack arguments, inputs, strings
+  and every write-back. PR #79 (`rust/nw-memory-copy-fast-path`, not
+  merged here) makes a copy within one mapping allocation-free. It
+  reports, per call (read / write, release, Model backend), 177 / 185 ns
+  before and 26 / 26 ns after at 8 B, 201 / 205 ns before and 47 / 51 ns
+  after at 4 KiB, and exactly 4 allocations at 178 / 179 ns across two
+  mappings. Every copy here stays within one mapping, so the 5, 6, 16 and
+  36 decode allocations should fall to 0, 1, 1 and 1 (the staging buffer),
+  and stack-argument and string decodes should gain about 150 ns per copy.
+  Re-measure after the merge. Clock reads and decoding scalars, outputs and
+  buffers allocate nothing.
+- **`Registry::new` sorts in place (fixed).** At P = 4,096 the stable sort
+  allocated a scratch buffer that cannot report failure. It is now
+  `sort_unstable_by`, comparing the key first and breaking ties by input
+  index, which is exactly the stable order, so the duplicate error still
+  names the first two inputs. Every allocation is fallible: two, at every
+  size.
+  - `registry_order_and_duplicate_errors_match_a_stable_sort_at_scale`
+    checks the order at P = 4,096, plus 64 scattered copies of one key.
+    Dropping or reversing the tie-break fails it. Putting the stable sort
+    back leaves the order unchanged, so only the allocation count catches
+    that.
+  - p50 at P = 64 / 512 / 4,096, three runs each in one harness: the
+    stable sort took 2.7-2.9 / 55-66 / 595-607 us (3 allocations at
+    4,096), a `(key, index)` sort key 6.1 / 71-77 / 597-604 us, and the
+    chosen comparator 5.3 / 64-72 / 540-543 us. The comparator is fastest
+    at 4,096, and its extra 2.6 us at P = 64 is paid once per registry.
+
+### Decisions
+
+- **Decision: one integration-test binary with a counting global allocator,
+  OS counters declared in the file, and `#[ignore]` benchmarks.** This
+  reuses the allocation counter in `nw-shader/tests/structurize_memory.rs`
+  and the repository's ignored measurement tests. It adds no dependency, no
+  benchmark runs in CI, and service sources stay untouched.
+- **Decision: keep Windows cycle units and omit CPU/wall.** Report the
+  documented counter without a frequency calibration. Linux retains actual
+  getrusage CPU time. No Windows context-switch counts are collected.
+- **Decision: individual samples where an operation takes at least a
+  microsecond, means of 100 or 1,000 below that.** `Instant` has 100 ns
+  resolution.
+- **Decision: measure the trap path against its own in-seal service
+  time.** No direct bridge exists, and its lower bound with the same
+  semantics is the work "In serve" times.
+- **Decision: keep the coordinator and nw-memory fixes out of this
+  branch.** Per-participant wakeups are the next slice, and the copy fix is
+  PR #79.
+
+### Limits
+
+- Only the model port was measured, on one Windows machine. The real #64
+  port, Linux runs (the Linux counter path only compiles) and other CPUs
+  were not. Compare ratios, not absolute values.
+- Process CPU time includes every thread, the reader pool's included. It
+  is not split into guest work, waiting and spinning.
+- Pool reads (`sync_max = 0`) and seeks behind reads are not in the suite.
+  The in-crate measurement still covers the pool.
+- No FPS or end-to-end startup claim follows from these microbenchmarks.
 
 ### Threads, thread keys and errno (slice 6)
 
@@ -1548,45 +1738,131 @@ They are caught now. CI and contributor review are still required.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
   other crates' tests. It is a dev-dependency feature only.
 
-## Decisions needing wololo's agreement
+## Decisions made, and why
 
-- **[WOLOLO/#63]** An unreadable stack-argument slot is a host failure
-  (`Error::Stack`) that ends the session, not a guest error code. A native
-  callee would fault on the same read.
-- **[WOLOLO/#64]** Only `OutOfBounds`, `Permission` and `Overflow` from a range
-  check are guest faults. Any other port error is a host failure. The real
-  port must report bad guest ranges with exactly these errors.
-- **[WOLOLO]** A zero-length buffer at a non-null address touches no memory and
-  is accepted even when that address is unmapped. Null is still rejected
-  where declared.
-- **[WOLOLO]** Outputs are checked at decode time and again before writing.
-  If the recheck fails after a provider has had side effects, the provider
+- **An unreadable stack-argument slot is a host failure (`Error::Stack`) that
+  ends the session, not a guest error code.** Decision: host failure — because
+  a native callee would fault on the same read before it could return a code,
+  and the SysV psABI gives the caller no error path for its own argument
+  area. #63's port must report the read failure, never a guest code.
+  Implemented: `decode` reads stack slots with one checked read and returns
+  `Error::Stack`; test
+  `unreadable_stack_slots_are_a_host_failure_never_a_guest_code`.
+- **Only `OutOfBounds`, `Permission` and `Overflow` from a range check are
+  guest faults; any other port error is a host failure.** Decision: these
+  three — because they are the errors that describe the guest's own range
+  (unmapped, not permitted, wrapping); every other error describes host
+  state. #64's port must report bad guest ranges with exactly these errors.
+  Implemented: `checked` in `services/marshal.rs`; test
+  `host_check_failures_are_never_guest_faults`.
+- **A zero-length buffer at a non-null address touches no memory and is
+  accepted even when that address is unmapped; null is still rejected where
+  declared.** Decision: accept — because no byte is read or written, so
+  there is no guest range to fault on, while a declared non-null rule is about
+  the pointer, not the bytes. Implemented: the
+  `len > 0` guards in `decode` and `Args::write`; tests
+  `length_relations_are_capped_and_checked_before_use` and
+  `a_zero_length_output_at_a_hole_is_written_without_touching_memory`.
+- **Outputs are checked at decode time and again before writing.** Decision:
+  check twice; if the recheck fails after a provider side effect, the provider
   undoes what it can (see Provider obligations) and replies with the fault
-  code. Each wait service must specify the side effects it cannot undo, for
-  example a mutex that is still held.
-- **[WOLOLO]** Large guest buffers use `Buffer`: checked whole and copied by
-  the provider in bounded chunks, capped at 64 MiB per call. Staged arguments
-  stay capped at 64 KiB per call.
-- **[WOLOLO/#63]** `Memory(Busy)` from decoding is contention, not a guest
-  error. The provider blocks and retries or aborts, and never returns a guest
-  code for it.
+  code — because guest memory can change between decode and write, and a
+  fault code is what a native callee would return after a failed copy-out.
+  Each wait service states the side effects it cannot undo, for example a
+  mutex that is still held. Implemented: `Args::write` rechecks every
+  destination before the first write; tests
+  `outputs_are_rechecked_before_the_first_write`,
+  `outputs_are_written_all_or_nothing`.
+- **Large guest buffers use `Buffer`, checked whole and copied by the provider
+  in bounded chunks, capped at 64 MiB per call; staged arguments stay capped
+  at 64 KiB per call.** Decision: these caps — because staging copies into
+  host memory, so it must stay small, while chunked copies keep host memory
+  bounded for large guest I/O. Implemented: `MAX_UNSTAGED`, `MAX_COPY`; tests
+  `unstaged_buffers_are_checked_whole_and_copied_in_chunks`,
+  `length_relations_are_capped_and_checked_before_use`.
+- **`Memory(Busy)` from decoding is contention, not a guest error.** Decision:
+  never a guest code; the provider blocks and retries, or aborts — because
+  Busy describes another owner holding the backing, not the guest's range.
+  #63's driver retries in a later sealed epoch. Implemented: `checked` passes
+  Busy through as a host error; test
+  `host_copy_failures_abort_and_never_become_guest_codes`.
 
-- **[WOLOLO/#65]** Weak imports with no provider are blocked and never bound to
-  null. ELF would resolve them to zero, but #62 leaves weak policy unverified. A
-  provider author can register a `DiagnosticTrap` to allow one explicitly. This
-  is not equivalent to ELF null resolution. A trap binding gives the weak symbol
-  a non-null address, so guest code that guards a call with `if (&sym)` takes
-  the call path and stops at the trap, where an ELF null would skip it. Choosing
-  between a trap and a null binding is part of #65's weak policy.
-- **[WOLOLO/#65]** Versions match exactly. A compatibility range needs #65's
-  version policy first.
-- **[WOLOLO/#65]** Unreferenced undefined symbols are still required (see Limits).
-- **[WOLOLO]** Absolute wall-clock waits are converted to a monotonic deadline
-  once, at wait start, and later `set_wall` calls do not move them. POSIX
-  realtime waits would follow the change. The alternative is to reject absolute
-  wall waits in v1.
-- **[WOLOLO/#63]** The virtual TSC assumes #63 translates `RDTSC`/`RDTSCP` into a
-  `Tsc` read. Native pass-through needs an invariant host TSC reported as
-  `tsc_hz`. The `TSC_AUX` value is still open.
-- **[WOLOLO/#65]** Undefined `STT_NOTYPE` imports are treated as functions for
-  provider binding. Object, TLS and other kinds still block.
+The zero-length write path was mutation-checked in this revision: removing the
+write-time `len == 0` skip fails
+`a_zero_length_output_at_a_hole_is_written_without_touching_memory`, and
+removing each decode-time `len > 0` guard fails a test; sources restored
+exactly.
+
+- **Weak imports with no provider are blocked, never bound to null.** Decision:
+  block, with an explicit `DiagnosticTrap` as the only opt-in — because #62
+  leaves weak policy unverified and a silent null binding would change guest
+  control flow without evidence. A trap is not ELF null resolution: it gives
+  the symbol a non-null address, so guest code that guards a call with
+  `if (&sym)` takes the call path and stops at the trap, where an ELF null would
+  skip it. That stop is visible, which is the fail-closed outcome. #65's weak
+  policy may add null binding later as a per-import choice backed by evidence.
+  Implemented: `classify` in `services/preflight.rs` binds a trap only for a
+  weak import; tests `weak_imports_may_bind_a_trap_but_never_an_invented_null`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+- **Versions match exactly.** Decision: exact match — because no
+  version-compatibility data exists, and a range would accept an unverified ABI.
+  A range needs #65's version policy and evidence first. Implemented: the
+  registry key includes both versions; test
+  `versions_match_exactly_in_both_namespaces`.
+- **Unreferenced undefined symbols are still required** (see Limits). Decision:
+  required — because relocation counts do not show runtime lookup, so
+  `relocation_uses == 0` does not prove a symbol is unused. Implemented:
+  `preflight` never reads `relocation_uses`; test
+  `real_report_blocks_missing_required_and_non_function_imports` asserts zero
+  uses for both blocked imports, and
+  `real_report_binds_services_and_skips_guest_and_defined_symbols` asserts zero
+  uses for two imports that are still bound to implemented providers.
+- **Absolute wall-clock waits are converted to a monotonic deadline once, at
+  wait start; later `set_wall` calls do not move them.** Decision: convert once,
+  rather than follow wall changes (POSIX) or reject absolute waits — because it
+  keeps every deadline in the one monotonic domain the kernel waits on, needs no
+  rescan of waiters on `set_wall`, and only the bootstrap sets the wall offset,
+  so no startup wait can observe the difference. Rejecting would block guests
+  that use absolute timed waits for no gain. Implemented:
+  `GuestClock::wall_deadline`; test
+  `wall_changes_never_move_monotonic_time_or_deadlines`.
+- **The virtual TSC is read through #63's translator.** Decision: #63 translates
+  `RDTSC`/`RDTSCP` into a `Tsc` read; native pass-through is not used — because
+  the guest must see exactly `tsc_hz` ticks per monotonic second, which the host
+  TSC does not guarantee. `RDTSCP` returns `TSC_AUX` = 0 in ECX — because the
+  coordinator models no guest CPU placement, 0 is a valid CPU number, and the
+  host value would expose host CPU layout and vary between runs. `RDPID`
+  reads the same `TSC_AUX` MSR, so #63 must translate it to the same constant,
+  never pass it through. Implemented: `clock::TSC_AUX` and
+  `GuestClock::rdtscp` in `nw-kernel`; test
+  `tsc_and_reported_frequency_agree_by_construction`. The translator's
+  `RDTSC`/`RDTSCP`/`RDPID` lowering uses these; it lands with the #63 native
+  import path.
+- **Undefined `STT_NOTYPE` imports are treated as functions for provider
+  binding.** Decision: function — because assemblers and linkers commonly emit
+  undefined references as `STT_NOTYPE`, and a provider binding is a function
+  entry. Object, TLS and other kinds still block, since they need data
+  placement. Implemented: `STT_NOTYPE`/`STT_FUNC` check in `classify`; tests
+  `guest_supplied_definitions_and_linkage_failures_are_not_service_bindings`
+  and `real_report_binds_services_and_skips_guest_and_defined_symbols`.
+
+The new code of this revision was mutation-checked and restored exactly:
+`TSC_AUX` 1, `rdtscp` reading monotonic nanoseconds instead of ticks, and
+preflight skipping unreferenced imports each failed a test. The earlier
+decisions are covered by the mutation list in Evidence.
+
+### Review corrections: service ownership and directory requirements
+
+The dispatcher retains its reader notifier's coordinator identity. Both serving
+and completion validate that identity and the sealed epoch before provider state
+changes. Each read slice also checks its retained wait token before copying,
+including nonfinal slices. Refusing another session does not consume read work or
+invoke a wait callback. Session validation is O(1), with no allocation; wait
+validation is O(1) on success and bounded O(P), P <= 64, on rejection.
+
+Normalization preserves a terminal slash or dot as a directory requirement. A
+manifest regular file with that suffix returns ENOTDIR and closes the temporary
+kernel handle. Missing paths retain ENOENT. This keeps O(L) normalization and
+O(L log F) lookup for L < 1024 bytes and F mounted files. No directory enumeration
+or new host-path lookup is introduced. Advisory lock flags return EOPNOTSUPP.
+Relative deadlines must fit the guest clock's u64 nanosecond domain.

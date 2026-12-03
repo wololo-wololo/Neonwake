@@ -190,11 +190,48 @@ pub fn counted_loop(stack: bool, near: bool) -> Vec<u8> {
     code.push(0xc3);
     code
 }
-/// `L: dec rdi; jnz L`: with RDI = 0 it runs 2^64 iterations, so it ends only
-/// at a safepoint stop. At stack depth 8 if `stack`. If `entered`, it first
-/// calls the service with RDI = 0 (a TLS read) so a driver can see it start;
-/// `address` is where the function is loaded.
-pub fn spin(address: u64, stack: bool, entered: bool) -> Vec<u8> {
+/// Returns 3 * RDI for RDI >= 1 like [`counted_loop`], with an unconditional
+/// back-edge and a forward exit: `mov eax, 0; L: add rax, 3; dec rdi; jz E;
+/// jmp L; E: ret`, at stack depth 8 if `stack`, all branches rel32 if `near`.
+pub fn jmp_counted_loop(stack: bool, near: bool) -> Vec<u8> {
+    let mut code = vec![0xb8, 0, 0, 0, 0];
+    if stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
+    }
+    let target = code.len();
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 3, 0x48, 0xff, 0xcf]);
+    // jz over the JMP that follows: 2 bytes (rel8) or 5 (rel32).
+    if near {
+        code.extend_from_slice(&[0x0f, 0x84, 5, 0, 0, 0]);
+    } else {
+        code.extend_from_slice(&[0x74, 2]);
+    }
+    branch_to(&mut code, target, near, None);
+    if stack {
+        code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
+    }
+    code.push(0xc3);
+    code
+}
+/// The back-edge a [`spin`] loop ends with (#63).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edge {
+    /// `L: dec rdi; jnz L`.
+    Jnz,
+    /// `L: dec rdi; jmp L`.
+    Jmp,
+    /// `dec rdi; L: jnz L`: a conditional self-loop.
+    SelfJnz,
+    /// `L: jmp L`: an unconditional self-loop.
+    SelfJmp,
+}
+/// Every [`Edge`].
+pub const EDGES: [Edge; 4] = [Edge::Jnz, Edge::Jmp, Edge::SelfJnz, Edge::SelfJmp];
+/// A loop that ends only at a safepoint stop: with RDI = 0, `edge` runs 2^64
+/// iterations (`Jnz`) or forever. At stack depth 8 if `stack`. If `entered`,
+/// it first calls the service with RDI = 0 (a TLS read) so a driver can see
+/// it start; `address` is where the function is loaded.
+pub fn spin(address: u64, stack: bool, entered: bool, edge: Edge) -> Vec<u8> {
     let mut code = Vec::new();
     if stack || entered {
         code.extend_from_slice(&[0x48, 0x83, 0xec, 8]);
@@ -207,9 +244,15 @@ pub fn spin(address: u64, stack: bool, entered: bool) -> Vec<u8> {
     if entered && !stack {
         code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
     }
+    if edge == Edge::SelfJnz {
+        code.extend_from_slice(&[0x48, 0xff, 0xcf]);
+    }
     let target = code.len();
-    code.extend_from_slice(&[0x48, 0xff, 0xcf]);
-    back_edge(&mut code, target, false);
+    if matches!(edge, Edge::Jnz | Edge::Jmp) {
+        code.extend_from_slice(&[0x48, 0xff, 0xcf]);
+    }
+    let condition = matches!(edge, Edge::Jnz | Edge::SelfJnz).then_some(5);
+    branch_to(&mut code, target, false, condition);
     if stack {
         code.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
     }
@@ -232,15 +275,62 @@ pub fn poll_preserves_arguments() -> Vec<u8> {
     code.extend_from_slice(&[0x48, 0x83, 0xc0, 21, 0xc3]);
     code
 }
+/// Like [`poll_preserves_flags`], with two polled `JMP` back-edges and a
+/// polled conditional self-loop that is not taken: `mov eax, -1; add eax, 1;
+/// mov edx, 3; L: dec edx; jz E; jmp L; E: jnz E; adc rax, 41; ret`.
+pub fn jmp_poll_preserves_flags() -> Vec<u8> {
+    vec![
+        0xb8, 0xff, 0xff, 0xff, 0xff, 0x05, 1, 0, 0, 0, 0xba, 3, 0, 0, 0, 0xff, 0xca, 0x74, 2,
+        0xeb, 0xfa, 0x75, 0xfe, 0x48, 0x83, 0xd0, 41, 0xc3,
+    ]
+}
+/// Like [`poll_preserves_arguments`], with the three polls of
+/// [`jmp_poll_preserves_flags`]: `mov eax, 3; L: dec eax; jz E; jmp L;
+/// E: jnz E`, then 21 plus the sum of the six SysV arguments.
+pub fn jmp_poll_preserves_arguments() -> Vec<u8> {
+    let mut code = vec![
+        0xb8, 3, 0, 0, 0, 0xff, 0xc8, 0x74, 2, 0xeb, 0xfa, 0x75, 0xfe,
+    ];
+    code.extend_from_slice(&sum_arguments()[..18]);
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 21, 0xc3]);
+    code
+}
+/// Returns 9: `mov eax, 0; mov edi, 2; L: add rax, 3; dec edi; js E;
+/// jmp L; E: ret`. Its second `JMP` back-edge runs with ZF set, so a `JMP`
+/// translated as any `Jcc` on ZF returns another value.
+pub fn jmp_with_zf_set() -> Vec<u8> {
+    vec![
+        0xb8, 0, 0, 0, 0, 0xbf, 2, 0, 0, 0, 0x48, 0x83, 0xc0, 3, 0xff, 0xcf, 0x78, 2, 0xeb, 0xf6,
+        0xc3,
+    ]
+}
+/// Returns 0: `mov eax, 1; dec eax; jmp E; mov eax, 7; E: ret`, a forward
+/// `JMP` taken with ZF set.
+pub fn forward_jmp_with_zf_set() -> Vec<u8> {
+    vec![
+        0xb8, 1, 0, 0, 0, 0xff, 0xc8, 0xeb, 5, 0xb8, 7, 0, 0, 0, 0xc3,
+    ]
+}
 /// Appends `jnz` from the end of `code` back to offset `target`.
 fn back_edge(code: &mut Vec<u8>, target: usize, near: bool) {
+    branch_to(code, target, near, Some(5));
+}
+/// Appends a branch from the end of `code` to offset `target`: `Jcc` with
+/// `condition`, or `JMP` if `None`; rel32 if `near`, else rel8.
+fn branch_to(code: &mut Vec<u8>, target: usize, near: bool, condition: Option<u8>) {
+    let opcode: &[u8] = match (condition, near) {
+        (Some(condition), true) => &[0x0f, 0x80 | condition],
+        (Some(condition), false) => &[0x70 | condition],
+        (None, true) => &[0xe9],
+        (None, false) => &[0xeb],
+    };
+    let length = opcode.len() + if near { 4 } else { 1 };
+    let displacement = target as i64 - (code.len() + length) as i64;
+    code.extend_from_slice(opcode);
     if near {
-        let displacement = target as i64 - (code.len() + 6) as i64;
-        code.extend_from_slice(&[0x0f, 0x85]);
         code.extend_from_slice(&(displacement as i32).to_le_bytes());
     } else {
-        let displacement = target as i64 - (code.len() + 2) as i64;
-        code.extend_from_slice(&[0x75, displacement as i8 as u8]);
+        code.push(displacement as i8 as u8);
     }
 }
 /// Appends `call [rip+GOT slot]` for a function loaded at `address`.

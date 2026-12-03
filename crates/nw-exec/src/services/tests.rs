@@ -412,6 +412,46 @@ fn registry_rejects_duplicates_and_checks_caps_before_work() {
     assert!(codes.iter().all(|c| !c.is_empty()));
 }
 
+/// The in-place sort gives the order a stable sort by key gives: ids follow
+/// key order, and among equal keys the duplicate error names the first two
+/// inputs, also at a size where an untied unstable sort reorders equals.
+#[test]
+fn registry_order_and_duplicate_errors_match_a_stable_sort_at_scale() {
+    // Distinct keys in a scrambled registration order.
+    let nids: Vec<&'static [u8]> = (0..MAX_PROVIDERS)
+        .map(|i| {
+            let n = (i as u64 * 2_654_435_761) % MAX_PROVIDERS as u64;
+            let nid: &'static [u8] = format!("nid-{n:07}").into_bytes().leak();
+            nid
+        })
+        .collect();
+    let many: Vec<_> = nids
+        .iter()
+        .map(|nid| provider(nid, 1, Status::Implemented))
+        .collect();
+    let registry = Registry::new(&many).unwrap();
+    let mut stable: Vec<_> = many.iter().map(|p| p.key).collect();
+    stable.sort();
+    let ids: Vec<_> = (0..registry.len() as u32)
+        .map(|i| registry.get(ProviderId(i)).unwrap().key)
+        .collect();
+    assert_eq!(ids, stable);
+    // One key registered 64 times (statuses differ), scattered over the
+    // input: the error names its first two input positions, in order.
+    let mut dup = many.clone();
+    let copies: Vec<usize> = (0..64).map(|k| (k * 997 + 13) % MAX_PROVIDERS).collect();
+    for (k, &at) in copies.iter().enumerate() {
+        let status = [Status::Implemented, Status::DiagnosticTrap][k % 2];
+        dup[at] = provider(b"nid-AAAAAAA", 1, status);
+    }
+    let mut sorted = copies.clone();
+    sorted.sort();
+    assert_eq!(
+        Registry::new(&dup).err(),
+        Some(RegistryError::Duplicate(sorted[0], sorted[1]))
+    );
+}
+
 #[test]
 fn import_count_cap_is_checked_before_classification() {
     let r = Registry::new(&[]).unwrap();
@@ -646,6 +686,9 @@ mod report {
         assert_ne!(s[3].definition, Definition::Undefined);
         assert_ne!(s[3].outcome, Outcome::Definition);
         assert_eq!(s[4].outcome, Outcome::MissingProvider);
+        // ImplementAA and UntypedAAAA have no relocation: an unreferenced
+        // undefined symbol with an implemented provider is still bound.
+        assert_eq!((s[4].relocation_uses, s[5].relocation_uses), (0, 0));
         let r = registry();
         let bound = preflight(&r, &report).unwrap();
         assert_eq!(
@@ -673,6 +716,9 @@ mod report {
         let buffers = pair(&importer(&extra), &Spec::provider());
         let plan = checked(&buffers);
         let report = LinkageReport::new(&plan, Limits::default()).unwrap();
+        // Neither has a relocation: an unreferenced undefined symbol is required.
+        assert_eq!(report.symbols()[6].relocation_uses, 0);
+        assert_eq!(report.symbols()[7].relocation_uses, 0);
         assert_eq!(
             preflight(&registry(), &report),
             Err(PreflightError::Blocked(Box::new([

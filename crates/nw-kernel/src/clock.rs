@@ -1,10 +1,17 @@
 //! Guest clock domains over the kernel service clock (#67). Every domain derives
 //! from `Services::now`, so the manual clock makes all of them deterministic.
-//! See docs/STARTUP_SERVICES.md for the contract and open decisions.
+//! See docs/STARTUP_SERVICES.md for the contract and its decisions.
 use crate::{Error, Services};
 use std::{num::NonZeroU64, time::Duration};
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+/// The `TSC_AUX` value a translated `RDTSCP` returns in ECX and a translated
+/// `RDPID` returns in its destination register: both read the same MSR, so #63
+/// must lower both to this constant. No guest CPU placement is modeled, 0 is a
+/// valid CPU number, and the host value would expose host CPU layout and vary
+/// between runs.
+pub const TSC_AUX: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Domain {
@@ -76,6 +83,11 @@ impl GuestClock {
             Domain::ThreadCpu | Domain::ProcessCpu => Err(Error::UnsupportedService),
             Domain::Tsc => ns_to_ticks(mono, self.tsc_hz),
         }
+    }
+    /// A translated `RDTSCP`: the `Tsc` reading and [`TSC_AUX`]. A translated
+    /// `RDTSC` is `read(Domain::Tsc)`; neither reads the host TSC.
+    pub fn rdtscp(&self) -> Result<(u64, u32), Error> {
+        Ok((self.read(Domain::Tsc)?, TSC_AUX))
     }
     /// Converts an absolute wall time to a monotonic deadline once, at wait start.
     /// A wall time already passed is the current instant, an expired deadline.
@@ -159,6 +171,11 @@ mod tests {
             assert_eq!(ticks_to_ns(now, HZ), Ok(c.read(Domain::Monotonic).unwrap()));
             last = now;
         }
+        // A translated RDTSCP reads the same counter and a constant TSC_AUX of 0.
+        assert_eq!(c.rdtscp(), Ok((last, 0)));
+        k.services().advance(Duration::from_nanos(5)).unwrap();
+        assert_eq!(c.rdtscp(), Ok((c.read(Domain::Tsc).unwrap(), TSC_AUX)));
+        assert_eq!(c.rdtscp().unwrap().0, last + 8);
         // Sub-tick time floors and never runs ahead of the monotonic clock.
         let odd = NonZeroU64::new(3).unwrap();
         assert_eq!(ns_to_ticks(333_333_334, odd), Ok(1));

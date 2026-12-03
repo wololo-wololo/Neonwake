@@ -44,6 +44,31 @@ With no unrelated waiters, an event round trip is about 1 us slower, because eac
 now registers itself. In exchange, unrelated waiters have little effect. The combined
 workspace has 95 passing tests on Windows, with 3 GPU tests ignored.
 
+### Exact-copy fast path
+
+A `read_exact`/`write_exact` range inside one mapping no longer allocates, and
+skips the general path's preflight. Windows x86-64, Rust 1.98.1, release, on a
+shared machine at about 25% load. Best of 3 x 7 alternating rounds, ns per call
+(read / write), from `cargo test --release --locked -p nw-memory --test copy_cost
+-- --ignored --nocapture`:
+
+| Copy | Before | After |
+| --- | --- | --- |
+| One mapping, 8 / 64 / 4,096 bytes, Model | 177 / 178 / 201 read | 26 / 26 / 47 read |
+| One mapping, 8 / 64 / 4,096 bytes, Host | 181 / 179 / 202 read | 27 / 27 / 48 read |
+| Two mappings, 8 / 64 / 4,096 bytes, Host | 221 / 222 / 245 read | 178 / 179 / 197 read |
+
+Writes match reads within 10%. `tests/copy_allocations.rs` counts 0 allocations
+per copy within one mapping and 4 per copy across mappings, for every size.
+Fifteen targeted mutations of the fast path, and removing the backing sort on the
+general path, each fail a test.
+
+During this work one workspace run failed
+`nw-exec/tests/process.rs::windows_execution_abi_callbacks_tls_and_cancellation_repeat_100_times`
+once. It passed in 830 later runs on this branch and its base. nw-exec takes no
+waiting leases, so it can't wait on nw-memory. The likely cause is one of the
+test's wall-clock deadlines on the loaded machine.
+
 ## Acceptance evidence (`a722ff21`)
 
 | Stage | Implementation and executable evidence |
