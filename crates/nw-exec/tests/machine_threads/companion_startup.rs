@@ -22,12 +22,16 @@ fn shared_crt_executes_its_delegated_preinit_once() {
     ];
     code[64..64 + preinit.len()].copy_from_slice(&preinit);
     for native in [false, true] {
-        for fault in [false, true] {
+        // 0: success, 1: fault inside preinit, 2: unreadable delegated slot.
+        for fault in [0, 1, 2] {
             let mut bytes = code.clone();
-            if fault {
+            if fault == 1 {
                 bytes[64..66].copy_from_slice(&[0x0f, 0x0b]);
             }
             let s = setup_before_start(&bytes, native, 1, &[], |memory, pc| {
+                if fault == 2 {
+                    return;
+                }
                 let array = GuestVa(pc.0 + 0x8000);
                 let storage = memory.allocate(LAYOUT_PAGE as usize).unwrap();
                 memory
@@ -91,7 +95,7 @@ fn shared_crt_executes_its_delegated_preinit_once() {
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
             let tls = GuestVa(t.tp().0 - 16);
             let result = t.run_initialized(&s.machine, &mut life, [array.0, 0, 0, 0, 0, 0], 100);
-            if fault {
+            if fault != 0 {
                 assert!(matches!(result, Err(nw_exec::init::Error::Failed(_))));
                 assert!(matches!(life.state(), State::InitFailed(_)));
                 assert!(life.completed().is_empty());
@@ -105,7 +109,10 @@ fn shared_crt_executes_its_delegated_preinit_once() {
             s.coordinator
                 .service(&mut sealed, |access| access.read(tls, &mut observed))
                 .unwrap();
-            assert_eq!(u64::from_le_bytes(observed), if fault { 42 } else { 53 });
+            assert_eq!(
+                u64::from_le_bytes(observed),
+                if fault != 0 { 42 } else { 53 }
+            );
             s.coordinator.close(sealed).map_err(|e| e.1).unwrap();
             assert_eq!(s.pool.lock().unwrap().running(), 0);
             s.pool.lock().unwrap().close().unwrap();
