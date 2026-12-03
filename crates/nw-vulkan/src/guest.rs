@@ -521,7 +521,9 @@ pub const TARGET_EXTENT: u32 = EXTENT;
 /// to 1; nothing is culled, blended or depth-tested.
 ///
 /// This binds no guest memory: modules that read user data, the flattened
-/// table or buffers fail with [`Error::GuestInterface`], as do a pixel
+/// table or buffers fail with [`Error::GuestInterface`], as do a vertex
+/// module not lowered as `LaneWave`, a pixel module not lowered as
+/// `QuadWave`, a pixel
 /// module whose attributes the vertex module doesn't export, or one without a
 /// color target. A device without stores and atomics in vertex and fragment
 /// shaders, demotion to helper invocations, (for a pixel module that
@@ -550,6 +552,8 @@ pub fn run_graphics(
     ];
     if v.stage != Stage::Vertex
         || p.stage != Stage::Pixel
+        || v.wave_lowering != Some(nw_shader::wave::WaveLowering::LaneWave)
+        || p.wave_lowering != Some(nw_shader::wave::WaveLowering::QuadWave)
         || p.params & !v.params != 0
         || p.targets == 0
     {

@@ -1614,6 +1614,9 @@ fn guest_pixel_paths_with_invalid_export_completion_report_failure() {
         let (_, plan) = compile_planned(&[S_ENDPGM], address, &options).unwrap();
         for path in [Path::MissingVm, Path::MissingDone, Path::EarlyDone] {
             let mut f = Function::new(wave, Stage::Pixel, address);
+            // Built by hand with EXEC constant; it has no lane operation, and
+            // helpers export nothing, so its helpers are never observed.
+            f.live_pixel_exec = true;
             let entry = f.new_block();
             let send = f.new_block();
             let finish = f.new_block();

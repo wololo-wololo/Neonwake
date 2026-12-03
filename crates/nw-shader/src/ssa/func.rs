@@ -136,6 +136,12 @@ pub struct Function {
     /// in a one-lane wave. The interpreter and the emitter refuse it in any
     /// other.
     pub one_lane: bool,
+    /// Pixel: translated with
+    /// [`InitialExec::NotSystem(HelperInvocation)`](crate::translate::InitialExec::NotSystem),
+    /// so EXEC starts with the live pixels and helpers join only when the
+    /// guest enables them. The emitter refuses a pixel function without it:
+    /// its helpers would take part in ballots, lane reads and EXEC counts.
+    pub live_pixel_exec: bool,
     consts: HashMap<(Type, u64), Value>,
     undefs: HashMap<Type, Value>,
 }
@@ -153,6 +159,7 @@ impl Function {
             lazy_selects: Default::default(),
             partial_waves: false,
             one_lane: false,
+            live_pixel_exec: false,
             consts: HashMap::default(),
             undefs: HashMap::default(),
         }

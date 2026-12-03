@@ -562,7 +562,7 @@ up are absent. This is the interpreter's four-lane `Machine`, with
 `SystemValue::HelperInvocation` per lane. The console can launch a wave that holds a
 single quad, so each pixel's result is one the console could give. A program whose
 per-pixel results do not depend on how quads are packed into waves gets the console's
-results. One whose results do depend on it, for example a ballot count across quads,
+results, except where a helper stores to memory (below). One whose results do depend on it, for example a ballot count across quads,
 gets the one-quad result. That is not detected or reported.
 
 | Operation | Quad-wave value |
@@ -580,10 +580,39 @@ then run under the saved live mask. `TranslateOptions::with_user_data` now gives
 options `InitialExec::NotSystem(HelperInvocation)`, so EXEC starts with the lanes that
 are not helpers. Other stages keep `InitialExec::All`.
 
+`emit_pixel` refuses a function not translated that way (`Error::PixelExec`,
+`Function::live_pixel_exec`), so options built by hand cannot let helpers into ballots,
+lane reads or EXEC counts unnoticed.
+
 **Status.** A helper invocation's stores and atomics have no effect, so a failure only
 a helper sees (for example a helper's lane read past the quad) would be lost. Before
-the status flush each invocation ORs its quad's four status words. The interpreter
-reports such failures for every lane, helpers included, so the two agree.
+the status flush each invocation ORs its quad's four status words. The OR is
+idempotent, and every launched quad has a live invocation to report it. The device test
+compares the status with each program's expected bits; the interpreter itself reports
+no `ABSENT_LANE` (a read past the quad gives 0 there).
+
+Helpers differ from the guest in two more places:
+- **Writes.** On the guest a helper lane whose EXEC bit is set (whole-quad mode)
+  performs buffer stores; on the host its stores have no effect. A buffer store with a
+  helper's EXEC bit set therefore sets the new `status::HELPER_WRITE` (128), and the
+  run's results must not be used. Compilers leave whole-quad mode before stores, so
+  this is not expected in practice. It is not exercised yet: graphics modules bind no
+  guest memory.
+- **Unwritten targets.** A helper writes no target, on the guest too, even when its
+  EXEC bit was set at the last valid-mask export. A target a helper leaves unwritten
+  does not set `UNDEFINED`; only a written pixel's does.
+
+**Lane reads past the quad.** Any read of lanes 4 and up sets `ABSENT_LANE`, whatever
+EXEC is and whether the result is used: DPP row shifts, row broadcasts and
+`ds_swizzle` patterns that reach past lane 3, as wave reductions use, report it. Such
+programs are refused at run time rather than given another wave's lanes.
+
+**Quad-uniform values.** The emitter treats a value as wave-uniform when the guest
+does, and branches on it. Under Quad-wave that is quad-uniform control flow only if
+the value is identical in the quad's four invocations. This holds for every value
+today: user data, quad ballots and quad broadcasts are. It also covers the emitter's
+own loop-limit exit and unreachable-block exit, which hold the status OR. Future pixel
+scalar memory loads must keep it, for example by broadcasting one invocation's result.
 
 **Module.** The module declares `GroupNonUniform`, `GroupNonUniformQuad` and
 `QuadControlKHR` (`SPV_KHR_quad_control`), and the execution modes
@@ -592,9 +621,9 @@ reports such failures for every lane, helpers included, so the two agree.
   so lanes 0-3 always exist;
 - `QuadDerivativesKHR` makes quad operations and derivatives need only quad-uniform
   control flow. The guest's branches are on wave-uniform values, and a wave is a quad,
-  so the host's control flow is quad-uniform wherever a quad operation is emitted. The
-  emitter introduces per-invocation branches only around stores, exports and status
-  writes, which hold no lane operation.
+  so the host's control flow is quad-uniform wherever a quad operation is emitted
+  (given quad-uniform values, below). The emitter's own per-invocation branches, around
+  stores, exports, status writes and demotion, hold no lane operation.
 
 The prologue reads only `SubgroupLocalInvocationId`. There is no `WAVE_LAYOUT` check and
 no required subgroup size: any fragment subgroup size runs the module, as selection
@@ -606,7 +635,9 @@ flush.
 operations, `shaderMaximalReconvergence`, `shaderQuadControl`,
 `shaderDemoteToHelperInvocation` and `fragmentStoresAndAtomics`. It enables
 `VK_KHR_shader_quad_control` with `shaderQuadControl`; otherwise it fails with
-`Error::UnsupportedWave`. `nw_vulkan::gpu::Features` gains `quad_control`.
+`Error::UnsupportedWave`. A vertex module not lowered as `LaneWave` or a pixel module
+not lowered as `QuadWave` fails with `Error::GuestInterface`.
+`nw_vulkan::gpu::Features` gains `quad_control`.
 
 **Not in WP4b.**
 - Buffer accesses with `addtid` (the lane id added to the address, as scratch uses):
@@ -640,7 +671,10 @@ the fragment coordinate, so a helper's inputs are known:
 - **lane-two**: `v_readlane` of lanes 2 and 3;
 - **absent-lane**: `v_readlane` of lane 5;
 - **helper-absent**: `ds_bpermute_b32` where live pixels read their own lane and helpers
-  read lane 5, so only helpers read an absent lane.
+  read lane 5, so only helpers read an absent lane;
+- **wqm-export**: target 1 exported under the live mask, then the final valid-mask
+  export of target 0 still in whole-quad mode. Helpers leave target 1 unwritten, which
+  must not set `UNDEFINED`.
 
 - **Interpreter** (`tests/quad_waves.rs`): every program, at wave32 and wave64, runs on
   five quads as one four-lane wave for each of the 15 helper patterns that leave a live
@@ -651,7 +685,8 @@ the fragment coordinate, so a helper's inputs are known:
   capabilities 61, 68 and 5087, execution modes 5088, 5089 and 6023 and the
   extension, decorates `HelperInvocation` Volatile, and reads no `SubgroupSize`. The
   spill leaves no read of a lane past the quad. Pixel options start EXEC with the live
-  pixels; other stages with every lane.
+  pixels; other stages with every lane. A pixel function translated with
+  `InitialExec::All` is refused with `Error::PixelExec`.
 - **SPIR-V validation** (ignored by default): every quad module validates for Vulkan
   1.3.
 - **Device** (ignored by default): `quad_waves_match_the_interpreter_per_quad` draws

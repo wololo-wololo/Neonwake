@@ -3439,7 +3439,7 @@ pub mod graphics_programs {
 /// exports target 0 under the live mask.
 pub mod quad_waves {
     use super::asm::*;
-    use super::graphics_programs::CODE_ADDRESS;
+    pub use super::graphics_programs::CODE_ADDRESS;
     use super::{compile_code, compile_planned};
     use crate::interp::{ExportRecord, Machine};
     use crate::ssa::{Function, Stage, SystemValue};
@@ -3454,7 +3454,7 @@ pub mod quad_waves {
     }
 
     /// Every quad program.
-    pub fn all() -> [QuadProgram; 8] {
+    pub fn all() -> [QuadProgram; 9] {
         use crate::spirv::status::ABSENT_LANE;
         [
             QuadProgram {
@@ -3496,6 +3496,11 @@ pub mod quad_waves {
                 name: "helper-absent",
                 code: helper_absent,
                 status: ABSENT_LANE,
+            },
+            QuadProgram {
+                name: "wqm-export",
+                code: wqm_export,
+                status: 0,
             },
         ]
     }
@@ -3781,6 +3786,21 @@ pub mod quad_waves {
         code.extend(vop3(0x101, 6, vgpr(6), vgpr(7), 10)); // v_cndmask_b32 v6, v6, v7, s[10]
         code.extend(ds(0xB3, 9, 6, 4, 0, 0, 0)); // ds_bpermute_b32 v9, v6, v4
         code.extend(epilogue(wave, [9, 4, 6, 8]));
+        code
+    }
+
+    /// Target 1 exported under the live mask, then the final target 0
+    /// export with the valid mask and done still in whole-quad mode, so the
+    /// helpers' EXEC bits are set at it. Helpers write nothing on the guest,
+    /// so their unwritten target 1 is not an error.
+    pub fn wqm_export(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let mut code = prologue(wave);
+        code.push(sop1(m.mov, EXEC_LO, 10));
+        code.extend(exp(1, 0xF, [3, 2, 4, 3], false, false));
+        code.push(sop1(m.wqm, EXEC_LO, EXEC_LO));
+        code.extend(exp(0, 0xF, [4, 2, 3, 4], true, true));
+        code.push(S_ENDPGM);
         code
     }
 

@@ -840,6 +840,8 @@ pub fn translate_structured(
     }
     let mut func = Function::new(options.wave_size, options.stage, program.address);
     func.partial_waves = partial_waves;
+    func.live_pixel_exec =
+        options.initial_exec == InitialExec::NotSystem(SystemValue::HelperInvocation);
     let entry = func.new_block();
     func.entry = entry;
     func.order.push(entry);

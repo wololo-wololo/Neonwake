@@ -87,6 +87,10 @@ pub mod status {
     /// state the host does not model, so the write was not performed (the
     /// interpreter's `Machine::absent_access`). Loads are performed.
     pub const ABSENT_ACCESS: u32 = 64;
+    /// Pixel: a helper invocation had its EXEC bit set at a buffer store. On
+    /// the guest a helper lane in whole-quad mode performs it; on the host a
+    /// helper's stores have no effect, so the write was not performed.
+    pub const HELPER_WRITE: u32 = 128;
 }
 
 /// Loop iterations one invocation may start, over all loops, before it returns
@@ -149,6 +153,10 @@ pub enum Error {
     /// (the reason): the host's primitive assembly could not stand in for
     /// the primitive it exports.
     Passthrough(&'static str),
+    /// A pixel function not translated with EXEC starting at the live pixels
+    /// ([`Function::live_pixel_exec`]): its helpers would take part in
+    /// ballots, lane reads and EXEC counts.
+    PixelExec,
 }
 
 /// `exp prim`, export target 20 (GFX10+).
@@ -444,6 +452,9 @@ fn emit(
     crate::ssa::verify::verify(function, true).map_err(Error::Invalid)?;
     if !matches!(function.wave_size, 32 | 64) {
         return Err(Error::WaveSize(function.wave_size));
+    }
+    if stage == Stage::Pixel && !function.live_pixel_exec {
+        return Err(Error::PixelExec);
     }
     if function.one_lane && lowering != Some(WaveLowering::LaneWave) {
         return Err(Error::Invalid(
@@ -1120,6 +1131,19 @@ impl<'f> Emitter<'f> {
         inst(&mut self.decorations, op::DECORATE, &words_);
     }
 
+    /// Whether this pixel invocation is a helper: the `HelperInvocation`
+    /// built-in, Volatile, as SPIR-V 1.6 requires of it in a module that can
+    /// demote. Every read is before the module's demotion.
+    fn helper_invocation(&mut self) -> Result<u32, Error> {
+        let fresh = !self.inputs.contains_key(&builtin::HELPER_INVOCATION);
+        let helper = self.builtin(builtin::HELPER_INVOCATION, Type::BOOL)?;
+        if fresh {
+            let variable = self.inputs[&builtin::HELPER_INVOCATION];
+            self.decorate(variable, &[decoration::VOLATILE]);
+        }
+        Ok(helper)
+    }
+
     /// A vertex or pixel system value as u32 bits (see `stage_supports`).
     fn graphics_system_value(&mut self, s: SystemValue) -> Result<u32, Error> {
         let (which, vector, component) = match s {
@@ -1128,16 +1152,9 @@ impl<'f> Emitter<'f> {
                 return self.builtin(builtin::INSTANCE_INDEX, Type::U32);
             }
             SystemValue::FragCoord(c) => (builtin::FRAG_COORD, Type::F32X4, c),
-            // The initial EXEC reads it in the entry block, before any
-            // demotion; Volatile, as SPIR-V 1.6 requires of it in a module
-            // that can demote.
+            // The initial EXEC reads it in the entry block.
             SystemValue::HelperInvocation => {
-                let fresh = !self.inputs.contains_key(&builtin::HELPER_INVOCATION);
-                let helper = self.builtin(builtin::HELPER_INVOCATION, Type::BOOL)?;
-                if fresh {
-                    let variable = self.inputs[&builtin::HELPER_INVOCATION];
-                    self.decorate(variable, &[decoration::VOLATILE]);
-                }
+                let helper = self.helper_invocation()?;
                 let one = self.u32(1)?;
                 let zero = self.u32(0)?;
                 return self.select(Type::U32, helper, one, zero);
@@ -1484,9 +1501,16 @@ impl<'f> Emitter<'f> {
 
     /// Compute: the EXEC operand `exec` of a per-lane memory write with
     /// absent lanes removed; an absent lane whose bit is set sets
-    /// [`status::ABSENT_ACCESS`]. Other stages, and groups of full waves:
-    /// `exec`.
+    /// [`status::ABSENT_ACCESS`]. Pixel: `exec`, and a helper whose bit is
+    /// set sets [`status::HELPER_WRITE`]. Other stages, and groups of full
+    /// waves: `exec`.
     fn present_exec(&mut self, exec: u32) -> Result<u32, Error> {
+        if self.quad_wave() {
+            let helper = self.helper_invocation()?;
+            let helper_active = self.and(exec, helper)?;
+            self.flag(helper_active, status::HELPER_WRITE)?;
+            return Ok(exec);
+        }
         let Some(compute) = &self.builtins().compute else {
             return Ok(exec);
         };
@@ -1736,15 +1760,19 @@ impl<'f> Emitter<'f> {
         }
         // An output a vertex, or a pixel that is written, leaves unwritten is
         // undefined in Vulkan, while the guest's is whatever its export
-        // buffer held.
-        let alive = if self.interface.stage == Stage::Pixel {
+        // buffer held. A helper writes nothing, on the guest too, even when
+        // its EXEC bit was set at the valid-mask export (whole-quad mode).
+        let (alive, writes) = if self.interface.stage == Stage::Pixel {
             self.require_export(self.valid_mask_written)?;
             let bool_type = self.ty(Type::BOOL)?;
             let alive = self.fresh();
             self.emit_to(op::LOAD, bool_type, alive, &[self.alive]);
-            Some(alive)
+            let helper = self.helper_invocation()?;
+            let live = self.emit(op::LOGICAL_NOT, Type::BOOL, &[helper])?;
+            let writes = self.and(alive, live)?;
+            (Some(alive), Some(writes))
         } else {
-            None
+            (None, None)
         };
         let flags: Vec<u32> = self.written.values().copied().collect();
         for written in flags {
@@ -1752,8 +1780,8 @@ impl<'f> Emitter<'f> {
             let done = self.fresh();
             self.emit_to(op::LOAD, bool_type, done, &[written]);
             let missing = self.emit(op::LOGICAL_NOT, Type::BOOL, &[done])?;
-            let missing = match alive {
-                Some(alive) => self.and(missing, alive)?,
+            let missing = match writes {
+                Some(writes) => self.and(missing, writes)?,
                 None => missing,
             };
             self.flag(missing, status::UNDEFINED)?;

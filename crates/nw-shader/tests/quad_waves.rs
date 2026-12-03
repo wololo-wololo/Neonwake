@@ -118,6 +118,7 @@ impl Quad {
             "lane-two" => [self.id(2), self.x[3] + self.y[3], id, x + y],
             "absent-lane" => [0, id, id, id],
             "helper-absent" => [id, id, 4 * k as u32, k as u32],
+            "wqm-export" => [id, x, y, id],
             _ => panic!("no model for {program} (wave{wave})"),
         }
     }
@@ -247,7 +248,8 @@ fn quad_programs_lower_to_quad_wave_modules() {
             let i = module.interface();
             assert_eq!(i.stage, Stage::Pixel);
             assert_eq!(i.wave_lowering, Some(WaveLowering::QuadWave));
-            assert_eq!((i.params, i.targets, i.barycentric), (0, 1, false));
+            let targets = if p.name == "wqm-export" { 0b11 } else { 1 };
+            assert_eq!((i.params, i.targets, i.barycentric), (0, targets, false));
             let code = instructions(&module);
             let has = |opcode: u16, operands: &[u32]| {
                 code.iter()
@@ -309,4 +311,29 @@ fn pixel_waves_start_with_the_live_pixels() {
     let got = run_quad(&f, 0, 0, [true, true, true, false]).unwrap();
     // The first live lane is lane 3, (1, 1).
     assert_eq!(got[3].unwrap()[2], 1 << 16 | 1);
+}
+
+/// A pixel function whose EXEC starts with every lane, helpers included, is
+/// refused: under Quad-wave its helpers would join its ballots.
+#[test]
+fn a_pixel_function_must_start_with_the_live_pixels() {
+    use nw_shader::spirv::{self, Error};
+    use nw_shader::testing::compile_planned;
+    use nw_shader::translate::InitialExec;
+    let program = program("ballots");
+    for wave in [32, 64] {
+        let mut options = quad_waves::options(wave);
+        let (function, plan) =
+            compile_planned(&(program.code)(wave), quad_waves::CODE_ADDRESS, &options).unwrap();
+        assert!(function.live_pixel_exec);
+        assert!(spirv::emit_pixel(&function, &plan).is_ok());
+        options.initial_exec = InitialExec::All;
+        let (function, plan) =
+            compile_planned(&(program.code)(wave), quad_waves::CODE_ADDRESS, &options).unwrap();
+        assert!(!function.live_pixel_exec);
+        assert_eq!(
+            spirv::emit_pixel(&function, &plan).unwrap_err(),
+            Error::PixelExec
+        );
+    }
 }
