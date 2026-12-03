@@ -8,9 +8,11 @@ executor, which keeps its tests and profile.
 
 What it proves: coordinator behavior (roster, safepoints, quiescence, import
 phase transfers, capability ordering and terminal failures) over a model port
-built on real `nw-memory` ownership. What it does not prove: native placement,
-native execution under an epoch, version sealing of in-place native writes,
-GPU handoff or target-title fit. Those gates stay open until #64's provider
+built on real `nw-memory` ownership, and a native Windows x64 guest loop with
+no import that stops at an inserted safepoint poll (see
+[Native safepoint polls](#native-safepoint-polls)). What it does not prove:
+native placement, native guest memory access under an epoch, version sealing
+of in-place native writes, GPU handoff or target-title fit. Those gates stay open until #64's provider
 implements the port below and passes its tests.
 
 ## Decisions
@@ -47,20 +49,22 @@ decoder adapter's explicit classification (separate PR). Every instruction is
 classified before code is admitted; an unknown or invalid decode stops
 admission, it is never skipped.
 
-Planned stop points. Only the participant API exists today; the translator does not yet insert polls or dispatch indirect transfers (next slices):
+Stop points. The translator inserts polls at admitted loop back-edges (see
+[Native safepoint polls](#native-safepoint-polls)); it does not yet dispatch
+indirect transfers, which stay rejected:
 
 | Stop point | Mechanism |
 | --- | --- |
-| Loop headers and backward branch targets | An inserted safepoint poll (`Participant::safepoint`), O(1) and lock-free unless a stop is requested |
+| Backward branches (implemented for one form) | An inserted safepoint poll before the branch: a flag-free inline test of the run's stop flag, then `Participant::safepoint` only when a stop is requested |
 | Indirect transfers (call/jmp through register or memory, RET to a non-local target) | Dispatch through the validated derived-code table, which polls first |
-| Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call. A waiting import leaves the roster as blocked (see Phases) |
+| Import calls | `Participant::call`: the participant parks with its request; a waiting import leaves the roster as blocked (see Phases). Native fixture imports are still host calls and are followed by a poll |
 | Callback entry | Admission check (`Coordinator::enter`); rejected while a service runs |
 
-Once polls are inserted, straight-line code between them is finite because
-function extents are bounded, so every admitted path reaches a stop point in
-bounded work. Until then, the #17 auditor keeps rejecting loops and indirect
-transfers. `SuspendThread`-style
-asynchronous stops are not used.
+Every admitted backward branch is polled, and code between polls is
+straight-line forward code in a bounded function extent, so every admitted
+path reaches a stop point, an import or its return in bounded work. Indirect
+transfers, unconditional back-edges and other loop forms stay rejected.
+`SuspendThread`-style asynchronous stops are not used.
 
 Rejected until separately proved: non-temporal stores (no store-drain proof
 before acknowledgment), self-modifying
@@ -347,13 +351,122 @@ drop, ends the session with `Host` and wakes every waiter. Guest memory access i
 coordinator mutex; the native provider does not route guest accesses through
 it.
 
+## Native safepoint polls
+
+The #17 translator (`audit.rs`) admits one loop form: a backward conditional
+branch (`Jcc rel8` or `Jcc rel32`, any of the 16 conditions) whose target is an
+earlier instruction start of the same function at the same guest stack depth.
+`DEC` of a volatile register (EAX, ECX, EDX, ESI, EDI, 32 or 64 bit) is
+admitted so a loop can count. Rejected as before: forward branches, a branch to
+itself or before the function, unconditional `JMP` back-edges, `LOOP`/`JRCXZ`,
+indirect branches and `DEC` of RSP or a nonvolatile register. A target that is
+not an instruction start is `Range`; one at another stack depth is `Stack`.
+
+Before each admitted branch, and after each import call, the translation
+inserts a poll. Its stack argument (entry RSP + 8, the seventh `Entry`
+argument) is the address of the run's poll cell, a word holding the address
+of the flag to test: the run's cancellation flag, or the coordinator's stop
+flag for `Runtime::run_participant`.
+
+1. Back-edge fast path, flag-free (6 instructions, then the branch):
+   `mov r11, rcx; mov rcx, [rsp+136+depth]; mov rcx, [rcx];
+   movzx ecx, byte [rcx]; jrcxz fast; ...; fast: mov rcx, r11; jcc target`.
+   No flag save, call, lock or atomic read-modify-write. R11 is the scratch
+   register: no admitted encoding reads or writes it, so it is never guest
+   visible (the import and TLS sequences already use it).
+2. Back-edge slow path, when the flag is set: restore RCX, `pushfq`, align
+   the stack (at depth 8) and call `nw_exec_poll`. It saves every volatile
+   integer register and the full FXSAVE state (the same macros as the TLS
+   helper), then calls `nw_exec_safepoint`, which catches panics and asks the
+   run's stop source: the cancellation flag (stop: `Cancelled`), or
+   `Participant::safepoint`, which acknowledges and parks until `resume`, or
+   returns `Cancelled` or `Closed`. Then `popfq` and the branch.
+3. Import poll: after the call returns, `mov r11, [rsp+144]; mov r11, [r11];
+   cmp byte [r11], 0` and the same slow path without the flag save. It
+   changes only R11 and the flags, both dead after a SysV call; RAX, the
+   result, is kept.
+   Imports are therefore also safepoints.
+4. Any sticky error (a stop error from a poll, a failed or panicking import,
+   a TLS helper failure) is recorded once and re-points the run's poll cell
+   at an always-set flag. The poll that sees it returns from the guest frame
+   at once with RSP restored (`xor eax, eax; ret`): after an import that is
+   the next instruction, otherwise the next back-edge. No guest instruction
+   of that frame runs after the poll, a callback's caller leaves at the poll
+   after its import, and nothing unwinds through guest frames. A TLS helper
+   failure is the one sticky error that is not followed by a poll at once:
+   that frame continues straight-line to its next import, poll or return,
+   with no service effects: once a run has a sticky error every service
+   (import, callback or TLS load) returns that error before doing anything,
+   and the poll after the import leaves the frame.
+
+The participant is the guest thread: `run_participant` takes it by value and
+it exits on every path, including a run that fails before entering guest
+code, so it is never left lost. The native runtime's guest memory is not
+routed through the coordinator's port in this slice; that is next slice 3.
+
+The only change to `coordinator.rs` is the crate-internal `Safepoint` trait
+(`stop_flag`, `safepoint`, `exit`) and its implementation for `Participant`,
+so the Windows runtime can hold any participant without being generic.
+
+Costs: a poll's fast path is O(1); the slow path is O(1) plus the
+coordinator's `safepoint` (which parks while stopped). Translation stays O(B)
+for B input bytes: an instruction-start index of two bytes per input byte
+gives each branch target in O(1). A back-edge expands to a fixed 65 bytes at
+stack depth 0 (75 at depth 8, which aligns the stack around the call) and an
+import call to 59 bytes (13 before polls), within the existing 32 KiB
+per-function translation cap (the cap check keeps a 128-byte margin).
+
+Benchmark: a polled loop costs about 2x the same loop without a poll (0.40
+against 0.20 ns/iter), against about 18x for the first version, which saved
+the flags with `PUSHFQ`/`POPFQ` at every back-edge (3.6 ns/iter, review
+measurement). Measured with `cargo test -p nw-exec --release --test process --
+--ignored --nocapture poll_benchmark` on an AMD Ryzen 7 9800X3D, Windows 11,
+release, best of five runs, with no other build or test running (two runs
+agreed within 0.01 ns). Results vary with load: a run on a loaded machine
+measured 1.6x to 3x (review measurement). Each figure runs a
+loop of n iterations (`dec rdi; jnz`) k times inside one call, n * k = 10^8,
+so worker setup is negligible; the translated loop's back-edges (inner and
+outer) are polled with the flag clear, the baseline is the same nested loop in
+inline asm with no poll:
+
+| Loop length n (k runs) | No poll (inline asm) | Translated, polled |
+| --- | --- | --- |
+| 1,000 (100,000) | 0.20 ns/iter | 0.41 ns/iter |
+| 1,000,000 (100) | 0.20 ns/iter | 0.40 ns/iter |
+| 100,000,000 (1) | 0.20 ns/iter | 0.40 ns/iter |
+
+Reading the
+flag through the poll cell, rather than directly, measured no difference
+(0.392 against 0.392 ns/iter at 10^6 in a standalone harness). A loop that
+also makes a translated TLS load costs about 251 to 257 ns/iter (n = 1,000 to
+10^6), dominated by the checked service call; that sequence still saves
+the flags with `PUSHFQ`/`POPFQ` (a few ns, about 1%), and moving them into the
+helper would run the same instructions, so it is unchanged.
+
+Evidence (Windows x64, `nw-exec-probe loops 100` under the process supervisor,
+test `polled_loops_stop_at_safepoints_without_imports_repeat_100_times`; each
+round runs every case below):
+
+| Proof | Result |
+| --- | --- |
+| Counted loops (rel8/rel32, depth 0/8) return 3n for n = 1, 1,000, 1,000,000 | Exact; no slow poll taken |
+| Every poll takes the slow path, then every poll takes the fast path: Windows nonvolatiles and all 16 XMM (mode 0), RDI/RSI/all XMM, RAX and CF (mode 2), the six SysV argument registers including RCX (mode 0, arguments 1 to 6) | Preserved on both paths; exactly 9 slow polls. The helper deliberately clobbers every volatile register before calling Rust, so a missing restore fails deterministically |
+| An entered loop (seen through an import before the loop) is cancelled, at depth 0 and 8 | `Cancelled`, exactly one slow poll |
+| A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed | Exactly one slow poll per stop; `Cancelled` |
+| Cancel while running; close while parked | `Cancelled`; `Closed` |
+| An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
+| A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
+| A TLS load fails (its block is made inaccessible while the guest is held at a safepoint), then the guest requests a write, or a callback that would write | No effect (the callback never runs); the run returns the TLS error (`Permission`) |
+| A loop in a callback is parked, then cancelled | Both frames leave: `Cancelled`, the outer frame's second import never runs, exactly two slow polls |
+| Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 102/1,257/9,881 at depth 8) | `cargo test -p nw-exec --test audit` |
+
 ## Next slices
 
 1. iced-x86 decoder adapter and admitted-instruction classification (separate
    PR, in progress).
-2. Native safepoint polls: translate a bounded backward loop with an inserted
-   poll that calls `Participant::safepoint`, and stop it on Windows without an
-   import.
+2. Native safepoint polls: done for one backward-branch form (above). Other
+   loop forms and indirect transfers wait for the decoder adapter and the
+   derived-code dispatch table.
 3. Replace the model with #64's provider: native alias A write / B read and
    CPU -> real GPU -> CPU exact-byte and version tests. Model tests cannot close
    this gate. Phase drains use the scheduler's `poll`, not `finish`.
@@ -385,6 +498,11 @@ Known limits of this slice, to resolve in those slices:
   recorded.
 - `check` does not see contention; a copy failure after a landed write is
   terminal instead (see the model port).
+- Native polls: one participant serves one run (its callbacks included); a
+  guest thread that makes several runs needs several participants for now.
+  A TLS helper failure leaves its frame at the next import poll, back-edge
+  or return, not at once; services after it have no effect. The benchmark
+  covers one machine and one loop shape.
 - Every import stops all participants, O(P + B) per call. Decision: no fast
   path in this profile, clock reads included — because one stop rule keeps
   every service ordered against guest memory, and no measurement yet shows

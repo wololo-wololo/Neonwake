@@ -21,6 +21,8 @@ pub const MAX_SYMBOLS: usize = 65_536;
 pub const MAX_RELOCATIONS: usize = 1_000_000;
 /// Entries per initialization/finalization array.
 pub const MAX_ARRAY_ENTRIES: usize = 65_536;
+/// Default and maximum array entries across a process (`InspectionLimits::arrays`).
+pub const MAX_PROCESS_ARRAY_ENTRIES: usize = 262_144;
 pub const MAX_STRING_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 4096;
 /// Cumulative copied metadata bytes, charged before allocation/read.
