@@ -592,6 +592,7 @@ impl Dispatcher {
         participant: ParticipantId,
         call: Call,
     ) -> Result<(), Error> {
+        coordinator.check_service(sealed, &self.owner)?;
         let step = match call {
             Call::Import(request) => return self.serve(coordinator, sealed, participant, request),
             Call::Exiting { value } => self.sync.threads.begin_exit(participant, value)?,
