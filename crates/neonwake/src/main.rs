@@ -307,7 +307,7 @@ fn main() -> ExitCode {
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              neonwake inspect-module <file> (non-executing container inspection)\n\
              neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
-             neonwake startup-check <main> [companions...] (bounded admission; no guest execution)\n\
+             neonwake startup-check [--providers <manifest>] <main> [companions...] (bounded admission; no guest execution)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),

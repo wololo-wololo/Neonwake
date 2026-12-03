@@ -29,8 +29,15 @@ impl Drop for Input {
     }
 }
 fn run(inputs: &[&Input]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
-        .arg("startup-check")
+    run_with(None, inputs)
+}
+fn run_with(manifest: Option<&Input>, inputs: &[&Input]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_neonwake"));
+    command.arg("startup-check");
+    if let Some(manifest) = manifest {
+        command.arg("--providers").arg(&manifest.0);
+    }
+    let output = command
         .args(inputs.iter().map(|input| &input.0))
         .output()
         .unwrap();
@@ -41,6 +48,12 @@ fn run(inputs: &[&Input]) -> String {
     assert!(!text.contains("PRIVATE_PROVIDER_SENTINEL"));
     assert!(text.contains(r#""execution":"not-attempted","guest_instructions":0"#));
     assert!(text.contains(r#""worker_exit":0,"capture":"complete""#));
+    let providers = if manifest.is_some() {
+        r#""providers":"manifest""#
+    } else {
+        r#""providers":"none""#
+    };
+    assert!(text.contains(providers), "{text}");
     text
 }
 fn empty() -> Spec {
@@ -65,6 +78,10 @@ fn bounded_link_refusal_preserves_inputs_and_redacts_provider_names() {
         "{text}"
     );
     assert!(text.contains(r#""missing_dependency_records":1"#), "{text}");
+    assert!(
+        text.contains(r#""uncovered_dependency_records":1,"unresolved_symbol_requirements":1,"catalog_bound_symbol_requirements":0"#),
+        "{text}"
+    );
     assert!(text.contains(r#""cleanup_failed":false"#));
     assert_eq!(fs::read(&input.0).unwrap(), original);
 }
@@ -88,7 +105,7 @@ fn diagnostic_link_success_still_refuses_execution_at_increasing_module_counts()
             "{text}"
         );
         assert!(text.contains(&format!(r#""modules":{count},"input_bytes":{total}"#)));
-        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"cleanup_failed":false"#));
+        assert!(text.contains(r#""missing_dependency_records":0,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"cleanup_failed":false"#));
         for (input, original) in inputs.iter().zip(originals) {
             assert_eq!(fs::read(&input.0).unwrap(), original);
         }
@@ -143,4 +160,170 @@ fn parent_validates_module_count_and_resolves_relative_paths_before_worker_cwd_c
                 .contains("private-startup-sentinel")
         );
     }
+}
+
+const FILES: &str = "\
+service FileOpen module 0x102 library 0x7 ABCDEFGHIJK
+service FileClose module 0x102 library 0x7 BCDEFGHIJKL
+service FileRead module 0x102 library 0x7 CDEFGHIJKLM
+service FilePread module 0x102 library 0x7 DEFGHIJKLMN
+service FileSeek module 0x102 library 0x7 EFGHIJKLMNO
+service FileStat module 0x102 library 0x7 FGHIJKLMNOP
+service PathStat module 0x102 library 0x7 GHIJKLMNOPQ
+";
+/// Main imports one file service through module/0x102 and also declares
+/// DT_NEEDED "libmodule.so"; both start as missing dependency records.
+fn importer() -> Spec {
+    let mut spec = Spec::importer();
+    spec.attrs.clear();
+    spec.names.push((1, 0, 0, b"libmodule.so".to_vec()));
+    spec
+}
+
+#[test]
+fn provider_manifest_covers_both_namespaces_and_binds_the_service() {
+    let original = bytes(&importer(), Role::Main);
+    let input = Input::new(&original);
+    let text = run(&[&input]);
+    assert!(text.contains(r#""reason":"missing-dependency""#), "{text}");
+    assert!(
+        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":2,"unresolved_symbol_requirements":1,"catalog_bound_symbol_requirements":0"#),
+        "{text}"
+    );
+    // Module coverage alone leaves the DT_NEEDED uncovered.
+    let manifest = Input::new(format!("{FILES}module module 0x102\n").as_bytes());
+    let text = run_with(Some(&manifest), &[&input]);
+    assert!(text.contains(r#""reason":"missing-dependency""#), "{text}");
+    assert!(
+        text.contains(r#""uncovered_dependency_records":1,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1"#),
+        "{text}"
+    );
+    // Explicit ELF coverage admits it; linking succeeds and execution is refused.
+    let manifest = Input::new(
+        format!("# authored\n{FILES}module module 0x102\nelf libmodule.so module 0x102\n")
+            .as_bytes(),
+    );
+    let before = fs::read(&manifest.0).unwrap();
+    let text = run_with(Some(&manifest), &[&input]);
+    assert!(
+        text.contains(r#""phase":"execution-admission","reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""missing_dependency_records":2,"raw_attribute_records":0,"unresolved_weak_records":0,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"cleanup_failed":false"#),
+        "{text}"
+    );
+    assert_eq!(fs::read(&manifest.0).unwrap(), before);
+    assert_eq!(fs::read(&input.0).unwrap(), original);
+}
+
+#[test]
+fn guest_and_catalog_claims_of_one_dependency_refuse_as_a_conflict() {
+    let mut provider = Spec::provider();
+    provider.symbols.clear();
+    let mut import = Spec::importer();
+    import.attrs.clear();
+    import.symbols.clear();
+    import.relocs.clear();
+    let main = Input::new(&bytes(&import, Role::Main));
+    let companion = Input::new(&bytes(&provider, Role::Shared));
+    assert!(run(&[&main, &companion]).contains("execution-policy-unverified"));
+    let manifest = Input::new(format!("{FILES}module module 0x102\n").as_bytes());
+    let text = run_with(Some(&manifest), &[&main, &companion]);
+    assert!(
+        text.contains(r#""phase":"link","reason":"services-refused""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn manifest_refusals_are_typed_redacted_and_precede_module_input() {
+    let input = Input::new(&bytes(&importer(), Role::Main));
+    let long = "PRIVATE_PROVIDER_SENTINEL".repeat(11);
+    for (text, reason) in [
+        // Unknown directive naming a private-looking identity.
+        (
+            "PRIVATE_PROVIDER_SENTINEL module 0x1\n".to_string(),
+            "manifest-refused",
+        ),
+        // Overlong name.
+        (format!("module {long} 0x1\n"), "manifest-refused"),
+        // Well-formed, but coverage without an implemented provider.
+        (
+            "module PRIVATE_PROVIDER_SENTINEL 0x1\n".to_string(),
+            "catalog-refused",
+        ),
+        // A partial service family.
+        (
+            FILES.lines().skip(1).map(|l| format!("{l}\n")).collect(),
+            "catalog-refused",
+        ),
+    ] {
+        let manifest = Input::new(text.as_bytes());
+        let output = run_with(Some(&manifest), &[&input]);
+        assert!(
+            output.contains(&format!(r#""phase":"providers","reason":"{reason}""#)),
+            "{output}"
+        );
+        // Module inputs are not admitted after a manifest refusal.
+        assert!(output.contains(r#""input_bytes":0"#), "{output}");
+        // No line number, field or manifest byte is echoed.
+        assert!(!output.contains(r#""line""#), "{output}");
+        assert!(!output.contains("PRIVATE_PROVIDER_SENTINEL"), "{output}");
+    }
+    let manifest = Input::new(b"");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest.0)
+        .unwrap();
+    file.set_len((1 << 20) + 1).unwrap();
+    drop(file);
+    assert!(
+        run_with(Some(&manifest), &[&input])
+            .contains(r#""phase":"providers","reason":"manifest-limit""#)
+    );
+    fs::remove_file(&manifest.0).unwrap();
+    assert!(
+        run_with(Some(&manifest), &[&input])
+            .contains(r#""phase":"providers","reason":"manifest-unavailable""#)
+    );
+    // An empty manifest is a valid empty catalog: the dependencies stay missing.
+    let empty = Input::new(b"");
+    assert!(run_with(Some(&empty), &[&input]).contains(r#""reason":"missing-dependency""#));
+}
+
+#[test]
+fn providers_flag_requires_a_manifest_and_at_least_one_input() {
+    let input = Input::new(&bytes(&empty(), Role::Main));
+    for args in [
+        vec!["--providers".into()],
+        vec!["--providers".into(), input.0.clone().into_os_string()],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
+            .arg("startup-check")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            !String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("private-startup-sentinel")
+        );
+    }
+    // A relative manifest path resolves against the parent's directory.
+    let manifest = Input::new(b"# nothing\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
+        .current_dir(manifest.0.parent().unwrap())
+        .arg("startup-check")
+        .arg("--providers")
+        .arg(manifest.0.file_name().unwrap())
+        .arg(&input.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(r#""providers":"manifest""#), "{text}");
+    assert!(text.contains("execution-policy-unverified"), "{text}");
 }

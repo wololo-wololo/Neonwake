@@ -52,6 +52,7 @@ dependencies = [
 name = "neonwake"
 version = "0.1.0"
 dependencies = [
+ "nw-exec",
  "nw-gpu",
  "nw-host",
  "nw-loader",
