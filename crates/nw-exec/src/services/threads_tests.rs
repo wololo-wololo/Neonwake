@@ -40,7 +40,9 @@ const OUT: u64 = DATA + 0x100;
 /// The thread-create attribute record.
 const ATTR: u64 = DATA + 0x80;
 const POOL: u64 = 0x1000_0000;
-const LONG: Duration = Duration::from_secs(20);
+/// Hang guard only: a passing run never comes near it, but 126 debug threads
+/// on a saturated machine can take well over 20 s.
+const LONG: Duration = Duration::from_secs(120);
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 const NIDS: [&[u8]; Service::ALL.len()] = [
