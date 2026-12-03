@@ -2,7 +2,7 @@
 //!
 //! The planner is pure: it reads checked loader descriptors and computes offsets.
 //! It never touches guest memory. TCB/DTV placement is a [`TlsLayout`] parameter,
-//! not a fixed console layout; that layout is a pending joint #63/#64/#66 decision.
+//! not a fixed console layout; the first-profile values are recorded in the doc.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,8 +109,8 @@ impl TlsModuleId {
     }
 }
 
-/// Thread control block parameters. Provisional: the real offsets, and whether a
-/// DTV exists, are a pending joint #63/#64/#66 decision. Offsets are bytes from tp.
+/// Thread control block parameters. The first-profile values (self and DTV
+/// words, FreeBSD DTV) are in docs/TLS_LIFECYCLE.md. Offsets are bytes from tp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TlsLayout {
     /// TCB bytes at and above tp. Nonzero.
