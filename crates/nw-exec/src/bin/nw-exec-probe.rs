@@ -469,7 +469,11 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
                     Error::Cancelled
                 };
                 ensure(result == Err(expected))?;
-                ensure(runtime.safepoint_polls() == polls + resumes + 1)?;
+                // Cancel while running (ending 1) may land before entry: the
+                // pre-entry stack check then ends the run with `Cancelled`
+                // before any guest code, with no poll.
+                let taken = runtime.safepoint_polls() - polls;
+                ensure(taken == resumes + 1 || (ending == 1 && taken == 0))?;
                 ensure(coordinator.failure().is_none())
             })?;
         }
@@ -668,6 +672,7 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
     use nw_exec::coordinator::{AddressMode, Coordinator, ImportId, ModelPort, Reply, Request};
     use nw_exec::{Error, Runtime, audit, fixture as f};
     use nw_memory::{Backend, ByteRange, GuestVa, Memory, MemoryStats, Protection};
+    use std::sync::{Arc, atomic::AtomicBool};
     let at = |index: u64| f::TEXT + index * 4096;
     let functions = vec![
         f::import_frame(at(0), f::GOT),
@@ -675,12 +680,22 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         f::import_loop(at(2)),
         f::callback(),
         f::service_function(at(4)),
+        f::import_keeps_slot(at(5)),
     ];
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
     let runtime = Runtime::new(audit(&program, &declarations)?)?;
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    // A fixture import (operation 0, a TLS read) returns RDX = 0: the guest
+    // returns RAX + RDX, exactly the TLS word.
+    let fixture = runtime.run(
+        declarations[0].address,
+        [0; 6],
+        &0x0123_4567u64.to_le_bytes(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    ensure(fixture == Ok(0x0123_4567))?;
     let ids = [GuestVa(f::GOT), GuestVa(f::GOT2)].map(|slot| runtime.import_id(slot));
     ensure(ids == [Some(ImportId(0)), Some(ImportId(1))])?;
     ensure(runtime.import_id(GuestVa(f::GOT + 16)).is_none())?;
@@ -693,6 +708,14 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         backing,
         0,
         Protection::ReadWrite,
+    )?;
+    // A read-only stack window, for the stack precondition.
+    let read_only = model.allocate(4096)?;
+    model.map(
+        ByteRange::new(GuestVa(0x30000), 4096)?,
+        read_only,
+        0,
+        Protection::Read,
     )?;
     let stacks = [GuestVa(0x20ff8), GuestVa(0x21ff8)];
     let rsp = |stack: GuestVa| GuestVa(stack.0 - 16);
@@ -925,28 +948,79 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
         ensure(reentry == Some(Error::Reentry) && results == [Ok(5)])?;
         ensure(runtime.import_calls() == calls + 1)?;
         close(&coordinator)?;
-        // A misaligned stack fails before entry, and a stack outside the
-        // port's memory fails the frame copy: neither posts a request, and
-        // both participants exit.
+        // The stack precondition is checked before entry: a misaligned
+        // stack is `Stack`; an unmapped or read-only one fails the 16-byte
+        // check write, even for a function with no import (the callback);
+        // no guest code runs (no import is counted), no request is posted,
+        // and every participant exits.
         let coordinator = start()?;
+        let calls = runtime.import_calls();
         let entry = declarations[0].address;
+        let leaf = declarations[3].address;
         let misaligned =
             runtime.run_participant(entry, args, &[], coordinator.enter()?, GuestVa(0x20ff0));
         let unmapped =
             runtime.run_participant(entry, args, &[], coordinator.enter()?, GuestVa(0x40ff8));
+        let leaf_unmapped =
+            runtime.run_participant(leaf, args, &[], coordinator.enter()?, GuestVa(0x40ff8));
+        let read_only =
+            runtime.run_participant(leaf, args, &[], coordinator.enter()?, GuestVa(0x30ff8));
         ensure(misaligned == Err(Error::Stack))?;
-        ensure(unmapped == Err(Error::Memory(nw_memory::Error::OutOfBounds)))?;
+        let out_of_bounds = Err(Error::Memory(nw_memory::Error::OutOfBounds));
+        ensure(unmapped == out_of_bounds && leaf_unmapped == out_of_bounds)?;
+        ensure(read_only == Err(Error::Memory(nw_memory::Error::Permission)))?;
+        ensure(runtime.import_calls() == calls)?;
         let sealed = epoch(&coordinator)?;
         ensure(sealed.requests().count() == 0)?;
         coordinator.close(sealed).map_err(|e| e.1)?;
         ensure(coordinator.failure().is_none())?;
+        // Two concurrent runs with one stack: exactly one is `Stack` before
+        // entry, the other posts the only request and takes its reply.
+        let coordinator = start()?;
+        let (a, b) = (coordinator.enter()?, coordinator.enter()?);
+        let runs = vec![(entry, args, a, stacks[0]), (entry, args, b, stacks[0])];
+        let (requests, results) = with_runs(&runtime, &coordinator, runs, || {
+            let mut sealed = epoch(&coordinator)?;
+            let requests: Vec<_> = sealed.requests().collect();
+            for (id, _) in &requests {
+                coordinator.respond(&mut sealed, *id, Reply::Return { rax: RAX, rdx: RDX })?;
+            }
+            coordinator.resume(sealed).map_err(|e| e.1)?;
+            Ok(requests.len())
+        })?;
+        ensure(requests == 1)?;
+        let mut sorted = results.clone();
+        sorted.sort_by_key(|r| r.is_ok());
+        ensure(sorted == [Err(Error::Stack), Ok(RAX + RDX)])?;
+        close(&coordinator)?;
+        // The frame copy is one-way: a service that overwrites the copied
+        // seventh argument does not change the guest's own stack slot.
+        let coordinator = start()?;
+        let participant = coordinator.enter()?;
+        let id = participant.id();
+        let runs = vec![(declarations[5].address, args, participant, stacks[0])];
+        let ((), results) = with_runs(&runtime, &coordinator, runs, || {
+            let mut sealed = epoch(&coordinator)?;
+            let at = sealed
+                .requests()
+                .next()
+                .map(|r| r.1.rsp)
+                .ok_or(Error::Host)?;
+            coordinator.service(&mut sealed, |access| {
+                access.write(GuestVa(at.0 + 8), &u64::MAX.to_le_bytes())
+            })?;
+            coordinator.respond(&mut sealed, id, Reply::Return { rax: RAX, rdx: RDX })?;
+            coordinator.resume(sealed).map_err(|e| e.1)
+        })?;
+        ensure(results == [Ok(f::SEVENTH)])?;
+        close(&coordinator)?;
         ensure(memory.stats()? == baseline)?;
     }
     runtime.close()?;
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
     println!(
-        "imports passed rounds={rounds} exact=2 loop={LOOP}x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=2"
+        "imports passed rounds={rounds} exact=2 loop={LOOP}x2 blocked=1 abort=1 cancel-close=3 callbacks=rejected stack=6 one-way=1 fixture-rdx=0"
     );
     eprintln!("loop epochs: {loop_epochs}");
     Ok(())

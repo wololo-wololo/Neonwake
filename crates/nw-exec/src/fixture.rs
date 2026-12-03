@@ -258,6 +258,15 @@ fn call_slot(code: &mut Vec<u8>, address: u64, slot: u64) {
 pub const IMPORT_FRAME_RETURN: u64 = 20;
 /// The seventh argument [`import_frame`] passes on the stack.
 pub const SEVENTH: u64 = 0x7ead_beef;
+/// Like [`import_frame`] through `GOT`, but returns the guest's own stack
+/// argument slot as it reads it after the import (`add rsp, 8; mov rax,
+/// [rsp-8]; ret`): `SEVENTH` unless something wrote the guest's frame.
+pub fn import_keeps_slot(address: u64) -> Vec<u8> {
+    let mut code = import_frame(address, GOT);
+    code.truncate(IMPORT_FRAME_RETURN as usize);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3]);
+    code
+}
 /// `mov eax, SEVENTH; mov [rsp-8], rax; sub rsp, 8; call [rip+slot];
 /// add rax, rdx; add rsp, 8; ret`: one import with the caller's six argument
 /// registers and a seventh, stack, argument; returns the result's RAX + RDX.

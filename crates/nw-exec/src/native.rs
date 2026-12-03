@@ -31,7 +31,9 @@ pub(crate) unsafe fn invoke(address: usize, args: [u64; 6], poll: u64) -> u64 {
     // points to, and calls only `nw_exec_import_entry`, `nw_exec_tls_load`
     // and `nw_exec_poll`. `nw_exec_import_entry` reads only its own frame and
     // the guest's stack argument slot, which is in the translation's frame
-    // (`Translation` places it at [rsp + 128] at the call), and calls
+    // (`Translation` places it at [rsp + 128] at the call; the stub reads it
+    // at `audit::IMPORT_SLOT`, and imports are admitted only at
+    // `audit::IMPORT_DEPTH`, where it is guest data), and calls
     // `nw_exec_import` with a 16-byte aligned stack, passing that slot's value
     // and the site number as integers; the result pair is returned in RAX:RDX,
     // the SysV return registers of `nw_exec_import`'s `Pair`. By the
@@ -204,13 +206,15 @@ nw_exec_sentinels:
 
 // Target of every translated import call. On entry R10D is the call site's
 // number, [rsp] returns into the translation, RSP is 8 mod 16 and the guest's
-// stack argument slot is at [rsp+8+128] (see `Translation`). Calls
-// nw_exec_import(six argument registers, that slot, the site) with a 16-byte
-// aligned stack and returns its RAX:RDX pair. Every other register is as
-// SysV leaves it after a call: R10 and R11 are never guest visible.
+// stack argument slot is at [rsp+IMPORT_SLOT]: imports are admitted only at
+// guest stack depth IMPORT_DEPTH (8), where that slot is guest data (see
+// `audit::IMPORT_DEPTH`). Calls nw_exec_import(six argument registers, that
+// slot, the site) with a 16-byte aligned stack and returns its RAX:RDX pair.
+// Every other register is as SysV leaves it after a call: R10 and R11 are
+// never guest visible.
 .global nw_exec_import_entry
 nw_exec_import_entry:
-    mov r11, [rsp+136]
+    mov r11, [rsp+{import_slot}]
     sub rsp, 8
     push r10
     push r11
@@ -254,7 +258,8 @@ nw_exec_poll:
     .p2align 4
 nw_exec_ones:
     .quad -1,-1
-"#
+"#,
+    import_slot = const crate::audit::IMPORT_SLOT,
 );
 unsafe extern "C" {
     fn nw_exec_sentinels(address: usize, callback: u64, guest_mode: u64, poll: u64) -> u64;

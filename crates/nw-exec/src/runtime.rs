@@ -4,9 +4,9 @@ use crate::{Error, Plan, native};
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
@@ -67,7 +67,29 @@ pub struct Runtime {
     tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
     polls: Arc<AtomicU64>,
+    /// Guest stacks of live participant runs (at most 64, one per slot).
+    stacks: Mutex<BTreeSet<u64>>,
 }
+
+/// A live participant run's claim on its guest stack; a second concurrent
+/// run with the same stack is [`Error::Stack`]. Released on drop.
+struct StackClaim<'a>(&'a Mutex<BTreeSet<u64>>, u64);
+impl<'a> StackClaim<'a> {
+    fn new(stacks: &'a Mutex<BTreeSet<u64>>, stack: u64) -> Result<Self, Error> {
+        let mut set = stacks.lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(stack) {
+            return Err(Error::Stack);
+        }
+        Ok(Self(stacks, stack))
+    }
+}
+impl Drop for StackClaim<'_> {
+    fn drop(&mut self) {
+        let mut set = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.1);
+    }
+}
+
 struct State {
     memory: Memory,
     tls: GuestVa,
@@ -122,6 +144,7 @@ impl Runtime {
             tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
             polls: Arc::new(AtomicU64::new(0)),
+            stacks: Mutex::new(BTreeSet::new()),
         })
     }
     pub fn import_calls(&self) -> u64 {
@@ -171,8 +194,13 @@ impl Runtime {
     /// An `Err` from the call or the copy ends the run with that error.
     /// Guest callbacks are not available: a reply cannot call guest code.
     ///
-    /// The participant exits when the run ends, including when it fails before
-    /// entering guest code. A misaligned `stack` is [`Error::Stack`].
+    /// `stack` must be distinct for each concurrent run (each run's frame copy
+    /// lives there): a second live participant run of this runtime with the
+    /// same `stack` is [`Error::Stack`]. It is checked before entry with one 16-byte
+    /// [`Participant::write`] (O(1)), so an unmapped or read-only stack fails
+    /// before any guest code runs, even in a run that makes no import. A
+    /// misaligned `stack` is [`Error::Stack`]. The participant exits when the
+    /// run ends, including when it fails before entering guest code.
     pub fn run_participant<P: MemoryPort + 'static>(
         &self,
         entry: GuestVa,
@@ -182,12 +210,17 @@ impl Runtime {
         stack: GuestVa,
     ) -> Result<u64, Error> {
         let rsp = stack.0.checked_sub(16).map(GuestVa);
-        let guest = Guest {
+        let mut guest = Guest {
             participant: Some(Box::new(participant)),
             rsp: rsp.unwrap_or(GuestVa(0)),
         };
         if stack.0 % 16 != 8 || rsp.is_none() {
             return Err(Error::Stack);
+        }
+        // One run per stack at a time, O(log R) for R live participant runs.
+        let _stack = StackClaim::new(&self.stacks, stack.0)?;
+        if let Some(participant) = guest.participant.as_mut() {
+            participant.write(guest.rsp, &[0; 16])?;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.run_checked(

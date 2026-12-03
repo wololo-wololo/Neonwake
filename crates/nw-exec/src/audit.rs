@@ -203,6 +203,19 @@ const MAX_EXPANSION: usize = 128;
 /// entry RSP: the relocated red zone. The poll cell's address is at
 /// entry RSP + 8.
 const RED_ZONE: usize = 128;
+/// The only guest stack depth at which an import call is admitted. There the
+/// guest's `[rsp]` (its seventh argument slot) is the 8 bytes it reserved
+/// with `sub rsp, 8`: guest data. At depth 0 it would be the entry's return
+/// address, a host address, so admitting another depth needs a new proof.
+pub(crate) const IMPORT_DEPTH: usize = 8;
+/// Where `nw_exec_import_entry` reads that slot: `[rsp + IMPORT_SLOT]` on
+/// entry, past the return address its call pushed (8) and the relocated red
+/// zone (guest stack addresses below the entry RSP are physical addresses,
+/// and the translation lowers RSP by `RED_ZONE`).
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const IMPORT_SLOT: usize = RED_ZONE + 8;
+// The stub's offset and the guard below are proved only for depth 8.
+const _: () = assert!(IMPORT_DEPTH == 8 && IMPORT_SLOT == 136);
 /// `starts` packs `translated offset << 1 | (depth == 8)` into a `u16`, with
 /// `NOT_START` for bytes that do not begin an instruction.
 const NOT_START: u16 = u16::MAX;
@@ -284,13 +297,13 @@ fn back_edge(
 /// cell at a set flag, so the frame leaves here instead of running more guest
 /// code.
 fn import_poll(out: &mut Vec<u8>, polls: &mut Vec<usize>) {
-    let cell = (RED_ZONE + 8 + 8) as i32;
+    let cell = (RED_ZONE + IMPORT_DEPTH + 8) as i32;
     // mov r11, [rsp+cell]; mov r11, [r11]; cmp byte [r11], 0; je continue.
     out.extend_from_slice(&[0x4c, 0x8b, 0x9c, 0x24]);
     out.extend_from_slice(&cell.to_le_bytes());
     out.extend_from_slice(&[0x4d, 0x8b, 0x1b, 0x41, 0x80, 0x3b, 0, 0x74, 0]);
     let skip = out.len() - 1;
-    slow_poll(out, polls, false, RED_ZONE + 8);
+    slow_poll(out, polls, false, RED_ZONE + IMPORT_DEPTH);
     out[skip] = (out.len() - skip - 1) as u8;
 }
 
@@ -422,7 +435,7 @@ fn translate(
                 continue;
             }
             // RIP-relative call through a loader-resolved, pinned import slot.
-            [0xff, 0x15, a, b, c, d, ..] if stack == 8 => {
+            [0xff, 0x15, a, b, c, d, ..] if stack == IMPORT_DEPTH => {
                 let next = address.0.checked_add(at as u64 + 6).ok_or(Error::Range)?;
                 let slot = next
                     .checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as i64)
