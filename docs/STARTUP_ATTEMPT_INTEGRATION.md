@@ -12,8 +12,8 @@ The focused runtime changes merge without conflict. An additional authored
 Machine session fixture connects process callback cleanup to reported execution:
 a normal callback preserves the root return value and exact instruction/budget
 totals; a callback that writes a marker then encounters an unsupported instruction
-preserves the marker, exact failure PC/phase and completed prefix through worker
-retirement. Both canonical storage paths are covered. This test adds no runtime
+preserves the marker, exact failure PC/phase and completed prefix through guest
+thread and session teardown. Both canonical storage paths are covered. This test adds no runtime
 algorithm or cost.
 
 The real-file `startup-check` must be rerun on this combined source, with private
