@@ -8,6 +8,7 @@ pub mod dynamic;
 pub mod linkage;
 mod payload;
 mod programs;
+pub mod relocation;
 pub mod sparse;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;
