@@ -6,7 +6,7 @@
 //! expectations worked out from the subgroup alone; the emitted modules are
 //! validated with `spirv-val` (ignored without the Vulkan SDK) and executed
 //! by a small SPIR-V evaluator here, since no device available runs a
-//! wave64 `Native` mesh module (the RTX 5090's subgroup is 32).
+//! wave64 `Native` mesh module (the NVIDIA devices available have 32-lane subgroups only).
 
 #[path = "mesh/eval.rs"]
 mod eval;

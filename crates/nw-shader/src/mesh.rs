@@ -73,8 +73,8 @@ impl MeshLowering {
 /// `subgroupSizeControl`, `computeFullSubgroups`, which Vulkan applies to
 /// mesh stages too, BASIC and BALLOT, `shaderMaximalReconvergence`).
 /// `Paired` is not a candidate: the mesh emitter does not implement it
-/// (`module_cache::Error::MeshLowering`), so a 32-lane-only device (RTX
-/// 5090) rejects a wave64 program naming `SubgroupSize(64)`. The mesh
+/// (`module_cache::Error::MeshLowering`), so a 32-lane-only device (both
+/// NVIDIA GPUs available) rejects a wave64 program naming `SubgroupSize(64)`. The mesh
 /// limits (workgroup size, outputs, shared and output memory) are not
 /// device facts here: [`MeshRequirements`] carry them to the Vulkan gate.
 ///
