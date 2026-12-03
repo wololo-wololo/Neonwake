@@ -53,9 +53,9 @@ impl Port for Memory {
 /// both sides. Sizes are multiples of `LAYOUT_PAGE`; `base` is a multiple of
 /// `max(LAYOUT_PAGE, plan alignment)`. The window must not overlap the fixture
 /// runtime's TLS range `[0x6000_0000, SERVICE)` (rejected) or any other planned
-/// placement (not checkable: there is no reservation). Creation fails with
-/// `Memory(Busy)`, rolled back and retryable, while another thread is mapping
-/// or holds a mapping snapshot.
+/// placement (not checkable: there is no reservation). A concurrent mapping or
+/// snapshot can make creation or its rollback Busy; retain [`PoolCreateError`]
+/// and finish its cleanup before retrying at the same addresses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PoolConfig {
     pub base: GuestVa,
@@ -75,6 +75,92 @@ fn release(port: &impl Port, region: &mut Region) -> Result<(), MemoryError> {
         region.mapping = None;
     }
     port.free(region.backing)
+}
+
+/// Keeps every resource whose release failed, including an unmapped backing
+/// whose free failed. Successful releases are never attempted again.
+fn release_regions(port: &impl Port, regions: &mut Vec<Region>) -> Result<(), MemoryError> {
+    let mut first = None;
+    regions.retain_mut(|region| match release(port, region) {
+        Ok(()) => false,
+        Err(error) => {
+            first.get_or_insert(error);
+            true
+        }
+    });
+    first.map_or(Ok(()), Err)
+}
+
+struct Cleanup {
+    memory: Memory,
+    regions: Vec<Region>,
+}
+
+/// Failed pool construction, with ownership of any incomplete rollback.
+/// Keep this value and call [`Self::retry_cleanup`] after a blocking mapping
+/// snapshot or lease ends. Dropping it attempts cleanup once; if still blocked,
+/// the remaining resources stay in `Memory` until shutdown. Dropping an error
+/// therefore does not prove rollback completed.
+#[must_use = "retain and retry incomplete pool cleanup before reusing its address range"]
+pub struct PoolCreateError {
+    error: Error,
+    cleanup: Option<Cleanup>,
+}
+
+impl PoolCreateError {
+    /// The original failure, including the first rollback failure if present.
+    pub fn error(&self) -> Error {
+        self.error
+    }
+    /// Number of owned backing/mapping records still awaiting cleanup (<=128).
+    pub fn pending_regions(&self) -> usize {
+        self.cleanup
+            .as_ref()
+            .map_or(0, |cleanup| cleanup.regions.len())
+    }
+    /// Retry remaining releases without waiting. O(T) metadata traversal and
+    /// at most 2T unmap/free calls for T retained regions: tree operations add
+    /// O(T(log M + log B)) for M mappings/B backings, plus host release costs.
+    /// Success means all construction resources were released. Failure keeps
+    /// the unfinished records for another attempt.
+    pub fn retry_cleanup(&mut self) -> Result<(), Error> {
+        let Some(cleanup) = &self.cleanup else {
+            return Ok(());
+        };
+        let memory = cleanup.memory.clone();
+        self.retry_cleanup_with(&memory)
+    }
+    fn retry_cleanup_with(&mut self, port: &impl Port) -> Result<(), Error> {
+        if let Some(cleanup) = &mut self.cleanup {
+            release_regions(port, &mut cleanup.regions)?;
+            self.cleanup = None;
+        }
+        Ok(())
+    }
+}
+
+impl From<Error> for PoolCreateError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            cleanup: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for PoolCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolCreateError")
+            .field("error", &self.error)
+            .field("pending_regions", &self.pending_regions())
+            .finish()
+    }
+}
+
+impl Drop for PoolCreateError {
+    fn drop(&mut self) {
+        let _ = self.retry_cleanup();
+    }
 }
 fn add_region(
     port: &impl Port,
@@ -143,7 +229,8 @@ pub struct ThreadPool {
 impl ThreadPool {
     /// Maps every slot's stack and TLS block, then checks that the guard gaps
     /// hold no other mapping. `templates[i]` is module i's initialized bytes.
-    /// On failure everything already created is unmapped and freed.
+    /// On failure releases what it can; [`PoolCreateError`] retains ownership
+    /// of any blocked cleanup so the caller can retry without losing handles.
     /// O(S + K) to build the image, plus O(T) backings/mappings and one O(M)
     /// mapping-table read for T slots and M existing mappings.
     pub fn new(
@@ -151,7 +238,7 @@ impl ThreadPool {
         plan: StaticTlsPlan,
         templates: &[&[u8]],
         config: PoolConfig,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, PoolCreateError> {
         Self::new_with(memory, memory, plan, templates, config)
     }
     fn new_with(
@@ -160,7 +247,7 @@ impl ThreadPool {
         plan: StaticTlsPlan,
         templates: &[&[u8]],
         config: PoolConfig,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, PoolCreateError> {
         let unit = LAYOUT_PAGE.max(plan.alignment());
         if config.slots == 0
             || config.slots > MAX_THREAD_SLOTS
@@ -172,7 +259,7 @@ impl ThreadPool {
             || !config.guard_bytes.is_multiple_of(LAYOUT_PAGE)
             || !config.base.0.is_multiple_of(unit)
         {
-            return Err(Error::Config);
+            return Err(Error::Config.into());
         }
         // Bounded by the caps above and in the plan.
         let block_offset = round_up(2 * config.guard_bytes + config.stack_bytes, unit)?;
@@ -182,7 +269,7 @@ impl ThreadPool {
             .and_then(|size| config.base.0.checked_add(size))
             .ok_or(Error::Overflow)?;
         if config.base.0 < FIXTURE_TLS.end && FIXTURE_TLS.start < end {
-            return Err(Error::Config);
+            return Err(Error::Config.into());
         }
         let image = image(&plan, templates)?;
 
@@ -205,15 +292,15 @@ impl ThreadPool {
             only_owned(memory, config.base.0, end, regions.len())
         })();
         if let Err(cause) = created {
-            let mut cleanup = None;
-            for region in regions.iter_mut().rev() {
-                if let Err(error) = release(port, region) {
-                    cleanup.get_or_insert(error);
-                }
-            }
-            return Err(match cleanup {
-                Some(cleanup) => Error::Rollback { cause, cleanup },
-                None => Error::Memory(cause),
+            return Err(match release_regions(port, &mut regions) {
+                Err(cleanup) => PoolCreateError {
+                    error: Error::Rollback { cause, cleanup },
+                    cleanup: Some(Cleanup {
+                        memory: memory.clone(),
+                        regions,
+                    }),
+                },
+                Ok(()) => Error::Memory(cause).into(),
             });
         }
         Ok(Self {
@@ -304,16 +391,7 @@ impl ThreadPool {
             return Err(Error::Busy);
         }
         self.slots.clear();
-        let mut first = None;
-        self.regions
-            .retain_mut(|region| match release(port, region) {
-                Ok(()) => false,
-                Err(error) => {
-                    first.get_or_insert(error);
-                    true
-                }
-            });
-        first.map_or(Ok(()), |error| Err(error.into()))
+        release_regions(port, &mut self.regions).map_err(Error::from)
     }
 
     pub fn plan(&self) -> &StaticTlsPlan {
