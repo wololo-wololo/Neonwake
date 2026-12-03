@@ -156,7 +156,7 @@ fn gpu_phase_drop_is_terminal_and_foreign_scheduler_is_rejected() {
         .expect("supported GPU required");
     let memory = Memory::new(64);
     let backing = memory.allocate(64).unwrap();
-    memory
+    let mapping = memory
         .map(
             ByteRange::new(GuestVa(0x1000), 64).unwrap(),
             backing,
@@ -179,16 +179,30 @@ fn gpu_phase_drop_is_terminal_and_foreign_scheduler_is_rejected() {
         _ => panic!("foreign scheduler accepted"),
     };
     let mut scheduler = Scheduler::new(memory.clone(), device, 1, 4096).unwrap();
-    let phase = c
+    let mut phase = c
         .begin_gpu(sealed, &mut scheduler)
         .map_err(|e| e.1)
         .unwrap();
+    phase
+        .submit(
+            &[Binding {
+                mapping,
+                range: ByteRange::new(GuestVa(0x1000), 64).unwrap(),
+                write: true,
+            }],
+            &[Operation::Transform { words: 0 }],
+        )
+        .unwrap();
+    // Drop before any completion observation: neither the phase nor scheduler
+    // may treat this potentially running dispatch as completed/cancelled.
     drop(phase);
     assert_eq!(c.failure(), Some(Error::Closed));
     assert_eq!(
         memory.write_exact(GuestVa(0x1000), &[1]),
         Err(nw_memory::Error::Shutdown)
     );
-    scheduler.finish().unwrap();
+    assert_eq!(scheduler.stats().live_batches, 1);
+    drop(scheduler);
+    assert_eq!(memory.pending_operations().unwrap(), 1);
     foreign.finish().unwrap();
 }
