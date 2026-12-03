@@ -7,7 +7,7 @@
 use nw_loader::container::sparse::LAYOUT_PAGE;
 use nw_memory::{BackingId, ByteRange, Error as MemoryError, GuestVa, Mapping, Memory, Protection};
 
-use super::{Error, StaticTlsPlan, WORD, fresh, round_up};
+use super::{Error, StaticTlsPlan, TcbGuard, WORD, fresh, round_up};
 
 /// Slot bound: one bit per slot in the busy mask, and the coordinator's
 /// participant limit.
@@ -219,6 +219,7 @@ pub struct ThreadBlock {
     block: ByteRange,
     stack: ByteRange,
     errno: GuestVa,
+    tcb: TcbGuard,
 }
 impl ThreadBlock {
     /// Guest thread pointer: the TCB start, above the static TLS area.
@@ -240,6 +241,10 @@ impl ThreadBlock {
     pub fn errno(&self) -> GuestVa {
         self.errno
     }
+    /// The pool's emulator-written TCB/DTV words, this block's included.
+    pub fn tcb(&self) -> TcbGuard {
+        self.tcb
+    }
 }
 
 /// Read-only identity of one live start, not ownership of its slot.
@@ -259,6 +264,7 @@ pub struct ThreadPool {
     slots: Vec<Slot>,
     regions: Vec<Region>,
     busy: u64,
+    tcb: TcbGuard,
 }
 
 impl ThreadPool {
@@ -340,6 +346,7 @@ impl ThreadPool {
                 Ok(()) => Error::Memory(cause).into(),
             });
         }
+        let tcb = TcbGuard::new(&plan, slots[0].tp, stride, slots.len());
         Ok(Self {
             memory: memory.clone(),
             plan,
@@ -347,6 +354,7 @@ impl ThreadPool {
             slots,
             regions,
             busy: 0,
+            tcb,
         })
     }
 
@@ -401,6 +409,7 @@ impl ThreadPool {
             block: ByteRange::new(slot.block, self.plan.block_bytes()).map_err(Error::from)?,
             stack: slot.stack,
             errno: slot.errno,
+            tcb: self.tcb,
         };
         write(slot.block, &bytes)?;
         self.slots[index].token = token;

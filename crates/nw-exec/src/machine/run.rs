@@ -95,6 +95,7 @@ impl Machine {
             let mut r = Registers {
                 rip: entry.pc.0,
                 fs: entry.tp.0,
+                tcb: entry.tcb,
                 ..Registers::default()
             };
             r.gpr[4] = entry.rsp.0;
@@ -126,7 +127,7 @@ impl Machine {
                             // The service may have modified its return slot. Read
                             // canonical bytes now; never restore an old frame copy.
                             let mut bytes = [0; 8];
-                            p.read(guest_range(r.gpr[4], 8)?, &mut bytes)?;
+                            p.read(access(r.tcb, r.gpr[4], 8, false)?, &mut bytes)?;
                             let target = u64::from_le_bytes(bytes);
                             if target != RETURN_SENTINEL.0 {
                                 self.target(target)?;
@@ -151,7 +152,10 @@ impl Machine {
                             let at = (r.gpr[4].checked_sub(128).ok_or(Error::Stack)? & !15)
                                 .checked_sub(8)
                                 .ok_or(Error::Stack)?;
-                            p.write(guest_range(at, 8)?, &RETURN_SENTINEL.0.to_le_bytes())?;
+                            p.write(
+                                access(r.tcb, at, 8, true)?,
+                                &RETURN_SENTINEL.0.to_le_bytes(),
+                            )?;
                             frames.push(Continuation {
                                 saved: r,
                                 expected_rsp: at + 8,

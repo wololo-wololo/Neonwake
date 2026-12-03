@@ -98,6 +98,52 @@ and no donor offset is treated as console truth:
   Implemented: `ThreadBlock::tp` is a `GuestVa` and the pool reads and writes
   guest memory only through `nw-memory`; nothing in `tls` touches FS/GS.
 
+## Initial-thread TCB admission (#140)
+
+The layout above is a parameter for authored work. It is not proof of the
+console TCB. Only one TCB field has independent public evidence: the
+[x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI) TLS model requires
+`%fs:0` to hold the thread pointer itself, so a load of tp + 0 yields tp.
+The static TLS blocks below tp also follow public specifications. Their
+offsets come from the Variant II rule. Each template's initialized bytes and
+zero tail come from PT_TLS `p_filesz`/`p_memsz`
+([gABI program header](https://gabi.xinuos.com/elf/07-pheader.html)). Module
+identities are minted by the plan and checked by generation. The DTV pointer,
+the thread-library word, the DTV itself and any errno word are donor layout
+choices with no console evidence.
+
+`TcbGuard` turns that into a first-stop refusal. Every `ThreadPool` records
+its slots' tp geometry and guarded extent: the bytes at and above each tp
+that the plan writes (TCB, DTV padding and DTV). `ThreadBlock::tcb` and
+`Entry::tcb` carry the guard. Each Machine memory access checks it in O(1),
+including operand, stack, atomic and vector accesses and accesses by a
+constructor or callback. The only admitted access is an 8-byte read of a
+slot's tp + 0, and only when the layout's self word is at 0. Any other read,
+write or atomic that overlaps any slot's extent fails before memory is
+touched, including another live thread's words. The error is
+`Error::Tls(tls::Error::UnprovenTcb)` (`tls-unproven-tcb-word`). This covers
+FS-relative operands and the same words reached through the loaded self
+pointer. The static TLS service, errno word and stacks lie outside the extent.
+An `Entry` built without a pool (the fixture page or authored registers)
+carries `TcbGuard::NONE`, because no emulator-written TCB exists there. The
+native fixture runtime already admits only FS displacements from -64 to -8.
+
+Admitting another word is a deliberate code change. It needs the evidence
+listed in [the TCB and argument evidence gates](STARTUP_TCB_ARGUMENT_EVIDENCE.md).
+Guest-owned initialization of a word, such as a thread library storing its
+own record, is also refused until that word's meaning and owner are proven.
+
+Tests: `tcb_guard_refuses_every_unproven_control_word_of_every_slot` compares
+every address around four slots and every access width against a
+brute-force oracle. It covers the exact first profile, a wider TCB and a
+non-zero self word. The `initial_abi` Machine tests use both canonical
+backends to cover the self word, a static TLS read through it, the DTV and
+thread words, narrow, straddling and write accesses, created threads reading
+another thread's words, and a constructor refused before the entry. Cost:
+at most one division and five comparisons per guest memory access, with no
+allocation. The guard adds 40 bytes to each `Registers`, `Entry`,
+`ThreadBlock` and `ThreadPool`.
+
 ## Canonical execution update (3 December 2026)
 
 `GuestThread` is portable and `run_machine` consumes the existing owner through

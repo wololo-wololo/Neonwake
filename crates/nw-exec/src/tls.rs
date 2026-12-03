@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nw_loader::container::dynamic::Tls;
+use nw_memory::GuestVa;
 
 mod entry;
 mod pool;
@@ -76,6 +77,9 @@ pub enum Error {
     /// A return to the entry's sentinel with a stack pointer other than the
     /// entry RSP + 8: the guest left its stack unbalanced.
     UnbalancedReturn,
+    /// A guest access overlapped an emulator-written TCB/DTV word whose
+    /// console meaning is unproven ([`TcbGuard`]). Nothing was read or written.
+    UnprovenTcb,
     Memory(nw_memory::Error),
     /// The operation failed with `cause`, and releasing its partial work also
     /// failed with `cleanup`. Pool construction retains the unfinished resource
@@ -109,6 +113,7 @@ impl Error {
             Self::Entry => "entry-request",
             Self::Stack => "entry-stack-overflow",
             Self::UnbalancedReturn => "entry-unbalanced-return",
+            Self::UnprovenTcb => "tls-unproven-tcb-word",
             Self::Memory(_) => "guest-memory-error",
             Self::Rollback { .. } => "thread-pool-rollback-failed",
         }
@@ -160,6 +165,80 @@ impl TlsLayout {
         self_pointer: Some(0),
         dtv_pointer: Some(8),
     };
+}
+
+/// The emulator-written control words of every thread block in one pool:
+/// the bytes at and above each slot's tp that its [`StaticTlsPlan`] fills,
+/// the TCB and any DTV. The static TLS blocks below tp and the errno word
+/// after each block are outside.
+///
+/// Only the Variant II self word is independently specified: the x86-64
+/// psABI TLS model requires `%fs:0` to hold the thread pointer itself. Every
+/// other word (the DTV pointer, the thread-library word, the DTV itself) is a
+/// donor layout choice, not a proven console field. So the admitted access is
+/// exactly an 8-byte read of a slot's tp + 0 when the layout's self word is
+/// at 0; any other read, write or atomic that overlaps any slot's extent,
+/// including another thread's, is [`Error::UnprovenTcb`] before it touches
+/// memory. Admitting another word is a code change that must cite its
+/// evidence. O(1) per check.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TcbGuard {
+    /// Slot 0's tp; slot i's is `first + i * stride`.
+    first: u64,
+    stride: u64,
+    slots: u64,
+    /// Guarded bytes at and above each tp: TCB, DTV padding and DTV.
+    bytes: u64,
+    self_word: bool,
+}
+impl TcbGuard {
+    /// No emulator-written control words: a run without a pooled thread
+    /// block (the fixture TLS page or an authored register state).
+    pub const NONE: Self = Self {
+        first: 0,
+        stride: 0,
+        slots: 0,
+        bytes: 0,
+        self_word: false,
+    };
+    /// `slots` blocks of `plan` with tp `first + i * stride`. The pool has
+    /// checked that its window fits and that `stride` exceeds a block.
+    pub(crate) fn new(plan: &StaticTlsPlan, first: GuestVa, stride: u64, slots: usize) -> Self {
+        Self {
+            first: first.0,
+            stride,
+            slots: slots as u64,
+            // block_bytes >= static_bytes + tcb_bytes by construction.
+            bytes: plan.block_bytes() - plan.static_bytes(),
+            self_word: plan.layout().self_pointer == Some(0),
+        }
+    }
+    /// Guarded bytes at and above each slot's tp.
+    pub fn bytes(self) -> u64 {
+        self.bytes
+    }
+    /// Whether a read (`write == false`) or write of `len` bytes at
+    /// `address` is admitted. O(1): extents are `stride` apart, so only the
+    /// first one ending after `address` can be the lowest one it overlaps.
+    pub fn check(self, address: GuestVa, len: u64, write: bool) -> Result<(), Error> {
+        let end = address.0.saturating_add(len);
+        if self.slots == 0 || len == 0 || end <= self.first {
+            return Ok(());
+        }
+        let mut slot = address.0.saturating_sub(self.first) / self.stride;
+        let mut tp = self.first.saturating_add(slot.saturating_mul(self.stride));
+        if address.0 >= tp.saturating_add(self.bytes) {
+            slot += 1;
+            tp = tp.saturating_add(self.stride);
+        }
+        if slot >= self.slots || tp >= end {
+            return Ok(());
+        }
+        if self.self_word && !write && address.0 == tp && len == WORD {
+            return Ok(());
+        }
+        Err(Error::UnprovenTcb)
+    }
 }
 
 /// The x86-64 TLS relocation kinds (SysV psABI) whose values this plan

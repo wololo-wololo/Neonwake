@@ -8,7 +8,7 @@
 
 use nw_memory::{ByteRange, GuestVa};
 
-use super::{Error, ThreadBlock, ThreadPool, WORD, pool::Port};
+use super::{Error, TcbGuard, ThreadBlock, ThreadPool, WORD, pool::Port};
 
 /// argv plus envp strings.
 pub const MAX_ENTRY_STRINGS: usize = 1024;
@@ -149,6 +149,7 @@ impl EntryContext<'_> {
             rsp: self.rsp,
             args: self.args,
             tp: self.thread.tp(),
+            tcb: self.thread.tcb(),
             return_to: self.return_to,
         }
     }
@@ -164,6 +165,9 @@ pub struct Entry {
     /// RDI, RSI, RDX, RCX, R8, R9.
     pub args: [u64; 6],
     pub tp: GuestVa,
+    /// The pool's emulator-written TCB/DTV words that a run refuses to touch
+    /// ([`TcbGuard`]); [`TcbGuard::NONE`] without a pooled block.
+    pub tcb: TcbGuard,
     /// [`RETURN_SENTINEL`] for a call entry, `None` for a process entry.
     pub return_to: Option<GuestVa>,
 }
@@ -412,6 +416,7 @@ impl ThreadPool {
             rsp: GuestVa(rsp),
             args,
             tp: thread.tp(),
+            tcb: thread.tcb(),
             return_to,
         };
         Ok((entry, frame, bytes))
