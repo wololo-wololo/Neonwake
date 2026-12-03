@@ -88,6 +88,28 @@ failure releases earlier pins. A code cache cannot silently outlive its canonica
 source ownership. The process budget, rather than only the original image size,
 limits subsequent TLS allocations.
 
+## Retryable TLS retirement
+
+The audit module privately owns translated bytes, patch offsets and source leases.
+It exposes immutable code patched to fixed service/TLS bridges. Worker TLS stores
+the original Mapping identity; initialization and service reads/writes acquire
+checked leases, so a replacement at the same VA cannot become that worker's TLS.
+
+A snapshot or alias can block cleanup after a worker exits. The runtime retains
+that mapping/backing owner and reserves its worker slot until both unmap and free
+succeed. `collect_tls()` retries completed workers, and new work first drains this
+queue. Active plus pending slots stay capped at 64. `close(&mut self)` leaves the
+runtime intact on Busy/BackingInUse so callers can release external pins/aliases
+and retry. Successful close drops source leases and callback addresses; later
+execution returns Closed. Native release failure remains an error on later closes.
+Dropping a blocked runtime instead can retain TLS until shared Memory shutdown.
+
+Cleanup records distinguish a completed unmap from a blocked backing release.
+StaleMapping/UnknownBacking mean the original identity is already gone; cleanup
+never removes a replacement. The 1/8/64-worker pin tests, alias-blocked free test and
+replacement-generation test are part of the integrated suite. See
+[combined evidence](INTEGRATION_COHERENCE.md) for current counts and review scope.
+
 ## Why the runtime does not use nw-kernel workers
 
 `nw-kernel` already has worker spawn, a panic catch, a TLS-key registry and

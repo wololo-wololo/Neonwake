@@ -64,7 +64,7 @@ or successful command recording cannot advance GPU completion. Caller-visible
 success requires all required outputs to have been published and retirement checks
 to have succeeded.
 
-The persistent command pool, timeline, and the two compute pipelines and fetched
+The persistent command pool, timeline, and the three compute pipelines and fetched
 draw pipeline (with their layouts and shaders) are created once per device and
 outlive every batch. Each sealed batch owns command buffers, buffers/memory,
 staging, descriptor pools/sets and image/view resources. Resources are destroyed
@@ -155,7 +155,8 @@ Limits are synthetic safety bounds, not asserted target-title requirements:
   neither read back nor charged for it. Driver padding, metadata, resident and
   committed memory are not inferred from these logical counters.
 - At most 64 publication intervals per backing; overlapping output declarations
-  are rejected. The existing memory service's 1,024-publication cap also applies.
+  are normalized to their disjoint canonical byte union. Original operation views
+  are retained, so overlapping writes execute in order and holes stay unchanged. The existing memory service's 1,024-publication cap also applies.
 - Timeline values cannot wrap or exceed the device's maximum outstanding value
   difference. No unbounded retries, command recording or queue inbox exists.
 - Replay retains its 16 MiB file/backing and 256-record bounds and shared byte-work
@@ -264,31 +265,24 @@ native CPU interception and all title gameplay/performance gates remain #4-#6,
 
 ## Integration with concurrent work
 
-#38-#41 are merged into `main`, and this branch merges them:
+The integration branch combines Joao's #38-#41 and #42-#44 with merge commits,
+preserving their authors and failure coverage. CPU and GPU replay use #38's v2
+changed-backing generation schema; GPU entries exclude external CPU writes and
+retain completed writes on partial failure. #40 matrix and #41 presentation CLI
+commands coexist with GPU replay and authored guest execution.
 
-- **Report format (#38):** GPU replay fills each submission's `generations`
-  as CPU replay does: the backings whose canonical version changed during it,
-  with the new version. `GpuEvidence::generations` still records every
-  backing's version after each submission.
-- **One fault-injection mechanism (#39):** `gpu::injected(Call)` is the only
-  one. `gpu::FAULT` holds a `Fault`: `Fault::Call(call, result)` fails the
-  next call of that kind once, as #39's tests use it, and `Fault::Nth { at,
-  count }` counts every call and fails call `at` with
-  `ERROR_OUT_OF_DEVICE_MEMORY`, as the scheduler's tests use it. The former
-  `schedule_driver::checkpoint()` sites became `Call::Allocate` (already at
-  that point), `Call::Flush`, `Call::Invalidate`, `Call::Descriptor` and, after
-  a real submission in `Gpu::enqueue`, `Call::Submitted`, whose failure still
-  means an unknown outcome. #39's `Call::Submit` fails before submitting, so it
-  isn't reused there.
-- **Unknown completion (#41):** `Gpu::mark_unknown` also sets `uncertain`, so a
-  later `completed` can't declare the device idle, and `wait_idle` keeps
-  `in_flight` set for an uncertain submission. `Gpu::enqueue` is separate from
-  the synchronous submit helper, and draw recording shares the existing
-  image/pipeline helpers.
+Presentation now uses explicit retirement fences and fallible finalization.
+Rendering completion alone is not presentation retirement. The identical #42
+read-lease API is shared with the loader and executor. See
+[integration and coherent aliases](INTEGRATION_COHERENCE.md) for combined evidence,
+limits and remaining integration gates. Independent cost/ownership review is
+required before main merge; title playability remains unverified.
 
-Rendering completion is not presentation completion. The CLI keeps #40's
-`matrix` and #41's `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API is already included
-here as the small prerequisite; its loader/executor changes remain on that PR.
-Independent review of costs, unsafe ownership and integration is required before
-merge. Required missing evidence must remain visible rather than closing #22 by
-claiming title playability.
+The integrated failure mechanism lives in `gpu::FAULT`: named `Fault::Call`
+failures, counted `Fault::Nth` failures, and invalid timeline `Fault::Counter`
+samples share one test-only state. `injected` covers allocation, flush, invalidate,
+descriptor setup, submission/wait and presentation/finalization. `Submitted`
+occurs after a real enqueue and preserves unknown-completion quarantine; it is
+separate from the pre-submit failure. No environment variable enables injection.
+A raw completion sample below the last observation or above the last accepted
+submission quarantines the device before it can clear its in-flight state.

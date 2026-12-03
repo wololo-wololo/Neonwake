@@ -157,6 +157,10 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
+    /// Whether this result counts as a device test; see [`Self::tested`].
+    pub fn is_supported(&self) -> bool {
+        self.tested()
+    }
     pub fn passed(&self) -> bool {
         self.result == Ok(true) && self.messages.is_empty()
     }
@@ -184,7 +188,7 @@ pub(crate) fn single(
 /// The caller must ensure that `code` is valid SPIR-V for Vulkan 1.3 and only
 /// uses capabilities that `gpu`'s device supports with the features enabled on it.
 ///
-/// If this succeeds, the module is live until `gpu` is dropped.
+/// If this succeeds, the module is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(|_| Error::InvalidShader)?;
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -199,11 +203,15 @@ pub(crate) unsafe fn shader(gpu: &mut Gpu, code: &[u8]) -> Result<vk::ShaderModu
 
 /// # Safety
 ///
-/// The caller must ensure that each set layout is a live child of this device
-/// that `gpu` owns, and that each push range is non-empty, a multiple of 4
-/// bytes and at most 128 bytes long.
+/// The caller must provide at most two live set layouts owned by this device
+/// (within the mandatory `maxBoundDescriptorSets` of 4), containing only
+/// storage-buffer bindings, whose descriptor counts per stage fit
+/// `maxPerStageDescriptorStorageBuffers` and `maxPerStageResources`, and whose
+/// total fits `maxDescriptorSetStorageBuffers`. Push ranges must be empty or
+/// one zero-offset COMPUTE range whose nonzero size is a multiple of four and
+/// at most 128 bytes, within the mandatory push-constant limit.
 ///
-/// If this succeeds, the layout is live until `gpu` is dropped.
+/// If this succeeds, the layout is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn pipeline_layout(
     gpu: &mut Gpu,
     sets: &[vk::DescriptorSetLayout],
@@ -214,8 +222,9 @@ pub(crate) unsafe fn pipeline_layout(
         .push_constant_ranges(push);
     // SAFETY: `vkCreatePipelineLayout` needs a live device, live set layouts
     // and push ranges within `maxPushConstantsSize`, which is at least 128.
-    // `Gpu::device` and the preconditions give these. Each caller passes at
-    // most one set and one range, which is always within limits.
+    // `Gpu::device` and the preconditions give these. The precondition bounds
+    // the set count and the descriptor counts against per-stage and aggregate
+    // set limits.
     let layout = unsafe { gpu.device().create_pipeline_layout(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `layout` is new, and the precondition covers the set layouts.
@@ -342,7 +351,8 @@ pub(crate) struct ComputePipeline {
 /// it, with a compute entry point `main` whose workgroup is within the device's
 /// limits. Its resources must be exactly `bindings` storage buffers at set 0,
 /// bindings `0..bindings`, at least 1 and at most the device's
-/// `maxPerStageDescriptorStorageBuffers` (always at least 4), and push
+/// `maxPerStageDescriptorStorageBuffers`, `maxDescriptorSetStorageBuffers` and
+/// `maxPerStageResources` (each always at least 4), and push
 /// constants of at most `push` bytes, a multiple of 4 no larger than 128, or
 /// none if `push` is 0. If `subgroup` is set, `gpu` enabled
 /// `subgroupSizeControl` and `computeFullSubgroups`, the device's
@@ -352,7 +362,7 @@ pub(crate) struct ComputePipeline {
 /// dimension is a multiple of it: the pipeline requires full subgroups of
 /// that size.
 ///
-/// If this succeeds, every object is live until `gpu` is dropped.
+/// If this succeeds, every object is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn compute_pipeline(
     gpu: &mut Gpu,
     code: &[u8],
@@ -366,8 +376,9 @@ pub(crate) unsafe fn compute_pipeline(
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push)];
     let ranges = if push == 0 { &[][..] } else { &ranges[..] };
-    // SAFETY: `gpu` owns the live `set_layout`, and the precondition bounds the
-    // only push range, which is non-empty when present.
+    // SAFETY: `gpu` owns the live `set_layout` containing only COMPUTE storage
+    // buffers. The precondition bounds its count against both per-stage and
+    // aggregate set limits, and bounds the only push range, non-empty if present.
     let layout = unsafe { pipeline_layout(gpu, &[set_layout], ranges) }?;
     // SAFETY: this function's precondition on `code` includes that of `shader`.
     let module = unsafe { shader(gpu, code) }?;
@@ -388,6 +399,7 @@ pub(crate) unsafe fn compute_pipeline(
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
     // entry point, a layout that matches the shader, and a workgroup within
     // limits. The precondition gives the entry point, workgroup and resources,
+    // including the total resource count within `maxPerStageResources`,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
     // full subgroups need `computeFullSubgroups` and an X dimension that is a
@@ -416,20 +428,24 @@ pub(crate) unsafe fn compute_pipeline(
 /// The caller must ensure that:
 /// - `commands` came from [`Gpu::begin`] on `gpu` and is recording outside
 ///   rendering;
-/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, with
+/// - `pipeline` was returned by [`compute_pipeline`] on `gpu`, is still live
+///   and unmodified, with
 ///   `pipeline.bindings == buffers.len()` and `pipeline.push == push.len() * 4`;
-/// - each buffer came from [`Gpu::buffer`] on `gpu` with storage usage and at
+/// - each buffer came from [`Gpu::buffer`] on `gpu`, is still live and
+///   unmodified, with storage usage and at
 ///   most `2^27` bytes, the minimum `maxStorageBufferRange`;
 /// - `indirect`, if present, came from [`Gpu::buffer`] on `gpu` with indirect
 ///   usage and holds one dispatch command within the minimum group limits when
 ///   it executes; otherwise `groups` is between 1 and 65535;
 /// - with these buffers, push constants and groups, the shader only accesses
 ///   bytes inside the buffers;
+/// - every referenced pipeline, buffer and allocation is retained until all
+///   submitted commands that reference it have completed;
 /// - earlier commands that access the buffers are synchronized with compute
 ///   shader storage reads and writes, and writes to `indirect` with indirect
 ///   command reads, unless the commands are never submitted.
 ///
-/// If this succeeds, the pool is live until `gpu` is dropped.
+/// If this succeeds, the pool is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn record_dispatch(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -530,7 +546,7 @@ unsafe fn record_compute(
 /// The caller must only use the pipeline with dynamic rendering to one
 /// single-sampled `FORMAT` color attachment of `EXTENT` by `EXTENT` pixels.
 ///
-/// If this succeeds, the pipeline is live until `gpu` is dropped.
+/// If this succeeds, the pipeline is live until its batch retires or `gpu` finishes/drops.
 pub(crate) unsafe fn triangle_pipeline(
     gpu: &mut Gpu,
     fetched: bool,
@@ -670,7 +686,7 @@ fn area() -> vk::Rect2D {
 ///
 /// The image is a new single-sampled `format` image of `EXTENT` by `EXTENT`
 /// pixels, with color-attachment and transfer-source usage, bound memory and
-/// the `UNDEFINED` layout. Both handles are live until `gpu` is dropped.
+/// the `UNDEFINED` layout. Both handles are live until its batch retires or `gpu` finishes/drops.
 pub(crate) fn target(
     gpu: &mut Gpu,
     format: vk::Format,
@@ -763,8 +779,11 @@ pub(crate) fn color_range() -> vk::ImageSubresourceRange {
 /// # Safety
 ///
 /// The caller must ensure that `commands` came from [`Gpu::begin`] on `gpu` and
-/// is recording outside rendering. `readback` must be an unused buffer of `gpu`
-/// with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// is recording outside rendering. `readback` must be a live, unmodified buffer
+/// of `gpu` with `TRANSFER_DST` usage and at least `EXTENT * EXTENT * 4` bytes.
+/// Earlier accesses to its output range must be ordered before this transfer
+/// write; concurrent access to that range is forbidden. All referenced handles
+/// and allocations remain live through completion of their submitted commands.
 unsafe fn record_triangle(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -785,7 +804,10 @@ unsafe fn record_triangle(
 /// Optional vertices are a bound VERTEX_BUFFER with six initialized f32 values
 /// at offset; optional arguments are a validated INDIRECT_BUFFER containing one
 /// draw with at most three vertices, one instance, and in-range first vertex.
-/// All producer writes must be made visible to their consuming stages.
+/// All producer writes must be made visible to their consuming stages. These
+/// handles and their metadata are unmodified and live through completion.
+/// Sharing a buffer with earlier operations is allowed only with ordered,
+/// nonconflicting accesses, including the output copy range.
 pub(crate) unsafe fn record_draw(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
@@ -1409,6 +1431,17 @@ mod tests {
         ] {
             assert_eq!(passed(vec![pass(), failure], setup), Some(false));
         }
+        assert_eq!(
+            passed(vec![result(Err(Error::UnsupportedPresentation), &[])], None),
+            None
+        );
+        assert_eq!(
+            passed(
+                vec![result(Err(Error::UnsupportedPresentation), &["VUID-bad"])],
+                None
+            ),
+            Some(false)
+        );
         let mut unsupported = result(Err(Error::UnsupportedDevice), &[]);
         unsupported.profile = crate::tests::profile(None);
         assert_eq!(passed(vec![unsupported], None), None);

@@ -15,18 +15,51 @@ pub struct Function {
 /// Validated translations retain read leases on code and imported pointer slots.
 /// This prevents stale code after writes through any canonical backing alias.
 pub struct Plan {
-    pub(crate) code: BTreeMap<GuestVa, Translation>,
+    code: BTreeMap<GuestVa, Translation>,
     /// Import call sites, indexed by the site number each translated import
     /// call passes in R10D.
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) sites: Vec<Site>,
+    sites: Vec<Site>,
     /// Each import slot the plan calls through, with its `ImportId`.
-    pub(crate) imports: BTreeMap<GuestVa, ImportId>,
-    pub(crate) leases: Vec<CpuLease>,
+    imports: BTreeMap<GuestVa, ImportId>,
+    leases: Vec<CpuLease>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) memory: nw_memory::Memory,
+    memory: nw_memory::Memory,
 }
 impl Plan {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn memory(&self) -> &nw_memory::Memory {
+        &self.memory
+    }
+
+    /// Only this module can change audited bytes or patch offsets. Patch targets
+    /// are fixed bridges, never caller-provided addresses. The returned bytes
+    /// are immutable and remain tied to this plan's source leases.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn patched_code(&mut self) -> impl Iterator<Item = (GuestVa, &[u8])> {
+        for t in self.code.values_mut() {
+            for &offset in &t.tls {
+                t.bytes[offset..offset + 8]
+                    .copy_from_slice(&(crate::native::tls_address() as u64).to_le_bytes());
+            }
+            for &offset in &t.polls {
+                t.bytes[offset..offset + 8]
+                    .copy_from_slice(&(crate::native::poll_address() as u64).to_le_bytes());
+            }
+            for &offset in &t.imports {
+                t.bytes[offset..offset + 8]
+                    .copy_from_slice(&(crate::native::import_address() as u64).to_le_bytes());
+            }
+        }
+        self.code
+            .iter()
+            .map(|(&address, t)| (address, t.bytes.as_slice()))
+    }
+    /// The plan's import call sites, indexed by site number.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn sites(&self) -> &[Site] {
+        &self.sites
+    }
     pub fn functions(&self) -> usize {
         self.code.len()
     }
@@ -190,14 +223,14 @@ pub fn audit(program: &LoadedProgram, functions: &[Function]) -> Result<Plan, Er
 /// argument slot (its `[rsp]`, the seventh argument) is at physical
 /// `[rsp + RED_ZONE]`, because guest stack addresses below the entry RSP are
 /// physical addresses and the translation lowers RSP by `RED_ZONE`.
-pub(crate) struct Translation {
-    pub bytes: Vec<u8>,
+struct Translation {
+    bytes: Vec<u8>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub imports: Vec<usize>,
+    imports: Vec<usize>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub tls: Vec<usize>,
+    tls: Vec<usize>,
     #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-    pub polls: Vec<usize>,
+    polls: Vec<usize>,
 }
 
 /// The most bytes one guest instruction translates to (a depth-8 back-edge

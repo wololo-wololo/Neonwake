@@ -50,9 +50,9 @@ pub enum Error {
     /// No usable memory type has the required properties.
     NoMemoryType,
     InvalidMemoryRange,
-    /// A batch with this id is already retained; nothing was moved into it.
-    DuplicateBatch,
-    /// A submission's outcome is unknown, so the device is never destroyed.
+    /// A closed owner or invalid resource lifecycle was used.
+    InvalidState,
+    /// Completion is unproven; resources remain quarantined.
     CompletionUnknown,
     /// The presentation check's window could not be created or resized.
     Window,
@@ -63,6 +63,8 @@ pub enum Error {
     UnsupportedSurface,
     /// Explicit presentation-fence capability is absent.
     UnsupportedPresentation,
+    /// A batch with this id is already retained; nothing was moved into it.
+    DuplicateBatch,
     /// The device cannot run the guest wave: its compute subgroups cannot be
     /// required to have the wave's size, or lack an operation or feature the
     /// module uses.

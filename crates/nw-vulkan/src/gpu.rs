@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::CStr;
-use std::mem::ManuallyDrop;
 use std::ptr;
 
 use ash::{Device, vk};
@@ -16,45 +15,47 @@ pub(crate) const TIMEOUT_NS: u64 = 10_000_000_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Call {
     Allocate,
-    /// The flush in `upload`.
-    Flush,
-    /// The invalidate in `download`.
-    Invalidate,
-    /// The descriptor pool and update in `check::record_dispatch`.
-    Descriptor,
-    /// Fails before `submit` submits.
     Submit,
-    /// After `enqueue` submitted: the work may run, and its outcome is
-    /// reported as unknown.
-    Submitted,
     Wait,
-    #[cfg(windows)]
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "Windows presentation check only")
+    )]
     PresentWait,
-    #[cfg(windows)]
     Finish,
+    Flush,
+    Invalidate,
+    Descriptor,
+    Submitted,
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Fault {
-    /// The next call of this kind returns this result instead of running, as
-    /// if Vulkan had returned it.
+pub(crate) enum Fault {
     Call(Call, vk::Result),
-    /// Counts every call. Call number `at`, from 1, fails with
-    /// `ERROR_OUT_OF_DEVICE_MEMORY`; `at == 0` only counts.
     Nth { at: usize, count: usize },
+    Counter(u64),
+}
+#[cfg(test)]
+pub(crate) fn fault_count() -> usize {
+    match FAULT.get() {
+        Some(Fault::Nth { count, .. }) => count,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The fault injected on this thread, if any.
-    pub static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    /// The next matching call on this thread returns this result instead of
+    /// running, as if Vulkan had returned it.
+    pub static FAULT: std::cell::Cell<Option<Fault>> =
+        const { std::cell::Cell::new(None) };
     /// Set when a `Gpu` on this thread is dropped with completion unknown, so
     /// its objects are leaked rather than destroyed.
     pub static LEAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Returns the injected result for `call`. Always `Ok` outside tests.
+/// Returns the injected result for `call`, once. Always `Ok` outside tests.
 #[cfg_attr(not(test), expect(unused_variables, reason = "used only by tests"))]
 pub(crate) fn injected(call: Call) -> Result<(), Error> {
     #[cfg(test)]
@@ -68,13 +69,28 @@ pub(crate) fn injected(call: Call) -> Result<(), Error> {
                 at,
                 count: count + 1,
             }));
-            if at == count + 1 {
+            if at != 0 && at == count + 1 {
                 return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// A successful map, uniquely retained until unmap on every return path.
+struct MappedMemory<'a> {
+    device: &'a Device,
+    memory: vk::DeviceMemory,
+    pointer: *mut u8,
+}
+impl Drop for MappedMemory<'_> {
+    fn drop(&mut self) {
+        // SAFETY: map constructs this only after a successful map of the owned
+        // allocation. Its borrow prevents Gpu finalization/retirement while it
+        // exists. No other path unmaps, and the pointer is not used after drop.
+        unsafe { self.device.unmap_memory(self.memory) };
+    }
 }
 
 /// Finds a memory type with every `required` flag. Types with any flag outside
@@ -152,8 +168,8 @@ pub enum Object {
     PipelineLayout(vk::PipelineLayout),
     SetLayout(vk::DescriptorSetLayout),
     Shader(vk::ShaderModule),
-    View(vk::ImageView),
     Semaphore(vk::Semaphore),
+    View(vk::ImageView),
     CommandBuffer(vk::CommandPool, vk::CommandBuffer),
 }
 
@@ -182,8 +198,8 @@ impl Object {
                 Self::PipelineLayout(handle) => device.destroy_pipeline_layout(handle, None),
                 Self::SetLayout(handle) => device.destroy_descriptor_set_layout(handle, None),
                 Self::Shader(handle) => device.destroy_shader_module(handle, None),
-                Self::View(handle) => device.destroy_image_view(handle, None),
                 Self::Semaphore(handle) => device.destroy_semaphore(handle, None),
+                Self::View(handle) => device.destroy_image_view(handle, None),
                 Self::CommandBuffer(pool, handle) => device.free_command_buffers(pool, &[handle]),
             }
         }
@@ -199,6 +215,7 @@ pub struct Gpu {
     batches: BTreeMap<u64, Vec<Object>>,
     timeline: vk::Semaphore,
     latest: u64,
+    observed: u64,
     // Safety invariant: live, and owned by `objects`.
     pool: vk::CommandPool,
     // Safety invariant: live, and owned by `objects`.
@@ -220,13 +237,14 @@ pub struct Gpu {
     max_allocations: u32,
     // Safety invariant: if false, no submitted work is pending on `device`.
     in_flight: bool,
+    closed: bool,
     // Safety invariant: if true, `in_flight` is true. Set when a submission's
     // outcome is unknown, so its work may still run with no timeline value
-    // that proves it finished. Never cleared.
-    uncertain: bool,
-    closed: bool,
-    // Safety invariant: initialized until `Drop::drop` runs.
-    context: ManuallyDrop<Context>,
+    // that proves it finished. Cleared only by successful synchronous fence wait.
+    unknown: bool,
+    // Some while live; taken after device destruction or deliberately forgotten
+    // when native work remains unproven. No dropped Rust value stays accessible.
+    context: Option<Context>,
 }
 
 impl Drop for Gpu {
@@ -238,6 +256,9 @@ impl Drop for Gpu {
             // Completion is unknown, so destroying anything could free memory
             // still in use. Leak it all, including the instance and loader.
             self.objects.clear();
+            if let Some(context) = self.context.take() {
+                std::mem::forget(context);
+            }
             #[cfg(test)]
             LEAKED.set(true);
             return;
@@ -247,7 +268,7 @@ impl Drop for Gpu {
 }
 impl Gpu {
     fn destroy_idle(&mut self) {
-        debug_assert!(!self.in_flight && !self.uncertain && !self.closed);
+        assert!(!self.in_flight && !self.unknown && !self.closed);
         for (_, objects) in std::mem::take(&mut self.batches) {
             for object in objects.into_iter().rev() {
                 // SAFETY: no work is pending and these uniquely owned children
@@ -267,11 +288,10 @@ impl Gpu {
         // pending work. All children were just destroyed, `!in_flight` covers
         // the work, and `&mut self` gives exclusive access.
         unsafe { self.device.destroy_device(None) };
-        // SAFETY: `ManuallyDrop::drop` needs an initialized value that is not
-        // used again. The field invariant proves the first; this is its last
-        // use. Its only child, the device, was just destroyed.
-        unsafe { ManuallyDrop::drop(&mut self.context) };
         self.closed = true;
+        // Taking before drop makes repeated finalization and unwinding unable
+        // to expose or drop a consumed Context. Its device child is already gone.
+        drop(self.context.take());
     }
 }
 
@@ -377,7 +397,8 @@ impl Gpu {
         // queue family with enough queues, and supported features. The
         // preconditions give these, as every family has at least one queue and
         // only one queue and the listed features are requested: the optional ones
-        // only when the caller found them supported. Requested
+        // only when the caller found them supported. The presentation maintenance1
+        // feature was queried above. Requested
         // extensions are valid C strings whose instance dependencies are enabled,
         // by the preconditions. `info` borrows locals that outlive the call.
         let device = unsafe { context.instance.create_device(physical, &info, None) }?;
@@ -391,6 +412,7 @@ impl Gpu {
             batches: BTreeMap::new(),
             timeline: vk::Semaphore::null(),
             latest: 0,
+            observed: 0,
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             device,
@@ -400,9 +422,9 @@ impl Gpu {
             usage: crate::residency::AllocationUsage::default(),
             max_allocations: limits.max_memory_allocation_count,
             in_flight: false,
-            uncertain: false,
             closed: false,
-            context: ManuallyDrop::new(context),
+            unknown: false,
+            context: Some(context),
         };
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
         // SAFETY: `vkCreateCommandPool` needs a live device and one of its
@@ -432,10 +454,11 @@ impl Gpu {
     /// The returned device is live while `self` is borrowed, and has
     /// `synchronization2` and `dynamicRendering` enabled.
     pub fn device(&self) -> &Device {
+        assert!(!self.closed, "device owner is closed");
         &self.device
     }
 
-    /// Takes ownership of `object`, which stays live until `self` is dropped.
+    /// Takes ownership of `object`, which stays live until its batch retires or this owner finishes/drops.
     ///
     /// # Safety
     ///
@@ -468,13 +491,16 @@ impl Gpu {
     /// The caller must ensure that `needs` came from a resource of this device.
     ///
     /// If this succeeds, the memory has `needs.size` bytes, its type is allowed
-    /// by `needs`, and it stays live until `self` is dropped.
+    /// by `needs`, and it stays live until its batch retires or this owner finishes/drops.
     pub unsafe fn allocate(
         &mut self,
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
-        if self.usage.allocations >= self.max_allocations {
+        self.ensure_open()?;
+        if self.usage.allocations >= self.max_allocations
+            || self.usage.allocated_bytes.checked_add(needs.size).is_none()
+        {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
@@ -510,7 +536,7 @@ impl Gpu {
     /// The caller must ensure that `size` is not zero, and that `usage` is a
     /// non-empty combination of transfer, vertex, indirect and storage-buffer flags.
     ///
-    /// If this succeeds, the buffer is live until `self` is dropped, and its
+    /// If this succeeds, the buffer is live until batch retirement or owner finalization, and its
     /// memory has every `required` flag and at least `size` bytes.
     pub unsafe fn buffer(
         &mut self,
@@ -518,6 +544,7 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
         required: vk::MemoryPropertyFlags,
     ) -> Result<Buffer, Error> {
+        self.ensure_open()?;
         let info = vk::BufferCreateInfo::default()
             .size(size as u64)
             .usage(usage)
@@ -549,9 +576,10 @@ impl Gpu {
     /// # Safety-usable invariant
     ///
     /// The result came from `self`, is recording, and stays allocated until
-    /// `self` is dropped. Its queue family supports graphics, compute and
+    /// its batch retires or this owner finishes/drops. Its queue family supports graphics, compute and
     /// transfer commands.
     pub fn begin(&mut self) -> Result<vk::CommandBuffer, Error> {
+        self.ensure_open()?;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -602,13 +630,16 @@ impl Gpu {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `buffer` was returned by [`Self::buffer`] on
-    /// `self` with `HOST_VISIBLE` memory, and that it is not already mapped.
+    /// The caller must provide the same unmodified Buffer returned by
+    /// Self::buffer on this still-live owner with HOST_VISIBLE memory. Its
+    /// allocation must remain live and unmapped; no device work may access it
+    /// during the guard's lifetime. Size and allocation metadata must be intact.
     ///
     /// If this succeeds, the pointer is non-null and valid for reads and writes
     /// of `buffer.size` bytes until the memory is unmapped or freed. The caller
     /// must not access those bytes while the device may be using them.
-    unsafe fn map(&mut self, buffer: Buffer) -> Result<*mut u8, Error> {
+    unsafe fn map(&mut self, buffer: Buffer) -> Result<MappedMemory<'_>, Error> {
+        self.ensure_open()?;
         // SAFETY: `vkMapMemory` needs live, host-visible, unmapped memory,
         // exclusive access to it, and a range inside it. The preconditions
         // give the first three and `&mut self` the fourth. Offset 0 with
@@ -621,7 +652,11 @@ impl Gpu {
                 vk::MemoryMapFlags::empty(),
             )
         }?;
-        Ok(pointer.cast())
+        Ok(MappedMemory {
+            device: &self.device,
+            memory: buffer.memory,
+            pointer: pointer.cast(),
+        })
     }
 
     /// # Safety
@@ -629,6 +664,7 @@ impl Gpu {
     /// As for [`Self::map`]. The caller must also ensure that `input` is exactly
     /// `buffer.size` bytes long, and that no pending work uses `buffer`.
     pub unsafe fn upload(&mut self, buffer: Buffer, input: &[u8]) -> Result<(), Error> {
+        let atom = self.atom_size;
         // SAFETY: this function's preconditions include those of `map`.
         let target = unsafe { self.map(buffer) }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
@@ -637,19 +673,18 @@ impl Gpu {
         // for `buffer.size == input.len()` bytes by `map`'s postcondition. The
         // new mapping is separate from Rust memory, and no pending work uses it.
         // Afterwards, those bytes are initialized.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target.pointer, input.len()) };
         injected(Call::Flush)?;
         // SAFETY: `vkFlushMappedMemoryRanges` needs mapped memory and an aligned
         // range inside the mapping. The whole allocation is mapped; mapped_range
         // checks atom alignment and the allocation-tail exception against its size.
         // Flushing coherent memory is allowed.
         unsafe {
-            self.device
-                .flush_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
+            target
+                .device
+                .flush_mapped_memory_ranges(&[mapped_range(buffer, atom)?])
         }?;
-        // SAFETY: `vkUnmapMemory` needs mapped memory. It was mapped above, and
-        // `target` is not used again.
-        unsafe { self.device.unmap_memory(buffer.memory) };
+        drop(target);
         self.usage.uploaded_bytes = self.usage.uploaded_bytes.saturating_add(input.len() as u64);
         Ok(())
     }
@@ -660,6 +695,7 @@ impl Gpu {
     /// work initialized all `buffer.size` bytes and made them available to the
     /// host, and that no pending work uses `buffer`.
     pub unsafe fn download(&mut self, buffer: Buffer) -> Result<Vec<u8>, Error> {
+        let atom = self.atom_size;
         let mut output = vec![0; buffer.size];
         // SAFETY: this function's preconditions include those of `map`.
         let source = unsafe { self.map(buffer) }?;
@@ -668,17 +704,17 @@ impl Gpu {
         // `vkInvalidateMappedMemoryRanges`. Device writes that were made
         // available to the host are visible to it afterwards.
         unsafe {
-            self.device
-                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, self.atom_size)?])
+            source
+                .device
+                .invalidate_mapped_memory_ranges(&[mapped_range(buffer, atom)?])
         }?;
         // SAFETY: `copy_nonoverlapping::<u8>` needs a source valid for reads and
         // a target valid for writes of `buffer.size` bytes, with no overlap. `u8`
         // needs no alignment. `map`'s postcondition covers the source, whose
         // bytes are initialized and visible, with no pending work using them.
         // `output` is a separate live allocation of that length.
-        unsafe { ptr::copy_nonoverlapping(source, output.as_mut_ptr(), buffer.size) };
-        // SAFETY: the memory was mapped above, and `source` is not used again.
-        unsafe { self.device.unmap_memory(buffer.memory) };
+        unsafe { ptr::copy_nonoverlapping(source.pointer, output.as_mut_ptr(), buffer.size) };
+        drop(source);
         Ok(output)
     }
 
@@ -690,7 +726,10 @@ impl Gpu {
     ///
     /// The caller must ensure that `commands` is executable, came from `self`,
     /// has never been submitted and has correct synchronization, and that all
-    /// its resources and the semaphores are owned by `self`. Each semaphore to
+    /// its resources and the semaphores are owned by `self`, or an external
+    /// owner retains them through the successful fence wait and all dependent
+    /// operations. On error the external owner must quarantine them until it
+    /// independently proves completion. Each semaphore to
     /// wait for must have a pending signal, and each one to signal must be
     /// unsignaled with no pending wait. Every earlier call on `self` must have
     /// succeeded, so no work is pending.
@@ -702,6 +741,7 @@ impl Gpu {
         waits: &[vk::SemaphoreSubmitInfo],
         signals: &[vk::SemaphoreSubmitInfo],
     ) -> Result<(), Error> {
+        self.mark_unknown();
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
         let submit = [vk::SubmitInfo2::default()
             .command_buffer_infos(&commands)
@@ -728,68 +768,8 @@ impl Gpu {
         // The fence was signaled, so the submission has completed and the field
         // invariant holds. A timeout is an error and does not reach here.
         self.in_flight = false;
+        self.unknown = false;
         Ok(())
-    }
-}
-
-/// Used only by the Windows presentation check.
-#[cfg_attr(not(windows), expect(dead_code, reason = "used only by presentation"))]
-impl Gpu {
-    /// Waits for the owned queue and propagates finalization errors.
-    /// Presentation retirement must be established separately by its fence.
-    ///
-    /// # Safety-usable invariant
-    /// On success all queue work is complete. On error the unknown-completion
-    /// flag remains set, so Drop retains the device and all owned children.
-    #[cfg(windows)]
-    pub fn wait_idle(&mut self) -> Result<(), Error> {
-        let result = injected(Call::Finish).and_then(|()| {
-            // SAFETY: this object owns the device's sole queue and &mut self
-            // excludes concurrent calls. Callers use the queue only while
-            // borrowing this Gpu; the presentation owner is on this thread.
-            unsafe { self.device.device_wait_idle() }.map_err(Error::from)
-        });
-        // An uncertain submission keeps `in_flight` set, as its invariant
-        // requires, even though the device is now idle.
-        self.in_flight = result.is_err() || self.uncertain;
-        result
-    }
-
-    /// Creates a binary semaphore owned by `self`.
-    pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
-        // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the
-        // default is a binary semaphore.
-        let semaphore = unsafe {
-            self.device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        }?;
-        // SAFETY: `own` needs a new, unowned child, which `semaphore` is.
-        unsafe { self.own(Object::Semaphore(semaphore)) };
-        Ok(semaphore)
-    }
-
-    /// The instance and loader this device was created from.
-    pub fn context(&self) -> &Context {
-        &self.context
-    }
-
-    /// The device's only queue. Using it needs `&mut self` for exclusive access.
-    pub fn queue(&mut self) -> vk::Queue {
-        self.queue
-    }
-
-    /// Whether no submitted work may still be pending.
-    pub fn is_idle(&self) -> bool {
-        !self.in_flight
-    }
-
-    /// Treats completion as unknown, so everything is leaked when `self` is
-    /// dropped. Use it when work outside [`Self::submit`], such as presentation,
-    /// fails in a way that leaves its state unknown.
-    pub fn mark_unknown(&mut self) {
-        // `uncertain` stops a later `completed` from declaring the device idle.
-        self.in_flight = true;
-        self.uncertain = true;
     }
 }
 
@@ -833,10 +813,14 @@ impl Gpu {
     pub fn checkpoint(&self) -> usize {
         self.objects.len()
     }
-    /// Move the newly recorded resources into a retained batch. Objects before
-    /// the checkpoint are persistent parents. If `id` is already retained, this
-    /// fails and the new objects stay owned by `self` until it is destroyed.
-    pub fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
+    /// Move newly recorded resources into a retained batch.
+    /// # Safety
+    /// The caller must pass the exact checkpoint taken from this live owner
+    /// immediately before isolated recording, and a batch id. Duplicate ids are rejected. No object
+    /// after the checkpoint may parent an object outside this batch. Dependencies
+    /// must remain among earlier objects in the batch or persistent objects
+    /// before the checkpoint, and no work using this batch may be pending.
+    pub unsafe fn seal(&mut self, checkpoint: usize, id: u64) -> Result<(), Error> {
         match self.batches.entry(id) {
             Entry::Occupied(_) => Err(Error::DuplicateBatch),
             Entry::Vacant(batch) => {
@@ -920,23 +904,49 @@ impl Gpu {
                 Err(e.into())
             }
             Err(e) => {
-                // The work may run, but `latest` can't say when it finishes.
-                // `in_flight` is set above, and `uncertain` keeps it set.
-                self.uncertain = true;
+                self.mark_unknown();
                 Err(e.into())
             }
         }
     }
+    pub fn ensure_open(&self) -> Result<(), Error> {
+        if self.closed {
+            Err(Error::InvalidState)
+        } else if self.unknown {
+            Err(Error::CompletionUnknown)
+        } else {
+            Ok(())
+        }
+    }
     pub fn completed(&mut self) -> Result<u64, Error> {
+        if self.unknown {
+            return Err(Error::CompletionUnknown);
+        }
         if self.closed {
             return Ok(self.latest);
         }
         // SAFETY: a live timeline semaphore owned by this device. No other
         // thread can destroy it while this exclusive borrow exists.
         let value = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
-        // After an unknown outcome, reaching `latest` doesn't prove that the
-        // uncertain submission finished.
-        if value >= self.latest && !self.uncertain {
+        #[cfg(test)]
+        let value = if let Some(Fault::Counter(value)) = FAULT.get() {
+            FAULT.set(None);
+            // Injection may only supply an impossible sample. Never let a test
+            // counter authorize completion that the native counter did not prove.
+            if value >= self.observed && value <= self.latest {
+                self.mark_unknown();
+                return Err(Error::CompletionUnknown);
+            }
+            value
+        } else {
+            value
+        };
+        if value < self.observed || value > self.latest {
+            self.mark_unknown();
+            return Err(Error::CompletionUnknown);
+        }
+        self.observed = value;
+        if value == self.latest {
             self.in_flight = false;
         }
         Ok(value)
@@ -945,16 +955,62 @@ impl Gpu {
         if self.closed {
             return Ok(());
         }
-        if self.uncertain {
-            // Quarantined until process exit: `Drop` leaks everything.
+        if self.unknown {
             return Err(Error::CompletionUnknown);
         }
+        injected(Call::Finish)?;
         // SAFETY: exclusive access to this device and its only queue. Errors
         // are propagated before claiming success; unknown work stays retained.
         unsafe { self.device.device_wait_idle() }?;
         self.in_flight = false;
         self.destroy_idle();
         Ok(())
+    }
+}
+
+/// Used only by the Windows presentation check.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used only by presentation")
+)]
+impl Gpu {
+    /// Creates a binary semaphore owned by `self`.
+    pub fn semaphore(&mut self) -> Result<vk::Semaphore, Error> {
+        self.ensure_open()?;
+        // SAFETY: `vkCreateSemaphore` needs a live device and valid info; the
+        // default is a binary semaphore.
+        let semaphore = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }?;
+        // SAFETY: `own` needs a new, unowned child, which `semaphore` is.
+        unsafe { self.own(Object::Semaphore(semaphore)) };
+        Ok(semaphore)
+    }
+
+    /// The instance and loader this device was created from.
+    pub fn context(&self) -> &Context {
+        assert!(!self.closed, "context owner is closed");
+        self.context.as_ref().expect("live context owner")
+    }
+
+    /// The device's only queue. Using it needs `&mut self` for exclusive access.
+    pub fn queue(&mut self) -> vk::Queue {
+        assert!(!self.closed, "queue owner is closed");
+        self.queue
+    }
+
+    /// Whether no submitted work may still be pending.
+    pub fn is_idle(&self) -> bool {
+        !self.in_flight
+    }
+
+    /// Treats completion as unknown, so everything is leaked when `self` is
+    /// dropped. Use it when work outside [`Self::submit`], such as presentation,
+    /// fails in a way that leaves its state unknown.
+    pub fn mark_unknown(&mut self) {
+        self.unknown = true;
+        self.in_flight = true;
     }
 }
 

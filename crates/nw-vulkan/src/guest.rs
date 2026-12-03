@@ -294,8 +294,10 @@ fn check_support(
     let compute = vk::ShaderStageFlags::COMPUTE;
     let lowering = interface.wave_lowering.ok_or(Error::GuestInterface)?;
     let [x, y, z] = interface.local_size;
-    let threads = u64::from(x) * u64::from(y) * u64::from(z);
-    let threads = u32::try_from(threads).map_err(|_| Error::GuestInterface)?;
+    let threads = x
+        .checked_mul(y)
+        .and_then(|xy| xy.checked_mul(z))
+        .ok_or(Error::GuestInterface)?;
     if nw_shader::wave::host_local_size(lowering, interface.wave_size, threads)
         != Some(interface.host_local_size)
     {
@@ -318,11 +320,15 @@ fn check_support(
         _ => return Err(Error::UnsupportedWave),
     };
     // Selection checked the host workgroup against the compute limits.
+    let descriptors = FIRST_BUFFER_BINDING
+        .checked_add(interface.buffers)
+        .ok_or(Error::UnsupportedDevice)?;
     let fits = interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
         && has_float_controls(details, interface)
-        && FIRST_BUFFER_BINDING + interface.buffers
-            <= limits.max_per_stage_descriptor_storage_buffers;
+        && descriptors <= limits.max_per_stage_descriptor_storage_buffers
+        && descriptors <= limits.max_descriptor_set_storage_buffers
+        && descriptors <= limits.max_per_stage_resources;
     if !fits {
         return Err(Error::UnsupportedDevice);
     }
@@ -824,6 +830,53 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn descriptor_admission_checks_every_limit_including_control() {
+        let profile = wave_device(32, 32, "");
+        let mut interface = compute_module(32).interface().clone();
+        for count in [4, 25, 129] {
+            interface.buffers = count - FIRST_BUFFER_BINDING;
+            let limits = vk::PhysicalDeviceLimits {
+                max_per_stage_descriptor_storage_buffers: count,
+                max_descriptor_set_storage_buffers: count,
+                max_per_stage_resources: count,
+                ..Default::default()
+            };
+            assert_eq!(check_support(&profile, &limits, &interface), Ok(32));
+            for dimension in 0..3 {
+                let mut restricted = limits;
+                match dimension {
+                    0 => restricted.max_per_stage_descriptor_storage_buffers -= 1,
+                    1 => restricted.max_descriptor_set_storage_buffers -= 1,
+                    _ => restricted.max_per_stage_resources -= 1,
+                }
+                assert_eq!(
+                    check_support(&profile, &restricted, &interface),
+                    Err(Error::UnsupportedDevice),
+                    "descriptor count {count}, limited dimension {dimension}"
+                );
+            }
+        }
+        interface.buffers = u32::MAX;
+        assert_eq!(
+            check_support(&profile, &vk::PhysicalDeviceLimits::default(), &interface),
+            Err(Error::UnsupportedDevice)
+        );
+    }
+
+    #[test]
+    fn compute_admission_rejects_an_overflowing_guest_workgroup() {
+        let profile = wave_device(32, 32, "");
+        let mut interface = compute_module(32).interface().clone();
+        // The unchecked product could overflow even a u64 when computing
+        // the guest thread count before validating the selected host shape.
+        interface.local_size = [u32::MAX; 3];
+        assert_eq!(
+            check_support(&profile, &vk::PhysicalDeviceLimits::default(), &interface),
+            Err(Error::GuestInterface),
+        );
+    }
+
+    #[test]
     fn graphics_limits_count_stage_locations_builtins_and_storage() {
         use nw_shader::{ssa::Stage, testing::graphics_programs};
 
@@ -909,6 +962,8 @@ mod tests {
             max_compute_work_group_size: [1024, 1024, 64],
             max_compute_shared_memory_size: 49152,
             max_per_stage_descriptor_storage_buffers: 16,
+            max_descriptor_set_storage_buffers: 16,
+            max_per_stage_resources: 16,
             ..Default::default()
         };
         let check = |profile: &Profile, wave| {

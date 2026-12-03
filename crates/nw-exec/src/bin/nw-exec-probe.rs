@@ -132,7 +132,7 @@ fn worker() -> Result<(), nw_exec::Error> {
         Protection::ReadWrite,
     )?;
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let run = |index: usize, args, seed: u64| {
         runtime.run(
             declarations[index].address,
@@ -150,7 +150,7 @@ fn worker() -> Result<(), nw_exec::Error> {
     };
     // Two runtimes over one Memory: while the first holds TLS slot 0, the
     // second's slot 0 must map elsewhere and still see its own template.
-    let second = Runtime::new(audit(&program, &declarations)?)?;
+    let mut second = Runtime::new(audit(&program, &declarations)?)?;
     let cancel = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| -> Result<(), Error> {
         let held = {
@@ -421,7 +421,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
     let idle = || Arc::new(AtomicBool::new(false));
     // The coordinator's model port has its own Memory: the native runtime's
@@ -762,7 +762,7 @@ fn imports(rounds: usize) -> Result<(), nw_exec::Error> {
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
     // A fixture import (operation 0, a TLS read) returns RDX = 0: the guest
     // returns RAX + RDX, exactly the TLS word.
@@ -1225,7 +1225,7 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
         f::tls_pair(),
     ];
     let (program, declarations) = f::load(&functions)?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let (looping, faulting) = (declarations[0].address, declarations[1].address);
     let (echo, spin) = (declarations[2].address, declarations[3].address);
     let pair = declarations[4].address;
@@ -1769,7 +1769,7 @@ fn callbacks(rounds: usize) -> Result<(), nw_exec::Error> {
         f::spin(at(6), false, false, f::Edge::Jnz),
     ];
     let (program, declarations) = f::load(&functions)?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let target = declarations[0].address;
     let adders = [1, 2, 3].map(|i| declarations[i].address.0);
     let importing = declarations[4].address;
@@ -2382,7 +2382,7 @@ fn threads_bench() -> Result<(), nw_exec::Error> {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     let (program, declarations) = f::load(&[f::tls_word(), f::tls_loop()])?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let module = Tls {
         address: 0,
         initialized_bytes: 8,
@@ -2517,7 +2517,7 @@ fn bench() -> Result<(), nw_exec::Error> {
             0x75, 0xef, 0xc3,
         ],
     ])?;
-    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let mut runtime = Runtime::new(audit(&program, &declarations)?)?;
     let best = |reps: usize, total: u64, run: &dyn Fn() -> Result<(), Error>| {
         let mut best = f64::MAX;
         for _ in 0..reps {

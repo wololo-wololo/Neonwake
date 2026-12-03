@@ -146,22 +146,22 @@ validation works, as `vulkan-check` does, it opens a window for each supported d
 Each presented frame clears the swapchain image to its own color, in a 32-bit UNORM
 format, and copies it back. Every pixel must match. Any validation message fails the
 check, and work is never submitted after one. Clipping is disabled so obscured
-pixels remain defined for the full-image comparison. Presentation requires
-`VK_EXT_swapchain_maintenance1` and its instance dependencies. Each presentation
-has a fence, waited with a ten-second timeout before reuse or swapchain retirement;
-queue completion alone is not presentation retirement. Finalization propagates
-errors before reporting success, then destroys the swapchain, surface and window.
-If completion is unknown, they are leaked
+pixels remain defined for the full-image comparison. The check requires
+`VK_EXT_swapchain_maintenance1` and its instance dependencies, and waits for an
+explicit present fence after every request. Finalization destroys the retired
+swapchain, surface and window, then performs fallible device finalization before
+returning success. If completion is unknown, dependent resources are leaked
 with everything else, and the window stays on screen, not responding, until the process
 exits. The exit codes and JSON are the same as for `vulkan-check`. On
 other platforms it prints a message and exits 3, untested, with no JSON.
 
 The window ignores the close button, so it stays alive while its surface exists. A
-device that passes `vulkan-check` but can't present to the window fails the check.
-Unsupported surface support is rejected before querying its formats. Injected
-presentation timeout and finalization device loss must fail and retain resources.
-The bounded scenario has O(p) time and memory per image for p pixels, and O(1)
-additional retirement state. It still does not measure display timing or pacing.
+device missing the explicit present-fence capability is untested. Other failures
+on a supported device, including finalization failures, fail the check. Validation
+messages always remain failures. Unsupported surface support is rejected before
+querying its formats. The window pump preserves thread quit requests. The bounded
+scenario uses O(p) time and memory per image for p pixels and O(1) additional
+retirement state; it does not measure display timing or pacing. See [integration evidence](INTEGRATION_COHERENCE.md).
 
 The window appears on the desktop while the check runs. FIFO presentation is used, so
 frames wait for the display. This tests the swapchain lifecycle with host-authored

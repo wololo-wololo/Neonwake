@@ -857,7 +857,20 @@ impl Memory {
         ranges: &[(Mapping, ByteRange)],
         expected_version: u64,
     ) -> Result<Publication, Error> {
-        if ranges.is_empty() || ranges.len() > 64 {
+        self.begin_publication_ranges_checked(ranges, expected_version, &[])
+    }
+    /// Reserve disjoint output ranges while atomically validating all original
+    /// mapping intents, including views removed from an overlapping write union.
+    /// Both slices are limited to 64; required mappings must alias the output
+    /// backing and require Read or ReadWrite. Generation and permissions are
+    /// checked under the space and backing locks before ownership is acquired.
+    pub fn begin_publication_ranges_checked(
+        &self,
+        ranges: &[(Mapping, ByteRange)],
+        expected_version: u64,
+        required_mappings: &[(Mapping, Protection)],
+    ) -> Result<Publication, Error> {
+        if ranges.is_empty() || ranges.len() > 64 || required_mappings.len() > 64 {
             return Err(Error::Capacity);
         }
         let mut s = lock(&self.0.space)?;
@@ -888,20 +901,36 @@ impl Memory {
             previous_end = start + range.len();
             parts.push((e, range));
         }
+        let mut required = Vec::with_capacity(required_mappings.len());
+        for &(mapping, protection) in required_mappings {
+            let entry = Self::entry(&s, mapping)?;
+            if Some(entry.backing.id) != backing {
+                return Err(Error::Overlap);
+            }
+            if protection == Protection::None {
+                return Err(Error::Permission);
+            }
+            required.push((entry, protection));
+        }
         let e = &parts[0].0;
         let mut a = lock(&e.backing.access)?;
         if a.busy() {
             return Err(Error::Busy);
         }
-        // Every part is an alias of this backing. A protection change on any of
-        // them can't be in progress here, as it makes the backing busy, and none
-        // can start while the space lock is held. One that finished after the
-        // check above is seen here, so check every part again.
-        if parts
-            .iter()
-            .any(|(e, _)| e.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8)
-        {
-            return Err(Error::Permission);
+        // A protection change can't be in progress here, as it makes the backing
+        // busy, and none can start while this lock is held.
+        for (entry, _) in &parts {
+            if entry.protection.load(Ordering::Acquire) != Protection::ReadWrite as u8 {
+                return Err(Error::Permission);
+            }
+        }
+        for (entry, protection) in &required {
+            let current = entry.protection.load(Ordering::Acquire);
+            if current == Protection::None as u8
+                || (*protection == Protection::ReadWrite && current != Protection::ReadWrite as u8)
+            {
+                return Err(Error::Permission);
+            }
         }
         if a.version != expected_version {
             return Err(Error::Conflict);

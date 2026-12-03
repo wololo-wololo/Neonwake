@@ -4,12 +4,12 @@ use crate::coordinator::{
 };
 use crate::tls::Entry;
 use crate::{Error, Plan, native};
-use nw_memory::{ByteRange, GuestVa, Memory, Protection};
+use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory, Protection};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
@@ -47,8 +47,10 @@ enum Source<'a> {
 /// What a run's FS-relative loads read.
 #[derive(Clone, Copy)]
 enum Tls {
-    /// The fixture page's start; the virtual thread pointer is 64 bytes on.
-    Fixture(GuestVa),
+    /// The fixture page's mapping; the virtual thread pointer is 64 bytes on.
+    /// Loads go through this mapping's identity, so a stale or replaced
+    /// mapping at the same address fails instead of being read.
+    Fixture(Mapping),
     /// A guest thread pointer: loads read `tp + displacement` through the
     /// participant (checked, in its epoch).
     Thread(GuestVa),
@@ -88,12 +90,32 @@ pub struct Runtime {
     /// The plan's import call sites, shared by every run.
     sites: Arc<[Site]>,
     // Keep source code/import slots pinned for the entire code-cache lifetime.
-    plan: Plan,
+    plan: Option<Plan>,
+    pending_tls: Mutex<BTreeMap<u32, TlsOwner>>,
+    close_error: Option<Error>,
     slots: AtomicU64,
     /// The TLS window that last mapped; a hint, not a reservation.
     tls_window: AtomicU64,
     calls: Arc<AtomicU64>,
     polls: Arc<AtomicU64>,
+}
+struct TlsOwner {
+    mapping: Option<Mapping>,
+    backing: BackingId,
+}
+impl TlsOwner {
+    fn release(&mut self, memory: &Memory) -> Result<(), Error> {
+        if let Some(mapping) = self.mapping {
+            match memory.unmap(mapping) {
+                Ok(()) | Err(nw_memory::Error::StaleMapping) => self.mapping = None,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match memory.free(self.backing) {
+            Ok(()) | Err(nw_memory::Error::UnknownBacking) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 struct State {
@@ -134,30 +156,21 @@ impl Drop for ClearState {
 impl Runtime {
     pub fn new(mut plan: Plan) -> Result<Self, Error> {
         let mut code = BTreeMap::new();
-        for (&address, translation) in &mut plan.code {
-            for &offset in &translation.tls {
-                translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(native::tls_address() as u64).to_le_bytes());
-            }
-            for &offset in &translation.polls {
-                translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(native::poll_address() as u64).to_le_bytes());
-            }
-            for &offset in &translation.imports {
-                translation.bytes[offset..offset + 8]
-                    .copy_from_slice(&(native::import_address() as u64).to_le_bytes());
-            }
-            // Establishes the `code` invariant: the translation is now patched.
-            let native = native::Code::new(&translation.bytes).map_err(|_| Error::Host)?;
+        for (address, bytes) in plan.patched_code() {
+            // Establishes the `code` invariant: audit exclusively owns the
+            // encodings and patches only the fixed bridge addresses.
+            let native = native::Code::new(bytes).map_err(|_| Error::Host)?;
             code.insert(address, native);
         }
         let callbacks = Arc::new(code.iter().map(|(&key, c)| (key, c.address())).collect());
-        let sites = plan.sites.as_slice().into();
+        let sites = plan.sites().into();
         Ok(Self {
             code,
             callbacks,
             sites,
-            plan,
+            plan: Some(plan),
+            pending_tls: Mutex::new(BTreeMap::new()),
+            close_error: None,
             slots: AtomicU64::new(0),
             tls_window: AtomicU64::new(0),
             calls: Arc::new(AtomicU64::new(0)),
@@ -192,7 +205,7 @@ impl Runtime {
     /// The [`ImportId`] that requests of import calls through `slot` carry.
     /// O(log I) for I import slots.
     pub fn import_id(&self, slot: GuestVa) -> Option<ImportId> {
-        self.plan.import_id(slot)
+        self.plan.as_ref()?.import_id(slot)
     }
     /// Runs `entry` as the guest thread of `participant`. Inserted polls read
     /// the coordinator's stop request and call [`Participant::safepoint`]; an
@@ -357,6 +370,7 @@ impl Runtime {
         sentinels: Option<u64>,
         stop: Stop,
     ) -> Result<u64, Error> {
+        let memory = self.plan.as_ref().ok_or(Error::Closed)?.memory();
         let template = match source {
             Source::Fixture(template) if template.len() > 64 => return Err(Error::Limit),
             Source::Fixture(template) => template,
@@ -366,8 +380,20 @@ impl Runtime {
         // A guest thread brings its own TLS block: no fixture page or slot.
         if let Source::Thread(thread) = source {
             let tls = Tls::Thread(thread.tp);
-            return self.execute(code, args, tls, Some(thread), cancel, sentinels, stop);
+            return self.execute(
+                memory,
+                code,
+                args,
+                tls,
+                Some(thread),
+                cancel,
+                sentinels,
+                stop,
+            );
         }
+        // Only fixture runs take a worker slot, so only they first retry
+        // retained TLS cleanup.
+        self.collect_tls()?;
         let old = self
             .slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
@@ -379,14 +405,15 @@ impl Runtime {
             })
             .map_err(|_| Error::Limit)?;
         let slot = old.trailing_ones();
-        struct Slot<'a>(&'a AtomicU64, u32);
+        struct Slot<'a>(&'a AtomicU64, u32, bool);
         impl Drop for Slot<'_> {
             fn drop(&mut self) {
-                self.0.fetch_and(!(1 << self.1), Ordering::Release);
+                if self.2 {
+                    self.0.fetch_and(!(1 << self.1), Ordering::Release);
+                }
             }
         }
-        let _slot = Slot(&self.slots, slot);
-        let memory = &self.plan.memory;
+        let mut slot_owner = Slot(&self.slots, slot, true);
         let backing = memory.allocate(64)?;
         // Map this slot's page in the first TLS window, starting from the last
         // one that worked, that no other mapping of this Memory overlaps.
@@ -420,14 +447,34 @@ impl Runtime {
         };
         let result = (|| {
             if !template.is_empty() {
-                memory.write_exact(tls, template)?;
+                memory.try_lease(mapping)?.write(tls, template)?;
             }
-            self.execute(code, args, Tls::Fixture(tls), None, cancel, sentinels, stop)
+            self.execute(
+                memory,
+                code,
+                args,
+                Tls::Fixture(mapping),
+                None,
+                cancel,
+                sentinels,
+                stop,
+            )
         })();
         // Cleanup failures invalidate success. No source leases are dropped until
         // the worker and every synchronous callback has finished.
-        memory.unmap(mapping)?;
-        memory.free(backing)?;
+        let mut owner = TlsOwner {
+            mapping: Some(mapping),
+            backing,
+        };
+        if let Err(error) = owner.release(memory) {
+            // Keep the worker slot reserved until both unmap and free succeed.
+            self.pending_tls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(slot, owner);
+            slot_owner.2 = false;
+            return Err(error);
+        }
         result
     }
     /// Runs translated `code` with the run state set: a guest thread on the
@@ -438,6 +485,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
+        memory: &Memory,
         code: &native::Code,
         args: [u64; 6],
         tls: Tls,
@@ -446,7 +494,6 @@ impl Runtime {
         sentinels: Option<u64>,
         stop: Stop,
     ) -> Result<u64, Error> {
-        let memory = &self.plan.memory;
         let callbacks = self.callbacks.clone();
         let body = move || {
             if cancel.load(Ordering::Acquire) {
@@ -533,16 +580,45 @@ impl Runtime {
             worker.join().map_err(|_| Error::Thread)?
         })
     }
-    pub fn close(self) -> Result<(), Error> {
-        let Self { code, plan, .. } = self;
-        let mut failed = false;
-        for (_, code) in code {
+    /// Retry completed workers' TLS cleanup. Busy keeps ownership and the slot;
+    /// at most 64 owners can remain, and new work first retries this queue.
+    pub fn collect_tls(&self) -> Result<(), Error> {
+        let Some(plan) = &self.plan else {
+            return Ok(());
+        };
+        let mut error = None;
+        self.pending_tls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&slot, owner| match owner.release(plan.memory()) {
+                Ok(()) => {
+                    self.slots.fetch_and(!(1 << slot), Ordering::Release);
+                    false
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                    true
+                }
+            });
+        error.map_or(Ok(()), Err)
+    }
+    /// Busy/BackingInUse leaves this runtime intact: release external pins or aliases
+    /// and retry.
+    /// Dropping instead can retain TLS in shared Memory until Memory shutdown.
+    /// Native close failure is terminal and remains an error on later calls.
+    pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.close_error {
+            return Err(error);
+        }
+        self.collect_tls()?;
+        self.callbacks = Arc::new(BTreeMap::new());
+        for (_, code) in std::mem::take(&mut self.code) {
             if code.close().is_err() {
-                failed = true;
+                self.close_error = Some(Error::Host);
             }
         }
-        drop(plan);
-        if failed { Err(Error::Host) } else { Ok(()) }
+        self.plan.take();
+        self.close_error.map_or(Ok(()), Err)
     }
 }
 
@@ -604,11 +680,24 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
             state.memory.read_exact(address, &mut bytes)?;
             Ok::<_, Error>(u64::from_le_bytes(bytes))
         };
+        let fixture_word = |offset| {
+            let mut bytes = [0; 8];
+            state
+                .memory
+                .try_lease_read(tls)?
+                .read(GuestVa(tls.range().start().0 + offset), &mut bytes)?;
+            Ok::<_, Error>(u64::from_le_bytes(bytes))
+        };
         match operation {
-            0 => read(tls),
+            0 => fixture_word(0),
             1 => {
-                let value = read(tls)?.checked_add(x).ok_or(Error::Range)?;
-                state.memory.write_exact(tls, &value.to_le_bytes())?;
+                let mut lease = state.memory.try_lease(tls)?;
+                let mut bytes = [0; 8];
+                lease.read(tls.range().start(), &mut bytes)?;
+                let value = u64::from_le_bytes(bytes)
+                    .checked_add(x)
+                    .ok_or(Error::Range)?;
+                lease.write(tls.range().start(), &value.to_le_bytes())?;
                 Ok(value)
             }
             3 => {
@@ -624,13 +713,13 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
                 }
                 Err(Error::Cancelled)
             }
-            7 => read(GuestVa(tls.0 + 8)), // zero-fill evidence
+            7 => fixture_word(8), // zero-fill evidence
             8 => {
                 let offset = x as i64;
                 if !(-64..=-8).contains(&offset) {
                     return Err(Error::Range);
                 }
-                read(GuestVa(tls.0 + (offset + 64) as u64))
+                fixture_word((offset + 64) as u64)
             }
             _ => Err(Error::MissingImport),
         }
@@ -1014,5 +1103,58 @@ mod coherence_tests {
             let sealed = c.seal(quiesced).map_err(|e| e.1).unwrap();
             c.close(sealed).map_err(|e| e.1).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tls_access_and_retirement_use_the_original_mapping_identity() {
+        let memory = Memory::with_backend(128, nw_memory::Backend::Model);
+        let backing = memory.allocate(64).unwrap();
+        let range = ByteRange::new(GuestVa(TLS_BASE), 64).unwrap();
+        let old = memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory.unmap(old).unwrap();
+        memory.free(backing).unwrap();
+        let fresh = memory.allocate(64).unwrap();
+        let replacement = memory.map(range, fresh, 0, Protection::ReadWrite).unwrap();
+        memory.write_exact(range.start(), &[9; 64]).unwrap();
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(State {
+                memory: memory.clone(),
+                tls: Tls::Fixture(old),
+                callbacks: Arc::new(BTreeMap::new()),
+                sites: Arc::new([]),
+                cancel: Arc::new(AtomicBool::new(false)),
+                depth: 0,
+                error: None,
+                calls: Arc::new(AtomicU64::new(0)),
+                polls: Arc::new(AtomicU64::new(0)),
+                participant: None,
+                poll: Box::new(AtomicPtr::new((&SET as *const AtomicBool).cast_mut())),
+                exited: None,
+            })
+        });
+        for (operation, x) in [(0, 0), (1, 1), (7, 0), (8, (-64i64) as u64)] {
+            assert_eq!(
+                dispatch(operation, x, 0),
+                Err(Error::Memory(nw_memory::Error::StaleMapping))
+            );
+        }
+        STATE.with(|cell| cell.borrow_mut().take());
+        let mut owner = TlsOwner {
+            mapping: Some(old),
+            backing,
+        };
+        owner.release(&memory).unwrap();
+        assert!(owner.mapping.is_none());
+        let mut bytes = [0; 64];
+        memory.read_exact(range.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [9; 64]);
+        memory.unmap(replacement).unwrap();
+        memory.free(fresh).unwrap();
     }
 }

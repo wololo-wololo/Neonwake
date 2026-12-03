@@ -149,15 +149,38 @@ pub(crate) struct Slice {
     pub len: usize,
     pub write: bool,
 }
+/// Validated recording description. Only this module constructs or mutates it;
+/// drivers receive read-only views after admission and dependency validation.
 pub(crate) struct Plan {
-    pub table: Option<crate::residency::AddressTable>,
-    pub inputs: Vec<Vec<u8>>,
-    /// Whether each group publishes output, and so needs to be read back.
-    pub outputs: Vec<bool>,
-    pub slices: Vec<Slice>,
-    pub operations: Vec<Operation>,
-    pub barriers: Vec<Vec<Dependency>>,
+    table: Option<crate::residency::AddressTable>,
+    inputs: Vec<Vec<u8>>,
+    slices: Vec<Slice>,
+    operations: Vec<Operation>,
+    barriers: Vec<Vec<Dependency>>,
+    /// Whether each group publishes output, and so needs readback.
+    outputs: Vec<bool>,
 }
+impl Plan {
+    pub(crate) fn table(&self) -> Option<&crate::residency::AddressTable> {
+        self.table.as_ref()
+    }
+    pub(crate) fn outputs(&self) -> &[bool] {
+        &self.outputs
+    }
+    pub(crate) fn inputs(&self) -> &[Vec<u8>] {
+        &self.inputs
+    }
+    pub(crate) fn slices(&self) -> &[Slice] {
+        &self.slices
+    }
+    pub(crate) fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+    pub(crate) fn barriers(&self) -> &[Vec<Dependency>] {
+        &self.barriers
+    }
+}
+
 struct Part {
     group: usize,
     offset: usize,
@@ -402,6 +425,7 @@ fn prepare(
         let version = entries[0].3;
         let mut ranges = Vec::new();
         let mut parts = Vec::new();
+        let mut written_end = 0usize;
         for (i, lease, offset, v) in &entries {
             if *v != version {
                 return Err(Error::Memory(nw_memory::Error::Conflict));
@@ -420,18 +444,48 @@ fn prepare(
                 write: b.write,
             };
             if b.write {
-                ranges.push((b.mapping, b.range));
-                parts.push(Part { group, offset, len });
+                // Entries are sorted by canonical offset. Publish only the new
+                // tail of each write interval, preserving gaps and original
+                // GPU slices. Each canonical byte is published exactly once.
+                let begin = offset.max(written_end);
+                let end = offset + len;
+                if begin < end {
+                    let range = ByteRange::new(
+                        nw_memory::GuestVa(b.range.start().0 + (begin - offset) as u64),
+                        (end - begin) as u64,
+                    )?;
+                    ranges.push((b.mapping, range));
+                    parts.push(Part {
+                        group,
+                        offset: begin,
+                        len: end - begin,
+                    });
+                }
+                written_end = written_end.max(end);
             }
         }
         plan.outputs.push(!ranges.is_empty());
         if ranges.is_empty() {
             ownership._leases.extend(entries.into_iter().map(|e| e.1));
         } else {
+            let required: Vec<_> = entries
+                .iter()
+                .map(|(i, _, _, _)| {
+                    let binding = bindings[*i];
+                    (
+                        binding.mapping,
+                        if binding.write {
+                            nw_memory::Protection::ReadWrite
+                        } else {
+                            nw_memory::Protection::Read
+                        },
+                    )
+                })
+                .collect();
             drop(entries);
             ownership
                 .publications
-                .push(memory.begin_publication_ranges(&ranges, version)?);
+                .push(memory.begin_publication_ranges_checked(&ranges, version, &required)?);
             ownership.parts.push(parts);
         }
         plan.inputs.push(input);
@@ -545,6 +599,7 @@ pub(crate) struct Core<D: Driver> {
     pending: VecDeque<Pending<D::Batch>>,
     epoch: u64,
     stats: Stats,
+    published_through: u64,
     capacity: usize,
     budget: usize,
     closing: bool,
@@ -588,6 +643,7 @@ impl<D: Driver> Core<D> {
             pending: VecDeque::new(),
             epoch,
             stats: Stats::default(),
+            published_through: 0,
             capacity,
             budget,
             closing: false,
@@ -603,12 +659,19 @@ impl<D: Driver> Core<D> {
     ) -> Result<Token, Error> {
         self.submit_with_snapshot(bindings, operations, None)
     }
-    pub(crate) fn submit_with_snapshot(
+    fn submit_with_snapshot(
         &mut self,
         bindings: &[Binding],
         operations: &[Operation],
         snapshot: Option<nw_memory::MappingSnapshot>,
     ) -> Result<Token, Error> {
+        if bindings.is_empty()
+            || bindings.len() > MAX_BINDINGS
+            || operations.is_empty()
+            || operations.len() > MAX_OPERATIONS
+        {
+            return Err(Error::Capacity);
+        }
         let walks = operations
             .iter()
             .filter(|o| matches!(o, Operation::Walk { .. }))
@@ -768,7 +831,10 @@ impl<D: Driver> Core<D> {
                         self.forgotten = value;
                     }
                 }
-                None => self.stats.published = p.value,
+                None => {
+                    self.stats.published += 1;
+                    self.published_through = p.value;
+                }
             }
         }
         self.stats.live_batches = self.pending.len();
@@ -785,7 +851,7 @@ impl<D: Driver> Core<D> {
             // Its outcome may have been evicted; don't claim it was published.
             return Err(Error::StaleToken);
         }
-        if token.value <= self.stats.published {
+        if token.value <= self.published_through {
             return Ok(Status::CpuVisible);
         }
         if let Some(e) = self.failure {

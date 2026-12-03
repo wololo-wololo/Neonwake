@@ -141,9 +141,9 @@ impl AddressTable {
         plan: &Plan,
         bindings: &[Binding],
     ) -> Result<Self, Error> {
-        let mut bases = Vec::with_capacity(plan.inputs.len());
+        let mut bases = Vec::with_capacity(plan.inputs().len());
         let mut size = 0;
-        for bytes in &plan.inputs {
+        for bytes in plan.inputs() {
             bases.push(size);
             size += bytes.len();
         }
@@ -161,7 +161,7 @@ impl AddressTable {
                 if bindings.get(readable).map(|b| b.range) != Some(range) {
                     return Err(Error::Invalid);
                 }
-                let s = plan.slices.get(readable).ok_or(Error::Invalid)?;
+                let s = plan.slices().get(readable).ok_or(Error::Invalid)?;
                 readable += 1;
                 bases[s.group] + s.offset
             } else {
