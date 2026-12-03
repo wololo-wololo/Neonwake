@@ -591,6 +591,25 @@ fn creation_cleanup_retries_free_without_repeating_a_successful_unmap() {
 }
 
 #[test]
+fn retained_cleanup_calls_scale_with_remaining_regions() {
+    for slots in [1, 8, 64] {
+        let memory = Memory::with_backend(16 << 20, Backend::Model);
+        // Fail the last map and all cleanup calls: every allocated region is
+        // retained, with exactly one backing that was never mapped.
+        let failed = Faulty::new(&memory, 4 * slots - 1, true);
+        let mut error = pool_with(&failed, slots).err().unwrap();
+        assert_eq!(error.pending_regions(), 2 * slots);
+        let retry = Faulty::new(&memory, usize::MAX, false);
+        error.retry_cleanup_with(&retry).unwrap();
+        assert_eq!(retry.calls.get(), 4 * slots - 1);
+        assert_eq!(error.pending_regions(), 0);
+        assert_eq!(memory.stats().unwrap(), MemoryStats::default());
+        error.retry_cleanup_with(&retry).unwrap();
+        assert_eq!(retry.calls.get(), 4 * slots - 1);
+    }
+}
+
+#[test]
 fn injected_write_failure_publishes_nothing_and_close_failures_retry() {
     for backend in BACKENDS {
         let memory = Memory::with_backend(16 << 20, backend);

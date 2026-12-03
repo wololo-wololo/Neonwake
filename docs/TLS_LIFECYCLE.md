@@ -120,7 +120,9 @@ them and `retry_cleanup()` retries without waiting. After the blocking mapping
 snapshot or backing lease is released, finish cleanup before retrying pool
 creation at the same addresses. Successfully released records are removed; an
 unmapped backing whose free failed stays owned for the next attempt. This costs
-O(T) time per retry and O(T) retained metadata for at most 128 regions.
+O(T) metadata traversal and at most 2T unmap/free calls per retry, with O(T)
+retained metadata for at most 128 regions. Memory's tree operations add
+O(T(log M + log B)) for M mappings and B backings, plus host release costs.
 
 No failed construction becomes a usable pool. Dropping `PoolCreateError` makes one
 best-effort cleanup attempt; if that is still blocked, the resources remain in
