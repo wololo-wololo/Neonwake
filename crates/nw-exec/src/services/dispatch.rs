@@ -7,7 +7,8 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::errno::Errno;
-use super::files::{Files, PATH_MAX, STAT_LEN};
+use super::files::{Files, PATH_MAX, Plan, STAT_LEN};
+use super::reads::{ReadLimits, Reads};
 use super::sync::{Objects, Step, finished};
 use super::waits::{Handle, Kind, Limits, WaitError, Waits};
 use super::{
@@ -79,13 +80,10 @@ const PATH: Arg = Arg::Str {
     max: PATH_MAX,
     null: Null::Rejected,
 };
-/// A read destination: argument 2 is its length. Null is allowed so that a
-/// zero-length read with a null buffer succeeds; a nonzero one is EFAULT.
-const DESTINATION: Arg = Arg::Buffer {
-    len: Len::Arg(2),
-    null: Null::Allowed,
-    write: true,
-};
+/// A read destination address. It is not a marshalled buffer: FreeBSD
+/// checks only the bytes a read copies (prefix semantics), and a read may
+/// be longer than any marshalling cap. Every write is checked first.
+const DESTINATION: Arg = U64;
 const RECORD: Arg = Arg::Out {
     len: Len::Fixed(STAT_LEN as u32),
     null: Null::Rejected,
@@ -127,6 +125,12 @@ impl Service {
         Self::MutexUnlock,
         Self::MutexClose,
     ];
+
+    /// Whether argument `i` is a path, so that an unterminated string is
+    /// ENAMETOOLONG rather than EINVAL.
+    fn path_arg(self, i: usize) -> bool {
+        matches!(self, Self::FileOpen | Self::PathStat) && i == 0
+    }
 
     /// The declared System V signature. O(1).
     pub fn signature(self) -> Signature {
@@ -171,6 +175,10 @@ pub enum DispatchError {
     Unhandled(usize),
     /// A binding names a provider outside the registry.
     Binding(usize),
+    /// A read limit is zero.
+    Limits,
+    /// A host reader thread could not start.
+    Thread,
     Allocation,
 }
 impl DispatchError {
@@ -181,6 +189,8 @@ impl DispatchError {
             Self::Duplicate(_) => "dispatch-provider-duplicate",
             Self::Unhandled(_) => "dispatch-import-unhandled",
             Self::Binding(_) => "dispatch-binding-invalid",
+            Self::Limits => "dispatch-limits-invalid",
+            Self::Thread => "dispatch-thread-failed",
             Self::Allocation => "dispatch-allocation-failed",
         }
     }
@@ -199,6 +209,7 @@ pub struct Dispatcher {
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
     files: Files,
+    reads: Reads,
     sync: Objects,
 }
 
@@ -228,7 +239,8 @@ impl Dispatcher {
     /// provider must be handled; a binding to a `DiagnosticTrap` traps.
     /// O(C log P + I + P) time and O(I + P) memory for C catalog entries,
     /// P providers and I bindings. Files are opened through `files`; sync
-    /// deadlines use `clock`.
+    /// deadlines use `clock`; `reads` sizes the read path and starts its
+    /// host reader threads.
     pub fn new(
         registry: &Registry,
         bindings: &[Bound],
@@ -236,7 +248,11 @@ impl Dispatcher {
         files: Services,
         clock: GuestClock,
         limits: Limits,
+        reads: ReadLimits,
     ) -> Result<Self, DispatchError> {
+        if !reads.valid() {
+            return Err(DispatchError::Limits);
+        }
         let mut handlers = table(registry.len(), None)?;
         for (i, &(key, service)) in catalog.iter().enumerate() {
             let id = registry.find(key).map_err(|_| DispatchError::Unknown(i))?;
@@ -263,6 +279,7 @@ impl Dispatcher {
         }
         Ok(Self {
             by_import,
+            reads: Reads::new(reads, &files).map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
             sync: Objects::new(clock, limits),
         })
@@ -279,12 +296,12 @@ impl Dispatcher {
         self.sync.attach(participant)
     }
     /// Records the exit of a participant's guest thread: every mutex it
-    /// still owns becomes abandoned (ENOTRECOVERABLE for its waiters).
+    /// still owns becomes abandoned (ENOTRECOVERABLE for its waiters), and
+    /// the thread object is released.
     pub fn detach(&mut self, participant: ParticipantId, value: u64) -> Result<usize, WaitError> {
         self.sync.detach(participant, value)
     }
-    /// The wait table, for `expire`, `has_ready`, `next_deadline` and
-    /// `drain` in the driver loop.
+    /// The wait table, for `expire` and `next_deadline` in the driver loop.
     pub fn waits(&mut self) -> &mut Waits<WaitToken> {
         &mut self.sync.waits
     }
@@ -295,9 +312,34 @@ impl Dispatcher {
     pub fn open_files(&self) -> usize {
         self.files.open_count()
     }
-    /// Read chunks (at most MAX_COPY bytes each) copied into guest memory.
-    pub fn read_chunks(&self) -> u64 {
-        self.files.chunks()
+    /// Reads in flight on the host reader pool.
+    pub fn reads_in_flight(&self) -> usize {
+        self.reads.len()
+    }
+    /// Asynchronous read slices copied so far, for cost tests.
+    #[cfg(test)]
+    pub(super) fn read_slices(&self) -> u64 {
+        self.reads.slices
+    }
+    /// The most bytes one sealed epoch copied for reads.
+    #[cfg(test)]
+    pub(super) fn max_epoch_copy(&self) -> usize {
+        self.reads.max_copied
+    }
+    /// Whether a sealed epoch has work even if no participant calls: a
+    /// resolved wait or a finished read slice. The driver seals another
+    /// epoch while this holds.
+    pub fn has_ready(&self) -> bool {
+        self.sync.waits.has_ready() || self.reads.has_ready()
+    }
+    /// Removes every blocked wait and read and returns their tokens. For
+    /// after `Coordinator::cancel`, `close` or `abort` only (see
+    /// `Waits::drain`). A read still in a host reader is dropped when it
+    /// comes back; nothing is written after this.
+    pub fn drain(&mut self) -> Result<Vec<WaitToken>, Error> {
+        let mut tokens = self.sync.waits.drain();
+        tokens.extend(self.reads.drain(&mut self.files)?);
+        Ok(tokens)
     }
 
     /// Serves one import call of a sealed epoch: decodes it against the
@@ -320,7 +362,7 @@ impl Dispatcher {
         let answer = match service {
             Service::EventWait | Service::MutexLock | Service::MutexTrylock => {
                 match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
-                    Err(fault) => Err(Errno::of_fault(fault)),
+                    Err(fault) => Err(Errno::of_fault(fault, false)),
                     Ok(args) => {
                         let (kind, timeout) = match service {
                             Service::EventWait => (Kind::Event, Some(int(&args, 1)? as u64)),
@@ -328,13 +370,44 @@ impl Dispatcher {
                             _ => (Kind::Mutex, None),
                         };
                         let raw = int(&args, 0)? as u64;
-                        match self.sync.wait(participant, kind, raw, timeout, || {
-                            coordinator.block(sealed, participant)
-                        })? {
+                        let cookie = service as u64;
+                        match self
+                            .sync
+                            .wait(participant, kind, raw, timeout, cookie, || {
+                                coordinator.block(sealed, participant)
+                            })? {
                             Step::Blocked => return Ok(()),
                             Step::Answer(answer) => answer,
                         }
                     }
+                }
+            }
+            Service::FileRead | Service::FilePread => {
+                let sync_max = self.reads.sync_max();
+                let files = &mut self.files;
+                let plan = coordinator.service(sealed, |access| {
+                    let args = match decode(access, &signature, &request)? {
+                        Ok(args) => args,
+                        Err(fault) => return Ok(Plan::Answer(Err(Errno::of_fault(fault, false)))),
+                    };
+                    let at = match service {
+                        Service::FilePread => Some(int(&args, 3)?),
+                        _ => None,
+                    };
+                    let (fd, address, len) = (int(&args, 0)?, int(&args, 1)?, int(&args, 2)?);
+                    match files.plan(fd, address as u64, len as u64, at, sync_max) {
+                        Plan::Now(call) => files.read_now(access, call).map(Plan::Answer),
+                        plan => Ok(plan),
+                    }
+                })?;
+                match plan {
+                    Plan::Answer(answer) => answer,
+                    Plan::Later(call) => {
+                        let token = coordinator.block(sealed, participant)?;
+                        self.reads.start(&mut self.files, call, token);
+                        return Ok(());
+                    }
+                    Plan::Now(_) => return Err(Error::Host),
                 }
             }
             _ => coordinator.service(sealed, |access| {
@@ -356,17 +429,12 @@ impl Dispatcher {
     ) -> Result<Result<u64, Errno>, Error> {
         let args = match decode(access, signature, request)? {
             Ok(args) => args,
-            Err(fault) => return Ok(Err(Errno::of_fault(fault))),
+            Err(fault) => return Ok(Err(Errno::of_fault(fault, service.path_arg(fault.arg)))),
         };
         let path = || args.input(0).ok_or(Error::Host);
         match service {
             Service::FileOpen => self.files.open(path()?, int(&args, 1)? as u32),
             Service::FileClose => self.files.close(int(&args, 0)?),
-            Service::FileRead => self.files.read(access, &args, int(&args, 0)?, None),
-            Service::FilePread => {
-                let at = int(&args, 3)?;
-                self.files.read(access, &args, int(&args, 0)?, Some(at))
-            }
             Service::FileSeek => self
                 .files
                 .seek(int(&args, 0)?, int(&args, 1)?, int(&args, 2)?),
@@ -392,7 +460,11 @@ impl Dispatcher {
             Service::EventClose => self.sync.close(int(&args, 0)? as u64, Kind::Event),
             Service::MutexClose => self.sync.close(int(&args, 0)? as u64, Kind::Mutex),
             Service::MutexUnlock => self.sync.unlock(participant, int(&args, 0)? as u64),
-            Service::EventWait | Service::MutexLock | Service::MutexTrylock => Err(Error::Host),
+            Service::EventWait
+            | Service::MutexLock
+            | Service::MutexTrylock
+            | Service::FileRead
+            | Service::FilePread => Err(Error::Host),
         }
     }
 
@@ -418,20 +490,31 @@ impl Dispatcher {
         }
     }
 
-    /// Completes every resolved sync wait of an earlier epoch with its
-    /// guest code (see [`Waits::complete_ready`]). Sync waits write no
-    /// guest memory, so only a host failure can stop it.
+    /// In a sealed epoch: completes every resolved sync wait of an earlier
+    /// epoch with its guest code in its service's result type (see
+    /// [`Waits::complete_ready`]), then copies finished read slices (at
+    /// most one slice of bytes per epoch) and completes finished reads.
+    /// Returns the calls completed; a host failure comes back with the
+    /// count so far for [`Coordinator::abort`].
     pub fn complete_ready<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
     ) -> Result<usize, (usize, Error)> {
-        self.sync
+        let waits = self
+            .sync
             .waits
             .complete_ready(coordinator, sealed, |_, completion| {
                 let rax = finished(completion.outcome)?.unwrap_or_else(Errno::ret);
-                Ok(Service::EventWait.signature().ret.reply(rax))
-            })
+                let service = Service::ALL
+                    .get(completion.cookie as usize)
+                    .ok_or(Error::Host)?;
+                Ok(service.signature().ret.reply(rax))
+            })?;
+        self.reads
+            .pump(&mut self.files, coordinator, sealed)
+            .map(|n| waits + n)
+            .map_err(|(n, error)| (waits + n, error))
     }
 }
 
@@ -444,7 +527,7 @@ fn deliver<P: MemoryPort>(
     Ok(args
         .write(access, &[bytes])?
         .map(|()| 0)
-        .map_err(Errno::of_fault))
+        .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
 #[cfg(test)]

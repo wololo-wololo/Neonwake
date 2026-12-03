@@ -20,6 +20,8 @@ impl Errno {
     pub const EBADF: Self = Self(9);
     /// Resource deadlock avoided: relocking an owned error-checking mutex.
     pub const EDEADLK: Self = Self(11);
+    /// Permission denied: `O_EXEC` on a file without execute permission.
+    pub const EACCES: Self = Self(13);
     /// Bad address: a null, unmapped, unwritable or wrapping guest pointer.
     pub const EFAULT: Self = Self(14);
     /// Device busy: closing an owned mutex, or a failed trylock.
@@ -58,14 +60,15 @@ impl Errno {
     }
 
     /// The code of an argument the marshalling layer refused: a bad pointer
-    /// is EFAULT, a string without a NUL within its maximum is
-    /// ENAMETOOLONG (strings are paths here), and a length above a cap is
-    /// EINVAL.
-    pub fn of_fault(fault: Fault) -> Self {
+    /// is EFAULT and a length above a cap is EINVAL. A string without a NUL
+    /// within its maximum is ENAMETOOLONG when it is a path (`path` names
+    /// the faulting argument as one, as FreeBSD's `copyinstr` of a path
+    /// reports), and EINVAL for any other string.
+    pub fn of_fault(fault: Fault, path: bool) -> Self {
         match fault.error {
             ArgError::Null | ArgError::Fault => Self::EFAULT,
-            ArgError::Unterminated => Self::ENAMETOOLONG,
-            ArgError::TooLarge => Self::EINVAL,
+            ArgError::Unterminated if path => Self::ENAMETOOLONG,
+            ArgError::Unterminated | ArgError::TooLarge => Self::EINVAL,
         }
     }
 }

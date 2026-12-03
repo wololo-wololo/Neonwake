@@ -4,16 +4,16 @@
 //! `nw_kernel::Services::open_file`, which only resolves files of an explicit
 //! manifest of already-open host files: no host path is ever built from guest
 //! input. Descriptors are small integers from a counter and never reused.
-//! Reads copy into guest memory in `MAX_COPY` chunks through service access.
-//! Flag, whence and error values follow FreeBSD (`sys/sys/fcntl.h`,
-//! `sys/sys/unistd.h`, `sys/sys/errno.h`).
+//! Small reads copy into guest memory in the sealed epoch; larger ones run
+//! on the host reader pool (`reads`). Flag, whence and error values follow
+//! FreeBSD (`sys/sys/fcntl.h`, `sys/sys/unistd.h`, `sys/sys/errno.h`).
 use super::errno::Errno;
-use super::{Args, MAX_COPY};
+use super::marshal::checked;
 use crate::Error;
 use crate::coordinator::{MemoryPort, ServiceAccess};
 use nw_kernel::{Error as KernelError, FileHandle, Services};
 use nw_memory::GuestVa;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// FreeBSD PATH_MAX: the longest path, terminator included.
 pub const PATH_MAX: u32 = 1024;
@@ -27,6 +27,10 @@ pub const FIRST_FD: i32 = 3;
 pub const STAT_LEN: usize = 16;
 /// The mode of every file: a regular file (`S_IFREG`), read-only (0444).
 pub const MODE_FILE: u32 = 0o100_444;
+/// FreeBSD IOSIZE_MAX: the largest read length; above it is EINVAL.
+pub const IOSIZE_MAX: u64 = i64::MAX as u64;
+/// Host bytes the synchronous read path stages at a time.
+const SCRATCH: usize = 64 << 10;
 
 pub const O_ACCMODE: u32 = 0x3;
 pub const O_RDONLY: u32 = 0x0;
@@ -34,15 +38,56 @@ pub const O_WRONLY: u32 = 0x1;
 pub const O_RDWR: u32 = 0x2;
 pub const O_NONBLOCK: u32 = 0x4;
 pub const O_APPEND: u32 = 0x8;
+pub const O_SHLOCK: u32 = 0x10;
+pub const O_EXLOCK: u32 = 0x20;
+pub const O_ASYNC: u32 = 0x40;
+pub const O_FSYNC: u32 = 0x80;
+pub const O_SYNC: u32 = O_FSYNC;
+pub const O_NOFOLLOW: u32 = 0x100;
 pub const O_CREAT: u32 = 0x200;
 pub const O_TRUNC: u32 = 0x400;
 pub const O_EXCL: u32 = 0x800;
+pub const O_NOCTTY: u32 = 0x8000;
+pub const O_DIRECT: u32 = 0x1_0000;
 pub const O_DIRECTORY: u32 = 0x2_0000;
+pub const O_EXEC: u32 = 0x4_0000;
+pub const O_TTY_INIT: u32 = 0x8_0000;
 pub const O_CLOEXEC: u32 = 0x10_0000;
-/// Flags with a defined effect on a read-only regular file. Any other bit
-/// is EOPNOTSUPP, never ignored.
-const KNOWN_FLAGS: u32 =
-    O_ACCMODE | O_NONBLOCK | O_APPEND | O_CREAT | O_TRUNC | O_EXCL | O_DIRECTORY | O_CLOEXEC;
+pub const O_VERIFY: u32 = 0x20_0000;
+pub const O_PATH: u32 = 0x40_0000;
+pub const O_RESOLVE_BENEATH: u32 = 0x80_0000;
+pub const O_DSYNC: u32 = 0x100_0000;
+pub const O_EMPTY_PATH: u32 = 0x200_0000;
+pub const O_NAMEDATTR: u32 = 0x400_0000;
+pub const O_CLOFORK: u32 = 0x800_0000;
+/// FreeBSD `FUSERALLOWED`: any other bit is EINVAL, as in `openflags()`.
+const FUSERALLOWED: u32 = O_ACCMODE
+    | O_NONBLOCK
+    | O_APPEND
+    | O_SHLOCK
+    | O_EXLOCK
+    | O_ASYNC
+    | O_SYNC
+    | O_NOFOLLOW
+    | O_CREAT
+    | O_TRUNC
+    | O_EXCL
+    | O_NOCTTY
+    | O_DIRECT
+    | O_DIRECTORY
+    | O_EXEC
+    | O_TTY_INIT
+    | O_CLOEXEC
+    | O_VERIFY
+    | O_PATH
+    | O_RESOLVE_BENEATH
+    | O_DSYNC
+    | O_EMPTY_PATH
+    | O_NAMEDATTR
+    | O_CLOFORK;
+/// Defined flags whose effect cannot be provided: a path-only descriptor,
+/// verified execution and named attributes. EOPNOTSUPP, never ignored.
+const UNSUPPORTED_FLAGS: u32 = O_PATH | O_VERIFY | O_NAMEDATTR;
 
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
@@ -96,37 +141,57 @@ pub fn normalize(path: &[u8]) -> Result<String, Errno> {
     Ok(out)
 }
 
-struct OpenFile {
-    handle: FileHandle,
+pub(super) struct OpenFile {
+    pub(super) handle: FileHandle,
     /// Snapshot at open: the mounted tree is read-only for the session.
-    size: u64,
+    pub(super) size: u64,
     offset: u64,
+    /// Reads started on this file and not finished, waiting ones included.
+    /// The kernel handle stays open while any remain, as FreeBSD keeps a
+    /// file referenced for the duration of a read.
+    inflight: usize,
+    /// No descriptor names this file any more.
+    closed: bool,
+    /// A read at the descriptor offset is running: later ones wait in
+    /// `waiting`, like FreeBSD's `foffset_lock`.
+    offset_busy: bool,
+    waiting: VecDeque<u64>,
+}
+
+/// What a read call does after validation.
+pub(super) enum Plan {
+    /// Answered now: an error, or 0 bytes.
+    Answer(Result<u64, Errno>),
+    /// Copied now, in this sealed epoch.
+    Now(ReadCall),
+    /// Blocks the caller and runs on the host reader pool.
+    Later(ReadCall),
+}
+/// A validated read.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadCall {
+    pub(super) file: u64,
+    pub(super) address: u64,
+    pub(super) len: u64,
+    /// `pread` offset; `None` reads at (and advances) the descriptor offset.
+    pub(super) at: Option<u64>,
 }
 
 /// The guest descriptor table over one kernel's mounts.
 pub(super) struct Files {
-    services: Services,
-    open: BTreeMap<i32, OpenFile>,
-    next: i32,
-    /// One MAX_COPY chunk, allocated once.
+    pub(super) services: Services,
+    fds: BTreeMap<i32, u64>,
+    pub(super) files: BTreeMap<u64, OpenFile>,
+    next_fd: i32,
+    next_file: u64,
+    /// One SCRATCH chunk for synchronous reads, allocated once.
     scratch: Box<[u8]>,
-    /// Chunks copied into guest memory so far: the cost evidence of reads.
-    chunks: u64,
 }
 
 /// A kernel failure on a lookup or read the provider already validated is
 /// a host failure: the guest never sees it.
 fn host(_: KernelError) -> Error {
     Error::Host
-}
-
-/// The open file of a guest descriptor; EBADF if it is negative, unknown or
-/// closed. O(log D).
-fn descriptor(open: &mut BTreeMap<i32, OpenFile>, fd: i64) -> Result<&mut OpenFile, Errno> {
-    i32::try_from(fd)
-        .ok()
-        .and_then(|fd| open.get_mut(&fd))
-        .ok_or(Errno::EBADF)
 }
 
 /// The stat record of a file of `size` bytes.
@@ -137,19 +202,79 @@ fn stat_record(size: u64) -> [u8; STAT_LEN] {
     record
 }
 
+/// Fills `buffer` from `offset` of a kernel file, in reads of at most the
+/// kernel's 1 MiB. A read that ends early means the read-only source
+/// changed under the session: a host failure, never a short read.
+pub(super) fn fill(
+    services: &Services,
+    handle: FileHandle,
+    offset: u64,
+    buffer: &mut [u8],
+) -> Result<(), Error> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let n = (buffer.len() - filled).min(1 << 20);
+        let at = offset + filled as u64;
+        match services.read_at(handle, at, &mut buffer[filled..filled + n]) {
+            Ok(0) | Err(_) => return Err(Error::Host),
+            Ok(got) => filled += got,
+        }
+    }
+    Ok(())
+}
+
+/// Copies `bytes` to guest `address + done` with FreeBSD prefix semantics:
+/// the longest writable prefix is written and its length returned, so a
+/// fault part way leaves the earlier bytes and nothing after them. Every
+/// write follows a passed check. O(len) bytes and O(log len) checks.
+pub(super) fn copy_prefix<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    address: u64,
+    done: u64,
+    bytes: &[u8],
+) -> Result<usize, Error> {
+    let Some(at) = address.checked_add(done) else {
+        return Ok(0);
+    };
+    let at = GuestVa(at);
+    let writable = |access: &ServiceAccess<'_, P>, n: usize| -> Result<bool, Error> {
+        Ok(n == 0 || checked(access.check(at, n, true))?.is_ok())
+    };
+    let n = if writable(access, bytes.len())? {
+        bytes.len()
+    } else {
+        // Largest n with [at, at + n) writable; writability shrinks with n.
+        let (mut lo, mut hi) = (0, bytes.len());
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if writable(access, mid)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if n > 0 {
+        access.write(at, &bytes[..n])?;
+    }
+    Ok(n)
+}
+
 impl Files {
     pub(super) fn new(services: Services) -> Self {
         Self {
             services,
-            open: BTreeMap::new(),
-            next: FIRST_FD,
-            scratch: vec![0; MAX_COPY as usize].into_boxed_slice(),
-            chunks: 0,
+            fds: BTreeMap::new(),
+            files: BTreeMap::new(),
+            next_fd: FIRST_FD,
+            next_file: 0,
+            scratch: vec![0; SCRATCH].into_boxed_slice(),
         }
     }
 
     /// Looks a normalized path up and returns the kernel handle and size,
-    /// or ENOENT. O(len + log F) for F mounted files.
+    /// or ENOENT. O(len log F) for F mounted files.
     fn lookup(&self, path: &[u8]) -> Result<Result<(FileHandle, u64), Errno>, Error> {
         let path = match normalize(path) {
             Ok(path) => path,
@@ -161,7 +286,7 @@ impl Files {
             Err(error) => return Err(host(error)),
         };
         match self.services.file_len(handle) {
-            Ok(size) if size <= i64::MAX as u64 => Ok(Ok((handle, size))),
+            Ok(size) if size <= IOSIZE_MAX => Ok(Ok((handle, size))),
             other => {
                 self.services.close_file(handle).map_err(host)?;
                 match other {
@@ -173,18 +298,25 @@ impl Files {
     }
 
     /// `open(path, flags)`: a new descriptor or a guest error, in FreeBSD's
-    /// order: an invalid access mode, then the descriptor cap, then the
-    /// lookup, then what the flags ask of the existing file. Write access,
-    /// truncation and creation are EROFS. O(len + log F + log D) for D open
-    /// descriptors.
+    /// order. `openflags()`: a bit outside FUSERALLOWED, O_EXEC with an
+    /// access mode, or access mode 3 is EINVAL. Then (ours) a flag whose
+    /// effect cannot be provided is EOPNOTSUPP, then the descriptor cap,
+    /// the lookup, and what the flags ask of the existing file. Write
+    /// access, truncation and creation are EROFS; O_EXEC on a 0444 file is
+    /// EACCES. The other defined flags are accepted: on one process's
+    /// read-only regular files they change nothing. O(len log F + log D).
     pub(super) fn open(&mut self, path: &[u8], flags: u32) -> Answer {
-        if flags & O_ACCMODE == O_ACCMODE {
+        let access = flags & O_ACCMODE;
+        if flags & !FUSERALLOWED != 0
+            || (flags & O_EXEC != 0 && access != O_RDONLY)
+            || access == O_ACCMODE
+        {
             return Ok(Err(Errno::EINVAL));
         }
-        if flags & !KNOWN_FLAGS != 0 {
+        if flags & UNSUPPORTED_FLAGS != 0 {
             return Ok(Err(Errno::EOPNOTSUPP));
         }
-        if self.open.len() >= MAX_OPEN_FILES || self.next == i32::MAX {
+        if self.fds.len() >= MAX_OPEN_FILES || self.next_fd == i32::MAX {
             return Ok(Err(Errno::EMFILE));
         }
         let (handle, size) = match self.lookup(path)? {
@@ -196,8 +328,10 @@ impl Files {
             Some(Errno::EEXIST)
         } else if flags & O_DIRECTORY != 0 {
             Some(Errno::ENOTDIR)
-        } else if flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0 {
+        } else if matches!(access, O_WRONLY | O_RDWR) || flags & O_TRUNC != 0 {
             Some(Errno::EROFS)
+        } else if flags & O_EXEC != 0 {
+            Some(Errno::EACCES)
         } else {
             None
         };
@@ -205,93 +339,201 @@ impl Files {
             self.services.close_file(handle).map_err(host)?;
             return Ok(Err(errno));
         }
-        let fd = self.next;
-        self.next += 1;
-        self.open.insert(
-            fd,
+        let (fd, file) = (self.next_fd, self.next_file);
+        self.next_fd += 1;
+        self.next_file += 1;
+        self.fds.insert(fd, file);
+        self.files.insert(
+            file,
             OpenFile {
                 handle,
                 size,
                 offset: 0,
+                inflight: 0,
+                closed: false,
+                offset_busy: false,
+                waiting: VecDeque::new(),
             },
         );
         Ok(Ok(fd as u64))
     }
 
-    /// `close(fd)`: the descriptor is invalid afterward and never reused.
-    /// O(log D).
+    /// The file a descriptor names; EBADF if it is negative, unknown or
+    /// closed. O(log D).
+    fn file_of(&self, fd: i64) -> Result<u64, Errno> {
+        i32::try_from(fd)
+            .ok()
+            .and_then(|fd| self.fds.get(&fd).copied())
+            .ok_or(Errno::EBADF)
+    }
+    fn descriptor(&mut self, fd: i64) -> Result<&mut OpenFile, Errno> {
+        let file = self.file_of(fd)?;
+        self.files.get_mut(&file).ok_or(Errno::EBADF)
+    }
+
+    /// `close(fd)`: the descriptor is invalid at once and never reused. The
+    /// kernel handle closes now, or when the last read in flight on it
+    /// finishes. O(log D).
     pub(super) fn close(&mut self, fd: i64) -> Answer {
-        let Some(file) = i32::try_from(fd).ok().and_then(|fd| self.open.remove(&fd)) else {
+        let Some(file) = i32::try_from(fd).ok().and_then(|fd| self.fds.remove(&fd)) else {
             return Ok(Err(Errno::EBADF));
         };
-        self.services.close_file(file.handle).map_err(host)?;
+        if let Some(open) = self.files.get_mut(&file) {
+            open.closed = true;
+        }
+        self.reap(file)?;
         Ok(Ok(0))
     }
-
-    fn file(&mut self, fd: i64) -> Result<&mut OpenFile, Errno> {
-        descriptor(&mut self.open, fd)
+    /// Closes the kernel handle of a closed file with no read left.
+    fn reap(&mut self, file: u64) -> Result<(), Error> {
+        if self
+            .files
+            .get(&file)
+            .is_some_and(|f| f.closed && f.inflight == 0)
+            && let Some(open) = self.files.remove(&file)
+        {
+            self.services.close_file(open.handle).map_err(host)?;
+        }
+        Ok(())
     }
 
-    /// `read(fd, buf, len)` at the descriptor offset (`at == None`), or
-    /// `pread` at `at` without moving it. Argument 1 is the destination
-    /// buffer and argument 2 its length. Copies min(len, size - offset)
-    /// bytes, so a short read writes only that prefix and leaves the rest of
-    /// the buffer unchanged; at or past the end it is 0. A null buffer with
-    /// a nonzero length is EFAULT. The buffer is rechecked by
-    /// [`Args::write`] before the first byte lands. A host read that ends
-    /// before the snapshot size (the source changed under the session) is a
-    /// host failure. O(log D + n) for n bytes, in n / MAX_COPY chunks.
-    pub(super) fn read<P: MemoryPort>(
+    /// Validates `read(fd, address, len)` (`at == None`) or `pread` at
+    /// `at`, in FreeBSD's order: a length above IOSIZE_MAX is EINVAL, then
+    /// the descriptor (EBADF), then a negative pread offset (EINVAL). The
+    /// guest range is not checked here: like FreeBSD, only the bytes
+    /// actually copied must be writable. A read with nothing to copy is 0
+    /// at once; at most `sync_max` bytes with the offset free are copied
+    /// now; anything else blocks the caller for the reader pool. O(log D).
+    pub(super) fn plan(
+        &self,
+        fd: i64,
+        address: u64,
+        len: u64,
+        at: Option<i64>,
+        sync_max: u64,
+    ) -> Plan {
+        if len > IOSIZE_MAX {
+            return Plan::Answer(Err(Errno::EINVAL));
+        }
+        let file = match self.file_of(fd) {
+            Ok(file) => file,
+            Err(errno) => return Plan::Answer(Err(errno)),
+        };
+        let at = match at {
+            Some(at) if at < 0 => return Plan::Answer(Err(Errno::EINVAL)),
+            Some(at) => Some(at as u64),
+            None => None,
+        };
+        let call = ReadCall {
+            file,
+            address,
+            len,
+            at,
+        };
+        let open = &self.files[&file];
+        if at.is_none() && open.offset_busy {
+            return Plan::Later(call);
+        }
+        match self.span(call) {
+            0 => Plan::Answer(Ok(0)),
+            n if n <= sync_max => Plan::Now(call),
+            _ => Plan::Later(call),
+        }
+    }
+    /// The bytes a read copies from its start: min(len, size - offset).
+    pub(super) fn span(&self, call: ReadCall) -> u64 {
+        let open = &self.files[&call.file];
+        let start = call.at.unwrap_or(open.offset);
+        call.len.min(open.size.saturating_sub(start))
+    }
+
+    /// Runs a planned synchronous read in this service call: SCRATCH-byte
+    /// host reads, each copied with prefix semantics. Returns the bytes
+    /// copied, or EFAULT if none could be. O(n) bytes for n copied.
+    pub(super) fn read_now<P: MemoryPort>(
         &mut self,
         access: &mut ServiceAccess<'_, P>,
-        args: &Args,
-        fd: i64,
-        at: Option<i64>,
+        call: ReadCall,
     ) -> Answer {
-        let Self {
-            services,
-            open,
-            scratch,
-            chunks,
-            ..
-        } = self;
-        let file = match descriptor(open, fd) {
-            Ok(file) => file,
-            Err(errno) => return Ok(Err(errno)),
-        };
-        let offset = match at {
-            Some(at) if at < 0 => return Ok(Err(Errno::EINVAL)),
-            Some(at) => at as u64,
-            None => file.offset,
-        };
-        let Some((address, len)) = args.buffer(1) else {
-            return Ok(match args.value(2) {
-                Some(super::Value::Unsigned(0)) => Ok(0),
-                _ => Err(Errno::EFAULT),
-            });
-        };
-        if let Err(fault) = args.write(access, &[])? {
-            return Ok(Err(Errno::of_fault(fault)));
-        }
-        let want = (len as u64).min(file.size.saturating_sub(offset)) as usize;
+        let total = self.span(call);
+        let open = &self.files[&call.file];
+        let (handle, start) = (open.handle, call.at.unwrap_or(open.offset));
         let mut done = 0;
-        while done < want {
-            let n = (want - done).min(scratch.len());
-            let chunk = &mut scratch[..n];
-            let got = services
-                .read_at(file.handle, offset + done as u64, chunk)
-                .map_err(host)?;
-            if got == 0 {
-                return Err(Error::Host);
+        while done < total {
+            let n = (total - done).min(SCRATCH as u64) as usize;
+            let chunk = &mut self.scratch[..n];
+            fill(&self.services, handle, start + done, chunk)?;
+            let copied = copy_prefix(access, call.address, done, chunk)?;
+            done += copied as u64;
+            if copied < n {
+                break;
             }
-            access.write(GuestVa(address.0 + done as u64), &chunk[..got])?;
-            *chunks += 1;
-            done += got;
         }
-        if at.is_none() {
-            file.offset = offset + done as u64;
+        if done == 0 {
+            return Ok(Err(Errno::EFAULT));
         }
-        Ok(Ok(done as u64))
+        if call.at.is_none()
+            && let Some(open) = self.files.get_mut(&call.file)
+        {
+            open.offset = start + done;
+        }
+        Ok(Ok(done))
+    }
+
+    /// Registers read `id` on its file. Returns the offset it starts at, or
+    /// `None` if it waits for an earlier read at the descriptor offset.
+    pub(super) fn begin(&mut self, id: u64, call: ReadCall) -> Option<u64> {
+        let open = self.files.get_mut(&call.file)?;
+        open.inflight += 1;
+        match call.at {
+            Some(at) => Some(at),
+            None if open.offset_busy => {
+                open.waiting.push_back(id);
+                None
+            }
+            None => {
+                open.offset_busy = true;
+                Some(open.offset)
+            }
+        }
+    }
+    /// Finishes a read that copied up to `end`. A descriptor-offset read
+    /// moves the offset there and hands the offset to the next waiting
+    /// read, returned with its start offset. The kernel handle of a closed
+    /// file closes with its last read. O(log D).
+    pub(super) fn finish(&mut self, call: ReadCall, end: u64) -> Result<Option<(u64, u64)>, Error> {
+        let Some(open) = self.files.get_mut(&call.file) else {
+            return Err(Error::Host);
+        };
+        open.inflight -= 1;
+        let mut next = None;
+        if call.at.is_none() {
+            open.offset = end;
+            open.offset_busy = false;
+            if let Some(id) = open.waiting.pop_front() {
+                open.offset_busy = true;
+                next = Some((id, open.offset));
+            }
+        }
+        self.reap(call.file)?;
+        Ok(next)
+    }
+    /// Forgets every read in flight (after cancellation or close of the
+    /// session) and closes the kernel handles of closed files.
+    pub(super) fn abandon_reads(&mut self) -> Result<(), Error> {
+        let mut closed = Vec::new();
+        for (&file, open) in &mut self.files {
+            open.inflight = 0;
+            open.offset_busy = false;
+            open.waiting.clear();
+            if open.closed {
+                closed.push(file);
+            }
+        }
+        for file in closed {
+            self.reap(file)?;
+        }
+        Ok(())
     }
 
     /// `lseek(fd, offset, whence)`: the new offset. Past the end is allowed
@@ -299,7 +541,7 @@ impl Files {
     /// not fit `off_t` is EOVERFLOW, an unknown whence is EINVAL, and
     /// SEEK_DATA and SEEK_HOLE are EOPNOTSUPP. O(log D).
     pub(super) fn seek(&mut self, fd: i64, offset: i64, whence: i64) -> Answer {
-        let file = match self.file(fd) {
+        let file = match self.descriptor(fd) {
             Ok(file) => file,
             Err(errno) => return Ok(Err(errno)),
         };
@@ -322,10 +564,10 @@ impl Files {
 
     /// The stat record of an open descriptor. O(log D).
     pub(super) fn fstat(&mut self, fd: i64) -> Result<[u8; STAT_LEN], Errno> {
-        self.file(fd).map(|file| stat_record(file.size))
+        self.descriptor(fd).map(|file| stat_record(file.size))
     }
 
-    /// The stat record of a path; no descriptor is consumed. O(len + log F).
+    /// The stat record of a path; no descriptor is consumed. O(len log F).
     pub(super) fn stat(&mut self, path: &[u8]) -> Result<Result<[u8; STAT_LEN], Errno>, Error> {
         let (handle, size) = match self.lookup(path)? {
             Ok(found) => found,
@@ -337,11 +579,7 @@ impl Files {
 
     /// Open descriptors.
     pub(super) fn open_count(&self) -> usize {
-        self.open.len()
-    }
-    /// Read chunks copied into guest memory since creation.
-    pub(super) fn chunks(&self) -> u64 {
-        self.chunks
+        self.fds.len()
     }
 }
 

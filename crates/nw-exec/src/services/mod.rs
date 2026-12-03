@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 mod dispatch;
 mod errno;
-pub mod files;
+pub(crate) mod files;
 mod marshal;
 mod preflight;
+mod reads;
 mod signature;
-pub mod sync;
+pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 pub mod waits;
@@ -21,6 +22,7 @@ pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
+pub use reads::ReadLimits;
 pub use signature::{
     Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
     Signature, Value, Width,

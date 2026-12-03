@@ -79,7 +79,9 @@ impl Objects {
         Ok(thread)
     }
     /// Records the exit of `participant`'s guest thread (its owned mutexes
-    /// become abandoned) and frees the slot.
+    /// become abandoned), releases the thread object (unless a joiner
+    /// already took it) and frees the slot, so attaching and detaching never
+    /// accumulate objects.
     pub(super) fn detach(
         &mut self,
         participant: ParticipantId,
@@ -88,6 +90,9 @@ impl Objects {
         let slot = &mut self.threads[participant.index()];
         let thread = slot.ok_or(WaitError::InvalidHandle)?;
         let woken = self.waits.exit(thread, value)?;
+        if self.waits.kind(thread).is_some() {
+            self.waits.close(thread)?;
+        }
         *slot = None;
         Ok(woken)
     }
@@ -160,6 +165,7 @@ impl Objects {
         kind: Kind,
         raw: u64,
         timeout: Option<u64>,
+        cookie: u64,
         block: impl FnOnce() -> Result<WaitToken, Error>,
     ) -> Result<Step, Error> {
         let caller = self.caller(participant)?;
@@ -183,7 +189,7 @@ impl Objects {
             Err(_) => return Err(Error::Host),
         };
         Ok(Step::Answer(
-            match self.waits.wait(caller, on, deadline, now, 0, block) {
+            match self.waits.wait(caller, on, deadline, now, cookie, block) {
                 Ok(None) => return Ok(Step::Blocked),
                 Ok(Some(Outcome::Timeout)) if trylock => Err(Errno::EBUSY),
                 Err(WaitError::Deadlock) if trylock => Err(Errno::EBUSY),
