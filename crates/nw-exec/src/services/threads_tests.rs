@@ -1084,6 +1084,27 @@ fn a_thread_ended_by_a_fault_ends_the_process() {
 }
 
 #[test]
+fn start_threads_rejects_foreign_sessions_without_pending_creates() {
+    let mut d = Driver::new(Limits::DEFAULT);
+    let foreign = Driver::new(Limits::DEFAULT);
+    let quiesced = foreign.coordinator.quiesce(LONG).unwrap();
+    let mut sealed = foreign.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    let mut called = false;
+    assert_eq!(
+        d.dispatcher
+            .start_threads(&foreign.coordinator, &mut sealed, |_, _| {
+                called = true;
+                Err(Error::Limit)
+            }),
+        Err(Error::StaleCapability)
+    );
+    assert!(!called);
+    assert!(!d.dispatcher.has_spawns());
+    assert_eq!(d.dispatcher.threads(), 0);
+    foreign.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+}
+
+#[test]
 fn a_create_is_answered_only_by_start_threads() {
     let mut d = Driver::new(Limits::DEFAULT);
     let main = d.main(|g| g.create(E_RET, 0, 0).map(|h| h as u64));
@@ -1096,6 +1117,41 @@ fn a_create_is_answered_only_by_start_threads() {
         .serve(&d.coordinator, &mut sealed, id, request)
         .unwrap();
     assert!(d.dispatcher.has_spawns());
+    // A foreign session must neither invoke a write-capable start nor
+    // consume this owner's pending create, even with its own valid seal.
+    let foreign = Driver::new(Limits::DEFAULT);
+    let quiesced = foreign.coordinator.quiesce(LONG).unwrap();
+    let mut foreign_seal = foreign.coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    let mut called = false;
+    let live = d.dispatcher.threads();
+    assert_eq!(
+        d.dispatcher
+            .start_threads(&foreign.coordinator, &mut foreign_seal, |_, _| {
+                called = true;
+                Err(Error::Limit)
+            }),
+        Err(Error::StaleCapability)
+    );
+    assert!(!called);
+    assert!(d.dispatcher.has_spawns());
+    assert_eq!(d.dispatcher.threads(), live);
+    // The right coordinator with another epoch's seal also rejects before
+    // handing any capability to the callback.
+    assert_eq!(
+        d.dispatcher
+            .start_threads(&d.coordinator, &mut foreign_seal, |_, _| {
+                called = true;
+                Err(Error::Limit)
+            }),
+        Err(Error::StaleCapability)
+    );
+    assert!(!called);
+    assert!(d.dispatcher.has_spawns());
+    foreign
+        .coordinator
+        .resume(foreign_seal)
+        .map_err(|e| e.1)
+        .unwrap();
     // Without `start_threads` the creator is unanswered.
     let (mut sealed, error) = d.coordinator.resume(sealed).unwrap_err();
     assert_eq!(error, Error::OutOfOrder);
