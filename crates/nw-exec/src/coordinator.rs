@@ -1,0 +1,1715 @@
+//! Bounded CPU execution coordinator and the proposed #64 memory-port contract
+//! (#63). It owns the guest participant roster, safepoint acknowledgments,
+//! import (service) phase transfers and the order of every ownership change.
+//! It never creates native pointers: memory access goes through a
+//! [`MemoryPort`]. See docs/EXECUTION_COORDINATOR.md.
+//!
+//! [`ModelPort`] is the only port today. It is explicitly tagged
+//! [`PortKind::Model`], supports only [`AddressMode::CheckedTranslated`] and
+//! proves coordinator behavior, never native execution or GPU completion.
+#![forbid(unsafe_code)]
+
+use crate::Error;
+use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
+use nw_memory::{Error as MemoryError, Protection};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    marker::PhantomData,
+    sync::{
+        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Guest threads admitted at once, including helpers. One roster bit each.
+pub const MAX_PARTICIPANTS: usize = 64;
+/// Mappings the model port freezes; checked before the snapshot is built.
+pub const MAX_MAPPINGS: usize = 1024;
+/// Phase operations the model port records before setting `log_overflow`.
+pub const MAX_LOG: usize = 1024;
+
+/// How guest addresses reach memory. Requested explicitly; never inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressMode {
+    /// Guest data operands use exact identity placement (#64 native views).
+    ExactNative,
+    /// Every admitted access is resolved and checked against canonical mappings.
+    CheckedTranslated,
+}
+
+/// What a port's results prove. Model results never count as native evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortKind {
+    Model,
+}
+
+/// Proof that every participant of `epoch` is parked. Only the coordinator
+/// constructs it; a port receives it by reference when sealing.
+#[derive(Debug)]
+pub struct QuiescedEpoch {
+    epoch: u64,
+    roster: u64,
+}
+impl QuiescedEpoch {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    /// One bit per parked participant slot.
+    pub fn roster(&self) -> u64 {
+        self.roster
+    }
+}
+
+/// The ownership provider the coordinator consumes. #64 supplies the real one.
+///
+/// Identities are opaque counters issued by the port, never addresses. Every
+/// method rejects a call in the wrong phase with [`Error::OutOfOrder`], a
+/// mismatched identity with [`Error::StaleCapability`] and any call after close
+/// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
+pub trait MemoryPort: Send {
+    fn kind(&self) -> PortKind;
+    /// Freezes mappings and permissions; returns the frozen space identity.
+    fn prepare_address_space(&mut self, mode: AddressMode) -> Result<u64, Error>;
+    /// Reserves CPU ownership of every accessible backing without waiting, or
+    /// none of it. Returns a fresh epoch identity.
+    fn begin_cpu_epoch(&mut self, space: u64) -> Result<u64, Error>;
+    /// Guest access during a CPU epoch, or service access while lent.
+    fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
+    fn write(&mut self, epoch: u64, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
+    /// Validates an access like `read`/`write` would, in the same phases,
+    /// without copying, so a service can check every output before writing
+    /// any. It proves mapping, range and permission; contention (Busy) is
+    /// only seen by the copy.
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Ends CPU ownership. Returns the sorted version of every backing the
+    /// epoch could write. On failure the port keeps ownership (quarantine).
+    fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
+    /// Lends checked copy-only access to a service of a sealed epoch.
+    fn lend_service_access(&mut self, epoch: u64) -> Result<(), Error>;
+    fn release_service_access(&mut self, epoch: u64) -> Result<(), Error>;
+    /// Reacquires fresh ownership for a sealed epoch; returns a new epoch.
+    /// [`Error::Busy`] leaves the epoch sealed for a later attempt.
+    fn resume_cpu_epoch(&mut self, epoch: u64) -> Result<u64, Error>;
+    /// Releases the frozen space of a sealed epoch.
+    fn close(&mut self, epoch: u64) -> Result<(), Error>;
+}
+
+/// The callee of an import call: an opaque index the linker assigns when it
+/// binds imports to providers. The coordinator never interprets it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ImportId(pub u32);
+
+/// A guest import call: its callee, the six integer argument registers and
+/// the guest RSP at import entry: `[rsp]` is the return address and the
+/// seventh argument is at `[rsp + 8]` (the next at `[rsp + 16]`, and so on).
+/// Stack arguments are read through checked service access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub import: ImportId,
+    pub args: [u64; 6],
+    pub rsp: GuestVa,
+}
+
+/// The guest-visible answer to an import call: the RAX and RDX the guest
+/// sees on return. Guest error codes are ordinary return values chosen by
+/// the service; no host [`Error`] ever reaches the guest. A host failure
+/// ends the session with [`Coordinator::abort`]. A blocking answer is
+/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. Spawn and
+/// callback answers are future work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reply {
+    Return { rax: u64, rdx: u64 },
+}
+
+/// The part of a session a [`WaitToken`] can end, without its port type.
+trait Session: Send + Sync {
+    /// Ends a live, uncancelled session with [`Error::ParticipantLost`].
+    fn lose(&self);
+}
+impl<P: Send> Session for Inner<P> {
+    fn lose(&self) {
+        let mut state = self.lock();
+        if state.live().is_ok() {
+            self.fail(&mut state, Error::ParticipantLost);
+        }
+    }
+}
+
+/// The driver's capability to finish one blocked import wait, issued by
+/// [`Coordinator::block`]. Move-only and unique, so a wait completes once.
+/// Only a successful completion consumes it, and every other way a wait ends
+/// (cancellation, close, failure) ends the session, so a token is never
+/// stale within its own coordinator:
+///
+/// ```compile_fail,E0382
+/// use nw_exec::coordinator::{Coordinator, ModelPort, Reply, Sealed, WaitToken};
+/// fn twice(c: &Coordinator<ModelPort>, sealed: &mut Sealed, token: WaitToken) {
+///     let _ = c.complete(sealed, token, Reply::Return { rax: 1, rdx: 0 });
+///     let _ = c.complete(sealed, token, Reply::Return { rax: 2, rdx: 0 });
+/// }
+/// ```
+///
+/// Dropping a token that was not completed leaves its participant unable to
+/// ever resume, an unproved stop: it ends a live session with
+/// [`Error::ParticipantLost`], which wakes the blocked participant with
+/// [`Error::Closed`]. After cancellation, close or failure it does nothing.
+#[must_use = "dropping an uncompleted wait token ends the session"]
+pub struct WaitToken {
+    coordinator: u64,
+    participant: ParticipantId,
+    /// Disarmed (`None`) by a successful `complete`.
+    session: Option<Weak<dyn Session>>,
+}
+impl WaitToken {
+    pub fn participant(&self) -> ParticipantId {
+        self.participant
+    }
+}
+impl std::fmt::Debug for WaitToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitToken")
+            .field("coordinator", &self.coordinator)
+            .field("participant", &self.participant)
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for WaitToken {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take().and_then(|s| s.upgrade()) {
+            session.lose();
+        }
+    }
+}
+
+/// How the driver answered a parked request in the current sealed epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Answer {
+    Reply(Reply),
+    /// Leave the roster blocked until `complete`.
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ParticipantId(usize);
+impl ParticipantId {
+    /// The participant's slot: its bit in a quiesced roster.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Cpu,
+    Quiescing,
+    Quiesced,
+    Sealed,
+    Service,
+    Failed(Error),
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Free,
+    Running,
+    Parked {
+        request: Option<Request>,
+    },
+    /// Admitted by `resume`; the participant has not woken yet.
+    Readmitted {
+        reply: Option<Reply>,
+    },
+    /// Answered with `block`: outside the roster, never counted for
+    /// quiescence and without memory access. `complete` sets `reply`; the
+    /// next `resume` readmits it.
+    Blocked {
+        reply: Option<Reply>,
+    },
+    /// Dropped without `exit`: its stop is unproved.
+    Lost,
+}
+
+struct State<P> {
+    port: P,
+    epoch: u64,
+    phase: Phase,
+    slots: [Slot; MAX_PARTICIPANTS],
+    /// Slots that are Running or Readmitted: admitted and not acknowledged.
+    running: usize,
+    lost: bool,
+    cancelled: bool,
+}
+impl<P> State<P> {
+    /// Terminal and cancellation checks shared by every operation.
+    fn live(&self) -> Result<(), Error> {
+        match self.phase {
+            Phase::Failed(_) | Phase::Closed => Err(Error::Closed),
+            _ if self.cancelled => Err(Error::Cancelled),
+            _ => Ok(()),
+        }
+    }
+}
+
+struct Inner<P> {
+    id: u64,
+    /// Set while a stop is requested; read without the lock by safepoint polls.
+    stop: AtomicBool,
+    state: Mutex<State<P>>,
+    changed: Condvar,
+}
+impl<P> Inner<P> {
+    /// A panic under the lock (a port bug) poisons it. The next locker ends
+    /// the session and wakes every waiter, so no parked participant hangs.
+    fn lock(&self) -> MutexGuard<'_, State<P>> {
+        let state = self.state.lock();
+        self.recover(state)
+    }
+    /// Waits for a change until `deadline`, or without one if it is `None`.
+    fn wait<'a>(
+        &self,
+        state: MutexGuard<'a, State<P>>,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, State<P>> {
+        match deadline {
+            None => self.recover(self.changed.wait(state)),
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.recover(
+                    self.changed
+                        .wait_timeout(state, left)
+                        .map(|r| r.0)
+                        .map_err(|poison| PoisonError::new(poison.into_inner().0)),
+                )
+            }
+        }
+    }
+    fn recover<'a>(&self, state: LockResult<MutexGuard<'a, State<P>>>) -> MutexGuard<'a, State<P>> {
+        state.unwrap_or_else(|poison| {
+            let mut state = poison.into_inner();
+            self.fail(&mut state, Error::Host);
+            state
+        })
+    }
+    fn fail(&self, state: &mut State<P>, error: Error) -> Error {
+        if !matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
+            state.phase = Phase::Failed(error);
+        }
+        self.stop.store(true, Ordering::Release);
+        self.changed.notify_all();
+        error
+    }
+    fn check(&self, state: &State<P>, coordinator: u64, epoch: u64) -> Result<(), Error> {
+        if matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
+            return Err(Error::Closed);
+        }
+        if coordinator != self.id || epoch != state.epoch {
+            return Err(Error::StaleCapability);
+        }
+        Ok(())
+    }
+}
+
+static NEXT_COORDINATOR: AtomicU64 = AtomicU64::new(1);
+
+/// Drives one guest process through CPU, quiescing, sealed and service phases.
+/// One driver thread calls its phase methods; participants run on their own.
+pub struct Coordinator<P: MemoryPort> {
+    inner: Arc<Inner<P>>,
+}
+
+/// Every participant of an epoch is parked; carries their pending imports.
+#[must_use = "a quiesced epoch must be sealed"]
+pub struct Quiesced {
+    coordinator: u64,
+    epoch: QuiescedEpoch,
+    requests: Vec<(ParticipantId, Request)>,
+}
+impl Quiesced {
+    pub fn requests(&self) -> &[(ParticipantId, Request)] {
+        &self.requests
+    }
+    /// One bit per parked participant slot; blocked participants are absent.
+    pub fn roster(&self) -> u64 {
+        self.epoch.roster
+    }
+}
+
+/// CPU writes are sealed; guest execution is stopped until `resume` or `close`.
+#[must_use = "a sealed epoch must be resumed or closed"]
+pub struct Sealed {
+    coordinator: u64,
+    epoch: u64,
+    versions: Vec<(BackingId, u64)>,
+    requests: Vec<(ParticipantId, Request, Option<Answer>)>,
+}
+impl Sealed {
+    /// Sorted versions of every backing the epoch could write.
+    pub fn versions(&self) -> &[(BackingId, u64)] {
+        &self.versions
+    }
+    pub fn requests(&self) -> impl Iterator<Item = (ParticipantId, Request)> + '_ {
+        self.requests.iter().map(|&(id, request, _)| (id, request))
+    }
+}
+
+impl<P: MemoryPort> Coordinator<P> {
+    /// Freezes the address space and begins the first CPU epoch. A model port
+    /// cannot be started in [`AddressMode::ExactNative`].
+    pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
+        if port.kind() == PortKind::Model && mode != AddressMode::CheckedTranslated {
+            return Err(Error::UnsupportedProfile);
+        }
+        let space = port.prepare_address_space(mode)?;
+        let epoch = port.begin_cpu_epoch(space)?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                id: NEXT_COORDINATOR.fetch_add(1, Ordering::Relaxed),
+                stop: AtomicBool::new(false),
+                state: Mutex::new(State {
+                    port,
+                    epoch,
+                    phase: Phase::Cpu,
+                    slots: [Slot::Free; MAX_PARTICIPANTS],
+                    running: 0,
+                    lost: false,
+                    cancelled: false,
+                }),
+                changed: Condvar::new(),
+            }),
+        })
+    }
+
+    pub fn port_kind(&self) -> PortKind {
+        self.inner.lock().port.kind()
+    }
+
+    /// The error that ended the session, if one did.
+    pub fn failure(&self) -> Option<Error> {
+        match self.inner.lock().phase {
+            Phase::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Admits a guest thread or helper. Admission is open only in a running
+    /// CPU epoch with no stop requested: otherwise [`Error::Busy`], or
+    /// [`Error::Reentry`] for a callback attempted from inside a service.
+    /// O(P) for P = [`MAX_PARTICIPANTS`].
+    pub fn enter(&self) -> Result<Participant<P>, Error> {
+        let mut state = self.inner.lock();
+        state.live()?;
+        match state.phase {
+            Phase::Cpu if !self.inner.stop.load(Ordering::Acquire) => {}
+            Phase::Service => return Err(Error::Reentry),
+            _ => return Err(Error::Busy),
+        }
+        let slot = state
+            .slots
+            .iter()
+            .position(|s| matches!(s, Slot::Free))
+            .ok_or(Error::Limit)?;
+        state.slots[slot] = Slot::Running;
+        state.running += 1;
+        Ok(Participant {
+            inner: self.inner.clone(),
+            slot,
+            released: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Waits until a participant requests a stop (an import call) or `timeout`
+    /// passes. Returns whether a stop is requested.
+    pub fn wait_for_request(&self, timeout: Duration) -> Result<bool, Error> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self.inner.lock();
+        loop {
+            state.live()?;
+            if self.inner.stop.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(false);
+            }
+            state = self.inner.wait(state, deadline);
+        }
+    }
+
+    /// Closes admission and waits for every admitted participant to park.
+    /// A timeout or a lost participant ends the session: an unproved stop is
+    /// never treated as an acknowledgment. Cancellation does not end the wait,
+    /// so cancelled participants can exit. A `timeout` too large for the
+    /// clock waits without a deadline. O(P) after the wait.
+    pub fn quiesce(&self, timeout: Duration) -> Result<Quiesced, Error> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self.inner.lock();
+        if matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
+            return Err(Error::Closed);
+        }
+        if state.phase != Phase::Cpu {
+            return Err(Error::OutOfOrder);
+        }
+        state.phase = Phase::Quiescing;
+        self.inner.stop.store(true, Ordering::Release);
+        self.inner.changed.notify_all();
+        while state.running > 0 && !state.lost {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(self.inner.fail(&mut state, Error::QuiescenceTimeout));
+            }
+            state = self.inner.wait(state, deadline);
+            if matches!(state.phase, Phase::Failed(_) | Phase::Closed) {
+                return Err(Error::Closed);
+            }
+        }
+        if state.lost {
+            return Err(self.inner.fail(&mut state, Error::ParticipantLost));
+        }
+        let mut roster = 0;
+        let mut requests = Vec::new();
+        for (index, slot) in state.slots.iter().enumerate() {
+            if let Slot::Parked { request } = slot {
+                roster |= 1 << index;
+                if let Some(request) = request {
+                    requests.push((ParticipantId(index), *request));
+                }
+            }
+        }
+        state.phase = Phase::Quiesced;
+        Ok(Quiesced {
+            coordinator: self.inner.id,
+            epoch: QuiescedEpoch {
+                epoch: state.epoch,
+                roster,
+            },
+            requests,
+        })
+    }
+
+    /// Seals CPU writes through the port. A rejected capability is returned
+    /// unchanged; a port failure ends the session.
+    pub fn seal(&self, quiesced: Quiesced) -> Result<Sealed, (Quiesced, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(error) = self
+            .inner
+            .check(&state, quiesced.coordinator, quiesced.epoch.epoch)
+        {
+            return Err((quiesced, error));
+        }
+        if state.phase != Phase::Quiesced {
+            return Err((quiesced, Error::OutOfOrder));
+        }
+        let versions = match state.port.seal_cpu_epoch(&quiesced.epoch) {
+            Ok(versions) => versions,
+            Err(error) => {
+                let error = self.inner.fail(&mut state, error);
+                return Err((quiesced, error));
+            }
+        };
+        state.phase = Phase::Sealed;
+        Ok(Sealed {
+            coordinator: self.inner.id,
+            epoch: quiesced.epoch.epoch,
+            versions,
+            requests: quiesced
+                .requests
+                .into_iter()
+                .map(|(id, request)| (id, request, None))
+                .collect(),
+        })
+    }
+
+    /// Runs `f` with checked copy-only memory access while every participant
+    /// stays parked. Access exists only during `f`: a service that must wait
+    /// copies its inputs, answers with [`Coordinator::block`], and copies its
+    /// results in a later epoch's `service` before [`Coordinator::complete`].
+    /// Reentry into guest code from `f` is rejected. A panic in `f` ends the
+    /// session.
+    pub fn service<T>(
+        &self,
+        sealed: &mut Sealed,
+        f: impl FnOnce(&mut ServiceAccess<'_, P>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        {
+            let mut state = self.inner.lock();
+            self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+            if state.phase != Phase::Sealed {
+                return Err(Error::OutOfOrder);
+            }
+            if let Err(error) = state.port.lend_service_access(sealed.epoch) {
+                return Err(self.inner.fail(&mut state, error));
+            }
+            state.phase = Phase::Service;
+        }
+        let mut access = ServiceAccess {
+            inner: &self.inner,
+            epoch: sealed.epoch,
+            done: false,
+            wrote: false,
+        };
+        let result = f(&mut access);
+        access.done = true;
+        let mut state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        if let Err(error) = state.port.release_service_access(sealed.epoch) {
+            return Err(self.inner.fail(&mut state, error));
+        }
+        state.phase = Phase::Sealed;
+        result
+    }
+
+    /// Records the reply returned to the participant's import call. Every
+    /// request is answered exactly once, by `respond` or `block`, before
+    /// `resume`. O(R) for R <= P requests.
+    pub fn respond(
+        &self,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        reply: Reply,
+    ) -> Result<(), Error> {
+        let state = self.inner.lock();
+        *self.unanswered(&state, sealed, participant)? = Some(Answer::Reply(reply));
+        Ok(())
+    }
+
+    /// Answers the participant's import with a wait: at `resume` it leaves
+    /// the roster (blocked, no memory access, not waited for by quiescence)
+    /// while the others are readmitted. The returned token finishes the wait
+    /// with [`Coordinator::complete`] in a later sealed epoch. O(R).
+    pub fn block(&self, sealed: &mut Sealed, participant: ParticipantId) -> Result<WaitToken, Error>
+    where
+        P: 'static,
+    {
+        let state = self.inner.lock();
+        *self.unanswered(&state, sealed, participant)? = Some(Answer::Block);
+        let session: Weak<dyn Session> = Arc::downgrade(&self.inner) as Weak<Inner<P>>;
+        Ok(WaitToken {
+            coordinator: self.inner.id,
+            participant,
+            session: Some(session),
+        })
+    }
+
+    /// The answer slot of `participant`'s unanswered request in `sealed`.
+    fn unanswered<'s>(
+        &self,
+        state: &State<P>,
+        sealed: &'s mut Sealed,
+        participant: ParticipantId,
+    ) -> Result<&'s mut Option<Answer>, Error> {
+        self.inner.check(state, sealed.coordinator, sealed.epoch)?;
+        sealed
+            .requests
+            .iter_mut()
+            .find(|(id, _, answer)| *id == participant && answer.is_none())
+            .map(|(_, _, answer)| answer)
+            .ok_or(Error::OutOfOrder)
+    }
+
+    /// Finishes a blocked wait with its reply, after the driver revalidated
+    /// and copied any results through `service` in this sealed epoch. The
+    /// participant rejoins only at the next successful `resume`, never
+    /// mid-epoch. A rejected token is handed back: [`Error::OutOfOrder`]
+    /// while the wait has not started (blocked in this same epoch),
+    /// [`Error::StaleCapability`] for another coordinator's token,
+    /// [`Error::Cancelled`] after cancellation. O(1); O(R) when rejected.
+    pub fn complete(
+        &self,
+        sealed: &mut Sealed,
+        mut token: WaitToken,
+        reply: Reply,
+    ) -> Result<(), (WaitToken, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(error) = self
+            .inner
+            .check(&state, sealed.coordinator, sealed.epoch)
+            .and_then(|()| state.live())
+        {
+            return Err((token, error));
+        }
+        if token.coordinator != self.inner.id {
+            return Err((token, Error::StaleCapability));
+        }
+        match &mut state.slots[token.participant.0] {
+            Slot::Blocked { reply: slot @ None } => {
+                *slot = Some(reply);
+                token.session = None;
+                Ok(())
+            }
+            _ if sealed
+                .requests
+                .iter()
+                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
+            {
+                Err((token, Error::OutOfOrder))
+            }
+            _ => Err((token, Error::StaleCapability)),
+        }
+    }
+
+    /// Reacquires fresh ownership and readmits every parked participant with
+    /// its reply, and every blocked participant whose wait was completed.
+    /// Participants answered with `block` become blocked instead. Busy
+    /// returns the sealed epoch for a later attempt, as does an unanswered
+    /// request ([`Error::OutOfOrder`]) or cancellation ([`Error::Cancelled`],
+    /// which never readmits guest code). O(P).
+    pub fn resume(&self, sealed: Sealed) -> Result<(), (Sealed, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(error) = self.inner.check(&state, sealed.coordinator, sealed.epoch) {
+            return Err((sealed, error));
+        }
+        if state.phase != Phase::Sealed || sealed.requests.iter().any(|r| r.2.is_none()) {
+            return Err((sealed, Error::OutOfOrder));
+        }
+        if state.cancelled {
+            return Err((sealed, Error::Cancelled));
+        }
+        let epoch = match state.port.resume_cpu_epoch(sealed.epoch) {
+            Ok(epoch) => epoch,
+            Err(error @ (Error::Busy | Error::Memory(MemoryError::Busy))) => {
+                return Err((sealed, error));
+            }
+            Err(error) => {
+                let error = self.inner.fail(&mut state, error);
+                return Err((sealed, error));
+            }
+        };
+        let mut answers = [None; MAX_PARTICIPANTS];
+        for (id, _, answer) in &sealed.requests {
+            answers[id.0] = *answer;
+        }
+        let mut readmitted = 0;
+        for (slot, answer) in state.slots.iter_mut().zip(answers) {
+            *slot = match (*slot, answer) {
+                (Slot::Parked { .. }, Some(Answer::Block)) => Slot::Blocked { reply: None },
+                (Slot::Parked { .. }, answer) => {
+                    readmitted += 1;
+                    let reply = match answer {
+                        Some(Answer::Reply(reply)) => Some(reply),
+                        _ => None,
+                    };
+                    Slot::Readmitted { reply }
+                }
+                (
+                    Slot::Blocked {
+                        reply: Some(reply), ..
+                    },
+                    _,
+                ) => {
+                    readmitted += 1;
+                    Slot::Readmitted { reply: Some(reply) }
+                }
+                (slot, _) => slot,
+            };
+        }
+        state.running += readmitted;
+        state.epoch = epoch;
+        state.phase = Phase::Cpu;
+        self.inner.stop.store(false, Ordering::Release);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
+    /// Releases the frozen space. Parked and blocked participants wake with
+    /// [`Error::Closed`] and must exit. A rejected capability is returned.
+    pub fn close(&self, sealed: Sealed) -> Result<(), (Sealed, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(error) = self.inner.check(&state, sealed.coordinator, sealed.epoch) {
+            return Err((sealed, error));
+        }
+        if state.phase != Phase::Sealed {
+            return Err((sealed, Error::OutOfOrder));
+        }
+        if let Err(error) = state.port.close(sealed.epoch) {
+            let error = self.inner.fail(&mut state, error);
+            return Err((sealed, error));
+        }
+        state.phase = Phase::Closed;
+        self.inner.stop.store(true, Ordering::Release);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
+    /// Ends the session with a host failure found while serving a sealed
+    /// epoch (the guest never sees it). Consumes the seal; parked and blocked
+    /// participants wake with [`Error::Closed`], and the port keeps its
+    /// ownership (quarantine). A rejected capability is returned. O(1).
+    pub fn abort(&self, sealed: Sealed, error: Error) -> Result<(), (Sealed, Error)> {
+        let mut state = self.inner.lock();
+        if let Err(rejected) = self.inner.check(&state, sealed.coordinator, sealed.epoch) {
+            return Err((sealed, rejected));
+        }
+        self.inner.fail(&mut state, error);
+        Ok(())
+    }
+
+    /// Cooperative cancellation: running participants stop at their next
+    /// safepoint, and parked and blocked ones wake, all with
+    /// [`Error::Cancelled`]. Pending wait tokens are then rejected. Guest
+    /// code is never readmitted afterward; the driver quiesces and closes.
+    pub fn cancel(&self) {
+        let mut state = self.inner.lock();
+        state.cancelled = true;
+        self.inner.stop.store(true, Ordering::Release);
+        self.inner.changed.notify_all();
+    }
+}
+
+impl Coordinator<ModelPort> {
+    /// The model port's phase-operation log and whether it overflowed.
+    pub fn model_log(&self) -> (Vec<PortOp>, bool) {
+        let state = self.inner.lock();
+        (state.port.log().to_vec(), state.port.log_overflow())
+    }
+}
+
+impl<P: MemoryPort> Drop for Coordinator<P> {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        self.inner.fail(&mut state, Error::Closed);
+    }
+}
+
+/// Copy-only memory access lent to one service call. It cannot outlive the
+/// call:
+///
+/// ```compile_fail
+/// use nw_exec::coordinator::{Coordinator, ModelPort, Sealed, ServiceAccess};
+/// fn keep(c: &Coordinator<ModelPort>, sealed: &mut Sealed) {
+///     let mut kept: Option<&mut ServiceAccess<'_, ModelPort>> = None;
+///     let _ = c.service(sealed, |access| {
+///         kept = Some(access);
+///         Ok(())
+///     });
+///     drop(kept);
+/// }
+/// ```
+pub struct ServiceAccess<'a, P: MemoryPort> {
+    inner: &'a Inner<P>,
+    epoch: u64,
+    done: bool,
+    /// A write of this service call landed; any later copy failure is a
+    /// partial result and ends the session.
+    wrote: bool,
+}
+/// A copy that fails before any write of the call is an ordinary `Err` the
+/// service may handle; once a write has landed, a failed copy would leave a
+/// partial result, so it ends the session with [`Error::Host`] (the copy's
+/// own error is still returned to the service).
+impl<P: MemoryPort> ServiceAccess<'_, P> {
+    pub fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        let mut state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        let result = state.port.read(self.epoch, address, out);
+        self.copied(&mut state, result, false)
+    }
+    pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        let mut state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        let result = state.port.write(self.epoch, address, bytes);
+        self.copied(&mut state, result, true)
+    }
+    fn copied(
+        &mut self,
+        state: &mut State<P>,
+        result: Result<(), Error>,
+        write: bool,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(()) => self.wrote |= write,
+            Err(_) if self.wrote => {
+                self.inner.fail(state, Error::Host);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+    /// Validates an access without copying ([`MemoryPort::check`]). Check
+    /// every output first, then write, so a service writes all or nothing.
+    pub fn check(&self, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.check(self.epoch, address, len, write)
+    }
+}
+impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
+    /// A service that unwinds leaves access lent: end the session.
+    fn drop(&mut self) {
+        if !self.done {
+            let mut state = self.inner.lock();
+            self.inner.fail(&mut state, Error::ImportPanic);
+        }
+    }
+}
+
+/// One admitted guest thread or helper. Owned by one thread (`Send`, not
+/// `Sync`). Dropping it without [`Participant::exit`] marks it lost, which
+/// ends the session at the next quiescence.
+pub struct Participant<P: MemoryPort> {
+    inner: Arc<Inner<P>>,
+    slot: usize,
+    released: bool,
+    _not_sync: PhantomData<Cell<()>>,
+}
+impl<P: MemoryPort> Participant<P> {
+    pub fn id(&self) -> ParticipantId {
+        ParticipantId(self.slot)
+    }
+
+    /// The poll inserted on every unbounded control-flow path. O(1) without a
+    /// lock unless a stop is requested; then it acknowledges and parks until
+    /// readmission. Returns [`Error::Cancelled`] or [`Error::Closed`] when the
+    /// participant must stop instead.
+    pub fn safepoint(&mut self) -> Result<(), Error> {
+        if !self.inner.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.park(None).map(|_| ())
+    }
+
+    /// A guest import: parks with `request` and returns the driver's reply
+    /// once it readmits this participant. If the driver answers with
+    /// [`Coordinator::block`], the participant stays here, blocked outside
+    /// the roster and without memory access, until `complete` and a later
+    /// `resume`. `Err` is terminal (cancelled, closed or failed session).
+    pub fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        self.park(Some(request))?.ok_or(Error::OutOfOrder)
+    }
+
+    fn park(&mut self, request: Option<Request>) -> Result<Option<Reply>, Error> {
+        let inner = &*self.inner;
+        let mut state = inner.lock();
+        state.live()?;
+        if !matches!(state.slots[self.slot], Slot::Running) {
+            return Err(Error::OutOfOrder);
+        }
+        if request.is_none() && !inner.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // The lock's release on wait publishes this participant's prior guest
+        // writes to the driver, which observes the acknowledgment under it.
+        state.slots[self.slot] = Slot::Parked { request };
+        state.running -= 1;
+        inner.stop.store(true, Ordering::Release);
+        inner.changed.notify_all();
+        loop {
+            // A session that failed after readmission reports the failure,
+            // not the reply. A blocked participant keeps waiting here.
+            state.live()?;
+            if let Slot::Readmitted { reply } = state.slots[self.slot] {
+                state.slots[self.slot] = Slot::Running;
+                return Ok(reply);
+            }
+            state = inner.wait(state, None);
+        }
+    }
+
+    /// Guest access during this participant's CPU epoch. A participant that
+    /// has not yet acknowledged a requested stop may still access memory.
+    pub fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state.port.read(epoch, address, out)
+    }
+    pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state.port.write(epoch, address, bytes)
+    }
+    fn admitted(&self) -> Result<MutexGuard<'_, State<P>>, Error> {
+        let state = self.inner.lock();
+        state.live()?;
+        if !matches!(state.phase, Phase::Cpu | Phase::Quiescing)
+            || !matches!(state.slots[self.slot], Slot::Running)
+        {
+            return Err(Error::OutOfOrder);
+        }
+        Ok(state)
+    }
+
+    /// Leaves the roster. The participant performs no further guest access.
+    pub fn exit(mut self) {
+        self.release(Slot::Free);
+    }
+    fn release(&mut self, to: Slot) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut state = self.inner.lock();
+        if matches!(
+            state.slots[self.slot],
+            Slot::Running | Slot::Readmitted { .. }
+        ) {
+            state.running -= 1;
+        }
+        if matches!(to, Slot::Lost) {
+            state.lost = true;
+        }
+        state.slots[self.slot] = to;
+        self.inner.changed.notify_all();
+    }
+}
+impl<P: MemoryPort> Drop for Participant<P> {
+    fn drop(&mut self) {
+        self.release(Slot::Lost);
+    }
+}
+
+/// A phase operation recorded by the model port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Prepare,
+    Begin,
+    Seal,
+    Lend,
+    Release,
+    Resume,
+    Close,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortOp {
+    pub operation: Operation,
+    /// The epoch or space identity the call named (0 for prepare).
+    pub identity: u64,
+    pub result: Result<(), Error>,
+}
+
+struct Held {
+    backing: BackingId,
+    info: MappingInfo,
+    lease: CpuLease,
+}
+
+enum PortState {
+    Idle,
+    Frozen {
+        space: MappingSnapshot,
+    },
+    Active {
+        space: MappingSnapshot,
+        epoch: u64,
+        held: Vec<Held>,
+    },
+    Sealed {
+        space: MappingSnapshot,
+        epoch: u64,
+        lent: bool,
+    },
+    Closed,
+}
+
+/// Checked-translated model of the #64 provider over real `nw-memory`
+/// ownership. A CPU epoch holds one nonblocking lease per accessible backing
+/// (exclusive if any alias is writable), so ordinary checked access by anyone
+/// else is Busy until the epoch is sealed. Guest accesses must stay inside one
+/// mapping and inside the window of the alias whose lease is held; other
+/// forms are [`Error::UnsupportedProfile`]. Not native evidence.
+pub struct ModelPort {
+    memory: Memory,
+    state: PortState,
+    next_epoch: u64,
+    log: Vec<PortOp>,
+    log_overflow: bool,
+}
+impl ModelPort {
+    pub fn new(memory: Memory) -> Self {
+        Self {
+            memory,
+            state: PortState::Idle,
+            next_epoch: 1,
+            log: Vec::new(),
+            log_overflow: false,
+        }
+    }
+    pub fn log(&self) -> &[PortOp] {
+        &self.log
+    }
+    pub fn log_overflow(&self) -> bool {
+        self.log_overflow
+    }
+    fn record<T>(&mut self, operation: Operation, identity: u64, result: &Result<T, Error>) {
+        if self.log.len() == MAX_LOG {
+            self.log_overflow = true;
+            return;
+        }
+        self.log.push(PortOp {
+            operation,
+            identity,
+            result: result.as_ref().map(|_| ()).map_err(|e| *e),
+        });
+    }
+    fn fresh_epoch(&mut self) -> Result<u64, Error> {
+        let epoch = self.next_epoch;
+        self.next_epoch = epoch.checked_add(1).ok_or(Error::Limit)?;
+        Ok(epoch)
+    }
+
+    /// One lease per backing that has an accessible alias, preferring a
+    /// writable alias. All or nothing; never waits. O(M log B).
+    fn acquire(memory: &Memory, space: &MappingSnapshot) -> Result<Vec<Held>, Error> {
+        let mut chosen: BTreeMap<BackingId, MappingInfo> = BTreeMap::new();
+        for info in space.entries() {
+            if info.protection == Protection::None {
+                continue;
+            }
+            let entry = chosen.entry(info.backing).or_insert(*info);
+            if info.protection == Protection::ReadWrite && entry.protection != Protection::ReadWrite
+            {
+                *entry = *info;
+            }
+        }
+        let mut held = Vec::with_capacity(chosen.len());
+        for (backing, info) in chosen {
+            let lease = if info.protection == Protection::ReadWrite {
+                memory.try_lease(info.mapping)?
+            } else {
+                memory.try_lease_read(info.mapping)?
+            };
+            held.push(Held {
+                backing,
+                info,
+                lease,
+            });
+        }
+        Ok(held)
+    }
+
+    /// The index of the frozen mapping that contains `address`. O(log M).
+    fn containing(space: &MappingSnapshot, address: GuestVa) -> Result<usize, Error> {
+        let entries = space.entries();
+        let index = entries
+            .partition_point(|e| e.mapping.range().start() <= address)
+            .checked_sub(1)
+            .ok_or(Error::Memory(MemoryError::OutOfBounds))?;
+        let range = entries[index].mapping.range();
+        if address.0 - range.start().0 >= range.len() {
+            return Err(Error::Memory(MemoryError::OutOfBounds));
+        }
+        Ok(index)
+    }
+
+    fn permits(info: &MappingInfo, write: bool) -> Result<(), Error> {
+        match info.protection {
+            Protection::ReadWrite => Ok(()),
+            Protection::Read if !write => Ok(()),
+            _ => Err(Error::Memory(MemoryError::Permission)),
+        }
+    }
+
+    /// Resolves a guest access in a CPU epoch to a held lease and the address
+    /// inside its mapping. O(log M + log B).
+    fn locate(
+        space: &MappingSnapshot,
+        held: &[Held],
+        address: GuestVa,
+        len: usize,
+        write: bool,
+    ) -> Result<(usize, GuestVa), Error> {
+        let len = ByteRange::new(address, len as u64)?.len();
+        let info = &space.entries()[Self::containing(space, address)?];
+        let range = info.mapping.range();
+        let within = address.0 - range.start().0;
+        if len > range.len() - within {
+            return Err(Error::UnsupportedProfile); // cross-mapping access
+        }
+        Self::permits(info, write)?;
+        let offset = info.offset as u64 + within;
+        let h = held
+            .binary_search_by_key(&info.backing, |h| h.backing)
+            .map_err(|_| Error::Memory(MemoryError::Permission))?;
+        let base = held[h].info.offset as u64;
+        let window = held[h].info.mapping.range();
+        if offset < base || len > window.len() || offset - base > window.len() - len {
+            return Err(Error::UnsupportedProfile); // alias window not held
+        }
+        Ok((h, GuestVa(window.start().0 + (offset - base))))
+    }
+
+    /// Checks a service copy against the frozen space as ordinary checked
+    /// copies do: every byte mapped, contiguous across mappings and
+    /// permitted. O(log M + k) for k mappings crossed.
+    fn span(
+        space: &MappingSnapshot,
+        address: GuestVa,
+        len: usize,
+        write: bool,
+    ) -> Result<(), Error> {
+        let end = address.0 + ByteRange::new(address, len as u64)?.len();
+        let entries = space.entries();
+        let mut cursor = address.0;
+        for info in &entries[Self::containing(space, address)?..] {
+            let range = info.mapping.range();
+            if range.start().0 > cursor {
+                break; // a hole
+            }
+            Self::permits(info, write)?;
+            cursor = range.start().0 + range.len();
+            if cursor >= end {
+                return Ok(());
+            }
+        }
+        Err(Error::Memory(MemoryError::OutOfBounds))
+    }
+
+    /// Validates an access in the current phase: in a CPU epoch, the held
+    /// lease index and address to use; while lent, `None` (ordinary copies).
+    fn resolve(
+        &self,
+        epoch: u64,
+        address: GuestVa,
+        len: usize,
+        write: bool,
+    ) -> Result<Option<(usize, GuestVa)>, Error> {
+        match &self.state {
+            PortState::Active {
+                space,
+                epoch: current,
+                held,
+            } => {
+                if *current != epoch {
+                    return Err(Error::StaleCapability);
+                }
+                Self::locate(space, held, address, len, write).map(Some)
+            }
+            PortState::Sealed {
+                space,
+                epoch: current,
+                lent: true,
+            } => {
+                if *current != epoch {
+                    return Err(Error::StaleCapability);
+                }
+                Self::span(space, address, len, write).map(|()| None)
+            }
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        }
+    }
+
+    fn access(
+        &mut self,
+        epoch: u64,
+        address: GuestVa,
+        len: usize,
+        write: bool,
+        copy: impl FnOnce(&Memory, Option<(&mut CpuLease, GuestVa)>) -> Result<(), MemoryError>,
+    ) -> Result<(), Error> {
+        let target = self.resolve(epoch, address, len, write)?;
+        let lease = match (&mut self.state, target) {
+            (PortState::Active { held, .. }, Some((h, at))) => Some((&mut held[h].lease, at)),
+            _ => None,
+        };
+        Ok(copy(&self.memory, lease)?)
+    }
+}
+
+impl MemoryPort for ModelPort {
+    fn kind(&self) -> PortKind {
+        PortKind::Model
+    }
+    fn prepare_address_space(&mut self, mode: AddressMode) -> Result<u64, Error> {
+        let result = match self.state {
+            PortState::Idle if mode != AddressMode::CheckedTranslated => {
+                Err(Error::UnsupportedProfile)
+            }
+            PortState::Idle => self
+                .memory
+                .snapshot_mappings(MAX_MAPPINGS)
+                .map_err(Error::from)
+                .map(|space| {
+                    let identity = space.version();
+                    self.state = PortState::Frozen { space };
+                    identity
+                }),
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        };
+        self.record(Operation::Prepare, 0, &result);
+        result
+    }
+    fn begin_cpu_epoch(&mut self, space: u64) -> Result<u64, Error> {
+        let result = match &self.state {
+            PortState::Frozen { space: frozen } if frozen.version() != space => {
+                Err(Error::StaleCapability)
+            }
+            PortState::Frozen { space: frozen } => Self::acquire(&self.memory, frozen),
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        }
+        .and_then(|held| Ok((held, self.fresh_epoch()?)));
+        let result = result.map(|(held, epoch)| {
+            let PortState::Frozen { space } = std::mem::replace(&mut self.state, PortState::Idle)
+            else {
+                unreachable!("checked above")
+            };
+            self.state = PortState::Active { space, epoch, held };
+            epoch
+        });
+        self.record(Operation::Begin, space, &result);
+        result
+    }
+    fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        let len = out.len();
+        self.access(epoch, address, len, false, |memory, lease| match lease {
+            Some((lease, at)) => lease.read(at, out),
+            None => memory.read_exact(address, out),
+        })
+    }
+    fn write(&mut self, epoch: u64, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        self.access(
+            epoch,
+            address,
+            bytes.len(),
+            true,
+            |memory, lease| match lease {
+                Some((lease, at)) => lease.write(at, bytes),
+                None => memory.write_exact(address, bytes),
+            },
+        )
+    }
+    fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
+        self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
+        let result = match &self.state {
+            PortState::Active { epoch, .. } if *epoch != quiesced.epoch => {
+                Err(Error::StaleCapability)
+            }
+            PortState::Active { held, .. } => held
+                .iter()
+                .filter(|h| h.info.protection == Protection::ReadWrite)
+                .map(|h| h.lease.backing_version().map_err(Error::from))
+                .collect(),
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        };
+        if result.is_ok() {
+            let PortState::Active { space, epoch, held } =
+                std::mem::replace(&mut self.state, PortState::Idle)
+            else {
+                unreachable!("checked above")
+            };
+            drop(held);
+            self.state = PortState::Sealed {
+                space,
+                epoch,
+                lent: false,
+            };
+        }
+        self.record(Operation::Seal, quiesced.epoch, &result);
+        result
+    }
+    fn lend_service_access(&mut self, epoch: u64) -> Result<(), Error> {
+        let result = self.set_lent(epoch, false, true);
+        self.record(Operation::Lend, epoch, &result);
+        result
+    }
+    fn release_service_access(&mut self, epoch: u64) -> Result<(), Error> {
+        let result = self.set_lent(epoch, true, false);
+        self.record(Operation::Release, epoch, &result);
+        result
+    }
+    fn resume_cpu_epoch(&mut self, epoch: u64) -> Result<u64, Error> {
+        let result = match &self.state {
+            PortState::Sealed {
+                epoch: current,
+                lent: false,
+                ..
+            } if *current != epoch => Err(Error::StaleCapability),
+            PortState::Sealed {
+                space, lent: false, ..
+            } => Self::acquire(&self.memory, space),
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        }
+        .and_then(|held| Ok((held, self.fresh_epoch()?)));
+        let result = result.map(|(held, epoch)| {
+            let PortState::Sealed { space, .. } =
+                std::mem::replace(&mut self.state, PortState::Idle)
+            else {
+                unreachable!("checked above")
+            };
+            self.state = PortState::Active { space, epoch, held };
+            epoch
+        });
+        self.record(Operation::Resume, epoch, &result);
+        result
+    }
+    fn close(&mut self, epoch: u64) -> Result<(), Error> {
+        let result = match &self.state {
+            PortState::Sealed {
+                epoch: current,
+                lent: false,
+                ..
+            } if *current != epoch => Err(Error::StaleCapability),
+            PortState::Sealed { lent: false, .. } => Ok(()),
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        };
+        if result.is_ok() {
+            self.state = PortState::Closed;
+        }
+        self.record(Operation::Close, epoch, &result);
+        result
+    }
+}
+impl ModelPort {
+    fn set_lent(&mut self, epoch: u64, from: bool, to: bool) -> Result<(), Error> {
+        match &mut self.state {
+            PortState::Sealed {
+                epoch: current,
+                lent,
+                ..
+            } if *lent == from => {
+                if *current != epoch {
+                    return Err(Error::StaleCapability);
+                }
+                *lent = to;
+                Ok(())
+            }
+            PortState::Closed => Err(Error::Closed),
+            _ => Err(Error::OutOfOrder),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_memory::Backend;
+
+    fn memory() -> Memory {
+        let memory = Memory::with_backend(1 << 16, Backend::Model);
+        let backing = memory.allocate(4096).unwrap();
+        let range = ByteRange::new(GuestVa(0x1000), 4096).unwrap();
+        memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory
+    }
+    fn quiesced(epoch: u64) -> QuiescedEpoch {
+        QuiescedEpoch { epoch, roster: 0 }
+    }
+
+    #[test]
+    fn port_rejects_out_of_order_stale_and_duplicate_operations() {
+        let mut port = ModelPort::new(memory());
+        assert_eq!(
+            port.prepare_address_space(AddressMode::ExactNative),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(port.begin_cpu_epoch(0), Err(Error::OutOfOrder));
+        assert_eq!(port.seal_cpu_epoch(&quiesced(1)), Err(Error::OutOfOrder));
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        assert_eq!(
+            port.prepare_address_space(AddressMode::CheckedTranslated),
+            Err(Error::OutOfOrder)
+        );
+        assert_eq!(port.begin_cpu_epoch(space + 1), Err(Error::StaleCapability));
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        assert_eq!(port.begin_cpu_epoch(space), Err(Error::OutOfOrder));
+        assert_eq!(port.lend_service_access(epoch), Err(Error::OutOfOrder));
+        assert_eq!(
+            port.write(epoch + 1, GuestVa(0x1000), &[1]),
+            Err(Error::StaleCapability)
+        );
+        port.write(epoch, GuestVa(0x1000), &[1]).unwrap();
+        assert_eq!(
+            port.seal_cpu_epoch(&quiesced(epoch + 1)),
+            Err(Error::StaleCapability)
+        );
+        let versions = port.seal_cpu_epoch(&quiesced(epoch)).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            port.seal_cpu_epoch(&quiesced(epoch)),
+            Err(Error::OutOfOrder)
+        );
+        // Sealed but not lent: no access at all.
+        assert_eq!(
+            port.read(epoch, GuestVa(0x1000), &mut [0]),
+            Err(Error::OutOfOrder)
+        );
+        assert_eq!(port.release_service_access(epoch), Err(Error::OutOfOrder));
+        assert_eq!(
+            port.lend_service_access(epoch + 1),
+            Err(Error::StaleCapability)
+        );
+        port.lend_service_access(epoch).unwrap();
+        assert_eq!(port.lend_service_access(epoch), Err(Error::OutOfOrder));
+        assert_eq!(port.resume_cpu_epoch(epoch), Err(Error::OutOfOrder));
+        assert_eq!(port.close(epoch), Err(Error::OutOfOrder));
+        port.release_service_access(epoch).unwrap();
+        assert_eq!(port.close(epoch + 1), Err(Error::StaleCapability));
+        port.close(epoch).unwrap();
+        assert_eq!(port.close(epoch), Err(Error::Closed));
+        assert_eq!(
+            port.read(epoch, GuestVa(0x1000), &mut [0]),
+            Err(Error::Closed)
+        );
+        let operations: Vec<_> = port
+            .log()
+            .iter()
+            .filter(|op| op.result.is_ok())
+            .map(|op| op.operation)
+            .collect();
+        assert_eq!(
+            operations,
+            [
+                Operation::Prepare,
+                Operation::Begin,
+                Operation::Seal,
+                Operation::Lend,
+                Operation::Release,
+                Operation::Close
+            ]
+        );
+        assert!(!port.log_overflow());
+    }
+
+    #[test]
+    fn epoch_access_is_checked_against_the_frozen_aliases() {
+        let memory = Memory::with_backend(1 << 16, Backend::Model);
+        let backing = memory.allocate(8192).unwrap();
+        let other = memory.allocate(4096).unwrap();
+        let map = |start, offset, size, protection| {
+            let range = ByteRange::new(GuestVa(start), size).unwrap();
+            memory.map(range, backing, offset, protection).unwrap();
+        };
+        map(0x1000, 0, 4096, Protection::ReadWrite); // leased alias window
+        map(0x2000, 0, 4096, Protection::Read); // same window, read-only
+        map(0x3000, 4096, 4096, Protection::ReadWrite); // window not leased
+        let range = ByteRange::new(GuestVa(0x4000), 4096).unwrap();
+        memory.map(range, other, 0, Protection::ReadWrite).unwrap();
+        let mut port = ModelPort::new(memory.clone());
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        port.write(epoch, GuestVa(0x1008), &[7, 8]).unwrap();
+        let mut out = [0; 2];
+        port.read(epoch, GuestVa(0x2008), &mut out).unwrap();
+        assert_eq!(out, [7, 8]); // alias B observes alias A's write
+        assert_eq!(
+            port.write(epoch, GuestVa(0x2008), &[1]),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        assert_eq!(
+            port.read(epoch, GuestVa(0x3000), &mut out),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(
+            port.read(epoch, GuestVa(0x4fff), &mut out),
+            Err(Error::UnsupportedProfile) // crosses the end of its mapping
+        );
+        assert_eq!(
+            port.read(epoch, GuestVa(0x0fff), &mut out),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            port.read(epoch, GuestVa(0x9000), &mut out),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            port.read(epoch, GuestVa(0x1000), &mut []),
+            Err(Error::Memory(MemoryError::EmptyRange))
+        );
+        // Ownership is real: ordinary checked access by others is Busy.
+        assert_eq!(
+            memory.write_exact(GuestVa(0x4000), &[1]),
+            Err(MemoryError::Busy)
+        );
+        let versions = port.seal_cpu_epoch(&quiesced(epoch)).unwrap();
+        assert_eq!(versions.len(), 2);
+        memory.write_exact(GuestVa(0x4000), &[1]).unwrap();
+    }
+
+    #[test]
+    fn an_access_larger_than_the_leased_window_is_unsupported_not_a_panic() {
+        let memory = Memory::with_backend(1 << 16, Backend::Model);
+        let backing = memory.allocate(8192).unwrap();
+        let map = |start, size, protection| {
+            let range = ByteRange::new(GuestVa(start), size).unwrap();
+            memory.map(range, backing, 0, protection).unwrap();
+        };
+        map(0x10000, 4096, Protection::ReadWrite); // the leased window
+        map(0x20000, 8192, Protection::Read);
+        let mut port = ModelPort::new(memory.clone());
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        let mut out = vec![0; 5000];
+        assert_eq!(
+            port.read(epoch, GuestVa(0x20000), &mut out),
+            Err(Error::UnsupportedProfile)
+        );
+        port.read(epoch, GuestVa(0x20000), &mut out[..4096])
+            .unwrap();
+    }
+
+    #[test]
+    fn begin_is_all_or_nothing_and_resume_busy_keeps_the_seal() {
+        let memory = memory();
+        let other = memory.allocate(4096).unwrap();
+        let range = ByteRange::new(GuestVa(0x8000), 4096).unwrap();
+        let mapping = memory.map(range, other, 0, Protection::ReadWrite).unwrap();
+        let held = memory.try_lease_read(mapping).unwrap();
+        let mut port = ModelPort::new(memory.clone());
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        assert_eq!(
+            port.begin_cpu_epoch(space),
+            Err(Error::Memory(MemoryError::Busy))
+        );
+        // The first backing's lease was released with the failed attempt.
+        memory.write_exact(GuestVa(0x1000), &[1]).unwrap();
+        drop(held);
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        port.seal_cpu_epoch(&quiesced(epoch)).unwrap();
+        let held = memory.try_lease_read(mapping).unwrap();
+        assert_eq!(
+            port.resume_cpu_epoch(epoch),
+            Err(Error::Memory(MemoryError::Busy))
+        );
+        drop(held);
+        let next = port.resume_cpu_epoch(epoch).unwrap();
+        assert_ne!(next, epoch);
+        assert_eq!(port.resume_cpu_epoch(epoch), Err(Error::OutOfOrder));
+    }
+
+    #[test]
+    fn check_matches_the_copy_rules_of_each_phase_without_copying() {
+        let memory = Memory::with_backend(1 << 16, Backend::Model);
+        let backing = memory.allocate(8192).unwrap();
+        let map = |start, offset, protection| {
+            let range = ByteRange::new(GuestVa(start), 4096).unwrap();
+            memory.map(range, backing, offset, protection).unwrap();
+        };
+        map(0x1000, 0, Protection::ReadWrite);
+        map(0x2000, 4096, Protection::ReadWrite); // adjacent, window not leased
+        map(0x3000, 0, Protection::Read);
+        map(0x5000, 0, Protection::ReadWrite); // after a hole
+        let mut port = ModelPort::new(memory.clone());
+        let space = port
+            .prepare_address_space(AddressMode::CheckedTranslated)
+            .unwrap();
+        assert_eq!(
+            port.check(0, GuestVa(0x1000), 8, false),
+            Err(Error::OutOfOrder)
+        );
+        let epoch = port.begin_cpu_epoch(space).unwrap();
+        let check =
+            |port: &ModelPort, epoch, at, len, write| port.check(epoch, GuestVa(at), len, write);
+        // Epoch: the same answers as `locate`, for reads and writes.
+        assert_eq!(check(&port, epoch, 0x1ff8, 8, true), Ok(()));
+        assert_eq!(
+            check(&port, epoch + 1, 0x1000, 8, true),
+            Err(Error::StaleCapability)
+        );
+        assert_eq!(
+            check(&port, epoch, 0x1ffc, 8, false),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(
+            check(&port, epoch, 0x2000, 8, false),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(check(&port, epoch, 0x3000, 8, false), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x3000, 8, true),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        assert_eq!(
+            check(&port, epoch, 0x4000, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            check(&port, epoch, 0x1000, 0, false),
+            Err(Error::Memory(MemoryError::EmptyRange))
+        );
+        port.seal_cpu_epoch(&quiesced(epoch)).unwrap();
+        port.lend_service_access(epoch).unwrap();
+        // Lent: ordinary checked copies may cross adjacent mappings.
+        assert_eq!(check(&port, epoch, 0x1ffc, 8, true), Ok(()));
+        assert_eq!(check(&port, epoch, 0x1000, 0x2000, true), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x2ffc, 8, true),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        assert_eq!(check(&port, epoch, 0x2ffc, 8, false), Ok(()));
+        assert_eq!(
+            check(&port, epoch, 0x3ffc, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds)) // runs into the hole
+        );
+        assert_eq!(
+            check(&port, epoch, 0x5ffc, 8, false),
+            Err(Error::Memory(MemoryError::OutOfBounds)) // past the last mapping
+        );
+        assert_eq!(
+            check(&port, epoch + 1, 0x1000, 8, false),
+            Err(Error::StaleCapability)
+        );
+        // The copy agrees with every check above, and the check copied nothing.
+        let mut out = [0; 8];
+        assert_eq!(
+            port.read(epoch, GuestVa(0x3ffc), &mut out),
+            Err(Error::Memory(MemoryError::OutOfBounds))
+        );
+        assert_eq!(
+            port.write(epoch, GuestVa(0x2ffc), &[1; 8]),
+            Err(Error::Memory(MemoryError::Permission))
+        );
+        port.read(epoch, GuestVa(0x1ffc), &mut out).unwrap();
+        assert_eq!(out, [0; 8]);
+        port.release_service_access(epoch).unwrap();
+        assert_eq!(
+            check(&port, epoch, 0x1000, 8, false),
+            Err(Error::OutOfOrder)
+        );
+        port.close(epoch).unwrap();
+        assert_eq!(check(&port, epoch, 0x1000, 8, false), Err(Error::Closed));
+    }
+
+    #[test]
+    fn a_blocked_participant_has_no_memory_access_and_is_not_running() {
+        let coordinator =
+            Coordinator::start(ModelPort::new(memory()), AddressMode::CheckedTranslated).unwrap();
+        let mut participant = coordinator.enter().unwrap();
+        participant.write(GuestVa(0x1000), &[1]).unwrap();
+        // The state `resume` gives a participant answered with `block`. The
+        // public API cannot reach it (`call` holds the participant), so set it.
+        {
+            let mut state = coordinator.inner.lock();
+            state.slots[participant.slot] = Slot::Blocked { reply: None };
+            state.running -= 1;
+        }
+        assert_eq!(
+            participant.read(GuestVa(0x1000), &mut [0]),
+            Err(Error::OutOfOrder)
+        );
+        assert_eq!(
+            participant.write(GuestVa(0x1000), &[2]),
+            Err(Error::OutOfOrder)
+        );
+        let quiesced = coordinator.quiesce(Duration::from_secs(10)).unwrap();
+        assert_eq!(quiesced.roster(), 0);
+        let sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        participant.exit();
+        assert_eq!(coordinator.inner.lock().running, 0);
+    }
+}
