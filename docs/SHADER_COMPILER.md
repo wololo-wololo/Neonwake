@@ -109,7 +109,8 @@ include a compiler version, all semantic options and backend capabilities in its
 
 **Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
 resource plans) by code address. A module is a pure function of the code bytes,
-the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS, or, for the
+not yet implemented mesh lowering, the module part of a draw's NGG stage), so each
 address holds one code `Snapshot` and the variants compiled from it, reused while
 the snapshot is current and the caller's mapping is its own. After a code write,
 an alias write to the backing or a remap, the code is captured again: unchanged
@@ -136,6 +137,25 @@ valid. Failed first compilations retain no source. Retained space is bounded by
 capacity times the compiler-bounded source, module and plan sizes; this is not a
 physical-residency measurement. The cache is in memory only, and a persistent one
 would also need the compiler version and device capabilities in its key.
+
+**Mesh requests.** `Lowering::Mesh { ngg }` carries `nw_gpu::ngg::NggModule`.
+Subgroup limits and the input primitive type only shape the subgroups the host
+forms, so they stay out of the key. `module_cache::check_mesh` keeps two kinds of
+check apart:
+
+- **Request match:** a geometry translation in the stage's wave size and
+  `RSRC1_GS` float mode, reading no more user SGPRs than `RSRC2_GS` loads.
+- **The contract's v1 policy:** fast launch, wave32, `RECTLIST`, polygon mode,
+  line stipple, per-primitive or half-packed parameters, compressed or partial
+  position formats, an index export format other than 1COMP, the per-vertex
+  layer, viewport, edge flag, VRS rate and line width, and viewport-transform
+  shapes other than Mesa's two (§9.8 lists the export and transform rules).
+
+The policy lives here, and not in the register decoder, because it widens as the
+lowering grows while the decoder stays true to the hardware. Every request then
+fails with `MeshNotImplemented` and caches nothing. See
+[GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers) and
+[NGG_CONTRACT.md](NGG_CONTRACT.md).
 
 ## SPIR-V lowering
 

@@ -1,0 +1,553 @@
+//! Initializer/finalizer lifecycle: a pure order planner and a one-call-at-a-time
+//! state machine over a caller trait. See docs/INIT_LIFECYCLE.md.
+//!
+//! Planning reads DT_PREINIT_ARRAY/DT_INIT_ARRAY/DT_FINI_ARRAY entries from
+//! relocated guest memory through checked `nw-memory` reads, never from the
+//! loader's pre-relocation `Initialization::values`. Nothing runs until every
+//! target of every phase has been read and admitted. Initializer side effects
+//! are not rolled back: a failure records its call and stops.
+#![forbid(unsafe_code)]
+
+use nw_loader::container::dynamic::{Initialization, MAX_ARRAY_ENTRIES, MAX_PROCESS_ARRAY_ENTRIES};
+use nw_loader::container::linkage::MAX_DECLARATIONS;
+use nw_loader::container::sparse::{ModulePlacement, Role};
+use nw_memory::{GuestVa, Memory};
+
+/// Hard upper bounds, shared with the loader so they cannot drift. A caller's
+/// [`InitCaps`] may be lower, never higher.
+pub const MAX_INIT_MODULES: usize = nw_loader::MAX_MODULES;
+/// Dependency edges across the set: each is one linkage declaration.
+pub const MAX_INIT_EDGES: usize = MAX_DECLARATIONS;
+/// Array entries across every module and phase: the inspection array budget.
+pub const MAX_INIT_ENTRIES: usize = MAX_PROCESS_ARRAY_ENTRIES;
+
+const DT_INIT: u64 = 12;
+const DT_FINI: u64 = 13;
+const DT_INIT_ARRAY: u64 = 25;
+const DT_FINI_ARRAY: u64 = 26;
+const DT_PREINIT_ARRAY: u64 = 32;
+const TAGS: [u64; 5] = [
+    DT_INIT,
+    DT_FINI,
+    DT_INIT_ARRAY,
+    DT_FINI_ARRAY,
+    DT_PREINIT_ARRAY,
+];
+const WORD: u64 = 8;
+
+/// Caller limits, checked before ordering or reading memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitCaps {
+    pub modules: usize,
+    pub edges: usize,
+    pub entries: usize,
+}
+impl InitCaps {
+    pub const MAX: Self = Self {
+        modules: MAX_INIT_MODULES,
+        edges: MAX_INIT_EDGES,
+        entries: MAX_INIT_ENTRIES,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Preinit,
+    Init,
+    InitArray,
+    FiniArray,
+    Fini,
+}
+
+/// One module of the set. Its position in the input slice is its identity, as
+/// in `LinkageReport` module indexes. `placement` supplies role and bias.
+pub struct InitModule<'a> {
+    pub placement: ModulePlacement,
+    /// Dependencies (positions in the input slice), in declaration order.
+    pub needed: &'a [usize],
+    /// The module's `dynamic::Metadata::initialization()` records.
+    pub records: &'a [Initialization],
+}
+
+/// One guest call. `index` is the entry's position in its original array
+/// (skipped entries keep their positions); it is 0 for DT_INIT/DT_FINI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitCall {
+    pub module: usize,
+    pub phase: Phase,
+    pub index: usize,
+    pub target: GuestVa,
+}
+
+/// Makes guest calls. #63 implements it over the admitted CPU profile; tests
+/// use a recording model.
+pub trait InitCaller {
+    fn call(&mut self, call: InitCall) -> Result<(), crate::Error>;
+}
+
+/// The failed call and its error. Earlier calls' side effects remain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub call: InitCall,
+    pub error: crate::Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// A cap was exceeded, or a cap itself is above its hard bound.
+    Limit,
+    /// The set does not contain exactly one `Role::Main` module.
+    MainModule,
+    /// A dependency outside the set.
+    Dependency { module: usize },
+    /// Dependency cycle, as module positions: each one needs the next, and
+    /// the last needs the first. Rejected in the first profile.
+    Cycle(Box<[usize]>),
+    /// Not reachable from main through dependencies. Preloading is not
+    /// supported in the first profile.
+    Unreachable { module: usize },
+    /// Unknown or repeated record tag, or a preinit array outside main.
+    Record { module: usize },
+    /// Misaligned or overflowing array, or an overflowing DT_INIT/DT_FINI.
+    Address { module: usize, phase: Phase },
+    Memory {
+        module: usize,
+        phase: Phase,
+        error: nw_memory::Error,
+    },
+    /// The caller does not admit this target. Nothing ran.
+    Unadmitted(InitCall),
+    /// A call is already in flight.
+    Reentry,
+    /// This phase already ran (or finalization already started).
+    Duplicate,
+    /// Out of order: no call in flight, or finalization before initialization ended.
+    Order,
+    /// A guest call failed; the lifecycle records it and stops.
+    Failed(Failure),
+}
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Limit => "init-limit",
+            Self::MainModule => "init-main-module",
+            Self::Dependency { .. } => "init-dependency",
+            Self::Cycle(_) => "init-dependency-cycle",
+            Self::Unreachable { .. } => "init-unreachable-module",
+            Self::Record { .. } => "init-record",
+            Self::Address { .. } => "init-address",
+            Self::Memory { .. } => "guest-memory-error",
+            Self::Unadmitted(_) => "init-unadmitted-target",
+            Self::Reentry => "init-reentry",
+            Self::Duplicate => "init-duplicate-run",
+            Self::Order => "init-order",
+            Self::Failed(_) => "init-call-failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    /// Initialization not finished; no call in flight.
+    Initializing,
+    InitCall(InitCall),
+    Initialized,
+    InitFailed(Failure),
+    /// The owner stopped initialization between calls (for example the
+    /// contained process was cancelled).
+    InitAborted,
+    /// Finalization not finished; no call in flight.
+    Finalizing,
+    FiniCall(InitCall),
+    Finalized,
+    FiniFailed(Failure),
+}
+
+/// The planned calls and their progress for one process.
+#[derive(Debug)]
+pub struct Lifecycle {
+    /// Module positions, dependencies first, main last.
+    order: Box<[usize]>,
+    /// Preinit, then each module's DT_INIT and DT_INIT_ARRAY in `order`.
+    init: Box<[InitCall]>,
+    /// `init[..ends[p]]` must succeed for `order[p]` to have completed.
+    ends: Box<[usize]>,
+    /// Each module's DT_FINI_ARRAY (reversed) then DT_FINI, in reverse `order`.
+    fini: Box<[InitCall]>,
+    /// Start of `order[p]`'s block in `fini`.
+    fini_starts: Box<[usize]>,
+    state: State,
+    /// Next or in-flight initializer; frozen once initialization ends.
+    cursor: usize,
+    fini_cursor: usize,
+}
+
+struct Records<'a>([Option<&'a Initialization>; 5]);
+impl<'a> Records<'a> {
+    fn new(module: usize, m: &'a InitModule<'_>, main: bool) -> Result<Self, Error> {
+        let mut slots = [None; 5];
+        for r in m.records {
+            let slot = TAGS
+                .iter()
+                .position(|&t| t == r.tag)
+                .ok_or(Error::Record { module })?;
+            if slots[slot].replace(r).is_some() || (r.tag == DT_PREINIT_ARRAY && !main) {
+                return Err(Error::Record { module });
+            }
+        }
+        Ok(Self(slots))
+    }
+    fn get(&self, tag: u64) -> Option<&'a Initialization> {
+        self.0[TAGS.iter().position(|&t| t == tag)?]
+    }
+}
+
+/// Dependency post-order from main, as rtld's startup
+/// `initlist_for_loaded_obj(main, preload_tail)`: main has no preloaded
+/// successors, so every library is reached through `initlist_add_neededs`,
+/// which visits a module's dependencies in reverse declaration order.
+/// Iterative, O(M + E). A gray dependency is a back edge, so a cycle; a module
+/// left white is unreachable from main.
+fn post_order(modules: &[InitModule<'_>], main: usize) -> Result<Vec<usize>, Error> {
+    const WHITE: u8 = 0;
+    const GRAY: u8 = 1;
+    const BLACK: u8 = 2;
+    let mut colour = vec![WHITE; modules.len()];
+    let mut depth = vec![0usize; modules.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(modules.len());
+    let mut order = Vec::with_capacity(modules.len());
+    colour[main] = GRAY;
+    stack.push((main, modules[main].needed.len()));
+    while let Some(top) = stack.last_mut() {
+        let (module, cursor) = *top;
+        if cursor == 0 {
+            stack.pop();
+            colour[module] = BLACK;
+            order.push(module);
+            continue;
+        }
+        top.1 -= 1;
+        let dependency = modules[module].needed[cursor - 1];
+        match colour[dependency] {
+            WHITE => {
+                colour[dependency] = GRAY;
+                depth[dependency] = stack.len();
+                stack.push((dependency, modules[dependency].needed.len()));
+            }
+            GRAY => {
+                let cycle = stack[depth[dependency]..].iter().map(|&(m, _)| m);
+                return Err(Error::Cycle(cycle.collect()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(module) = colour.iter().position(|&c| c == WHITE) {
+        return Err(Error::Unreachable { module });
+    }
+    Ok(order)
+}
+
+/// Planning context: the module set, where arrays are read and who admits targets.
+struct Builder<'a, A> {
+    modules: &'a [InitModule<'a>],
+    memory: &'a Memory,
+    admit: A,
+}
+impl<A: Fn(GuestVa) -> bool> Builder<'_, A> {
+    fn address(&self, module: usize, offset: u64, phase: Phase) -> Result<u64, Error> {
+        let bias = self.modules[module].placement.bias;
+        bias.checked_add(offset)
+            .ok_or(Error::Address { module, phase })
+    }
+
+    /// Reads one array's entries and appends the calls it makes, skipping the
+    /// entries FreeBSD rtld skips. `reverse` yields the entries last to first.
+    fn array(
+        &self,
+        out: &mut Vec<InitCall>,
+        module: usize,
+        record: Option<&Initialization>,
+        phase: Phase,
+        reverse: bool,
+    ) -> Result<(), Error> {
+        let count = record.map_or(0, |r| r.values.len());
+        let Some(record) = record.filter(|_| count != 0) else {
+            return Ok(());
+        };
+        let start = self.address(module, record.address, phase)?;
+        // count <= MAX_ARRAY_ENTRIES, checked by the caps pass.
+        let bytes = count as u64 * WORD;
+        if !start.is_multiple_of(WORD) || start.checked_add(bytes).is_none() {
+            return Err(Error::Address { module, phase });
+        }
+        let mut raw = vec![0u8; bytes as usize];
+        self.memory
+            .read_exact(GuestVa(start), &mut raw)
+            .map_err(|error| Error::Memory {
+                module,
+                phase,
+                error,
+            })?;
+        let entries = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b));
+        let mut push = |(index, value): (usize, u64)| {
+            // rtld: init/fini arrays skip 0, 1 and -1; the preinit array 0 and 1.
+            if value == 0 || value == 1 || (value == u64::MAX && phase != Phase::Preinit) {
+                return Ok(());
+            }
+            self.single(out, module, phase, index, value)
+        };
+        if reverse {
+            entries.enumerate().rev().try_for_each(&mut push)
+        } else {
+            entries.enumerate().try_for_each(&mut push)
+        }
+    }
+
+    /// DT_INIT/DT_FINI hold module-relative addresses; 0 means none.
+    fn function(
+        &self,
+        out: &mut Vec<InitCall>,
+        module: usize,
+        record: Option<&Initialization>,
+        phase: Phase,
+    ) -> Result<(), Error> {
+        match record {
+            Some(r) if r.address != 0 => {
+                let target = self.address(module, r.address, phase)?;
+                self.single(out, module, phase, 0, target)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn single(
+        &self,
+        out: &mut Vec<InitCall>,
+        module: usize,
+        phase: Phase,
+        index: usize,
+        target: u64,
+    ) -> Result<(), Error> {
+        let call = InitCall {
+            module,
+            phase,
+            index,
+            target: GuestVa(target),
+        };
+        if !(self.admit)(call.target) {
+            return Err(Error::Unadmitted(call));
+        }
+        out.push(call);
+        Ok(())
+    }
+}
+
+impl Lifecycle {
+    /// Plans every call. For M modules, E edges and A array entries:
+    /// O(M + E + A) time and O(M + A) memory, with at most 2M + 1 checked
+    /// reads (one per array). Runs after relocation, so array entries are final
+    /// guest addresses. `admit` decides, for every target of every phase before
+    /// the first call, whether it is an admitted call target (#63).
+    pub fn new(
+        modules: &[InitModule<'_>],
+        memory: &Memory,
+        caps: InitCaps,
+        admit: impl Fn(GuestVa) -> bool,
+    ) -> Result<Self, Error> {
+        if caps.modules > MAX_INIT_MODULES
+            || caps.edges > MAX_INIT_EDGES
+            || caps.entries > MAX_INIT_ENTRIES
+            || modules.len() > caps.modules
+        {
+            return Err(Error::Limit);
+        }
+        let (mut edges, mut entries) = (0usize, 0usize);
+        for (i, m) in modules.iter().enumerate() {
+            if m.records.len() > TAGS.len() {
+                return Err(Error::Record { module: i });
+            }
+            edges += m.needed.len();
+            for r in m.records {
+                if r.values.len() > MAX_ARRAY_ENTRIES {
+                    return Err(Error::Limit);
+                }
+                entries += r.values.len();
+            }
+            if edges > caps.edges || entries > caps.entries {
+                return Err(Error::Limit);
+            }
+        }
+        let mut mains = modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.placement.role == Role::Main);
+        let main = match (mains.next(), mains.next()) {
+            (Some((i, _)), None) => i,
+            _ => return Err(Error::MainModule),
+        };
+        let mut records = Vec::with_capacity(modules.len());
+        for (i, m) in modules.iter().enumerate() {
+            if m.needed.iter().any(|&d| d >= modules.len()) {
+                return Err(Error::Dependency { module: i });
+            }
+            records.push(Records::new(i, m, i == main)?);
+        }
+        let order = post_order(modules, main)?;
+
+        let b = Builder {
+            modules,
+            memory,
+            admit,
+        };
+        let mut init = Vec::with_capacity(entries + 2 * modules.len());
+        let mut ends = Vec::with_capacity(modules.len());
+        let preinit = records[main].get(DT_PREINIT_ARRAY);
+        b.array(&mut init, main, preinit, Phase::Preinit, false)?;
+        for &i in &order {
+            let r = &records[i];
+            b.function(&mut init, i, r.get(DT_INIT), Phase::Init)?;
+            b.array(&mut init, i, r.get(DT_INIT_ARRAY), Phase::InitArray, false)?;
+            ends.push(init.len());
+        }
+        let mut fini = Vec::with_capacity(entries + modules.len());
+        let mut fini_starts = vec![0; order.len()];
+        for (p, &i) in order.iter().enumerate().rev() {
+            fini_starts[p] = fini.len();
+            let r = &records[i];
+            b.array(&mut fini, i, r.get(DT_FINI_ARRAY), Phase::FiniArray, true)?;
+            b.function(&mut fini, i, r.get(DT_FINI), Phase::Fini)?;
+        }
+        Ok(Self {
+            order: order.into_boxed_slice(),
+            init: init.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            fini: fini.into_boxed_slice(),
+            fini_starts: fini_starts.into_boxed_slice(),
+            state: State::Initializing,
+            cursor: 0,
+            fini_cursor: 0,
+        })
+    }
+
+    /// Module positions in initialization order.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+    pub fn init_calls(&self) -> &[InitCall] {
+        &self.init
+    }
+    /// Finalization calls of every module, as if all had completed.
+    pub fn fini_calls(&self) -> &[InitCall] {
+        &self.fini
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    /// Modules whose every initializer returned, in initialization order.
+    /// Observable at any time: during initialization it grows as calls return.
+    /// O(log M).
+    pub fn completed(&self) -> &[usize] {
+        // Calls before `cursor` returned; the in-flight or failed one did not.
+        &self.order[..self.ends.partition_point(|&end| end <= self.cursor)]
+    }
+
+    /// Next initializer, marking it in flight, or `None` once all returned.
+    pub fn begin_init(&mut self) -> Result<Option<InitCall>, Error> {
+        match self.state {
+            State::Initializing => {}
+            State::InitCall(_) | State::FiniCall(_) => return Err(Error::Reentry),
+            _ => return Err(Error::Duplicate),
+        }
+        let Some(&call) = self.init.get(self.cursor) else {
+            self.state = State::Initialized;
+            return Ok(None);
+        };
+        self.state = State::InitCall(call);
+        Ok(Some(call))
+    }
+
+    /// Stops initialization between calls. Completed modules stay completed
+    /// and can be finalized; the remaining initializers never run.
+    pub fn abort(&mut self) -> Result<(), Error> {
+        match self.state {
+            State::Initializing => {
+                self.state = State::InitAborted;
+                Ok(())
+            }
+            State::InitCall(_) | State::FiniCall(_) => Err(Error::Reentry),
+            _ => Err(Error::Order),
+        }
+    }
+
+    /// Starts or continues finalization of the completed modules, in reverse.
+    pub fn begin_fini(&mut self) -> Result<Option<InitCall>, Error> {
+        match self.state {
+            State::Initialized | State::InitFailed(_) | State::InitAborted => {
+                self.fini_cursor = match self.completed().len() {
+                    0 => self.fini.len(),
+                    c => self.fini_starts[c - 1],
+                };
+                self.state = State::Finalizing;
+            }
+            State::Finalizing => {}
+            State::InitCall(_) | State::FiniCall(_) => return Err(Error::Reentry),
+            State::Initializing => return Err(Error::Order),
+            State::Finalized | State::FiniFailed(_) => return Err(Error::Duplicate),
+        }
+        let Some(&call) = self.fini.get(self.fini_cursor) else {
+            self.state = State::Finalized;
+            return Ok(None);
+        };
+        self.state = State::FiniCall(call);
+        Ok(Some(call))
+    }
+
+    /// Records the in-flight call's result.
+    pub fn finish(&mut self, result: Result<(), crate::Error>) -> Result<(), Error> {
+        let (call, fini) = match self.state {
+            State::InitCall(c) => (c, false),
+            State::FiniCall(c) => (c, true),
+            _ => return Err(Error::Order),
+        };
+        if let Err(error) = result {
+            let failure = Failure { call, error };
+            self.state = if fini {
+                State::FiniFailed(failure)
+            } else {
+                State::InitFailed(failure)
+            };
+            return Err(Error::Failed(failure));
+        }
+        if fini {
+            self.fini_cursor += 1;
+            self.state = State::Finalizing;
+        } else {
+            self.cursor += 1;
+            self.state = State::Initializing;
+        }
+        Ok(())
+    }
+
+    /// Runs every remaining initializer, one call at a time.
+    pub fn run_init(&mut self, caller: &mut impl InitCaller) -> Result<(), Error> {
+        while let Some(call) = self.begin_init()? {
+            self.finish(caller.call(call))?;
+        }
+        Ok(())
+    }
+
+    /// Runs the finalizers of the completed modules, one call at a time.
+    pub fn run_fini(&mut self, caller: &mut impl InitCaller) -> Result<(), Error> {
+        while let Some(call) = self.begin_fini()? {
+            self.finish(caller.call(call))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
