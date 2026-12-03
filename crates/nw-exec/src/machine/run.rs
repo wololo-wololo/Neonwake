@@ -158,11 +158,9 @@ impl Machine {
                 if !entry.is_return(GuestVa(r.rip), GuestVa(r.gpr[4]))? {
                     return Err(Error::Stack);
                 }
-                if complete_thread {
-                    if let Some(answer) = p.exiting(r.gpr[0])? {
-                        reply = Some((answer, Origin::Exit));
-                        continue;
-                    }
+                if complete_thread && let Some(answer) = p.exiting(r.gpr[0])? {
+                    reply = Some((answer, Origin::Exit));
+                    continue;
                 }
                 return Ok(Outcome {
                     registers: r,
