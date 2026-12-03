@@ -598,9 +598,9 @@ mod tests {
         assert_eq!(cases.len(), 3 + 5 + 2 + 5 + 4 + 2 + 2 + 57 + 242 + 16 + 1);
         for (bytes, lengths) in &cases {
             let mut slots = Vec::new();
-            translate(bytes, address, |slot| {
+            translate(bytes, address, |slot, _ret| {
                 slots.push(slot);
-                Ok(())
+                Ok(0)
             })
             .unwrap_or_else(|e| panic!("{bytes:02x?}: {e:?}"));
             let decoded = decode(address, bytes).unwrap();
