@@ -450,7 +450,7 @@ fn process_exit_main_return_keeps_authored_key_cleanup_policy() {
 /// Callback ABI at the guest boundary: the context is the only argument the
 /// callback reads, its entry RSP is call-aligned (8 mod 16) whatever the
 /// finalizing caller's alignment, and the suspended caller's red zone and
-/// return path survive the nested callback frames.
+/// return path survive callbacks that write their own stack.
 #[test]
 fn process_exit_callback_abi_keeps_alignment_context_and_red_zone() {
     const RED: u64 = 0x5a5a_0123_4567_89ab;
@@ -479,6 +479,10 @@ fn process_exit_callback_abi_keeps_alignment_context_and_red_zone() {
             code.emit(&[0x48, 0x89, 0xe7]); // mov rdi,rsp
             code.emit(&[0x48, 0x83, 0xe7, 0x0f]); // and rdi,15
             record(&mut code, data);
+            // Use the callback's whole 128-byte stack below its entry RSP,
+            // which overlaps the caller's red zone unless the frame skips it.
+            code.emit(&[0x51; 16]); // push rcx x16
+            code.emit(&[0x48, 0x81, 0xc4, 0x80, 0, 0, 0]); // add rsp,128
             code.emit(&[0xc3]);
             code
         });
