@@ -256,6 +256,11 @@ pub struct MeshRequirements {
     /// [`operations`] bits.
     pub subgroup_operations: u32,
     pub maximal_reconvergence: bool,
+    /// `shaderZeroInitializeWorkgroupMemory`: always false. No workgroup
+    /// variable of a mesh module has an initializer; the guest LDS is
+    /// undefined at launch (contract §9.3) and the allocation words are
+    /// zeroed by thread 0.
+    pub zero_initialize_workgroup_memory: bool,
 }
 
 #[cfg(test)]

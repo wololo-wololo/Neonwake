@@ -217,8 +217,9 @@ pub struct Interface {
     /// (`ResourceSnapshot::flattened_resource_table`) the module reads: the
     /// scalar loads the host performs. They follow the buffer bases.
     pub table_words: u32,
-    /// Bytes of zero-initialized workgroup memory the module declares for
-    /// LDS (`shaderZeroInitializeWorkgroupMemory`); 0 if it uses none.
+    /// Bytes of workgroup memory the module declares for LDS; 0 if it uses
+    /// none. Zero-initialized (`shaderZeroInitializeWorkgroupMemory`) except
+    /// in a mesh module, whose LDS is undefined at launch (contract §9.3).
     pub lds_bytes: u32,
     /// A mesh module's lowering and launch buffer; `None` for other stages.
     pub mesh: Option<MeshInterface>,
@@ -285,6 +286,7 @@ impl Interface {
             full_subgroups: true,
             subgroup_operations: operations,
             maximal_reconvergence: true,
+            zero_initialize_workgroup_memory: false,
         })
     }
 }
@@ -2662,21 +2664,32 @@ impl<'f> Emitter<'f> {
     // ---- LDS ----
 
     /// The workgroup array holding the dispatch's LDS, declared on first use
-    /// and zero-initialized, as the interpreter's LDS starts.
+    /// and zero-initialized, as the interpreter's LDS starts. A mesh
+    /// module's LDS has no initializer: the guest's LDS is undefined at
+    /// launch (contract §9.3), and an initializer would need
+    /// `shaderZeroInitializeWorkgroupMemory`.
     fn lds_variable(&mut self) -> Result<u32, Error> {
         if let Some(id) = self.lds {
             return Ok(id);
         }
         let array = self.type_key(TypeKey::Array(Type::U32, self.lds_words))?;
-        let zero = self.fresh();
-        inst(&mut self.globals, op::CONSTANT_NULL, &[array, zero]);
         let pointer = self.pointer(storage::WORKGROUP, array)?;
         let id = self.fresh();
-        inst(
-            &mut self.globals,
-            op::VARIABLE,
-            &[pointer, id, storage::WORKGROUP, zero],
-        );
+        if self.mesh.is_some() {
+            inst(
+                &mut self.globals,
+                op::VARIABLE,
+                &[pointer, id, storage::WORKGROUP],
+            );
+        } else {
+            let zero = self.fresh();
+            inst(&mut self.globals, op::CONSTANT_NULL, &[array, zero]);
+            inst(
+                &mut self.globals,
+                op::VARIABLE,
+                &[pointer, id, storage::WORKGROUP, zero],
+            );
+        }
         self.variables.push(id);
         self.interface.lds_bytes = 4 * self.lds_words;
         self.lds = Some(id);

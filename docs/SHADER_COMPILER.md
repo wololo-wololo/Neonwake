@@ -679,10 +679,10 @@ lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else
 a rejection naming the constraints `Native` fails. `Paired` is not a candidate
 (the emitter refuses it as `Error::MeshLowering(Paired)`), so on a 32-lane-only
 device (RTX 5090) a wave64 program is refused with `SubgroupSize(64)`, never
-emitted for a size the device cannot run. The guest LDS keeps the compute
-path's zero-initialised workgroup variable (`Interface::lds_bytes`,
-`shaderZeroInitializeWorkgroupMemory`); the mesh state itself has no
-initializer.
+emitted for a size the device cannot run. No workgroup variable of a mesh
+module has an initializer, the guest LDS included: it is undefined at launch
+(contract §9.3), unlike the compute path's zero-initialised LDS. So
+`MeshRequirements::zero_initialize_workgroup_memory` is false.
 
 **Decisions.**
 
@@ -708,18 +708,25 @@ initializer.
   (or needs `maintenance5`). Enforced by the policy and `check_mesh_lowering`
   tests.
 - Decision: the allocation words are zeroed by thread 0 behind an entry barrier,
-  not by `OpConstantNull` initializers (contract §9.3) — because an initializer
-  needs `shaderZeroInitializeWorkgroupMemory`, which the mesh gate does not
-  request. `usable` needs neither: each of the T_max invocations stores its own
-  word before the final barrier and the epilogue reads only words below T_max
-  after it. Enforced by the evaluator, which fails on a read of an unwritten
-  workgroup word without an initializer.
+  and the guest LDS has no initializer, not `OpConstantNull` initializers
+  (contract §9.3) — because an initializer needs
+  `shaderZeroInitializeWorkgroupMemory`, which the mesh gate does not request,
+  and the contract leaves the guest's LDS undefined at launch. `usable` needs
+  no zeroing: each of the T_max invocations stores its own word before the
+  final barrier and the epilogue reads only words below T_max after it.
+  Enforced by the evaluator, which fails on a read of an unwritten workgroup
+  word without an initializer (allocation words, `usable` and guest LDS
+  alike), by `request-at-start-from-wave-1`, whose wave 1 requests before any
+  guest barrier and runs first in the reversed order, and by a test that finds
+  no initialised workgroup variable in any fixture's module.
 - Decision: a request after an export of the same wave is detected with a
   per-invocation private flag, not a per-wave "requested" flag checked at each
   export — because only one wave requests, so a "requested" flag would flag every
   export of the other waves; the export flag is set at every export instruction
   whatever EXEC holds, so it is uniform in the wave and needs no
-  synchronisation. Enforced by the `export-before-request` fixture.
+  synchronisation. Enforced by the `export-before-request` fixture, and by
+  `export-before-request-without-lane-0`, where the recording lane 0 has EXEC
+  clear at every export of its wave.
 
 **Costs.** Emission is O(n + p) for n SSA values and p exported parameters; the
 prologue and epilogue are a constant number of instructions (three corners at
@@ -734,7 +741,9 @@ primitive type with the first and the last vertex provoking, waves with no verti
 or primitives, partial waves, NaN and ±infinity positions, a missing parameter,
 invalid allocations (two requests, none, no vertices, requested vertices or
 primitives above T through a wrapping delta, a request after the wave's exports),
-a request with lane 0's EXEC bit clear and one from wave 1, the no-message
+a request with lane 0's EXEC bit clear, one from wave 1 and one from wave 1
+before any barrier (M0 from s2), a late request whose lane 0 exported nothing,
+the no-message
 passthrough at 256 vertices and primitives (9-bit counts), a mismatched launch and
 the `T = T_max - W` boundary. param0.z is v5 of each wave's last lane, so an absent
 lane that read the record's junk instead of 0 shows. `tests/mesh.rs`

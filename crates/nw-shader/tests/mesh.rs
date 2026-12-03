@@ -215,6 +215,34 @@ fn emitted_modules_produce_the_contracts_outputs() {
     }
 }
 
+/// No workgroup variable of a mesh module has an initializer: the guest
+/// LDS is undefined at launch (contract §9.3), the module zeroes its own
+/// state, and nothing needs `shaderZeroInitializeWorkgroupMemory`.
+#[test]
+fn mesh_workgroup_memory_has_no_initializer() {
+    for (fixture, waves) in ngg::all() {
+        let module = lower(&fixture, waves).unwrap();
+        let words = module.words();
+        let mut at = 5;
+        let mut workgroup = 0;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            // OpVariable with storage class Workgroup.
+            if words[at] & 0xFFFF == 59 && words[at + 3] == 4 {
+                workgroup += 1;
+                assert_eq!(
+                    count, 4,
+                    "{}: an initialised workgroup variable",
+                    fixture.name
+                );
+            }
+            at += count;
+        }
+        // LDS, the allocation words and the usability words.
+        assert_eq!(workgroup, 3, "{}", fixture.name);
+    }
+}
+
 #[test]
 #[ignore = "requires spirv-val from the Vulkan SDK"]
 fn fixtures_validate_for_vulkan_1_3() {
@@ -243,6 +271,7 @@ fn fixtures_cover_the_contract() {
         "requested-vertices-above-threads",
         "requested-primitives-above-threads",
         "export-before-request",
+        "export-before-request-without-lane-0",
     ] {
         let o = output(name);
         assert_eq!(o.status, status::MESH_ALLOCATION, "{name}");
@@ -272,6 +301,7 @@ fn fixtures_cover_the_contract() {
         ("no-message-256", 256, 256),
         ("request-without-lane-0", 100, 100),
         ("request-from-wave-1", 100, 100),
+        ("request-at-start-from-wave-1", 100, 100),
     ] {
         let o = output(name);
         assert_eq!((o.count, o.status), (count, 0), "{name}");
@@ -364,6 +394,7 @@ fn modules_declare_their_limits_and_requirements() {
             assert_eq!(r.shared_memory_bytes, ngg::LDS_BYTES + 4 * (4 + t_max));
             assert_eq!(r.subgroup_size, Some(64));
             assert!(r.full_subgroups && r.maximal_reconvergence);
+            assert!(!r.zero_initialize_workgroup_memory);
             let basic = operations::BASIC | operations::BALLOT;
             assert_eq!(r.subgroup_operations & basic, basic);
         }
