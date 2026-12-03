@@ -392,6 +392,12 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
+    // A variant missing from ALL is not covered by `fits`: its bit past the
+    // width is refused, never wrapped onto another service's bit.
+    assert_eq!(bit_at(Mask::BITS - 1), Some(1 << (Mask::BITS - 1)));
+    assert_eq!(bit_at(Mask::BITS), None);
+    assert_eq!(bit_at(Mask::BITS + 1), None);
+    assert_eq!(bit_at(u32::MAX), None);
 }
 
 #[test]
@@ -412,8 +418,9 @@ fn family_masks_partition_every_service_exactly_as_a_scan_does() {
     }
     assert_eq!(union.count_ones() as usize, Service::ALL.len());
     for s in Service::ALL {
-        assert_eq!(bit(s).count_ones(), 1);
-        assert_ne!(complete(family(s)) & bit(s), 0);
+        let bit = bit(s).unwrap();
+        assert_eq!(bit.count_ones(), 1);
+        assert_ne!(complete(family(s)) & bit, 0);
     }
 }
 
