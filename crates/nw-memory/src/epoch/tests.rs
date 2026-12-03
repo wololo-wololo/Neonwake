@@ -220,9 +220,11 @@ fn abort_wakes_later_waiters_even_after_an_earlier_backing_is_poisoned() {
     let first = m.allocate(8).unwrap();
     let second = m.allocate(8).unwrap();
     m.map(r(0, 8), first, 0, Protection::ReadWrite).unwrap();
-    let map = m.map(r(16, 8), second, 0, Protection::ReadWrite).unwrap();
+    let map = m.map(r(16, 8), second, 0, Protection::None).unwrap();
     let table = Arc::new(m.snapshot_mappings(2).unwrap());
     let e = m.begin_cpu_epoch(&table).unwrap();
+    let unrelated_owner = m.try_lease(map).unwrap();
+    assert_eq!(e.backing_count(), 1);
     let a = m.0.space.lock().unwrap().backings[&first].clone();
     let b = m.0.space.lock().unwrap().backings[&second].clone();
     let (tx, rx) = mpsc::channel();
@@ -245,6 +247,7 @@ fn abort_wakes_later_waiters_even_after_an_earlier_backing_is_poisoned() {
         Some(Error::Shutdown)
     );
     join.join().unwrap();
+    drop(unrelated_owner);
     assert_eq!(m.read_exact(GuestVa(16), &mut [0]), Err(Error::Shutdown));
 }
 
