@@ -99,6 +99,79 @@ fn order(needed: &[&[usize]]) -> Vec<usize> {
     plan(&graph(needed)).unwrap().order().to_vec()
 }
 
+#[test]
+fn entry_owned_main_is_never_reported_as_loader_completed() {
+    for count in [1, 8, 64] {
+        let mut specs = vec![spec(true, &(1..count).collect::<Vec<_>>())];
+        specs.extend((1..count).map(|_| spec(false, &[])));
+        for (i, s) in specs.iter_mut().enumerate() {
+            s.records = vec![
+                rec(DT_INIT, CODE + 16 * i as u64, 0),
+                rec(DT_FINI, CODE + 16 * i as u64 + 8, 0),
+            ];
+        }
+        let mut life = Lifecycle::with_main_owner(
+            &modules(&specs),
+            &memory(),
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+        .unwrap();
+        assert_eq!(life.main_owner(), MainOwner::EntryOwnsInitFini);
+        let expected = (1..count).rev().collect::<Vec<_>>();
+        assert_eq!(life.order(), expected);
+        assert_eq!(life.init_calls().len(), count - 1);
+        assert_eq!(life.fini_calls().len(), count - 1);
+        let mut caller = Model::default();
+        life.run_init(&mut caller).unwrap();
+        assert_eq!(life.completed(), expected);
+        assert_eq!(life.state(), State::Initialized);
+        life.run_fini(&mut caller).unwrap();
+        assert_eq!(life.state(), State::Finalized);
+        assert!(caller.calls.iter().all(|c| c.module != 0));
+        assert_eq!(caller.calls.len(), 2 * (count - 1));
+        let default = plan(&specs).unwrap();
+        assert_eq!(default.main_owner(), MainOwner::Loader);
+        assert_eq!(default.init_calls().len(), count);
+    }
+}
+
+#[test]
+fn main_delegation_keeps_record_graph_and_array_guards() {
+    let m = memory();
+    let make = |specs: &[Spec]| {
+        Lifecycle::with_main_owner(
+            &modules(specs),
+            &m,
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+    };
+    for tag in [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY] {
+        let mut specs = graph(&[&[]]);
+        specs[0].records.push(Initialization {
+            tag,
+            address: DATA,
+            values: vec![0],
+        });
+        put(&m, DATA, &[0]);
+        assert_eq!(make(&specs).unwrap_err(), Error::MainOwnership);
+        specs[0].records[0].values.clear();
+        assert!(make(&specs).is_ok());
+    }
+    let mut specs = graph(&[&[]]);
+    specs[0].records.push(rec(0x1234, 0, 0));
+    assert_eq!(make(&specs).unwrap_err(), Error::Record { module: 0 });
+    let specs = graph(&[&[1], &[0]]);
+    assert!(matches!(make(&specs), Err(Error::Cycle(_))));
+    let specs = graph(&[&[], &[]]);
+    assert_eq!(make(&specs).unwrap_err(), Error::Unreachable { module: 1 });
+    let specs = graph(&[&[2], &[]]);
+    assert_eq!(make(&specs).unwrap_err(), Error::Dependency { module: 0 });
+}
+
 /// Independent statement of FreeBSD rtld's startup rule, written from
 /// `initlist_add_objects`/`initlist_add_neededs` rather than from the planner:
 /// mark scanned before descending, process the rest of the needed list before

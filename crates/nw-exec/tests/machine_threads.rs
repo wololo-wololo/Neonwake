@@ -476,3 +476,103 @@ fn external_lifecycle_progress_cannot_skip_calls_on_the_owned_thread() {
     ));
     close(&s);
 }
+
+#[test]
+fn entry_owned_main_initializes_once_after_dependencies() {
+    use nw_exec::init::{InitCaps, InitModule, Lifecycle, MainOwner};
+    use nw_loader::container::{
+        dynamic::Initialization,
+        sparse::{ModulePlacement, Role},
+    };
+    // Authored entry: align stack, call its own initializer, then return TLS.
+    let entry = [
+        0x48, 0x83, 0xec, 8, 0xe8, 55, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0x64, 0x48, 0x8b, 0x04, 0x25,
+        0xf0, 0xff, 0xff, 0xff, 0xc3,
+    ];
+    let increment = |amount| {
+        [
+            0x64, 0x48, 0x83, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, amount, 0xc3,
+        ]
+    };
+    for native in [false, true] {
+        for failure in [false, true] {
+            let mut code = vec![0x90; 112];
+            code[..entry.len()].copy_from_slice(&entry);
+            code[32..43].copy_from_slice(&increment(10));
+            code[64..75].copy_from_slice(&increment(1));
+            code[96..98].copy_from_slice(&[0x0f, 0x0b]); // Never loader-owned fini.
+            if failure {
+                code[32..34].copy_from_slice(&[0x0f, 0x0b]);
+            }
+            let s = setup(&code, native, 1);
+            let main = [
+                Initialization {
+                    tag: 12,
+                    address: 64,
+                    values: vec![],
+                },
+                Initialization {
+                    tag: 13,
+                    address: 96,
+                    values: vec![],
+                },
+            ];
+            let dependency = [Initialization {
+                tag: 12,
+                address: 32,
+                values: vec![],
+            }];
+            let modules = [
+                InitModule {
+                    placement: ModulePlacement {
+                        ordinal: 0,
+                        role: Role::Main,
+                        bias: s.pc.0,
+                    },
+                    needed: &[1],
+                    records: &main,
+                },
+                InitModule {
+                    placement: ModulePlacement {
+                        ordinal: 1,
+                        role: Role::Shared,
+                        bias: s.pc.0,
+                    },
+                    needed: &[],
+                    records: &dependency,
+                },
+            ];
+            let mut life = Lifecycle::with_main_owner(
+                &modules,
+                &s.memory,
+                InitCaps::MAX,
+                MainOwner::EntryOwnsInitFini,
+                |_| true,
+            )
+            .unwrap();
+            assert!(life.fini_calls().is_empty());
+            let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+            let tls = GuestVa(t.entry().tp.0 - 16);
+            let result = t.run_initialized(&s.machine, &mut life, [0; 6], 100);
+            if failure {
+                assert!(matches!(result, Err(nw_exec::init::Error::Failed(_))));
+                assert!(life.completed().is_empty());
+            } else {
+                assert_eq!(result.unwrap().result, Ok(53)); // 42 + dependency 10 + main 1.
+                assert_eq!(life.completed(), [1]);
+            }
+            let mut sealed = s
+                .coordinator
+                .seal(s.coordinator.quiesce(Duration::from_secs(3)).unwrap())
+                .map_err(|e| e.1)
+                .unwrap();
+            let mut bytes = [0; 8];
+            s.coordinator
+                .service(&mut sealed, |access| access.read(tls, &mut bytes))
+                .unwrap();
+            assert_eq!(u64::from_le_bytes(bytes), if failure { 42 } else { 53 });
+            s.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+            s.pool.lock().unwrap().close().unwrap();
+        }
+    }
+}

@@ -59,6 +59,18 @@ pub enum Phase {
     Fini,
 }
 
+/// Explicit ownership selected by a researched entry/CRT profile, never inferred
+/// from the ELF OSABI or from an empty array in unrelocated input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MainOwner {
+    #[default]
+    Loader,
+    /// The entry/CRT calls main DT_INIT and owns DT_FINI. Nonempty standard
+    /// main arrays are unsupported in this bounded policy. Main is excluded
+    /// from this lifecycle's loader-owned completion and finalization lists.
+    EntryOwnsInitFini,
+}
+
 /// One module of the set. Its position in the input slice is its identity, as
 /// in `LinkageReport` module indexes. `placement` supplies role and bias.
 pub struct InitModule<'a> {
@@ -98,6 +110,8 @@ pub enum Error {
     Limit,
     /// The set does not contain exactly one `Role::Main` module.
     MainModule,
+    /// Entry-owned main init/fini combined with nonempty standard main arrays.
+    MainOwnership,
     /// A dependency outside the set.
     Dependency { module: usize },
     /// Dependency cycle, as module positions: each one needs the next, and
@@ -131,6 +145,7 @@ impl Error {
         match self {
             Self::Limit => "init-limit",
             Self::MainModule => "init-main-module",
+            Self::MainOwnership => "init-main-ownership",
             Self::Dependency { .. } => "init-dependency",
             Self::Cycle(_) => "init-dependency-cycle",
             Self::Unreachable { .. } => "init-unreachable-module",
@@ -166,7 +181,8 @@ pub enum State {
 /// The planned calls and their progress for one process.
 #[derive(Debug)]
 pub struct Lifecycle {
-    /// Module positions, dependencies first, main last.
+    main_owner: MainOwner,
+    /// Loader-owned module positions, dependencies first, loader-owned main last.
     order: Box<[usize]>,
     /// Preinit, then each module's DT_INIT and DT_INIT_ARRAY in `order`.
     init: Box<[InitCall]>,
@@ -358,6 +374,24 @@ impl Lifecycle {
         caps: InitCaps,
         admit: impl Fn(GuestVa) -> bool,
     ) -> Result<Self, Error> {
+        Self::with_main_owner(modules, memory, caps, MainOwner::Loader, admit)
+    }
+
+    /// Plans only loader-owned work under an explicit main ownership policy.
+    /// Graph, record and count validation still includes main. Entry-owned main
+    /// is absent from `order`, `completed` and every call list; `Initialized` and
+    /// `Finalized` never claim that delegated CRT work executed.
+    ///
+    /// Nonempty main preinit/init/fini arrays reject even when their raw or
+    /// relocated slots are all zero. Their ownership is not specified here.
+    /// Filtering adds O(M) to `new`'s existing O(M+E+A) time, no new allocation.
+    pub fn with_main_owner(
+        modules: &[InitModule<'_>],
+        memory: &Memory,
+        caps: InitCaps,
+        main_owner: MainOwner,
+        admit: impl Fn(GuestVa) -> bool,
+    ) -> Result<Self, Error> {
         if caps.modules > MAX_INIT_MODULES
             || caps.edges > MAX_INIT_EDGES
             || caps.entries > MAX_INIT_ENTRIES
@@ -396,7 +430,16 @@ impl Lifecycle {
             }
             records.push(Records::new(i, m, i == main)?);
         }
-        let order = post_order(modules, main)?;
+        let mut order = post_order(modules, main)?;
+        if main_owner == MainOwner::EntryOwnsInitFini {
+            if [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY]
+                .iter()
+                .any(|&tag| records[main].get(tag).is_some_and(|r| !r.values.is_empty()))
+            {
+                return Err(Error::MainOwnership);
+            }
+            order.retain(|&i| i != main);
+        }
 
         let b = Builder {
             modules,
@@ -405,8 +448,10 @@ impl Lifecycle {
         };
         let mut init = Vec::with_capacity(entries + 2 * modules.len());
         let mut ends = Vec::with_capacity(modules.len());
-        let preinit = records[main].get(DT_PREINIT_ARRAY);
-        b.array(&mut init, main, preinit, Phase::Preinit, false)?;
+        if main_owner == MainOwner::Loader {
+            let preinit = records[main].get(DT_PREINIT_ARRAY);
+            b.array(&mut init, main, preinit, Phase::Preinit, false)?;
+        }
         for &i in &order {
             let r = &records[i];
             b.function(&mut init, i, r.get(DT_INIT), Phase::Init)?;
@@ -422,6 +467,7 @@ impl Lifecycle {
             b.function(&mut fini, i, r.get(DT_FINI), Phase::Fini)?;
         }
         Ok(Self {
+            main_owner,
             order: order.into_boxed_slice(),
             init: init.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
@@ -433,7 +479,11 @@ impl Lifecycle {
         })
     }
 
-    /// Module positions in initialization order.
+    /// The selected ownership, retained even after all loader-owned work ends.
+    pub fn main_owner(&self) -> MainOwner {
+        self.main_owner
+    }
+    /// Loader-owned module positions in initialization order.
     pub fn order(&self) -> &[usize] {
         &self.order
     }

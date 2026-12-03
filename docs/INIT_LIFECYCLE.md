@@ -36,6 +36,11 @@ after relocation (#65), so the array words in guest memory are final targets.
 
 ## Order
 
+The rules below describe the default loader-owned policy. An explicitly
+entry-owned main can instead use `Lifecycle::with_main_owner`; see
+[main CRT ownership](MAIN_CRT_OWNERSHIP.md). Delegated work is never counted
+as completed by this lifecycle.
+
 The reference is FreeBSD rtld's startup path
 ([`rtld.c`](https://github.com/freebsd/freebsd-src/blob/6d3244ec2b637828c2832a8fd6b810c069ec59c7/libexec/rtld-elf/rtld.c)).
 No code was copied. `_rtld` sets `preload_tail` before `load_needed_objects` and
