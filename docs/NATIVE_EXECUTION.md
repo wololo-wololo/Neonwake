@@ -89,6 +89,72 @@ post-seal service updates, actual Vulkan publication and guest pointer loads for
 scheduler device/publication/retirement fault checks remain separate evidence.
 Final source, totals, stress, mutations and review are recorded on the PR.
 
+### Acceptance evidence (3 December 2026)
+
+Runtime/test source `7cdae035` passed clean Windows formatting, workspace
+check/build/Clippy, replay/status, and debug/release: 914 tests each, zero failed,
+60 SDK/GPU/benchmark tests excluded by default. Separate Vulkan/replay runs passed
+121 each; canonical GPU handoff passed two each and exact-native GPU handoff one
+each. Host/memory fault-enabled runs passed 88 each with one existing timing test
+ignored. Rust remained 1.98.1. GPU: RTX 5090 / driver 617.42, implicit layers
+disabled and Khronos synchronization validation retained.
+
+`cb14af29` changes only the fault test's platform expectation: Linux reserves
+exact page extents and does not perform Windows placeholder splits. The preceding
+Ubuntu CI run failed on that assertion and cancelled Windows; it is retained as
+failed evidence. Native runtime code is identical. The Windows native suite and
+Windows/Linux fault-enabled Clippy pass after the correction. Exact published
+Windows/Ubuntu CI status is recorded on PR #87 rather than inferred from these
+local checks.
+
+A clean `cb14af29` sweep passed 100 repetitions of five test executables: 500 fresh
+processes, 3200 passes, zero failures/ignores, 71.501 seconds. It covers native
+aliases/protection faults, epochs/late writers/shutdown, scalar stack execution,
+atomic contention, provider refreeze and actual GPU handoff. Source and executable
+hashes were unchanged. Nine compiled mutations were caught at `886ff8cd`; a tenth
+import-guard mutation was independently caught at `7cdae035`. Restored tests pass
+and every original archive file matches its source hash.
+
+Independent review approved correctness, unsafe obligations and bounded costs at
+`7cdae035`, then approved the platform-only test correction. Independent checks
+include 1080 host arithmetic/flags cases, nested callback/import continuations on
+both providers, and three additional native failure boundaries. Hardware results
+above are author-run evidence. The initial Windows NOACCESS construction attempt
+failed before the documented RW-then-mask correction; it is not acceptance evidence.
+
+### Measured growth
+
+An isolated release probe of the same runtime measured all nine combinations of
+1/8/64 aliases and 4KiB/64KiB/1MiB canonical backing sizes. For A aliases, each case
+used exactly A reservations, A maps and 3A protections through initial masking,
+activation and revocation. Windows used A additional splits for 4KiB extents and
+zero for the other sizes. Reserved VA was A times 64KiB, 64KiB or 1MiB respectively;
+the canonical backing stayed one allocation of the selected size. Single-sample
+placement times ranged from 10 to 404 microseconds; activation, full write/read
+through opposite aliases and revocation ranged from 10 to 838 microseconds.
+These are diagnostic observations, not a throughput guarantee.
+
+The instrumented actual-GPU oracle measured:
+
+| Guest words | Upload/output bytes | Peak Vulkan allocation bytes | Peak scheduler-accounted bytes | GPU phase microseconds | Pending polls |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 4 | 48 | 20 | 2179 | 1093 |
+| 64 | 256 | 768 | 1280 | 2103 | 916 |
+| 1024 | 4096 | 12288 | 20480 | 2126 | 1014 |
+
+Every case observed one actual completion and one publication, with no live GPU
+batches/bytes after retirement. Four native maps/reservations stayed constant;
+the count reached 16 protections at CPU readmission and reserved VA was 256KiB.
+All three canonical allocations totalled 192KiB. Conservative CPU sealing advanced
+two writable 64KiB backings (128KiB invalidation scope), although these programs
+wrote only the data bytes in the table and did not modify their stack. It does not
+copy 128KiB or claim fine-grained dirty tracking. A finer tracker could reduce that
+invalidation scope but has not been implemented or benchmarked. Output bytes were
+checked exactly; no fault recovery occurred. Child fault diagnostics are separate.
+Pending polls are observations of unfinished work, not a measured stall duration.
+Process peak host memory and title-scale throughput remain unmeasured; the Vulkan
+allocation and scheduler accounting columns do not represent physical residency.
+
 For M<=4096 native runs/B backings, validation/order is O(M log M), placement and
 phase masking O(M) OS calls, gate ordering O(B log B), seal O(B), metadata O(M+B).
 Copies are O(log M + width) plus a short backing lock. The 1/8/64-alias by
