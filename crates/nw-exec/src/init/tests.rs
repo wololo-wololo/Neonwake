@@ -760,3 +760,128 @@ fn caps_hold_at_the_limit_and_reject_one_past_it() {
     assert!(plan_with(&g, &m, caps(2, 1, 16)).is_ok());
     assert_eq!(plan_with(&g, &m, caps(2, 1, 15)).unwrap_err(), Error::Limit);
 }
+#[test]
+fn main_at_each_position_and_failed_prefix_finalization() {
+    for main in 0..4 {
+        let mut specs: Vec<_> = (0..4).map(|i| spec(i == main, &[])).collect();
+        specs[main].needed = (0..4).filter(|i| *i != main).collect();
+        for (i, s) in specs.iter_mut().enumerate() {
+            s.records = vec![
+                rec(DT_INIT, CODE + 16 * i as u64, 0),
+                rec(DT_FINI, CODE + 16 * i as u64 + 8, 0),
+            ];
+        }
+        let mut life = Lifecycle::with_main_owner(
+            &modules(&specs),
+            &memory(),
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+        .unwrap();
+        let expected: Vec<_> = (0..4).rev().filter(|i| *i != main).collect();
+        assert_eq!(life.order(), expected);
+        assert_eq!(life.completed(), []);
+        let mut caller = Model {
+            fail_at: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(life.run_init(&mut caller), Err(Error::Failed(_))));
+        assert_eq!(life.completed(), &expected[..1]);
+        assert_eq!(life.begin_init(), Err(Error::Duplicate));
+        caller.fail_at = None;
+        life.run_fini(&mut caller).unwrap();
+        assert_eq!(caller.calls.len(), 3);
+        assert_eq!(caller.calls[2].module, expected[0]);
+        assert_eq!(caller.calls[2].phase, Phase::Fini);
+        assert!(caller.calls.iter().all(|c| c.module != main));
+        assert_eq!(life.main_owner(), MainOwner::EntryOwnsInitFini);
+        assert_eq!(life.state(), State::Finalized);
+        assert_eq!(life.begin_fini(), Err(Error::Duplicate));
+    }
+}
+
+#[test]
+fn delegation_does_not_skip_nonzero_index_main_validation() {
+    let mut specs = graph_at(&[&[], &[0]], 1);
+    let m = memory();
+    let make = |s: &[Spec], caps| {
+        Lifecycle::with_main_owner(
+            &modules(s),
+            &m,
+            caps,
+            MainOwner::EntryOwnsInitFini,
+            admitted,
+        )
+    };
+    specs[1].records = vec![rec(DT_INIT, CODE, 0), rec(DT_INIT, CODE, 0)];
+    assert_eq!(
+        make(&specs, InitCaps::MAX).unwrap_err(),
+        Error::Record { module: 1 }
+    );
+    for tag in [DT_PREINIT_ARRAY, DT_INIT_ARRAY, DT_FINI_ARRAY] {
+        specs[1].records = vec![rec(tag, DATA, 1)];
+        assert_eq!(
+            make(&specs, InitCaps::MAX).unwrap_err(),
+            Error::MainOwnership
+        );
+        assert_eq!(
+            make(
+                &specs,
+                InitCaps {
+                    entries: 0,
+                    ..InitCaps::MAX
+                }
+            )
+            .unwrap_err(),
+            Error::Limit
+        );
+    }
+    specs[1].records.clear();
+    assert_eq!(
+        make(
+            &specs,
+            InitCaps {
+                modules: 1,
+                ..InitCaps::MAX
+            }
+        )
+        .unwrap_err(),
+        Error::Limit
+    );
+    assert_eq!(
+        make(
+            &specs,
+            InitCaps {
+                edges: 0,
+                ..InitCaps::MAX
+            }
+        )
+        .unwrap_err(),
+        Error::Limit
+    );
+    specs[0].role = Role::Main;
+    assert_eq!(make(&specs, InitCaps::MAX).unwrap_err(), Error::MainModule);
+}
+
+#[test]
+fn main_only_delegation_admits_no_calls_and_claims_no_completion() {
+    let mut specs = graph(&[&[]]);
+    specs[0].records = vec![rec(DT_INIT, u64::MAX, 0), rec(DT_FINI, u64::MAX, 0)];
+    let mut life = Lifecycle::with_main_owner(
+        &modules(&specs),
+        &memory(),
+        InitCaps::MAX,
+        MainOwner::EntryOwnsInitFini,
+        |_| panic!("delegated function was admitted as loader work"),
+    )
+    .unwrap();
+    assert!(life.completed().is_empty());
+    assert_eq!(life.begin_fini(), Err(Error::Order));
+    assert_eq!(life.begin_init(), Ok(None));
+    assert_eq!(life.state(), State::Initialized);
+    assert_eq!(life.begin_init(), Err(Error::Duplicate));
+    assert_eq!(life.begin_fini(), Ok(None));
+    assert_eq!(life.state(), State::Finalized);
+    assert!(life.completed().is_empty());
+}

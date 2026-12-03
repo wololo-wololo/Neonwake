@@ -490,7 +490,7 @@ impl Lifecycle {
     pub fn init_calls(&self) -> &[InitCall] {
         &self.init
     }
-    /// Finalization calls of every module, as if all had completed.
+    /// Finalization calls of every loader-owned module, as if all had completed.
     pub fn fini_calls(&self) -> &[InitCall] {
         &self.fini
     }
