@@ -8,12 +8,16 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nw-host = { path = "../nw-host" }
 nw-gpu = { path = "../nw-gpu" }
 nw-loader = { path = "../nw-loader" }
 nw-memory = { path = "../nw-memory" }
 nw-replay = { path = "../nw-replay" }
 nw-shader = { path = "../nw-shader" }
 nw-vulkan = { path = "../nw-vulkan" }
+
+[dev-dependencies]
+nw-loader = { path = "../nw-loader", features = ["test-fixtures"] }
 
 [lints]
 workspace = true

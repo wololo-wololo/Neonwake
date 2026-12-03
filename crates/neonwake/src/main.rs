@@ -10,6 +10,7 @@ use nw_replay::{
 use nw_vulkan::{Details, Profile};
 
 mod module;
+mod startup;
 
 /// Reads at most one byte over `limit`, so the caller can reject larger input.
 fn read_input(path: &OsStr, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -306,6 +307,7 @@ fn main() -> ExitCode {
              neonwake inspect-shader | inspect-pm4 | compile-shader <file>\n\
              neonwake inspect-module <file> (non-executing container inspection)\n\
              neonwake inspect-dynamic <file> (non-executing checked metadata subset)\n\
+             neonwake startup-check <main> [companions...] (bounded admission; no guest execution)\n\
              Exit codes: 0 pass, 1 fail, 2 usage error, 3 untested"
         ),
         ["--version"] => println!("neonwake {}", env!("CARGO_PKG_VERSION")),
@@ -317,6 +319,9 @@ fn main() -> ExitCode {
         ["compile-shader", _] => return run_tool(compile_file(&args[1])),
         ["inspect-module", _] => return module::inspect(&args[1], false),
         ["inspect-dynamic", _] => return module::inspect(&args[1], true),
+        ["startup-check", ..] => return startup::run(&args[1..]),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        ["__startup-check-worker", ..] => return startup::worker(&args[1..]),
         ["vulkan-info"] => return run_vulkan_info(),
         ["vulkan-check"] => return run_vulkan_check(nw_vulkan::check_devices()),
         #[cfg(windows)]
