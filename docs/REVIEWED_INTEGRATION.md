@@ -7,8 +7,8 @@ The component PRs remain the detailed review records; the umbrella review
 covers combined behavior and resolution of their interactions.
 
 The integration starts at main `80b7bbcf13d5ef127bc5fbb7e5518a806fec7db2`.
-No issue is closed by inclusion. Unsupported execution and device profiles
-remain explicit rejections. Authored subsystem checks do not establish
+Inclusion alone does not establish the wider acceptance gates of an issue.
+Unsupported execution and device profiles remain explicit rejections. Authored subsystem checks do not establish
 target-title startup, gameplay, fidelity or performance.
 
 ## Included revisions
@@ -76,8 +76,17 @@ The merge resolutions preserve the following contracts:
 - Device profiles retain the complete mesh limits and wave/quad feature checks.
   Persistent pipeline caches respect explicit GPU finalization and quarantine;
   cache loading still requires trusted driver-produced bytes.
-- The copy-allocation test measures only the calling thread. This removes a
-  libtest cross-thread race while retaining the original zero/four-allocation
+- Descriptor-ring pipelines use the selected host subgroup, including Paired
+  wave64 on subgroup-32 devices, with full subgroups enabled. Compute entry
+  points reject mesh stages. A host timeline wait returns only its waited
+  prefix, while monotonic observation remains tracked separately. Reusable
+  imported/staging sources remain owned until all dependent samples retire.
+- Register-shadow decoding preserves an unwritten shared-VGPR field as `None`,
+  retains SH state across context clears and resets it between submissions.
+  The legacy 2,000-case decoder digest excludes only the new field; a separate
+  oracle covers that field and reusable/one-shot parity.
+- The copy-allocation test measures only the calling thread. This prevents
+  unrelated thread allocations from affecting the test while retaining the zero/four-allocation
   limits per copy. A second-thread allocation and counter wrapping are covered.
 
 The added admission checks and status-bit assignment have constant cost, except
@@ -89,6 +98,50 @@ The component documents retain their algorithm bounds and measurements.
 
 ## Validation
 
-Validation is in progress. Final results and limits will be recorded here
-before the umbrella is ready for acceptance. Individual PR test results
-are not a substitute for checking the combined revision.
+The combined runtime/test revision is `d2fa53c7ddcdec8cbf27ebe6c4301d831bd6d15a`.
+Independent source, cost and unsafe composition review approved the integrated
+contracts; the final test-only correction gives an authored planning fixture a
+valid nonzero code address. It does not relax the decoder's address-zero refusal.
+
+| Check | Result |
+| --- | --- |
+| Windows workspace, debug and release, executor GPU feature | 1,285 passed per profile; 94 opt-in hardware/SDK/diagnostic tests excluded by default |
+| Formatting, workspace/all-target checks, Clippy, build, authored replay and status | Passed |
+| Native host/memory fault boundaries, debug | 102 passed; two diagnostics excluded |
+| SDK SPIR-V/mesh suites, debug and release | 38 passed per profile, zero ignored |
+| Vulkan/replay suites with opt-in tests, debug and release | 190 passed per profile, zero ignored |
+| Canonical/native executor GPU suites, debug and release | Three passed per profile, zero ignored |
+| Committed SPIR-V binaries | All 12 validate for Vulkan 1.3 |
+| Pending compiler jobs and queue repetitions | 200 fresh release processes, 1,800 passed; unchanged executable hashes |
+| Descriptor-ring repetitions | 100 fresh release processes; 51,200 Native32/Paired64 dispatch results checked; 48,000 record reuses; no validation messages |
+| Copy allocation repetitions | 200 fresh debug/release processes, 600 passed; unchanged executable hashes |
+
+Thirteen distinct compiled defects were caught in 16 profile/case executions.
+They cover allocation-counter isolation, compiler version/queue/capacity/wave
+identity, shared-VGPR capture, shader diagnostic bits and geometry bounds, mesh
+allocation dispatch, compute stage/subgroup admission, timeline wait prefixes
+and finalized cache access. Restored baseline tests pass. The first six defects
+and allocation repetitions were checked at `1b7dc0f5`; the only subsequent source
+delta is the corrected authored test address. That initial setup failure is
+retained and is not counted as a pass. One mesh mutation's custom semantic
+failure needed manual adjudication because the runner initially recognized only
+standard assertion text; the compiled failure and restored passing baseline are
+both retained.
+
+Read-only admission completed with an explicit untested result, zero guest
+instructions and unchanged input fingerprints. Private paths and per-module
+findings remain local. No game was launched.
+
+Hardware evidence is from RTX 5090 / driver 617.42, with implicit overlay layers
+disabled. Correctness gates retain Khronos synchronization validation; the
+separate host-import timing measurement also runs without validation. Native wave64 mesh on
+subgroup-32 hardware is unsupported; guest Native wave64 mesh execution on a suitable device and a second-vendor
+rerun remain unverified. No noncoherent host-visible memory type is available
+on this device. These results establish authored subsystem behavior, not
+integrated title startup or performance.
+
+Windows and Ubuntu source CI both pass for the exact revision:
+[PR run](https://github.com/wololo-wololo/Neonwake/actions/runs/47214613119) and
+[branch run](https://github.com/wololo-wololo/Neonwake/actions/runs/47214600405).
+The final publication checks and merge status are recorded in
+[umbrella PR #148](https://github.com/wololo-wololo/Neonwake/pull/148).
