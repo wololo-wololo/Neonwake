@@ -149,3 +149,57 @@ fn failure_report_records_import_reply_transition_without_inventing_an_instructi
         }
     }
 }
+
+#[test]
+fn failure_report_attributes_import_call_and_callback_return_transitions() {
+    let token = GuestVa(0x70000000);
+    // Load logical import token; tail transfer. Offset 7 is a callback that
+    // pops one extra slot, so its return to the sentinel is unbalanced.
+    let code = [0xb8, 0, 0, 0, 0x70, 0xff, 0xe0, 0xc2, 8, 0];
+    for native in [false, true] {
+        for close_session in [false, true] {
+            let s = setup(&code, native, &[(token, ImportId(1))]);
+            let failure = std::thread::scope(|scope| {
+                let p = s.c.enter().unwrap();
+                let worker = scope.spawn(|| s.machine.run_reported(p, s.entry, 32));
+                loop {
+                    let mut sealed =
+                        s.c.seal(s.c.quiesce(Duration::from_secs(3)).unwrap())
+                            .map_err(|e| e.1)
+                            .unwrap();
+                    let request = sealed.requests().next().map(|(id, _)| id);
+                    if let Some(id) = request {
+                        if close_session {
+                            s.c.close(sealed).map_err(|e| e.1).unwrap();
+                        } else {
+                            let entry = GuestVa(s.base + 7);
+                            let reply = Reply::Callback {
+                                entry,
+                                args: [0; 6],
+                            };
+                            s.c.respond(&mut sealed, id, reply).unwrap();
+                            s.c.resume(sealed).map_err(|e| e.1).unwrap();
+                        }
+                        break;
+                    }
+                    s.c.resume(sealed).map_err(|e| e.1).unwrap();
+                    std::thread::yield_now();
+                }
+                worker.join().unwrap().unwrap_err()
+            });
+            if close_session {
+                // The import call itself failed: no instruction ran at the token.
+                assert_eq!(failure.error, Error::Closed);
+                assert_eq!(failure.phase, Phase::Import);
+                assert_eq!(failure.pc, token);
+                assert_eq!((failure.steps, failure.budget_used), (2, 3));
+            } else {
+                assert_eq!(failure.error, Error::Stack);
+                assert_eq!(failure.phase, Phase::CallbackReturn);
+                assert_eq!(failure.pc, RETURN_SENTINEL);
+                assert_eq!((failure.steps, failure.budget_used), (3, 5));
+                close(&s);
+            }
+        }
+    }
+}
