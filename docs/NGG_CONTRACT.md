@@ -8,9 +8,9 @@ vertex shader stays in [#8](https://github.com/wololo-wololo/Neonwake/issues/8).
 ## Scope and sources
 
 The target is GFX10.3 (RDNA2) NGG. That the guest GPU follows the GFX10.3 layout is an
-**inference**: the prologue fields observed in #8 part 4, §18.5 (merged_wave_info bits
-7:0, 15:8 and 27:24, and M0 = vertices | primitives << 12) match the Mesa layout below
-exactly. Each item is checked against authored fixtures before it is relied on.
+**inference**. The public Mesa layout below is the implementation profile; authored
+fixtures check that profile, not console equivalence. Guest-specific observations
+and inventories remain in ignored local research.
 
 Only public sources are used. All line numbers refer to these pinned versions:
 
@@ -69,8 +69,9 @@ A merged ES/GS (NGG) program starts with 8 system SGPRs. User SGPRs start at s8
 | 20:12 | input vertices in the subgroup (9 bits, ≤ 256) | `args:217-218` |
 | 30:22 | input primitives in the subgroup (9 bits) | `args:220-221` |
 
-Mesa takes the GS_ALLOC_REQ counts from `gs_tg_info` (`ngg:1581-1590`). The 69 mesh-path
-programs of #88 broadcast their counts through LDS instead (#8 §18.5).
+Mesa takes the GS_ALLOC_REQ counts from `gs_tg_info` (`ngg:1581-1590`). A lowering
+must also preserve counts that a program computes or broadcasts through LDS; it
+cannot identify the counts only by the register carrying them.
 
 - **Decision:** the former always fills s2 and s3 consistently for every wave, as the
   hardware would. Subgroup shapes follow the guest's own decoded `GE_CNTL` /
@@ -164,7 +165,7 @@ Some workarounds and features do not apply to GFX10.3:
 - **GFX10:** a subgroup with no output must still export one degenerate primitive
   (`prerast:806-845`; `ac_gpu_info.c:1274`).
 - **Navi23+:** passthrough may omit the message (`PRIMGEN_PASSTHRU_NO_MSG`, bit 26;
-  `ac_gpu_info.c:1280`). The title's passthrough programs do send it (#8 §18.5).
+  `ac_gpu_info.c:1280`). The mode is selected from the decoded guest register.
 
 **EXEC idiom pitfall.** `s_lshr_b64 exec, -1, 64 − n` uses only shift bits [5:0].
 LLVM selects `srl x, (and y, 63)` to `S_LSHR_B64` without the mask
@@ -377,8 +378,8 @@ flow; its arguments are taken from the workgroup's first invocation.
 
    Uninitialised VGPRs (above `*_VGPR_COMP_CNT`) are given defined zeros.
    - **Decision:** the formula is for wave64 and is keyed on `GS_W32_EN`; programs with
-     `GS_W32_EN = 1` are rejected by name for now. Because: all 160 vertex-side programs
-     in the census are wave64 (#88), and wave32 needs its own fixture.
+     `GS_W32_EN = 1` are rejected by name for now. Wave32 requires its own launch
+     and lowering fixtures before this profile can support it.
 3. **Workgroup memory.** Host workgroup memory = `LDS_SIZE` × 512 B (§2.2) plus four
    allocation words:
 
@@ -406,7 +407,7 @@ flow; its arguments are taken from the workgroup's first invocation.
      (diagnostic `MESH_ALLOCATION`) and culls the whole subgroup:
      - more than one request;
      - counts above T;
-     - vertices = 0 with primitives > 0;
+     - exactly one of the vertex and primitive counts is zero;
      - `ORDER` set.
 
      Because: the guest hardware hangs or misbehaves there (§3), and culling the
