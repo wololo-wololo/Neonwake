@@ -439,12 +439,16 @@ change only sealed-epoch bookkeeping and wake nobody.
 
 Decision: threads sleep with `std::thread::park`/`unpark`, not on a
 condition variable per slot, because on this host (Rust 1.98.1, Windows) a
-condition-variable waiter returns spuriously whenever the mutex it waits
-with is contended by other threads: a standalone probe counted 100,000 to
-150,000 wait returns in 300 ms with four threads locking that mutex, and 0
-for a parked thread. Every waiter shares the session mutex, so idle blocked
-participants kept waking anyway, and the wake-count test below failed 57 of
-100 runs with per-slot condition variables. With park it passes 100 of 100.
+condition-variable waiter returns spuriously while the mutex it waits with
+is busy, even when nobody notifies its own condition variable. Two
+standalone probes: four threads locking and unlocking that mutex in a
+tight loop gave 100,000 to 150,000 wait returns in 300 ms (0 without
+them); the independent review measured 0 under lighter contention alone,
+and 10,000 to 35,000 with eight per-slot condition variables sharing one
+mutex and being notified. A parked thread counted 0 in both setups. Every
+coordinator waiter shares the session mutex, so idle blocked participants
+kept waking anyway, and the wake-count test below failed 57 of 100 runs
+with per-slot condition variables. With park it passes 100 of 100.
 
 Decision: the spin bound stays 256 polls per wait, now on the waiter's own
 queue. Paired runs of the participant import round trip (`nw-exec-probe
@@ -455,8 +459,9 @@ contenders against 15 to 20 us.
 
 Decision: the driver queue keeps a list of sleepers, not one slot, because
 `Coordinator` is `Sync`: nothing stops two host threads from calling
-`wait_for_request` at once, and both must wake. The list keeps its
-capacity, so a wait allocates only the first time.
+`wait_for_request` at once, and both must wake (enforced by
+`every_sleeping_driver_thread_wakes`). The list starts with room for one,
+so a single driver thread never allocates.
 
 Costs: a wake of one queue is O(1) plus one unpark; `resume` is O(P) as
 before, plus one unpark per readmitted participant; a terminal wake is
@@ -480,7 +485,9 @@ port):
 The 64-contender mutex pair now costs about what the 8-contender one does:
 each pair is one epoch whose work (one grant) no longer pays for 64 thread
 wakeups. The upper ends of the "after" ranges come from one run disturbed
-by other load. The 64-waiter event wake still serializes 64 readmissions
+by other load. The independent review reproduced the shape on its own
+runs: the 64-contender mutex pair went from 160 to 5.6 us, and the import
+round trip from 1,206 to 851 ns. The 64-waiter event wake still serializes 64 readmissions
 behind one session lock and one resume, which is the work itself.
 
 Evidence:
@@ -488,27 +495,30 @@ Evidence:
 | Proof | Test |
 | --- | --- |
 | Over 51 epochs a resume wakes only slot 0 (one wake per resume), never 63 blocked waiters (wake count and wait returns both 0); the driver gets exactly two wakes per epoch (slot 0's park and the quiesce); a notification wakes only the driver; a completion's resume wakes only its participant; cancellation wakes all 64 slots and the driver | `a_resume_wakes_only_the_participants_it_readmits` (unit, `cfg(test)` counters) |
-| 2,000 notifications timed to land before, during the spin of, or during the park of a waiting driver: each returns `Notified` | `notifications_racing_a_waiting_driver_are_never_lost` (unit) |
-| 64 participants, 16 seeded rounds of up to 200 epochs: random import calls, safepoint polls and early exits; random reply or block per call, random completion of earlier blocks, random notifications and short `wait_for_request`s; each round ends in cancellation (CPU or sealed phase), close or abort. Every reply reaches its own caller, every quiesce completes within 10 s, every participant ends within 10 s | `sixty_four_participants_under_random_traffic_lose_no_wakeup` |
+| 2,000 notifications timed to land before, during the spin of, or during the park of a waiting driver: each returns `Notified` in under 1 s (a lost wake would also return `Notified`, but only at the 5 s deadline, so each round is timed) | `notifications_racing_a_waiting_driver_are_never_lost` (unit) |
+| Two threads asleep in `wait_for_request`: one participant's park wakes both in under 1 s | `every_sleeping_driver_thread_wakes` (unit) |
+| 64 participants, 16 seeded rounds of up to 200 epochs: random import calls, safepoint polls and early exits; random reply or block per call, random completion of earlier blocks, driver waits of up to 10 s that must end within 1 s while another thread notifies every few microseconds; each round ends in cancellation (CPU or sealed phase), close or abort. Every reply reaches its own caller, every quiesce completes within 10 s, every participant ends within 10 s | `sixty_four_participants_under_random_traffic_lose_no_wakeup` |
 
 The coordinator unit tests and the `coordinator` and `waits` integration
 binaries were each run 100 times in debug and in release under a 120 s
 timeout per run: 100/100 passed in all six, no timeouts.
 
-Sixteen targeted mutations of the wait and wake paths, each built in a
-separate target directory and restored with `git checkout`; 14 caught: a
-park, an exit or a `quiesce` that does not wake the driver; a resume that
+Seventeen targeted mutations of the wait and wake paths, each built in a
+separate target directory and restored with `git checkout`; 16 caught: a
+park, an exit or a `quiesce` that does not wake the driver; a driver wake
+that unparks one sleeper instead of all (`pop` for `drain`); a resume that
 does not bump a readmitted slot's generation, does not unpark it, wakes the
 wrong slot (slot + 1), or does not wake a completed blocked wait; a
-notification that does not wake the driver; cancellation, close or failure
-that wakes only the driver; a participant or the driver that parks without
-registering; and a resume that bumps generations after unlocking (publish
-after wake: caught by the stress test). Two survivors are narrow races, not
-equivalents: a notification published in a second critical section after
-its wake, and a wait that reads its generation just after unlocking. Each
-loses a wakeup only if the other thread's whole critical section fits in a
-window of a few instructions, while the woken thread takes microseconds to
-run; no test here widens that window.
+notification that does not wake the driver; a notification published in a
+second critical section after its wake (caught by the timed rounds of the
+race test; before they were timed it lost 2 to 7 wakeups a run and still
+passed); cancellation, close or failure that wakes only the driver; a
+participant or the driver that parks without registering; and a resume that
+bumps generations after unlocking (publish after wake: caught by the stress
+test). One survivor is a narrow race, not an equivalent: a wait that reads
+its generation just after unlocking instead of just before. It loses a
+wakeup only if a waker's whole critical section fits between that unlock
+and the load, a window of a few instructions; no test here widens it.
 
 ## Native safepoint polls
 
