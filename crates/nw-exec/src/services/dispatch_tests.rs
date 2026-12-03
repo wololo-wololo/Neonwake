@@ -349,11 +349,18 @@ impl Driver {
     /// Ends the session (no guest code runs again) so the test can read
     /// guest memory directly; returns the tokens still held.
     fn end(&mut self) -> usize {
+        let tokens = self.cancel();
+        self.close();
+        tokens
+    }
+    /// Cancels the session and drains the dispatcher; returns the tokens.
+    fn cancel(&mut self) -> usize {
         self.coordinator.cancel();
-        let tokens = self.dispatcher.drain().unwrap().len();
+        self.dispatcher.drain().unwrap().len()
+    }
+    fn close(&mut self) {
         let sealed = self.seal_idle();
         self.coordinator.close(sealed).map_err(|e| e.1).unwrap();
-        tokens
     }
     fn seal_idle(&self) -> Sealed {
         let quiesced = self.coordinator.quiesce(LONG).unwrap();
@@ -1205,9 +1212,11 @@ fn cancelling_mid_read_returns_the_buffer_and_writes_nothing_after() {
         g.call(Service::FileRead, &[fd, BUF, BUF_LEN as u64])
     });
     d.run_while(|d| d.dispatcher.read_slices() < 3).unwrap();
-    // One read token is drained; the reader wakes cancelled.
-    assert_eq!(d.end(), 1);
+    // One read token is drained; the reader wakes cancelled before the
+    // session closes.
+    assert_eq!(d.cancel(), 1);
     assert_eq!(read.join().unwrap(), Err(Error::Cancelled));
+    d.close();
     let copied = d.dispatcher.read_slices() as usize * limits.slice;
     assert!(copied < BIG_LEN);
     // Let the host reader finish its slice; it is dropped, never copied.
@@ -1289,6 +1298,104 @@ fn reads_at_one_descriptor_offset_are_serialized() {
     let half = |start: usize| (start..start + HALF as usize).map(big).collect::<Vec<_>>();
     let (low, high) = (half(0), half(HALF as usize));
     assert!((a == low && b == high) || (a == high && b == low));
+}
+
+#[test]
+fn an_async_read_that_copies_nothing_faults_and_pread_keeps_the_offset() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let results = d.solo(|g| {
+        let fd = g.open(b"/app/sub/big.bin", 0) as u64;
+        let pread_len = 128 << 10;
+        [
+            // Through the pool (sync_max 0): the first slice copies nothing.
+            g.call(Service::FileRead, &[fd, ROM, 4096]).unwrap(),
+            g.call(Service::FilePread, &[fd, BUF, pread_len, 4096])
+                .unwrap(),
+            g.call(Service::FileSeek, &[fd, 0, SEEK_CUR as u64])
+                .unwrap(),
+        ]
+    });
+    assert_eq!(results, [err(Errno::EFAULT), 128 << 10, 0]);
+    d.end();
+    let mut bytes = vec![0; 128 << 10];
+    d.memory.read_exact(GuestVa(BUF), &mut bytes).unwrap();
+    assert!(bytes.iter().enumerate().all(|(i, &b)| b == big(4096 + i)));
+}
+
+#[test]
+fn a_small_read_waits_behind_a_read_at_the_same_offset() {
+    const HALF: u64 = 512 << 10;
+    // 4 KiB reads are synchronous; the first read is not.
+    let limits = ReadLimits {
+        sync_max: 4096,
+        ..SLICED
+    };
+    let mut d = Driver::with(false, limits, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut d, b"/app/sub/big.bin");
+    let [first, second]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
+    let ids = [first.participant.id(), second.participant.id()];
+    let step = Arc::new(AtomicUsize::new(0));
+    let b_step = step.clone();
+    let done = d.finished.load(Ordering::SeqCst);
+    let a = d.spawn(first, move |g| g.call(Service::FileRead, &[fd, BUF, HALF]));
+    // A synchronous-size read arrives while the offset is held: it queues
+    // behind the first read and starts where that one ends.
+    let b = d.spawn(second, move |g| {
+        await_step(g, &b_step, 1)?;
+        let n = g.call(Service::FileRead, &[fd, DATA, 4096])?;
+        Ok::<_, Error>((n, g.call(Service::FileSeek, &[fd, 0, SEEK_CUR as u64])?))
+    });
+    d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
+        .unwrap();
+    step.store(1, Ordering::SeqCst);
+    d.run(done + 2).unwrap();
+    assert_eq!(a.join().unwrap(), Ok(HALF as i64));
+    assert_eq!(b.join().unwrap(), Ok((4096, (HALF + 4096) as i64)));
+    for id in ids {
+        d.dispatcher.detach(id, 0).unwrap();
+    }
+    d.end();
+    let mut bytes = vec![0; 4096];
+    d.memory.read_exact(GuestVa(DATA), &mut bytes).unwrap();
+    assert!(
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == big(HALF as usize + i))
+    );
+}
+
+#[test]
+fn concurrent_reads_share_one_slice_budget_per_epoch() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut d, b"/app/sub/big.bin");
+    let guests = d.guests(2);
+    let ids: Vec<_> = guests.iter().map(|g| g.participant.id()).collect();
+    let len = 256 << 10;
+    let readers: Vec<_> = guests
+        .into_iter()
+        .zip([0u64, len])
+        .map(|(guest, at)| {
+            d.spawn(guest, move |g| {
+                g.call(Service::FilePread, &[fd, BUF + at, len, at])
+            })
+        })
+        .collect();
+    d.run_while(|d| d.dispatcher.reads_in_flight() < 2).unwrap();
+    // Both host readers finish their slices before the next epoch: the
+    // epoch still copies only one.
+    thread::sleep(Duration::from_millis(100));
+    let done = d.finished.load(Ordering::SeqCst);
+    d.run(done + 2).unwrap();
+    for reader in readers {
+        assert_eq!(reader.join().unwrap(), Ok(len as i64));
+    }
+    for id in ids {
+        d.dispatcher.detach(id, 0).unwrap();
+    }
+    assert_eq!(d.dispatcher.max_epoch_copy(), SLICED.slice);
+    d.end();
+    assert_big(&d.memory, BUF, 2 * len as usize);
 }
 
 /// A sparse file above 64 MiB with an 8-byte marker every MiB, mounted as
