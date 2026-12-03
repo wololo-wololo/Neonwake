@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod compile_jobs;
 mod decode;
 pub mod disasm;
 pub mod hash;

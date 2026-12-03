@@ -60,13 +60,28 @@ impl Snapshot {
     /// combining bytes from different points in time or acquiring leases in a cycle.
     /// Multiple descriptor snapshots are not implicitly claimed to be simultaneous.
     pub fn capture(memory: &Memory, mapping: Mapping, range: ByteRange) -> Result<Self, Error> {
+        Self::capture_with(memory, mapping, range, Memory::lease_read)
+    }
+
+    /// [`Self::capture`] without waiting: fails with `Busy` while a writer
+    /// holds the backing, so it is safe on any thread.
+    pub fn try_capture(memory: &Memory, mapping: Mapping, range: ByteRange) -> Result<Self, Error> {
+        Self::capture_with(memory, mapping, range, Memory::try_lease_read)
+    }
+
+    fn capture_with(
+        memory: &Memory,
+        mapping: Mapping,
+        range: ByteRange,
+        lease: fn(&Memory, Mapping) -> Result<nw_memory::CpuLease, nw_memory::Error>,
+    ) -> Result<Self, Error> {
         if range.len() > crate::MAX_CODE_BYTES as u64
             || !range.len().is_multiple_of(4)
             || !range.start().0.is_multiple_of(4)
         {
             return Err(Error::InvalidRange);
         }
-        let lease = memory.lease_read(mapping)?;
+        let lease = lease(memory, mapping)?;
         let mut bytes = vec![0; range.len() as usize];
         lease.read(range.start(), &mut bytes)?;
         let (backing, version) = lease.backing_version()?;
@@ -91,10 +106,18 @@ impl Snapshot {
     /// Revalidate the original mapping (including read permission) and backing.
     /// Conservatively invalidates on any write to the same canonical backing.
     pub fn is_current(&self, memory: &Memory) -> Result<bool, Error> {
-        let lease = memory.lease_read(self.identity.mapping)?;
-        lease.read(self.identity.range.start(), &mut [0u8; 1])?;
+        self.identity.is_current(memory)
+    }
+}
+
+impl Identity {
+    /// Whether bytes captured with this identity are still current: see
+    /// [`Snapshot::is_current`]. Takes the same shared read lease.
+    pub fn is_current(&self, memory: &Memory) -> Result<bool, Error> {
+        let lease = memory.lease_read(self.mapping)?;
+        lease.read(self.range.start(), &mut [0u8; 1])?;
         let current = lease.backing_version()?;
-        Ok(current == (self.identity.backing, self.identity.version))
+        Ok(current == (self.backing, self.version))
     }
 }
 
@@ -156,12 +179,17 @@ pub(crate) fn check_options(options: &translate::TranslateOptions) -> Result<(),
     Ok(())
 }
 
-/// Decodes the captured program within the compile budgets.
-pub(crate) fn decode(source: &Snapshot) -> Result<Program, Error> {
+fn check_code_budget(source: &Snapshot) -> Result<(), Error> {
     // A one-dword minimum means this also bounds decoding before any CFG work.
     if source.bytes.len() / 4 > MAX_COMPILE_INSTRUCTIONS {
         return Err(Error::CompileBudget);
     }
+    Ok(())
+}
+
+/// Decodes the captured program within the compile budgets.
+pub(crate) fn decode(source: &Snapshot) -> Result<Program, Error> {
+    check_code_budget(source)?;
     let (program, _) = crate::program::decode_segment(
         source,
         source.identity.range.start().0,
@@ -204,6 +232,15 @@ pub(crate) fn translate_program(
         program,
         compiled,
     })
+}
+
+/// Check the compiler's input before decoding or retaining it in a queued job.
+pub(crate) fn check_compile_input(
+    source: &Snapshot,
+    options: &translate::TranslateOptions,
+) -> Result<(), Error> {
+    check_options(options)?;
+    check_code_budget(source)
 }
 
 /// Resolve descriptors from one explicit memory snapshot. No live reader or
