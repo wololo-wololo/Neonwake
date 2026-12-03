@@ -10,7 +10,7 @@ use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
-use super::modules::{Operation, SystemModules};
+use super::modules::{Image, SystemModules};
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
@@ -435,7 +435,9 @@ impl Dispatcher {
     }
 
     /// Attaches the system-module table, once, after checking that it was
-    /// built against exactly `catalog`. Until then every system-module
+    /// built against exactly the `catalog` passed here. The dispatcher keeps
+    /// no catalog of its own, so the caller must pass the catalog whose
+    /// providers it was built from. Until then every system-module
     /// identifier is unqualified. O(1).
     pub fn attach_system_modules(
         &mut self,
@@ -830,11 +832,11 @@ impl Dispatcher {
         let signature = service.signature();
         let answer = match service {
             Service::ImageLoadStart | Service::ImageStopUnload => {
-                let operation = match service {
-                    Service::ImageLoadStart => Operation::ImageLoadStart,
-                    _ => Operation::ImageStopUnload,
+                let image = match service {
+                    Service::ImageLoadStart => Image::LoadStart,
+                    _ => Image::StopUnload,
                 };
-                return Err(Error::ModuleLifecycle(self.modules.image(operation)));
+                return Err(Error::ModuleLifecycle(self.modules.image(image)));
             }
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock

@@ -23,7 +23,10 @@ and ignored. A refusal ends the run with `Error::ModuleLifecycle(Refusal)`, the
 session's primary cause, and never reaches the guest as a status code. As for
 every host service stop, the session report invents no guest PC.
 `Dispatcher::attach_system_modules(&Catalog, SystemModules)` accepts one table,
-only from the catalog that issued it (`DispatchError::ModuleTable` otherwise).
+only if the catalog passed there issued it (`DispatchError::ModuleTable`
+otherwise). The dispatcher keeps no catalog of its own, so this checks the
+table against the catalog the caller passes; the caller must pass the catalog
+its dispatcher providers came from.
 Until a table is attached, every identifier is unqualified.
 
 ## Two operation classes
@@ -134,7 +137,13 @@ That is authored evidence of bounded behaviour, not a title result.
 ## Limits
 
 - No console binding exists. Each bound import's argument width and status
-  convention still needs private confirmation.
+  convention still needs private confirmation; a registered provider whose
+  signature differs from the service's is rejected when building
+  (`DispatchError::Signature`), never bound with a fallback.
+- The dispatcher does not own its catalog, so tying the attached table to the
+  dispatcher's own providers is the caller's duty (see above).
+- Activation-count overflow (`Limit`) is covered by a unit test only; 2^32
+  guest calls are not practical in a Machine session.
 - Identifiers that map to supplied guest images (rather than catalog
   providers) are not qualified: their initializers already ran through the
   startup lifecycle, but activation of a guest image needs its own evidence.

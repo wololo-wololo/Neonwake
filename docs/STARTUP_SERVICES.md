@@ -587,7 +587,7 @@ The abstract services listed above return the negated guest error number in RAX,
 sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, sleeps, directories and module loading have no service.
+variables, sleeps and directories have no service.
 Their imports stay `Unsupported` until the matrix shows a need for them.
 Module lifecycle requests are classified in [module lifecycle](MODULE_LIFECYCLE.md).
 Directories are typed unsupported: a directory path is ENOENT (no directory
