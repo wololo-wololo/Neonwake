@@ -169,10 +169,10 @@ fn run_session(
         let result = outcome.and_then(|outcome| reaped.map(|()| outcome));
         let reason = result.as_ref().err().map(StartupError::execution_error);
         let stopped = session.stop(reason);
-        let drained = session.dispatcher.drain();
+        let closed = session.dispatcher.shutdown();
         result.and_then(|outcome| {
             stopped?;
-            drained?;
+            closed?;
             outcome.ok_or_else(|| Error::Limit.into())
         })
     })

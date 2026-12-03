@@ -275,8 +275,9 @@ pub struct Dispatcher {
     /// `ImportId` -> service; `None` for a weak import bound to a
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
-    files: Files,
+    // Stop reader threads before dropping the handles their jobs use.
     reads: Reads,
+    files: Files,
     sync: Objects,
 }
 
@@ -584,6 +585,15 @@ impl Dispatcher {
         let mut tokens = self.sync.waits.drain();
         tokens.extend(self.reads.drain(&mut self.files)?);
         Ok(tokens)
+    }
+
+    /// Terminal session cleanup. No host reader can use a descriptor after
+    /// its handle is closed. Each stage runs even when a prior stage failed.
+    pub(super) fn shutdown(mut self) -> Result<(), Error> {
+        let stopped = self.reads.stop();
+        let drained = self.drain().map(drop);
+        let closed = self.files.close_remaining();
+        stopped.and(drained).and(closed)
     }
 
     /// Answers one call of a sealed epoch ([`Sealed::calls`]), the drivers'

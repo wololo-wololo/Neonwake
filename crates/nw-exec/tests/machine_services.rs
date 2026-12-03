@@ -32,6 +32,7 @@ const RUN: RunLimits = RunLimits {
 };
 const IMPORT: u32 = 0x7100_0000;
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0040_0000_0000);
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Code(Vec<u8>);
@@ -284,7 +285,7 @@ impl HostFile {
         let directory = std::env::temp_dir().join(format!(
             "nw-machine-services-{}-{}",
             std::process::id(),
-            NEXT.load(Ordering::Relaxed),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&directory).unwrap();
         let owner = Self(directory);
@@ -675,5 +676,48 @@ fn initialized_session_runs_constructor_services_and_propagates_a_failed_call() 
             }
             s.done(failure);
         }
+    }
+}
+
+#[test]
+fn session_closes_its_open_files_after_return_and_abort() {
+    let services = [Service::FileOpen];
+    for abort in [false, true] {
+        let (_file, mounted) = HostFile::create(b"readable");
+        let s = Setup::new(false, 1, services.len(), b"/app/payload\0", |_, data, _| {
+            let mut asm = Code::default();
+            asm.begin();
+            asm.imm(7, data);
+            asm.imm(6, 0);
+            asm.call(0);
+            asm.save_rax(data + 16);
+            if abort {
+                asm.call(1);
+            }
+            asm.end();
+            asm
+        });
+        let kernel = s.kernel.services();
+        kernel
+            .mount_files("app", vec![("payload".to_owned(), mounted)])
+            .unwrap();
+        let other = kernel.open_file("/app/payload").unwrap();
+        let baseline = kernel.open_files().unwrap();
+        let result = s.run(s.dispatcher(&services, false), RUN);
+        let failure = if abort {
+            assert_eq!(result, Err(Error::MissingImport));
+            Some(Error::MissingImport)
+        } else {
+            assert_eq!(result, Ok(3));
+            None
+        };
+        s.done(failure);
+        assert_eq!(s.word(16), 3);
+        assert_eq!(kernel.open_files().unwrap(), baseline);
+        let mut bytes = [0; 8];
+        assert_eq!(kernel.read_at(other, 0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"readable");
+        kernel.close_file(other).unwrap();
+        assert_eq!(kernel.open_files().unwrap(), 0);
     }
 }

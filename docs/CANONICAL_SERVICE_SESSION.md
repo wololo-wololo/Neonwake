@@ -43,7 +43,7 @@ services and diagnostic traps stop with `MissingImport`. The published
 abstract service ABIs still need verified console adapters.
 
 A root return or wall deadline cancels remaining guest workers, closes the
-canonical port, and drains pending waits and reads. The wall deadline
+canonical port, and drains pending waits and reads. The dispatcher stops\nand joins its host readers before releasing every handle in its descriptor\ntable. Other users' kernel file handles retain their ownership. The wall deadline
 returns `Error::Limit`. Scope-local cancellation also wakes parked workers
 during unwinding. Primary execution or provider errors are preserved.
 `Coordinator::failure` retains terminal port failures. A failed coordinator
@@ -54,9 +54,8 @@ target or its CRT still require verified startup policy.
 
 ## Costs
 
-The runner adds O(P + C + X log P + S log P) work per processed epoch for
-P at most 64 participant slots, C queued calls, X exits and S starts, outside
-the existing provider work and backing acquisition/publication. It retains
+For P at most 64 participant slots, C queued calls, X exits and S starts,
+the runner and its call bookkeeping take O(P + C² + X log P + S log P) work\nper processed epoch. The C² term includes the coordinator's linear scan for\neach call response or block. Provider work and backing acquisition/publication\nhave their existing costs. It retains
 O(P) worker handles, exit records and unlaunched threads, counting unreaped
 host workers toward the cap. A start copies O(T + F) initialization bytes
 for T prepared TLS bytes and F frame bytes. The asynchronous path retains
@@ -70,7 +69,7 @@ checked translated storage and exact native storage. It verifies alias bytes
 and backing version identity, read-only output errors and descriptor cleanup,
 reserved child starts with per-thread errno and TLS, destructor callbacks,
 real join results, rejected imports and bad starts, timeout completion,
-worker failure and typed constructor failures. The tests use generated
+worker failure, typed constructor failures and open file cleanup on return or\nabort. The tests use generated
 instructions, file contents and provider keys. This evidence establishes the
 tested scalar startup service path. Console-specific import resolution,
 title startup, and gameplay acceptance remain separate.

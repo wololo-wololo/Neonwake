@@ -650,9 +650,25 @@ impl Files {
         Ok(Ok(stat_record(size)))
     }
 
+    /// Closes all handles owned by this table after the readers have stopped.
+    pub(super) fn close_remaining(&mut self) -> Result<(), Error> {
+        self.fds.clear();
+        let mut result = Ok(());
+        for open in std::mem::take(&mut self.files).into_values() {
+            result = result.and(self.services.close_file(open.handle).map_err(host));
+        }
+        result
+    }
+
     /// Open descriptors.
     pub(super) fn open_count(&self) -> usize {
         self.fds.len()
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = self.close_remaining();
     }
 }
 
