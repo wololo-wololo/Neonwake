@@ -1880,7 +1880,7 @@ Relative deadlines must fit the guest clock's u64 nanosecond domain.
 host input source (`Host`, XInput on Windows x86-64) and deterministic
 authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
 session; without it there is no user and no input source. Two abstract
-families serve it (catalog families 7 and 8, each admitted only
+families serve it (led by `UserInitialize` and `InputInitialize`, each admitted only
 complete in one scope, over the #132 `u64` family mask):
 
 | Service | Arguments | Result |
