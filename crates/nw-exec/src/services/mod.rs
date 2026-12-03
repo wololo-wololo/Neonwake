@@ -2,6 +2,7 @@
 //! A provider is immutable metadata addressed by `ProviderId`, never a host
 //! pointer. See docs/STARTUP_SERVICES.md for the contract and open decisions.
 #![forbid(unsafe_code)]
+mod marshal;
 mod preflight;
 mod signature;
 #[cfg(test)]
@@ -9,10 +10,14 @@ mod tests;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
+pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
-pub use signature::{Arg, Len, MAX_ARGS, MAX_BUFFER, MAX_STRING, Null, Ret, Signature, Width};
+pub use signature::{
+    Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
+    Signature, Value, Width,
+};
 
 pub const MAX_PROVIDERS: usize = 4096;
 /// Longest module or library name a provider may declare, in bytes.
