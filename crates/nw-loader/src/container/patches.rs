@@ -140,7 +140,8 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                         .ok_or(Error::UnresolvedSymbol)?;
                     if *resolution == Resolution::AbsentWeak {
                         // gABI S = 0 for an absent weak symbol. A nonzero addend
-                        // would fabricate a non-null pointer; other kinds unproven.
+                        // would fabricate a non-null pointer. TLS kinds are refused
+                        // above, so the kind check is defensive for future kinds.
                         if !matches!(record.kind, 1 | 6 | 7) || record.addend != 0 {
                             return Err(Error::AbsentWeakUse);
                         }

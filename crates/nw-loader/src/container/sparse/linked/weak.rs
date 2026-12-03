@@ -109,6 +109,16 @@ fn weak_function_absence_needs_one_exact_supplied_scope() {
     assert_eq!(absence, Some(1));
     assert_eq!(resolution, Resolution::AbsentWeak);
     assert_eq!(summary.absent, 1);
+    // The aggregate summary mirrors it: absent, not unresolved.
+    {
+        let buffers = pair(&a, &scope_only());
+        let plan = checked(&buffers);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        let summary = services::summarize(&report, &services::NoServices, &());
+        assert_eq!(summary.absent_weak_symbols, 1);
+        assert_eq!(summary.unresolved_symbols, 0);
+        assert_eq!(summary.weak_resolver_symbols, 0);
+    }
     // A provider exporting the scope with no symbols at all proves it too.
     let mut empty = scope_only();
     empty.symbols.clear();

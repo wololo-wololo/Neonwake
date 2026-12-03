@@ -655,8 +655,9 @@ mod tests {
             (74, 4),
             // More unresolved weak rows than unresolved, bound and absent rows.
             (48, 10),
-            // More admitted attribute records than raw records.
+            // More, or (while admitted) fewer, admitted records than raw ones.
             (80, 2),
+            (80, 0),
             // Weak counts beyond the symbol limit.
             (90, 4),
             (98, 4),

@@ -359,7 +359,7 @@ fn attribute_and_weak_gates_are_reported_independently_of_dependencies() {
         "{text}"
     );
     assert!(
-        text.contains(r#""attribute_gate":"admitted","admitted_attribute_records":2,"weak_bound_records":0,"weak_absent_records":1,"weak_blocked_records":0,"#),
+        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":0,"attribute_gate":"admitted","admitted_attribute_records":2,"weak_bound_records":0,"weak_absent_records":1,"weak_blocked_records":0,"#),
         "{text}"
     );
     // An unknown flag bit refuses at the attribute gate, reported by code even
