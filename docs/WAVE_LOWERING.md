@@ -689,3 +689,51 @@ operands was emitted for slot 0 only. Its other fixes are included:
 These are authored and structural checks. They are no evidence about the target title.
 Not tested: AMD hardware (`Native { 64 }` and its comparison with `Paired`), other 32-lane
 vendors, Linux hardware runs, nonzero workgroup ids, and register pressure.
+
+## Validation (WP4a)
+
+Windows, pinned toolchain, source `cd7226b9`:
+- **Formatting and lint:** `cargo fmt --check` and Clippy with `-D warnings` are clean.
+- **Workspace tests:** debug and release each pass 636 tests, 0 failures. 54 hardware
+  and SDK tests are ignored by default.
+- **CLI checks:** the replay fixture and `--status` pass. `vulkan-info` reports vertex
+  `LaneWave` as implemented at wave32 and wave64.
+
+Hardware runs used an RTX 5090 with driver 617.42 (Vulkan 1.4.351), implicit layers
+disabled and Khronos validation enabled:
+- **nw-shader with ignored tests included** (SPIR-V validation among them): 306 tests
+  pass in debug and in release.
+- **nw-vulkan and nw-replay with ignored tests included:** 124 tests pass in debug and in
+  release, none ignored, none skipped. `vertex_waves_draw_the_plain_triangle` draws every
+  vertex fixture; `guest_triangles_match_the_interpreter` still passes with the plain
+  vertex module now lowered as `LaneWave`.
+
+Mutations were applied one at a time, each after a baseline run that had to pass, with
+the sources restored from Git afterwards. Of 34, 32 are caught and 2 are equivalent:
+- lane id, ballot word, inverse-ballot word and lane-0 read in `single_lane`, and
+  `single_lane` on every stage;
+- lane id, ballot word, lane read and `ABSENT_LANE` in the emitter;
+- the subgroup prologue or maximal reconvergence emitted for vertex;
+- each passthrough rule (modified, misplaced, conditional, repeated or re-read
+  primitive; export format; `GS_ALLOC_REQ` count, block and M0; a message without the
+  primitive);
+- `merged_wave_info` with no vertex, v8 loaded below count 3, v2 provided;
+- `one_lane` not set, and the interpreter's guard removed;
+- the planner ignoring or refusing the user data base; user data allowed past 63 words;
+- either new fold removed.
+
+Two mutations first survived and gained tests: a primitive export and a `GS_ALLOC_REQ`
+behind a branch. The equivalent ones: the `stage_supports` message guard, which
+the emitter repeats, and the old "export without a launch primitive" arm, which the
+first passthrough rule already covers (it was removed). An earlier mutation run without
+the SDK environment failed its validation tests for every mutation; it is not counted.
+
+An independent review found no blockers. Its fixes are included: the `GS_ALLOC_REQ`
+rule, a passthrough reason for each rule with exact-message tests, the `one_lane`
+marker, chain-free lane-read replacement, the user SGPR bound, the vertex lane-read
+tests and the qualified table row.
+
+These are authored and structural checks. They are no evidence about the target title,
+and no guest draw uses `ngg_passthrough` yet. Not tested: other GPUs and Linux hardware
+runs, indexed draws and vertex reuse, instance counts above 1, and a guest pixel module
+under `QuadWave` (WP4b).
