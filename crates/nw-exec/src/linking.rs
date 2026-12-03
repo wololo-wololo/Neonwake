@@ -71,7 +71,8 @@ impl Resolver for StaticTls {
         descriptors
             .try_reserve_exact(count)
             .map_err(|_| Error::Allocation)?;
-        self.modules
+        let mut modules = Vec::new();
+        modules
             .try_reserve_exact(process.modules().len())
             .map_err(|_| Error::Allocation)?;
         for module in process.modules() {
@@ -87,7 +88,7 @@ impl Resolver for StaticTls {
             })?;
         let mut position = 0;
         for module in process.modules() {
-            self.modules.push(if module.metadata().tls().is_empty() {
+            modules.push(if module.metadata().tls().is_empty() {
                 None
             } else {
                 let id = plan.module_id(position).ok_or(Error::Module)?;
@@ -95,6 +96,7 @@ impl Resolver for StaticTls {
                 Some(id)
             });
         }
+        self.modules = modules;
         self.plan = Some(plan);
         Ok(charge)
     }
@@ -129,6 +131,8 @@ impl Resolver for StaticTls {
     }
 }
 
+#[cfg(test)]
+mod oracle;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +366,35 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn failed_prepare_does_not_retain_uncharged_capacity_on_retry() {
+        let many: Vec<_> = (0..64)
+            .map(|i| {
+                bytes(
+                    &tls_provider(),
+                    if i == 0 { Role::Main } else { Role::Shared },
+                )
+            })
+            .collect();
+        let mut adapter = StaticTls::new(
+            TlsLayout::FREEBSD_AMD64,
+            TlsCaps {
+                modules: 0,
+                ..TlsCaps::MAX
+            },
+            TlsProfile::CommonSubset,
+        );
+        assert_eq!(adapter.prepare(&checked(&many), 1 << 20), Err(Error::Limit));
+        assert_eq!(adapter.modules.capacity(), 0);
+        assert!(adapter.plan.is_none());
+        let input = vec![bytes(&Spec::provider(), Role::Main)];
+        let bound = adapter
+            .prepare(&checked(&input), size_of::<Option<TlsModuleId>>())
+            .unwrap();
+        assert_eq!(
+            bound,
+            adapter.modules.capacity() * size_of::<Option<TlsModuleId>>()
+        );
     }
 }

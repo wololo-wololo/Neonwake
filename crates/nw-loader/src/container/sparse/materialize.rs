@@ -174,7 +174,10 @@ impl<'a> SparseProcessPlan<'a> {
                             _ => Protection::Read,
                         };
                         phase("protect")?;
-                        if protection != Protection::ReadWrite {
+                        // Linked preparation samples TLS before final declared
+                        // permissions, including templates in no-access LOADs.
+                        // Its private finalizer seals every planned view.
+                        if partition.is_none() && protection != Protection::ReadWrite {
                             memory.protect(mapping, protection).map_err(Error::from)?;
                         }
                         segments.push(MaterializedSegment {
