@@ -275,7 +275,7 @@ budget across constructors and entry; each constructor setup consumes another un
 Only the process entry's ordinary completion uses the thread-exit callback protocol.
 The whole owner is consumed on every path, so failed callback depth cannot be reused.
 
-Planning/prechecks are O(C(log R + log I)) for C calls, R retained code ranges
+Runtime prechecks are O(C(log R + log I)) for C calls, R retained code ranges
 and I import entries; execution
 adds O(C) bounded frame writes and the budgeted instruction work. Callback storage
 is bounded at eight frames. The existing Machine loop allocates that bounded
@@ -289,3 +289,27 @@ Finalizers, main CRT policy, relocated TLS readiness, process parameters and bro
 CPU/ABI coverage remain separate. This bridge does not assert target first instruction
 or first screen. Primary semantic references and the pre-implementation decisions
 are in [STARTUP_INTEGRATION_PLAN.md](STARTUP_INTEGRATION_PLAN.md).
+
+## Acceptance for this integration
+
+Source a1292637: Windows workspace debug/release each pass 924 tests, zero
+failures; 57 existing hardware/SDK/benchmark tests are excluded by default.
+Formatting, check/build, Clippy, replay/status pass; Linux-target all-target
+Clippy passed for the runtime integration. Nine canonical thread/initializer tests
+pass 100 fresh release processes (900 passes), with source and executable hashes
+unchanged. Three existing CPU/service/GPU ownership regressions pass in debug and
+release at 9340248e; the later runtime delta is only the fresh-lifecycle guard.
+The GPU uses RTX 5090 / driver 617.42, implicit layers disabled, Khronos validation
+retained. A first hardware attempt lacked the SDK layer search path and failed
+setup; that log is retained and excluded, not counted as a GPU pass.
+
+Separate independent source/cost review approves the runtime. Four thread-owner/
+page-padding mutations and five initializer/exit/budget mutations were caught and
+restored in isolated snapshots. Independent authored probes cover malformed returns,
+unsupported instructions, constructor failures, early explicit exits and cancellation.
+The main-only canonical marker probe is retained in the test suite. Hosted CI must
+be checked at the published head; local checks do not imply hosted success.
+
+No private input was used and no target code was executed. Draft dependency #87,
+#65 linked-image/template readiness, verified startup ABI/CRT policy, console
+provider adapters and general CPU coverage remain outside this acceptance.
