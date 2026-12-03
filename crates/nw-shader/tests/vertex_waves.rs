@@ -365,7 +365,8 @@ fn passthrough_user_data_starts_at_s8() {
     let mut options = TranslateOptions::ngg_passthrough(PassthroughLaunch {
         user_sgprs: 2,
         ..w::LAUNCH
-    });
+    })
+    .unwrap();
     options.strict_mode_writes = true;
     let (f, plan) = compile_planned(&code, CODE_ADDRESS, &options).unwrap();
     assert!(
@@ -411,4 +412,38 @@ fn a_lane_past_the_wave_is_masked_to_lane_zero() {
             assert_eq!(got.0[2..], want.0[2..], "wave{wave} vertex {vertex}");
         }
     }
+}
+
+/// A branch before `GS_ALLOC_REQ` puts it, and the export after it, in a
+/// later block: the message is checked first.
+#[test]
+fn gs_alloc_req_must_be_in_the_entry_block() {
+    let error = passthrough_error(edited(|code| {
+        let at = allocation();
+        let region = [
+            sop1(0x04, 6, EXEC_LO),        // s_mov_b64 s[6:7], exec
+            vopc(0xD2, inline_u32(1), 5),  // v_cmpx_eq_u32 1, v5
+            branch(0x08, 1),               // s_cbranch_execz past the move
+            vop1(0x01, 14, inline_u32(0)), // v_mov_b32 v14, 0
+            sop1(0x04, EXEC_LO, 6),        // s_mov_b64 exec, s[6:7]
+        ];
+        code.splice(at..at, region);
+    }));
+    assert!(error.contains("GS_ALLOC_REQ is not one vertex"), "{error}");
+}
+
+/// The most user data a passthrough launch can have, 63 words, ends at s70,
+/// below VCC (s106); a larger count is refused.
+#[test]
+fn passthrough_user_data_stays_below_vcc() {
+    let options = |user_sgprs| {
+        TranslateOptions::ngg_passthrough(PassthroughLaunch {
+            user_sgprs,
+            ..w::LAUNCH
+        })
+    };
+    let most = options(63).unwrap();
+    let last = most.sgprs.iter().map(|&(register, _)| register).max();
+    assert_eq!(last, Some(70));
+    assert!(options(64).is_none());
 }

@@ -489,8 +489,8 @@ function valid for any packing, as the packed interpreter test does.
 **User data base.** A passthrough launch has user data from s8. `module_cache::plan`
 now accepts user data in consecutive SGPRs from any one base register (s0 for the
 other launches), and passes that base to resource planning. It still refuses gaps,
-duplicates, mixed bases and VCC. A count that would reach VCC gets an out-of-range
-register, which translation refuses.
+duplicates, mixed bases and VCC. `ngg_passthrough` returns `None` for more than 63
+user SGPRs (`USER_SGPR` with its MSB), so user data ends at s70, below VCC.
 
 The caller must draw so that the host vertex index equals the guest's v5, with the
 primitive topology and connectivity the guest gave. The caller also decides from the

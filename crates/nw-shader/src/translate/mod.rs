@@ -408,7 +408,13 @@ impl TranslateOptions {
     /// caller decides that the program is passthrough from the guest's
     /// registers; the emitter then checks that the primitive export is the
     /// unmodified v0 before it drops it.
-    pub fn ngg_passthrough(launch: PassthroughLaunch) -> Self {
+    ///
+    /// `None` when `user_sgprs` is above 63, the most `USER_SGPR` (with
+    /// `USER_SGPR_MSB`) encodes: user data then ends at s70, below VCC.
+    pub fn ngg_passthrough(launch: PassthroughLaunch) -> Option<Self> {
+        if launch.user_sgprs > MAX_USER_SGPRS {
+            return None;
+        }
         let system = |s| InputValue::System(s);
         let unprovided = |reg: u16| InputValue::System(SystemValue::Unprovided(reg));
         let mut options = Self::with_user_data(launch.wave_size, Stage::Vertex, 0);
@@ -422,14 +428,10 @@ impl TranslateOptions {
             (6, unprovided(6)),
             (7, unprovided(7)),
         ];
-        // `USER_SGPR` is at most 63, so user data ends at s70. A larger count
-        // would reach VCC (s106) and beyond: its words get register 255, past
-        // the SGPR file, which `memory::compile` refuses instead of wrapping.
-        options.sgprs.extend((0..launch.user_sgprs).map(|i| {
-            let reg = 8u32.saturating_add(i);
-            let reg = if reg < 106 { reg as u8 } else { u8::MAX };
-            (reg, InputValue::UserData(i))
-        }));
+        // At most 63 words (checked above), so s8 + i fits below VCC.
+        options
+            .sgprs
+            .extend((0..launch.user_sgprs).map(|i| (8 + i as u8, InputValue::UserData(i))));
         let instance = if launch.es_vgpr_comp_cnt >= 3 {
             system(SystemValue::InstanceIndex)
         } else {
@@ -446,7 +448,7 @@ impl TranslateOptions {
             (7, unprovided(256 + 7)),
             (8, instance),
         ];
-        options
+        Some(options)
     }
 }
 
@@ -457,11 +459,15 @@ impl TranslateOptions {
 pub struct PassthroughLaunch {
     /// 32 when `GS_W32_EN` is set, else 64.
     pub wave_size: u32,
-    /// `USER_SGPR`: user data SGPRs, from s8.
+    /// `USER_SGPR`: user data SGPRs, from s8. At most 63.
     pub user_sgprs: u32,
     /// `ES_VGPR_COMP_CNT`: 3 loads the instance index into v8.
     pub es_vgpr_comp_cnt: u8,
 }
+
+/// The most user data SGPRs a passthrough launch has (`USER_SGPR` with
+/// `USER_SGPR_MSB`, 6 bits).
+pub const MAX_USER_SGPRS: u32 = 63;
 
 /// `gs_tg_info` (s2) of a passthrough NGG vertex run as a host vertex: one
 /// vertex (bits 20:12) and one primitive (bits 30:22), ordered wave 0.

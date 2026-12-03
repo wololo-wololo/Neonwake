@@ -3586,7 +3586,7 @@ pub mod vertex_waves {
 
     /// The passthrough program's options ([`TranslateOptions::ngg_passthrough`]).
     pub fn passthrough_options() -> TranslateOptions {
-        let mut options = TranslateOptions::ngg_passthrough(LAUNCH);
+        let mut options = TranslateOptions::ngg_passthrough(LAUNCH).expect("63 user SGPRs at most");
         options.strict_mode_writes = true;
         options
     }
