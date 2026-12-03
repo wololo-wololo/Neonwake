@@ -32,7 +32,7 @@ process-parameter, initialization, provider-closure or CPU compatibility obligat
   precedes program transfer; dependency declarations are not initialization order.
 - [AMD64 relocation table](https://docs.oracle.com/cd/E19120-01/open.solaris/819-0690/chapter6-62988/index.html)
   defines each width/formula. Do not silently narrow overflowing writes.
-- [FreeBSD amd64 rtld](https://github.com/freebsd/freebsd-src/blob/main/libexec/rtld-elf/amd64/reloc.c)
+- [FreeBSD amd64 rtld](https://github.com/freebsd/freebsd-src/blob/860f88a7be61798289bbb62fe80a243186c3c324/libexec/rtld-elf/amd64/reloc.c)
   cross-checks the existing TLS contract: DTPMOD64 adds the defining module ID to
   the old word; DTPOFF64 adds symbol offset and explicit addend to the old word;
   TPOFF64 replaces the word with the signed TP-relative displacement. This is a
@@ -100,3 +100,21 @@ typed APIs without publishing identities. Finalize the supported namespace and
 attribute policy, HLE target/catalog identity, private builder hook, RELRO split
 transaction and TLS adapter with independent review. Implement arithmetic only
 after its own formulas are settled; it cannot represent completion of #65 alone.
+
+## Formula decision for the first implementation slice
+
+The checked metadata reader currently admits NONE, ABS64, GLOB_DAT, JUMP_SLOT,
+RELATIVE and DTPMOD64 only. Keep that admission unchanged. The ordinary arithmetic
+kernel computes ABS64 and eager JUMP_SLOT as S+A, GLOB_DAT as S (ignoring A), and
+RELATIVE as B+A; NONE writes nothing. S is a category-checked resolved value, not
+an unresolved symbol or raw host callback. TLS kinds must never enter this kernel.
+All ordinary results must fit u64 mathematically; signed addends do not wrap.
+This is stricter than unchecked C arithmetic. Narrow relocations remain unsupported
+until the metadata profile and independent oracle are extended together.
+
+FreeBSD source snapshot SHA256:
+`baa1ef40a4a6bb9d4cdb55fa48e046e37872174186deda93295495113788686b`.
+It is a semantic comparison only; no source is copied or translated into runtime
+code. The existing TLS module remains the sole owner of its selected formulas.
+Independent review has confirmed the additional default-symbol preemption and
+registry-local ProviderId hazards; integrated binding must address both.
