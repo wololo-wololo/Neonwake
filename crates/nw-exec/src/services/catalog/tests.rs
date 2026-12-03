@@ -396,12 +396,12 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
 
 #[test]
 fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
-    // The pre-#132 definition, kept as the oracle while ALL still fits u32.
-    let old = |f: u8| -> u32 {
+    // The pre-#132 runtime fold, widened to u64 once ALL outgrew u32 (#134).
+    let old = |f: u8| -> u64 {
         Service::ALL
             .iter()
             .filter(|s| family(**s) == f)
-            .fold(0, |bits, s| bits | (1 << *s as u32))
+            .fold(0, |bits, s| bits | (1u64 << *s as u32))
     };
     let mut union: Mask = 0;
     for f in 0..FAMILIES as u8 {
