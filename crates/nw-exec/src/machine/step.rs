@@ -47,6 +47,14 @@ fn register(operand: Operand) -> Result<Reg, Error> {
     }
 }
 
+fn commit_scalar(r: &mut Registers, next: &Registers) {
+    // Scalar instructions cannot change vectors or segment bases. Committing
+    // only scalar fields also lets the compiler omit unused vector staging.
+    r.gpr = next.gpr;
+    r.flags = next.flags;
+    r.rip = next.rip;
+}
+
 pub(super) fn execute<P: MemoryPort>(
     m: &Machine,
     p: &mut Participant<P>,
@@ -201,7 +209,7 @@ pub(super) fn execute<P: MemoryPort>(
                     )?;
                     let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
                     next.flags = flags;
-                    *r = next;
+                    commit_scalar(r, &next);
                     return Ok(event);
                 }
                 Op::Add | Op::Adc => arithmetic(
@@ -240,7 +248,7 @@ pub(super) fn execute<P: MemoryPort>(
                         // A 32-bit destination still zero-extends; a memory RMW
                         // still requires writable access even with zero count.
                         write(a, p, &mut next, old)?;
-                        *r = next;
+                        commit_scalar(r, &next);
                         return Ok(event);
                     }
                     if count >= width * 8 {
@@ -294,10 +302,6 @@ pub(super) fn execute<P: MemoryPort>(
             next.flags = flags;
         }
     }
-    // Scalar instructions cannot change vectors or segment bases. Committing
-    // only scalar fields also lets the compiler omit unused vector staging.
-    r.gpr = next.gpr;
-    r.flags = next.flags;
-    r.rip = next.rip;
+    commit_scalar(r, &next);
     Ok(event)
 }
