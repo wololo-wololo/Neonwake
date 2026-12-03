@@ -12,9 +12,9 @@ fn read<P: MemoryPort>(
 ) -> Result<u64, Error> {
     match operand {
         Operand::Vector(_) => Err(Error::UnsupportedInstruction),
-        Operand::Reg(reg) => Ok(reg.get(r)),
+        Operand::Reg(reg) => Ok(reg.get(&r.gpr)),
         Operand::Imm(value) => Ok(value),
-        Operand::Memory { width, .. } => load(p, operand.address(r)?, width),
+        Operand::Memory { width, .. } => load(p, operand.address(&r.gpr, r.fs, r.gs)?, width),
     }
 }
 fn load<P: MemoryPort>(p: &mut Participant<P>, address: u64, width: usize) -> Result<u64, Error> {
@@ -25,16 +25,16 @@ fn load<P: MemoryPort>(p: &mut Participant<P>, address: u64, width: usize) -> Re
 fn write<P: MemoryPort>(
     operand: Operand,
     p: &mut Participant<P>,
-    r: &mut Registers,
+    r: &mut ScalarState,
     value: u64,
 ) -> Result<(), Error> {
     match operand {
         Operand::Reg(reg) => {
-            reg.set(r, value);
+            reg.set(&mut r.gpr, value);
             Ok(())
         }
         Operand::Memory { width, .. } => p.write(
-            guest_range(operand.address(r)?, width)?,
+            guest_range(operand.address(&r.gpr, r.fs, r.gs)?, width)?,
             &value.to_le_bytes()[..width],
         ),
         _ => Err(Error::UnsupportedInstruction),
@@ -47,9 +47,18 @@ fn register(operand: Operand) -> Result<Reg, Error> {
     }
 }
 
-fn commit_scalar(r: &mut Registers, next: &Registers) {
-    // Scalar instructions cannot change vectors or segment bases. Committing
-    // only scalar fields also lets the compiler omit unused vector staging.
+// Only integer state is staged for scalar instructions. Vector state remains
+// in the owning Registers and cannot be copied or modified by this temporary.
+struct ScalarState {
+    gpr: [u64; 16],
+    rip: u64,
+    flags: u64,
+    fs: u64,
+    gs: u64,
+}
+
+fn commit_scalar(r: &mut Registers, next: &ScalarState) {
+    // Segment bases are read-only; only these fields may have changed.
     r.gpr = next.gpr;
     r.flags = next.flags;
     r.rip = next.rip;
@@ -66,8 +75,13 @@ pub(super) fn execute<P: MemoryPort>(
         r.rip = i.next;
         return Ok(Event::Continue);
     }
-    let mut next = *r;
-    next.rip = i.next;
+    let mut next = ScalarState {
+        gpr: r.gpr,
+        rip: i.next,
+        flags: r.flags,
+        fs: r.fs,
+        gs: r.gs,
+    };
     let a = i.operands.first().copied().unwrap_or(Operand::Imm(0));
     let b = i.operands.get(1).copied().unwrap_or(Operand::Imm(0));
     let width = a.width();
@@ -87,7 +101,7 @@ pub(super) fn execute<P: MemoryPort>(
             write(a, p, &mut next, value)?;
         }
         Op::Lea => {
-            let value = b.address(r)?;
+            let value = b.address(&r.gpr, r.fs, r.gs)?;
             write(a, p, &mut next, value)?;
         }
         Op::Push => {
@@ -144,12 +158,12 @@ pub(super) fn execute<P: MemoryPort>(
             } else if let Operand::Reg(destination) = a
                 && destination.width == 4
             {
-                destination.set(&mut next, destination.get(r));
+                destination.set(&mut next.gpr, destination.get(&r.gpr));
             }
         }
         Op::Exchange | Op::Xadd | Op::CompareExchange => {
             let source = register(b)?;
-            let value = source.get(r);
+            let value = source.get(&r.gpr);
             let old = if matches!(a, Operand::Memory { .. }) {
                 let op = match i.op {
                     Op::Exchange => AtomicOp::Exchange(value),
@@ -160,7 +174,11 @@ pub(super) fn execute<P: MemoryPort>(
                     },
                 };
                 // Conservative indivisibility also for the unlocked forms.
-                p.atomic(guest_range(a.address(r)?, width)?, width, op)?
+                p.atomic(
+                    guest_range(a.address(&r.gpr, r.fs, r.gs)?, width)?,
+                    width,
+                    op,
+                )?
             } else {
                 let old = read(a, p, r)?;
                 let value = match i.op {
@@ -173,12 +191,12 @@ pub(super) fn execute<P: MemoryPort>(
                 old
             };
             match i.op {
-                Op::Exchange => source.set(&mut next, old),
+                Op::Exchange => source.set(&mut next.gpr, old),
                 Op::Xadd => {
-                    source.set(&mut next, old);
+                    source.set(&mut next.gpr, old);
                     // If both operands name one register, destination wins.
                     if let Operand::Reg(destination) = a {
-                        destination.set(&mut next, old.wrapping_add(value));
+                        destination.set(&mut next.gpr, old.wrapping_add(value));
                     }
                     next.flags = arithmetic(r.flags, old, value, false, width, false).1;
                 }
@@ -191,7 +209,7 @@ pub(super) fn execute<P: MemoryPort>(
                             width,
                             shift: 0,
                         }
-                        .set(&mut next, old);
+                        .set(&mut next.gpr, old);
                     }
                 }
             }
@@ -203,7 +221,7 @@ pub(super) fn execute<P: MemoryPort>(
             let (result, flags) = match i.op {
                 Op::Add if i.locked => {
                     let old = p.atomic(
-                        guest_range(a.address(r)?, width)?,
+                        guest_range(a.address(&r.gpr, r.fs, r.gs)?, width)?,
                         width,
                         AtomicOp::Add(value),
                     )?;

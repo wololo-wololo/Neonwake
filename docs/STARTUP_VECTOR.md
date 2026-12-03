@@ -56,8 +56,9 @@ existing deterministic zero register state, not a claimed retail initial YMM ABI
 Decode and vector computation are O(1), with a fixed 16-byte operand and no new
 per-instruction heap allocation. Memory access retains the canonical mapping
 lookup and lock costs; it does not scan modules or split the operand. The inline
-register record grows from 160 to 672 bytes. Scalar execution commits only
-integer state; vector execution stages its fixed-width sources before committing
+register record grows from 160 to 672 bytes. Scalar execution stages an explicit
+160-byte scalar temporary and commits only integer state; vector execution
+stages its fixed-width sources before committing
 the destination. Both use the same decoded operand storage, avoiding a separate
 vector payload alongside the scalar operands. Bounded callback records grow by
 512 bytes each, with at most eight retained. Independent review measures the

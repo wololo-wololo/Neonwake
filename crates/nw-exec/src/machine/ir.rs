@@ -1,5 +1,5 @@
 //! Validated scalar instruction records. No iced type crosses the public API.
-use super::{Error, Registers};
+use super::Error;
 use iced_x86::{
     Code, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic as M, OpKind, Register,
 };
@@ -41,16 +41,16 @@ impl Reg {
             },
         })
     }
-    pub fn get(self, r: &Registers) -> u64 {
-        (r.gpr[self.index] >> self.shift) & mask(self.width)
+    pub fn get(self, gpr: &[u64; 16]) -> u64 {
+        (gpr[self.index] >> self.shift) & mask(self.width)
     }
-    pub fn set(self, r: &mut Registers, value: u64) {
+    pub fn set(self, gpr: &mut [u64; 16], value: u64) {
         let value = value & mask(self.width);
         if self.width >= 4 {
-            r.gpr[self.index] = value;
+            gpr[self.index] = value;
         } else {
             let m = mask(self.width) << self.shift;
-            r.gpr[self.index] = (r.gpr[self.index] & !m) | (value << self.shift);
+            gpr[self.index] = (gpr[self.index] & !m) | (value << self.shift);
         }
     }
 }
@@ -78,7 +78,7 @@ impl Operand {
             Self::Imm(_) => 8,
         }
     }
-    pub fn address(self, r: &Registers) -> Result<u64, Error> {
+    pub fn address(self, gpr: &[u64; 16], fs: u64, gs: u64) -> Result<u64, Error> {
         let Self::Memory {
             instruction,
             operand,
@@ -89,10 +89,10 @@ impl Operand {
         };
         instruction
             .virtual_address(operand, 0, |register, _, _| match register {
-                Register::FS => Some(r.fs),
-                Register::GS => Some(r.gs),
+                Register::FS => Some(fs),
+                Register::GS => Some(gs),
                 Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
-                _ => Reg::from(register).ok().map(|reg| reg.get(r)),
+                _ => Reg::from(register).ok().map(|reg| reg.get(gpr)),
             })
             .ok_or(Error::Range)
     }

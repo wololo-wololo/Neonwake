@@ -46,7 +46,13 @@ fn read<P: MemoryPort>(
     match operand {
         ir::Operand::Vector(index) => bytes.copy_from_slice(&registers.ymm[index][..16]),
         ir::Operand::Memory { .. } => {
-            p.read(guest_range(operand.address(registers)?, 16)?, &mut bytes)?;
+            p.read(
+                guest_range(
+                    operand.address(&registers.gpr, registers.fs, registers.gs)?,
+                    16,
+                )?,
+                &mut bytes,
+            )?;
         }
         _ => return Err(Error::UnsupportedInstruction),
     }
@@ -73,7 +79,10 @@ pub(super) fn execute<P: MemoryPort>(
             r.ymm[index][16..].fill(0);
         }
         address @ ir::Operand::Memory { .. } => {
-            p.write(guest_range(address.address(r)?, 16)?, &bytes)?;
+            p.write(
+                guest_range(address.address(&r.gpr, r.fs, r.gs)?, 16)?,
+                &bytes,
+            )?;
         }
         _ => return Err(Error::UnsupportedInstruction),
     }
