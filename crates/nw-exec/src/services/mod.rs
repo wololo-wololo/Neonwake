@@ -8,6 +8,7 @@ mod dispatch;
 mod errno;
 pub(crate) mod files;
 mod keys;
+pub mod manifest;
 mod marshal;
 mod preflight;
 mod process_exit;
