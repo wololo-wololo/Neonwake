@@ -3,13 +3,15 @@ use super::{Dispatcher, Service, Started, waits};
 use crate::{
     Error,
     coordinator::{Call, CheckedCanonicalPort, Coordinator, MAX_PARTICIPANTS, Notifier, Sealed},
+    init,
     machine::Machine,
-    thread::{Exit, GuestThread},
+    thread::GuestThread,
     tls::{Arg, EntryKind, EntryRequest, ThreadPool},
 };
 use nw_memory::GuestVa;
 use std::{
     collections::BTreeMap,
+    fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, mpsc},
     thread::{self, Scope, ScopedJoinHandle},
@@ -25,6 +27,48 @@ pub struct RunLimits {
     pub timeout: Duration,
     pub quiescence_timeout: Duration,
 }
+
+/// Initializers and root entry of a prepared process.
+pub struct InitializedEntry<'a> {
+    pub entry: EntryRequest<'a>,
+    pub lifecycle: &'a mut init::Lifecycle,
+    /// Explicit arguments for each constructor's selected ABI.
+    pub constructor_args: [u64; 6],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StartupError {
+    Execution(Error),
+    Initialization(init::Error),
+}
+
+impl StartupError {
+    fn execution_error(&self) -> Error {
+        match self {
+            Self::Execution(error) => *error,
+            Self::Initialization(init::Error::Failed(failure)) => failure.error,
+            Self::Initialization(init::Error::Unadmitted(_)) => Error::MissingFunction,
+            Self::Initialization(_) => Error::Host,
+        }
+    }
+}
+
+impl From<Error> for StartupError {
+    fn from(error: Error) -> Self {
+        Self::Execution(error)
+    }
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Execution(error) => error.code(),
+            Self::Initialization(error) => error.code(),
+        })
+    }
+}
+
+impl std::error::Error for StartupError {}
 
 /// Run a prepared root entry and service its imports over canonical memory.
 ///
@@ -44,17 +88,54 @@ pub fn run_machine_session(
     entry: &EntryRequest<'_>,
     limits: RunLimits,
 ) -> Result<u64, Error> {
+    run_session(machine, coordinator, dispatcher, pool, entry, limits, None)
+        .map_err(|error| error.execution_error())
+}
+
+/// Run the initializers and root entry on one retained canonical thread.
+/// Constructor imports use the same dispatcher and bounds as the root entry.
+/// A failed constructor prevents the root entry from starting.
+pub fn run_initialized_machine_session(
+    machine: &Machine,
+    coordinator: &Coordinator<CheckedCanonicalPort>,
+    dispatcher: Dispatcher,
+    pool: &Arc<Mutex<ThreadPool>>,
+    startup: InitializedEntry<'_>,
+    limits: RunLimits,
+) -> Result<u64, StartupError> {
+    run_session(
+        machine,
+        coordinator,
+        dispatcher,
+        pool,
+        &startup.entry,
+        limits,
+        Some((startup.lifecycle, startup.constructor_args)),
+    )
+}
+
+type Initializers<'a> = (&'a mut init::Lifecycle, [u64; 6]);
+
+fn run_session(
+    machine: &Machine,
+    coordinator: &Coordinator<CheckedCanonicalPort>,
+    dispatcher: Dispatcher,
+    pool: &Arc<Mutex<ThreadPool>>,
+    entry: &EntryRequest<'_>,
+    limits: RunLimits,
+    initializers: Option<Initializers<'_>>,
+) -> Result<u64, StartupError> {
     let now = Instant::now();
     if limits.steps_per_thread == 0
         || limits.timeout.is_zero()
         || limits.quiescence_timeout.is_zero()
         || now.checked_add(limits.quiescence_timeout).is_none()
     {
-        return Err(Error::Limit);
+        return Err(Error::Limit.into());
     }
     let deadline = now.checked_add(limits.timeout).ok_or(Error::Limit)?;
     if entry.kind != EntryKind::Call {
-        return Err(Error::UnsupportedProfile);
+        return Err(Error::UnsupportedProfile.into());
     }
     machine.check_entry(entry.target)?;
     machine.check_session(coordinator)?;
@@ -70,6 +151,7 @@ pub fn run_machine_session(
         deadline,
     };
     thread::scope(|scope| {
+        let cancel = CancelWorkers(coordinator);
         let mut workers = Workers::new(
             coordinator.notifier(),
             scope,
@@ -77,21 +159,31 @@ pub fn run_machine_session(
             limits.steps_per_thread,
         );
         let outcome = session
-            .start(entry, &mut workers)
+            .start(entry, &mut workers, initializers)
+            .map_err(StartupError::from)
             .and_then(|root| session.drive(root, &mut workers));
         // Also wakes threads blocked in a wait, import or callback. Stop before
         // joining, including on an error during worker launch or normal return.
-        coordinator.cancel();
+        drop(cancel);
         let reaped = workers.finish(&mut session.dispatcher);
         let result = outcome.and_then(|outcome| reaped.map(|()| outcome));
-        let stopped = session.stop(&result);
+        let reason = result.as_ref().err().map(StartupError::execution_error);
+        let stopped = session.stop(reason);
         let drained = session.dispatcher.drain();
         result.and_then(|outcome| {
             stopped?;
             drained?;
-            outcome.ok_or(Error::Limit)
+            outcome.ok_or_else(|| Error::Limit.into())
         })
     })
+}
+
+struct CancelWorkers<'a>(&'a Coordinator<CheckedCanonicalPort>);
+
+impl Drop for CancelWorkers<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 struct Session<'a> {
@@ -104,10 +196,11 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    fn start(
+    fn start<'scope>(
         &mut self,
         entry: &EntryRequest<'_>,
-        workers: &mut Workers<'_, '_>,
+        workers: &mut Workers<'scope, '_>,
+        initializers: Option<Initializers<'scope>>,
     ) -> Result<u64, Error> {
         // The root's dispatcher handle is assigned after admission. The worker
         // ledger uses that handle; the pool's caller tag has no role for root.
@@ -120,11 +213,15 @@ impl Session<'_> {
                 _ => Error::Host,
             })?
             .raw();
-        workers.launch(tag, guest)?;
+        workers.launch(tag, guest, initializers)?;
         Ok(tag)
     }
 
-    fn drive(&mut self, root: u64, workers: &mut Workers<'_, '_>) -> Result<Option<u64>, Error> {
+    fn drive(
+        &mut self,
+        root: u64,
+        workers: &mut Workers<'_, '_>,
+    ) -> Result<Option<u64>, StartupError> {
         loop {
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -171,11 +268,13 @@ impl Session<'_> {
             Err(error) => Err((sealed, error)),
         };
         if let Err((sealed, error)) = resumed {
-            self.stop_sealed(sealed, Some(error))?;
+            // Return the serving/resume failure. A close failure is also
+            // retained by the coordinator even when its caller was cancelled.
+            let _ = self.stop_sealed(sealed, Some(error));
             return Err(error);
         }
         for guest in prepared {
-            workers.launch(guest.tag(), guest)?;
+            workers.launch(guest.tag(), guest, None)?;
         }
         Ok(())
     }
@@ -236,15 +335,15 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn stop(&self, result: &Result<Option<u64>, Error>) -> Result<(), Error> {
-        if self.coordinator.failure().is_some() {
-            return Ok(());
+    fn stop(&self, error: Option<Error>) -> Result<(), Error> {
+        if let Some(error) = self.coordinator.failure() {
+            return Err(error);
         }
         let sealed = match self.seal(self.limits.quiescence_timeout) {
-            Err(Error::Closed) if *result == Err(Error::Cancelled) => return Ok(()),
+            Err(Error::Closed) if error == Some(Error::Cancelled) => return Ok(()),
             other => other?,
         };
-        self.stop_sealed(sealed, result.as_ref().err().copied())
+        self.stop_sealed(sealed, error)
     }
 
     fn stop_sealed(&self, sealed: Sealed, error: Option<Error>) -> Result<(), Error> {
@@ -259,13 +358,30 @@ impl Session<'_> {
     }
 }
 
+struct WorkerExit {
+    tag: u64,
+    result: Result<u64, StartupError>,
+}
+
+impl WorkerExit {
+    fn report(&self, dispatcher: &mut Dispatcher) -> Result<usize, Error> {
+        dispatcher.exited(
+            self.tag,
+            self.result
+                .as_ref()
+                .copied()
+                .map_err(StartupError::execution_error),
+        )
+    }
+}
+
 struct Workers<'scope, 'env> {
     notifier: Notifier,
     scope: &'scope Scope<'scope, 'env>,
     machine: &'env Machine,
     budget: u64,
-    publish: mpsc::Sender<Exit>,
-    exits: mpsc::Receiver<Exit>,
+    publish: mpsc::Sender<WorkerExit>,
+    exits: mpsc::Receiver<WorkerExit>,
     live: BTreeMap<u64, ScopedJoinHandle<'scope, ()>>,
 }
 
@@ -288,7 +404,12 @@ impl<'scope, 'env> Workers<'scope, 'env> {
         }
     }
 
-    fn launch(&mut self, tag: u64, guest: Guest) -> Result<(), Error> {
+    fn launch(
+        &mut self,
+        tag: u64,
+        guest: Guest,
+        initializers: Option<Initializers<'scope>>,
+    ) -> Result<(), Error> {
         if self.live.contains_key(&tag) {
             return Err(Error::OutOfOrder);
         }
@@ -299,14 +420,21 @@ impl<'scope, 'env> Workers<'scope, 'env> {
         let join = thread::Builder::new()
             .spawn_scoped(self.scope, move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    guest.run_machine(machine, budget).result
+                    match initializers {
+                        Some((lifecycle, args)) => guest
+                            .run_initialized(machine, lifecycle, args, budget)
+                            .map_err(StartupError::Initialization)?,
+                        None => guest.run_machine(machine, budget),
+                    }
+                    .result
+                    .map_err(StartupError::Execution)
                 }))
                 .unwrap_or_else(|payload| {
                     // A panicking payload destructor must not skip the exit report.
                     std::mem::forget(payload);
-                    Err(Error::Thread)
+                    Err(Error::Thread.into())
                 });
-                let _ = publish.send(Exit { tag, result });
+                let _ = publish.send(WorkerExit { tag, result });
                 notifier.notify();
             })
             .map_err(|_| Error::Thread)?;
@@ -314,7 +442,11 @@ impl<'scope, 'env> Workers<'scope, 'env> {
         Ok(())
     }
 
-    fn reap(&mut self, dispatcher: &mut Dispatcher, root: u64) -> Result<Option<u64>, Error> {
+    fn reap(
+        &mut self,
+        dispatcher: &mut Dispatcher,
+        root: u64,
+    ) -> Result<Option<u64>, StartupError> {
         let mut root_value = None;
         while let Ok(exit) = self.exits.try_recv() {
             self.live
@@ -322,26 +454,76 @@ impl<'scope, 'env> Workers<'scope, 'env> {
                 .ok_or(Error::Host)?
                 .join()
                 .map_err(|_| Error::Thread)?;
-            dispatcher.exited(exit.tag, exit.result)?;
+            let reported = exit.report(dispatcher);
             if exit.tag == root {
                 root_value = Some(exit.result?);
             }
+            reported?;
         }
         Ok(root_value)
     }
 
-    fn finish(&mut self, dispatcher: &mut Dispatcher) -> Result<(), Error> {
+    fn finish(&mut self, dispatcher: &mut Dispatcher) -> Result<(), StartupError> {
         let mut failure = None;
         for (_, join) in std::mem::take(&mut self.live) {
             if join.join().is_err() {
-                failure.get_or_insert(Error::Thread);
+                failure.get_or_insert(Error::Thread.into());
             }
         }
         while let Ok(exit) = self.exits.try_recv() {
-            if let Err(error) = dispatcher.exited(exit.tag, exit.result) {
-                failure.get_or_insert(error);
+            if let Err(error) = exit.report(dispatcher) {
+                failure.get_or_insert(exit.result.err().unwrap_or_else(|| error.into()));
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::{AddressMode, ImportId, Request};
+    use nw_memory::{Backend, Memory};
+
+    #[test]
+    fn driver_unwind_cancels_a_worker_waiting_for_a_reply_before_scope_join() {
+        let memory = Memory::with_backend(1 << 20, Backend::Model);
+        let coordinator = Coordinator::start(
+            CheckedCanonicalPort::new(memory),
+            AddressMode::CheckedTranslated,
+        )
+        .unwrap();
+        let bound = Duration::from_secs(3);
+        thread::scope(|outer| {
+            let (done, finished) = mpsc::channel();
+            let stop = &coordinator;
+            let watchdog = outer.spawn(move || match finished.recv_timeout(bound) {
+                Ok(()) => false,
+                Err(_) => {
+                    stop.cancel();
+                    true
+                }
+            });
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                thread::scope(|inner| {
+                    let _cancel = CancelWorkers(&coordinator);
+                    let mut worker = coordinator.enter().unwrap();
+                    inner.spawn(move || {
+                        let outcome = worker.call(Request {
+                            import: ImportId(0),
+                            args: [0; 6],
+                            rsp: GuestVa(0x1000),
+                        });
+                        worker.exit();
+                        assert_eq!(outcome, Err(Error::Cancelled));
+                    });
+                    assert!(coordinator.wait_for_request(bound).unwrap().is_request());
+                    panic!("authored driver panic");
+                });
+            }));
+            done.send(()).unwrap();
+            assert!(unwind.is_err());
+            assert!(!watchdog.join().unwrap());
+        });
     }
 }

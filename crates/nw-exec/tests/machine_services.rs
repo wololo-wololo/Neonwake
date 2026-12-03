@@ -550,7 +550,7 @@ fn foreign_setup_and_live_roster_are_refused_before_guest_side_effects() {
 }
 
 #[test]
-fn failed_worker_stops_waiting_join_without_copying_a_value() {
+fn failed_worker_ends_session_without_copying_a_join_value() {
     let services = [Service::ThreadCreate, Service::ThreadJoin];
     let s = Setup::new(false, 2, services.len(), &[0xa5; 8], |base, data, _| {
         let mut asm = Code::default();
@@ -577,4 +577,103 @@ fn failed_worker_stops_waiting_join_without_copying_a_value() {
     );
     s.done(Some(Error::Limit));
     assert_eq!(s.word(0), u64::from_le_bytes([0xa5; 8]));
+}
+
+#[test]
+fn initialized_session_runs_constructor_services_and_propagates_a_failed_call() {
+    use nw_exec::{
+        init::{self, InitCaps, InitModule, Lifecycle, State},
+        services::{InitializedEntry, StartupError, run_initialized_machine_session},
+    };
+    use nw_loader::container::{
+        dynamic::Initialization,
+        sparse::{ModulePlacement, Role},
+    };
+    let services = [Service::EventCreate, Service::EventWait];
+    for native in [false, true] {
+        for failure in [
+            None,
+            Some(Error::UnsupportedInstruction),
+            Some(Error::MissingImport),
+        ] {
+            let s = Setup::new(native, 1, services.len(), &[0xa5; 16], |_, data, alias| {
+                let mut asm = Code::default();
+                asm.begin();
+                asm.load_rax(alias);
+                asm.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
+                asm.imm(6, 0);
+                asm.call(1);
+                asm.save_rax(data + 8);
+                asm.end();
+
+                asm.at(128);
+                asm.begin();
+                asm.imm(7, data);
+                asm.imm(6, 0);
+                asm.imm(2, 1);
+                asm.call(0);
+                match failure {
+                    Some(Error::UnsupportedInstruction) => asm.emit(&[0x0f, 0x0b]), // UD2
+                    Some(Error::MissingImport) => asm.call(2),
+                    _ => {}
+                }
+                asm.end();
+                asm
+            });
+            let records = [Initialization {
+                tag: 12,
+                address: s.base + 128,
+                values: vec![],
+            }];
+            let modules = [InitModule {
+                placement: ModulePlacement {
+                    ordinal: 0,
+                    role: Role::Main,
+                    bias: 0,
+                },
+                needed: &[],
+                records: &records,
+            }];
+            let mut lifecycle =
+                Lifecycle::new(&modules, &s.memory, InitCaps::MAX, |_| true).unwrap();
+            let actual = run_initialized_machine_session(
+                &s.machine,
+                &s.coordinator,
+                s.dispatcher(&services, false),
+                &s.pool,
+                InitializedEntry {
+                    entry: s.entry(),
+                    lifecycle: &mut lifecycle,
+                    constructor_args: [0; 6],
+                },
+                RUN,
+            );
+            match failure {
+                None => {
+                    assert_eq!(actual, Ok(0));
+                    assert_eq!(lifecycle.state(), State::Initialized);
+                    assert_eq!(s.word(8), 0);
+                }
+                Some(Error::UnsupportedInstruction) => {
+                    assert!(matches!(
+                        actual,
+                        Err(StartupError::Initialization(init::Error::Failed(failure)))
+                            if failure.error == Error::UnsupportedInstruction
+                                && failure.call.target == GuestVa(s.base + 128)
+                    ));
+                    assert!(matches!(lifecycle.state(), State::InitFailed(_)));
+                }
+                Some(Error::MissingImport) => {
+                    assert_eq!(actual, Err(StartupError::Execution(Error::MissingImport)));
+                    assert!(matches!(lifecycle.state(), State::InitFailed(_)));
+                }
+                other => panic!("unexpected case: {other:?}"),
+            }
+            assert_ne!(s.word(0), u64::from_le_bytes([0xa5; 8]));
+            if failure.is_some() {
+                assert_eq!(s.word(8), u64::from_le_bytes([0xa5; 8]));
+            }
+            s.done(failure);
+        }
+    }
 }

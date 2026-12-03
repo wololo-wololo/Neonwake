@@ -126,6 +126,15 @@ mod tests {
     use super::*;
     use crate::Kernel;
 
+    #[test]
+    fn manual_clock_deadlines_need_notification_until_due() {
+        let kernel = Kernel::new(true);
+        let c = clock(&kernel);
+        assert_eq!(c.host_wait_until(SECOND), Ok(None));
+        kernel.services().advance(SECOND).unwrap();
+        assert_eq!(c.host_wait_until(SECOND), Ok(Some(Duration::ZERO)));
+        assert_eq!(c.host_wait_until(SECOND + SECOND), Ok(None));
+    }
     const HZ: NonZeroU64 = NonZeroU64::new(1_600_000_000).unwrap();
     const SECOND: Duration = Duration::from_secs(1);
     fn clock(k: &Kernel) -> GuestClock {

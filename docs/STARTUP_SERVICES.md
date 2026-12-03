@@ -548,7 +548,8 @@ registry keeps their imports `Unsupported`.
 
 `nw_exec::services::Dispatcher` holds the first concrete providers:
 read-only files over nw-kernel capability mounts, and events and mutexes
-over the two-phase wait table. It is proved on the model port only, and no
+over the two-phase wait table. The canonical Machine integration is covered in
+[Canonical Machine service sessions](CANONICAL_SERVICE_SESSION.md). No
 real import is bound.
 
 ### Which services, and why
@@ -1733,8 +1734,9 @@ They are caught now. CI and contributor review are still required.
 - Data-object imports, FP and aggregate arguments, a handler table indexed by
   `ProviderId` and CPU-time accounting are later slices. Waits and providers
   list their own limits in their sections.
-- Marshalling copies only through `ServiceAccess`, so it was exercised only on
-  the model port. The real #64 port must classify range errors the same way.
+- Marshalling copies only through `ServiceAccess`. The canonical session tests
+  below the public driver exercise file copy-out and guest range errors on both
+  checked translated and exact native storage.
 - A guest that changes an input after decoding is not seen: inputs are staged
   once, at decode time.
 - `nw-loader`'s `test-fixtures` feature exposes authored synthetic builders to
