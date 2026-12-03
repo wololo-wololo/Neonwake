@@ -329,3 +329,50 @@ fn singleton_service_contract(service: Service) {
     }
     image.close().unwrap();
 }
+
+#[test]
+fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
+    let register = ProviderKey {
+        module: b"module",
+        library: b"library",
+        nid: b"exitcall001",
+        module_version: 0x102,
+        library_version: 7,
+    };
+    let finalize = ProviderKey {
+        nid: b"exitcall002",
+        ..register
+    };
+    let service = Service::CxaExitRegister;
+    let finalize_service = Service::CxaExitFinalize;
+    let coverage = [Coverage {
+        module: register.module,
+        version: register.module_version,
+    }];
+    let pair = [(register, service), (finalize, finalize_service)];
+    let build = |spec: &[(ProviderKey<'static>, Service)]| {
+        let providers: Vec<_> = spec
+            .iter()
+            .map(|&(key, service)| service.provider(key))
+            .collect();
+        Catalog::new(Registry::new(&providers).unwrap(), spec, &coverage, 1 << 20)
+    };
+    assert!(build(&pair).is_ok());
+    assert!(matches!(build(&pair[..1]), Err(Error::Ownership)));
+
+    let mismatched = ProviderKey {
+        library_version: finalize.library_version + 1,
+        ..finalize
+    };
+    let mixed = [(register, service), (mismatched, finalize_service)];
+    assert!(matches!(build(&mixed), Err(Error::Ownership)));
+
+    let wrong = [
+        finalize_service.provider(register),
+        finalize_service.provider(finalize),
+    ];
+    assert!(matches!(
+        Catalog::new(Registry::new(&wrong).unwrap(), &pair, &coverage, 1 << 20),
+        Err(Error::Signature)
+    ));
+}

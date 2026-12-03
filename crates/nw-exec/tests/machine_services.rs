@@ -745,3 +745,6 @@ mod posix_clock;
 
 #[path = "machine_services/static_tls.rs"]
 mod static_tls;
+
+#[path = "machine_services/process_exit.rs"]
+mod process_exit;

@@ -10,6 +10,7 @@ use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
+use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
@@ -18,11 +19,11 @@ use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
     Width, decode,
 };
-use crate::Error;
 use crate::coordinator::{
     Call, Coordinator, ImportId, MemoryPort, Notifier, ParticipantId, Request, Sealed,
     ServiceAccess, WaitToken,
 };
+use crate::{Error, machine::Machine};
 use nw_kernel::{GuestClock, Services};
 use nw_memory::GuestVa;
 use std::fmt;
@@ -89,6 +90,10 @@ pub enum Service {
     /// `(pointer to { module: u64 LE, offset: u64 LE }) -> canonical TLS VA`.
     /// Admitted static modules only; invalid input terminates the session.
     StaticTlsGetAddr,
+    /// Itanium process registration: (function, context, DSO) -> signed int.
+    CxaExitRegister,
+    /// Itanium process finalization: (DSO or zero for all) -> void.
+    CxaExitFinalize,
 }
 
 const I32: Arg = Arg::Int {
@@ -153,7 +158,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -182,6 +187,8 @@ impl Service {
         Self::ErrnoLocation,
         Self::PosixClockGettime,
         Self::StaticTlsGetAddr,
+        Self::CxaExitRegister,
+        Self::CxaExitFinalize,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -219,6 +226,8 @@ impl Service {
             Self::KeyGetValue => signature(&[I32], WORD),
             // Decode the numeric VA first; clock selection precedes copy-out.
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
+            Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
+            Self::CxaExitFinalize => signature(&[U64], Ret::Void),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -291,6 +300,7 @@ pub struct Dispatcher {
     reads: Reads,
     files: Files,
     sync: Objects,
+    process_exit: Option<ProcessExit>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -379,6 +389,15 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
+        let process_exit = by_import
+            .iter()
+            .any(|service| {
+                matches!(
+                    service,
+                    Some(Service::CxaExitRegister | Service::CxaExitFinalize)
+                )
+            })
+            .then(ProcessExit::new);
         Ok(Self {
             owner: reads.notifier.clone(),
             by_import,
@@ -386,6 +405,7 @@ impl Dispatcher {
                 .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
             sync: Objects::new(clock, limits),
+            process_exit,
         })
     }
 
@@ -440,6 +460,11 @@ impl Dispatcher {
     /// arrives; it needs no sealed epoch (a woken joiner completes in the
     /// next one, see `has_ready`).
     pub fn exited(&mut self, tag: u64, result: Result<u64, Error>) -> Result<usize, Error> {
+        if result.is_ok()
+            && let Some(process) = &self.process_exit
+        {
+            process.check_successful_exit(tag)?;
+        }
         let sync = &mut self.sync;
         sync.threads.exited(&mut sync.waits, tag, result)
     }
@@ -637,13 +662,94 @@ impl Dispatcher {
         participant: ParticipantId,
         call: Call,
     ) -> Result<(), Error> {
+        self.answer_in_session(coordinator, sealed, participant, call, None)
+    }
+
+    /// A process callback provider needs the owning Machine's code admission.
+    pub(super) fn answer_in_session<P: MemoryPort + 'static>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        participant: ParticipantId,
+        call: Call,
+        machine: Option<&Machine>,
+    ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
+        if let Some(process) = &mut self.process_exit
+            && process.main.is_some()
+        {
+            let handle = self.sync.threads.caller(participant)?;
+            match call {
+                Call::Import(request) => match self
+                    .by_import
+                    .get(request.import.0 as usize)
+                    .copied()
+                    .flatten()
+                {
+                    Some(Service::CxaExitRegister) => {
+                        let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                        machine.check_session(coordinator)?;
+                        let function = GuestVa(request.args[0]);
+                        machine.check_entry(function)?;
+                        let (main, expected) = process.main.ok_or(Error::UnsupportedProfile)?;
+                        if self.sync.threads.caller(main)? != expected {
+                            return Err(Error::OutOfOrder);
+                        }
+                        return process.register(
+                            coordinator,
+                            sealed,
+                            participant,
+                            function,
+                            request.args[1],
+                            request.args[2],
+                        );
+                    }
+                    Some(Service::CxaExitFinalize) => {
+                        let machine = machine.ok_or(Error::UnsupportedProfile)?;
+                        machine.check_session(coordinator)?;
+                        return process.finalize(
+                            coordinator,
+                            sealed,
+                            participant,
+                            handle,
+                            request.args[0],
+                        );
+                    }
+                    Some(Service::ThreadExit) if process.owns(handle) => {
+                        return Err(Error::ExitInDestructor);
+                    }
+                    _ => {}
+                },
+                Call::Exiting { value } if process.main == Some((participant, handle)) => {
+                    return process.main_return(coordinator, sealed, participant, handle, value);
+                }
+                Call::Returned { .. } if process.owns(handle) => {
+                    return process.returned(coordinator, sealed, participant);
+                }
+                _ => {}
+            }
+        }
         let step = match call {
             Call::Import(request) => return self.serve(coordinator, sealed, participant, request),
             Call::Exiting { value } => self.sync.threads.begin_exit(participant, value)?,
             Call::Returned { .. } => self.sync.threads.unwind(participant)?,
         };
         coordinator.respond(sealed, participant, step)
+    }
+
+    /// Only the dedicated Machine session chooses the process main thread.
+    pub(super) fn bind_process_main(
+        &mut self,
+        participant: ParticipantId,
+        handle: Handle,
+    ) -> Result<(), Error> {
+        if let Some(process) = &mut self.process_exit {
+            if process.main.is_some() || self.sync.threads.caller(participant)? != handle {
+                return Err(Error::OutOfOrder);
+            }
+            process.main = Some((participant, handle));
+        }
+        Ok(())
     }
 
     /// The session binds resolver authority from the exact GuestThread it just
@@ -913,6 +1019,7 @@ impl Dispatcher {
             | Service::ThreadJoin
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
+            Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }
 

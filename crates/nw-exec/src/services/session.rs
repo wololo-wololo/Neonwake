@@ -205,15 +205,16 @@ impl Session<'_> {
         // The root's dispatcher handle is assigned after admission. The worker
         // ledger uses that handle; the pool's caller tag has no role for root.
         let guest = Guest::start(self.coordinator, self.pool, entry, 0)?;
-        let tag = self
+        let root = self
             .dispatcher
             .attach(guest.id(), guest.errno(), false)
             .map_err(|error| match error {
                 waits::WaitError::Limit => Error::Limit,
                 _ => Error::Host,
-            })?
-            .raw();
+            })?;
         self.dispatcher.bind_tls(&guest)?;
+        self.dispatcher.bind_process_main(guest.id(), root)?;
+        let tag = root.raw();
         workers.launch(tag, guest, initializers)?;
         Ok(tag)
     }
@@ -296,7 +297,13 @@ impl Session<'_> {
             {
                 return Err(Error::UnsupportedProfile);
             }
-            self.dispatcher.answer(self.coordinator, sealed, id, call)?;
+            self.dispatcher.answer_in_session(
+                self.coordinator,
+                sealed,
+                id,
+                call,
+                Some(self.machine),
+            )?;
         }
 
         self.dispatcher
