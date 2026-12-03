@@ -602,6 +602,13 @@ fn es_and_gs_component_counts_zero_the_unloaded_vgprs() {
     s.gs_vgpr_components = 1;
     let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
     assert_eq!(g[1].launch_vgprs(0), [1 << 16, 2, 0, 0, 0, 0, 0, 0, 0]);
+    // The primitive id is loaded from GS_VGPR_COMP_CNT = 2.
+    let draw = DrawInput { count: 6, ..draw };
+    let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
+    assert_eq!(g[0].launch_vgprs(1)[2], 0);
+    s.gs_vgpr_components = 2;
+    let g: Vec<_> = run(&s, draw, OPTIONS).unwrap().collect();
+    assert_eq!(g[0].launch_vgprs(1), [3 | 4 << 16, 5, 1, 0, 0, 1, 0, 0, 0]);
 }
 
 #[test]
