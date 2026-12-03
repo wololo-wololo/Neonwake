@@ -13,9 +13,11 @@ use super::catalog::{Catalog, Coverage};
 pub const MAX_SYSTEM_MODULES: usize = super::MAX_PROVIDERS;
 
 /// A caller-declared identifier for a module the catalog already covers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct SystemModule {
+    /// The raw identifier a guest passes to load or unload.
     pub id: u32,
+    /// The exact module and version the issuing catalog must cover.
     pub coverage: Coverage,
 }
 
@@ -35,7 +37,9 @@ pub enum Operation {
 /// A runtime ELF image lifecycle request; always refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Image {
+    /// Load (and start) an image by path.
     LoadStart,
+    /// Stop (and unload) an image by handle.
     StopUnload,
 }
 
@@ -54,6 +58,7 @@ pub enum Reason {
     ImageLifecycle,
 }
 impl Reason {
+    /// A stable, redacted diagnostic code, distinct from every other one here.
     pub fn code(self) -> &'static str {
         match self {
             Self::Unqualified => "module-unqualified",
@@ -76,6 +81,7 @@ pub struct Refusal {
 /// Why a table could not be built. Redacted: input indexes only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModuleError {
+    /// More than [`MAX_SYSTEM_MODULES`] entries.
     Limit,
     /// Input index of an entry whose coverage the catalog does not supply.
     Uncovered(usize),
@@ -83,9 +89,11 @@ pub enum ModuleError {
     DuplicateId(usize, usize),
     /// Input indexes of two identifiers naming the same coverage.
     DuplicateCoverage(usize, usize),
+    /// A table allocation failed.
     Allocation,
 }
 impl ModuleError {
+    /// A stable, redacted diagnostic code, distinct from every other one here.
     pub fn code(self) -> &'static str {
         match self {
             Self::Limit => "module-table-limit",
@@ -98,6 +106,7 @@ impl ModuleError {
 }
 
 /// Sorted identifiers with one activation count each, bound to one catalog.
+#[derive(Debug)]
 pub struct SystemModules {
     generation: u64,
     ids: Box<[u32]>,

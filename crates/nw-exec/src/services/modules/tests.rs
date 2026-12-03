@@ -208,14 +208,23 @@ fn lookups_are_independent_of_declaration_order() {
 }
 
 #[test]
-fn reason_codes_are_distinct() {
-    let codes = [
+fn refusal_and_table_codes_are_all_distinct() {
+    let reasons = [
         Reason::Unqualified,
         Reason::Retirement,
         Reason::Limit,
         Reason::ImageLifecycle,
     ]
     .map(Reason::code);
+    let errors = [
+        ModuleError::Limit,
+        ModuleError::Uncovered(0),
+        ModuleError::DuplicateId(0, 1),
+        ModuleError::DuplicateCoverage(0, 1),
+        ModuleError::Allocation,
+    ]
+    .map(ModuleError::code);
+    let codes: Vec<_> = reasons.iter().chain(&errors).collect();
     for (i, a) in codes.iter().enumerate() {
         assert!(codes[i + 1..].iter().all(|b| a != b));
     }
