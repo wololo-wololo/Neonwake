@@ -125,6 +125,12 @@ impl Quad {
                 let slot = |j: usize| self.id(j) + if self.live[j] { 0x1000 } else { 0 };
                 [slot(k), slot(k ^ 1), x + y, self.x[k ^ 2] + self.y[k ^ 2]]
             }
+            "kill-diagonal" => [
+                self.id(k ^ 1),
+                self.id(k ^ 2),
+                self.id(3 - k),
+                (0..3).filter(|&j| self.live[j]).count() as u32,
+            ],
             "spill-branch" => [
                 self.id(self.first_live()),
                 if self.condition() & 1 << k != 0 {
@@ -155,7 +161,8 @@ fn quad_programs_match_their_models_for_every_helper_pattern() {
                     let quad = Quad::new(x, y, helpers);
                     let got = run_quad(&f, x, y, helpers).unwrap();
                     for (k, written) in got.iter().enumerate() {
-                        let expected = quad.live[k].then(|| quad.expected(program.name, wave, k));
+                        let writes = quad.live[k] && program.killed & 1 << k == 0;
+                        let expected = writes.then(|| quad.expected(program.name, wave, k));
                         assert_eq!(
                             *written, expected,
                             "{} wave{wave} quad ({x}, {y}) helpers {helpers:?} lane {k}",

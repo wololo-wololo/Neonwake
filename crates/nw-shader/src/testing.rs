@@ -1244,6 +1244,47 @@ pub mod partial_waves {
         }
     }
 
+    /// DPP16 `row_shl:1` of each thread's input, so the last present lane
+    /// of a partial wave reads the first absent one, which is inactive: with
+    /// `bound_ctrl` it reads 0, without it the destination keeps 0x77. A
+    /// lane at the end of its row reads past it (invalid either way). The
+    /// two results go to words `tid` and `n + tid`, n being the lanes.
+    pub fn dpp_absent(wave: u32, threads: u32) -> PartialProgram {
+        let n = words(wave, threads);
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0x33)));
+        code.extend([
+            vop1(OP_V_MOV_B32, 3, 0xFA),
+            dpp(2, 0x101, 0xF, 0xF, true, false),
+        ]);
+        code.extend([vop1(OP_V_MOV_B32, 4, LITERAL), 0x77]);
+        code.extend([
+            vop1(OP_V_MOV_B32, 4, 0xFA),
+            dpp(2, 0x101, 0xF, 0xF, false, false),
+        ]);
+        code.extend(store(3));
+        code.extend([vop2(0x25, 0, LITERAL, 0), n as u32]); // v_add_nc_u32 v0, n, v0
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+        let input = input(2 * n);
+        let mut expected = vec![0xDEAD_BEEF; 2 * n];
+        for f in 0..threads {
+            let source = f + 1;
+            let read = (f % 16 != 15 && source < threads).then(|| input[source as usize]);
+            expected[f as usize] = read.unwrap_or(0);
+            expected[n + f as usize] = read.unwrap_or(0x77);
+        }
+        PartialProgram {
+            name: "dpp-absent",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
     /// Every program and shape the tests run at `wave`: partial last waves
     /// at several thread counts (and some full ones, which must agree).
     pub fn all(wave: u32) -> Vec<PartialProgram> {
@@ -1270,6 +1311,10 @@ pub mod partial_waves {
             programs.push(absent_store(wave, threads));
             programs.push(absent_lds(wave, threads));
             programs.push(absent_load(wave, threads));
+        }
+        // The last present lane inside a row (20, 40) and at a row's end (48).
+        for threads in [20, 40, 48, wave + 8] {
+            programs.push(dpp_absent(wave, threads));
         }
         programs
     }
@@ -1759,6 +1804,52 @@ pub mod paired_waves {
         p
     }
 
+    /// A compiler's wave64 inclusive scan and reduction: `v_add_nc_u32_dpp`
+    /// with `row_shr:1, 2, 4, 8` (bound_ctrl) scans each 16-lane row;
+    /// `v_permlanex16_b32` with every select 15 gives each lane the other
+    /// row's total in its half, which the odd rows add; `v_readlane` of
+    /// lanes 31 and 63 then gives each half's total. Lanes store their
+    /// wave-wide prefix (the upper half adding lane 31's) and the totals.
+    pub fn reduction() -> PartialProgram {
+        let mut code = prologue();
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        for k in [1, 2, 4, 8] {
+            // v_add_nc_u32_dpp v3, v3, v3 row_shr:k bound_ctrl
+            code.extend([
+                vop2(0x25, 3, 0xFA, 3),
+                dpp(3, 0x110 | k, 0xF, 0xF, true, false),
+            ]);
+        }
+        code.extend([s_mov_b32(30, inline_neg(1)), s_mov_b32(31, inline_neg(1))]);
+        code.extend(vop3(0x378, 4, vgpr(3), 30, 31)); // v_permlanex16_b32 v4, v3, s30, s31
+        code.extend(lane_id());
+        code.push(vop2(0x1B, 6, inline_u32(16), 5)); // v_and_b32 v6, 16, v5
+        code.push(vopc(0xC5, inline_u32(0), 6)); // v_cmp_ne_u32 vcc, 0, v6
+        code.push(vop2(0x01, 4, inline_u32(0), 4)); // v_cndmask_b32 v4, 0, v4, vcc
+        code.push(vop2(0x25, 3, vgpr(3), 4)); // v_add_nc_u32 v3, v3, v4
+        code.extend(vop3(0x360, 20, vgpr(3), inline_u32(31), 0)); // v_readlane_b32 s20, v3, 31
+        code.extend(vop3(0x360, 21, vgpr(3), inline_u32(63), 0)); // v_readlane_b32 s21, v3, 63
+        code.push(vopc(0xC3, inline_u32(32), 5)); // v_cmp_le_u32 vcc, 32, v5
+        code.push(vop1(OP_V_MOV_B32, 7, 20));
+        code.push(vop2(0x01, 7, inline_u32(0), 7)); // v_cndmask_b32 v7, 0, v7, vcc
+        code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        code.push(sop2(0x1E, 21, 21, inline_u32(16))); // s_lshl_b32 s21, s21, 16
+        code.push(sop2(0x00, 20, 20, 21)); // s_add_u32 s20, s20, s21
+        code.push(vop1(OP_V_MOV_B32, 8, 20));
+        code.extend(store_area(3, 0));
+        code.extend(store_area(8, 1));
+        code.push(S_ENDPGM);
+        let mut p = program("reduction", code, 0, 2);
+        expect(&mut p, 2, |area, lane, input| {
+            let half = |h: usize| input[32 * h..32 * h + 32].iter().sum::<u32>();
+            Some(match area {
+                0 => input[..=lane].iter().sum(),
+                _ => half(0) | half(1) << 16,
+            })
+        });
+        p
+    }
+
     pub fn all() -> Vec<PartialProgram> {
         vec![
             ballots(),
@@ -1769,6 +1860,7 @@ pub mod paired_waves {
             shared_dword(),
             split_exec(),
             addtid(),
+            reduction(),
         ]
     }
 }
@@ -3508,66 +3600,86 @@ pub mod quad_waves {
         pub name: &'static str,
         pub code: fn(u32) -> Vec<u32>,
         pub status: u32,
+        /// Quad lanes the program kills wherever they are covered (bit k:
+        /// lane k): they compute in whole-quad mode but write nothing.
+        pub killed: u32,
     }
 
     /// Every quad program.
-    pub fn all() -> [QuadProgram; 11] {
+    pub fn all() -> [QuadProgram; 12] {
         use crate::spirv::status::ABSENT_LANE;
         [
             QuadProgram {
                 name: "derivatives",
                 code: derivatives,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "ballots",
                 code: ballots,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "branches",
                 code: branches,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "waterfall",
                 code: waterfall,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "spill",
                 code: spill,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "lane-two",
                 code: lane_two,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "absent-lane",
                 code: absent_lane,
                 status: ABSENT_LANE,
+                killed: 0,
             },
             QuadProgram {
                 name: "helper-absent",
                 code: helper_absent,
                 status: ABSENT_LANE,
+                killed: 0,
             },
             QuadProgram {
                 name: "wqm-export",
                 code: wqm_export,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "lane-slots",
                 code: lane_slots,
                 status: 0,
+                killed: 0,
             },
             QuadProgram {
                 name: "spill-branch",
                 code: spill_branch,
                 status: 0,
+                killed: 0,
+            },
+            QuadProgram {
+                name: "kill-diagonal",
+                code: kill_diagonal,
+                status: 0,
+                killed: 1 << 3,
             },
         ]
     }
@@ -3943,6 +4055,30 @@ pub mod quad_waves {
         code
     }
 
+    /// Kills the pixel at odd x and odd y (quad lane 3, the diagonal of lane
+    /// 0) as compilers lower a discard: its bit is cleared from the live
+    /// mask and whole-quad mode is re-entered from it, so it keeps running
+    /// for its neighbours' derivatives. Then the horizontal, vertical and
+    /// diagonal neighbours' ids and the live mask's count are exported
+    /// under the live mask.
+    pub fn kill_diagonal(wave: u32) -> Vec<u32> {
+        let m = mask(wave);
+        let andn2 = if wave == 64 { 0x15 } else { 0x14 };
+        let mut code = prologue(wave);
+        code.push(vop2(0x1B, 5, vgpr(2), 3)); // v_and_b32 v5, v2, v3
+        code.push(vop2(0x1B, 5, inline_u32(1), 5)); // v_and_b32 v5, 1, v5
+        code.push(vopc(0xC5, inline_u32(0), 5)); // v_cmp_ne_u32 vcc, 0, v5
+        code.push(sop2(andn2, 10, 10, VCC_LO)); // s_andn2 s10, s10, vcc
+        code.push(sop1(m.wqm, EXEC_LO, 10));
+        code.extend(quad_mov(5, 4, [1, 0, 3, 2], true));
+        code.extend(quad_mov(6, 4, [2, 3, 0, 1], true));
+        code.extend(quad_mov(7, 4, [3, 2, 1, 0], true));
+        code.push(sop1(m.bcnt1, 12, 10));
+        code.push(vop1(OP_V_MOV_B32, 8, 12));
+        code.extend(epilogue(wave, [5, 6, 7, 8]));
+        code
+    }
+
     /// Pixel options: v0 and v1 are the fragment coordinate's x and y, and
     /// EXEC starts with the pixels that are not helpers.
     pub fn options(wave: u32) -> TranslateOptions {
@@ -4257,9 +4393,14 @@ pub mod vertex_waves {
     /// one-lane wave's. Its position and attribute 0 match the one-lane runs
     /// except for the probes, which depend on the packing.
     pub fn run_packed(vertices: u32) -> Result<Vec<ExportRecord>, String> {
+        run_counts(vertices, 1)
+    }
+
+    /// [`run_packed`] with `primitives` primitives in s3 as well.
+    pub fn run_counts(vertices: u32, primitives: u32) -> Result<Vec<ExportRecord>, String> {
         let mut options = passthrough_options();
         options.optimize = false;
-        let merged = PASSTHROUGH_MERGED_WAVE_INFO & !0xFF | vertices;
+        let merged = PASSTHROUGH_MERGED_WAVE_INFO & !0xFFFF | vertices | primitives << 8;
         options.sgprs[3] = (3, InputValue::Const(merged));
         let f = compile(&passthrough(), &options)?;
         let mut m = Machine::new(f.wave_size, vertices);

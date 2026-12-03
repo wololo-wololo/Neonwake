@@ -1476,19 +1476,23 @@ fn quad_waves_match_the_interpreter_per_quad() {
                 let target = &run.targets[0];
                 let at = |x: u32, y: u32| (y * extent + x) as usize;
                 let written = |x: u32, y: u32| target[at(x, y)] != clear;
+                let killed = |x: u32, y: u32| program.killed & 1 << ((x & 1) + 2 * (y & 1)) != 0;
                 for y in 0..extent {
                     for x in 0..extent {
                         if let Some(inside) = triangle_coverage(x, y) {
-                            assert_eq!(written(x, y), inside, "{name}: ({x}, {y})");
+                            let writes = inside && !killed(x, y);
+                            assert_eq!(written(x, y), writes, "{name}: ({x}, {y})");
                         }
                     }
                 }
                 let (mut quads, mut partial) = (0, 0);
                 for y in (0..extent).step_by(2) {
                     for x in (0..extent).step_by(2) {
+                        // A killed pixel computes as a helper does: its live
+                        // bit is cleared before any result depends on it.
                         let helpers: [bool; 4] = std::array::from_fn(|k| {
                             let (px, py) = q::pixel(x, y, k as u32);
-                            !written(px, py)
+                            !written(px, py) || killed(px, py)
                         });
                         if helpers.iter().all(|&h| h) {
                             continue;
@@ -1764,4 +1768,79 @@ fn fused_multiply_add_matches_native_oracle() {
         }
     }
     assert!(ran > 0, "no device ran the fma oracle");
+}
+
+/// Wave64 workgroups of 96 threads (a full wave and a half-present one),
+/// dispatched three times: each thread stores `1000 * WorkgroupId + tid +
+/// (s_bcnt1(EXEC) << 20)` at `96 * WorkgroupId + tid`, so the launch values
+/// of every group, not only group 0, must be right under the selected
+/// lowering (`Paired` on a 32-lane host).
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn wave64_groups_past_the_first_have_their_workgroup_id() {
+    const THREADS: u32 = 96;
+    const GROUPS: u32 = 3;
+    let code = {
+        let mut c = vec![sop2(0x26, 20, 8, LITERAL), THREADS]; // s_mul_i32 s20, s8, 96
+        c.push(vop2(0x25, 3, 20, 0)); // v_add_nc_u32 v3, s20, v0
+        c.extend([sop2(0x26, 21, 8, LITERAL), 1000]); // s_mul_i32 s21, s8, 1000
+        c.push(vop2(0x25, 4, 21, 0)); // v_add_nc_u32 v4, s21, v0
+        c.push(sop1(0x10, 23, EXEC_LO)); // s_bcnt1_i32_b64 s23, exec
+        c.push(sop2(0x1E, 23, 23, inline_u32(20))); // s_lshl_b32 s23, s23, 20
+        c.push(vop2(0x25, 4, 23, 4)); // v_add_nc_u32 v4, s23, v4
+        c.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            4,
+            3,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        c.push(S_ENDPGM);
+        c
+    };
+    let words = (GROUPS * THREADS) as usize;
+    let mut test = IoTest::with_wave(&code, 64, THREADS, words);
+    test.run.workgroup_id_sgprs = 1;
+    let lowered = lower_run(&test.run, &[], [THREADS, 1, 1], 0, |_| {});
+    let expected: Vec<u32> = (0..GROUPS)
+        .flat_map(|g| {
+            (0..THREADS).map(move |t| {
+                let present = if t < 64 { 64 } else { THREADS - 64 };
+                1000 * g + t + (present << 20)
+            })
+        })
+        .collect();
+    let mut ran = 0;
+    for device in 0..devices() {
+        let module = module_for(device, &lowered);
+        let lowering = module.interface().wave_lowering;
+        let bound = buffers(&lowered, &[], words);
+        match run_compute(
+            device,
+            module,
+            &lowered.user_data,
+            &lowered.table,
+            &bound,
+            GROUPS,
+        ) {
+            Ok(run) => {
+                assert!(run.messages.is_empty(), "{:?}", run.messages);
+                assert_eq!(run.status, 0, "device {device}");
+                assert_eq!(
+                    output(&lowered, &run),
+                    expected,
+                    "device {device} {lowering:?}"
+                );
+                eprintln!("device {device}: {GROUPS} groups {lowering:?} passed");
+                ran += 1;
+            }
+            Err(Error::UnsupportedWave) => eprintln!("device {device}: wave64 skipped"),
+            Err(error) => panic!("device {device}: {error:?}"),
+        }
+    }
+    assert!(ran > 0, "no device ran the wave64 groups");
 }

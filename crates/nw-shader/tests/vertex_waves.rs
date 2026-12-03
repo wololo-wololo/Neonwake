@@ -447,3 +447,26 @@ fn passthrough_user_data_stays_below_vcc() {
     assert_eq!(last, Some(70));
     assert!(options(64).is_none());
 }
+
+/// The passthrough prologue's count-based EXEC (`s_lshr_b64 exec, -1, 64 -
+/// n`) at both ends of 1 <= n <= 64 on the guest's packed wave: n = 1
+/// enables lane 0 only, and n = 64 (a shift of 0) every lane. Every lane
+/// below the primitive count exports the launch primitive unmodified, and
+/// every lane below the vertex count its position.
+#[test]
+fn count_based_exec_covers_one_and_sixty_four() {
+    for (vertices, primitives) in [(1, 1), (64, 64), (64, 1), (3, 64)] {
+        let exports = w::run_counts(vertices, primitives).unwrap();
+        let positions = target(&exports, 12);
+        assert_eq!(positions.len(), vertices as usize);
+        assert!(
+            positions.iter().all(|&(_, exec)| exec),
+            "{vertices}/{primitives}"
+        );
+        let primitive = target(&exports, 20);
+        for (lane, &(words, exec)) in primitive.iter().enumerate() {
+            assert_eq!(exec, (lane as u32) < primitives, "lane {lane}");
+            assert_eq!(words[0], w::PRIMITIVE, "lane {lane}");
+        }
+    }
+}

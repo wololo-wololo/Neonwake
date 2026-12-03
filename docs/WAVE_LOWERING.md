@@ -779,6 +779,39 @@ that clobbers the scalar, and no lane read is left.
   `63 - l`'s first slot and lane `l ^ 32`'s second. It runs on the interpreter, through
   spirv-val, and on the device as `Paired`.
 
+### Fixtures closing earlier gaps
+
+The fixtures part 4 §20 adds to the test plan, and the WP2/WP3 gaps, now run on the
+interpreter, through spirv-val and on the device:
+- **Nonzero `WorkgroupId`** (`wave64_groups_past_the_first_have_their_workgroup_id`,
+  device only): wave64 workgroups of 96 threads (a full wave and a half-present one),
+  dispatched three times. Each thread stores `1000 * WorkgroupId + tid` plus its wave's
+  EXEC count at `96 * WorkgroupId + tid`, checked against closed-form values. On a 32-lane
+  host it runs `Paired`.
+- **DPP reading an absent source lane** (`partial_waves::dpp_absent`, at 20, 40, 48 and
+  W + 8 threads): `row_shl:1` with and without `bound_ctrl`, so the last present lane reads
+  the first absent one. That lane is inactive: it reads 0 with `bound_ctrl`, and the
+  destination keeps its value without it.
+- **Wave64 reduction across the halves** (`paired_waves::reduction`): `row_shr` DPP scans
+  of each row, a `v_permlanex16_b32` join of the rows in each half, and `v_readlane` of
+  lanes 31 and 63 for the half totals.
+- **Count-based EXEC at n = 1 and n = 64** (`count_based_exec_covers_one_and_sixty_four`,
+  interpreter): the passthrough prologue on the guest's packed wave enables lane 0 only
+  for n = 1 and every lane for n = 64 (a shift of 0), for both counts independently. Under
+  `LaneWave` the count is always 1.
+- **Kill then derivatives** (`quad_waves::kill_diagonal`): the pixel at odd x and odd y is
+  killed the way compilers lower a discard. Its live bit is cleared and whole-quad mode
+  re-entered, so it keeps computing for its neighbours. Then quad reads of all three
+  neighbours and the live count. On the device the killed pixel is demoted and writes
+  nothing; its neighbours read its values.
+- The pixel `addtid` round trip, the spill past the quad across a branch, the Paired
+  `addtid` round trip and the per-quad waterfall are above or in WP4b.
+
+Still not covered, because graphics modules bind no images or guest memory and the
+draw harness has one triangle: implicit-LOD sampling, a pixel scalar load that needs a
+quad-lane-0 broadcast, and two primitives in one draw. The NGG program with LDS, a
+barrier and `v_mbcnt` belongs to the mesh lowering (WP5).
+
 ### WP4c costs
 
 - Planning: O(v + k log k) for v values and k distinct keys; the address walk is depth-
