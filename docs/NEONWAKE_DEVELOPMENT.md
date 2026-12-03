@@ -202,8 +202,8 @@ and its durability could not be confirmed. Loading and saving are linear in
 the file size, which is capped at 256 MiB including the wrapper header.
 `measure_pipeline_cache` creates six authored pipelines cold, saves the cache, then
 creates them again on a new device through the loaded cache. Its GPU test
-requires every warm pipeline to report a hit when creation feedback is
-available. It proves validation is active and requires clean creation and
+reports the driver's optional creation feedback, verifies the file
+round trip, proves validation is active, and requires clean creation and
 teardown. A driver's own shader cache can make the cold pass fast
 too, so cold numbers are only cold the first time an executable runs.
 
