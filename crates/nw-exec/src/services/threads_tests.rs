@@ -1797,6 +1797,12 @@ mod local {
             },
         ])
         .unwrap();
+        // The manual guest clock stands still at a known nonzero instant.
+        const NOW: u64 = 7_000_000_123;
+        d._kernel
+            .services()
+            .advance(Duration::from_nanos(NOW))
+            .unwrap();
         d.dispatcher.set_local(Local::new(
             Profile::new(&[(0x7000_0051, 2), (0x52, 0)]).unwrap(),
             Some(Box::new(fixture)),
@@ -1842,6 +1848,8 @@ mod local {
             assert_eq!(g.call(Service::InputClose, &[high])?, err(Errno::EBADF));
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
             assert_eq!(record(g)?, (0, 0, 1), "disconnected before the step");
+            // The stamp is the session's guest monotonic clock at the read.
+            assert_eq!(bytes(g, STATE_LEN)?[24..32], NOW.to_le_bytes());
             // A refused destination does not consume a sample.
             assert_eq!(g.call(Service::InputRead, &[1, ROM])?, err(Errno::EFAULT));
             assert_eq!(g.call(Service::InputRead, &[1, 0])?, err(Errno::EFAULT));
