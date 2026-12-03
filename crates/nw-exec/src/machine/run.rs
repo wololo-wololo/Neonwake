@@ -21,10 +21,19 @@ impl<P: MemoryPort> Drop for Running<P> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    Returned,
+    Exited,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Outcome {
     pub registers: Registers,
     pub steps: u64,
+    /// Instruction and coordinator/callback transition iterations consumed.
+    pub budget_used: u64,
+    pub reason: StopReason,
 }
 
 impl Machine {
@@ -50,6 +59,25 @@ impl Machine {
         entry: Entry,
         budget: u64,
     ) -> Result<Outcome, Error> {
+        self.execute(p, entry, budget, true)
+    }
+
+    pub(crate) fn run_call<P: MemoryPort>(
+        &self,
+        p: &mut Participant<P>,
+        entry: Entry,
+        budget: u64,
+    ) -> Result<Outcome, Error> {
+        self.execute(p, entry, budget, false)
+    }
+
+    fn execute<P: MemoryPort>(
+        &self,
+        p: &mut Participant<P>,
+        entry: Entry,
+        budget: u64,
+        complete_thread: bool,
+    ) -> Result<Outcome, Error> {
         p.check_memory(&self.memory)?;
         let mut r = Registers {
             rip: entry.pc.0,
@@ -61,7 +89,7 @@ impl Machine {
         let mut frames = Vec::<Continuation>::with_capacity(MAX_CALLBACK_DEPTH as usize);
         let mut reply: Option<(Reply, Origin)> = None;
         let mut steps = 0;
-        for _ in 0..budget {
+        for budget_used in 1..=budget {
             p.safepoint()?;
             if let Some((answer, origin)) = reply.take() {
                 match answer {
@@ -70,6 +98,8 @@ impl Machine {
                         return Ok(Outcome {
                             registers: r,
                             steps,
+                            budget_used,
+                            reason: StopReason::Exited,
                         });
                     }
                     Reply::Return { rax, rdx } => {
@@ -128,13 +158,15 @@ impl Machine {
                 if !entry.is_return(GuestVa(r.rip), GuestVa(r.gpr[4]))? {
                     return Err(Error::Stack);
                 }
-                if let Some(answer) = p.exiting(r.gpr[0])? {
+                if complete_thread && let Some(answer) = p.exiting(r.gpr[0])? {
                     reply = Some((answer, Origin::Exit));
                     continue;
                 }
                 return Ok(Outcome {
                     registers: r,
                     steps,
+                    budget_used,
+                    reason: StopReason::Returned,
                 });
             }
             if let Some(&import) = self.imports.get(&GuestVa(r.rip)) {

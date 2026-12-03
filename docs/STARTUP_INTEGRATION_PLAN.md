@@ -105,3 +105,18 @@ Do not relax native mapping validation or silently switch address modes.
 Sparse materialization currently budgets only module bytes; #65 integration must
 reserve explicit process headroom in the same Memory for stacks/TLS. No second
 Memory can stand in for that missing budget.
+
+## Constructor call profile
+
+Independent primary-source review pins FreeBSD rtld to
+860f88a7be61798289bbb62fe80a243186c3c324: rtld.c lines 954-982 confirms TLS
+initialization after relocations and conditional main-CRT ownership;
+amd64/rtld_machdep.h lines 69-70 passes argc/argv/environ to constructors.
+The first execution bridge accepts explicit scalar argument values, not inferred
+console arguments. It keeps the original process argument frame untouched above
+the constructor stack entry; constructor calls use space below its red zone.
+No stack argument block is rebuilt between calls. A single total instruction/
+transition budget covers all calls and entry. Intermediate returns skip thread
+exit, explicit Exit fails initialization, and only actual return completes a call.
+Main initializer ownership must already have been chosen when constructing the
+Lifecycle. This bridge does not turn an unlinked image into a startup capability.

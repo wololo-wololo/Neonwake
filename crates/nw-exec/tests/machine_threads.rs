@@ -47,6 +47,14 @@ fn pool(memory: &Memory, base: u64, slots: usize) -> Arc<Mutex<ThreadPool>> {
     ))
 }
 fn setup(bytes: &[u8], native: bool, slots: usize) -> Setup {
+    setup_imports(bytes, native, slots, &[])
+}
+fn setup_imports(
+    bytes: &[u8],
+    native: bool,
+    slots: usize,
+    imports: &[(GuestVa, nw_exec::coordinator::ImportId)],
+) -> Setup {
     let base = NEXT.fetch_add(0x1000000, Ordering::Relaxed);
     let memory = Memory::with_backend(
         1 << 20,
@@ -71,7 +79,7 @@ fn setup(bytes: &[u8], native: bool, slots: usize) -> Setup {
     let machine = Machine::from_ranges(
         &memory,
         &[ByteRange::new(GuestVa(base), bytes.len() as u64).unwrap()],
-        &[],
+        imports,
     )
     .unwrap();
     let coordinator = Coordinator::start(
@@ -186,4 +194,174 @@ fn foreign_pool_and_machine_are_rejected_without_leaking_a_slot() {
     );
     close(&a);
     close(&b);
+}
+
+fn make_lifecycle(s: &Setup, offsets: &[u64]) -> nw_exec::init::Lifecycle {
+    use nw_exec::init::{InitCaps, InitModule, Lifecycle};
+    use nw_loader::container::{
+        dynamic::Initialization,
+        sparse::{ModulePlacement, Role},
+    };
+    let records: Vec<_> = offsets
+        .iter()
+        .map(|&offset| {
+            vec![Initialization {
+                tag: 12,
+                address: s.pc.0 + offset,
+                values: vec![],
+            }]
+        })
+        .collect();
+    let needed: Vec<_> = (0..offsets.len())
+        .map(|i| {
+            if i + 1 < offsets.len() {
+                vec![i + 1]
+            } else {
+                vec![]
+            }
+        })
+        .collect();
+    let modules: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(i, records)| InitModule {
+            placement: ModulePlacement {
+                ordinal: i,
+                role: if i == 0 { Role::Main } else { Role::Shared },
+                bias: 0,
+            },
+            needed: &needed[i],
+            records,
+        })
+        .collect();
+    Lifecycle::new(&modules, &s.memory, InitCaps::MAX, |_| true).unwrap()
+}
+#[test]
+fn initializers_share_tls_and_keep_the_original_argument_storage() {
+    use nw_exec::tls::ArgBlock;
+    let mut code = vec![0x90; 128];
+    let main = [
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x0f, 0x0f, 0xb6, 0x11,
+        0x48, 0x01, 0xd0, 0xc3,
+    ];
+    code[..main.len()].copy_from_slice(&main);
+    // Constructor changes argv[0][0] and increments TLS. Main must see both.
+    let ctor = [
+        0x48, 0x8b, 0x07, 0xc6, 0x00, 0x5a, 0x64, 0x48, 0x83, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff,
+        0x01, 0xc3,
+    ];
+    code[64..64 + ctor.len()].copy_from_slice(&ctor);
+    code[96..96 + ctor.len()].copy_from_slice(&ctor);
+    for native in [false, true] {
+        let s = setup(&code, native, 1);
+        let mut lifecycle = make_lifecycle(&s, &[64, 96]);
+        let req = EntryRequest {
+            target: s.pc,
+            kind: EntryKind::Call,
+            args: [
+                Arg::Argv,
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+                Arg::Value(0),
+            ],
+            block: Some(ArgBlock {
+                argv: &[b"a"],
+                envp: &[],
+                auxv: &[],
+            }),
+        };
+        let t = GuestThread::start(&s.coordinator, &s.pool, &req, 4).unwrap();
+        let args = t.entry().args;
+        let out = t
+            .run_initialized(&s.machine, &mut lifecycle, args, 100)
+            .unwrap();
+        assert_eq!(out.result, Ok(44 + u64::from(b'Z')));
+        assert_eq!(lifecycle.state(), nw_exec::init::State::Initialized);
+        assert_eq!(lifecycle.completed(), [1, 0]);
+        close(&s);
+    }
+}
+#[test]
+fn shared_budget_and_bad_constructor_prevent_process_entry() {
+    use nw_exec::init::{Error as InitError, State};
+    for native in [false, true] {
+        let s = setup(&[0xc3, 0xc3], native, 1);
+        let mut lifecycle = make_lifecycle(&s, &[0, 1]);
+        let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+        assert!(
+            matches!(t.run_initialized(&s.machine,&mut lifecycle,[0;6],4),Err(InitError::Failed(f)) if f.error==Error::Limit)
+        );
+        assert_eq!(lifecycle.completed(), [1]);
+        assert!(matches!(lifecycle.state(), State::InitFailed(_)));
+        close(&s);
+        let s = setup(&[0xc3], native, 1);
+        let mut lifecycle = make_lifecycle(&s, &[1]); // caller's permissive admission is not enough
+        let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+        assert!(matches!(
+            t.run_initialized(&s.machine, &mut lifecycle, [0; 6], 100),
+            Err(InitError::Unadmitted(_))
+        ));
+        assert_eq!(lifecycle.state(), State::InitAborted);
+        close(&s);
+    }
+}
+#[test]
+fn constructor_return_is_not_thread_exit_and_explicit_exit_is_not_success() {
+    use nw_exec::coordinator::{Call, ImportId, Reply};
+    const IMPORT: GuestVa = GuestVa(0x100000);
+    let mut code = vec![0x90; 64];
+    code[..6].copy_from_slice(&[0xb8, 43, 0, 0, 0, 0xc3]);
+    let mut ctor = vec![0x48, 0xb8];
+    ctor.extend_from_slice(&IMPORT.0.to_le_bytes());
+    ctor.extend_from_slice(&[0xff, 0xd0, 0xc3]);
+    code[32..32 + ctor.len()].copy_from_slice(&ctor);
+    for native in [false, true] {
+        for explicit_exit in [false, true] {
+            let s = setup_imports(&code, native, 1, &[(IMPORT, ImportId(1))]);
+            let mut life = make_lifecycle(&s, &[32]);
+            let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| t.run_initialized(&s.machine, &mut life, [0; 6], 100));
+                s.coordinator
+                    .wait_for_request(Duration::from_secs(3))
+                    .unwrap();
+                let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
+                let mut sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
+                let (id, call) = sealed.calls().next().unwrap();
+                assert!(matches!(call, Call::Import(_)));
+                s.coordinator.call_at_exit(&sealed, id).unwrap();
+                let reply = if explicit_exit {
+                    Reply::Exit { value: 0 }
+                } else {
+                    Reply::Return { rax: 7, rdx: 0 }
+                };
+                s.coordinator.respond(&mut sealed, id, reply).unwrap();
+                s.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+                if !explicit_exit {
+                    s.coordinator
+                        .wait_for_request(Duration::from_secs(3))
+                        .unwrap();
+                    let q = s.coordinator.quiesce(Duration::from_secs(3)).unwrap();
+                    let mut sealed = s.coordinator.seal(q).map_err(|e| e.1).unwrap();
+                    let (id, call) = sealed.calls().next().unwrap();
+                    assert_eq!(call, Call::Exiting { value: 43 });
+                    s.coordinator
+                        .respond(&mut sealed, id, Reply::Exit { value: 43 })
+                        .unwrap();
+                    s.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+                }
+                let out = worker.join().unwrap();
+                if explicit_exit {
+                    assert!(
+                        matches!(out,Err(nw_exec::init::Error::Failed(f)) if f.error==Error::Exited)
+                    );
+                } else {
+                    assert_eq!(out.unwrap().result, Ok(43));
+                }
+            });
+            close(&s);
+        }
+    }
 }
