@@ -199,6 +199,8 @@ fn branches_to_same_depth_starts_are_admitted_and_every_back_edge_is_polled() {
     assert!(audited(fixture::poll_preserves_flags()).is_ok());
     assert!(audited(fixture::jmp_poll_preserves_flags()).is_ok());
     assert!(audited(fixture::jmp_poll_preserves_arguments()).is_ok());
+    assert!(audited(fixture::jmp_with_zf_set()).is_ok());
+    assert!(audited(fixture::forward_jmp_with_zf_set()).is_ok());
     // Every condition code is admitted, backward, to itself and forward: the
     // poll preserves the flags.
     for condition in 0x70..=0x7f {
@@ -322,7 +324,7 @@ fn unpolled_control_flow_is_refused_with_a_typed_reason() {
             "unpolled-counter-branch",
         ),
         // Indirect JMP/CALL through registers and memory, near and far,
-        // with and without REX, and an import-shaped call at depth 0.
+        // with and without REX.
         (
             vec![0xff, 0xe0, 0xc3],
             Indirect,
@@ -358,11 +360,6 @@ fn unpolled_control_flow_is_refused_with_a_typed_reason() {
             Indirect,
             "unpolled-indirect-transfer",
         ),
-        (
-            vec![0xff, 0x15, 0, 0, 0, 0, 0xc3],
-            Indirect,
-            "unpolled-indirect-transfer",
-        ),
         // A direct intra-image call, including to itself (recursion).
         (vec![0xe8, 0, 0, 0, 0, 0xc3], Call, "unpolled-call"),
         (
@@ -392,12 +389,24 @@ fn unpolled_control_flow_is_refused_with_a_typed_reason() {
         vec![0xff, 0xcb, 0xc3],
         vec![0xf3, 0x90, 0xc3],
         vec![0xa4, 0xc3],
+        // REX before F3 is not a REX prefix of the string instruction.
+        vec![0x48, 0xf3, 0xab, 0xc3],
     ] {
         assert_eq!(
             audited(bytes.clone()),
             Err(Error::UnsupportedInstruction),
             "{bytes:02x?}"
         );
+    }
+    // An import-shaped call (`call [rip+disp32]`) at a stack depth other
+    // than 8 is a stack error, at depth 0 and inside a balanced frame.
+    for bytes in [
+        vec![0xff, 0x15, 0, 0, 0, 0, 0xc3],
+        vec![
+            0x48, 0x83, 0xec, 8, 0x48, 0x83, 0xc4, 8, 0xff, 0x15, 0, 0, 0, 0, 0xc3,
+        ],
+    ] {
+        assert_eq!(audited(bytes.clone()), Err(Error::Stack), "{bytes:02x?}");
     }
 }
 

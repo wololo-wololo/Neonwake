@@ -387,10 +387,14 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     for (e, edge) in f::EDGES.into_iter().enumerate().skip(1) {
         for v in 0..4 {
             let index = spin_at(e, v);
-            debug_assert_eq!(index, functions.len());
+            assert_eq!(index, functions.len(), "spin_at must match the push order");
             functions.push(f::spin(at(index as u64), v % 2 == 1, v >= 2, edge));
         }
     }
+    // JMPs taken with ZF set (back-edge, forward): functions 33 and 34.
+    let zf = functions.len();
+    functions.push(f::jmp_with_zf_set());
+    functions.push(f::forward_jmp_with_zf_set());
     let (program, declarations) = f::load(&functions)?;
     let memory = program.memory();
     let baseline = memory.stats()?;
@@ -421,6 +425,10 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
                 ensure(value == 3 * n && jmp == value)?;
             }
         }
+        // A JMP is unconditional: taken with ZF set, back and forward.
+        let back = runtime.run(declarations[zf].address, [0; 6], &[], idle())?;
+        let forward = runtime.run(declarations[zf + 1].address, [0; 6], &[], idle())?;
+        ensure(back == 9 && forward == 0)?;
         ensure(runtime.safepoint_polls() == polls)?;
         // Three slow polls per forced check, none on the fast path: `Jnz`
         // back-edges, then `JMP` back-edges and a conditional self-loop.
@@ -640,7 +648,7 @@ fn loops(rounds: usize) -> Result<(), nw_exec::Error> {
     memory.shutdown()?;
     ensure(memory.stats()? == MemoryStats::default())?;
     println!(
-        "loops passed rounds={rounds} counts=24 preserved=18 cancelled=8 coordinator=12 sticky=2 exits=3 callback=1 tls-error=2 max-quiesce-us={}",
+        "loops passed rounds={rounds} counts=26 preserved=18 cancelled=8 coordinator=12 sticky=2 exits=3 callback=1 tls-error=2 max-quiesce-us={}",
         slowest.get().as_micros()
     );
     Ok(())

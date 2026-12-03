@@ -295,6 +295,22 @@ pub fn jmp_poll_preserves_arguments() -> Vec<u8> {
     code.extend_from_slice(&[0x48, 0x83, 0xc0, 21, 0xc3]);
     code
 }
+/// Returns 9: `mov eax, 0; mov edi, 2; L: add rax, 3; dec edi; js E;
+/// jmp L; E: ret`. Its second `JMP` back-edge runs with ZF set, so a `JMP`
+/// translated as any `Jcc` on ZF returns another value.
+pub fn jmp_with_zf_set() -> Vec<u8> {
+    vec![
+        0xb8, 0, 0, 0, 0, 0xbf, 2, 0, 0, 0, 0x48, 0x83, 0xc0, 3, 0xff, 0xcf, 0x78, 2, 0xeb, 0xf6,
+        0xc3,
+    ]
+}
+/// Returns 0: `mov eax, 1; dec eax; jmp E; mov eax, 7; E: ret`, a forward
+/// `JMP` taken with ZF set.
+pub fn forward_jmp_with_zf_set() -> Vec<u8> {
+    vec![
+        0xb8, 1, 0, 0, 0, 0xff, 0xc8, 0xeb, 5, 0xb8, 7, 0, 0, 0, 0xc3,
+    ]
+}
 /// Appends `jnz` from the end of `code` back to offset `target`.
 fn back_edge(code: &mut Vec<u8>, target: usize, near: bool) {
     branch_to(code, target, near, Some(5));

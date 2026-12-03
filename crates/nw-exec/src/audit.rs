@@ -283,33 +283,59 @@ fn resolve(starts: &[u16], target: usize, stack: usize) -> Result<usize, Error> 
     Ok(usize::from(start >> 1))
 }
 
-/// Emits the guest branch `kind` from the instruction at `at` (`length`
-/// bytes) with `displacement`. A branch to an instruction start at or before
-/// itself (a back-edge, including a self-loop) is preceded by a safepoint
-/// poll and resolved at once. A forward branch cannot close a cycle, so it
-/// gets no poll: its rel32 is recorded in `forward` with its target and
-/// depth, and resolved by `translate` once every start is known. Targets
-/// outside the function are rejected.
+/// A forward branch's rel32, resolved once every instruction start is known.
+struct Forward {
+    /// Where the rel32 is in the translation.
+    offset: usize,
+    /// The guest instruction start it targets.
+    target: usize,
+    /// The branch's guest stack depth, which the target must have.
+    stack: usize,
+}
+
+/// The direct branch `tail` starts with, if any: its length, displacement
+/// and kind (`Jcc` or `JMP`, rel8 or rel32).
+fn direct_branch(tail: &[u8]) -> Option<(usize, i64, Branch)> {
+    let rel32 = |d: &[u8]| i32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+    match tail {
+        [0xeb, d, ..] => Some((2, *d as i8 as i64, Branch::Always)),
+        [opcode @ 0x70..=0x7f, d, ..] => Some((2, *d as i8 as i64, Branch::If(opcode & 15))),
+        [0xe9, d @ ..] if d.len() >= 4 => Some((5, rel32(d), Branch::Always)),
+        [0x0f, opcode @ 0x80..=0x8f, d @ ..] if d.len() >= 4 => {
+            Some((6, rel32(d), Branch::If(opcode & 15)))
+        }
+        _ => None,
+    }
+}
+
+/// Emits the guest branch `kind` from the instruction at `at` to guest
+/// offset `target`. A branch to an instruction start at or before itself (a
+/// back-edge, including a self-loop) is preceded by a safepoint poll and
+/// resolved at once. A forward branch cannot close a cycle, so it gets no
+/// poll: its rel32 is recorded in `forward` and resolved by `translate` once
+/// every start is known. Targets outside the function are rejected.
 #[allow(clippy::too_many_arguments)]
 fn branch(
     out: &mut Vec<u8>,
     polls: &mut Vec<usize>,
-    forward: &mut Vec<(usize, usize, usize)>,
+    forward: &mut Vec<Forward>,
     starts: &[u16],
     at: usize,
-    length: usize,
-    displacement: i64,
+    target: i64,
     kind: Branch,
     stack: usize,
 ) -> Result<(), Error> {
-    let target = (at + length) as i64 + displacement;
     if target < 0 || target >= starts.len() as i64 {
         return Err(Error::UnsupportedInstruction);
     }
     let target = target as usize;
     if target > at {
         kind.opcode(out);
-        forward.push((out.len(), target, stack));
+        forward.push(Forward {
+            offset: out.len(),
+            target,
+            stack,
+        });
         out.extend_from_slice(&[0; 4]);
         return Ok(());
     }
@@ -367,7 +393,7 @@ fn translate(
     let mut imports = Vec::new();
     let mut tls = Vec::new();
     let mut polls = Vec::new();
-    // Forward branches to resolve at the end: (rel32 offset, target, depth).
+    // Forward branches to resolve at the end.
     let mut forward = Vec::new();
     // O(B) index of instruction starts for branch targets, two bytes per
     // input byte.
@@ -379,13 +405,35 @@ fn translate(
         // Fits: out.len() <= the cap minus MAX_EXPANSION (checked above).
         starts[at] = (out.len() as u16) << 1 | u16::from(stack == 8);
         let tail = &bytes[at..];
+        // Jcc and JMP, rel8 and rel32. Back-edges (including self-loops)
+        // are polled; forward branches need no poll (see `branch`).
+        if let Some((length, displacement, kind)) = direct_branch(tail) {
+            let target = (at + length) as i64 + displacement;
+            branch(
+                &mut out,
+                &mut polls,
+                &mut forward,
+                &starts,
+                at,
+                target,
+                kind,
+                stack,
+            )?;
+            at += length;
+            continue;
+        }
         let length;
         match tail {
             [0xc3] if stack == 0 => {
                 out.extend_from_slice(&[0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0, 0xc3]);
                 // Every instruction start is now known: resolve forward
                 // branches, O(1) each.
-                for (offset, target, stack) in forward {
+                for Forward {
+                    offset,
+                    target,
+                    stack,
+                } in forward
+                {
                     let to = resolve(&starts, target, stack)?;
                     let displacement = to as i64 - (offset + 4) as i64;
                     out[offset..offset + 4].copy_from_slice(&(displacement as i32).to_le_bytes());
@@ -412,60 +460,6 @@ fn translate(
             // DEC of a volatile register (eax, ecx, edx, esi, edi), 32 or 64 bit.
             [0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 2,
             [0x48, 0xff, 0xc8..=0xca | 0xce | 0xcf, ..] => length = 3,
-            // Jcc and JMP, rel8 and rel32. Back-edges (including self-loops)
-            // are polled; forward branches need no poll (see `branch`).
-            [opcode @ (0x70..=0x7f | 0xeb), displacement, ..] => {
-                let kind = match opcode {
-                    0xeb => Branch::Always,
-                    _ => Branch::If(opcode & 15),
-                };
-                let displacement = *displacement as i8 as i64;
-                branch(
-                    &mut out,
-                    &mut polls,
-                    &mut forward,
-                    &starts,
-                    at,
-                    2,
-                    displacement,
-                    kind,
-                    stack,
-                )?;
-                at += 2;
-                continue;
-            }
-            [0x0f, opcode @ 0x80..=0x8f, a, b, c, d, ..] => {
-                let displacement = i32::from_le_bytes([*a, *b, *c, *d]) as i64;
-                branch(
-                    &mut out,
-                    &mut polls,
-                    &mut forward,
-                    &starts,
-                    at,
-                    6,
-                    displacement,
-                    Branch::If(opcode & 15),
-                    stack,
-                )?;
-                at += 6;
-                continue;
-            }
-            [0xe9, a, b, c, d, ..] => {
-                let displacement = i32::from_le_bytes([*a, *b, *c, *d]) as i64;
-                branch(
-                    &mut out,
-                    &mut polls,
-                    &mut forward,
-                    &starts,
-                    at,
-                    5,
-                    displacement,
-                    Branch::Always,
-                    stack,
-                )?;
-                at += 5;
-                continue;
-            }
             [0x05, _, _, _, _, ..] => length = 5,
             // Only expose alignment, not a raw host stack pointer.
             [0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f, ..] => length = 6,
@@ -541,6 +535,8 @@ fn translate(
             {
                 length = 5
             }
+            // An import call at a depth other than `IMPORT_DEPTH`.
+            [0xff, 0x15, _, _, _, _, ..] => return Err(Error::Stack),
             // Typed refusals (#63): each form can run without bound and
             // without reaching a poll. See `Unpolled` for each decision.
             [0xe0..=0xe3, ..] | [0x67, 0xe3, ..] => {
