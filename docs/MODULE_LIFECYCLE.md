@@ -56,9 +56,9 @@ lifecycle excludes dynamic load and unload. These requests stop the run.
 - **Evidence.** Every refusal is returned, and the first one is retained
   (`first_stop`) with its operation, reason and the raw identifier (zero for
   image operations). Later refusals never replace it. No refusal is a guest
-  error code: the dispatcher change will end the run with it, preserving the
-  existing import-phase failure report (logical PC and import token; see
-  [startup failure reports](STARTUP_FAILURE_REPORTS.md)).
+  error code: the dispatcher ends the run with it as the session's primary
+  cause (see [startup failure reports](STARTUP_FAILURE_REPORTS.md); host
+  service stops carry no invented guest PC).
 
 ## Research
 
