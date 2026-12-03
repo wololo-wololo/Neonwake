@@ -383,20 +383,29 @@ flow; its arguments are taken from the workgroup's first invocation.
    allocation words below.
    - **Decision:** a program whose total exceeds `maxMeshSharedMemorySize`
      (`V:chapters/limits.adoc:2445-2448`) is rejected, naming that limit. Guest LDS is
-     undefined at launch, so it is not zeroed. Invocation 0 initialises the allocation
-     words before one entry barrier.
+     undefined at launch, so it is not zeroed.
+   - **Decision:** invocation 0 zeroes the allocation words (counts and the subgroup
+     "request seen" flag), then one entry workgroup barrier runs. Because: this
+     initialises them explicitly, so the pipeline does not need the
+     `shaderZeroInitializeWorkgroupMemory` feature.
 4. **GS_ALLOC_REQ** lowers to a store of M0[10:0] and M0[22:12] into the allocation
-   words, plus a "request seen" flag.
+   words. It also sets the subgroup "request seen" flag (workgroup memory) and a
+   per-wave "requested" flag (a private variable, uniform across the wave).
    - `s_sendmsg` is scalar. It runs whenever the wave reaches it, whatever EXEC holds
      [inference from the scalar model]. Under Paired, it is emitted once per guest wave.
    - **Decision:** each of the following sets a diagnostic and culls the whole subgroup:
      - a second request in one subgroup;
      - counts above T;
      - vertices = 0 with primitives > 0;
-     - an `exp` issued while the flag is clear (export before request).
+     - an `exp` issued while the exporting wave's own "requested" flag is clear
+       (export before request).
 
      Because: the guest hardware hangs or misbehaves there (§3), and culling the
      subgroup is deterministic. This is a diagnostic, not an emulation.
+   - **Decision:** export-before-request is detected per wave only. An export in one
+     wave before another wave's request is not detected, and this is recorded as a
+     deviation (§10). Because: checking order across waves would need a cross-wave
+     ordering that the guest program does not provide; such a check would race.
    - **Decision:** a subgroup that ends without a request uses (V_in, P_in) when
      `PRIMGEN_PASSTHRU_NO_MSG = 1`. Otherwise it uses counts 0 plus a diagnostic.
      Because: only the no-message mode defines the implicit allocation (§3).
@@ -458,6 +467,12 @@ flow; its arguments are taken from the workgroup's first invocation.
    - Clip and cull distances (`CLIP_DIST_ENA_*`, `CULL_DIST_ENA_*`,
      `VS_OUT_CCDIST0/1_VEC_ENA`) → `ClipDistance` / `CullDistance`.
    - `PointSize` is written only when `USE_VTX_POINT_SIZE` is set.
+   - **Decision:** the first lowering slice refuses point output (`OUTPRIM_TYPE = 0`).
+     Because:
+     - without a per-vertex size, the guest point size comes from `PA_SU_POINT_SIZE`
+       (`0x028A00`: `HEIGHT` [15:0], `WIDTH` [31:16]; `regs`), which is not decoded yet;
+     - a mesh point with no `PointSize` write gets the 1.0 default only when
+       `maintenance5` is enabled (`V:chapters/interfaces.adoc:4155-4178`).
    - **Decision:** reject the following by name. Mesh layer and viewport are
      per-primitive, Vulkan has no edge flags, and the rate and width have no per-vertex
      mesh equivalent; each needs its own fixture before support.
@@ -523,6 +538,9 @@ flow; its arguments are taken from the workgroup's first invocation.
   request, or a missing request outside no-message mode. All are diagnosed and culled
   (§9.4), based on Mesa's hang notes, not a hardware document.
 - Whether ended waves leave the `s_barrier` count (§9.6).
+- An export in one wave before another wave's GS_ALLOC_REQ is not detected (§9.4).
+  This is a known deviation, since per-wave detection cannot order waves against each
+  other.
 - The guest's clear-state buffer contents (§6). Cleared registers decode to the GFX10.3
   values of the kernel table `clearstate_gfx10.h` until #19 captures confirm them,
   in aggregate only.
