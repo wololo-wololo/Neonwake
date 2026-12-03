@@ -292,6 +292,24 @@ impl<A: Fn(GuestVa) -> bool> Builder<'_, A> {
             .ok_or(Error::Address { module, phase })
     }
 
+    /// The relocated, word-aligned, non-wrapping span of a nonempty array
+    /// record. Shared by loader-read and CRT-delegated arrays. O(1).
+    fn span(
+        &self,
+        module: usize,
+        record: &Initialization,
+        phase: Phase,
+    ) -> Result<nw_memory::ByteRange, Error> {
+        let start = self.address(module, record.address, phase)?;
+        // values.len() <= MAX_ARRAY_ENTRIES, checked by the caps pass.
+        let bytes = record.values.len() as u64 * WORD;
+        if !start.is_multiple_of(WORD) {
+            return Err(Error::Address { module, phase });
+        }
+        nw_memory::ByteRange::new(GuestVa(start), bytes)
+            .map_err(|_| Error::Address { module, phase })
+    }
+
     /// Reads one array's entries and appends the calls it makes, skipping the
     /// entries FreeBSD rtld skips. `reverse` yields the entries last to first.
     fn array(
@@ -306,15 +324,10 @@ impl<A: Fn(GuestVa) -> bool> Builder<'_, A> {
         let Some(record) = record.filter(|_| count != 0) else {
             return Ok(());
         };
-        let start = self.address(module, record.address, phase)?;
-        // count <= MAX_ARRAY_ENTRIES, checked by the caps pass.
-        let bytes = count as u64 * WORD;
-        if !start.is_multiple_of(WORD) || start.checked_add(bytes).is_none() {
-            return Err(Error::Address { module, phase });
-        }
-        let mut raw = vec![0u8; bytes as usize];
+        let span = self.span(module, record, phase)?;
+        let mut raw = vec![0u8; span.len() as usize];
         self.memory
-            .read_exact(GuestVa(start), &mut raw)
+            .read_exact(span.start(), &mut raw)
             .map_err(|error| Error::Memory {
                 module,
                 phase,
@@ -507,19 +520,7 @@ impl Lifecycle {
                 .get(DT_PREINIT_ARRAY)
                 .ok_or(Error::PreinitOwnership { module })?;
             let init = r.get(DT_INIT).ok_or(Error::PreinitOwnership { module })?;
-            let start = b.address(module, preinit.address, Phase::Preinit)?;
-            let array =
-                nw_memory::ByteRange::new(GuestVa(start), preinit.values.len() as u64 * WORD)
-                    .map_err(|_| Error::Address {
-                        module,
-                        phase: Phase::Preinit,
-                    })?;
-            if !start.is_multiple_of(WORD) {
-                return Err(Error::Address {
-                    module,
-                    phase: Phase::Preinit,
-                });
-            }
+            let array = b.span(module, preinit, Phase::Preinit)?;
             shared_preinit.push(DelegatedPreinit {
                 module,
                 array,
