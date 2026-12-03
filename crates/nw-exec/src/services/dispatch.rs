@@ -339,7 +339,7 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
-    /// Local users and input devices; none until [`Self::with_local`].
+    /// Local users and input devices; none until [`Self::set_local`].
     local: Local,
 }
 
@@ -453,9 +453,8 @@ impl Dispatcher {
     /// Supplies the session's local users and input source. Without it
     /// there is no user (ENOENT) and no input source (ENODEV). Call it
     /// before the first guest call: it replaces all user and device state.
-    pub fn with_local(mut self, local: Local) -> Self {
+    pub fn set_local(&mut self, local: Local) {
         self.local = local;
-        self
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
