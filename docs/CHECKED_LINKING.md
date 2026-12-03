@@ -63,7 +63,10 @@ TLS IDs are minted by that exact plan, not derived from supplied-module ordinals
 The concrete service catalog requires implemented status, a matching handler and
 exact signature. Complete abstract families must use one module/library/version
 scope: files; events; mutexes; and the combined threads/keys/errno family. Mixed
-guest/catalog candidates reject. This conservative policy does not prove a
+guest/catalog candidates reject. Family completeness compares one fixed-width
+service bit set per scope against a compile-time table, O(1) per group; a build
+assertion fails if `Service::ALL` stops being dense or outgrows that width, so a
+new service cannot overflow it. This conservative policy does not prove a
 console ABI mapping. A separate exact module-coverage manifest is required;
 finding one service never supplies an entire dependency implicitly. ELF DT_NEEDED
 coverage by HLE remains unsupported. No allocator, FILE-object or other service
