@@ -133,7 +133,8 @@ thread-ID VGPR count and the LDS size (512-byte blocks, as Mesa's public
 gfx7+ compute code uses), plus each user-data word. Missing RSRC1, RSRC2 or
 any user-data word the program receives fails with `MissingState`.
 Scratch, trap handlers, exception enables, the thread-group-size SGPR,
-`TIDIG_COMP_CNT` 3 and reserved bit 31 fail with `Unsupported`: each changes
+`TIDIG_COMP_CNT` 3 and reserved bit 31 fail with `Unsupported`, as do RSRC1's
+privileged, debug and user-debug modes and its reserved bits 28:27: each changes
 the launch in a way nothing models yet. Field positions follow Mesa's public
 gfx10.3 register database.
 

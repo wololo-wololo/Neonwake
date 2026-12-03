@@ -225,6 +225,23 @@ fn launches_refuse_missing_and_unmodelled_state() {
         unsupported("COMPUTE_PGM_RSRC2 bit 31")
     );
     assert_eq!(launch(Some([0, 17 << 1]), &[]), unsupported("USER_SGPR"));
+    assert_eq!(launch(Some([1 << 20, 0]), &[]), unsupported("PRIV"));
+    assert_eq!(launch(Some([1 << 22, 0]), &[]), unsupported("DEBUG_MODE"));
+    assert_eq!(launch(Some([1 << 25, 0]), &[]), unsupported("CDBG_USER"));
+    for bit in [27, 28] {
+        assert_eq!(
+            launch(Some([1 << bit, 0]), &[]),
+            unsupported("COMPUTE_PGM_RSRC1 bits 28:27")
+        );
+    }
+    // The float mode, clamp, IEEE and FP16 overflow fields, and the
+    // scheduling hints (priority, bulky, WGP mode, memory order, forward
+    // progress), pass through.
+    let modelled = 0xFF << 12 | 1 << 21 | 1 << 23 | 1 << 26 | 3 << 10 | 1 << 24 | 7 << 29;
+    assert_eq!(
+        launch(Some([modelled, 0]), &[]).map(|l| l.rsrc1),
+        Ok(modelled)
+    );
 }
 
 #[test]

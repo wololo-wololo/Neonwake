@@ -24,7 +24,8 @@ use nw_memory::GuestVa;
 /// [`crate::decode::reg`]. Offsets follow Mesa's public gfx10.3 register
 /// database (`src/amd/registers/gfx103.json`).
 pub mod reg {
-    /// FLOAT_MODE (19:12), DX10_CLAMP (21), IEEE_MODE (23), FP16_OVFL (26).
+    /// FLOAT_MODE (19:12), PRIV (20), DX10_CLAMP (21), DEBUG_MODE (22),
+    /// IEEE_MODE (23), CDBG_USER (25), FP16_OVFL (26), reserved (28:27).
     pub const COMPUTE_PGM_RSRC1: u32 = 0x212;
     /// SCRATCH_EN (0), USER_SGPR (5:1), TRAP_PRESENT (6), TGID_X/Y/Z_EN
     /// (7, 8, 9), TG_SIZE_EN (10), TIDIG_COMP_CNT (12:11), EXCP_EN_MSB
@@ -194,6 +195,20 @@ impl<'a> Ordered<'a> {
         let rsrc1 = sh(reg::COMPUTE_PGM_RSRC1, "COMPUTE_PGM_RSRC1")?;
         let rsrc2 = sh(reg::COMPUTE_PGM_RSRC2, "COMPUTE_PGM_RSRC2")?;
         let unsupported = |field| Err(LaunchError::Unsupported { field });
+        // Privileged, debug and user-debug modes change what the program may
+        // do and when it halts; the reserved bits have no defined meaning.
+        if rsrc1 >> 20 & 1 != 0 {
+            return unsupported("PRIV");
+        }
+        if rsrc1 >> 22 & 1 != 0 {
+            return unsupported("DEBUG_MODE");
+        }
+        if rsrc1 >> 25 & 1 != 0 {
+            return unsupported("CDBG_USER");
+        }
+        if rsrc1 >> 27 & 3 != 0 {
+            return unsupported("COMPUTE_PGM_RSRC1 bits 28:27");
+        }
         if rsrc2 & 1 != 0 {
             return unsupported("SCRATCH_EN");
         }
