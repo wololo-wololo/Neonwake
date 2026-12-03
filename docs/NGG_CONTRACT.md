@@ -379,33 +379,44 @@ flow; its arguments are taken from the workgroup's first invocation.
    - **Decision:** the formula is for wave64 and is keyed on `GS_W32_EN`; programs with
      `GS_W32_EN = 1` are rejected by name for now. Because: all 160 vertex-side programs
      in the census are wave64 (#88), and wave32 needs its own fixture.
-3. **Workgroup memory.** Host workgroup memory = `LDS_SIZE` × 512 B (§2.2) plus the
-   allocation words below.
+3. **Workgroup memory.** Host workgroup memory = `LDS_SIZE` × 512 B (§2.2) plus four
+   allocation words:
+
+   | Word | Content |
+   |---|---|
+   | 0 | vertex count |
+   | 1 | primitive count |
+   | 2 | requests seen (count) |
+   | 3 | `ORDER`: set if the requesting wave exported before its request |
+
    - **Decision:** a program whose total exceeds `maxMeshSharedMemorySize`
      (`V:chapters/limits.adoc:2445-2448`) is rejected, naming that limit. Guest LDS is
      undefined at launch, so it is not zeroed.
-   - **Decision:** invocation 0 zeroes the allocation words (counts and the subgroup
-     "request seen" flag), then one entry workgroup barrier runs. Because: this
-     initialises them explicitly, so the pipeline does not need the
-     `shaderZeroInitializeWorkgroupMemory` feature.
-4. **GS_ALLOC_REQ** lowers to a store of M0[10:0] and M0[22:12] into the allocation
-   words. It also sets the subgroup "request seen" flag (workgroup memory) and a
-   per-wave "requested" flag (a private variable, uniform across the wave).
+   - **Decision:** invocation 0 zeroes the four allocation words, then one entry
+     workgroup barrier runs. Because: this initialises them explicitly, so the pipeline
+     does not need the `shaderZeroInitializeWorkgroupMemory` feature.
+4. **GS_ALLOC_REQ** lowers to a store of M0[10:0] and M0[22:12] into words 0–1 and an
+   increment of word 2.
    - `s_sendmsg` is scalar. It runs whenever the wave reaches it, whatever EXEC holds
      [inference from the scalar model]. Under Paired, it is emitted once per guest wave.
-   - **Decision:** each of the following sets a diagnostic and culls the whole subgroup:
-     - a second request in one subgroup;
+   - Every export instruction sets a private "exported" flag in each invocation. The flag
+     is set regardless of EXEC, so it is uniform across the wave. At GS_ALLOC_REQ, if the
+     sending wave has already exported, lane 0 sets `ORDER` with an atomic OR.
+   - **Decision:** the epilogue treats each of the following as a bad allocation
+     (diagnostic `MESH_ALLOCATION`) and culls the whole subgroup:
+     - more than one request;
      - counts above T;
      - vertices = 0 with primitives > 0;
-     - an `exp` issued while the exporting wave's own "requested" flag is clear
-       (export before request).
+     - `ORDER` set.
 
      Because: the guest hardware hangs or misbehaves there (§3), and culling the
      subgroup is deterministic. This is a diagnostic, not an emulation.
-   - **Decision:** export-before-request is detected per wave only. An export in one
-     wave before another wave's request is not detected, and this is recorded as a
-     deviation (§10). Because: checking order across waves would need a cross-wave
-     ordering that the guest program does not provide; such a check would race.
+   - **Decision:** export-before-request is detected only for the wave that sends the
+     request, when it exported before its own request. Exports by other waves before
+     the request are not detected, and this is recorded as a deviation (§10). Because:
+     only one wave sends GS_ALLOC_REQ, so a per-wave check would flag every export of
+     the other waves. Ordering exports across waves would need a cross-wave ordering
+     that the guest program does not provide, so such a check would race.
    - **Decision:** a subgroup that ends without a request uses (V_in, P_in) when
      `PRIMGEN_PASSTHRU_NO_MSG = 1`. Otherwise it uses counts 0 plus a diagnostic.
      Because: only the no-message mode defines the implicit allocation (§3).
@@ -538,9 +549,10 @@ flow; its arguments are taken from the workgroup's first invocation.
   request, or a missing request outside no-message mode. All are diagnosed and culled
   (§9.4), based on Mesa's hang notes, not a hardware document.
 - Whether ended waves leave the `s_barrier` count (§9.6).
-- An export in one wave before another wave's GS_ALLOC_REQ is not detected (§9.4).
-  This is a known deviation, since per-wave detection cannot order waves against each
-  other.
+- Exports by waves other than the requesting one, issued before GS_ALLOC_REQ, are not
+  detected (§9.4). This is a known deviation: only the requesting wave's own
+  export-then-request order is checked (`ORDER`), because ordering across waves would
+  race.
 - The guest's clear-state buffer contents (§6). Cleared registers decode to the GFX10.3
   values of the kernel table `clearstate_gfx10.h` until #19 captures confirm them,
   in aggregate only.
