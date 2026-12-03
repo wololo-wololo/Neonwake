@@ -398,16 +398,17 @@ fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
     c.finish().unwrap();
 }
 
+/// Model driver. Completion advances only when a test sets `done`.
 #[derive(Default)]
-struct Fake {
-    done: u64,
-    retired: usize,
+pub(crate) struct Fake {
+    pub(crate) done: u64,
+    pub(crate) retired: usize,
     calls: usize,
     submit_error: Option<bool>,
-    read_error: Option<Error>,
+    pub(crate) read_error: Option<Error>,
     finish_error: bool,
     prepare_error: bool,
-    query_error: bool,
+    pub(crate) query_error: bool,
     retire_error: bool,
     truncate: bool,
 }
@@ -433,6 +434,15 @@ impl Driver for Fake {
                         w.copy_from_slice(
                             &(v.wrapping_mul(3).wrapping_add(i as u32) ^ 0xa5a5a5a5).to_le_bytes(),
                         );
+                    }
+                }
+                Operation::Fill { target, value } => {
+                    let s = p.slices[target];
+                    for w in bytes[s.group][s.offset..s.offset + s.len]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *w = value.to_le_bytes();
                     }
                 }
                 // Lifetime-only model: pointer semantics are checked independently
@@ -947,4 +957,82 @@ fn only_output_groups_are_charged_for_readback() {
     c.poll().unwrap();
     assert_eq!(c.stats.live_bytes, 0);
     assert_eq!(m.pending_operations(), Ok(0));
+}
+
+#[test]
+fn observed_poll_reports_each_publication_with_its_exact_versions() {
+    let memory = Memory::with_backend(256, Backend::Model);
+    let id = memory.allocate(64).unwrap();
+    let mapping = memory
+        .map(
+            ByteRange::new(GuestVa(0), 64).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let binding = Binding {
+        mapping,
+        range: ByteRange::new(GuestVa(8), 16).unwrap(),
+        write: true,
+    };
+    let other = memory.allocate(16).unwrap();
+    let input = memory
+        .map(
+            ByteRange::new(GuestVa(512), 16).unwrap(),
+            other,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    let read = Binding {
+        mapping: input,
+        range: input.range(),
+        write: false,
+    };
+    let version = |mapping| {
+        memory
+            .try_lease_read(mapping)
+            .unwrap()
+            .backing_version()
+            .unwrap()
+    };
+    let (backing, base) = version(binding.mapping);
+    let mut core = Core::new(Fake::default(), memory.clone(), 4, 4096).unwrap();
+    let op = [Operation::Transform { words: 0 }];
+    let first = core.submit(&[binding, read], &op).unwrap();
+    let mut seen = Vec::new();
+    core.poll_observed(&mut |p| seen.push((p.token, p.outputs.to_vec())))
+        .unwrap();
+    assert!(seen.is_empty(), "nothing completed yet");
+    core.driver.done = 1;
+    core.poll_observed(&mut |p| {
+        // Observed between this publication and any later one.
+        assert_eq!(
+            memory
+                .try_lease_read(binding.mapping)
+                .unwrap()
+                .backing_version()
+                .unwrap(),
+            (backing, base + 1)
+        );
+        seen.push((p.token, p.outputs.to_vec()));
+    })
+    .unwrap();
+    let second = core.submit(&[binding], &op).unwrap();
+    let third = core.submit(&[read], &op[..0]);
+    assert!(third.is_err(), "operations are required");
+    core.driver.done = 2;
+    core.poll_observed(&mut |p| seen.push((p.token, p.outputs.to_vec())))
+        .unwrap();
+    // The read-only backing is never listed as an output.
+    assert_eq!(
+        seen,
+        vec![
+            (first, vec![(backing, base + 1)]),
+            (second, vec![(backing, base + 2)])
+        ]
+    );
+    assert_eq!(version(binding.mapping), (backing, base + 2));
+    core.finish().unwrap();
 }

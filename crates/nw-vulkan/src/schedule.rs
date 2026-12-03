@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub const MAX_BINDINGS: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
@@ -167,6 +167,8 @@ struct Ownership {
     table_lease: Option<nw_memory::MappingSnapshot>,
     publications: Vec<Publication>,
     parts: Vec<Vec<Part>>,
+    /// Each output backing and the version its publication will create.
+    outputs: Vec<(BackingId, u64)>,
     _leases: Vec<CpuLease>,
 }
 struct Submitted {
@@ -174,6 +176,7 @@ struct Submitted {
     completions: Vec<Completion>,
     settled: usize,
     parts: Vec<Vec<Part>>,
+    outputs: Vec<(BackingId, u64)>,
     _leases: Vec<CpuLease>,
 }
 impl Ownership {
@@ -196,6 +199,7 @@ impl Ownership {
             completions,
             settled: 0,
             parts: self.parts,
+            outputs: self.outputs,
             _leases: self._leases,
         })
     }
@@ -381,10 +385,11 @@ fn prepare(
         table_lease: None,
         publications: Vec::new(),
         parts: Vec::new(),
+        outputs: Vec::new(),
         _leases: Vec::new(),
     };
     let mut total = 0usize;
-    for (_, mut entries) in groups {
+    for (id, mut entries) in groups {
         entries.sort_by_key(|e| e.2);
         let start = entries[0].2;
         let end = entries
@@ -433,6 +438,9 @@ fn prepare(
                 .publications
                 .push(memory.begin_publication_ranges(&ranges, version)?);
             ownership.parts.push(parts);
+            // A version-checked publication advances its backing exactly once.
+            let published = version.checked_add(1).ok_or(Error::Capacity)?;
+            ownership.outputs.push((id, published));
         }
         plan.inputs.push(input);
     }
@@ -516,6 +524,15 @@ pub struct Token {
     epoch: u64,
     value: u64,
 }
+/// One submission's completed publication, reported by
+/// [`Scheduler::poll_observed`] after its bytes became CPU-visible and before
+/// any later submission publishes. Each output backing appears once, with the
+/// canonical version this publication created.
+#[derive(Clone, Copy, Debug)]
+pub struct Published<'a> {
+    pub token: Token,
+    pub outputs: &'a [(BackingId, u64)],
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Submitted,
@@ -556,6 +573,14 @@ pub(crate) struct Core<D: Driver> {
     forgotten: u64,
 }
 impl<D: Driver> Core<D> {
+    #[cfg(test)]
+    pub(crate) fn driver_mut(&mut self) -> &mut D {
+        &mut self.driver
+    }
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> Stats {
+        self.stats
+    }
     fn fail(&mut self, error: Error) -> Error {
         self.failure = Some(error);
         self.closing = true;
@@ -722,6 +747,12 @@ impl<D: Driver> Core<D> {
         })
     }
     pub fn poll(&mut self) -> Result<Stats, Error> {
+        self.poll_observed(&mut |_| {})
+    }
+    pub fn poll_observed(
+        &mut self,
+        observer: &mut dyn FnMut(Published<'_>),
+    ) -> Result<Stats, Error> {
         if let Some(e) = self.failure {
             return Err(e);
         }
@@ -768,7 +799,19 @@ impl<D: Driver> Core<D> {
                         self.forgotten = value;
                     }
                 }
-                None => self.stats.published = p.value,
+                None => {
+                    self.stats.published = p.value;
+                    // Nothing later has published yet, so each output's
+                    // canonical bytes are still at the reported version
+                    // unless a CPU writer changed them meanwhile.
+                    observer(Published {
+                        token: Token {
+                            epoch: self.epoch,
+                            value: p.value,
+                        },
+                        outputs: &p.ownership.outputs,
+                    });
+                }
             }
         }
         self.stats.live_batches = self.pending.len();
@@ -922,6 +965,16 @@ impl Scheduler {
     }
     pub fn poll(&mut self) -> Result<Stats, Error> {
         self.core.poll()
+    }
+    /// As [`Self::poll`], and calls `observer` once for each submission whose
+    /// outputs it published, in submission order, between that publication and
+    /// the next. Consumers that need the exact version a submission produced,
+    /// such as a guest flip ordered after it, capture it there.
+    pub fn poll_observed(
+        &mut self,
+        observer: &mut dyn FnMut(Published<'_>),
+    ) -> Result<Stats, Error> {
+        self.core.poll_observed(observer)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         self.core.status(token)

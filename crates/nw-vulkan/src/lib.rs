@@ -3,6 +3,7 @@
 //! [`discover`] creates no logical device and runs no GPU work.
 
 mod check;
+pub mod display;
 mod gpu;
 pub mod guest;
 mod messages;
