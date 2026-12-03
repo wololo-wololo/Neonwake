@@ -17,9 +17,18 @@ memory service stops the session with `UnsupportedProfile`.
 - **One canonical backing per direct allocation.** `DirectAllocate` creates
   exactly one `nw_memory` backing for the allocated physical range. Every
   guest mapping of any part of that range is an alias of that backing
-  (`Memory::map` at the matching offset), so a write through one alias is
-  read through every other with one ordered content version. There is no
-  shadow copy, no per-mapping allocation and no host-side cache.
+  (`Memory::map` at the matching offset), so bytes written through one
+  mapping are read through any later mapping of the same pages, with one
+  ordered content version, until the allocation is released. There is no
+  shadow copy, no per-mapping allocation and no host-side cache. Two live
+  guest mappings of the same physical pages at once are refused (see
+  below), although the mechanism (`Vm::apply`) supports them.
+- **Exclusive arena, bounded table.** Before every change and query the
+  provider checks the canonical table: a mapping in the arena that is not
+  one of its own areas (another owner mapped there after construction)
+  stops the session (`UnsupportedProfile`), and a change that would exceed
+  the frozen-epoch table bound (`MAX_CPU_EPOCH_MAPPINGS`) stops it with
+  `Limit`, both before any change.
 - **Flexible memory** gets one fresh, zero-filled backing per map call.
 - **Reservations** hold addresses with no backing and no access.
 - **The arena.** A `Vm` owns one guest address window, given explicitly in
@@ -45,8 +54,10 @@ memory service stops the session with `UnsupportedProfile`.
   `edit_service` treats a callback error as terminal.
 - **Check, then change, then write outputs.** Every guest-visible check runs
   before any change. An output pointer is checked writable before the change
-  and written after it; a change that would touch its own output word stops
-  the session instead of being undone. An unreadable or unwritable pointer is
+  and written after it; a change whose altered range covers its own output
+  word stops the session instead of being undone. Unchanged parts of split
+  areas keep their backing, offset and protection and do not count. A
+  refused change frees any flexible backing made for it. An unreadable or unwritable pointer is
   a guest fault that stops the session, as the console library dereferences
   it in the caller.
 
@@ -75,15 +86,18 @@ covers behaviour that public sources contradict or never measured.
 | `DirectAllocate(start, end, len, align, type, *out)` | lowest `align`-aligned fit in `[align_up(start), end)` | EINVAL: negative start/end/len, len 0 or not a page multiple, align not a power of two or not a page multiple; EAGAIN: nothing fits | align ≥ 2^31; end ≤ start, end 0, end > direct size; type outside {0–9, 11, 12} |
 | `DirectAllocateMain(len, align, type, *out)` | `DirectAllocate` over `[0, direct size)` | as above | as above |
 | `DirectRelease(start, len)` | one whole, exact, unmapped allocation; frees its backing | EINVAL: negative or unaligned start, unaligned len | len 0; partial, spanning, unallocated, released or still-mapped ranges |
-| `VirtualReserve(*addr, len, flags, align)` | reservation | EINVAL: len 0 or unaligned, unaligned `*addr`, bad align, fixed with `*addr` 0; ENOMEM: no-overwrite over a mapping | unqualified flags; nonzero unfixed hint; fixed address not aligned to `align`; outside the arena; no-overwrite over a reservation |
-| `DirectMap(*addr, len, prot, flags, phys, align)` | alias of the allocation holding `[phys, phys+len)` | EINVAL: as reserve, plus negative or unaligned `phys`, undefined protection bits, CPU execute | as reserve, plus a range not inside one allocation; the two further agents' protection bits |
+| `VirtualReserve(*addr, len, flags, align)` | reservation | EINVAL: len 0 or unaligned, unaligned `*addr`, bad align; ENOMEM: no-overwrite over a mapping | unqualified flags; fixed with `*addr` 0 (SDK-dependent); nonzero unfixed hint; fixed address not aligned to `align`; outside the arena; no-overwrite over a reservation |
+| `DirectMap(*addr, len, prot, flags, phys, align)` | mapping of the allocation holding `[phys, phys+len)` | EINVAL: as reserve, plus negative or unaligned `phys`, undefined protection bits, CPU execute | as reserve, plus a range not inside one allocation; pages already mapped elsewhere (aliasing); the two further agents' protection bits |
 | `DirectMapTyped(*addr, len, type, prot, flags, phys, align)` | as `DirectMap`; type −1 or the allocation's own type | as `DirectMap` | any other type (retyping every alias is unmeasured) |
-| `FlexibleMap(*addr, len, prot, flags)` | fresh zero-filled backing | EINVAL: len 0 or unaligned, fixed with 0, unaligned fixed address, undefined bits; ENOMEM: no-overwrite over a mapping | unaligned unfixed hint; nonzero unfixed hint; execute; over the flexible budget; unqualified flags |
+| `FlexibleMap(*addr, len, prot, flags)` | fresh zero-filled backing | EINVAL: len 0 or unaligned, unaligned fixed address, undefined bits; ENOMEM: no-overwrite over a mapping | fixed with 0; unaligned unfixed hint; nonzero unfixed hint; execute; over the flexible budget after the change (flexible bytes a fixed map replaces count as freed); unqualified flags |
 | `FlexibleMapNamed(…, name)` | as `FlexibleMap`; name checked, not stored | as `FlexibleMap` | null, unreadable, unterminated or longer than 31 bytes |
 | `MemoryUnmap(addr, len)` | page-rounded range; holes allowed; reservations removed too | EINVAL: len 0, addr below one page, wrap, end above the user range | any part outside the arena |
 | `MemoryProtect(addr, len, prot)` | page-rounded; undefined bits dropped; write implies read; holes skipped | EINVAL: wrap | len 0; execute; other agents' bits; reservations; outside the arena |
 | `MemoryTypeProtect(addr, len, type, prot)` | as `MemoryProtect` with the area's unchanged type | EINVAL: type −1 or 127, undefined bits; ENOTSUP: a flexible page | a type change; other unadmitted types |
-| `VirtualQuery(addr, flags, *info, size)` | 72-byte record of a direct mapping: start, end, physical offset, protection, type, flags byte `0x12`, name `anon` | EINVAL: flags other than find-next, addr at or above the query end; EACCES: hole | size other than 72; outside the arena; find-next with nothing above in the arena; reservations; flexible areas; an area the console could have merged with a neighbour |
+| `VirtualQuery(addr, flags, *info, size)` | 72-byte record of a direct mapping: start, end, physical offset, protection, type, flags byte `0x12`, name `anon` | EINVAL: flags other than find-next, addr at or above the query end; EACCES: hole | size other than 72; outside the arena; a foreign mapping in the arena; find-next with nothing above in the arena; reservations; flexible areas; an area the console could have merged with a neighbour |
+
+Map calls check their flags first, then the EINVAL rules, so an unqualified
+flag always stops the session.
 
 Qualified map flags are fixed (`0x10`), no-overwrite (`0x80`) and
 no-coalesce (`0x400000`); any other bit is refused. Qualified protection is
@@ -102,9 +116,11 @@ caching here. Type 10 carries write restrictions and is refused.
   lowest-fit placement, page rounding for unmap and protect, ENOMEM for
   no-overwrite over a mapping, ENOTSUP for retyping flexible pages.
 - **Refused because sources conflict or are silent:** everything in the
-  "Refused" column, including partial release, unfixed hints, merged query
-  ranges, flexible and reservation query bits, and over-budget flexible
-  errors. Each needs a console measurement before it can be admitted.
+  "Refused" column, including partial release, unfixed hints, fixed null
+  addresses (EINVAL only for newer SDKs), direct aliasing (one console
+  report admits it, emulators answer EBUSY without an aliasing call),
+  merged query ranges, flexible and reservation query bits, and over-budget
+  flexible errors. Each needs a console measurement before it can be admitted.
 
 ## Host caps
 
@@ -114,6 +130,8 @@ caching here. Type 10 carries write restrictions and is refused.
 | Direct allocations (`MAX_ALLOCATIONS`) | 2,048 | `Limit` |
 | Non-fixed placement in a full arena | arena size | `Limit` |
 | Held flexible backings (`FLEXIBLE_HELD_FACTOR`) | 2 × flexible budget | `Limit` |
+| Canonical table after a change (`MAX_CPU_EPOCH_MAPPINGS`) | 4,096 | `Limit` |
+| `Memory` capacity (set by its owner) | backing bytes | `Memory(Capacity)`, session stops |
 
 A flexible backing is freed only when its last page is unmapped, so a
 partially unmapped mapping still holds its whole backing. The held-bytes cap
@@ -129,10 +147,10 @@ mappings.
 | `DirectSize` | O(1) |
 | `DirectAllocate`, `DirectAllocateMain` | O(log A + k) plus one backing creation |
 | `DirectRelease` | O(log A + N) |
-| `VirtualReserve` | O(log N + k); no topology edit |
-| `DirectMap`, `DirectMapTyped`, `FlexibleMap(Named)` | O(log N + k) planning, O(k log M) transaction, O(M log M) refreeze |
-| `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` | as map |
-| `VirtualQuery` | O(log N) |
+| `VirtualReserve` | O(log N + k) planning + O(M log N) audit; no topology edit |
+| `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M log N) audit + O(k log M) transaction + O(M log M) refreeze |
+| `FlexibleMap(Named)`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` | as `DirectMap` without the alias check |
+| `VirtualQuery` | O(M log N) audit + O(log N) |
 | `Vm::new` | O(M) |
 
 ## Binding
@@ -145,25 +163,33 @@ all of them in one exact module/library/version scope or none. Names are the
 
 Authored tests, all on synthetic addresses:
 
-- `services::vm::tests` — one backing per allocation, aliases sharing bytes,
-  splits, budgets, the held-bytes cap, release rules and transaction
-  rollback against a foreign mapping in the way.
+- `services::vm::tests` — one backing per allocation, aliases sharing bytes
+  at the mechanism level, splits, budgets including replaced bytes, the
+  held-bytes cap, every `Limit` cap, release rules, alias detection, change
+  spans, the arena/table audit, and transaction rollback against a foreign
+  mapping in the way, followed by further edits of the restored areas.
 - `services::vm_calls::tests` — flag, protection, alignment, placement and
   page-rounding rules and the console codes.
 - `coordinator::transitions::service_edit_tests` — a parked caller sees the
   alias its service mapped, the native port refuses before editing, callback
   errors and panics are terminal, foreign and stale tokens are refused.
 - `machine_services::memory_services` — real guest instructions allocate,
-  reserve, map two aliases, write through one and read through the other,
-  query, protect, unmap, release, observe console error codes and use a named
-  flexible mapping; nine unqualified calls each stop the session with memory
-  unchanged; double release, mapping a released range and no-overwrite;
-  faulting output pointers allocate nothing; a foreign `Vm` and a native port
-  are refused.
+  reserve, map into the reservation, write, unmap, map the same pages again
+  elsewhere and read the bytes back, query, protect, unmap, release, observe
+  console error codes and use a named flexible mapping; ten unqualified
+  calls each stop the session with memory unchanged; double release, mapping
+  a released range, a second live mapping of mapped pages, a typed map with
+  another type and no-overwrite; an output word inside the changed range;
+  faulting output pointers allocate nothing; a foreign `Vm` and a native
+  port are refused, and the refused flexible backing is freed.
 
 ## Not established
 
 - Any measurement on a console of the refused cases above.
+- Direct aliasing (two live mappings of the same physical pages) in a title
+  process, and the aliasing-enable service.
+- An `apply` failure inside a service edit is covered by the mechanism's
+  rollback test and the edit's terminal-error test, not end to end.
 - Whether these calls set the thread's errno variable.
 - Native (exact-address) sessions: topology edits are refused there. Making
   them possible needs a way to change host mappings under parked native
