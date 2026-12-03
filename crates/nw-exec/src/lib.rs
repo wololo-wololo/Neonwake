@@ -10,6 +10,7 @@ mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
 pub mod services;
+mod stack_frame;
 pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;

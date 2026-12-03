@@ -99,7 +99,8 @@ shutdown interruption. Each was checked for reuse here, and none fits yet:
   cannot set the 1 MiB worker stack that this boundary documents.
 - **Panic catch.** The kernel catches panics at the top of a worker. A panic must
   not unwind through generated guest frames, so `nw-exec` must catch it at each
-  import boundary (`nw_exec_service`), below those frames.
+  import boundary (`nw_exec_import`, and `nw_exec_service` for TLS loads),
+  below those frames.
 - **Cancellation.** A kernel `CancelHandle` lives in the kernel's state, behind
   one mutex, and is checked in kernel waits. The runtime's caller-owned atomic
   flag is read without a lock at every import call. Moving it into the kernel
@@ -124,11 +125,20 @@ ADC, NOP/RET, the alignment query, balanced eight-byte stack adjustments, bounde
 red-zone RAX loads/stores, self-XOR XMM instructions, calls through the registered
 GOT service token, the static TLS load described above, DEC of a volatile register
 and polled backward conditional branches (#63). All other encodings fail before RX
-allocation. The fixed entry/import/callback signature is six u64 arguments returning
+allocation. The fixed entry/callback signature is six u64 arguments returning
 u64, plus a seventh stack argument that only the runtime passes: the address of the
 run's poll cell, which holds the address of the stop flag that inserted polls read.
-Guest code cannot address that slot. R11 is never guest visible: no admitted encoding
-uses it, and the translation uses it as scratch. This is
+Guest code cannot address that slot. An import call takes the six argument
+registers and the guest's one stack argument slot (`[rsp]` at the call, which the
+guest can fill through the red zone before `sub rsp, 8`; imports are admitted only at
+that depth, 8, which a compile-time assertion ties to the stub's slot offset), and
+returns RAX and RDX:
+a fixture import sets RDX to 0, a participant import returns the driver's reply
+(see [native participant imports](EXECUTION_COORDINATOR.md#native-participant-imports)).
+Each translated import call loads its call-site number into R10D and calls the
+`nw_exec_import_entry` stub, which passes the stack slot and site number to Rust and
+returns its RAX:RDX pair. R10 and R11 are never guest visible: no admitted encoding
+uses them, a SysV call clobbers both, and the translation uses them as scratch. This is
 not a general varargs/aggregate/vector ABI.
 
 Caps are 64 functions, 4 KiB input/function, 64 KiB aggregate input, 32 KiB
@@ -137,14 +147,15 @@ translated bytes/function and 512 KiB aggregate translation. Runtime limits are
 worker, and callback depth one. The native TLS and poll helpers save the complete
 FXSAVE state in an aligned 512-byte frame; the caller saves/restores flags. Each
 backward branch expands to 65 translated bytes at stack depth 0 (75 at depth 8),
-and an import call to 59 (it is followed by a poll), under the same per-function cap. AVX/AVX-512,
+and an import call to 65 (its site number, the call and the poll after it), under the same per-function cap. AVX/AVX-512,
 arbitrary indirect control flow, general native data pointers and guest unwinding
 are not supported. An explicit diagnostic wait import requires cancellation; the
-test supervisor enforces a 30-second worker deadline and always reaps killed workers.
+test supervisor enforces a 120-second worker deadline (over 100 times the normal run), always reaps killed workers and reports the worker's status, elapsed time, stdout and stderr on any failure.
 
 For H loaded segments, F declared functions, B audited input bytes and I import
-calls, planning costs O(H log H + F log F + B + (F + I) log H) time and
-O(H + F + B + I) metadata. Translation has a fixed expansion bound and no graph
+calls, planning costs O(H log H + F log F + B + (F + I) log H + I log I) time and
+O(H + F + B + I) metadata (the I log I term assigns import ids, see
+[native participant imports](EXECUTION_COORDINATOR.md#native-participant-imports)). Translation has a fixed expansion bound and no graph
 walk or input-controlled recursion; backward-branch targets are found in O(1)
 through an instruction-start index of two bytes per input byte. A poll's fast path
 is O(1) and flag-free (see the benchmark in the coordinator note). RX construction copies/protects the bounded
@@ -208,6 +219,7 @@ Growth evidence is deterministic rather than timing-based:
 | 1 / 8 / 64 six-byte functions | 22 / 176 / 1,408 translated bytes |
 | 1 / 16 / 128 static TLS loads | 51 / 561 / 4,369 translated bytes |
 | 1 / 16 / 128 polled loops (#63), depth 0 / depth 8 | 84 / 1,089 / 8,593 and 102 / 1,257 / 9,881 translated bytes |
+| 1 / 16 / 128 import calls in one function (#63) | 90 / 1,065 / 8,345 translated bytes |
 | 1 / 8 / 64 held native workers | +64 / +512 / +4,096 logical TLS bytes; +1 / +8 / +64 backings and mappings, then exact baseline after joining |
 
 These are execution-boundary acceptance results, not measured title performance.
