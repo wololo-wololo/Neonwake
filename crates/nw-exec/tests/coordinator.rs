@@ -8,6 +8,7 @@ use nw_exec::coordinator::{
 };
 use nw_memory::{Backend, BackingId, ByteRange, Error as MemoryError, GuestVa, Memory, Protection};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1503,6 +1504,58 @@ fn a_reused_slot_starts_without_callback_depth_or_exit_call() {
     assert_eq!(coordinator.failure(), None);
 }
 
+/// A `Call::Returned` or `Call::Exiting` park wakes a driver asleep in
+/// `wait_for_request` like an import does (targeted wakeups: the driver
+/// queue), well before its deadline.
+#[test]
+fn returned_and_exiting_calls_wake_a_sleeping_driver() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let mut guest = coordinator.enter().unwrap();
+    let worker = thread::spawn(move || {
+        let reply = guest.call(request(0, [0; 6]));
+        // Posted once the driver sleeps (it waits up to 5 s).
+        thread::sleep(Duration::from_millis(100));
+        let returned = guest.returned(5);
+        thread::sleep(Duration::from_millis(100));
+        let exiting = guest.exiting(9);
+        guest.exit();
+        (reply, returned, exiting)
+    });
+    let mut sealed = seal_now(&coordinator);
+    let (id, _) = sealed.calls().next().unwrap();
+    coordinator.call_at_exit(&sealed, id).unwrap();
+    let callback = Reply::Callback {
+        entry: CODE,
+        args: [0; 6],
+    };
+    coordinator.respond(&mut sealed, id, callback).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    for (expected, reply) in [
+        (Call::Returned { rax: 5 }, value(6)),
+        (Call::Exiting { value: 9 }, Reply::Exit { value: 9 }),
+    ] {
+        let started = Instant::now();
+        let wake = coordinator.wait_for_request(Duration::from_secs(5));
+        let took = started.elapsed();
+        assert_eq!(wake, Ok(Wakeup::Request), "{expected:?}");
+        assert!(took < Duration::from_secs(1), "{expected:?}: {took:?}");
+        let mut sealed = seal_now(&coordinator);
+        assert_eq!(sealed.calls().collect::<Vec<_>>(), [(id, expected)]);
+        coordinator.respond(&mut sealed, id, reply).unwrap();
+        coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    }
+    let ended = (
+        Ok(callback),
+        Ok(value(6)),
+        Ok(Some(Reply::Exit { value: 9 })),
+    );
+    assert_eq!(worker.join().unwrap(), ended);
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
+}
+
 #[test]
 fn a_blocked_wait_can_complete_with_a_callback() {
     let memory = memory();
@@ -1538,4 +1591,151 @@ fn a_blocked_wait_can_complete_with_a_callback() {
     let sealed = seal_now(&coordinator);
     coordinator.close(sealed).map_err(|e| e.1).unwrap();
     assert_eq!(coordinator.failure(), None);
+}
+
+/// A deterministic generator (xorshift64*) for the stress test below.
+struct Rng(u64);
+impl Rng {
+    fn new(round: u64, stream: u64) -> Self {
+        Self((round << 8 | stream).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// Targeted wakeups lose no wakeup: 64 participants make random import
+/// calls and safepoint polls and some exit early, while the driver answers
+/// each call at random with a reply or a block, completes earlier blocks at
+/// random, notifies itself, and ends every round with cancellation (in the
+/// CPU or sealed phase), close or abort. A readmitted participant that was
+/// never woken keeps `quiesce` waiting (bounded by LONG); a driver that was
+/// never woken does too; every reply is checked against its own caller.
+#[test]
+fn sixty_four_participants_under_random_traffic_lose_no_wakeup() {
+    const ROUNDS: u64 = 16;
+    const EPOCHS: u64 = 200;
+    let answer = |call: Request| value(call.args[0] ^ call.args[1]);
+    for round in 0..ROUNDS {
+        let coordinator = start(&memory());
+        let notifier = coordinator.notifier();
+        let guests: Vec<_> = (0..MAX_PARTICIPANTS)
+            .map(|_| coordinator.enter().unwrap())
+            .collect();
+        let (done, results) = mpsc::channel();
+        for (index, mut guest) in (0..).zip(guests) {
+            let done = done.clone();
+            thread::spawn(move || {
+                let mut rng = Rng::new(round, index);
+                let mut calls = 0u64;
+                let result = 'run: loop {
+                    match rng.below(256) {
+                        0 => break Ok(calls),
+                        1..160 => {
+                            let call = request(1, [rng.next(), index, 0, 0, 0, 0]);
+                            match guest.call(call) {
+                                Ok(reply) => {
+                                    assert_eq!(reply, answer(call), "slot {index}");
+                                    calls += 1;
+                                }
+                                Err(error) => break Err(error),
+                            }
+                        }
+                        _ => {
+                            for _ in 0..rng.below(64) {
+                                if let Err(error) = guest.safepoint() {
+                                    break 'run Err(error);
+                                }
+                            }
+                        }
+                    }
+                };
+                guest.exit();
+                done.send(result).unwrap();
+            });
+        }
+        drop(done);
+        // Another host thread notifies every few microseconds, so a driver
+        // wait always has a wake coming: one that outlasts a second was lost.
+        let stop = Arc::new(AtomicBool::new(false));
+        let pinger = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut rng = Rng::new(round, 254);
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..rng.below(20_000) {
+                        std::hint::spin_loop();
+                    }
+                    notifier.notify();
+                }
+            })
+        };
+        let mut rng = Rng::new(round, 255);
+        let mut tokens: Vec<(WaitToken, Request, u64)> = Vec::new();
+        let last = EPOCHS / 2 + rng.below(EPOCHS / 2);
+        let ending = rng.below(4);
+        for epoch in 0..=last {
+            if rng.below(2) == 0 {
+                let started = Instant::now();
+                coordinator.wait_for_request(LONG).unwrap();
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(1), "round {round}: {took:?}");
+            }
+            if epoch == last && ending == 0 {
+                coordinator.cancel(); // in the CPU phase, participants running
+            }
+            let mut sealed = seal_now(&coordinator);
+            if epoch == last {
+                match ending {
+                    0 => coordinator.close(sealed).map_err(|e| e.1).unwrap(),
+                    1 => {
+                        coordinator.cancel();
+                        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+                    }
+                    2 => coordinator.close(sealed).map_err(|e| e.1).unwrap(),
+                    _ => coordinator
+                        .abort(sealed, Error::Host)
+                        .map_err(|e| e.1)
+                        .unwrap(),
+                }
+                break;
+            }
+            for (id, call) in sealed.requests().collect::<Vec<_>>() {
+                if rng.below(4) == 0 {
+                    let token = coordinator.block(&mut sealed, id).unwrap();
+                    tokens.push((token, call, epoch));
+                } else {
+                    coordinator.respond(&mut sealed, id, answer(call)).unwrap();
+                }
+            }
+            let mut kept = Vec::new();
+            for (token, call, blocked) in tokens.drain(..) {
+                if blocked < epoch && rng.below(2) == 0 {
+                    let reply = answer(call);
+                    coordinator.complete(&mut sealed, token, reply).unwrap();
+                } else {
+                    kept.push((token, call, blocked));
+                }
+            }
+            tokens = kept;
+            coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+        }
+        // Every participant ends: an early exit, or the round's ending.
+        for _ in 0..MAX_PARTICIPANTS {
+            let result = results.recv_timeout(LONG).expect("a participant hung");
+            assert!(
+                matches!(result, Ok(_) | Err(Error::Cancelled | Error::Closed)),
+                "round {round}: {result:?}"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        pinger.join().unwrap();
+        drop(tokens);
+    }
 }
