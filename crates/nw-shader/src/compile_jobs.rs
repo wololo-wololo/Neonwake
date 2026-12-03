@@ -57,16 +57,18 @@
 //! lock and one lease outside it; otherwise a request captures the code in
 //! O(n) outside the lock and takes O(n + (k + j) * o + j * n) under it. A
 //! job adds one O(n) recapture outside the lock and O(n + k * o) under it to
-//! publish. A finished job wakes only its own requesters. Retention is bounded by the
-//! [`ModuleCache`] capacity; live jobs by the live tickets plus the jobs
-//! running; the queue by the jobs started since a worker last drained it.
+//! publish. Queue insertion, claim and cancellation take O(log q) for q
+//! queued jobs. A finished job wakes only its own requesters. Retention is
+//! bounded by the [`ModuleCache`] capacity. At most [`MAX_JOBS`] jobs are
+//! admitted at once, counting completed results still held by tickets; this
+//! also bounds concurrent inline compilation.
 
 use crate::hash::HashMap;
-use crate::memory::Snapshot;
+use crate::memory::{self, Snapshot};
 use crate::module_cache::{self, Error, Lowered, Lowering, ModuleCache, ModuleCacheStatistics};
 use crate::translate::TranslateOptions;
 use nw_memory::{ByteRange, Mapping, Memory};
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -79,9 +81,14 @@ pub enum JobError {
     Compile(Error),
     /// The cache shut down before the job ran.
     ShutDown,
+    /// The cache is at its live job limit. Collect or drop tickets and retry.
+    AtCapacity,
     /// The compiler panicked.
     Panicked,
 }
+
+/// Maximum distinct queued, running or ticket-held jobs per cache.
+pub const MAX_JOBS: usize = 128;
 
 /// A ticket's state, without waiting.
 #[derive(Clone, Debug)]
@@ -139,9 +146,8 @@ struct State {
     jobs: HashMap<u64, Job>,
     /// Queued and running jobs by code address, for joining.
     pending: HashMap<u64, Vec<u64>>,
-    /// Jobs for the workers. Ids of jobs claimed or cancelled meanwhile are
-    /// skipped when popped.
-    queue: VecDeque<u64>,
+    /// Jobs for the workers, in submission order. Only queued jobs appear.
+    queue: BTreeSet<u64>,
     next: u64,
     shut_down: bool,
     workers: Vec<JoinHandle<()>>,
@@ -170,14 +176,15 @@ impl SharedModuleCache {
     /// Retain at most `capacity` variants ([`ModuleCache::with_capacity`])
     /// and run queued jobs on `workers` background threads. Zero workers run
     /// every job on a waiting thread. A worker that cannot be started is
-    /// skipped: waiters still run its jobs.
+    /// skipped: waiters still run its jobs. Worker count is capped at
+    /// [`MAX_JOBS`], since each worker can run at most one admitted job.
     pub fn new(capacity: usize, workers: usize) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 cache: ModuleCache::with_capacity(capacity),
                 jobs: HashMap::default(),
                 pending: HashMap::default(),
-                queue: VecDeque::new(),
+                queue: BTreeSet::new(),
                 next: 0,
                 shut_down: false,
                 workers: Vec::new(),
@@ -185,7 +192,7 @@ impl SharedModuleCache {
             }),
             work: Condvar::new(),
         });
-        let handles = (0..workers)
+        let handles = (0..workers.min(MAX_JOBS))
             .filter_map(|i| {
                 let shared = shared.clone();
                 std::thread::Builder::new()
@@ -232,9 +239,13 @@ impl SharedModuleCache {
             Ok(source) => source,
             Err(error) => return Ticket::done(Err(JobError::Compile(Error::Memory(error)))),
         };
+        let admissibility = memory::check_compile_input(&source, options);
         let mut state = self.shared.lock();
         if state.shut_down {
             return Ticket::done(Err(JobError::ShutDown));
+        }
+        if let Err(error) = admissibility {
+            return Ticket::done(Err(JobError::Compile(Error::Memory(error))));
         }
         let source = match state.cache.revalidate(source, options, lowering) {
             Ok(lowered) => return Ticket::done(Ok(lowered)),
@@ -261,6 +272,9 @@ impl SharedModuleCache {
             statistics.joined += 1;
             return Ticket::job(&self.shared, id, &job.wake);
         }
+        if jobs.len() == MAX_JOBS {
+            return Ticket::done(Err(JobError::AtCapacity));
+        }
         let id = state.next;
         state.next += 1;
         let wake = Arc::new(Condvar::new());
@@ -281,7 +295,7 @@ impl SharedModuleCache {
         state.pending.entry(start).or_default().push(id);
         state.statistics.started += 1;
         if !state.workers.is_empty() {
-            state.queue.push_back(id);
+            state.queue.insert(id);
             self.shared.work.notify_one();
         }
         Ticket::job(&self.shared, id, &wake)
@@ -415,7 +429,7 @@ impl JobRef {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
                 Status::Queued => {
-                    let input = claim(&mut state, self.id).expect("queued");
+                    let input = claim(&mut state, self.id);
                     drop(state);
                     let outcome = run(&input);
                     state = self.shared.lock();
@@ -442,6 +456,7 @@ impl Drop for JobRef {
             }
             Status::Queued => {
                 let job = state.jobs.remove(&self.id).expect("present");
+                state.queue.remove(&self.id);
                 unpend(&mut state, &job.input, self.id);
                 state.statistics.cancelled += 1;
             }
@@ -457,13 +472,12 @@ struct Outcome {
 }
 
 /// Marks a queued job running and returns its input.
-fn claim(state: &mut State, id: u64) -> Option<Arc<Input>> {
-    let job = state.jobs.get_mut(&id)?;
-    if !matches!(job.status, Status::Queued) {
-        return None;
-    }
+fn claim(state: &mut State, id: u64) -> Arc<Input> {
+    let job = state.jobs.get_mut(&id).expect("queued job");
+    debug_assert!(matches!(job.status, Status::Queued));
     job.status = Status::Running;
-    Some(job.input.clone())
+    state.queue.remove(&id);
+    job.input.clone()
 }
 
 /// Compiles a job's input, outside the lock, then captures its code again
@@ -531,19 +545,64 @@ fn work(shared: &Shared) {
         if state.shut_down {
             return;
         }
-        let Some(id) = state.queue.pop_front() else {
+        let Some(&id) = state.queue.first() else {
             state = shared
                 .work
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
             continue;
         };
-        let Some(input) = claim(&mut state, id) else {
-            continue;
-        };
+        let input = claim(&mut state, id);
         drop(state);
         let outcome = run(&input);
         state = shared.lock();
         finish(&mut state, id, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nw_memory::{GuestVa, Protection};
+
+    #[test]
+    fn cancelled_and_inline_claimed_jobs_leave_no_worker_queue_entries() {
+        let memory = Memory::new(4);
+        let backing = memory.allocate(4).unwrap();
+        let range = ByteRange::new(GuestVa(0x1000), 4).unwrap();
+        let mapping = memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory
+            .write_exact(range.start(), &crate::testing::asm::S_ENDPGM.to_le_bytes())
+            .unwrap();
+        let mut options = TranslateOptions::compute(32, 0);
+        options.strict_mode_writes = true;
+        let cache = SharedModuleCache::new(0, 0);
+        // Keep the worker queue active while no thread drains it. All work
+        // either cancels or is claimed inline, independently of scheduling.
+        cache.shared.lock().workers.push(std::thread::spawn(|| {}));
+        let request = || {
+            cache.request(
+                &memory,
+                mapping,
+                range,
+                &options,
+                Lowering::Compute {
+                    local_size: [32, 1, 1],
+                    lds_bytes: 0,
+                },
+            )
+        };
+        for attempts in [1, 16, 128] {
+            for _ in 0..attempts {
+                drop(request());
+            }
+            assert_eq!(cache.jobs(), 0);
+            assert!(cache.shared.lock().queue.is_empty());
+        }
+        request().wait().unwrap();
+        assert_eq!(cache.jobs(), 0);
+        assert!(cache.shared.lock().queue.is_empty());
     }
 }

@@ -149,30 +149,7 @@ pub fn compile(
     source: Snapshot,
     options: &translate::TranslateOptions,
 ) -> Result<CompiledShader, Error> {
-    use translate::InputValue;
-    if !matches!(options.wave_size, 32 | 64)
-        || !options.strict_mode_writes
-        || options.fast_transcendental
-        || options.native_ftz
-        || options.host_float != crate::opt::denorm::HostFloat::NONE
-        || options.float_rules != translate::float_rules::ALL
-        || options.sgprs.len() > 128
-        || options.vgprs.len() > 256
-        || options
-            .sgprs
-            .iter()
-            .any(|(r, v)| *r >= 128 || matches!(v, InputValue::UserData(n) if *n >= 128))
-        || options
-            .vgprs
-            .iter()
-            .any(|(r, v)| *r >= 256 || matches!(v, InputValue::UserData(n) if *n >= 128))
-    {
-        return Err(Error::InvalidOptions);
-    }
-    // A one-dword minimum means this also bounds decoding before any CFG work.
-    if source.bytes.len() / 4 > MAX_COMPILE_INSTRUCTIONS {
-        return Err(Error::CompileBudget);
-    }
+    check_compile_input(&source, options)?;
     let (program, _) = crate::program::decode_segment(
         &source,
         source.identity.range.start().0,
@@ -205,6 +182,38 @@ pub fn compile(
         program,
         compiled,
     })
+}
+
+/// Check the compiler's input before decoding or retaining it in a queued job.
+pub(crate) fn check_compile_input(
+    source: &Snapshot,
+    options: &translate::TranslateOptions,
+) -> Result<(), Error> {
+    use translate::InputValue;
+    if !matches!(options.wave_size, 32 | 64)
+        || !options.strict_mode_writes
+        || options.fast_transcendental
+        || options.native_ftz
+        || options.host_float != crate::opt::denorm::HostFloat::NONE
+        || options.float_rules != translate::float_rules::ALL
+        || options.sgprs.len() > 128
+        || options.vgprs.len() > 256
+        || options
+            .sgprs
+            .iter()
+            .any(|(r, v)| *r >= 128 || matches!(v, InputValue::UserData(n) if *n >= 128))
+        || options
+            .vgprs
+            .iter()
+            .any(|(r, v)| *r >= 256 || matches!(v, InputValue::UserData(n) if *n >= 128))
+    {
+        return Err(Error::InvalidOptions);
+    }
+    // A one-dword minimum means this also bounds decoding before any CFG work.
+    if source.bytes.len() / 4 > MAX_COMPILE_INSTRUCTIONS {
+        return Err(Error::CompileBudget);
+    }
+    Ok(())
 }
 
 /// Resolve descriptors from one explicit memory snapshot. No live reader or

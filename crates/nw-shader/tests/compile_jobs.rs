@@ -6,7 +6,7 @@
 
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory, Protection};
 use nw_shader::{
-    compile_jobs::{JobError, JobState, SharedModuleCache, Ticket},
+    compile_jobs::{JobError, JobState, MAX_JOBS, SharedModuleCache, Ticket},
     module_cache::{Error, Lowered, Lowering, ModuleCache},
     spirv,
     ssa::Stage,
@@ -48,6 +48,71 @@ fn options() -> TranslateOptions {
     let mut options = TranslateOptions::compute(32, 8);
     options.strict_mode_writes = true;
     options
+}
+
+#[test]
+fn invalid_options_do_not_create_compile_jobs() {
+    let (mem, mapping) = fixture(&program(7));
+    let cache = SharedModuleCache::new(128, 0);
+    let mut invalid = options();
+    invalid
+        .sgprs
+        .resize(1024, (0, nw_shader::translate::InputValue::Const(0)));
+    let ticket = cache.request(&mem, mapping, mapping.range(), &invalid, local(32));
+    assert!(matches!(
+        ticket.poll(),
+        JobState::Failed(JobError::Compile(Error::Memory(
+            nw_shader::memory::Error::InvalidOptions
+        )))
+    ));
+    assert_eq!(cache.statistics().started, 0);
+    assert_eq!(cache.jobs(), 0);
+}
+
+#[test]
+fn oversized_code_does_not_create_compile_jobs() {
+    let bytes = (nw_shader::memory::MAX_COMPILE_INSTRUCTIONS + 1) * 4;
+    let (mem, mapping) = fixture(&vec![0; bytes]);
+    let cache = SharedModuleCache::new(0, 0);
+    let ticket = request(&cache, &mem, mapping, local(32));
+    assert_eq!(
+        ticket.wait().unwrap_err(),
+        JobError::Compile(Error::Memory(nw_shader::memory::Error::CompileBudget))
+    );
+    assert_eq!(cache.statistics().started, 0);
+    assert_eq!(cache.jobs(), 0);
+}
+
+#[test]
+fn job_limit_still_allows_hits_and_joins() {
+    let (mem, mapping) = fixture(&program(7));
+    let cache = SharedModuleCache::new(1, 0);
+    let cached = request(&cache, &mem, mapping, local(1)).wait().unwrap();
+    let mut tickets: Vec<_> = (0..MAX_JOBS)
+        .map(|i| request(&cache, &mem, mapping, local(32 + i as u32)))
+        .collect();
+    assert_eq!(cache.jobs(), MAX_JOBS);
+    let overflow = local(32 + MAX_JOBS as u32);
+    assert_eq!(
+        request(&cache, &mem, mapping, overflow).wait().unwrap_err(),
+        JobError::AtCapacity
+    );
+    assert!(Arc::ptr_eq(
+        &cached,
+        &request(&cache, &mem, mapping, local(1)).wait().unwrap()
+    ));
+    let joined = request(&cache, &mem, mapping, local(32));
+    assert_eq!(cache.statistics().joined, 1);
+    let module = joined.wait().unwrap();
+    assert_eq!(cache.jobs(), MAX_JOBS);
+    drop(tickets.pop().unwrap());
+    let retry = request(&cache, &mem, mapping, overflow);
+    assert!(matches!(retry.poll(), JobState::Pending));
+    assert_eq!(cache.jobs(), MAX_JOBS);
+    let first = tickets.swap_remove(0).wait().unwrap();
+    assert!(Arc::ptr_eq(&module, &first));
+    drop((tickets, retry));
+    assert_eq!(cache.jobs(), 0);
 }
 
 fn request(

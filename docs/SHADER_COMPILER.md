@@ -149,8 +149,9 @@ request that captures other bytes is another job. After compiling, the job
 recaptures its code without waiting and retains the result only if the bytes are
 unchanged, as a lookup revalidates; changed bytes, a backing busy with a writer,
 or newer code already retained make it stale, and it is not published. An older
-capture never evicts code retained from a newer capture of the same backing. Dropping a ticket withdraws it, and a queued job without
-requesters is cancelled. `shutdown` (and drop) fails new requests and queued jobs
+capture never evicts code retained from a newer capture of the same backing.
+Dropping the last ticket for a queued job cancels it and removes it from the
+worker queue. `shutdown` (and drop) fails new requests and queued jobs
 with `ShutDown`, releases retained modules and joins the workers; a running job
 still delivers its result. A compiler panic fails its job with `Panicked`. One
 mutex guards all state, with a condition variable per job and one for the
@@ -160,9 +161,12 @@ run while the thread holds an exclusive lease on the code's backing; jobs only t
 leases, so `wait` and `shutdown` are safe under any lease. A current hit
 takes O(k * o) under the lock plus one lease; otherwise a request captures in
 O(n) outside it and takes O(n + (k + j) * o + j * n) under it for j pending jobs
-at the address. A finished job wakes only its own requesters. Retention keeps
-the `ModuleCache` capacity; jobs are held only while a ticket or a runner needs
-them.
+at the address. Queue insertion, claim and cancellation take O(log q) for q
+queued jobs. A finished job wakes only its own requesters. Retention keeps
+the `ModuleCache` capacity. Invalid compiler inputs never become jobs.
+At most 128 distinct jobs can be live per cache, including finished jobs
+held by tickets. Hits and joins can still succeed at that limit. A new job
+returns `AtCapacity` until a ticket is collected or dropped.
 
 ## SPIR-V lowering
 
