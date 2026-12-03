@@ -481,9 +481,13 @@ unchanged: its imports are still served on the guest thread.
 - **Depth.** Imports are admitted only at guest stack depth 8
   (`audit::IMPORT_DEPTH`), where the guest's `[rsp]` is the 8 bytes it
   reserved; the stub reads it at `[rsp + audit::IMPORT_SLOT]` (136), which
-  the asm takes as a `const` operand. A compile-time assertion ties both to
-  depth 8, so admitting another depth (where that slot would be a host
-  return address) fails to build until it is proved.
+  the asm takes as a `const` operand. The translation's only import guard is
+  `audit::import_admitted(depth)`. A compile-time assertion requires
+  `IMPORT_DEPTH == 8`, `IMPORT_SLOT == 136`, `import_admitted(8)` and
+  `!import_admitted(0)`, so changing either constant or widening that
+  predicate to depth 0 (where the slot would be a host return address)
+  fails to build. A guard rewritten to bypass the predicate builds, and is
+  caught by the audit tests instead (mutation: guard `stack == 0`).
 - **Decision: the import id is the slot's rank** until #65 supplies provider
   ids, because the fixture binds every slot to one service token, so the
   slot is the only identity there is. `audit` ranks the plan's distinct
@@ -511,10 +515,27 @@ unchanged: its imports are still served on the guest thread.
   8 mod 16 (`Stack`), writable for 16 bytes (one O(1) `Participant::write`
   before entry: `Memory(OutOfBounds)` or `Memory(Permission)` even for a
   function with no import), and not used by another live participant run of
-  the same runtime (`Stack`; an O(log R) set of claimed stacks, R <= 64).
-  Enforced by the stack cases of `imports` (misaligned, unmapped with and
-  without an import, read-only, two concurrent runs on one stack; mutations:
-  no pre-entry write, no claim).
+  the same runtime and coordinator (`Stack`; an O(log R) set of claimed
+  (coordinator id, stack) pairs, R <= 64). Enforced by the stack cases of
+  `imports` (misaligned, unmapped with and without an import, read-only,
+  two concurrent runs on one stack; mutations: no pre-entry write, no
+  claim).
+- **Decision: a stack claim is per address space**, because a coordinator
+  drives one guest address space, and the same stack address in two spaces
+  is two different stacks: the claim is keyed by the coordinator's id.
+  Enforced by the two-space case of `imports` (runs of two coordinators on
+  one stack address, both requests posted before either reply, neither
+  `Stack`; mutation: claim keyed by the stack alone).
+- **Decision: the claim is released before the participant exits**, because
+  a driver that observes the exit (the participant leaves the roster) must
+  be able to start the next run on that stack at once. The claim lives in
+  the run's participant guard and is dropped just before `exit`; no guest
+  code runs after either. Enforced by the reuse case of `imports` (20 times
+  a round: quiesce until the roster is empty, then the driver's own thread
+  runs on the same stack and never gets `Stack`; mutation: the claim held
+  until `run_participant` returns, as before). Swapping the two drops (exit,
+  then release) leaves a window of one uncontended lock, too short for the
+  test to observe; the order is kept by the comment in `Guest::drop`.
 - **Reply and errors.** `Reply::Return { rax, rdx }` sets the guest's RAX and
   RDX. An `Err` from `call` (cancelled, closed, failed or aborted session) or
   from the frame copy is the run's sticky error, with no value returned to
@@ -564,6 +585,10 @@ smaller n includes worker and coordinator setup:
 | Participant round trip: post and park, driver quiesce, seal, respond, resume, guest wakes (one participant, model port); condition-variable waits only | 6,158 to 7,092 | 3,983 to 5,394 | 2,901 to 4,761 |
 | Same, with waits that spin up to 256 polls before parking (this slice) | 2,463 to 3,311 | 949 to 1,257 | 829 to 871 |
 
+Absolute numbers vary with load: a second run of the spin build on a
+loaded machine measured 4,598, 4,001 and 1,255 ns at n = 100, 1,000 and
+10,000. The paired table above compares builds under the same load.
+
 The second row was measured in five invocations alternating with a build of
 the commit before the spin (rows from those paired runs merged with the
 earlier ones). A sweep of the spin bound (0, 256, 1,024, 2,048 and 8,192
@@ -603,6 +628,8 @@ runs every case below):
 | A fixture callback request in a participant run | An ordinary request; `enter` inside the service is `Reentry`; the guest sees the reply; one import |
 | A misaligned guest stack; a stack outside the port's memory (a function with an import, and one without); a read-only stack | `Stack`; `Memory(OutOfBounds)` twice; `Memory(Permission)`: all before entry, no import counted, no request, every participant exits |
 | Two concurrent runs with one stack | Exactly one is `Stack` before entry; the other posts the only request and returns the reply |
+| 20 times a round: quiesce until the run's participant has left the roster, then start the next run on the same stack from the driver's thread | Never `Stack` (the claim is released before the exit) |
+| Runs of two coordinators (two model address spaces) on one stack address, both requests posted before either reply | Neither is `Stack`; both requests exact; both return the reply |
 | A service overwrites the copied seventh argument | The guest reads its own unchanged slot after the import (one-way copy) |
 | A fixture import (`Runtime::run`) through the same stub | The guest's RAX + RDX is exactly the returned value: RDX is 0 |
 | Import ids are slot ranks; exact growth (1/16/128 import calls: 90/1,065/8,345 bytes) | `import_slots_get_ranked_ids_and_calls_have_exact_growth` |
@@ -614,12 +641,18 @@ ranked, argument registers swapped, a failed import not recorded as sticky,
 and the sticky check before posting removed (caught by the `loops`
 deadline). Review fixes added: import depth 0 and a stub slot offset
 without the return address (both fail to build: the compile-time
-assertion), no pre-entry stack write, no stack claim, fixture RDX = RAX,
+assertion), `import_admitted` widened to depth 0 (fails to build), the
+audit guard rewritten to `stack == 0` (three audit tests fail), no pre-entry stack write, no stack claim, fixture RDX = RAX,
 the stub writing RAX back into the guest's slot (one-way copy), operation 2
 forwarded to the fixture dispatcher in a participant run (callbacks), a
 wait that skips the generation re-check after spinning, and a notify that
 does not bump the generation (both lose wakeups: caught by the `imports`,
-`loops` and coordinator test deadlines). 20 caught. Two survivors are
+`loops` and coordinator test deadlines), the stack claim held until
+`run_participant` returns (the reuse case gets `Stack`) and the claim keyed
+by the stack alone (the two-space case gets `Stack`). 24 caught. One
+survivor is a narrow race, not an equivalent: releasing the claim just
+after the exit instead of just before (see the claim decision above). Two
+survivors are
 equivalent: turning a terminal `call` error into a zero reply still ends
 the run with the same error, because every terminal path sets the stop
 flag and the poll after the call reports it before any guest instruction

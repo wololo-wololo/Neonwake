@@ -150,7 +150,7 @@ backward branch expands to 65 translated bytes at stack depth 0 (75 at depth 8),
 and an import call to 65 (its site number, the call and the poll after it), under the same per-function cap. AVX/AVX-512,
 arbitrary indirect control flow, general native data pointers and guest unwinding
 are not supported. An explicit diagnostic wait import requires cancellation; the
-test supervisor enforces a 30-second worker deadline and always reaps killed workers.
+test supervisor enforces a 120-second worker deadline (over 100 times the normal run), always reaps killed workers and reports the worker's status, elapsed time, stdout and stderr on any failure.
 
 For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H + I log I) time and
