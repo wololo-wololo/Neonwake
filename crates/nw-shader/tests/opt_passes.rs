@@ -224,3 +224,44 @@ fn lane_masks_project_to_predicates() {
         assert_eq!(o, s6 as u32 + 2 * s7 as u32, "lane {lane}");
     }
 }
+
+/// Wave64: the same projection word by word. Each 64-bit mask's low word is
+/// projected over the compares' low ballot words and its high word over
+/// their high ones, which CSE merges; a mask whose words are the constants 0
+/// and all ones becomes `lane >= 32`. No inverse ballot is left, and 64
+/// lanes (both words) match the expected values.
+#[test]
+fn wave64_lane_masks_project_word_by_word() {
+    let mut code = prologue();
+    code.push(vopc(0xC4, 256 + 2, 1)); // vcc = v2 > v1 (v_cmp_gt_u32)
+    code.extend(vop3(0xC1, 20, 256 + 2, inline_u32(20), 0)); // s[20:21] = v2 < 20
+    code.push(sop2(0x0F, 22, VCC_LO, 20)); // s[22:23] = vcc & s[20:21] (s_and_b64)
+    code.push(sop1(0x08, 24, 22)); // s[24:25] = ~s[22:23] (s_not_b64)
+    code.push(sop2(0x11, 24, 24, 20)); // s[24:25] |= s[20:21] (s_or_b64)
+    code.push(s_mov_b32(26, inline_u32(0)));
+    code.push(s_mov_b32(27, inline_neg(1))); // s[26:27] = lanes 32-63
+    code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
+    code.extend(vop3(0x101, 5, inline_u32(0), inline_u32(2), 24)); // v5 = s[24:25] ? 2 : 0
+    code.extend(vop3(0x101, 6, inline_u32(0), inline_u32(4), 26)); // v6 = s[26:27] ? 4 : 0
+    code.push(vop2(0x25, 3, 256 + 3, 5)); // v3 += v5
+    code.push(vop2(0x25, 3, 256 + 3, 6)); // v3 += v6
+    code.extend(store(3));
+    code.push(S_ENDPGM);
+    let t = IoTest::with_wave(&code, 64, 64, 64);
+    let f = t.run.compile(true).unwrap();
+    assert_eq!(count(&f, |o| o == Op::InverseBallot), 0, "{f}");
+    assert_eq!(count(&f, |o| o == Op::Ballot), 0, "{f}");
+    let input: Vec<u32> = (0..64).map(|i| i * 5).collect();
+    let out = t.run(&input).unwrap();
+    for (lane, (&x, &o)) in input.iter().zip(&out).enumerate() {
+        let (a, b) = (x > lane as u32 * 4, x < 20);
+        let s22 = a && b;
+        let s24 = !s22 || b;
+        let high = lane >= 32;
+        assert_eq!(
+            o,
+            s22 as u32 + 2 * s24 as u32 + 4 * high as u32,
+            "lane {lane}"
+        );
+    }
+}

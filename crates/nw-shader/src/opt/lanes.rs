@@ -13,8 +13,9 @@
 //! * [`eliminate_masked_selects`] (MaskedSelectEliminator): `select(c, new,
 //!   old)` is `new` when no invocation where `c` is false ever observes the
 //!   result (every use is guarded by a condition implying `c`).
-//! * [`project_lane_masks`] (LaneMaskProjection): in wave32, the lane's
-//!   bit of a mask computed from ballots is computed from their predicates.
+//! * [`project_lane_masks`] (LaneMaskProjection): the lane's bit of a mask
+//!   computed from ballots is computed from their predicates, word by word
+//!   in wave64.
 //!   A vertex function instead gets [`single_lane`]: each host vertex
 //!   invocation is a one-lane guest wave (Lane-wave, #8), so lane
 //!   operations become their lane-0 values and an optimised vertex function
@@ -1135,56 +1136,83 @@ pub fn insert_lds_barriers(func: &mut Function) -> usize {
 // Lane-mask projection
 // ---------------------------------------------------------------------------
 
-/// LaneMaskProjection (wave32): this invocation's bit of a lane mask built
-/// from ballots by scalar mask arithmetic (`s_and/or/not`, `s_cselect`,
+/// LaneMaskProjection: this invocation's bit of a lane mask built from
+/// ballots by scalar mask arithmetic (`s_and/or/not`, `s_cselect`,
 /// loop-carried EXEC phis) is the same arithmetic on the ballots'
 /// predicates: `inverse_ballot(and(ballot(a), ballot(b)))` becomes
 /// `a && b`, so no subgroup operation is left. Every leaf must be a ballot
-/// or the constant 0 / all ones, and at least one a ballot. Returns the
-/// number of inverse ballots replaced.
+/// word or the constant 0 / all ones, and at least one a ballot.
+///
+/// In wave64 a mask is two words, each its own arithmetic: word 0 (lanes
+/// 0-31) is projected over the ballots' word 0 and word 1 over their word
+/// 1, and the lane takes word `lane >> 5`'s projection. When both
+/// projections are the same arithmetic, common-subexpression elimination
+/// merges them and that select folds away. Returns the number of inverse
+/// ballots replaced.
+///
+/// O(n) time and memory for n values: each (value, word) is visited once.
 pub fn project_lane_masks(func: &mut Function) -> usize {
     if func.stage == Stage::Vertex {
         return single_lane(func);
     }
-    if func.wave_size != 32 {
-        return 0;
-    }
+    let words: u8 = match func.wave_size {
+        32 => 1,
+        64 => 2,
+        _ => return 0,
+    };
     let candidates: Vec<Value> = func
         .order
         .iter()
         .flat_map(|&b| func.block(b).insts.iter().copied())
         .filter(|&v| func.op(v) == Op::InverseBallot)
         .collect();
-    let mut projected: HashMap<Value, Value> = HashMap::default();
+    let mut projected: HashMap<Word, Value> = HashMap::default();
     let mut replace: HashMap<Value, Value> = HashMap::default();
-    // Whether a value can be projected, if it doesn't depend on a ballot.
-    let mut known: HashMap<Value, bool> = HashMap::default();
-    for v in candidates {
-        let mask = func.args(v)[0];
-        let mut visited = HashSet::default();
+    // Values placed after an inverse ballot: its word select.
+    let mut after: HashMap<Value, Vec<Value>> = HashMap::default();
+    // Whether a word can be projected, if it doesn't depend on a ballot.
+    let mut known: HashMap<Word, bool> = HashMap::default();
+    'candidates: for v in candidates {
+        let args = func.args(v).to_vec();
         let mut grounded = false;
-        if !can_project(
-            func,
-            mask,
-            &projected,
-            &mut known,
-            &mut visited,
-            &mut grounded,
-        ) {
-            continue;
+        let mut visited = Vec::with_capacity(usize::from(words));
+        for word in 0..words {
+            let mut seen = HashSet::default();
+            let w = (args[usize::from(word)], word);
+            if !can_project(func, w, &projected, &mut known, &mut seen, &mut grounded) {
+                continue 'candidates;
+            }
+            visited.push(seen);
         }
         if !grounded {
-            known.extend(visited.into_iter().map(|v| (v, true)));
+            for seen in visited {
+                known.extend(seen.into_iter().map(|w| (w, true)));
+            }
             continue;
         }
-        let p = project(func, mask, &mut projected);
+        let low = project(func, (args[0], 0), &mut projected);
+        let p = if words == 1 {
+            low
+        } else {
+            let high = project(func, (args[1], 1), &mut projected);
+            let lane = func.new_value(Op::LaneId, Type::U32, vec![]);
+            let thirty_two = func.const_u32(32);
+            let in_low = func.new_value(Op::ICmp(ICmp::ULt), Type::BOOL, vec![lane, thirty_two]);
+            let pick = func.new_value(Op::Select, Type::BOOL, vec![in_low, low, high]);
+            after.insert(v, vec![lane, in_low, pick]);
+            pick
+        };
         replace.insert(v, p);
     }
-    place_projected(func, &projected);
+    place_projected(func, &projected, &after);
     let n = replace.len();
     func.replace_uses(&replace);
     n
 }
+
+/// A word of a mask value: the value and the word (0 for wave32 and for
+/// lanes 0-31 of wave64, 1 for lanes 32-63).
+type Word = (Value, u8);
 
 /// Lane-wave (vertex stages, `docs/WAVE_LOWERING.md`): each invocation is a
 /// guest wave whose only lane is lane 0, the interpreter's one-lane
@@ -1240,18 +1268,36 @@ pub fn single_lane(func: &mut Function) -> usize {
     n
 }
 
-/// Put each projected value right after its original, and phis at the start
-/// of the block.
-fn place_projected(func: &mut Function, projected: &HashMap<Value, Value>) {
-    if projected.is_empty() {
+/// Put each projected value right after its original (and the values of
+/// `after` after theirs), and phis at the start of the block.
+fn place_projected(
+    func: &mut Function,
+    projected: &HashMap<Word, Value>,
+    after: &HashMap<Value, Vec<Value>>,
+) {
+    if projected.is_empty() && after.is_empty() {
         return;
+    }
+    // Both words of one value follow it, word 0 first.
+    let mut by_value: HashMap<Value, Vec<(u8, Value)>> = HashMap::default();
+    for (&(v, word), &p) in projected {
+        by_value.entry(v).or_default().push((word, p));
+    }
+    for list in by_value.values_mut() {
+        list.sort_unstable();
     }
     for b in func.order.clone() {
         let old = std::mem::take(&mut func.block_mut(b).insts);
         let (mut phis, mut insts) = (Vec::new(), Vec::with_capacity(old.len()));
         for v in old {
             insts.push(v);
-            if let Some(&p) = projected.get(&v) {
+            let placed = by_value
+                .get(&v)
+                .into_iter()
+                .flatten()
+                .map(|&(_, p)| p)
+                .chain(after.get(&v).into_iter().flatten().copied());
+            for p in placed.collect::<Vec<_>>() {
                 func.value_mut(p).block = Some(b);
                 if func.op(p) == Op::Phi {
                     phis.push(p);
@@ -1265,9 +1311,10 @@ fn place_projected(func: &mut Function, projected: &HashMap<Value, Value>) {
     }
 }
 
-fn ballot_predicate(func: &Function, v: Value) -> Option<Value> {
+/// The predicate of the ballot whose word `w.1` is `w.0`.
+fn ballot_predicate(func: &Function, (v, word): Word) -> Option<Value> {
     let d = func.value(v);
-    if d.op != Op::Extract(0) {
+    if d.op != Op::Extract(word) {
         return None;
     }
     let src = d.args[0];
@@ -1276,25 +1323,26 @@ fn ballot_predicate(func: &Function, v: Value) -> Option<Value> {
 
 fn can_project(
     func: &Function,
-    v: Value,
-    projected: &HashMap<Value, Value>,
-    known: &mut HashMap<Value, bool>,
-    visited: &mut HashSet<Value>,
+    w: Word,
+    projected: &HashMap<Word, Value>,
+    known: &mut HashMap<Word, bool>,
+    visited: &mut HashSet<Word>,
     grounded: &mut bool,
 ) -> bool {
-    if let Some(&ok) = known.get(&v) {
+    if let Some(&ok) = known.get(&w) {
         return ok;
     }
+    let (v, word) = w;
     if let Some(c) = func.as_const(v) {
         let ok = c == 0 || c == 0xFFFF_FFFF;
         *grounded |= ok;
         return ok;
     }
-    if projected.contains_key(&v) || ballot_predicate(func, v).is_some() {
+    if projected.contains_key(&w) || ballot_predicate(func, w).is_some() {
         *grounded = true;
         return true;
     }
-    if !visited.insert(v) {
+    if !visited.insert(w) {
         return true;
     }
     let d = func.value(v);
@@ -1304,21 +1352,22 @@ fn can_project(
         && !d.args.is_empty()
         && d.args[first..]
             .iter()
-            .all(|&a| can_project(func, a, projected, known, visited, grounded));
+            .all(|&a| can_project(func, (a, word), projected, known, visited, grounded));
     if !ok {
-        known.insert(v, false);
+        known.insert(w, false);
     }
     ok
 }
 
-fn project(func: &mut Function, v: Value, projected: &mut HashMap<Value, Value>) -> Value {
+fn project(func: &mut Function, w: Word, projected: &mut HashMap<Word, Value>) -> Value {
+    let (v, word) = w;
     if let Some(c) = func.as_const(v) {
         return func.const_bool(c != 0);
     }
-    if let Some(&p) = projected.get(&v) {
+    if let Some(&p) = projected.get(&w) {
         return p;
     }
-    if let Some(p) = ballot_predicate(func, v) {
+    if let Some(p) = ballot_predicate(func, w) {
         return p;
     }
     let d = func.value(v).clone();
@@ -1327,10 +1376,10 @@ fn project(func: &mut Function, v: Value, projected: &mut HashMap<Value, Value>)
         Op::Select => func.new_value(d.op, Type::BOOL, vec![d.args[0], f, f]),
         op => func.new_value(op, Type::BOOL, vec![f; d.args.len()]),
     };
-    projected.insert(v, result);
+    projected.insert(w, result);
     let first = if d.op == Op::Select { 1 } else { 0 };
     for (i, &a) in d.args.iter().enumerate().skip(first) {
-        let p = project(func, a, projected);
+        let p = project(func, (a, word), projected);
         func.value_mut(result).args[i] = p;
     }
     result

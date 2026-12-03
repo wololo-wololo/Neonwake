@@ -647,7 +647,7 @@ not lowered as `QuadWave` fails with `Error::GuestInterface`.
 - Depth exports, sample-rate shading, variable rate shading and ordered pixel
   operations.
 - Packing several quads into one guest wave.
-- WP5 and WP6.
+- WP5 and WP6 (WP6 below).
 
 ### WP4b tests
 
@@ -818,6 +818,49 @@ barrier and `v_mbcnt` belongs to the mesh lowering (WP5).
   bounded (16).
 - Emission: one variable per key; a load is one `OpLoad`, a store a guarded `OpStore`.
   No barriers. Each pixel invocation holds k extra private dwords.
+
+## Work package 6 (WP6): measured optimisations
+
+Part 3 leaves the optimisations to measurement. The measurements use the authored
+fixtures and an aggregate translation census of the target title's captured pixel
+programs (not published: counts only, nothing about a program). No GPU timing was
+taken: no pixel program of that capture emits yet, because the float model refuses
+their transcendental and rounding operations, so a frame time would not mean anything.
+
+**Lane-mask projection for wave64 (done).** `opt::lanes::project_lane_masks` returned
+early for any wave other than 32, so in wave64 every `InverseBallot` of mask arithmetic
+stayed: under `QuadWave` a ballot of four quad broadcasts, under `Paired` two subgroup
+ballots. A wave64 mask is two words, each its own arithmetic. Now word 0 is projected over
+the ballots' word 0 and word 1 over their word 1, and the lane takes `select(lane < 32,
+word 0, word 1)`. When both words are the same arithmetic, CSE merges them and the select
+folds. A mask of constant words (0, all ones) becomes `lane >= 32` or a constant. The
+pass is O(n): each (value, word) is visited once. Measured:
+- census, wave64 pixel programs: `InverseBallot` values left after optimisation fall
+  from 269 to 184. Ballots stay at 6,807 of 6,809. Their predicates are compares under
+  EXEC, and their words feed `s_wqm` and `s_quadmask` arithmetic (shifts and ORs), which
+  projection does not express;
+- authored fixtures: 33 to 31 inverse ballots, the same module sizes. They are written to
+  observe masks.
+- `wave64_lane_masks_project_word_by_word` checks that no ballot or inverse ballot is
+  left and that all 64 lanes match. Every interpreter fixture still matches with and
+  without optimisation, and every device fixture still matches.
+
+**Not done, with the measurement that decides it:**
+- *Quad-mask form of whole-quad mode.* The 6,807 pixel ballots above feed `s_wqm` and
+  `s_quadmask` shift arithmetic. Under `QuadWave` each costs four quad broadcasts plus
+  shifts and ORs. A quad-any lowering would remove most of them, but needs a new IR
+  operation or an emitter pattern for the WQM arithmetic. It is worth doing once pixel
+  programs emit and a frame can be timed. Until then it would be an unmeasured change.
+- *Half-local one-shuffle lane reads (§9.3).* Every `Paired` lane-varying shuffle costs
+  four host shuffles where two suffice for DPP, permlane, swizzle and `ds_bpermute`, whose
+  source lies in the reader's half. Applying it needs the translator to mark those
+  shuffles as half-local, so the emitter does not have to prove it. Deferred until wave64
+  compute is timed on a 32-lane host.
+- *Reduction recognition.* The case it is for, a whole-wave reduction feeding one
+  atomic in a pixel shader, does not occur in the capture (part 4 §18.4); `Paired` runs
+  compute reductions as written.
+- *Split, register pressure and occupancy.* Not measured; they need device profiling of
+  real dispatches.
 
 ## Validation (WP1)
 
