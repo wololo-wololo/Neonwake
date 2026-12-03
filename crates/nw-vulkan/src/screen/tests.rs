@@ -33,8 +33,12 @@ fn rig(format: PixelFormat) -> Rig {
 
 /// As [`rig`], with `padding` extra pixels at the end of every row.
 fn pitched_rig(format: PixelFormat, padding: u32) -> Rig {
+    rig_with(format, padding, true)
+}
+
+fn rig_with(format: PixelFormat, padding: u32, readback: bool) -> Rig {
     let memory = Memory::new(64 << 20);
-    let mut screen = WindowScreen::new(0, SIZE, true).unwrap();
+    let mut screen = WindowScreen::new(0, SIZE, readback).unwrap();
     let (width, height) = screen.surface_extent().unwrap();
     assert!(width > 0 && height > 0, "the window must be visible");
     let attributes = Attributes {
@@ -283,6 +287,69 @@ fn pitched_rows_never_show_their_padding() {
             .all(|p| *p == want)
     );
     assert_eq!(rig.display.screen().stats().direct, 1);
+    rig.finish();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn presentation_without_readback_is_valid() {
+    // The production path: validation is the only check of its layouts and
+    // synchronization, as nothing is read back.
+    let mut rig = rig_with(PixelFormat::Bgra8Srgb, 0, false);
+    let mut last = None;
+    for frame in 0..4u32 {
+        let index = (frame % 2) as usize;
+        // One writer of the backing at a time, into a free buffer.
+        rig.until(|rig, _| {
+            !rig.display.in_use(index)
+                && last.is_none_or(|t| rig.scheduler.status(t) == Ok(Status::CpuVisible))
+        });
+        let token = rig.fill(index as u64, color(frame));
+        last = Some(token);
+        rig.flip(index, FlipSource::After(token), i64::from(frame));
+        if frame == 1 {
+            rig.display.screen_mut().resize_window((400, 280)).unwrap();
+        }
+    }
+    rig.display
+        .submit_flip(
+            FlipRequest {
+                index: None,
+                source: FlipSource::Current,
+                argument: 9,
+            },
+            &rig.scheduler,
+        )
+        .unwrap();
+    let status = rig.until(|_, status| status.pending == 0);
+    assert_eq!(status.completed, 5);
+    let stats = rig.display.screen().stats();
+    assert!(
+        stats.direct >= 1 && stats.scaled >= 1 && stats.blank == 1,
+        "{stats:?}"
+    );
+    assert!(rig.display.screen_mut().take_captures().is_empty());
+    rig.finish();
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn resizing_with_a_presentation_pending_keeps_the_old_swapchain() {
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    let token = rig.fill(0, color(1));
+    rig.flip(0, FlipSource::After(token), 1);
+    // Shown, but its presentation has not been seen to retire yet.
+    rig.until(|rig, _| rig.display.screen().stats().presented == 1);
+    rig.display.screen_mut().resize_window((480, 300)).unwrap();
+    rig.flip(0, FlipSource::Current, 2);
+    rig.flip(0, FlipSource::Current, 3);
+    let status = rig.until(|_, status| status.pending == 0);
+    assert_eq!(status.completed, 3);
+    assert!(rig.display.screen().stats().recreated >= 1);
+    let captures = rig.display.screen_mut().take_captures();
+    let want = pixel(color(1), PixelFormat::Bgra8Srgb, captures[2].format);
+    let (w, h) = captures[2].extent;
+    assert_eq!(at(&captures[2], w / 2, h / 2), want);
     rig.finish();
 }
 
