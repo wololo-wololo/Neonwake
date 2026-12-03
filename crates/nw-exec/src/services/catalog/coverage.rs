@@ -707,6 +707,54 @@ fn facts_from_another_catalog_never_supply() {
 }
 
 #[test]
+fn catalog_coverage_of_a_name_a_supplied_guest_provides_conflicts() {
+    let elf = [ElfCoverage {
+        soname: b"libmodule.so",
+        modules: &[MODULE],
+    }];
+    let needs = spec(&[(NEEDED, 0, 0, b"libmodule.so")]);
+    let exporter = spec(&[(MOD_OUT, 2, 0x102, b"module")]);
+    for (specs, coverage, elf, guest) in [
+        // ELF coverage standing for a module a supplied guest exports, with no
+        // import of it anywhere.
+        (
+            vec![needs.clone(), exporter.clone()],
+            &[MODULE][..],
+            &elf[..],
+            &[][..],
+        ),
+        // Module coverage of an exported identity nothing imports.
+        (vec![needs.clone(), exporter.clone()], &[MODULE], &[], &[]),
+        // ELF coverage of a SONAME a supplied guest declares, unrequested.
+        (
+            vec![spec(&[]), spec(&[(SONAME, 0, 0, b"libmodule.so")])],
+            &[MODULE],
+            &elf,
+            &[],
+        ),
+        // A guest-needed SONAME a supplied guest declares, unrequested.
+        (
+            vec![spec(&[]), spec(&[(SONAME, 0, 0, b"libcomp.so")])],
+            &[],
+            &[],
+            &[COMPANION],
+        ),
+    ] {
+        let inputs = modules(&specs);
+        let catalog = build(coverage, elf, guest).unwrap();
+        assert!(matches!(decisions(&inputs, &catalog), Err(Error::Conflict)));
+        assert_eq!(
+            link(&inputs, catalog),
+            Err(linked::Error::Services(Error::Conflict))
+        );
+    }
+    // Another version of the exported name is not the covered identity.
+    let inputs = modules(&[needs, spec(&[(MOD_OUT, 2, 0x103, b"module")])]);
+    let catalog = build(&[MODULE], &elf, &[]).unwrap();
+    assert_eq!(link(&inputs, catalog), Ok(()));
+}
+
+#[test]
 fn summary_counts_mirror_the_gate_and_service_binding() {
     // One covered import bound to the catalog, one unresolved strong import,
     // one weak import, one uncovered DT_NEEDED.

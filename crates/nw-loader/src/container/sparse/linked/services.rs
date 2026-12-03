@@ -36,8 +36,8 @@ pub trait Resolver {
     fn find(&self, identity: Identity<'_>) -> Result<Option<Self::Token>, Error>;
     fn index(&self, token: Self::Token) -> Result<usize, Error>;
     /// Validate the complete supplied guest set against the catalog's ownership
-    /// policy: symbols and dependency declarations that both the guest set and
-    /// the catalog claim refuse with `Conflict`. Runs before any storage exists.
+    /// policy: symbols, dependency declarations and provided module or SONAME
+    /// names that both the guest set and the catalog claim refuse with `Conflict`. Runs before any storage exists.
     /// This is separate from looking up a missing symbol.
     fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>)
     -> Result<Self::Guests<'r>, Error>;

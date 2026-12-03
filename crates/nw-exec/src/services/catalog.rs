@@ -365,8 +365,10 @@ impl Resolver for Catalog {
     /// O(S log P + N log(C + E + G)) for S symbols and N declaration records
     /// (N >= D dependency records, N <= 16,384), plus one fallible allocation
     /// of one fact per distinct guest-needed identity (charged in
-    /// `workspace_bound`). Refuses mixed guest/catalog claims of a symbol or of
-    /// a dependency declaration before any storage is created.
+    /// `workspace_bound`). Refuses mixed guest/catalog claims before any storage
+    /// is created: of a symbol, of a dependency declaration, and of a name the
+    /// supplied guests provide (a newer module export with an exact module
+    /// coverage identity, or a SONAME that ELF or guest-needed coverage names).
     fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>) -> Result<GuestFacts<'r>, Error> {
         for req in report.symbols() {
             if (req.definition != Definition::Undefined || req.outcome == Outcome::ExactCandidate)
@@ -390,13 +392,27 @@ impl Resolver for Catalog {
                 return Err(Error::Conflict);
             }
         }
+        // A supplied module that provides a name the catalog also claims is a
+        // conflict even when nothing imports it: coverage must never stand in
+        // for a guest-provided module, as Catalog::new refuses for guest-needed.
         let mut sonames = 0u64;
         for d in declarations {
             if d.module_index >= MODULE_BITS {
                 return Err(Error::Limit);
             }
-            if d.kind == DeclarationKind::Soname {
-                sonames |= 1 << d.module_index;
+            let provided = match (d.family, d.kind) {
+                (NamespaceFamily::Newer, DeclarationKind::ModuleExport) => self
+                    .coverage
+                    .binary_search_by_key(&(d.name, d.version), |c| (c.module, c.version))
+                    .is_ok(),
+                (NamespaceFamily::Elf, DeclarationKind::Soname) => {
+                    sonames |= 1 << d.module_index;
+                    self.elf.binary_search(&d.name).is_ok() || self.guest_needed(d.name).is_some()
+                }
+                _ => false,
+            };
+            if provided {
+                return Err(Error::Conflict);
             }
         }
         let mut identities = reserve(self.guest_modules.len())?;

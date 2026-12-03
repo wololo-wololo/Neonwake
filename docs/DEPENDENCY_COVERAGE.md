@@ -47,12 +47,18 @@ before any guest storage exists. Beside the existing symbol conflict, it refuses
 with `Conflict` when the catalog claims (by module coverage, ELF coverage or a
 guest-needed SONAME) any dependency declaration whose outcome shows the supplied
 guest set also provides it: `ExactCandidate`, `AmbiguousCandidates` or
-`VersionMismatch`. A catalog entry can therefore never be silently ignored
-because a guest candidate won first, and coverage is never a fallback for an
-ambiguous or other-version guest. Wrong versions, ambiguity, partial service
-families and unsupported identity families refuse exactly as before. Coverage
-admits only the declaration; every imported symbol must still bind to an
-implemented, signature-exact provider or a unique guest definition.
+`VersionMismatch`. It also refuses with `Conflict` when a supplied module
+provides a name the catalog claims, even if nothing imports it: a newer-family
+module export whose exact module/version is catalog `Coverage` (so ELF coverage
+associated with that module cannot stand in for a guest export either), or a
+`DT_SONAME` that ELF coverage or a guest-needed entry names. This mirrors the
+construction refusal of `Coverage` beside a guest-needed identity. A catalog entry
+can therefore never be silently ignored because a guest candidate won first, and
+coverage is never a fallback for an ambiguous or other-version guest. Wrong
+versions, ambiguity, partial service families and unsupported identity families
+refuse exactly as before. Coverage admits only the declaration; every imported
+symbol must still bind to an implemented, signature-exact provider or a unique
+guest definition.
 
 ### Resolver interface
 
@@ -160,7 +166,7 @@ with every name comparison bounded by 255 bytes:
 | Operation | Time | Memory |
 | --- | --- | --- |
 | `Catalog::new` | O(P log P + C log P + E log E + A log(A + C) + G log(G + C + E)) | O(P + C + E + A + G), charged before allocation |
-| `check_guests` | O(S log P + D log(C + E + G)) | O(G) facts, inside the charge |
+| `check_guests` | O(S log P + N log(C + E + G)) for N >= D declaration records (N <= 16,384) | O(G) facts, inside the charge |
 | `supplies` | O(log C), or O(log E + log G) | none |
 | link dependency gate | O(D) `supplies` calls | none |
 | `summarize` | O(D log(C + E + G) + S log P) | none |
@@ -188,12 +194,14 @@ Workspace is accounted capacity, not RSS. Timings are informative only.
 
 Authored tests cover both namespace directions with identical name bytes, exact
 bytes and versions, guest/catalog conflicts for exact, ambiguous and other-version
-module and ELF claims, ambiguity without fallback, partial families, every ELF and
-guest-needed construction refusal, the SONAME-less rule and each of its refusal
-conditions, facts from another report, plan or catalog, summary counts, a loader gate probe that
-proves resolver refusals occur with no storage phase, the manifest accept/reject
-table with line numbers and limits, and `startup-check` with and without a
-manifest. Compiled mutations of each new rule are caught; see the pull request.
+module and ELF claims, unimported guest exports and SONAMEs that the catalog
+claims, ambiguity without fallback, partial families, every ELF and guest-needed
+construction refusal, the SONAME-less rule and each of its refusal conditions,
+facts from another report, plan or catalog, summary counts, a loader gate probe
+that proves resolver refusals occur with no storage phase, the manifest
+accept/reject table with line numbers and limits, and `startup-check` with and
+without a manifest. Compiled mutations of each new rule are caught; see the pull
+request.
 
 ## What is not proven
 
