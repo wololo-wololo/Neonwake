@@ -2,7 +2,7 @@
 
 Part of #67. The implementation uses the registration and finalization
 contract in [Itanium C++ ABI §3.3.6](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#dso-dtor).
-The first admitted console startup work motivated these abstract services.
+Static startup research motivated these abstract services.
 An exact console provider binding remains unverified.
 
 ## Supported session
