@@ -345,10 +345,12 @@ pub(crate) struct ComputePipeline {
 /// `maxPerStageDescriptorStorageBuffers` (always at least 4), and push
 /// constants of at most `push` bytes, a multiple of 4 no larger than 128, or
 /// none if `push` is 0. If `subgroup` is set, `gpu` enabled
-/// `subgroupSizeControl`, the device's `requiredSubgroupSizeStages` include
-/// compute, and the size is a power of two between its minimum and maximum
-/// subgroup sizes, with a workgroup of at most
-/// `maxComputeWorkgroupSubgroups` subgroups of that size.
+/// `subgroupSizeControl` and `computeFullSubgroups`, the device's
+/// `requiredSubgroupSizeStages` include compute, and the size is a power of
+/// two between its minimum and maximum subgroup sizes, with a workgroup of at
+/// most `maxComputeWorkgroupSubgroups` subgroups of that size whose X
+/// dimension is a multiple of it: the pipeline requires full subgroups of
+/// that size.
 ///
 /// If this succeeds, every object is live until `gpu` is dropped.
 pub(crate) unsafe fn compute_pipeline(
@@ -376,7 +378,9 @@ pub(crate) unsafe fn compute_pipeline(
         .module(module)
         .name(c"main");
     if subgroup.is_some() {
-        stage = stage.push_next(&mut required);
+        stage = stage
+            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+            .push_next(&mut required);
     }
     let infos = [vk::ComputePipelineCreateInfo::default()
         .layout(layout)
@@ -386,7 +390,8 @@ pub(crate) unsafe fn compute_pipeline(
     // limits. The precondition gives the entry point, workgroup and resources,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
-    // `required` outlives the call.
+    // full subgroups need `computeFullSubgroups` and an X dimension that is a
+    // multiple of that size, also given; `required` outlives the call.
     let pipeline = single(unsafe {
         gpu.device()
             .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)

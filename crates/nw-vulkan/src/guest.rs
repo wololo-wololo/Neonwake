@@ -123,9 +123,10 @@ pub fn run_compute(
         limits,
         messages,
     } = open(index)?;
-    check_support(&profile, &limits, interface)?;
+    let subgroup = check_support(&profile, &limits, interface)?;
     let features = Features {
         subgroup_size_control: true,
+        compute_full_subgroups: true,
         shader_int64: interface.int64,
         maximal_reconvergence: true,
         zero_initialize_workgroup_memory: interface.lds_bytes > 0,
@@ -138,10 +139,15 @@ pub fn run_compute(
     // the optional features supported, the reconvergence one only when the
     // device has its extension, which needs no instance extension.
     let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
-    // SAFETY: `run` needs a module this device supports, with every feature it
-    // uses enabled, which `check_support` established, and control and buffer
+    // SAFETY: `run` needs a module this device supports at the required
+    // `subgroup` size, with every feature it uses enabled, which
+    // `check_support` established, and control and buffer
     // words that match its interface, which `control_words` checked.
-    let words = unsafe { run(&mut gpu, module, &control, buffers, &shared, groups) }?;
+    let words = unsafe {
+        run(
+            &mut gpu, module, subgroup, &control, buffers, &shared, groups,
+        )
+    }?;
     let mut words = words.into_iter();
     // `run` returns the control binding first, and it holds the status word.
     let status = words
@@ -270,45 +276,57 @@ fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
     Ok(shared)
 }
 
-/// Fails with [`Error::UnsupportedWave`] unless the device can require the
-/// module's wave size for compute, reconverge maximally, and has every
-/// subgroup operation and feature it uses, and with [`Error::UnsupportedDevice`] unless its limits fit
-/// the workgroup and bindings.
+/// Fails with [`Error::UnsupportedWave`] unless the module's wave lowering is
+/// the one [`nw_shader::wave::select`] picks for the device and its guest
+/// workgroup (which includes the host workgroup's limits) and is
+/// implemented, and the device has every subgroup operation and feature the
+/// module uses; with [`Error::GuestInterface`] for a module without a compute
+/// wave lowering or whose host workgroup is not the lowering's; and with
+/// [`Error::UnsupportedDevice`] unless its LDS, float controls and bindings
+/// fit. Returns the subgroup size the pipeline must require.
 fn check_support(
     profile: &Profile,
     limits: &vk::PhysicalDeviceLimits,
     interface: &Interface,
-) -> Result<(), Error> {
+) -> Result<u32, Error> {
     let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
     let feature = |name| has_feature(details, name);
     let compute = vk::ShaderStageFlags::COMPUTE;
-    let wave = interface.wave_size;
-    let wave_ok = feature("subgroupSizeControl")
-        && (details.min_subgroup_size..=details.max_subgroup_size).contains(&wave)
-        && details.required_subgroup_stages & compute.as_raw() != 0
-        && runs_waves(details, interface, compute);
-    if !wave_ok {
-        return Err(Error::UnsupportedWave);
-    }
+    let lowering = interface.wave_lowering.ok_or(Error::GuestInterface)?;
     let [x, y, z] = interface.local_size;
-    // Each factor is a u32, so the product fits in a u64.
-    let invocations = u64::from(x) * u64::from(y) * u64::from(z);
-    let subgroups = invocations.div_ceil(u64::from(wave));
-    let fits = invocations <= u64::from(limits.max_compute_work_group_invocations)
-        && subgroups <= u64::from(details.max_workgroup_subgroups)
-        && interface.lds_bytes <= limits.max_compute_shared_memory_size
+    let threads = u64::from(x) * u64::from(y) * u64::from(z);
+    let threads = u32::try_from(threads).map_err(|_| Error::GuestInterface)?;
+    if nw_shader::wave::host_local_size(lowering, interface.wave_size, threads)
+        != Some(interface.host_local_size)
+    {
+        return Err(Error::GuestInterface);
+    }
+    let selected = nw_shader::wave::select(
+        nw_shader::ssa::Stage::Compute,
+        interface.wave_size,
+        threads,
+        &details.waves(),
+    );
+    let subgroup = match (selected, lowering.required_subgroup()) {
+        (Ok(selected), Some(subgroup))
+            if selected == lowering
+                && lowering.implemented()
+                && runs_waves(details, interface, compute) =>
+        {
+            subgroup
+        }
+        _ => return Err(Error::UnsupportedWave),
+    };
+    // Selection checked the host workgroup against the compute limits.
+    let fits = interface.lds_bytes <= limits.max_compute_shared_memory_size
         && (interface.lds_bytes == 0 || feature("shaderZeroInitializeWorkgroupMemory"))
         && has_float_controls(details, interface)
-        && [x, y, z]
-            .iter()
-            .zip(limits.max_compute_work_group_size)
-            .all(|(&d, max)| d <= max)
         && FIRST_BUFFER_BINDING + interface.buffers
             <= limits.max_per_stage_descriptor_storage_buffers;
     if !fits {
         return Err(Error::UnsupportedDevice);
     }
-    Ok(())
+    Ok(subgroup)
 }
 
 fn has_feature(details: &Details, name: &str) -> bool {
@@ -318,6 +336,29 @@ fn has_feature(details: &Details, name: &str) -> bool {
 /// Whether `stages` run `interface`'s subgroup operations with maximal
 /// reconvergence, and its 64-bit integers.
 fn runs_waves(details: &Details, interface: &Interface, stages: vk::ShaderStageFlags) -> bool {
+    use nw_shader::wave::{self, WaveLowering};
+    let int64 = !interface.int64 || has_feature(details, "shaderInt64");
+    match interface.wave_lowering {
+        // A vertex module runs each vertex as a one-lane wave: no subgroup
+        // operation, no reconvergence requirement.
+        Some(WaveLowering::LaneWave) => return int64,
+        // A pixel module runs each quad as a wave: selection checks the
+        // fragment stage's quad operations, quad control, reconvergence,
+        // demotion and stores.
+        Some(WaveLowering::QuadWave) => {
+            let selected = wave::select(
+                nw_shader::ssa::Stage::Pixel,
+                interface.wave_size,
+                0,
+                &details.waves(),
+            );
+            return stages == vk::ShaderStageFlags::FRAGMENT
+                && selected == Ok(WaveLowering::QuadWave)
+                && WaveLowering::QuadWave.implemented()
+                && int64;
+        }
+        _ => {}
+    }
     let mut operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT;
     if interface.shuffle {
         operations |= vk::SubgroupFeatureFlags::SHUFFLE;
@@ -341,15 +382,17 @@ fn has_float_controls(details: &Details, interface: &Interface) -> bool {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `gpu`'s device supports `module`, with the
-/// features its interface needs enabled and its workgroup and bindings within
-/// limits, that `control` has the interface's control words, that `buffers`
+/// The caller must ensure that `gpu`'s device supports `module` in compute
+/// subgroups of `subgroup` lanes (the one its wave lowering requires), with
+/// the features its interface needs enabled and its workgroup and bindings
+/// within limits, that `control` has the interface's control words, that `buffers`
 /// has one entry of at most `2^27` bytes per buffer binding, that `shared`
 /// came from [`shared_bindings`] for `buffers`, that `groups` is between 1 and
 /// 65535, and that nothing has been submitted on `gpu`.
 unsafe fn run(
     gpu: &mut Gpu,
     module: &Module,
+    subgroup: u32,
     control: &[u32],
     buffers: &[GuestBuffer],
     shared: &[usize],
@@ -390,21 +433,24 @@ unsafe fn run(
         .collect();
     let interface = module.interface();
     // SAFETY: the precondition gives a module the device supports, with its
-    // bindings and workgroup within limits. A `Module` only comes from
-    // `emit_compute`, which rejects a function that fails SSA verification
-    // or whose operand types it cannot lower, and otherwise emits SPIR-V for
-    // Vulkan 1.3 (checked by `spirv-val` over `nw-shader`'s fixtures, and by
+    // bindings and workgroup within limits. A compute `Module` only comes
+    // from `emit_compute` or `emit_compute_lowered` (which emits only
+    // `Native` with the function's wave size). They reject a function that
+    // fails SSA verification or whose operand types they cannot lower, and
+    // otherwise emit SPIR-V for Vulkan 1.3 (checked by `spirv-val` over `nw-shader`'s fixtures, and by
     // the validation layer here, whose messages fail the run) declaring exactly `1 + buffers` storage buffers at set 0, no push
-    // constants, and the workgroup size its interface states. The workgroup
-    // has at most `maxComputeWorkgroupSubgroups` subgroups of the required
-    // size, which `check_support` found allowed for compute.
+    // constants, and the host workgroup its interface states. `check_support`
+    // found that workgroup to be the lowering's `[subgroup, waves, 1]`, whose
+    // X is the required size, within the compute limits and
+    // `maxComputeWorkgroupSubgroups`, and full subgroups of that size allowed
+    // for compute; `run_compute` enabled `computeFullSubgroups`.
     let pipeline = unsafe {
         compute_pipeline(
             gpu,
             &module.bytes(),
             FIRST_BUFFER_BINDING + interface.buffers,
             0,
-            Some(interface.wave_size),
+            Some(subgroup),
         )
     }?;
     let commands = gpu.begin()?;
@@ -475,17 +521,20 @@ pub const TARGET_EXTENT: u32 = EXTENT;
 /// to 1; nothing is culled, blended or depth-tested.
 ///
 /// This binds no guest memory: modules that read user data, the flattened
-/// table or buffers fail with [`Error::GuestInterface`], as do a pixel
+/// table or buffers fail with [`Error::GuestInterface`], as do a vertex
+/// module not lowered as `LaneWave`, a pixel module not lowered as
+/// `QuadWave`, a pixel
 /// module whose attributes the vertex module doesn't export, or one without a
 /// color target. A device without stores and atomics in vertex and fragment
 /// shaders, demotion to helper invocations, (for a pixel module that
 /// interpolates) fragment barycentrics, or the color attachments and interface
 /// components the modules use fails with
-/// [`Error::UnsupportedDevice`], and one whose vertex and fragment stages lack
-/// the subgroup operations or reconvergence the modules use with
-/// [`Error::UnsupportedWave`]: explicit skips, never a pass. A host subgroup
-/// larger than a module's wave sets [`nw_shader::spirv::status::WAVE_LAYOUT`]
-/// in its status.
+/// [`Error::UnsupportedDevice`], and one whose fragment stage lacks the
+/// quad operations, quad control or reconvergence the pixel module's
+/// Quad-wave lowering needs with [`Error::UnsupportedWave`]: explicit skips,
+/// never a pass. The vertex module runs each vertex as a one-lane wave and
+/// needs no subgroup support; the pixel module runs each 2x2 quad as a
+/// guest wave, whatever the host subgroup size.
 ///
 /// O(t) time and memory for t target pixels, plus one draw.
 pub fn run_graphics(
@@ -503,6 +552,8 @@ pub fn run_graphics(
     ];
     if v.stage != Stage::Vertex
         || p.stage != Stage::Pixel
+        || v.wave_lowering != Some(nw_shader::wave::WaveLowering::LaneWave)
+        || p.wave_lowering != Some(nw_shader::wave::WaveLowering::QuadWave)
         || p.params & !v.params != 0
         || p.targets == 0
     {
@@ -519,8 +570,9 @@ pub fn run_graphics(
     } = open(index)?;
     let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
     let feature = |name| has_feature(details, name);
-    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-    if !(runs_waves(details, v, stages) && runs_waves(details, p, stages)) {
+    if !(runs_waves(details, v, vk::ShaderStageFlags::VERTEX)
+        && runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT))
+    {
         return Err(Error::UnsupportedWave);
     }
     let supported = graphics_limits(&limits, v, p, targets)
@@ -539,18 +591,23 @@ pub fn run_graphics(
         graphics_stores: true,
         demote_to_helper: true,
         fragment_barycentric: p.barycentric,
+        quad_control: true,
         ..Features::default()
     };
-    let mut extensions = vec![ash::khr::shader_maximal_reconvergence::NAME];
+    let mut extensions = vec![
+        ash::khr::shader_maximal_reconvergence::NAME,
+        ash::khr::shader_quad_control::NAME,
+    ];
     if p.barycentric {
         extensions.push(ash::khr::fragment_shader_barycentric::NAME);
     }
     // SAFETY: `open` gives a `physical` from `context` with a supported
     // profile, which means Vulkan 1.3 with the features `Gpu::new` always
     // enables, and a graphics and compute family of it. The checks above
-    // found the requested features supported, the reconvergence and
-    // barycentric ones only when the device has their extensions, which need
-    // no instance extension.
+    // found the requested features supported (quad control through the
+    // pixel module's Quad-wave selection), the reconvergence, quad control
+    // and barycentric ones only when the device has their extensions, which
+    // need no instance extension.
     let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
     // SAFETY: `draw` needs a device that supports both modules with the
     // features they use enabled, which the checks above established, control
@@ -800,6 +857,156 @@ mod tests {
         assert!(graphics_limits(&limits, &v, &p, 8));
         limits.max_fragment_output_attachments -= 1;
         assert!(!graphics_limits(&limits, &v, &p, 8));
+    }
+
+    /// A device whose subgroups have `min..=max` lanes, with every feature
+    /// the compute wave lowerings need unless `without` names it.
+    fn wave_device(min: u32, max: u32, without: &str) -> Profile {
+        use nw_shader::wave::{operations, stages};
+        let mut profile = crate::tests::profile(Some(Vec::new()));
+        let details = profile.details.as_mut().unwrap();
+        details.min_subgroup_size = min;
+        details.max_subgroup_size = max;
+        details.subgroup_stages = stages::COMPUTE | stages::FRAGMENT | stages::VERTEX;
+        details.subgroup_operations =
+            operations::BASIC | operations::BALLOT | operations::SHUFFLE | operations::QUAD;
+        details.required_subgroup_stages = stages::COMPUTE;
+        details.max_workgroup_subgroups = 32;
+        details.max_workgroup_size = [1024, 1024, 64];
+        details.max_workgroup_invocations = 1024;
+        details.features = [
+            "subgroupSizeControl",
+            "computeFullSubgroups",
+            "shaderMaximalReconvergence",
+            "shaderInt64",
+            "shaderRoundingModeRTEFloat32",
+            "shaderSignedZeroInfNanPreserveFloat32",
+        ]
+        .into_iter()
+        .map(|name| (name, name != without))
+        .collect();
+        profile
+    }
+
+    fn compute_module(wave: u32) -> Module {
+        let native = nw_shader::wave::WaveLowering::Native { subgroup: wave };
+        lowered_module(wave, native)
+    }
+
+    fn lowered_module(wave: u32, lowering: nw_shader::wave::WaveLowering) -> Module {
+        use nw_shader::{testing, translate::TranslateOptions};
+        let mut options = TranslateOptions::compute(wave, 0);
+        options.strict_mode_writes = true;
+        let (function, plan) =
+            testing::compile_planned(&[testing::asm::S_ENDPGM], 0x1000, &options).unwrap();
+        nw_shader::spirv::emit_compute_lowered(&function, &plan, [64, 1, 1], 0, lowering).unwrap()
+    }
+
+    #[test]
+    fn compute_runs_only_the_selected_and_implemented_wave_lowering() {
+        let limits = vk::PhysicalDeviceLimits {
+            max_compute_work_group_invocations: 1024,
+            max_compute_work_group_size: [1024, 1024, 64],
+            max_compute_shared_memory_size: 49152,
+            max_per_stage_descriptor_storage_buffers: 16,
+            ..Default::default()
+        };
+        let check = |profile: &Profile, wave| {
+            check_support(profile, &limits, compute_module(wave).interface())
+        };
+        // A 32-lane-only host selects Paired for wave64: it runs the Paired
+        // module with 32-lane subgroups, and refuses the Native wave64 one.
+        use nw_shader::wave::WaveLowering::{Native, Paired};
+        let paired = lowered_module(64, Paired);
+        let nvidia = wave_device(32, 32, "");
+        assert_eq!(check(&nvidia, 32), Ok(32));
+        assert_eq!(check(&nvidia, 64), Err(Error::UnsupportedWave));
+        assert_eq!(check_support(&nvidia, &limits, paired.interface()), Ok(32));
+        // A host with 64-lane subgroups runs wave64 natively, never paired.
+        let amd = wave_device(32, 64, "");
+        assert_eq!(check(&amd, 32), Ok(32));
+        assert_eq!(check(&amd, 64), Ok(64));
+        assert_eq!(
+            check_support(&amd, &limits, paired.interface()),
+            Err(Error::UnsupportedWave)
+        );
+        let only64 = wave_device(64, 64, "");
+        assert_eq!(check(&only64, 32), Err(Error::UnsupportedWave));
+        for missing in [
+            "subgroupSizeControl",
+            "computeFullSubgroups",
+            "shaderMaximalReconvergence",
+        ] {
+            for wave in [32, 64] {
+                assert_eq!(
+                    check(&wave_device(32, 64, missing), wave),
+                    Err(Error::UnsupportedWave),
+                    "{missing}"
+                );
+            }
+            assert_eq!(
+                check_support(&wave_device(32, 32, missing), &limits, paired.interface()),
+                Err(Error::UnsupportedWave),
+                "{missing}"
+            );
+        }
+        // A graphics module has no compute wave lowering.
+        let vertex =
+            nw_shader::testing::graphics_programs::module(32, nw_shader::ssa::Stage::Vertex)
+                .unwrap();
+        assert_eq!(
+            check_support(&amd, &limits, vertex.interface()),
+            Err(Error::GuestInterface)
+        );
+        // A module whose recorded lowering differs from the selection is
+        // refused even where both would fit the device. Its host workgroup is
+        // kept consistent with the lowering it claims, so the selection is
+        // what refuses it.
+        let mut interface = compute_module(64).interface().clone();
+        assert_eq!(interface.host_local_size, [64, 1, 1]);
+        interface.wave_lowering = Some(Paired);
+        interface.host_local_size = [32, 1, 1];
+        assert_eq!(
+            check_support(&amd, &limits, &interface),
+            Err(Error::UnsupportedWave)
+        );
+        assert_eq!(
+            nw_shader::wave::select(
+                nw_shader::ssa::Stage::Compute,
+                64,
+                64,
+                &nvidia.details.as_ref().unwrap().waves()
+            ),
+            Ok(Paired)
+        );
+        // A host workgroup that is not the lowering's for the guest
+        // workgroup, or a lowering that cannot carry the guest wave, is an
+        // interface error.
+        let mut interface = compute_module(32).interface().clone();
+        assert_eq!(interface.host_local_size, [32, 2, 1]);
+        for host in [[64, 1, 1], [32, 1, 1], [32, 2, 2]] {
+            interface.host_local_size = host;
+            assert_eq!(
+                check_support(&amd, &limits, &interface),
+                Err(Error::GuestInterface)
+            );
+        }
+        let mut interface = compute_module(64).interface().clone();
+        interface.wave_lowering = Some(Native { subgroup: 32 });
+        assert_eq!(
+            check_support(&amd, &limits, &interface),
+            Err(Error::GuestInterface)
+        );
+        // The host workgroup's limits are the selection's: one subgroup per
+        // guest wave.
+        let mut one_subgroup = wave_device(32, 64, "");
+        one_subgroup
+            .details
+            .as_mut()
+            .unwrap()
+            .max_workgroup_subgroups = 1;
+        assert_eq!(check(&one_subgroup, 32), Err(Error::UnsupportedWave));
+        assert_eq!(check(&one_subgroup, 64), Ok(64));
     }
 
     thread_local! {

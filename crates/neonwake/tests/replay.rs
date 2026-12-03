@@ -54,7 +54,15 @@ fn vulkan_info_reports_devices_or_untested() {
     // CI machines may have no GPU or Vulkan loader, which must not be a crash.
     let output = neonwake(&["vulkan-info"]);
     match output.status.code() {
-        Some(0) => assert!(stdout(&output).contains(r#""base_profile_supported":true"#)),
+        Some(0) => {
+            let text = stdout(&output);
+            assert!(text.contains(r#""base_profile_supported":true"#));
+            // Every 1.3 device reports its wave-lowering row.
+            assert!(text.contains(r#""waves":[{"stage":"Compute","wave":32,"#));
+            assert!(
+                text.contains(r#"{"stage":"Geometry","wave":64,"rejected":"Stage(Geometry)"}"#)
+            );
+        }
         Some(3) => assert!(!stdout(&output).contains(r#""base_profile_supported":true"#)),
         code => panic!("unexpected exit code {code:?}"),
     }
