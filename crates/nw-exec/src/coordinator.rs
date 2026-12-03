@@ -135,6 +135,25 @@ pub trait MemoryPort: Send {
     fn resume_cpu_epoch(&mut self, epoch: u64) -> Result<u64, Error>;
     /// Releases the frozen space of a sealed epoch.
     fn close(&mut self, epoch: u64) -> Result<(), Error>;
+    /// Whether [`Coordinator::edit_service`] may edit topology while parked,
+    /// blocked or reserved participants stay live (#131). Only a checked
+    /// translated port, which lends no pointer and retains no native view
+    /// across a seal, may answer `true`.
+    fn service_edits(&self) -> bool {
+        false
+    }
+    /// Begins a service topology edit of the sealed, unlent `epoch`: releases
+    /// the frozen table and returns the canonical Memory. Ports without the
+    /// capability refuse before changing anything.
+    fn begin_service_edit(&mut self, _epoch: u64) -> Result<Memory, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Freezes the edited space; returns the fresh epoch identity.
+    fn end_service_edit(&mut self) -> Result<u64, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Closes the memory session after a failed or abandoned service edit.
+    fn fail_service_edit(&mut self) {}
 }
 
 /// The callee of an import call: an opaque index the linker assigns when it

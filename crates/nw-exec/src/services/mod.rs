@@ -19,6 +19,8 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 mod threads;
+pub mod vm;
+mod vm_calls;
 pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
@@ -42,6 +44,9 @@ pub use signature::{
     Signature, Value, Width,
 };
 pub use threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Spawn, Started};
+pub use vm_calls::{
+    ERROR_BASE, MAP_FIXED, MAP_NO_COALESCE, MAP_NO_OVERWRITE, QUERY_FIND_NEXT, QUERY_INFO_LEN,
+};
 
 pub const MAX_PROVIDERS: usize = 4096;
 /// Longest module or library name a provider may declare, in bytes.

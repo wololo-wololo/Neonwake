@@ -14,6 +14,8 @@ use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::vm::Vm;
+use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
@@ -94,6 +96,32 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// `(search start, search end, len, alignment, type, phys out) -> int` (#131).
+    DirectAllocate,
+    /// `(len, alignment, type, phys out) -> int`: the whole direct space (#131).
+    DirectAllocateMain,
+    /// `(phys start, len) -> int`; unmaps every alias first (#131).
+    DirectRelease,
+    /// `() -> the direct (physical) space size` (#131).
+    DirectSize,
+    /// `(address in/out, len, flags, alignment) -> int` (#131).
+    VirtualReserve,
+    /// `(address in/out, len, prot, flags, phys, alignment) -> int` (#131).
+    DirectMap,
+    /// `(address in/out, len, type, prot, flags, phys, alignment) -> int` (#131).
+    DirectMapTyped,
+    /// `(address in/out, len, prot, flags) -> int` (#131).
+    FlexibleMap,
+    /// `(address in/out, len, prot, flags, name) -> int` (#131).
+    FlexibleMapNamed,
+    /// `(address, len) -> int` (#131).
+    MemoryUnmap,
+    /// `(address, len, prot) -> int` (#131).
+    MemoryProtect,
+    /// `(address, len, type, prot) -> int` (#131).
+    MemoryTypeProtect,
+    /// `(address, flags, record out, record size) -> int` (#131).
+    VirtualQuery,
 }
 
 const I32: Arg = Arg::Int {
@@ -111,6 +139,11 @@ const U64: Arg = Arg::Int {
 const I64: Arg = Arg::Int {
     width: Width::W64,
     signed: true,
+};
+/// A memory mapping name: at most 31 bytes and the terminator.
+const NAME: Arg = Arg::Str {
+    max: super::vm_calls::NAME_LEN,
+    null: Null::Rejected,
 };
 const PATH: Arg = Arg::Str {
     max: PATH_MAX,
@@ -158,7 +191,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 43] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,6 +222,19 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::DirectAllocate,
+        Self::DirectAllocateMain,
+        Self::DirectRelease,
+        Self::DirectSize,
+        Self::VirtualReserve,
+        Self::DirectMap,
+        Self::DirectMapTyped,
+        Self::FlexibleMap,
+        Self::FlexibleMapNamed,
+        Self::MemoryUnmap,
+        Self::MemoryProtect,
+        Self::MemoryTypeProtect,
+        Self::VirtualQuery,
     ];
 
     /// The stable repository name a provider manifest selects this service by.
@@ -225,6 +271,19 @@ impl Service {
             Self::StaticTlsGetAddr => "StaticTlsGetAddr",
             Self::CxaExitRegister => "CxaExitRegister",
             Self::CxaExitFinalize => "CxaExitFinalize",
+            Self::DirectAllocate => "DirectAllocate",
+            Self::DirectAllocateMain => "DirectAllocateMain",
+            Self::DirectRelease => "DirectRelease",
+            Self::DirectSize => "DirectSize",
+            Self::VirtualReserve => "VirtualReserve",
+            Self::DirectMap => "DirectMap",
+            Self::DirectMapTyped => "DirectMapTyped",
+            Self::FlexibleMap => "FlexibleMap",
+            Self::FlexibleMapNamed => "FlexibleMapNamed",
+            Self::MemoryUnmap => "MemoryUnmap",
+            Self::MemoryProtect => "MemoryProtect",
+            Self::MemoryTypeProtect => "MemoryTypeProtect",
+            Self::VirtualQuery => "VirtualQuery",
         }
     }
     /// The service with exactly this stable name. O(|ALL|) bounded comparisons.
@@ -269,6 +328,21 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            // #131: pointers are plain 64-bit addresses the provider checks
+            // and copies itself, so a bad pointer is a guest fault, not EFAULT.
+            Self::DirectAllocate => signature(&[I64, I64, U64, U64, I32, U64], STATUS),
+            Self::DirectAllocateMain => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectRelease => signature(&[I64, U64], STATUS),
+            Self::DirectSize => signature(&[], WORD),
+            Self::VirtualReserve => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectMap => signature(&[U64, U64, I32, I32, I64, U64], STATUS),
+            Self::DirectMapTyped => signature(&[U64, U64, I32, I32, I32, I64, U64], STATUS),
+            Self::FlexibleMap => signature(&[U64, U64, I32, I32], STATUS),
+            Self::FlexibleMapNamed => signature(&[U64, U64, I32, I32, NAME], STATUS),
+            Self::MemoryUnmap => signature(&[U64, U64], STATUS),
+            Self::MemoryProtect => signature(&[U64, U64, I32], STATUS),
+            Self::MemoryTypeProtect => signature(&[U64, U64, I32, I32], STATUS),
+            Self::VirtualQuery => signature(&[U64, I32, U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -342,6 +416,8 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// The memory services' state; `None` until [`Dispatcher::with_memory`].
+    vm: Option<Vm>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -447,7 +523,20 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            vm: None,
         })
+    }
+
+    /// Gives the memory services (#131) their state. Without it a memory
+    /// service call stops the session (`UnsupportedProfile`). The Vm's
+    /// Memory must be the session's canonical Memory; every call checks it.
+    pub fn with_memory(mut self, vm: Vm) -> Self {
+        self.vm = Some(vm);
+        self
+    }
+    /// The memory services' state, for inspection.
+    pub fn memory_services(&self) -> Option<&Vm> {
+        self.vm.as_ref()
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -829,6 +918,11 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        if service.is_memory() {
+            let vm = self.vm.as_mut().ok_or(Error::UnsupportedProfile)?;
+            let rax = vm_calls::serve(vm, coordinator, sealed, service, &request)?;
+            return coordinator.respond(sealed, participant, signature.ret.reply(rax));
+        }
         let answer = match service {
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
@@ -1064,6 +1158,8 @@ impl Dispatcher {
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
+            // Served by `vm_calls::serve` before this point.
+            _ => Err(Error::Host),
         }
     }
 

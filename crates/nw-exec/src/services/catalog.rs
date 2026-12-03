@@ -103,13 +103,18 @@ fn family(service: Service) -> u8 {
         PosixClockGettime => 4,
         StaticTlsGetAddr => 5,
         CxaExitRegister | CxaExitFinalize => 6,
+        // One shared address space and direct pool: every memory service
+        // sees the others' areas, so the family is bound together (#131).
+        DirectAllocate | DirectAllocateMain | DirectRelease | DirectSize | VirtualReserve
+        | DirectMap | DirectMapTyped | FlexibleMap | FlexibleMapNamed | MemoryUnmap
+        | MemoryProtect | MemoryTypeProtect | VirtualQuery => 7,
     }
 }
-fn complete(f: u8) -> u32 {
+fn complete(f: u8) -> u64 {
     Service::ALL
         .iter()
         .filter(|s| family(**s) == f)
-        .fold(0, |bits, s| bits | (1 << *s as u32))
+        .fold(0, |bits, s| bits | (1 << *s as u64))
 }
 fn key(identity: Identity<'_>) -> ProviderKey<'_> {
     ProviderKey {
@@ -204,7 +209,7 @@ impl Catalog {
             let mut end = start;
             let mut bits = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= 1 << handlers[order[end]].expect("checked handler") as u32;
+                bits |= 1 << handlers[order[end]].expect("checked handler") as u64;
                 end += 1;
             }
             if bits != complete(g.0) {
