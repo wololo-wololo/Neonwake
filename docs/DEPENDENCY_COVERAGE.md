@@ -110,8 +110,12 @@ guest-needed <soname> <module> <version>
   `EventClose`, `MutexCreate`, `MutexLock`, `MutexTrylock`, `MutexUnlock`,
   `MutexClose`, `ThreadCreate`, `ThreadExit`, `ThreadJoin`, `ThreadDetach`,
   `ThreadSelf`, `KeyCreate`, `KeyDelete`, `KeySetValue`, `KeyGetValue`,
-  `ErrnoLocation`, `PosixClockGettime`, `StaticTlsGetAddr`, `CxaExitRegister`
-  and `CxaExitFinalize`. Matching is exact and case-sensitive.
+  `ErrnoLocation`, `PosixClockGettime`, `StaticTlsGetAddr`, `CxaExitRegister`,
+  `CxaExitFinalize`, and the memory family (docs/DIRECT_MEMORY.md):
+  `DirectAllocate`, `DirectAllocateMain`, `DirectRelease`, `DirectSize`,
+  `VirtualReserve`, `DirectMap`, `DirectMapTyped`, `FlexibleMap`,
+  `FlexibleMapNamed`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` and
+  `VirtualQuery`. Matching is exact and case-sensitive.
 - Versions are `0x` followed by one to four hexadecimal digits (`0x102`).
 - A NID is exactly 11 identity-alphabet bytes (`is_nid`).
 - Names are 1 to 255 printable non-blank bytes. Any other byte, including
