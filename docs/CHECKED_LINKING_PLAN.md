@@ -1,5 +1,9 @@
 # Checked bindings and relocations (#65)
 
+Implemented diagnostic scope and validation are recorded in
+[CHECKED_LINKING.md](CHECKED_LINKING.md). The research decisions below precede
+and explain those changes; compatibility and execution gates remain explicit.
+
 Research started 3 December 2026 on 66234f6c, including accepted main 80b7bbcf
 and the reviewed #64 dependency. This plan precedes implementation. No target
 execution or private source bytes are included. #8 is independent work.
