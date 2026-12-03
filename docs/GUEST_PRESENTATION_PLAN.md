@@ -71,8 +71,9 @@ The presentation side owns the typed request and its contract, not the guest cal
   It maps guest pixel-format codes and refuses unknown ones.
 - #142 turns guest command buffers into scheduler submissions. For a GPU-ordered
   flip it queues a flip with `FlipSource::After(token)` for the submission that
-  ends at the flip packet, before polling the scheduler. It then polls through
-  `Scheduler::poll_observed` and hands each publication to `Display::observe`.
+  ends at the flip packet, before polling the scheduler. The display's observer,
+  installed once with `Scheduler::set_observer`, captures the frame at that
+  submission's publication, on every path that publishes.
 
 ## Plan
 
@@ -95,6 +96,12 @@ The presentation side owns the typed request and its contract, not the guest cal
    refusals. Hardware tests drive the scheduler and the screen together, read
    back every presented image and run with validation and synchronization
    validation.
+
+The independent review changed two parts of this plan. The observer moved into
+the scheduler, because CPU readmission and shutdown publish without a caller's
+poll. And the observer captures from the bytes the publication wrote, because
+backing versions are per backing: a CPU write to any other bytes of the backing
+would otherwise look like a stale frame.
 
 Not in scope: tiled layouts, other pixel formats, flip rate and latency controls,
 HDR output, compression metadata, decoding guest calls or packets, and presenting

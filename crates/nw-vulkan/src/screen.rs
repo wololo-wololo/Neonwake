@@ -28,8 +28,12 @@ mod tests;
 
 /// Frames that can be queued for presentation at once.
 pub const SLOTS: usize = 2;
-/// Swapchain replacements per frame while it is out of date.
+/// Swapchain replacements per `show` while it is out of date. After that the
+/// frame is offered again at the next pump.
 const ATTEMPTS: u32 = 4;
+/// Consecutive frames of another supported byte order before the swapchain
+/// switches to it. Until then, those frames are converted by the blit.
+const FORMAT_SWITCH: u32 = 8;
 /// Read-back images kept for diagnostics; older ones are dropped.
 pub const MAX_CAPTURES: usize = 16;
 /// Batch ids of staging resources. Frame batches use timeline values, which
@@ -49,6 +53,18 @@ pub struct ScreenStats {
     pub recreated: u64,
     pub out_of_date: u64,
     pub suboptimal: u64,
+    /// `show` calls that found no swapchain image free and queued nothing.
+    pub not_ready: u64,
+}
+
+/// What one attempt to present did.
+enum Attempt {
+    Presented,
+    /// Nothing was queued and the slot is idle again: retry after replacing
+    /// the swapchain.
+    OutOfDate,
+    /// No swapchain image is free yet; nothing was queued.
+    NotReady,
 }
 
 /// A presented swapchain image, read back after its presentation retired.
@@ -75,6 +91,9 @@ struct Staging {
     batch: u64,
     /// The image, its size and format, and the batch holding it.
     image: Option<(vk::Image, vk::Extent2D, vk::Format, u64)>,
+    /// The flip whose pixels `buffer` holds, so that a frame offered again
+    /// after `NotReady` is not copied twice.
+    holds: Option<FlipId>,
 }
 
 struct Busy {
@@ -130,6 +149,10 @@ pub struct WindowScreen {
     // Safety invariant: if present, a live swapchain of `surface` and `gpu`.
     chain: Option<Chain>,
     stale: bool,
+    /// Consecutive frames whose byte order differs from the swapchain's,
+    /// and the last flip counted.
+    other_format: u32,
+    counted: Option<FlipId>,
     physical: vk::PhysicalDevice,
     /// Supported 8-bit UNORM surface formats with the sRGB color space.
     formats: Vec<vk::Format>,
@@ -244,6 +267,8 @@ impl WindowScreen {
             swapchain_fns,
             chain: None,
             stale: true,
+            other_format: 0,
+            counted: None,
             physical,
             formats: Vec::new(),
             slots: Vec::new(),
@@ -563,6 +588,7 @@ impl WindowScreen {
             buffer,
             batch,
             image: None,
+            holds: None,
         });
         Ok(buffer)
     }
@@ -901,39 +927,46 @@ unsafe fn record(
 }
 
 impl WindowScreen {
-    /// One attempt to present `frame` in idle slot `index`. `None` means the
-    /// swapchain was out of date and the slot is idle again.
+    /// The frame's byte order, if the surface supports it.
+    fn wanted(&self, frame: &Frame) -> Option<vk::Format> {
+        let wanted = format_of(frame.attributes?.format);
+        self.formats.contains(&wanted).then_some(wanted)
+    }
+
+    /// One attempt to present `frame` in idle slot `index`.
     fn attempt(
         &mut self,
         index: usize,
         id: FlipId,
         frame: &Frame,
         caps: &vk::SurfaceCapabilitiesKHR,
-    ) -> Result<Option<()>, Error> {
+    ) -> Result<Attempt, Error> {
         let extent = caps.current_extent;
-        let wanted = frame
-            .attributes
-            .map(|a| format_of(a.format))
-            .or(self.chain.as_ref().map(|c| c.format))
-            .unwrap_or(self.formats[0]);
-        let format = if self.formats.contains(&wanted) {
-            wanted
-        } else {
-            self.formats[0]
+        let current = self.chain.as_ref().map(|c| c.format);
+        let resize = self.stale || self.chain.as_ref().is_none_or(|c| c.extent != extent);
+        // The byte order follows the frames only when the swapchain is
+        // replaced anyway, or after a run of frames in another one, so that
+        // alternating formats never replace it on every frame.
+        let format = match (current, self.wanted(frame)) {
+            (Some(c), Some(w)) if w != c && (resize || self.other_format >= FORMAT_SWITCH) => w,
+            (Some(c), _) => c,
+            (None, w) => w.unwrap_or(self.formats[0]),
         };
-        if self.stale
-            || self
-                .chain
-                .as_ref()
-                .is_none_or(|c| c.extent != extent || c.format != format)
-        {
+        if resize || current != Some(format) {
             self.recreate(caps, format)?;
+            self.other_format = 0;
         }
         let copy = self.plan(index, frame)?;
         if let Transfer::Direct { buffer, .. } | Transfer::Scaled { buffer, .. } = copy {
-            // SAFETY: the slot is idle, so no pending work uses its staging
-            // buffer, which has exactly the frame's size and is unmapped.
-            unsafe { self.gpu.upload(buffer, &frame.pixels) }?;
+            let staging = self.slots[index].staging.as_ref();
+            if staging.is_none_or(|s| s.holds != Some(id)) {
+                // SAFETY: the slot is idle, so no pending work uses its staging
+                // buffer, which has exactly the frame's size and is unmapped.
+                unsafe { self.gpu.upload(buffer, &frame.pixels) }?;
+            }
+            if let Some(staging) = self.slots[index].staging.as_mut() {
+                staging.holds = Some(id);
+            }
         }
         let Some(chain) = &self.chain else {
             return Err(Error::InvalidRequest);
@@ -941,10 +974,10 @@ impl WindowScreen {
         let (handle, slot) = (chain.handle, &self.slots[index]);
         let (acquired, rendered, fence) = (slot.acquired, slot.rendered, slot.fence);
         // SAFETY: a live swapchain and an unsignaled semaphore with no pending
-        // operation: the slot is idle.
+        // operation: the slot is idle. A zero timeout never waits.
         let result = unsafe {
             self.swapchain_fns
-                .acquire_next_image(handle, TIMEOUT_NS, acquired, vk::Fence::null())
+                .acquire_next_image(handle, 0, acquired, vk::Fence::null())
         };
         let image = match result {
             Ok((image, suboptimal)) => {
@@ -952,10 +985,15 @@ impl WindowScreen {
                 self.stats.suboptimal += u64::from(suboptimal);
                 image
             }
+            // No image was acquired, so the semaphore has no pending signal.
+            Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
+                self.stats.not_ready += 1;
+                return Ok(Attempt::NotReady);
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.stale = true;
                 self.stats.out_of_date += 1;
-                return Ok(None);
+                return Ok(Attempt::OutOfDate);
             }
             Err(e) => return Err(self.fail(e.into())),
         };
@@ -989,7 +1027,7 @@ impl WindowScreen {
             Ok(suboptimal) => {
                 self.stale |= suboptimal;
                 self.stats.suboptimal += u64::from(suboptimal);
-                Ok(Some(()))
+                Ok(Attempt::Presented)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 // The presentation's semaphore wait and fence still run. The
@@ -1002,7 +1040,7 @@ impl WindowScreen {
                 self.wait_slot(index)?;
                 // SAFETY: `wait_slot` observed both signals.
                 unsafe { self.release_slot(index) }.map_err(|e| self.fail(e))?;
-                Ok(None)
+                Ok(Attempt::OutOfDate)
             }
             Err(e) => Err(self.fail(e.into())),
         }
@@ -1087,7 +1125,7 @@ impl Screen for WindowScreen {
         Ok(self.slots.iter().any(|slot| slot.busy.is_none()))
     }
 
-    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Shown, Error> {
+    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Option<Shown>, Error> {
         if self.failed {
             return Err(Error::CompletionUnknown);
         }
@@ -1102,20 +1140,32 @@ impl Screen for WindowScreen {
             .iter()
             .position(|slot| slot.busy.is_none())
             .ok_or(Error::InvalidRequest)?;
+        let current = self.chain.as_ref().map(|c| c.format);
+        if self.counted.replace(id) != Some(id) {
+            match (current, self.wanted(frame)) {
+                (Some(c), Some(w)) if w != c => self.other_format += 1,
+                _ => self.other_format = 0,
+            }
+        }
         for _ in 0..ATTEMPTS {
             let caps = self.capabilities()?;
             let extent = caps.current_extent;
             if extent.width == 0 || extent.height == 0 {
                 self.stats.hidden += 1;
-                return Ok(Shown::Hidden);
+                return Ok(Some(Shown::Hidden));
             }
-            if self.attempt(index, id, frame, &caps)?.is_some() {
-                self.order.push_back(index);
-                self.stats.presented += 1;
-                return Ok(Shown::Presented);
+            match self.attempt(index, id, frame, &caps)? {
+                Attempt::Presented => {
+                    self.order.push_back(index);
+                    self.stats.presented += 1;
+                    return Ok(Some(Shown::Presented));
+                }
+                Attempt::NotReady => return Ok(None),
+                Attempt::OutOfDate => {}
             }
         }
-        Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DATE_KHR))
+        // Still out of date, as during a drag-resize: offer it again later.
+        Ok(None)
     }
 
     fn retire(&mut self, done: &mut Vec<FlipId>) -> Result<(), Error> {

@@ -959,8 +959,14 @@ fn only_output_groups_are_charged_for_readback() {
     assert_eq!(m.pending_operations(), Ok(0));
 }
 
+type Seen = Vec<(
+    Token,
+    Vec<(BackingId, u64)>,
+    Vec<(BackingId, usize, Vec<u8>)>,
+)>;
+
 #[test]
-fn observed_poll_reports_each_publication_with_its_exact_versions() {
+fn every_publication_path_reports_exact_versions_and_bytes() {
     let memory = Memory::with_backend(256, Backend::Model);
     let id = memory.allocate(64).unwrap();
     let mapping = memory
@@ -999,40 +1005,61 @@ fn observed_poll_reports_each_publication_with_its_exact_versions() {
     };
     let (backing, base) = version(binding.mapping);
     let mut core = Core::new(Fake::default(), memory.clone(), 4, 4096).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::new()));
+    let (sink, observed) = (seen.clone(), memory.clone());
+    assert!(
+        core.set_observer(Some(Box::new(move |p: Published<'_>| {
+            // Observed between this publication and any later one, and the
+            // written bytes are the canonical bytes at that version.
+            let lease = observed.try_lease_read(mapping).unwrap();
+            let (b, v) = lease.backing_version().unwrap();
+            assert_eq!(p.outputs, &[(b, v)]);
+            for w in p.writes {
+                let mut now = vec![0; w.bytes.len()];
+                lease.read(GuestVa(w.offset as u64), &mut now).unwrap();
+                assert_eq!(now, w.bytes);
+            }
+            let writes = p.writes.iter();
+            let writes = writes.map(|w| (w.backing, w.offset, w.bytes.to_vec()));
+            sink.lock()
+                .unwrap()
+                .push((p.token, p.outputs.to_vec(), writes.collect()));
+        })))
+        .is_none()
+    );
     let op = [Operation::Transform { words: 0 }];
     let first = core.submit(&[binding, read], &op).unwrap();
-    let mut seen = Vec::new();
-    core.poll_observed(&mut |p| seen.push((p.token, p.outputs.to_vec())))
-        .unwrap();
-    assert!(seen.is_empty(), "nothing completed yet");
+    core.poll().unwrap();
+    assert!(seen.lock().unwrap().is_empty(), "nothing completed yet");
     core.driver.done = 1;
-    core.poll_observed(&mut |p| {
-        // Observed between this publication and any later one.
-        assert_eq!(
-            memory
-                .try_lease_read(binding.mapping)
-                .unwrap()
-                .backing_version()
-                .unwrap(),
-            (backing, base + 1)
-        );
-        seen.push((p.token, p.outputs.to_vec()));
-    })
-    .unwrap();
+    core.poll().unwrap();
     let second = core.submit(&[binding], &op).unwrap();
     let third = core.submit(&[read], &op[..0]);
     assert!(third.is_err(), "operations are required");
     core.driver.done = 2;
-    core.poll_observed(&mut |p| seen.push((p.token, p.outputs.to_vec())))
-        .unwrap();
+    // CPU readmission publishes too, and is observed.
+    assert!(core.cpu_readmission(&memory, &[second]).unwrap());
+    let third = core.submit(&[binding], &op).unwrap();
+    core.driver.done = 3;
+    // So is the publication made by shutdown.
+    core.finish().unwrap();
+    let seen = seen.lock().unwrap();
+    let tokens: Vec<_> = seen.iter().map(|s| (s.0, s.1.clone())).collect();
     // The read-only backing is never listed as an output.
     assert_eq!(
-        seen,
+        tokens,
         vec![
             (first, vec![(backing, base + 1)]),
-            (second, vec![(backing, base + 2)])
+            (second, vec![(backing, base + 2)]),
+            (third, vec![(backing, base + 3)])
         ]
     );
-    assert_eq!(version(binding.mapping), (backing, base + 2));
-    core.finish().unwrap();
+    for (_, _, writes) in seen.iter() {
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            (writes[0].0, writes[0].1, writes[0].2.len()),
+            (backing, 8, 16)
+        );
+    }
+    assert_eq!(version(binding.mapping), (backing, base + 3));
 }

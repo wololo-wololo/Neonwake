@@ -2,9 +2,9 @@
 //!
 //! The guest registers groups of linear color buffers in canonical memory and
 //! queues flips. A flip either shows the buffer's current published bytes, or
-//! the exact canonical version that one scheduler submission publishes. Bytes
-//! are captured under a read lease at that version, so later guest writes to
-//! the same buffer cannot change a queued frame. Flips complete in order, only
+//! the bytes that one scheduler submission publishes. The scheduler's observer
+//! captures those at the publication itself, so neither later guest writes nor
+//! later submissions can change a queued frame. Flips complete in order, only
 //! after the screen retires their presentation, and a buffer stays in use
 //! until a later flip has replaced it on screen.
 //!
@@ -14,10 +14,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
 
-use crate::schedule::{self, Published, Status, Token};
+use crate::schedule::{self, Observer, Published, Status, Token};
 
 #[cfg(test)]
 mod tests;
@@ -49,18 +50,17 @@ pub enum Error {
     /// All `MAX_GROUPS` groups are registered.
     NoGroup,
     UnknownGroup,
-    /// Two registered buffers share guest addresses.
+    /// Two registered buffers share canonical bytes.
     Overlap,
     /// A buffer of the group is queued or on screen.
     Busy,
     QueueFull,
     /// The producer submission had already published when the flip was
-    /// queued, or published without being observed, so its exact version
-    /// cannot be proven.
+    /// queued, or published while the display's observer was not installed,
+    /// so the bytes it produced were not captured.
     MissedPublication,
-    /// The producer submission did not write the buffer's backing.
-    NotProduced,
-    /// The buffer's canonical version differs from the one to be shown.
+    /// The buffer's canonical version is older than the one its producer
+    /// published.
     Stale,
     Memory(nw_memory::Error),
     Producer(schedule::Error),
@@ -132,8 +132,9 @@ impl Attributes {
 pub enum FlipSource {
     /// The buffer's bytes when the flip is queued, as published so far.
     Current,
-    /// The exact version that this not-yet-published submission writes. The
-    /// flip waits for it, and it must be passed to [`Display::observe`].
+    /// The buffer's bytes when this not-yet-published submission publishes.
+    /// The flip waits for it; the display's observer must be installed on
+    /// the scheduler (see [`Display::observer`]).
     After(Token),
 }
 
@@ -156,30 +157,44 @@ pub struct Frame {
     pub attributes: Option<Attributes>,
     /// `attributes.bytes()` bytes, row pitch `attributes.pitch` pixels.
     pub pixels: Vec<u8>,
-    /// The canonical backing and version the pixels were read at.
+    /// The canonical backing and the version these pixels belong to.
     pub version: Option<(BackingId, u64)>,
 }
 
-/// How a flip completed.
+/// What a screen did with a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// Its presentation was queued and has retired.
+    /// Its presentation was queued.
     Presented,
     /// The window had no area, so nothing was presented.
     Hidden,
 }
 
+/// How a flip completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Its presentation was queued and has retired.
+    Presented,
+    /// The window had no area, so nothing was presented.
+    Hidden,
+    /// Its frame could not be captured, so nothing was presented and the
+    /// previous frame stays on screen. The guest still sees the flip complete.
+    Skipped(Error),
+}
+
 /// The host presentation target.
 pub trait Screen {
-    /// Whether `show` can take another frame now, without waiting.
+    /// Whether `show` can take another frame now.
     fn ready(&mut self) -> Result<bool, crate::Error>;
     /// Copies `frame` and queues its presentation. `Hidden` means nothing was
-    /// queued. `frame` is not used after this returns.
-    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Shown, crate::Error>;
+    /// queued; `None` means not now, so the display offers the frame again
+    /// later. `frame` is not used after this returns.
+    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Option<Shown>, crate::Error>;
     /// Appends, in `show` order, each presented flip whose presentation has
     /// retired since the last call.
     fn retire(&mut self, done: &mut Vec<FlipId>) -> Result<(), crate::Error>;
-    /// Waits for every presentation and releases the screen.
+    /// Waits for every presentation and releases the screen. A screen whose
+    /// state is unknown refuses, and keeps its resources.
     fn finish(&mut self) -> Result<(), crate::Error>;
 }
 
@@ -201,6 +216,7 @@ pub struct FlipStatus {
     pub completed: u64,
     pub presented: u64,
     pub hidden: u64,
+    pub skipped: u64,
     /// The slot on screen after the last completed flip; `None` before any
     /// flip and after a blank one.
     pub current: Option<usize>,
@@ -217,7 +233,7 @@ pub struct Completed {
     pub id: FlipId,
     pub index: Option<usize>,
     pub argument: i64,
-    pub shown: Shown,
+    pub outcome: Outcome,
     pub version: Option<(BackingId, u64)>,
 }
 
@@ -228,11 +244,28 @@ struct Group {
     count: usize,
 }
 
+/// A buffer's guest range and its canonical bytes.
+#[derive(Clone, Copy)]
+struct Target {
+    mapping: Mapping,
+    range: ByteRange,
+    backing: BackingId,
+    offset: usize,
+}
+
+impl Target {
+    fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = (self.range.len() as usize, other.range.len() as usize);
+        self.backing == other.backing
+            && self.offset < other.offset + b
+            && other.offset < self.offset + a
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     group: usize,
-    address: GuestVa,
-    mapping: Mapping,
+    target: Target,
 }
 
 enum State {
@@ -240,16 +273,109 @@ enum State {
     Ready(Frame),
     /// Queued on the screen; completes when it retires.
     Shown(Option<(BackingId, u64)>),
-    Done(Shown, Option<(BackingId, u64)>),
+    Done(Outcome, Option<(BackingId, u64)>),
 }
 
 struct Entry {
     id: FlipId,
     index: Option<usize>,
     argument: i64,
-    attributes: Option<Attributes>,
-    target: Option<(Mapping, ByteRange)>,
     state: State,
+}
+
+/// A flip waiting for its producer's publication.
+struct Waiter {
+    id: FlipId,
+    token: Token,
+    target: Option<(Target, Attributes)>,
+}
+
+/// Shared with the scheduler's observer.
+#[derive(Default)]
+struct Inbox {
+    waiting: Vec<Waiter>,
+    captured: Vec<(FlipId, Result<Frame, Error>)>,
+    /// Pixel vectors of shown frames, reused for later captures.
+    spare: Vec<Vec<u8>>,
+}
+
+fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    // The inbox holds plain data that a panic cannot leave half-updated.
+    inbox.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn blank() -> Frame {
+    Frame {
+        attributes: None,
+        pixels: Vec::new(),
+        version: None,
+    }
+}
+
+/// Reads the buffer's current canonical bytes under a read lease.
+fn read_current(
+    memory: &Memory,
+    spare: &mut Vec<Vec<u8>>,
+    target: Target,
+    attributes: Attributes,
+) -> Result<Frame, Error> {
+    let lease = memory.try_lease_read(target.mapping)?;
+    let (backing, version) = lease.backing_version()?;
+    if backing != target.backing {
+        return Err(Error::Stale);
+    }
+    let mut pixels = spare.pop().unwrap_or_default();
+    pixels.resize(target.range.len() as usize, 0);
+    lease.read(target.range.start(), &mut pixels)?;
+    Ok(Frame {
+        attributes: Some(attributes),
+        pixels,
+        version: Some((backing, version)),
+    })
+}
+
+/// Captures a waiting flip's frame at `published`, which is its producer's
+/// publication. A buffer that one write of the publication covers is copied
+/// from those bytes, at the version they created, whatever a CPU writer has
+/// done since. Any other buffer is read under a lease now. Nothing later has
+/// published, so that read includes every submission up to the producer, and
+/// any CPU writes since, as a console's scanout would.
+fn capture(
+    memory: &Memory,
+    spare: &mut Vec<Vec<u8>>,
+    target: Option<(Target, Attributes)>,
+    published: &Published<'_>,
+) -> Result<Frame, Error> {
+    let Some((target, attributes)) = target else {
+        return Ok(blank());
+    };
+    let len = target.range.len() as usize;
+    let output = published
+        .outputs
+        .iter()
+        .find(|output| output.0 == target.backing)
+        .map(|output| output.1);
+    let written = published.writes.iter().find(|w| {
+        w.backing == target.backing
+            && w.offset <= target.offset
+            && target.offset + len <= w.offset + w.bytes.len()
+    });
+    if let (Some(version), Some(written)) = (output, written) {
+        let start = target.offset - written.offset;
+        let mut pixels = spare.pop().unwrap_or_default();
+        pixels.clear();
+        pixels.extend_from_slice(&written.bytes[start..start + len]);
+        return Ok(Frame {
+            attributes: Some(attributes),
+            pixels,
+            version: Some((target.backing, version)),
+        });
+    }
+    let frame = read_current(memory, spare, target, attributes)?;
+    match (output, frame.version) {
+        (Some(expected), Some((_, version))) if version < expected => Err(Error::Stale),
+        _ => Ok(frame),
+    }
 }
 
 pub struct Display<S: Screen> {
@@ -260,8 +386,7 @@ pub struct Display<S: Screen> {
     entries: VecDeque<Entry>,
     status: FlipStatus,
     events: VecDeque<Completed>,
-    /// Pixel vectors of shown frames, reused for later captures.
-    spare: Vec<Vec<u8>>,
+    inbox: Arc<Mutex<Inbox>>,
     failure: Option<Error>,
     closing: bool,
 }
@@ -279,7 +404,7 @@ impl<S: Screen> Display<S> {
                 ..FlipStatus::default()
             },
             events: VecDeque::new(),
-            spare: Vec::new(),
+            inbox: Arc::default(),
             failure: None,
             closing: false,
         }
@@ -291,6 +416,31 @@ impl<S: Screen> Display<S> {
 
     pub fn screen_mut(&mut self) -> &mut S {
         &mut self.screen
+    }
+
+    /// The observer to install with `Scheduler::set_observer` before any
+    /// flip waits for a producer. It captures each waiting flip's frame at its
+    /// producer's publication, on every path that publishes. O(W + P) per
+    /// publication for W waiting flips and P written ranges, plus one copy of
+    /// each captured frame.
+    pub fn observer(&self) -> Observer {
+        let (memory, inbox) = (self.memory.clone(), self.inbox.clone());
+        Box::new(move |published: Published<'_>| {
+            let mut inbox = lock(&inbox);
+            let Inbox {
+                waiting,
+                captured,
+                spare,
+            } = &mut *inbox;
+            waiting.retain(|waiter| {
+                if waiter.token != published.token {
+                    return true;
+                }
+                let frame = capture(&memory, spare, waiter.target, &published);
+                captured.push((waiter.id, frame));
+                false
+            });
+        })
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -307,14 +457,36 @@ impl<S: Screen> Display<S> {
         error
     }
 
-    /// Resolves the one live mapping that holds a buffer of `bytes` at `address`.
-    fn resolve(&self, address: GuestVa, bytes: usize) -> Result<(Mapping, ByteRange), Error> {
+    /// Resolves a buffer of `bytes` at `address` to one live mapping and its
+    /// canonical bytes. Refused with `Memory(Busy)` while a publication or a
+    /// CPU writer owns the backing.
+    fn resolve(&self, address: GuestVa, bytes: usize) -> Result<Target, Error> {
         let range = ByteRange::new(address, bytes as u64)?;
-        Ok((self.memory.resolve(range)?, range))
+        let mapping = self.memory.resolve(range)?;
+        let lease = self.memory.try_lease_read(mapping)?;
+        let (backing, _) = lease.backing_version()?;
+        let relative = address.0 - mapping.range().start().0;
+        let offset = usize::try_from(relative)
+            .ok()
+            .and_then(|r| lease.backing_offset().checked_add(r))
+            .ok_or(Error::Capacity)?;
+        Ok(Target {
+            mapping,
+            range,
+            backing,
+            offset,
+        })
+    }
+
+    fn overlapping(targets: &[Target]) -> bool {
+        targets
+            .iter()
+            .enumerate()
+            .any(|(i, a)| targets[i + 1..].iter().any(|b| a.overlaps(b)))
     }
 
     /// Registers `addresses` in slots `first..first + addresses.len()` with
-    /// one set of attributes. O(B^2) for B <= `MAX_BUFFERS` registered slots.
+    /// one set of attributes. O(S^2) for S <= `MAX_BUFFERS` slots.
     pub fn register_buffers(
         &mut self,
         first: usize,
@@ -337,28 +509,15 @@ impl<S: Screen> Display<S> {
             .ok_or(Error::NoGroup)?;
         let mut new = Vec::with_capacity(addresses.len());
         for &address in addresses {
-            let (mapping, range) = self.resolve(address, bytes)?;
-            new.push((address, mapping, range));
+            new.push(self.resolve(address, bytes)?);
         }
-        let existing = self.slots.iter().flatten().map(|slot| {
-            let bytes = self.groups[slot.group].map_or(0, |g| g.attributes.bytes().unwrap_or(0));
-            (slot.address.0, bytes as u64)
-        });
-        let mut intervals: Vec<(u64, u64)> = existing.collect();
-        intervals.extend(new.iter().map(|(a, _, r)| (a.0, r.len())));
-        for (i, &(a, a_len)) in intervals.iter().enumerate() {
-            for &(b, b_len) in &intervals[i + 1..] {
-                if a < b + b_len && b < a + a_len {
-                    return Err(Error::Overlap);
-                }
-            }
+        let mut all: Vec<Target> = self.slots.iter().flatten().map(|s| s.target).collect();
+        all.extend_from_slice(&new);
+        if Self::overlapping(&all) {
+            return Err(Error::Overlap);
         }
-        for (slot, (address, mapping, _)) in self.slots[first..end].iter_mut().zip(new) {
-            *slot = Some(Slot {
-                group,
-                address,
-                mapping,
-            });
+        for (slot, target) in self.slots[first..end].iter_mut().zip(new) {
+            *slot = Some(Slot { group, target });
         }
         self.groups[group] = Some(Group {
             attributes,
@@ -393,7 +552,7 @@ impl<S: Screen> Display<S> {
     }
 
     /// Changes a group's attributes for flips queued from now on. Queued flips
-    /// keep the attributes they were queued with.
+    /// keep the attributes they were queued with. O(S^2).
     pub fn change_attributes(&mut self, group: usize, attributes: Attributes) -> Result<(), Error> {
         self.check()?;
         let found = self.group(group)?;
@@ -401,27 +560,17 @@ impl<S: Screen> Display<S> {
         let mut resolved = Vec::with_capacity(found.count);
         for index in found.first..found.first + found.count {
             let slot = self.slots[index].ok_or(Error::InvalidIndex)?;
-            resolved.push(self.resolve(slot.address, bytes)?.0);
+            resolved.push(self.resolve(slot.target.range.start(), bytes)?);
         }
-        let others = self.slots.iter().enumerate().filter_map(|(index, slot)| {
-            let slot = (*slot)?;
-            (slot.group != group).then(|| {
-                let bytes =
-                    self.groups[slot.group].map_or(0, |g| g.attributes.bytes().unwrap_or(0));
-                (index, slot.address.0, bytes as u64)
-            })
-        });
-        for (_, other, other_len) in others {
-            for index in found.first..found.first + found.count {
-                let start = self.slots[index].ok_or(Error::InvalidIndex)?.address.0;
-                if start < other + other_len && other < start + bytes as u64 {
-                    return Err(Error::Overlap);
-                }
-            }
+        let others = self.slots.iter().flatten().filter(|s| s.group != group);
+        let mut all: Vec<Target> = others.map(|s| s.target).collect();
+        all.extend_from_slice(&resolved);
+        if Self::overlapping(&all) {
+            return Err(Error::Overlap);
         }
-        for (index, mapping) in (found.first..).zip(resolved) {
+        for (index, target) in (found.first..).zip(resolved) {
             if let Some(slot) = &mut self.slots[index] {
-                slot.mapping = mapping;
+                slot.target = target;
             }
         }
         self.groups[group] = Some(Group {
@@ -437,41 +586,6 @@ impl<S: Screen> Display<S> {
         self.status.current == Some(index) || self.entries.iter().any(|e| e.index == Some(index))
     }
 
-    /// Reads a queued flip's buffer under a read lease. With `outputs`, the
-    /// backing must be one of them, at exactly the version listed.
-    fn capture(
-        memory: &Memory,
-        spare: &mut Vec<Vec<u8>>,
-        target: Option<(Mapping, ByteRange)>,
-        attributes: Option<Attributes>,
-        outputs: Option<&[(BackingId, u64)]>,
-    ) -> Result<Frame, Error> {
-        let (Some((mapping, range)), Some(attributes)) = (target, attributes) else {
-            return Ok(Frame {
-                attributes: None,
-                pixels: Vec::new(),
-                version: None,
-            });
-        };
-        let lease = memory.try_lease_read(mapping)?;
-        let (backing, version) = lease.backing_version()?;
-        if let Some(outputs) = outputs {
-            match outputs.iter().find(|output| output.0 == backing) {
-                None => return Err(Error::NotProduced),
-                Some(&(_, expected)) if expected != version => return Err(Error::Stale),
-                Some(_) => {}
-            }
-        }
-        let mut pixels = spare.pop().unwrap_or_default();
-        pixels.resize(range.len() as usize, 0);
-        lease.read(range.start(), &mut pixels)?;
-        Ok(Frame {
-            attributes: Some(attributes),
-            pixels,
-            version: Some((backing, version)),
-        })
-    }
-
     /// Queues a flip. A refused flip changes nothing.
     pub fn submit_flip(
         &mut self,
@@ -482,8 +596,8 @@ impl<S: Screen> Display<S> {
         if self.entries.len() >= MAX_PENDING {
             return Err(Error::QueueFull);
         }
-        let (attributes, target) = match request.index {
-            None => (None, None),
+        let target = match request.index {
+            None => None,
             Some(index) => {
                 let slot = self
                     .slots
@@ -491,22 +605,23 @@ impl<S: Screen> Display<S> {
                     .copied()
                     .flatten()
                     .ok_or(Error::InvalidIndex)?;
-                let attributes = self.group(slot.group)?.attributes;
-                let range = ByteRange::new(slot.address, attributes.bytes()? as u64)?;
-                (Some(attributes), Some((slot.mapping, range)))
+                Some((slot.target, self.group(slot.group)?.attributes))
             }
         };
         let id = FlipId(self.status.submitted + 1);
-        let state = match request.source {
-            FlipSource::Current => State::Ready(Self::capture(
-                &self.memory,
-                &mut self.spare,
-                target,
-                attributes,
-                None,
-            )?),
-            FlipSource::After(token) => match producers.status(token) {
-                Ok(Status::Submitted | Status::GpuComplete) => State::Waiting(token),
+        let state = match (request.source, target) {
+            (FlipSource::Current, None) => State::Ready(blank()),
+            (FlipSource::Current, Some((target, attributes))) => {
+                let spare = &mut lock(&self.inbox).spare;
+                State::Ready(read_current(&self.memory, spare, target, attributes)?)
+            }
+            // `producers` is borrowed, so nothing publishes between this
+            // status and the waiter's registration.
+            (FlipSource::After(token), target) => match producers.status(token) {
+                Ok(Status::Submitted | Status::GpuComplete) => {
+                    lock(&self.inbox).waiting.push(Waiter { id, token, target });
+                    State::Waiting(token)
+                }
                 Ok(Status::CpuVisible) => return Err(Error::MissedPublication),
                 Err(e) => return Err(Error::Producer(e)),
             },
@@ -515,8 +630,6 @@ impl<S: Screen> Display<S> {
             id,
             index: request.index,
             argument: request.argument,
-            attributes,
-            target,
             state,
         });
         self.status.submitted = id.0;
@@ -524,43 +637,12 @@ impl<S: Screen> Display<S> {
         Ok(id)
     }
 
-    /// Captures every flip waiting for `published`, at the version it
-    /// created. Call it from the scheduler's publication observer. A failure
-    /// is kept and reported by the next call.
-    pub fn observe(&mut self, published: Published<'_>) {
-        if self.failure.is_some() {
-            return;
-        }
-        let mut failure = None;
-        for entry in &mut self.entries {
-            if !matches!(entry.state, State::Waiting(token) if token == published.token) {
-                continue;
-            }
-            let outputs = Some(published.outputs);
-            match Self::capture(
-                &self.memory,
-                &mut self.spare,
-                entry.target,
-                entry.attributes,
-                outputs,
-            ) {
-                Ok(frame) => entry.state = State::Ready(frame),
-                Err(e) => {
-                    failure = Some(e);
-                    break;
-                }
-            }
-        }
-        if let Some(e) = failure {
-            self.fail(e);
-        }
-    }
-
-    fn complete(&mut self, entry: Entry, shown: Shown, version: Option<(BackingId, u64)>) {
+    fn complete(&mut self, entry: Entry, outcome: Outcome, version: Option<(BackingId, u64)>) {
         self.status.completed += 1;
-        match shown {
-            Shown::Presented => self.status.presented += 1,
-            Shown::Hidden => self.status.hidden += 1,
+        match outcome {
+            Outcome::Presented => self.status.presented += 1,
+            Outcome::Hidden => self.status.hidden += 1,
+            Outcome::Skipped(_) => self.status.skipped += 1,
         }
         self.status.current = entry.index;
         self.status.argument = entry.argument;
@@ -572,23 +654,50 @@ impl<S: Screen> Display<S> {
             id: entry.id,
             index: entry.index,
             argument: entry.argument,
-            shown,
+            outcome,
             version,
         });
     }
 
     fn complete_prefix(&mut self) {
-        while let Some(State::Done(shown, version)) = self.entries.front().map(|e| &e.state) {
-            let (shown, version) = (*shown, *version);
+        while let Some(State::Done(outcome, version)) = self.entries.front().map(|e| &e.state) {
+            let (outcome, version) = (*outcome, *version);
             if let Some(entry) = self.entries.pop_front() {
-                self.complete(entry, shown, version);
+                self.complete(entry, outcome, version);
             }
         }
         self.status.pending = self.entries.len();
     }
 
+    /// Takes the frames the observer captured, then checks that no waiting
+    /// flip's producer published unobserved.
+    fn collect(&mut self, producers: &impl Producers) -> Result<(), Error> {
+        let captured = std::mem::take(&mut lock(&self.inbox).captured);
+        for (id, frame) in captured {
+            let entry = self.entries.iter_mut().find(|e| e.id == id);
+            let Some(entry) = entry.filter(|e| matches!(e.state, State::Waiting(_))) else {
+                continue;
+            };
+            entry.state = match frame {
+                Ok(frame) => State::Ready(frame),
+                Err(e) => State::Done(Outcome::Skipped(e), None),
+            };
+        }
+        for entry in &self.entries {
+            if let State::Waiting(token) = entry.state {
+                match producers.status(token) {
+                    Ok(Status::Submitted | Status::GpuComplete) => {}
+                    Ok(Status::CpuVisible) => return Err(self.fail(Error::MissedPublication)),
+                    Err(e) => return Err(self.fail(Error::Producer(e))),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Retires presented flips, completes them in order and shows captured
-    /// flips while the screen has room. Never waits. O(P) per flip for
+    /// flips while the screen has room. The display itself never waits; what
+    /// `Screen::show` may wait for is the screen's own. O(P) per flip for
     /// P <= `MAX_PENDING`.
     pub fn pump(&mut self, producers: &impl Producers) -> Result<FlipStatus, Error> {
         if let Some(e) = self.failure {
@@ -609,21 +718,13 @@ impl<S: Screen> Display<S> {
                     let State::Shown(version) = entry.state else {
                         unreachable!("matched above");
                     };
-                    entry.state = State::Done(Shown::Presented, version);
+                    entry.state = State::Done(Outcome::Presented, version);
                 }
                 _ => return Err(self.fail(Error::InvalidRetirement)),
             }
         }
+        self.collect(producers)?;
         self.complete_prefix();
-        for entry in &self.entries {
-            if let State::Waiting(token) = entry.state {
-                match producers.status(token) {
-                    Ok(Status::Submitted | Status::GpuComplete) => {}
-                    Ok(Status::CpuVisible) => return Err(self.fail(Error::MissedPublication)),
-                    Err(e) => return Err(self.fail(Error::Producer(e))),
-                }
-            }
-        }
         for i in 0..self.entries.len() {
             match self.entries[i].state {
                 State::Shown(_) | State::Done(..) => continue,
@@ -648,11 +749,16 @@ impl<S: Screen> Display<S> {
                 .show(id, &frame)
                 .map_err(|e| self.fail(Error::Screen(e)))?;
             self.entries[i].state = match shown {
-                Shown::Presented => State::Shown(frame.version),
-                Shown::Hidden => State::Done(Shown::Hidden, frame.version),
+                None => {
+                    self.entries[i].state = State::Ready(frame);
+                    break;
+                }
+                Some(Shown::Presented) => State::Shown(frame.version),
+                Some(Shown::Hidden) => State::Done(Outcome::Hidden, frame.version),
             };
-            if self.spare.len() < MAX_PENDING && frame.pixels.capacity() > 0 {
-                self.spare.push(frame.pixels);
+            let spare = &mut lock(&self.inbox).spare;
+            if spare.len() < MAX_PENDING && frame.pixels.capacity() > 0 {
+                spare.push(frame.pixels);
             }
         }
         self.complete_prefix();
@@ -669,15 +775,18 @@ impl<S: Screen> Display<S> {
     }
 
     /// Stops admission. Times out while flips are pending; call again after
-    /// progress. After a failure, waits for what the screen already queued
-    /// and returns the failure.
+    /// progress. After a failure, the screen still finishes what it queued,
+    /// unless its own state is unknown, and the failure is returned.
     pub fn finish(&mut self, producers: &impl Producers) -> Result<(), Error> {
         self.closing = true;
         if let Some(e) = self.failure {
-            if !matches!(e, Error::Screen(_) | Error::InvalidRetirement) {
-                self.screen.finish().map_err(Error::Screen)?;
-            }
-            return Err(e);
+            let finished = self.screen.finish();
+            return Err(match finished {
+                Err(screen) if !matches!(e, Error::Screen(_) | Error::InvalidRetirement) => {
+                    Error::Screen(screen)
+                }
+                _ => e,
+            });
         }
         self.pump(producers)?;
         if !self.entries.is_empty() {

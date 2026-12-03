@@ -162,6 +162,9 @@ struct Part {
     group: usize,
     offset: usize,
     len: usize,
+    /// The output backing and the canonical offset this part publishes to.
+    backing: BackingId,
+    at: usize,
 }
 struct Ownership {
     table_lease: Option<nw_memory::MappingSnapshot>,
@@ -412,6 +415,7 @@ fn prepare(
                 return Err(Error::Memory(nw_memory::Error::Conflict));
             }
             let b = bindings[*i];
+            let at = *offset;
             let offset = offset - start;
             if offset % 4 != 0 {
                 return Err(Error::Unsupported);
@@ -426,7 +430,13 @@ fn prepare(
             };
             if b.write {
                 ranges.push((b.mapping, b.range));
-                parts.push(Part { group, offset, len });
+                parts.push(Part {
+                    group,
+                    offset,
+                    len,
+                    backing: id,
+                    at,
+                });
             }
         }
         plan.outputs.push(!ranges.is_empty());
@@ -524,15 +534,29 @@ pub struct Token {
     epoch: u64,
     value: u64,
 }
-/// One submission's completed publication, reported by
-/// [`Scheduler::poll_observed`] after its bytes became CPU-visible and before
-/// any later submission publishes. Each output backing appears once, with the
-/// canonical version this publication created.
+/// One submission's completed publication, reported to the scheduler's
+/// observer after its bytes became CPU-visible and before any later
+/// submission publishes. Each output backing appears once, with the canonical
+/// version this publication created.
 #[derive(Clone, Copy, Debug)]
 pub struct Published<'a> {
     pub token: Token,
     pub outputs: &'a [(BackingId, u64)],
+    /// The bytes this publication wrote, by canonical backing offset. They are
+    /// exactly those bytes at the listed output version, whatever a CPU writer
+    /// does to the backing afterwards.
+    pub writes: &'a [Written<'a>],
 }
+/// Bytes one publication wrote at canonical `offset` of `backing`.
+#[derive(Clone, Copy, Debug)]
+pub struct Written<'a> {
+    pub backing: BackingId,
+    pub offset: usize,
+    pub bytes: &'a [u8],
+}
+/// Called once for each published submission, on every path that publishes:
+/// polls, CPU readmission and shutdown.
+pub type Observer = Box<dyn FnMut(Published<'_>) + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Submitted,
@@ -571,6 +595,7 @@ pub(crate) struct Core<D: Driver> {
     // MAX_WALK_OUTCOMES; tokens at or below `forgotten` report StaleToken.
     rejected: BTreeMap<u64, Error>,
     forgotten: u64,
+    observer: Option<Observer>,
 }
 impl<D: Driver> Core<D> {
     #[cfg(test)]
@@ -619,6 +644,7 @@ impl<D: Driver> Core<D> {
             failure: None,
             rejected: BTreeMap::new(),
             forgotten: 0,
+            observer: None,
         })
     }
     pub fn submit(
@@ -746,13 +772,11 @@ impl<D: Driver> Core<D> {
             value,
         })
     }
-    pub fn poll(&mut self) -> Result<Stats, Error> {
-        self.poll_observed(&mut |_| {})
+    /// Replaces the publication observer and returns the previous one.
+    pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
+        std::mem::replace(&mut self.observer, observer)
     }
-    pub fn poll_observed(
-        &mut self,
-        observer: &mut dyn FnMut(Published<'_>),
-    ) -> Result<Stats, Error> {
+    pub fn poll(&mut self) -> Result<Stats, Error> {
         if let Some(e) = self.failure {
             return Err(e);
         }
@@ -774,13 +798,11 @@ impl<D: Driver> Core<D> {
                 // A walk that found no leaf, or stopped at a traversal cap, is
                 // the answer to its query, not a broken run: its output is
                 // cancelled unpublished and the scheduler and memory stay usable.
-                Err(e) if e.is_walk_outcome() => p.ownership.cancel().map(|()| Some(e)),
-                result => result
-                    .and_then(|bytes| p.ownership.publish(&bytes))
-                    .map(|()| None),
+                Err(e) if e.is_walk_outcome() => p.ownership.cancel().map(|()| Err(e)),
+                result => result.and_then(|bytes| p.ownership.publish(&bytes).map(|()| Ok(bytes))),
             };
-            let rejected = match result {
-                Ok(rejected) => rejected,
+            let outcome = match result {
+                Ok(outcome) => outcome,
                 Err(e) => return Err(self.fail(e)),
             };
             let p = self.pending.pop_front().ok_or(Error::Invalid)?;
@@ -788,8 +810,8 @@ impl<D: Driver> Core<D> {
             self.stats.live_bytes -= p.bytes;
             self.stats.live_batches = self.pending.len();
             retired.map_err(|e| self.fail(e))?;
-            match rejected {
-                Some(e) => {
+            match outcome {
+                Err(e) => {
                     self.rejected.insert(p.value, e);
                     // Token values only grow, so the oldest outcome goes first:
                     // O(log k) and bounded memory however many walks miss.
@@ -799,18 +821,31 @@ impl<D: Driver> Core<D> {
                         self.forgotten = value;
                     }
                 }
-                None => {
+                Ok(bytes) => {
                     self.stats.published = p.value;
-                    // Nothing later has published yet, so each output's
-                    // canonical bytes are still at the reported version
-                    // unless a CPU writer changed them meanwhile.
-                    observer(Published {
-                        token: Token {
-                            epoch: self.epoch,
-                            value: p.value,
-                        },
-                        outputs: &p.ownership.outputs,
-                    });
+                    // Runs before any later submission publishes. Ownership
+                    // validated every part's extent before publishing.
+                    if let Some(observer) = &mut self.observer {
+                        let writes: Vec<Written<'_>> = p
+                            .ownership
+                            .parts
+                            .iter()
+                            .flatten()
+                            .map(|part| Written {
+                                backing: part.backing,
+                                offset: part.at,
+                                bytes: &bytes[part.group][part.offset..part.offset + part.len],
+                            })
+                            .collect();
+                        observer(Published {
+                            token: Token {
+                                epoch: self.epoch,
+                                value: p.value,
+                            },
+                            outputs: &p.ownership.outputs,
+                            writes: &writes,
+                        });
+                    }
                 }
             }
         }
@@ -842,7 +877,11 @@ impl<D: Driver> Core<D> {
     }
     /// Fresh health/publication/retirement check, not historical token status.
     /// The caller holds exclusive scheduler access across this observation.
-    fn cpu_readmission(&mut self, memory: &Memory, required: &[Token]) -> Result<bool, Error> {
+    pub(crate) fn cpu_readmission(
+        &mut self,
+        memory: &Memory,
+        required: &[Token],
+    ) -> Result<bool, Error> {
         if !self.memory.same_address_space(memory) {
             return Err(Error::Invalid);
         }
@@ -966,15 +1005,14 @@ impl Scheduler {
     pub fn poll(&mut self) -> Result<Stats, Error> {
         self.core.poll()
     }
-    /// As [`Self::poll`], and calls `observer` once for each submission whose
-    /// outputs it published, in submission order, between that publication and
-    /// the next. Consumers that need the exact version a submission produced,
-    /// such as a guest flip ordered after it, capture it there.
-    pub fn poll_observed(
-        &mut self,
-        observer: &mut dyn FnMut(Published<'_>),
-    ) -> Result<Stats, Error> {
-        self.core.poll_observed(observer)
+    /// Replaces the publication observer and returns the previous one. Every
+    /// path that publishes, `poll`, `cpu_readmission` and `finish`, calls it
+    /// once for each submission whose outputs it published, in submission
+    /// order, between that publication and the next. Consumers that need the
+    /// exact bytes a submission produced, such as a guest flip ordered after
+    /// it, capture them there.
+    pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
+        self.core.set_observer(observer)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         self.core.status(token)

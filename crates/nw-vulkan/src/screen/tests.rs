@@ -58,8 +58,9 @@ fn rig_with(format: PixelFormat, padding: u32, readback: bool) -> Rig {
             Protection::ReadWrite,
         )
         .unwrap();
-    let scheduler = Scheduler::new(memory.clone(), 0, 4, 64 << 20).unwrap();
+    let mut scheduler = Scheduler::new(memory.clone(), 0, 4, 64 << 20).unwrap();
     let mut display = Display::new(memory.clone(), screen);
+    scheduler.set_observer(Some(display.observer()));
     display
         .register_buffers(0, &[GuestVa(BASE), GuestVa(BASE + bytes)], attributes)
         .unwrap();
@@ -96,10 +97,7 @@ impl Rig {
         self.display.submit_flip(request, &self.scheduler).unwrap();
     }
     fn step(&mut self) -> Result<FlipStatus, DisplayError> {
-        let display = &mut self.display;
-        self.scheduler
-            .poll_observed(&mut |published| display.observe(published))
-            .map_err(DisplayError::Producer)?;
+        self.scheduler.poll().map_err(DisplayError::Producer)?;
         let status = self.display.pump(&self.scheduler);
         std::thread::sleep(Duration::from_millis(1));
         status
@@ -147,7 +145,10 @@ fn pixel(value: u32, frame: PixelFormat, swapchain: PixelFormat) -> [u8; 4] {
 
 fn color(frame: u32) -> u32 {
     // Distinct in every byte and from black; alpha stays opaque.
-    0xff00_0000 | (0x10 + 0x13 * frame) << 16 | (0xe0 - 0x11 * frame) << 8 | (0x40 + 0x07 * frame)
+    let red = (0x10 + 0x13 * frame) & 0xff;
+    let green = 0xe0u32.wrapping_sub(0x11 * frame) & 0xff;
+    let blue = (0x40 + 0x07 * frame) & 0xff;
+    0xff00_0000 | red << 16 | green << 8 | blue
 }
 
 #[test]
@@ -248,6 +249,7 @@ fn queued_flips_complete_in_order_and_keep_buffers_in_use() {
     assert!(!rig.display.in_use(0) && rig.display.in_use(1));
     let captures = rig.display.screen_mut().take_captures();
     let values = [color(1), color(2), color(1), color(2)];
+    assert_eq!(captures.len(), values.len());
     for (capture, value) in captures.iter().zip(values) {
         let want = pixel(value, PixelFormat::Bgra8Srgb, capture.format);
         assert!(capture.pixels.as_chunks::<4>().0.iter().all(|p| *p == want));
@@ -373,10 +375,13 @@ fn replacing_the_swapchain_waits_for_busy_slots() {
         version: None,
     };
     let first = crate::display::FlipId(1);
-    assert_eq!(screen.show(first, &frame(color(1))), Ok(Shown::Presented));
+    assert_eq!(show(&mut screen, first, &frame(color(1))), Shown::Presented);
     screen.resize_window((480, 300)).unwrap();
     let second = crate::display::FlipId(2);
-    assert_eq!(screen.show(second, &frame(color(2))), Ok(Shown::Presented));
+    assert_eq!(
+        show(&mut screen, second, &frame(color(2))),
+        Shown::Presented
+    );
     assert_eq!(screen.stats().recreated, 1);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut done = Vec::new();
@@ -392,6 +397,22 @@ fn replacing_the_swapchain_waits_for_busy_slots() {
     assert_eq!(at(&captures[1], w / 2, h / 2), want);
     screen.finish().unwrap();
     assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+}
+
+/// Offers `frame` until the screen takes it.
+fn show(
+    screen: &mut WindowScreen,
+    id: crate::display::FlipId,
+    frame: &crate::display::Frame,
+) -> Shown {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(shown) = screen.show(id, frame).unwrap() {
+            return shown;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Bytes of the pixel at `(x, y)` of a capture.
@@ -456,8 +477,8 @@ fn resize_minimize_and_format_changes_never_show_stale_frames() {
     let want = pixel(color(4), PixelFormat::Bgra8Srgb, captures[0].format);
     assert_eq!(at(&captures[0], w / 2, h / 2), want);
 
-    // Changing the byte order recreates the swapchain in that format when
-    // the surface supports it; either way the colors stay right.
+    // Changing the byte order converts through the blit; the swapchain only
+    // follows a longer run of frames. Either way the colors stay right.
     let mut attributes = rig.attributes;
     attributes.format = PixelFormat::Rgba8Srgb;
     rig.display.change_attributes(0, attributes).unwrap();
@@ -576,4 +597,95 @@ fn fit_keeps_the_aspect_ratio_inside_the_extent() {
         assert!(r[0].x >= 0 && r[0].y >= 0 && r[1].x > r[0].x && r[1].y > r[0].y);
         assert_eq!(r[1].z, 1);
     }
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn alternating_formats_and_sizes_keep_the_swapchain_and_resources_bounded() {
+    let mut rig = rig(PixelFormat::Bgra8Srgb);
+    // A second group: the other byte order at a quarter of the area.
+    let small = Attributes {
+        format: PixelFormat::Rgba8Srgb,
+        width: rig.attributes.width / 2,
+        height: rig.attributes.height / 2,
+        pitch: rig.attributes.width / 2,
+        ..rig.attributes
+    };
+    let other = 0x400_0000;
+    let bytes = small.bytes().unwrap();
+    let id = rig.memory.allocate(2 * bytes).unwrap();
+    rig.memory
+        .map(
+            ByteRange::new(GuestVa(other), 2 * bytes as u64).unwrap(),
+            id,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    rig.display
+        .register_buffers(2, &[GuestVa(other), GuestVa(other + bytes as u64)], small)
+        .unwrap();
+    let full = rig.bytes() as usize;
+    let mut retained = Vec::new();
+    let mut expected = Vec::new();
+    // Small frames alternate between slots 2 and 3, as the slot on screen
+    // stays in use until a later flip replaces it.
+    let mut small_count = 0usize;
+    // Captures are bounded, so they are checked after each run of frames.
+    let check = |rig: &mut Rig, expected: &mut Vec<(u32, PixelFormat)>| {
+        let captures = rig.display.screen_mut().take_captures();
+        assert_eq!(captures.len(), expected.len());
+        for (capture, (value, format)) in captures.iter().zip(expected.drain(..)) {
+            let (w, h) = capture.extent;
+            let want = pixel(value, format, capture.format);
+            assert_eq!(at(capture, w / 2, h / 2), want, "flip {:?}", capture.id);
+        }
+        captures.last().map(|c| c.format)
+    };
+    let mut flip = |rig: &mut Rig, frame: u32, small_frame: bool, expected: &mut Vec<_>| {
+        let value = color(frame);
+        let (index, address, len, format) = if small_frame {
+            small_count += 1;
+            let n = small_count % 2;
+            let address = other + (n * bytes) as u64;
+            (2 + n, address, bytes, PixelFormat::Rgba8Srgb)
+        } else {
+            (0, BASE, full, PixelFormat::Bgra8Srgb)
+        };
+        rig.until(|rig, _| !rig.display.in_use(index));
+        rig.memory
+            .write_exact(GuestVa(address), &value.to_le_bytes().repeat(len / 4))
+            .unwrap();
+        rig.flip(index, FlipSource::Current, i64::from(frame));
+        rig.until(|_, status| status.pending == 0);
+        expected.push((value, format));
+        rig.display.screen().retained_objects()
+    };
+    for frame in 0..12 {
+        retained.push(flip(&mut rig, frame, frame % 2 == 1, &mut expected));
+    }
+    check(&mut rig, &mut expected);
+    let stats = rig.display.screen().stats();
+    assert_eq!(
+        stats.recreated, 0,
+        "alternating formats replaced the swapchain: {stats:?}"
+    );
+    // A direct frame needs only a staging buffer, a scaled one also an image:
+    // the count follows the frame kind and never grows.
+    assert!(
+        retained[2..].iter().all(|n| retained[..2].contains(n)),
+        "objects grow with alternating frames: {retained:?}"
+    );
+    // A run of frames in the other byte order moves the swapchain to it,
+    // when the surface supports it.
+    for frame in 12..12 + FORMAT_SWITCH + 2 {
+        flip(&mut rig, frame, true, &mut expected);
+    }
+    let stats = rig.display.screen().stats();
+    assert!(stats.recreated <= 1, "{stats:?}");
+    if check(&mut rig, &mut expected) == Some(PixelFormat::Rgba8Srgb) {
+        assert_eq!(stats.recreated, 1);
+    }
+    eprintln!("alternating stats: {stats:?}");
+    rig.finish();
 }

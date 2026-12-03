@@ -32,6 +32,8 @@ struct FakeScreen {
     shown: Vec<ShownFrame>,
     error: Option<crate::Error>,
     bogus: Option<FlipId>,
+    /// `show` calls still to answer "not now".
+    not_ready: usize,
     finished: bool,
 }
 
@@ -39,18 +41,22 @@ impl Screen for FakeScreen {
     fn ready(&mut self) -> Result<bool, crate::Error> {
         Ok(self.queued.len() < self.slots)
     }
-    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Shown, crate::Error> {
+    fn show(&mut self, id: FlipId, frame: &Frame) -> Result<Option<Shown>, crate::Error> {
         if let Some(e) = self.error {
             return Err(e);
         }
         assert!(self.queued.len() < self.slots, "show without room");
+        if self.not_ready > 0 {
+            self.not_ready -= 1;
+            return Ok(None);
+        }
         self.shown
             .push((id, frame.attributes, frame.pixels.clone(), frame.version));
         if self.hidden {
-            return Ok(Shown::Hidden);
+            return Ok(Some(Shown::Hidden));
         }
         self.queued.push_back(id);
-        Ok(Shown::Presented)
+        Ok(Some(Shown::Presented))
     }
     fn retire(&mut self, done: &mut Vec<FlipId>) -> Result<(), crate::Error> {
         if let Some(id) = self.bogus.take() {
@@ -114,12 +120,13 @@ fn fixture(slots: usize) -> Fixture {
             Protection::ReadWrite,
         )
         .unwrap();
-    let core = Core::new(Fake::default(), memory.clone(), 8, 1 << 16).unwrap();
+    let mut core = Core::new(Fake::default(), memory.clone(), 8, 1 << 16).unwrap();
     let screen = FakeScreen {
         slots,
         ..FakeScreen::default()
     };
     let mut display = Display::new(memory.clone(), screen);
+    core.set_observer(Some(display.observer()));
     let group = display
         .register_buffers(0, &[GuestVa(BASE), GuestVa(BASE + BUFFER)], attributes())
         .unwrap();
@@ -136,22 +143,31 @@ fn fixture(slots: usize) -> Fixture {
 impl Fixture {
     /// Submits a fill of slot `index` with `value`.
     fn fill(&mut self, index: u64, value: u32) -> Token {
+        self.fill_bytes(BASE + index * BUFFER, BUFFER, value)
+    }
+    /// Submits a fill of `len` bytes at `address` of the buffers' mapping.
+    fn fill_bytes(&mut self, address: u64, len: u64, value: u32) -> Token {
         let binding = Binding {
             mapping: self.mapping,
-            range: ByteRange::new(GuestVa(BASE + index * BUFFER), BUFFER).unwrap(),
+            range: ByteRange::new(GuestVa(address), len).unwrap(),
             write: true,
         };
         self.core
             .submit(&[binding], &[Operation::Fill { target: 0, value }])
             .unwrap()
     }
-    /// Completes all submitted work and hands publications to the display.
+    /// Completes all submitted work; the installed observer captures frames.
     fn complete(&mut self) {
         self.core.driver_mut().done = self.core.stats().submitted;
-        let display = &mut self.display;
-        self.core
-            .poll_observed(&mut |published| display.observe(published))
-            .unwrap();
+        self.core.poll().unwrap();
+    }
+    /// Runs `before` inside the scheduler's observer, ahead of the display's.
+    fn intercept(&mut self, mut before: impl FnMut() + Send + 'static) {
+        let mut display = self.display.observer();
+        self.core.set_observer(Some(Box::new(move |published| {
+            before();
+            display(published);
+        })));
     }
     fn flip(&mut self, index: Option<usize>, source: FlipSource, argument: i64) -> FlipId {
         self.display
@@ -312,8 +328,8 @@ fn current_flip_shows_bytes_at_submission_and_retires_in_order() {
     let events = f.display.take_events();
     assert_eq!(events.len(), 1);
     assert_eq!(
-        (events[0].id, events[0].shown, events[0].version),
-        (id, Shown::Presented, Some(version))
+        (events[0].id, events[0].outcome, events[0].version),
+        (id, Outcome::Presented, Some(version))
     );
     // On screen, so still in use until a later flip replaces it.
     assert!(f.display.in_use(0));
@@ -394,7 +410,7 @@ fn changing_buffers_show_every_version_in_order() {
 }
 
 #[test]
-fn missing_or_wrong_publication_is_refused() {
+fn missed_publications_are_refused_and_other_producers_show_current_bytes() {
     // Already published when the flip was queued.
     let mut f = fixture(2);
     let token = f.fill(0, 1);
@@ -412,50 +428,48 @@ fn missing_or_wrong_publication_is_refused() {
     );
     assert_eq!(f.display.status().submitted, 0);
 
-    // Published while nobody observed it.
+    // Published while the display's observer was not installed.
     let mut f = fixture(2);
     let token = f.fill(0, 1);
     f.flip(Some(0), FlipSource::After(token), 0);
-    f.core.driver_mut().done = 1;
-    f.core.poll().unwrap();
+    assert!(f.core.set_observer(None).is_some());
+    f.complete();
     assert_eq!(f.display.pump(&f.core), Err(Error::MissedPublication));
     assert_eq!(f.display.status().completed, 0);
 
-    // The producer wrote another backing.
+    // CPU readmission publishes too, and is observed.
     let mut f = fixture(2);
+    let token = f.fill(0, 0x77);
+    f.flip(Some(0), FlipSource::After(token), 0);
+    f.core.driver_mut().done = 1;
+    let memory = f.memory.clone();
+    assert!(f.core.cpu_readmission(&memory, &[token]).unwrap());
+    f.pump();
+    assert_eq!(f.display.screen().shown[0].2, pixels(0x77));
+
+    // The producer wrote another backing: the buffer's bytes when it
+    // published, which include everything submitted before it.
+    let mut f = fixture(2);
+    let before = f.fill(0, 5);
     let binding = Binding {
         mapping: f.other,
         range: ByteRange::new(GuestVa(0x40000), 16).unwrap(),
         write: true,
     };
-    let token = f
-        .core
-        .submit(
-            &[binding],
-            &[Operation::Fill {
-                target: 0,
-                value: 3,
-            }],
-        )
-        .unwrap();
-    f.flip(Some(0), FlipSource::After(token), 0);
-    f.complete();
-    assert_eq!(f.display.pump(&f.core), Err(Error::NotProduced));
-
-    // A publication that does not match the canonical version.
-    let mut f = fixture(2);
-    let (backing, version) = f.version();
-    let token = f.fill(0, 1);
-    f.flip(Some(0), FlipSource::After(token), 0);
+    let fill = [Operation::Fill {
+        target: 0,
+        value: 3,
+    }];
     f.core.driver_mut().done = 1;
     f.core.poll().unwrap();
-    f.display.observe(Published {
-        token,
-        outputs: &[(backing, version + 5)],
-    });
-    assert_eq!(f.display.pump(&f.core), Err(Error::Stale));
-    assert!(f.display.screen().shown.is_empty());
-    assert_eq!(f.display.finish(&f.core), Err(Error::Stale));
+    let token = f.core.submit(&[binding], &fill).unwrap();
+    f.flip(Some(0), FlipSource::After(token), 0);
+    assert_eq!(f.core.status(before), Ok(Status::CpuVisible));
+    f.complete();
+    f.pump();
+    let version = f.version();
+    assert_eq!(f.display.screen().shown[0].2, pixels(5));
+    assert_eq!(f.display.screen().shown[0].3, Some(version));
 
     // The producer failed.
     let mut f = fixture(2);
@@ -465,6 +479,102 @@ fn missing_or_wrong_publication_is_refused() {
     assert!(f.core.poll().is_err());
     assert!(matches!(f.display.pump(&f.core), Err(Error::Producer(_))));
     assert_eq!(f.display.status().completed, 0);
+}
+
+#[test]
+fn cpu_writes_after_a_publication_never_reach_its_frame() {
+    let mut f = fixture(2);
+    let base = f.version().1;
+    let memory = f.memory.clone();
+    // A CPU writer woken by the publication runs before the observer, and
+    // writes both the buffer and other bytes of its backing.
+    f.intercept(move || {
+        memory.write_exact(GuestVa(BASE), &pixels(0xdead)).unwrap();
+        memory
+            .write_exact(GuestVa(BASE + BUFFER), &pixels(0xbeef))
+            .unwrap();
+    });
+    let token = f.fill(0, 0x1111_1111);
+    f.flip(Some(0), FlipSource::After(token), 1);
+    f.complete();
+    f.pump();
+    let (backing, now) = f.version();
+    assert_eq!(now, base + 3, "two CPU writes followed the publication");
+    // The second buffer starts at another canonical offset.
+    let token = f.fill(1, 0x2222_2222);
+    f.flip(Some(1), FlipSource::After(token), 2);
+    f.complete();
+    f.pump();
+    let shown = &f.display.screen().shown;
+    assert_eq!(shown[0].2, pixels(0x1111_1111));
+    assert_eq!(shown[0].3, Some((backing, base + 1)));
+    assert_eq!(shown[1].2, pixels(0x2222_2222));
+    assert_eq!(shown[1].3, Some((backing, base + 4)));
+}
+
+#[test]
+fn partly_written_buffers_read_canonical_bytes_at_the_publication() {
+    let mut f = fixture(2);
+    f.memory
+        .write_exact(GuestVa(BASE), &pixels(0x0909_0909))
+        .unwrap();
+    let base = f.version().1;
+    // The producer writes only the first half of the buffer.
+    let token = f.fill_bytes(BASE, BUFFER / 2, 0x4444_4444);
+    f.flip(Some(0), FlipSource::After(token), 1);
+    f.complete();
+    f.pump();
+    let shown = &f.display.screen().shown;
+    let half = BUFFER as usize / 2;
+    assert_eq!(&shown[0].2[..half], &pixels(0x4444_4444)[..half]);
+    assert_eq!(&shown[0].2[half..], &pixels(0x0909_0909)[half..]);
+    assert_eq!(shown[0].3.unwrap().1, base + 1);
+
+    // If a CPU writer holds the backing at the publication, that one flip is
+    // skipped: nothing is shown for it, and later flips continue.
+    let memory = f.memory.clone();
+    let mapping = f.mapping;
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hold = held.clone();
+    f.intercept(move || {
+        *hold.lock().unwrap() = Some(memory.try_lease(mapping).unwrap());
+    });
+    let token = f.fill_bytes(BASE + BUFFER, BUFFER / 2, 0x5555_5555);
+    f.flip(Some(1), FlipSource::After(token), 2);
+    f.complete();
+    held.lock().unwrap().take();
+    let status = f.release(1);
+    assert_eq!((status.completed, status.skipped), (2, 1));
+    assert_eq!(status.current, Some(1));
+    let events = f.display.take_events();
+    assert_eq!(
+        events[1].outcome,
+        Outcome::Skipped(Error::Memory(nw_memory::Error::Busy))
+    );
+    assert_eq!(f.display.screen().shown.len(), 1);
+    // A buffer that a write covers is captured even while the CPU holds it.
+    let token = f.fill(0, 0x6666_6666);
+    f.flip(Some(0), FlipSource::After(token), 3);
+    f.complete();
+    held.lock().unwrap().take();
+    f.pump();
+    assert_eq!(f.display.screen().shown[1].2, pixels(0x6666_6666));
+}
+
+#[test]
+fn a_screen_that_is_not_ready_gets_the_same_frame_again() {
+    let mut f = fixture(2);
+    f.display.screen_mut().not_ready = 2;
+    f.flip(Some(0), FlipSource::Current, 1);
+    f.flip(Some(1), FlipSource::Current, 2);
+    assert_eq!(f.pump().pending, 2);
+    assert_eq!(f.pump().pending, 2);
+    assert!(f.display.screen().shown.is_empty());
+    f.pump();
+    let shown: Vec<_> = f.display.screen().shown.iter().map(|s| s.0).collect();
+    assert_eq!(shown, vec![FlipId(1), FlipId(2)]);
+    let status = f.release(2);
+    assert_eq!((status.completed, status.presented), (2, 2));
 }
 
 #[test]
@@ -552,9 +662,10 @@ fn screen_failures_stop_without_completion() {
         ),
         Err(lost)
     );
-    // A failed screen is not asked to finish: its work stays quarantined.
+    // The screen is still asked to finish; one whose state is unknown
+    // refuses by itself and keeps its resources.
     assert_eq!(f.display.finish(&f.core), Err(lost));
-    assert!(!f.display.screen().finished);
+    assert!(f.display.screen().finished);
 
     let mut f = fixture(2);
     f.flip(Some(0), FlipSource::Current, 1);
@@ -592,6 +703,8 @@ fn attribute_changes_apply_to_later_flips_and_busy_groups_stay() {
     ));
     // Slot 1 is still on screen.
     assert_eq!(f.display.unregister(0), Err(Error::Busy));
+    let status = f.display.status();
+    assert_eq!(status.current, Some(1));
     f.flip(None, FlipSource::Current, 3);
     while f.pump().pending > 0 {
         f.release(1);
@@ -615,4 +728,62 @@ fn completion_events_are_bounded_and_drops_counted() {
     assert_eq!(events.len(), MAX_EVENTS);
     assert_eq!(events[0].argument, 3);
     assert!(f.display.take_events().is_empty());
+}
+
+#[test]
+fn overlap_is_checked_on_canonical_bytes_and_within_a_group() {
+    let mut f = fixture(2);
+    let memory = f.memory.clone();
+    let id = memory.allocate(256).unwrap();
+    for va in [0x60000, 0x70000] {
+        memory
+            .map(
+                ByteRange::new(GuestVa(va), 256).unwrap(),
+                id,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+    }
+    let a = attributes();
+    let d = &mut f.display;
+    let group = d
+        .register_buffers(2, &[GuestVa(0x60000), GuestVa(0x60020)], a)
+        .unwrap();
+    // Another address of the same canonical bytes.
+    assert_eq!(
+        d.register_buffers(4, &[GuestVa(0x70010)], a),
+        Err(Error::Overlap)
+    );
+    d.register_buffers(4, &[GuestVa(0x70040)], a).unwrap();
+    // A wider pitch would make the group's own buffers overlap.
+    let wide = Attributes { pitch: 8, ..a };
+    assert_eq!(d.change_attributes(group, wide), Err(Error::Overlap));
+    // A publication that owns the backing refuses registration unchanged.
+    let binding = Binding {
+        mapping: memory
+            .resolve(ByteRange::new(GuestVa(0x60080), 16).unwrap())
+            .unwrap(),
+        range: ByteRange::new(GuestVa(0x60080), 16).unwrap(),
+        write: true,
+    };
+    let token = f
+        .core
+        .submit(
+            &[binding],
+            &[Operation::Fill {
+                target: 0,
+                value: 1,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        f.display.register_buffers(5, &[GuestVa(0x600a0)], a),
+        Err(Error::Memory(nw_memory::Error::Busy))
+    );
+    f.complete();
+    assert_eq!(f.core.status(token), Ok(Status::CpuVisible));
+    f.display
+        .register_buffers(5, &[GuestVa(0x600a0)], a)
+        .unwrap();
 }
