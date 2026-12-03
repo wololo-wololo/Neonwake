@@ -80,8 +80,14 @@ Selection tries the candidates in order and picks the first whose constraints al
   - The fragment stage's subgroup size is not a constraint.
 - **Hardware vertex → `LaneWave`.** Needs nothing from subgroups. `select` takes the
   guest hardware stage: an NGG program that shades vertices is a geometry-stage program.
-- **Geometry (NGG), hull, domain.** Rejected as not designed here. The mesh path for NGG
-  is #88; passthrough NGG as a host vertex shader is a later #8 package.
+- **Geometry (NGG), hull, domain.** Rejected by `select`. An NGG program lowered to a
+  mesh shader (#88) is selected by `select_mesh`: `Native` with the guest's size under
+  the mesh stage's bits (`stages::MESH` in the subgroup and required-size stages,
+  size control, full subgroups, BASIC and BALLOT, maximal reconvergence), then, for
+  wave64, `Paired`, which always fails with `NotImplemented`. A 32-lane-only device
+  thus rejects wave64 NGG naming `SubgroupSize(64)`. See
+  [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native).
+  Passthrough NGG as a host vertex shader is a later #8 package.
 
 A wave size other than 32 or 64 is reported before the stage.
 

@@ -110,14 +110,15 @@ include a compiler version, all semantic options and backend capabilities in its
 **Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
 resource plans) by code address. A module is a pure function of the code bytes,
 the `TranslateOptions` and the lowering (stage, workgroup size, LDS, or, for the
-not yet implemented mesh lowering, the module part of a draw's NGG stage), so each
+mesh lowering, the module part of a draw's NGG stage and its `MeshLowering`), so each
 address holds one code `Snapshot` and the variants compiled from it, reused while
 the snapshot is current and the caller's mapping is its own. After a code write,
 an alias write to the backing or a remap, the code is captured again: unchanged
 bytes revalidate every variant without compiling, and changed bytes, or another
 range at the address, evict them all. A failed compilation caches nothing, and
-options without a dense, unique user-data prefix starting at s0 and ending before
-VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
+options without a dense, unique user-data prefix starting at s0 (s8 for a
+geometry translation, whose s0-s7 are NGG system SGPRs) and ending before VCC are
+rejected (`module_cache::plan`). Canonical module planning treats raw
 entry EXEC words as unknown: a partial wave must not prune a live resource branch
 or supply a guessed descriptor base. A compute caller chooses `TranslateOptions::initial_exec`
 with `InitialExec::compute(W, T)` for the workgroup it lowers: a full-wave translation
@@ -138,22 +139,31 @@ capacity times the compiler-bounded source, module and plan sizes; this is not a
 physical-residency measurement. The cache is in memory only, and a persistent one
 would also need the compiler version and device capabilities in its key.
 
-**Mesh requests.** `Lowering::Mesh { ngg }` carries `nw_gpu::ngg::NggModule`.
-Subgroup limits and the input primitive type only shape the subgroups the host
-forms, so they stay out of the key. `module_cache::check_mesh` keeps two kinds of
-check apart:
+**Mesh requests.** `Lowering::Mesh { ngg, mesh }` carries `nw_gpu::ngg::NggModule`
+and a `mesh::MeshLowering`: the wave lowering and the waves per subgroup, which fix
+the host subgroup size, the local size `[W, waves, 1]`, the declared output limits
+and `T_max = waves * W`. Subgroup limits and the input primitive type only shape
+the subgroups the host forms, so they stay out of the key. `module_cache::check_mesh`
+keeps two kinds of check apart:
 
 - **Request match:** a geometry translation in the stage's wave size and
-  `RSRC1_GS` float mode, reading no more user SGPRs than `RSRC2_GS` loads.
+  `RSRC1_GS` float mode, reading no more user SGPRs than `RSRC2_GS` loads, with
+  exactly the launch registers of `TranslateOptions::ngg` (`Error::NggLaunch`).
 - **The contract's v1 policy:** fast launch, wave32, `RECTLIST`, polygon mode,
   line stipple, per-primitive or half-packed parameters, compressed or partial
   position formats, an index export format other than 1COMP, the per-vertex
   layer, viewport, edge flag, VRS rate and line width, and viewport-transform
   shapes other than Mesa's two (§9.8 lists the export and transform rules).
+  Slice 1 of the lowering also refuses, by register field, what it has no
+  lowering and fixture for yet: the window-space transform
+  (`PA_CL_VTE_CNTL` 0x300), pos0 other than 4COMP, pos1-pos4, clip and cull
+  distances, point size, the kill flag, and the misc and clip/cull vectors.
 
 The policy lives here, and not in the register decoder, because it widens as the
-lowering grows while the decoder stays true to the hardware. Every request then
-fails with `MeshNotImplemented` and caches nothing. See
+lowering grows while the decoder stays true to the hardware. Then
+`check_mesh_lowering` accepts only `Native` with the stage's wave size
+(`Error::MeshLowering` names `Paired` and the graphics lowerings) and 1..=256/W
+waves (`Error::MeshWaves`). A refused request caches nothing. See
 [GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers) and
 [NGG_CONTRACT.md](NGG_CONTRACT.md).
 
@@ -583,6 +593,128 @@ the NVIDIA device explicitly skips wave64. `vulkan-info` reports float controls.
 Hardware checks retain Khronos synchronization validation and disable implicit
 layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
 not establish target-title playability.
+
+### Mesh lowering (#88, slice 1: `Native`)
+
+`spirv::emit_mesh` lowers a geometry (NGG primitive shader) function to a
+`VK_EXT_mesh_shader` module (`MeshEXT`, SPIR-V 1.6), one workgroup per subgroup the
+host forms. It implements `docs/NGG_CONTRACT.md` §9 under the `Native` wave model
+of [WAVE_LOWERING.md](WAVE_LOWERING.md): the host subgroup is the guest wave (W =
+64), the local size is `[W, waves, 1]`, guest thread `t = W * SubgroupId +
+SubgroupLocalInvocationId`, and a subgroup of T < T_max threads runs partial waves
+whose lanes past T are absent, exactly as a partial compute workgroup.
+
+**Launch values.** `TranslateOptions::ngg` maps user data to s8+, s2 to
+`GsTgInfo`, s3 to `MergedWaveInfo` and v0..v8 to `NggVgpr(k)`, with initial EXEC
+the present lanes. The module reads them from a launch buffer (binding
+`FIRST_BUFFER_BINDING + buffers`, `MeshInterface::launch_binding`) holding one
+record per workgroup, record `WorkgroupId.x`. `mesh::LaunchLayout` is the layout,
+register-major so a wave's lanes read consecutive words:
+
+| Word | Value |
+|------|-------|
+| 0 | `gs_tg_info` (s2) |
+| 1 | T, the subgroup's threads |
+| 2 + w | `merged_wave_info` (s3) of wave w, w < waves |
+| 2 + waves + k * T_max + t | v_k of thread t, k < 9 |
+
+The draw path writes the subgroup former's values verbatim; a VGPR of an absent
+lane reads 0. s0-s1 and s4-s7 are not modelled (the contract leaves them to the
+driver) and read as uninitialised registers do.
+
+**Module shape.** The guest program becomes a SPIR-V function `guest`, every exit
+of which returns, called once from `main`:
+
+1. `OpSetMeshOutputsEXT(n, n)` with `n = min(T, T_max)`, in uniform control flow
+   before anything is written, so every export writes its slot in place (§9.5).
+2. `guest()`. `s_sendmsg GS_ALLOC_REQ` is recorded by lane 0 of the sending wave
+   (the message is scalar and control flow is wave-uniform): an atomic count of
+   requests and atomic stores of `M0[10:0]` and `M0[22:12]` in three zero-initialised
+   workgroup words. `exp pos0` writes `Position[t]` and records whether pos0 was
+   exported without a NaN component; `exp paramN` writes `u32x4` location N at slot
+   t; `exp prim` keeps its value in a private variable (§9.4, §9.7, §9.8). Any
+   other message or export target is refused (`Error::Unsupported`).
+3. Each invocation publishes whether vertex slot t is usable, then the final
+   workgroup barrier (§9.6). Nothing written by another subgroup is read before it.
+4. After the barrier the allocation is read once and checked; the no-message
+   passthrough mode allocates the input counts from s2 (§9.4). Thread t writes
+   primitive slot t: the indices of `exp prim` fields 0/10/20 (9 bits), rotated
+   `(a, b, c) -> (c, a, b)` (a line's ends swapped) when the last vertex provokes,
+   and `CullPrimitiveEXT` for a null primitive, a slot at or past P, a missing
+   export, a corner at or past V, or a corner without a usable position (§9.7,
+   §9.10). A culled slot's indices are 0.
+5. The status is flushed to the control word once.
+
+**Diagnostics.** Status bits name what the guest did wrong, and the workgroup's
+primitives are culled instead of drawing garbage: `MESH_ALLOCATION` (a second
+request, no request without `PRIMGEN_PASSTHRU_NO_MSG`, counts above T, or
+primitives without vertices), `MESH_INDEX` (a live primitive naming a vertex at or
+past V), `MESH_LAUNCH` (a record whose T does not need exactly the module's
+waves), `UNDEFINED` (an allocated vertex without its pos0 or parameter export),
+and the compute bits such as `ABSENT_ACCESS`. An export before the request is
+diagnosed only as a missing request: a cross-wave order check would race.
+
+**Requirements.** `Interface::mesh_requirements` gives `mesh::MeshRequirements`,
+the fields of `nw_vulkan::mesh::Requirements` (#92): local size, T_max output
+vertices and primitives, 4 components per parameter, 16 bytes per vertex output
+(pos0 and each parameter) and 4 per primitive, shared memory `LDS + 4 * (3 +
+T_max)`, a required subgroup size of W with full subgroups, BASIC and BALLOT (and
+SHUFFLE when used), and maximal reconvergence. `wave::select_mesh` picks the
+lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else a
+rejection naming each candidate's constraints; `Paired` always fails with
+`NotImplemented`. On a 32-lane-only device (RTX 5090) a wave64 program is
+therefore refused with `SubgroupSize(64)`, never emitted for a size the device
+cannot run.
+
+**Decisions.**
+
+- Decision: one module per wave count (`T_max = waves * W`), not one at 256
+  threads — because the local size and the declared output limits are fixed at
+  compile time, and a 256-thread module would run up to three idle subgroups and
+  declare four times the outputs for a one-wave subgroup; the draw path groups
+  subgroups by `ceil(T / W)`. Enforced by the `MESH_LAUNCH` fixture and the
+  cache-key test.
+- Decision: the epilogue reads the allocation only after the final barrier and
+  publishes usability before it — because only then has every wave sent its
+  request and exported its vertices. Enforced by running every module with its
+  subgroups in both orders.
+- Decision: NaN positions and unexported positions cull the primitives that name
+  them — because the hardware culls them (§9.7) and a mesh shader would draw them.
+  Enforced by the `nan-position` and `unexported-parameter` fixtures.
+- Decision: slice 1 refuses the outputs it has no fixture for by name in
+  `check_mesh` rather than emitting them unverified — because a wrong clip distance
+  or point size is a silent rendering error.
+
+**Costs.** Emission is O(n + p) for n SSA values and p exported parameters; the
+prologue and epilogue are a constant number of instructions (three corners at
+most). A module declares T_max vertices and primitives and O(T_max) words of
+workgroup memory beyond the LDS. Per invocation, the epilogue is O(1); the launch
+record is `2 + waves + 9 * T_max` words.
+
+**Tests.** `testing::ngg` holds authored NGG programs (no title code): workgroup
+thread ids from the wave index and `v_mbcnt`, LDS and `s_barrier` across waves,
+GS_ALLOC_REQ with counts other than the launched ones, null primitives, each output
+primitive type with the first and the last vertex provoking, waves with no vertices
+or primitives, partial waves, NaN positions, a missing parameter, invalid
+allocations, the no-message passthrough and a mismatched launch. `tests/mesh.rs`
+runs them in the interpreter against expectations worked out from the formation,
+lowers them, validates every module with `spirv-val` (Vulkan 1.3, ignored without
+the SDK), and executes every module with `tests/mesh/eval.rs`, a SPIR-V evaluator
+that runs one subgroup at a time between barriers in lockstep over structured
+control flow, in both subgroup orders, comparing the outputs with the interpreter's.
+Rejection tests cover each refused message, export, policy field, lowering and wave
+count, an exit before the barrier, and `select_mesh` on a 32-lane-only device.
+Sixteen targeted mutations of the emitter (dropped or moved final barrier, swapped
+connectivity fields, wrong rotation, null bit, NaN test, implicit allocation, lane
+0 recording, request and launch checks, culled indices, usability, launch record
+offsets, output counts, the wave-count check) are each caught. The `Paired` half
+mapping does not exist in this slice.
+
+**Limits.** No device available runs a wave64 `Native` mesh module (the RTX 5090's
+subgroup is 32), so there is no hardware evidence; the evaluator stands in for one.
+`Paired` (#8's WP3), the draw path that forms subgroups and binds the launch buffer,
+the `nw_vulkan::mesh::Requirements` conversion (after #92), the slice-1 refusals
+above, primitive parameters and window-space positions are later work.
 
 ## Tests and limits
 
