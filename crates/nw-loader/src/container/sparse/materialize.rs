@@ -8,6 +8,15 @@ pub struct BuildError {
     /// claimed released, regardless of logical counters.
     pub cleanup: Option<CleanupFailure>,
 }
+/// Final host protection for a LOAD's declared flags. Shared by unlinked and
+/// linked materialization so both seal identical permissions.
+pub(super) fn declared_protection(flags: u32) -> Protection {
+    match flags {
+        0 => Protection::None,
+        6 => Protection::ReadWrite,
+        _ => Protection::Read,
+    }
+}
 pub(super) struct PrivateBuildError<E> {
     pub cause: E,
     pub cleanup: Option<CleanupFailure>,
@@ -168,11 +177,7 @@ impl<'a> SparseProcessPlan<'a> {
                                 copied += chunk as u64;
                             }
                         }
-                        let protection = match s.flags {
-                            0 => Protection::None,
-                            6 => Protection::ReadWrite,
-                            _ => Protection::Read,
-                        };
+                        let protection = declared_protection(s.flags);
                         phase("protect")?;
                         // Linked preparation samples TLS before final declared
                         // permissions, including templates in no-access LOADs.

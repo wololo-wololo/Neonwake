@@ -397,11 +397,7 @@ impl<'a> SparseProcessPlan<'a> {
             for s in &module.layout.segments {
                 let start = s.range.start().0;
                 let end = start + s.range.len();
-                let declared = match s.flags {
-                    0 => Protection::None,
-                    6 => Protection::ReadWrite,
-                    _ => Protection::Read,
-                };
+                let declared = super::materialize::declared_protection(s.flags);
                 let mut at = start;
                 let first = intervals.partition_point(|r| r.end <= start);
                 let mut push = |from: u64, to: u64, relro: bool| -> Result<(), Error> {
