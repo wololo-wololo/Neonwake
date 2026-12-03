@@ -646,6 +646,9 @@ mod report {
         assert_ne!(s[3].definition, Definition::Undefined);
         assert_ne!(s[3].outcome, Outcome::Definition);
         assert_eq!(s[4].outcome, Outcome::MissingProvider);
+        // ImplementAA and UntypedAAAA have no relocation: an unreferenced
+        // undefined symbol with an implemented provider is still bound.
+        assert_eq!((s[4].relocation_uses, s[5].relocation_uses), (0, 0));
         let r = registry();
         let bound = preflight(&r, &report).unwrap();
         assert_eq!(
@@ -673,6 +676,9 @@ mod report {
         let buffers = pair(&importer(&extra), &Spec::provider());
         let plan = checked(&buffers);
         let report = LinkageReport::new(&plan, Limits::default()).unwrap();
+        // Neither has a relocation: an unreferenced undefined symbol is required.
+        assert_eq!(report.symbols()[6].relocation_uses, 0);
+        assert_eq!(report.symbols()[7].relocation_uses, 0);
         assert_eq!(
             preflight(&registry(), &report),
             Err(PreflightError::Blocked(Box::new([

@@ -166,6 +166,9 @@ impl WaitToken {
     pub fn participant(&self) -> ParticipantId {
         self.participant
     }
+    pub(crate) fn belongs_to<P: MemoryPort>(&self, coordinator: &Coordinator<P>) -> bool {
+        self.coordinator == coordinator.inner.id
+    }
 }
 impl std::fmt::Debug for WaitToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -668,6 +671,38 @@ impl<P: MemoryPort> Coordinator<P> {
             .ok_or(Error::OutOfOrder)
     }
 
+    /// Validates a retained wait before copying its results. This checks the
+    /// sealed epoch, live session, token owner and blocked state without taking
+    /// the token. Use it before every partial copy as well as final completion.
+    /// O(1) on success; O(P), P <= MAX_PARTICIPANTS, on rejection.
+    pub fn check_completion(&self, sealed: &Sealed, token: &WaitToken) -> Result<(), Error> {
+        self.validate_completion(&self.inner.lock(), sealed, token)
+    }
+
+    fn validate_completion(
+        &self,
+        state: &State<P>,
+        sealed: &Sealed,
+        token: &WaitToken,
+    ) -> Result<(), Error> {
+        self.inner.check(state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        if !token.belongs_to(self) {
+            return Err(Error::StaleCapability);
+        }
+        match state.slots[token.participant.0] {
+            Slot::Blocked { reply: None } => Ok(()),
+            _ if sealed
+                .requests
+                .iter()
+                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
+            {
+                Err(Error::OutOfOrder)
+            }
+            _ => Err(Error::StaleCapability),
+        }
+    }
+
     /// Finishes a blocked wait with its reply, after the driver revalidated
     /// and copied any results through `service` in this sealed epoch. The
     /// participant rejoins only at the next successful `resume`, never
@@ -682,31 +717,12 @@ impl<P: MemoryPort> Coordinator<P> {
         reply: Reply,
     ) -> Result<(), (WaitToken, Error)> {
         let mut state = self.inner.lock();
-        if let Err(error) = self
-            .inner
-            .check(&state, sealed.coordinator, sealed.epoch)
-            .and_then(|()| state.live())
-        {
+        if let Err(error) = self.validate_completion(&state, sealed, &token) {
             return Err((token, error));
         }
-        if token.coordinator != self.inner.id {
-            return Err((token, Error::StaleCapability));
-        }
-        match &mut state.slots[token.participant.0] {
-            Slot::Blocked { reply: slot @ None } => {
-                *slot = Some(reply);
-                token.session = None;
-                Ok(())
-            }
-            _ if sealed
-                .requests
-                .iter()
-                .any(|r| r.0 == token.participant && r.2 == Some(Answer::Block)) =>
-            {
-                Err((token, Error::OutOfOrder))
-            }
-            _ => Err((token, Error::StaleCapability)),
-        }
+        state.slots[token.participant.0] = Slot::Blocked { reply: Some(reply) };
+        token.session = None;
+        Ok(())
     }
 
     /// Reacquires fresh ownership and readmits every parked participant with

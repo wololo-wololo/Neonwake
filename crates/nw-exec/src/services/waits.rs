@@ -643,9 +643,10 @@ impl Waits<WaitToken> {
             .requests()
             .fold(0u64, |set, (id, _)| set | 1 << id.index());
         self.complete_with(
-            |token| fresh & 1 << token.participant().index() != 0,
+            |token| token.belongs_to(coordinator) && fresh & 1 << token.participant().index() != 0,
             |token, completion| match coordinator
-                .service(sealed, |access| reply(access, completion))
+                .check_completion(sealed, &token)
+                .and_then(|()| coordinator.service(sealed, |access| reply(access, completion)))
             {
                 Ok(answer) => coordinator.complete(sealed, token, answer),
                 Err(error) => Err((token, error)),
@@ -687,7 +688,14 @@ pub fn deadline(
     let now = now(clock)?;
     let deadline = match timeout {
         Timeout::Infinite => None,
-        Timeout::After(after) => Some(now.checked_add(after).ok_or(nw_kernel::Error::Overflow)?),
+        Timeout::After(after) => {
+            let ns = now
+                .as_nanos()
+                .checked_add(after.as_nanos())
+                .and_then(|ns| u64::try_from(ns).ok())
+                .ok_or(nw_kernel::Error::Overflow)?;
+            Some(Duration::from_nanos(ns))
+        }
         Timeout::AtWall(_) => wall,
     };
     Ok((now, deadline))

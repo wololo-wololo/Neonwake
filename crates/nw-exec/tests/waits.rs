@@ -707,3 +707,56 @@ fn a_mutex_received_by_handoff_is_abandoned_when_its_new_owner_exits() {
     assert_eq!(contending.join().unwrap(), Ok((ABANDONED, ABANDONED)));
     d.close();
 }
+#[test]
+fn foreign_wait_token_cannot_write_into_another_session() {
+    let mut origin = Driver::new(true);
+    let event = origin.waits.event(Reset::Manual, false).unwrap();
+    let blocked = block_on_event(&mut origin, event, 1);
+    assert_eq!(origin.waits.signal(event), Ok(1));
+    let other = Driver::new(true);
+    let mut sealed = other.seal();
+    let mut callbacks = 0;
+    let result =
+        origin
+            .waits
+            .complete_ready(&other.coordinator, &mut sealed, |access, completion| {
+                callbacks += 1;
+                copy_out(access, completion.cookie, 42).map(value)
+            });
+    let actual = other.coordinator.service(&mut sealed, |access| {
+        let mut bytes = [0; 8];
+        access.read(DATA, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    });
+    other.coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(callbacks, 0);
+    assert_eq!(origin.waits.waiting(), 1);
+    origin.coordinator.cancel();
+    drop(origin.waits.drain());
+    for guest in blocked {
+        assert_eq!(guest.join().unwrap(), Err(Error::Cancelled));
+    }
+    origin.close();
+    assert_eq!(result, Err((0, Error::StaleCapability)));
+    assert_eq!(actual, Ok(0));
+}
+
+#[test]
+fn relative_deadline_must_be_representable_in_wait_clock() {
+    let driver = Driver::new(true);
+    assert_eq!(
+        deadline(
+            &driver.clock,
+            Timeout::After(Duration::from_nanos(u64::MAX))
+        ),
+        Ok((Duration::ZERO, Some(Duration::from_nanos(u64::MAX))))
+    );
+    driver.advance(Duration::from_nanos(1));
+    assert_eq!(
+        deadline(
+            &driver.clock,
+            Timeout::After(Duration::from_nanos(u64::MAX))
+        ),
+        Err(nw_kernel::Error::Overflow)
+    );
+}
