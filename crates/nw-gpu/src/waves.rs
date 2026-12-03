@@ -53,12 +53,6 @@ const HS_W32_EN: u32 = 21;
 const GS_W32_EN: u32 = 22;
 const VS_W32_EN: u32 = 23;
 const PS_W32_EN: u32 = 15;
-const CS_W32_EN: u32 = 15;
-
-/// The wave size of a dispatch from its `COMPUTE_DISPATCH_INITIATOR`.
-pub const fn compute_wave(initiator: u32) -> WaveSize {
-    WaveSize::from_w32_bit(initiator, CS_W32_EN)
-}
 
 /// The wave size of each graphics stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +143,6 @@ mod tests {
                 "{stages:#x} {ps:#x}"
             );
         }
-        assert_eq!(compute_wave(1 << 15), Wave32);
-        assert_eq!(compute_wave(!(1 << 15)), Wave64);
         assert_eq!((Wave32.lanes(), Wave64.lanes()), (32, 64));
     }
 
