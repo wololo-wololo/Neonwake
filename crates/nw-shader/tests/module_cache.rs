@@ -452,6 +452,8 @@ fn measured_lookups_report_cold_and_warm_stages() {
     assert!(stages.spirv_words > 5, "a header and more");
     // IR building and planning each start a large-stack thread.
     assert!(stages.ir > Duration::ZERO && stages.plan > Duration::ZERO);
+    // The compiler's phases run inside the IR stage's thread.
+    assert!(Duration::ZERO < stages.phases && stages.phases <= stages.ir);
     let parts = measured.capture + stages.decode + stages.ir + stages.plan + stages.emit;
     assert!(parts <= measured.total, "{measured:?}");
 
@@ -503,8 +505,8 @@ fn unretained_and_failed_measured_lookups() {
 
 /// The authored compute and graphics fixtures, compiled cold (an empty
 /// cache) and looked up warm (a hit): each stage's time and size. Run with
-/// `cargo test -p nw-shader --release --test module_cache -- --ignored
-/// --nocapture compile_stage_report`.
+/// `cargo test -p nw-shader --release --locked --test module_cache --
+/// --ignored --nocapture compile_stage_report`.
 #[test]
 #[ignore = "prints a timing report"]
 fn compile_stage_report() {
@@ -533,11 +535,12 @@ fn compile_stage_report() {
     }
     let us = |d: Duration| d.as_secs_f64() * 1e6;
     eprintln!(
-        "{:<26} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11} {:>6} {:>8}",
+        "{:<26} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11} {:>6} {:>8}",
         "fixture",
         "guest",
         "decode us",
         "ir us",
+        "phases us",
         "plan us",
         "emit us",
         "cold us",
@@ -563,10 +566,11 @@ fn compile_stage_report() {
         assert_eq!((cold.served, warm.served), (Served::Compiled, Served::Hit));
         let s = cold.stages.unwrap();
         eprintln!(
-            "{name:<26} {:>5} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>5}->{:<5} {:>5}->{:<5} {:>6} {:>8.2}",
+            "{name:<26} {:>5} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>5}->{:<5} {:>5}->{:<5} {:>6} {:>8.2}",
             s.guest_instructions,
             us(s.decode),
             us(s.ir),
+            us(s.phases),
             us(s.plan),
             us(s.emit),
             us(cold.total),

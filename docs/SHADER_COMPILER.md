@@ -139,18 +139,22 @@ would also need device capabilities in its key.
 **Compiler version.** Each variant's key also holds `COMPILER_VERSION`, so a
 module is never reused by a compiler that would produce a different one. Bump it
 in any change that can change, for the same code bytes, options and lowering, the
-decoded program, the IR, the resource plan, the emitted SPIR-V or its interface.
-A change that only makes the compiler faster with identical output, or only
-rejects more input, needs no bump. In one process the version is constant; it
+decoded program, the IR, the resource plan, the emitted SPIR-V or its interface,
+or that rejects input that used to compile. Only a change with identical output
+for everything that compiled before, rejecting only input that already failed,
+needs no bump. In one process the version is constant; it
 matters to any cache that outlives the process, which must key on it too.
 
 **Compile measurements.** `ModuleCache::module_measured` is the same lookup as
 `module`, also returning a `Measurement`: whether it was a hit, a revalidation
 or a compilation (warm or cold), its total and re-capture time, and on a
-compilation the `Stages`: decode, IR (the `translate::PHASES`), planning and
-SPIR-V emission times, the guest instruction count, the IR's blocks and
-instructions before and after optimization, and the module's words. It adds O(1)
-clock reads per stage; `module` reads no clock and allocates nothing more. The
+compilation the `Stages`: decode, IR, planning and SPIR-V emission times, the
+guest instruction count, the IR's blocks and instructions before and after
+optimization, and the module's words. The IR and planning times include
+starting the large-stack thread each runs on, which dominates for small
+shaders; `phases` is the compiler's own `translate::PHASES` time without it. It
+adds O(1) clock reads per stage; `module` adds no clock reads to the compiler's
+own phase timings and allocates nothing more. The
 guest Vulkan runs report the driver's pipeline creation time (layouts, shader
 modules and `vkCreate*Pipelines`, with no `VkPipelineCache`) as `pipeline`.
 Print the reports for the authored fixtures with:

@@ -24,7 +24,8 @@
 //!
 //! A variant's key is its code, options, lowering and [`COMPILER_VERSION`].
 //! [`ModuleCache::module_measured`] also times each compile stage; the plain
-//! [`ModuleCache::module`] reads no clock.
+//! [`ModuleCache::module`] adds no clock reads to the compiler's own phase
+//! timings.
 
 use crate::hash::HashMap;
 use crate::ir_types::{Program, VCC_HI, VCC_LO};
@@ -43,9 +44,11 @@ use std::time::{Duration, Instant};
 /// Bump it in any change that can change, for the same code bytes, options
 /// and lowering, the decoded program, the IR, the resource plan, the emitted
 /// SPIR-V or its interface: decoding, translation, optimization, planning or
-/// emission semantics. Changes that only make the compiler faster without
-/// changing its output, or that only reject more input, need no bump.
-/// Persistent or shipped caches must key on it too.
+/// emission semantics. Rejecting input that used to compile also needs a
+/// bump, so that no cache keeps serving the module it used to produce. Only
+/// changes with identical output for every input that compiled before, and
+/// that reject only input that already failed, need none. Persistent or
+/// shipped caches must key on it too.
 pub const COMPILER_VERSION: u32 = 1;
 
 /// How a function is lowered: the emitter and its parameters.
@@ -103,11 +106,13 @@ pub enum Served {
 /// One measured lookup ([`ModuleCache::module_measured`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Measurement {
+    /// Warm (a hit or a revalidation) or cold (a compilation).
     pub served: Served,
     /// The whole lookup.
     pub total: Duration,
-    /// Capturing the code again and comparing it with the cached bytes; zero
-    /// while its snapshot is current.
+    /// Capturing the code again, comparing it with the cached bytes and
+    /// replacing or evicting the cached entry; zero while its snapshot is
+    /// current. The currency check itself is not included.
     pub capture: Duration,
     /// The compile stages, exactly when the lookup compiled.
     pub stages: Option<Stages>,
@@ -119,20 +124,27 @@ pub struct Stages {
     /// Checking the options and decoding the captured code within its
     /// budgets.
     pub decode: Duration,
-    /// Building, verifying and optimizing the IR: the
-    /// [`crate::translate::PHASES`], including any jump-table re-decode.
+    /// Building, verifying and optimizing the IR, including any jump-table
+    /// re-decode and starting and joining the large-stack thread it runs on.
     pub ir: Duration,
-    /// Resource planning.
+    /// The compiler's own [`crate::translate::PHASES`] within `ir`: the IR
+    /// work without the thread start.
+    pub phases: Duration,
+    /// Resource planning, including starting and joining the large-stack
+    /// thread it runs on.
     pub plan: Duration,
     /// SPIR-V emission.
     pub emit: Duration,
-    /// Decoded guest instructions.
+    /// Guest instructions the first decode found. A jump-table re-decode in
+    /// the IR stage can add instructions that are not counted here.
     pub guest_instructions: usize,
-    /// IR blocks and instructions before optimization (after SSA
-    /// construction) and after it: the IR's growth over the guest program.
+    /// IR blocks before optimization (after translation).
     pub ir_blocks_before_opt: usize,
+    /// IR blocks after optimization.
     pub ir_blocks: usize,
+    /// IR instructions before optimization (after SSA construction).
     pub ir_instructions_before_opt: usize,
+    /// IR instructions after optimization.
     pub ir_instructions: usize,
     /// The emitted module's size in 32-bit words.
     pub spirv_words: usize,
@@ -407,6 +419,7 @@ fn lower(
     stages: Option<&mut Stages>,
 ) -> Result<Lowered, Error> {
     let measured = stages.is_some();
+    // The steps of `memory::compile`, timed separately: keep them in step.
     let (program, decode) = timed(measured, || {
         memory::check_options(options)?;
         memory::decode(&source)
@@ -434,6 +447,7 @@ fn lower(
         *stages = Stages {
             decode,
             ir,
+            phases: Duration::from_nanos(stats.phase_ns.iter().sum()),
             plan: plan_time,
             emit,
             guest_instructions,

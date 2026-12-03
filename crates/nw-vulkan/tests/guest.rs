@@ -1403,8 +1403,8 @@ fn fused_multiply_add_matches_native_oracle() {
 /// pipeline creation time, first and repeated (each run is a new device with
 /// no `VkPipelineCache`, so a faster repeat is the driver's own cache). The
 /// compute results must still match the independent expectations. Run with
-/// `cargo test -p nw-vulkan --release --test guest -- --ignored --nocapture
-/// compile_and_pipeline_creation_report`.
+/// `cargo test -p nw-vulkan --release --locked --test guest -- --ignored
+/// --nocapture compile_and_pipeline_creation_report`.
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn compile_and_pipeline_creation_report() {
@@ -1457,13 +1457,10 @@ fn compile_and_pipeline_creation_report() {
         );
     };
 
-    let profiles = match nw_vulkan::discover() {
-        Ok(profiles) if !profiles.is_empty() => profiles,
-        Ok(_) => return eprintln!("skipped: no Vulkan device"),
-        Err(error) => return eprintln!("skipped: {error:?}"),
-    };
+    // Like every GPU test, this needs proven validation and fails without a
+    // device; a device that can't run a fixture is a typed skip below.
     let mut ran = 0;
-    for device in 0..profiles.len() {
+    for device in 0..devices() {
         for wave in [32, 64] {
             for program in int_programs::all(wave) {
                 let test = program.io_test(wave).run;
