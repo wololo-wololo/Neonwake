@@ -8,6 +8,7 @@ pub mod guest;
 mod messages;
 #[cfg(windows)]
 mod present;
+pub mod provider;
 pub mod residency;
 pub mod schedule;
 mod schedule_driver;
