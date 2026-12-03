@@ -192,6 +192,45 @@ mod tests {
     }
 
     #[test]
+    fn other_lane_strides_are_rejected() {
+        for stride in [0, 2, 8] {
+            let f = function(true, stride, |f, _| f.const_u32(0x40));
+            assert_eq!(
+                plan(&f).unwrap_err(),
+                "a pixel LDS address that is not 4 bytes per lane"
+            );
+        }
+    }
+
+    #[test]
+    fn lds_atomics_and_barriers_are_rejected() {
+        // Also refused earlier by the stage check; the plan does not rely on it.
+        for op in [
+            Op::LdsAtomic {
+                op: crate::ssa::AtomicOp::Add,
+            },
+            Op::Barrier,
+        ] {
+            let mut f = function(true, 4, |f, _| f.const_u32(0x40));
+            let entry = f.entry;
+            let load = *f.block(entry).insts.last().unwrap();
+            let address = f.args(load)[0];
+            let args = match op {
+                Op::Barrier => vec![],
+                _ => {
+                    let (data, exec) = (f.const_u32(1), f.constant(Type::BOOL, 1));
+                    vec![address, data, exec]
+                }
+            };
+            f.append(entry, op, Type::U32, args);
+            assert_eq!(
+                plan(&f).unwrap_err(),
+                "pixel LDS other than per-lane loads and stores"
+            );
+        }
+    }
+
+    #[test]
     fn a_key_only_loaded_is_rejected() {
         let f = function(false, 4, |f, _| f.const_u32(0x40));
         assert_eq!(

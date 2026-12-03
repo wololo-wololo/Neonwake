@@ -277,15 +277,21 @@ fn wave64_mask_words_project_from_their_own_word() {
     // Swapped words: lane l < 32 reads vcc's bit l + 32, and the reverse.
     code.push(s_mov_b32(24, VCC_HI));
     code.push(s_mov_b32(25, VCC_LO));
+    // A select fold leaves for projection: s0 (the input address's low
+    // word, 0) == 0 picks vcc, word by word.
+    code.push(sopc(0x06, 0, inline_u32(0))); // s_cmp_eq_u32 s0, 0
+    code.push(sop2(0x0B, 26, VCC_LO, 20)); // s[26:27] = scc ? vcc : s[20:21] (s_cselect_b64)
     code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
     code.extend(vop3(0x101, 5, inline_u32(0), inline_u32(2), 24)); // v5 = s[24:25] ? 2 : 0
+    code.extend(vop3(0x101, 6, inline_u32(0), inline_u32(4), 26)); // v6 = s[26:27] ? 4 : 0
     code.push(vop2(0x25, 3, 256 + 3, 5)); // v3 += v5
+    code.push(vop2(0x25, 3, 256 + 3, 6)); // v3 += v6
     code.extend(store(3));
     code.push(S_ENDPGM);
     let t = IoTest::with_wave(&code, 64, 64, 64);
     let f = t.run.compile(true).unwrap();
-    // The first mask projects; the swapped one cannot, as its word 0 is a
-    // ballot's word 1.
+    // The first and the selected masks project; the swapped one cannot, as
+    // its word 0 is a ballot's word 1.
     assert_eq!(count(&f, |o| o == Op::InverseBallot), 1, "{f}");
     let input: Vec<u32> = (0..64).map(|i| (i * 37 + 11) % 97 * 3).collect();
     let a = |lane: usize| input[lane] > lane as u32 * 4;
@@ -301,7 +307,12 @@ fn wave64_mask_words_project_from_their_own_word() {
         let swapped = a(lane ^ 32);
         differs |= first != (a(lane) && b(lane));
         swapped_differs |= swapped != a(lane);
-        assert_eq!(o, first as u32 + 2 * swapped as u32, "lane {lane}");
+        let selected = a(lane);
+        assert_eq!(
+            o,
+            first as u32 + 2 * swapped as u32 + 4 * selected as u32,
+            "lane {lane}"
+        );
     }
     // The input tells the words apart.
     assert!(differs && swapped_differs);
