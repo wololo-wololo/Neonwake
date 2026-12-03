@@ -10,12 +10,13 @@
 //! with [`Coordinator::complete`] once it is whole, at the end of the file,
 //! or at the first unwritable byte. Seeks that wait behind a read at the
 //! descriptor offset are answered here too.
-use super::errno::Errno;
+use super::errno::{self, Errno};
 use super::files::{Files, ReadCall, copy_prefix, fill};
 use super::{Ret, Width};
 use crate::Error;
 use crate::coordinator::{Coordinator, MemoryPort, Notifier, Sealed, WaitToken};
 use nw_kernel::{FileHandle, Services};
+use nw_memory::GuestVa;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -214,6 +215,8 @@ fn work(shared: &Shared, services: &Services) {
 
 struct Read {
     token: WaitToken,
+    /// The caller's errno word under the POSIX convention (`errno::answer`).
+    posix: Option<GuestVa>,
     call: ReadCall,
     /// Start offset, once known (a descriptor-offset read may wait).
     start: u64,
@@ -267,8 +270,9 @@ pub(super) struct Reads {
     ready: VecDeque<Slice>,
     free: Vec<Vec<u8>>,
     allocated: usize,
-    /// Blocked seeks waiting behind a read, by id.
-    seeks: BTreeMap<u64, WaitToken>,
+    /// Blocked seeks waiting behind a read, by id, with the caller's errno
+    /// word under the POSIX convention.
+    seeks: BTreeMap<u64, (WaitToken, Option<GuestVa>)>,
     /// Seeks that ran, awaiting their answer in a sealed epoch.
     seeks_ready: VecDeque<(u64, Result<u64, Errno>)>,
     #[cfg(test)]
@@ -386,6 +390,7 @@ impl Reads {
         files: &mut Files,
         call: ReadCall,
         token: WaitToken,
+        posix: Option<GuestVa>,
     ) -> Result<(), Error> {
         let id = self.next;
         self.next += 1;
@@ -394,6 +399,7 @@ impl Reads {
             id,
             Read {
                 token,
+                posix,
                 call,
                 start: 0,
                 total: 0,
@@ -424,11 +430,12 @@ impl Reads {
         offset: i64,
         whence: i64,
         token: WaitToken,
+        posix: Option<GuestVa>,
     ) -> Result<(), Error> {
         let id = self.next;
         self.next += 1;
         files.queue_seek(file, id, offset, whence)?;
-        self.seeks.insert(id, token);
+        self.seeks.insert(id, (token, posix));
         #[cfg(test)]
         if self.hooks.release_on_seek {
             self.hooks.held = false;
@@ -598,17 +605,14 @@ impl Reads {
         let mut answered = 0;
         let mut index = 0;
         while let Some(&(id, result)) = self.seeks_ready.get(index) {
-            let token = self.seeks.get(&id).ok_or(Error::Host)?;
+            let (token, _) = self.seeks.get(&id).ok_or(Error::Host)?;
             if fresh & 1 << token.participant().index() != 0 {
                 index += 1;
                 continue;
             }
             self.seeks_ready.remove(index);
-            let token = self.seeks.remove(&id).ok_or(Error::Host)?;
-            let answer = match result {
-                Ok(offset) => offset,
-                Err(errno) => errno.ret(),
-            };
+            let (token, posix) = self.seeks.remove(&id).ok_or(Error::Host)?;
+            let answer = errno::answer(coordinator, sealed, posix, result)?;
             coordinator
                 .complete(sealed, token, SIZE.reply(answer))
                 .map_err(|(_, error)| error)?;
@@ -656,16 +660,17 @@ impl Reads {
         let read = self.reads.remove(&id).ok_or(Error::Host)?;
         // Short of the span means a fault: the prefix stays written and
         // counted in the offset, and the answer is EFAULT (dofileread).
-        let answer = if read.done < read.total {
-            Errno::EFAULT.ret()
+        let result = if read.done < read.total {
+            Err(Errno::EFAULT)
         } else {
-            read.done
+            Ok(read.done)
         };
         let next = files.finish(read.call, read.start + read.done)?;
         self.seeks_ready.extend(files.seeks_done.drain(..));
         if let Some((next, start)) = next {
             self.begin(files, next, start)?;
         }
+        let answer = errno::answer(coordinator, sealed, read.posix, result)?;
         coordinator
             .complete(sealed, read.token, SIZE.reply(answer))
             .map_err(|(_, error)| error)?;
@@ -693,7 +698,11 @@ impl Reads {
             .into_values()
             .map(|read| read.token)
             .collect();
-        tokens.extend(std::mem::take(&mut self.seeks).into_values());
+        tokens.extend(
+            std::mem::take(&mut self.seeks)
+                .into_values()
+                .map(|(token, _)| token),
+        );
         Ok(tokens)
     }
 }

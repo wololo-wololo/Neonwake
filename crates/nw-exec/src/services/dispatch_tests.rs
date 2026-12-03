@@ -45,7 +45,31 @@ const SLICED: ReadLimits = ReadLimits {
 };
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-const NIDS: [&[u8]; 16] = [
+/// The services this catalog covers: files, sync, then the POSIX files.
+const SERVICES: [Service; 21] = [
+    Service::FileOpen,
+    Service::FileClose,
+    Service::FileRead,
+    Service::FilePread,
+    Service::FileSeek,
+    Service::FileStat,
+    Service::PathStat,
+    Service::EventCreate,
+    Service::EventSignal,
+    Service::EventWait,
+    Service::EventClose,
+    Service::MutexCreate,
+    Service::MutexLock,
+    Service::MutexTrylock,
+    Service::MutexUnlock,
+    Service::MutexClose,
+    Service::PosixOpen,
+    Service::PosixClose,
+    Service::PosixRead,
+    Service::PosixPread,
+    Service::PosixLseek,
+];
+const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-fopen--",
     b"nid-fclose-",
     b"nid-fread--",
@@ -62,10 +86,15 @@ const NIDS: [&[u8]; 16] = [
     b"nid-mxtry--",
     b"nid-mxunlk-",
     b"nid-mxdel--",
+    b"nid-popen--",
+    b"nid-pclose-",
+    b"nid-pread--",
+    b"nid-ppread-",
+    b"nid-plseek-",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
-const TRAP_IMPORT: u32 = 16;
+const TRAP_IMPORT: u32 = SERVICES.len() as u32;
 
 fn big(i: usize) -> u8 {
     (i.wrapping_mul(31) ^ (i >> 9)) as u8
@@ -81,7 +110,7 @@ fn key(nid: &'static [u8]) -> ProviderKey<'static> {
 }
 fn catalog() -> Vec<(ProviderKey<'static>, Service)> {
     NIDS.iter()
-        .zip(Service::ALL)
+        .zip(SERVICES)
         .map(|(nid, service)| (key(nid), service))
         .collect()
 }
@@ -103,7 +132,7 @@ fn import(nid: &'static [u8], outcome: Linkage) -> Import<'static> {
 }
 /// Real preflight over synthetic requirements: a guest-defined symbol
 /// first (not an import), then one required import per service in
-/// `Service::ALL` order, then a weak import bound to the trap.
+/// `SERVICES` order, then a weak import bound to the trap.
 fn bindings(registry: &Registry) -> Box<[Bound]> {
     let mut imports = vec![Import {
         defined: true,
@@ -115,7 +144,7 @@ fn bindings(registry: &Registry) -> Box<[Bound]> {
     check(registry, imports.into_iter()).unwrap()
 }
 fn import_of(service: Service) -> ImportId {
-    ImportId(Service::ALL.iter().position(|&s| s == service).unwrap() as u32)
+    ImportId(SERVICES.iter().position(|&s| s == service).unwrap() as u32)
 }
 fn err(errno: Errno) -> i64 {
     -i64::from(errno.0)
@@ -419,7 +448,7 @@ impl Driver {
 fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
     let registry = registry();
     let bound = bindings(&registry);
-    assert_eq!(bound.len(), 17);
+    assert_eq!(bound.len(), SERVICES.len() + 1);
     // The defined symbol is requirement 0, so import k is requirement k + 1.
     assert!(
         bound
@@ -459,8 +488,8 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
         },
     )
     .unwrap();
-    // This catalog covers the file and sync services (the first 16).
-    for (k, service) in Service::ALL[..NIDS.len()].iter().copied().enumerate() {
+    // This catalog covers the file, sync and POSIX file services.
+    for (k, service) in SERVICES.iter().copied().enumerate() {
         assert_eq!(d.service(ImportId(k as u32)), Some(service));
     }
     assert_eq!(d.service(ImportId(TRAP_IMPORT)), None);
@@ -468,13 +497,13 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
 
     let mut c = catalog();
     c.push((key(b"nid-absent-"), Service::FileOpen));
-    assert_eq!(build(&c), Err(DispatchError::Unknown(16)));
+    assert_eq!(build(&c), Err(DispatchError::Unknown(SERVICES.len())));
     let mut c = catalog();
     c[3].1 = Service::FileRead;
     assert_eq!(build(&c), Err(DispatchError::Signature(3)));
     let mut c = catalog();
     c.push(c[0]);
-    assert_eq!(build(&c), Err(DispatchError::Duplicate(16)));
+    assert_eq!(build(&c), Err(DispatchError::Duplicate(SERVICES.len())));
     let c = &catalog()[1..];
     assert_eq!(build(c), Err(DispatchError::Unhandled(0)));
     // The trap provider has a FileClose signature but no handler.
@@ -1965,4 +1994,182 @@ fn dropping_dispatcher_closes_its_descriptors_only() {
     assert_eq!(services.file_len(other).unwrap(), SMALL.len() as u64);
     services.close_file(other).unwrap();
     assert_eq!(services.open_files().unwrap(), 0);
+}
+
+/// Sentinel errno word: its high bytes show an errno write is exactly the
+/// four-byte C `int`.
+const ERRNO_SENTINEL: u64 = 0x5a5a_5a5a_7777_7777;
+fn errno_word(errno: Errno) -> u64 {
+    ERRNO_SENTINEL & !0xffff_ffff | u64::from(errno.0 as u32)
+}
+impl Guest {
+    /// Resets the errno word, calls, and returns (RAX, errno word).
+    fn posix(&mut self, service: Service, args: &[u64]) -> (i64, u64) {
+        self.participant
+            .write(GuestVa(ERRNO), &ERRNO_SENTINEL.to_le_bytes())
+            .unwrap();
+        let rax = self.call(service, args).unwrap();
+        (rax, self.word(ERRNO))
+    }
+    /// [`Self::posix`] for an open of `path`.
+    fn posix_open(&mut self, service: Service, path: &[u8], flags: u64) -> (i64, u64) {
+        let at = self.path(path);
+        self.posix(service, &[at, flags])
+    }
+}
+
+#[test]
+fn posix_file_services_answer_minus_one_and_set_only_the_callers_errno() {
+    let mut d = Driver::new(false);
+    let (steps, read, pread, tail) = d.solo(|g| {
+        let mut steps = vec![
+            g.posix_open(Service::PosixOpen, b"/app/missing", 0),
+            // Write access on the read-only mount.
+            g.posix_open(Service::PosixOpen, b"/app/small.txt", 1),
+            // A null path faults before any lookup.
+            g.posix(Service::PosixOpen, &[0, 0]),
+            // C `int` flags: bits above 32 are not part of the argument.
+            g.posix_open(Service::PosixOpen, b"/app/small.txt", 0xffff_ffff_0000_0000),
+        ];
+        let fd = steps[3].0 as u64;
+        for (service, args) in [
+            (Service::PosixRead, &[fd, ROM, 4][..]),
+            (Service::PosixRead, &[fd, BUF, 4]),
+            (Service::PosixPread, &[fd, BUF, 4, u64::MAX]),
+            (Service::PosixPread, &[fd, BUF + 8, 4, 0]),
+            (Service::PosixLseek, &[fd, 0, 99]),
+            (Service::PosixLseek, &[fd, u64::MAX, SEEK_SET as u64]),
+            (Service::PosixLseek, &[fd, 0, SEEK_CUR as u64]),
+            (Service::PosixRead, &[fd, BUF + 16, 4096]),
+            // End of file: zero bytes, not an error.
+            (Service::PosixRead, &[fd, BUF, 4096]),
+            (Service::PosixClose, &[fd]),
+            (Service::PosixClose, &[fd]),
+            (Service::PosixClose, &[u64::MAX]),
+            // The authored services keep the negated code and leave errno.
+            (Service::FileClose, &[fd]),
+        ] {
+            steps.push(g.posix(service, args));
+        }
+        steps.push(g.posix_open(Service::FileOpen, b"/app/missing", 0));
+        // A path without a NUL within PATH_MAX is ENAMETOOLONG, as for open.
+        g.fill(DATA, PATH_MAX as usize + 8, b'a');
+        steps.push(g.posix(Service::PosixOpen, &[DATA, 0]));
+        let tail = g.read(BUF + 16, SMALL.len() - 4);
+        (steps, g.read(BUF, 4), g.read(BUF + 8, 4), tail)
+    });
+    let fd = steps[3].0;
+    assert!(fd >= 0);
+    let len = SMALL.len() as i64;
+    let ok = |value| (value, ERRNO_SENTINEL);
+    let failed = |errno| (-1, errno_word(errno));
+    let expected = [
+        failed(Errno::ENOENT),
+        failed(Errno::EROFS),
+        failed(Errno::EFAULT),
+        ok(fd),
+        failed(Errno::EFAULT),
+        ok(4),
+        failed(Errno::EINVAL),
+        ok(4),
+        failed(Errno::EINVAL),
+        failed(Errno::EINVAL),
+        // The failed read, pread and seeks left the cursor where it was.
+        ok(4),
+        ok(len - 4),
+        ok(0),
+        ok(0),
+        failed(Errno::EBADF),
+        failed(Errno::EBADF),
+        ok(err(Errno::EBADF)),
+        ok(err(Errno::ENOENT)),
+        failed(Errno::ENAMETOOLONG),
+    ];
+    assert_eq!(steps, expected);
+    // Same provider and signature, except C `int` open flags.
+    for service in Service::ALL {
+        let Some(file) = service.posix_file() else {
+            continue;
+        };
+        let (posix, authored) = (service.signature(), file.signature());
+        assert_eq!(posix.ret, authored.ret);
+        if service == Service::PosixOpen {
+            assert_eq!(posix.args[0], authored.args[0]);
+            assert_eq!(
+                posix.args[1],
+                Arg::Int {
+                    width: Width::W32,
+                    signed: true
+                }
+            );
+        } else {
+            assert_eq!(posix.args, authored.args);
+        }
+    }
+    assert_eq!(read, SMALL[..4]);
+    assert_eq!(pread, SMALL[..4]);
+    assert_eq!(tail, SMALL[4..]);
+    assert_eq!(d.end(), 0);
+    assert_eq!(d.kernel.services().open_files(), Ok(0));
+}
+
+#[test]
+fn a_blocked_posix_read_reports_a_fault_through_errno_at_completion() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    // Every read is asynchronous; this one runs off the end of BUF, so the
+    // mapped prefix is copied and counted, then EFAULT arrives at completion.
+    let end = BUF + BUF_LEN as u64;
+    let (read, errno, offset) = d.solo(move |g| {
+        let fd = g.open(b"/app/sub/big.bin", 0) as u64;
+        let (read, errno) = g.posix(Service::PosixRead, &[fd, end - 4096, 8192]);
+        let offset = g
+            .call(Service::PosixLseek, &[fd, 0, SEEK_CUR as u64])
+            .unwrap();
+        (read, errno, offset)
+    });
+    assert_eq!((read, errno, offset), (-1, errno_word(Errno::EFAULT), 4096));
+    assert_eq!(d.end(), 0);
+    assert_big(&d.memory, end - 4096, 4096);
+}
+
+#[test]
+fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
+    const HALF: u64 = 512 << 10;
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    let fd = open_solo(&mut d, b"/app/sub/big.bin");
+    let [reader, seeker]: [Guest; 2] = d.guests(2).try_into().ok().unwrap();
+    let step = Arc::new(AtomicUsize::new(0));
+    let s_step = step.clone();
+    d.dispatcher.hold_reads(true);
+    let done = d.finished.load(Ordering::SeqCst);
+    let read = d.spawn(reader, move |g| {
+        g.call(Service::PosixRead, &[fd, BUF, HALF])
+    });
+    let seek = d.spawn(seeker, move |g| {
+        await_step(g, &s_step, 1)?;
+        s_step.store(2, Ordering::SeqCst);
+        // A negative SEEK_SET takes the offset lock (vn_seek): it waits for
+        // the read, then fails.
+        let set = g.posix(Service::PosixLseek, &[fd, u64::MAX, SEEK_SET as u64]);
+        let after = g.posix(Service::PosixLseek, &[fd, 0, SEEK_CUR as u64]);
+        Ok::<_, Error>((set, after))
+    });
+    d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
+        .unwrap();
+    step.store(1, Ordering::SeqCst);
+    d.run_while(|_| step.load(Ordering::SeqCst) < 2).unwrap();
+    d.run_while(|d| d.dispatcher.seeks_waiting() == 0).unwrap();
+    assert_eq!(d.dispatcher.reads_in_flight(), 1);
+    d.dispatcher.hold_reads(false);
+    d.run(done + 2).unwrap();
+    assert_eq!(read.join().unwrap(), Ok(HALF as i64));
+    // The read moved the offset to HALF; the failed seek left it there.
+    assert_eq!(
+        seek.join().unwrap(),
+        Ok((
+            (-1, errno_word(Errno::EINVAL)),
+            (HALF as i64, ERRNO_SENTINEL)
+        ))
+    );
+    assert_eq!(d.end(), 0);
 }

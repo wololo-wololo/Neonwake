@@ -395,9 +395,9 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
 }
 
 #[test]
-fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
-    // The pre-#132 definition, kept as the oracle while ALL still fits u32.
-    let old = |f: u8| -> u32 {
+fn family_masks_partition_every_service_exactly_as_a_scan_does() {
+    // The pre-#132 scan, widened past any Mask so it cannot overflow first.
+    let old = |f: u8| -> u128 {
         Service::ALL
             .iter()
             .filter(|s| family(**s) == f)
@@ -405,7 +405,7 @@ fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
     };
     let mut union: Mask = 0;
     for f in 0..FAMILIES as u8 {
-        assert_eq!(complete(f), Mask::from(old(f)), "family {f}");
+        assert_eq!(u128::from(complete(f)), old(f), "family {f}");
         assert_ne!(complete(f), 0, "family {f} is non-empty");
         assert_eq!(union & complete(f), 0, "families are disjoint");
         union |= complete(f);
