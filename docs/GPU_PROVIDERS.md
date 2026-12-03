@@ -10,11 +10,11 @@ handlers perform the work; the guest binding to them is not qualified yet.
 | Handler | Work done |
 | --- | --- |
 | `open_display`, `close_display` | Handles 1–4 (`MAX_DISPLAYS`). A closed handle stays invalid until a later open returns it. |
-| `register_buffer(display, index, address, attributes)` | Checks the attributes: RGBA8 or BGRA8, 1–8192 pixels, pitch at least the width. Resolves the whole range to one mapping and takes a read lease, so the range is readable now. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
+| `register_buffer(display, index, address, attributes)` | Checks the attributes: RGBA8 or BGRA8, 1–8192 pixels, pitch at least the width. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
 | `unregister_buffer`, `attributes` | Checked against the display and index |
 | `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute`). Every earlier submission has published, so this is their fetch point. Returns the submission number and its report: dispatches, transfers and interrupting releases. |
 | `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. |
-| `flip(display, index, argument)` | Accepted only for a registered buffer whose range still resolves to the mapping it was registered with: unmap or remap makes it `StaleBuffer`. Records the argument, the submission count before the flip and the buffer's canonical backing version, which includes every earlier submission's writes. |
+| `flip(display, index, argument)` | Accepted only for a registered buffer whose range still resolves to the mapping it was registered with: unmap or remap makes it `StaleBuffer`. A buffer a CPU writer's lease holds is `InvalidRange(Busy)`, not stale. Records the argument, the submission count before the flip and the buffer's canonical backing version, which includes every earlier submission's writes. |
 | `flip_status(display)` | Flip count and the last flip |
 
 Errors are typed (`provider::Error`), with no guest return codes yet.

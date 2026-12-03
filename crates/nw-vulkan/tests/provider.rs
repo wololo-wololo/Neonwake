@@ -222,6 +222,19 @@ fn invalid_and_stale_resources_are_refused() {
             .unwrap();
         submit(&mut p, &m, &commands(1, 1)).unwrap();
         p.flip(display, 0, 0).unwrap();
+        // A CPU writer's lease makes the buffer busy, not stale.
+        let writer = m
+            .try_lease(
+                m.resolve(ByteRange::new(GuestVa(FRAME), 4).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            p.flip(display, 0, 0),
+            Err(Error::InvalidRange(nw_memory::Error::Busy))
+        );
+        drop(writer);
+        p.flip(display, 0, 0).unwrap();
         // A closed display's handle is invalid.
         p.close_display(display).unwrap();
         assert_eq!(p.flip(display, 0, 0), Err(Error::InvalidDisplay));

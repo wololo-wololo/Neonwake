@@ -242,7 +242,8 @@ impl Provider {
 
     /// Flips `display` to buffer `index`, after every earlier submission.
     /// Fails with [`Error::StaleBuffer`] if its range was unmapped or
-    /// remapped since registration. O(log M).
+    /// remapped since registration, and with [`Error::InvalidRange`] while
+    /// it can't be read (`Busy` under a CPU writer's lease). O(log M).
     pub fn flip(&mut self, display: u32, index: u32, argument: u64) -> Result<Flip, Error> {
         let after = self.submitted;
         let slot = self.slot(display)?;
@@ -254,10 +255,15 @@ impl Provider {
         if current.ok() != Some(registered.mapping) {
             return Err(Error::StaleBuffer);
         }
+        // Only a retired mapping is stale; a busy one (a CPU writer holds it)
+        // is a transient refusal, not a changed buffer.
         let lease = self
             .memory()
             .try_lease_read(registered.mapping)
-            .map_err(|_| Error::StaleBuffer)?;
+            .map_err(|e| match e {
+                nw_memory::Error::StaleMapping => Error::StaleBuffer,
+                e => Error::InvalidRange(e),
+            })?;
         let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
         let flip = Flip {
             index,
