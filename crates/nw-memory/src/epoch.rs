@@ -25,6 +25,7 @@ pub struct CpuEpoch {
     versions: Vec<(BackingId, u64)>,
     failed: bool,
     sealed: bool,
+    native: Option<nw_host::native::NativeSpace>,
 }
 
 impl Memory {
@@ -111,11 +112,65 @@ impl Memory {
             versions,
             failed: false,
             sealed: false,
+            native: None,
         })
     }
 }
 
 impl CpuEpoch {
+    /// Add exact fixed-address section aliases. CPU ownership is already held;
+    /// all aliases activate before a native operation can be requested. Model
+    /// storage and unrepresentable layouts reject. Failure closes this epoch.
+    pub fn enable_native(&mut self) -> Result<(), Error> {
+        if self.native.is_some() || self.failed {
+            return Err(Error::InvalidOperation);
+        }
+        let plan =
+            crate::native_plan::NativePagePlan::new(&self.snapshot, nw_host::page_size() as u64)
+                .map_err(|_| Error::InvalidOperation)?;
+        let mut regions = Vec::new();
+        regions
+            .try_reserve_exact(plan.regions().len())
+            .map_err(|_| Error::Capacity)?;
+        for region in plan.regions() {
+            let h = self
+                .held
+                .binary_search_by_key(&region.backing, |h| h.backing.id)
+                .map_err(|_| Error::UnknownBacking)?;
+            let Storage::Host(backing) = &self.held[h].backing.storage else {
+                return Err(Error::InvalidOperation);
+            };
+            regions.push(nw_host::native::Region {
+                address: usize::try_from(region.range.start().0).map_err(|_| Error::Overflow)?,
+                len: usize::try_from(region.range.len()).map_err(|_| Error::Overflow)?,
+                offset: usize::try_from(region.offset).map_err(|_| Error::Overflow)?,
+                backing: backing.clone(),
+                protection: region.protection.host(),
+            });
+        }
+        let space = nw_host::native::NativeSpace::new(regions)
+            .map_err(|e| self.memory.record_native_failure(e))?;
+        self.native = Some(space);
+        if let Err(e) = self.native.as_mut().expect("installed").set_active(true) {
+            self.fail();
+            return Err(host(e));
+        }
+        Ok(())
+    }
+
+    /// Borrow the concrete native capability of this epoch. Its pointer callback
+    /// remains unsafe in nw-host, including no use after return/unwind. Safe
+    /// callers only get checked synchronous copies. No capability survives a
+    /// seal or remap. Forgetting the epoch retains its reservations and views.
+    pub fn native_space(&mut self) -> Result<nw_host::native::Borrow<'_>, Error> {
+        if self.failed || self.memory.0.closing.load(Ordering::Acquire) {
+            return Err(Error::Shutdown);
+        }
+        self.native
+            .as_mut()
+            .map(|n| n.borrow())
+            .ok_or(Error::InvalidOperation)
+    }
     pub fn identity(&self) -> u64 {
         self.identity
     }
@@ -156,7 +211,10 @@ impl CpuEpoch {
 
     pub fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         let (e, offset) = self.resolve(address, out.len(), false)?;
-        let result = shared(&e.view).and_then(|view| view.read(offset, out));
+        let result = match &self.native {
+            Some(native) => native.read(address.0 as usize, out).map_err(host),
+            None => shared(&e.view).and_then(|view| view.read(offset, out)),
+        };
         if result.is_err() {
             self.fail();
         }
@@ -166,7 +224,10 @@ impl CpuEpoch {
     /// Copy to canonical storage. Its published version changes only on seal.
     pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         let (e, offset) = self.resolve(address, bytes.len(), true)?;
-        let result = shared(&e.view).and_then(|view| view.write(offset, bytes));
+        let result = match &self.native {
+            Some(native) => native.write(address.0 as usize, bytes).map_err(host),
+            None => shared(&e.view).and_then(|view| view.write(offset, bytes)),
+        };
         if result.is_err() {
             self.fail();
         }
@@ -179,6 +240,18 @@ impl CpuEpoch {
     pub fn seal(mut self) -> Result<Vec<(BackingId, u64)>, Error> {
         if self.failed {
             return Err(Error::Shutdown);
+        }
+        // &mut/consuming authority and the host callback contract prove all raw
+        // users stopped, including on unwind. Revoke every native alias before
+        // releasing canonical ownership. Failed revocation quarantines on Drop.
+        if let Some(native) = &mut self.native {
+            native.set_active(false).map_err(host)?;
+        }
+        if let Some(native) = self.native.take()
+            && let Err(e) = native.close()
+        {
+            self.fail();
+            return Err(self.memory.record_native_failure(e));
         }
         let mut guards = Vec::new();
         guards
@@ -222,6 +295,14 @@ impl Drop for CpuEpoch {
     fn drop(&mut self) {
         if !self.sealed {
             self.memory.close_admission();
+            if let Some(native) = self.native.take() {
+                // Native failure is terminal. Retain views, topology and byte
+                // reservations instead of claiming unknown alias masks retired.
+                std::mem::forget(native);
+                std::mem::forget(self.snapshot.clone());
+                std::mem::forget(std::mem::take(&mut self.held));
+                return;
+            }
             for h in &self.held {
                 let _ = h.backing.release(!h.write, false);
             }

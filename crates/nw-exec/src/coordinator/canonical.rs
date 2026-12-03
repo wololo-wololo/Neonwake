@@ -21,6 +21,7 @@ pub struct CheckedCanonicalPort {
     memory: Memory,
     space: Option<Arc<MappingSnapshot>>,
     state: State,
+    mode: AddressMode,
 }
 
 impl CheckedCanonicalPort {
@@ -33,7 +34,25 @@ impl CheckedCanonicalPort {
             memory,
             space: None,
             state: State::Idle,
+            mode: AddressMode::CheckedTranslated,
         }
+    }
+
+    /// Real exact-address section aliases. Every scalar operand is still checked;
+    /// this does not authorize unchecked guest instructions or host-stack use.
+    pub fn native(memory: Memory) -> Self {
+        Self {
+            mode: AddressMode::ExactNative,
+            ..Self::new(memory)
+        }
+    }
+
+    fn acquire(&self) -> Result<CpuEpoch, Error> {
+        let mut epoch = self.memory.begin_cpu_epoch(self.snapshot()?)?;
+        if self.mode == AddressMode::ExactNative {
+            epoch.enable_native()?;
+        }
+        Ok(epoch)
     }
 
     fn snapshot(&self) -> Result<&Arc<MappingSnapshot>, Error> {
@@ -117,7 +136,11 @@ impl CheckedCanonicalPort {
 
 impl MemoryPort for CheckedCanonicalPort {
     fn kind(&self) -> PortKind {
-        PortKind::CheckedCanonical
+        if self.mode == AddressMode::ExactNative {
+            PortKind::NativeCanonical
+        } else {
+            PortKind::CheckedCanonical
+        }
     }
 
     fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
@@ -134,7 +157,7 @@ impl MemoryPort for CheckedCanonicalPort {
             State::Closed => return Err(Error::Closed),
             _ => return Err(Error::OutOfOrder),
         }
-        if mode != AddressMode::CheckedTranslated {
+        if mode != self.mode {
             return Err(Error::UnsupportedProfile);
         }
         let snapshot = Arc::new(self.memory.snapshot_mappings(MAX_CPU_EPOCH_MAPPINGS)?);
@@ -153,7 +176,7 @@ impl MemoryPort for CheckedCanonicalPort {
         if self.snapshot()?.version() != space {
             return Err(Error::StaleCapability);
         }
-        let epoch = self.memory.begin_cpu_epoch(self.snapshot()?)?;
+        let epoch = self.acquire()?;
         let identity = epoch.identity();
         self.state = State::Active(epoch);
         Ok(identity)
@@ -182,6 +205,40 @@ impl MemoryPort for CheckedCanonicalPort {
             _ => self.memory.write_exact(address, bytes),
         };
         self.finish_copy(result)
+    }
+
+    fn atomic(
+        &mut self,
+        identity: u64,
+        address: GuestVa,
+        width: usize,
+        op: super::AtomicOp,
+    ) -> Result<u64, Error> {
+        if !matches!(width, 1 | 2 | 4 | 8) || !address.0.is_multiple_of(width as u64) {
+            return Err(Error::UnsupportedProfile);
+        }
+        self.access(identity)?
+            .ok_or(Error::OutOfOrder)?
+            .check(address, width, true)?;
+        let mut bytes = [0; 8];
+        self.read(identity, address, &mut bytes[..width])?;
+        let old = u64::from_le_bytes(bytes);
+        let value = match op {
+            super::AtomicOp::Exchange(value) => value,
+            super::AtomicOp::Add(value) => old.wrapping_add(value),
+            super::AtomicOp::CompareExchange {
+                expected,
+                replacement,
+            } => {
+                let mask = u64::MAX >> (64 - width * 8);
+                if old != expected & mask {
+                    return Ok(old);
+                }
+                replacement
+            }
+        };
+        self.write(identity, address, &value.to_le_bytes()[..width])?;
+        Ok(old)
     }
 
     fn claim_stack_frame(&self, identity: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
@@ -219,7 +276,7 @@ impl MemoryPort for CheckedCanonicalPort {
 
     fn resume_cpu_epoch(&mut self, epoch: u64) -> Result<u64, Error> {
         self.sealed(epoch, false)?;
-        let next = self.memory.begin_cpu_epoch(self.snapshot()?)?;
+        let next = self.acquire()?;
         let identity = next.identity();
         self.state = State::Active(next);
         Ok(identity)

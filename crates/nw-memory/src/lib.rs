@@ -304,6 +304,7 @@ struct Inner {
     limit: usize,
     backend: Backend,
     closing: AtomicBool,
+    native_failure: Mutex<Option<nw_host::native::Failure>>,
 }
 #[derive(Clone)]
 pub struct Memory(Arc<Inner>);
@@ -374,7 +375,33 @@ impl Memory {
             limit,
             backend,
             closing: AtomicBool::new(false),
+            native_failure: Mutex::new(None),
         }))
+    }
+    /// Retained primary and cleanup diagnostics of the first native placement or
+    /// retirement failure. Taking diagnostics does not reopen a closed session.
+    pub fn take_native_failure(&self) -> Option<nw_host::native::Failure> {
+        self.0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+    fn record_native_failure(&self, failure: nw_host::native::Failure) -> Error {
+        let error = failure
+            .primary
+            .raw_os_error()
+            .map(Error::Host)
+            .unwrap_or(Error::Host(-1));
+        let mut slot = self
+            .0
+            .native_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(failure);
+        }
+        error
     }
     pub fn allocate(&self, size: usize) -> Result<BackingId, Error> {
         if size == 0 {

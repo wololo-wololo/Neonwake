@@ -57,6 +57,8 @@ pub enum PortKind {
     Model,
     /// Canonical epoch ownership and checked copies; no native pointer evidence.
     CheckedCanonical,
+    /// Actual fixed-address canonical aliases, with checked pointer operations.
+    NativeCanonical,
 }
 
 /// Proof that every participant of `epoch` is parked. Only the coordinator
@@ -104,6 +106,17 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// One indivisible scalar transaction. The coordinator holds its mutex for
+    /// the complete operation; unsupported ports reject before touching bytes.
+    fn atomic(
+        &mut self,
+        _epoch: u64,
+        _address: GuestVa,
+        _width: usize,
+        _op: AtomicOp,
+    ) -> Result<u64, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Claims the 16 canonical bytes of a native import frame after checking
     /// writable access in an active epoch. Ports without this capability reject
     /// native participant runs before writing or entering guest code.
@@ -128,6 +141,13 @@ pub trait MemoryPort: Send {
 /// binds imports to providers. The coordinator never interprets it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ImportId(pub u32);
+
+#[derive(Clone, Copy, Debug)]
+pub enum AtomicOp {
+    Exchange(u64),
+    Add(u64),
+    CompareExchange { expected: u64, replacement: u64 },
+}
 
 /// A guest import call: its callee, the six integer argument registers and
 /// the guest RSP at import entry: `[rsp]` is the return address and the
@@ -1424,6 +1444,11 @@ impl<P: MemoryPort> Participant<P> {
         let mut state = self.admitted()?;
         let epoch = state.epoch;
         state.port.write(epoch, address, bytes)
+    }
+    pub fn atomic(&mut self, address: GuestVa, width: usize, op: AtomicOp) -> Result<u64, Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state.port.atomic(epoch, address, width, op)
     }
     fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
         let state = self.admitted()?;
