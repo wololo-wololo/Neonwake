@@ -305,14 +305,10 @@ It then rejects, as `Error::MeshPolicy { field, value }`:
 - any `POSn_EXPORT_FORMAT` other than `4COMP` or `NONE` (§9.8);
 - `USE_VTX_RENDER_TARGET_INDX`, `USE_VTX_VIEWPORT_INDX`, `USE_VTX_EDGE_FLAG`,
   `USE_VTX_VRS_RATE` and `USE_VTX_LINE_WIDTH` (§9.8);
-
-It also rejects the following. These are **additional v1 policy**, not yet
-listed in the contract:
-
-- `VS_HALF_PACK`;
-- an `IDX0_EXPORT_FORMAT` other than `1COMP`;
+- `VS_HALF_PACK` (§9.8);
+- an `IDX0_EXPORT_FORMAT` other than `1COMP` (§9.8);
 - a `PA_CL_VTE_CNTL` that is neither Mesa's clip shape (`VTX_W0_FMT` and all six
-  `VPORT_*_ENA`) nor its window shape (`VTX_XY_FMT` and `VTX_Z_FMT`).
+  `VPORT_*_ENA`) nor its window shape (`VTX_XY_FMT` and `VTX_Z_FMT`) (§9.8).
 
 ### Decisions
 
