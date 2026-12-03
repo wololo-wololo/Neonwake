@@ -16,6 +16,20 @@ pub const DEFAULT_STACK_BYTES: u64 = 1 << 20;
 pub const MAX_STACK_BYTES: u64 = 16 << 20;
 /// Bound on the mapping table read to check the guard gaps.
 const MAX_TABLE: usize = 1 << 16;
+/// Bytes of the per-thread errno word after the TLS block: a FreeBSD `int`
+/// in an 8-byte aligned word (see [`ThreadBlock::errno`]).
+pub const ERRNO_BYTES: u64 = WORD;
+
+/// The offset of the errno word in a slot's block backing, and the backing's
+/// size: `[static TLS | TCB | DTV | padding to 8 | errno word]`. O(1).
+pub(crate) fn thread_bytes(plan: &StaticTlsPlan) -> Result<(u64, u64), Error> {
+    let errno = round_up(plan.block_bytes(), WORD)?;
+    Ok((
+        errno,
+        errno.checked_add(ERRNO_BYTES).ok_or(Error::Overflow)?,
+    ))
+}
+
 /// The fixture runtime's TLS windows (`runtime.rs`), up to the service token.
 /// nw-memory has no reservation, so the pool refuses to share that range.
 const FIXTURE_TLS: std::ops::Range<u64> = 0x6000_0000..crate::SERVICE.0;
@@ -186,6 +200,7 @@ struct Slot {
     block: GuestVa,
     tp: GuestVa,
     stack: ByteRange,
+    errno: GuestVa,
     /// Token of the running thread; meaningful while the busy bit is set.
     token: u64,
 }
@@ -199,6 +214,7 @@ pub struct ThreadBlock {
     tp: GuestVa,
     block: ByteRange,
     stack: ByteRange,
+    errno: GuestVa,
 }
 impl ThreadBlock {
     /// Guest thread pointer: the TCB start, above the static TLS area.
@@ -212,6 +228,13 @@ impl ThreadBlock {
     /// The mapped guest stack, excluding its guard gaps.
     pub fn stack(&self) -> ByteRange {
         self.stack
+    }
+    /// The thread's errno word: Neonwake-owned, after the block (never a
+    /// TCB word), zero at every start, and the address an errno-location
+    /// service returns (FreeBSD `__error()`). Guest code writes it; no
+    /// service does.
+    pub fn errno(&self) -> GuestVa {
+        self.errno
     }
 }
 
@@ -263,7 +286,8 @@ impl ThreadPool {
         }
         // Bounded by the caps above and in the plan.
         let block_offset = round_up(2 * config.guard_bytes + config.stack_bytes, unit)?;
-        let stride = round_up(block_offset + plan.block_bytes(), unit)?;
+        let (errno, backing) = thread_bytes(&plan)?;
+        let stride = round_up(block_offset + backing, unit)?;
         let end = (config.slots as u64)
             .checked_mul(stride)
             .and_then(|size| config.base.0.checked_add(size))
@@ -281,11 +305,12 @@ impl ThreadPool {
                 let stack = start + config.guard_bytes;
                 let block = start + block_offset;
                 add_region(port, &mut regions, stack, config.stack_bytes)?;
-                add_region(port, &mut regions, block, plan.block_bytes())?;
+                add_region(port, &mut regions, block, backing)?;
                 slots.push(Slot {
                     block: GuestVa(block),
                     tp: GuestVa(block + plan.static_bytes()),
                     stack: ByteRange::new(GuestVa(stack), config.stack_bytes)?,
+                    errno: GuestVa(block + errno),
                     token: 0,
                 });
             }
@@ -314,9 +339,9 @@ impl ThreadPool {
     }
 
     /// Takes the lowest free slot, writes the complete block (templates, zero
-    /// tail and padding, self-pointer, DTV) in one checked copy, and only then
-    /// publishes it. O(S + K) bytes copied, one write. A failed write leaves the
-    /// slot free and publishes nothing.
+    /// tail and padding, self-pointer, DTV, zero errno word) in one checked
+    /// copy, and only then publishes it. O(S + K) bytes copied, one write. A
+    /// failed write leaves the slot free and publishes nothing.
     pub fn start(&mut self) -> Result<ThreadBlock, Error> {
         let memory = self.memory.clone();
         self.start_with(&memory)
@@ -363,6 +388,7 @@ impl ThreadPool {
             tp: slot.tp,
             block: ByteRange::new(slot.block, self.plan.block_bytes()).map_err(Error::from)?,
             stack: slot.stack,
+            errno: slot.errno,
         };
         write(slot.block, &bytes)?;
         self.slots[index].token = token;
@@ -421,13 +447,13 @@ impl ThreadPool {
 }
 
 /// The shared block image: each module's template at `static_bytes - offset`,
-/// every other byte explicitly zero, and DTV words 0 (plan generation) and 1
-/// (highest module index). O(S + K).
+/// every other byte explicitly zero (the errno word included), and DTV words
+/// 0 (plan generation) and 1 (highest module index). O(S + K).
 fn image(plan: &StaticTlsPlan, templates: &[&[u8]]) -> Result<Box<[u8]>, Error> {
     if templates.len() != plan.len() {
         return Err(Error::Template);
     }
-    let mut image = vec![0; plan.block_bytes() as usize];
+    let mut image = vec![0; thread_bytes(plan)?.1 as usize];
     for (module, template) in plan.slots.iter().zip(templates) {
         if template.len() as u64 != module.init {
             return Err(Error::Template);

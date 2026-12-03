@@ -11,8 +11,8 @@
 //! Keys, NIDs, files and signatures are synthetic. See STARTUP_SERVICES.md,
 //! "Startup service benchmarks", for the recorded numbers and what they show.
 use nw_exec::coordinator::{
-    AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, ModelPort, Participant, ParticipantId,
-    Reply, Request, Sealed, Wakeup,
+    AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, ModelPort, Participant, Reply, Request,
+    Sealed, Wakeup,
 };
 use nw_exec::services::waits::{self, Limits};
 use nw_exec::services::{
@@ -555,6 +555,7 @@ fn memory(huge: bool) -> Memory {
 }
 
 struct Guest {
+    tag: u64,
     participant: Participant<ModelPort>,
     /// Import id of each service, in `Service::ALL` order.
     imports: Arc<[ImportId]>,
@@ -569,7 +570,9 @@ impl Guest {
             args: regs,
             rsp: GuestVa(STACK),
         };
-        let Reply::Return { rax, .. } = self.participant.call(request).unwrap();
+        let Reply::Return { rax, .. } = self.participant.call(request).unwrap() else {
+            panic!("benchmark call did not return");
+        };
         rax as i64
     }
     /// The call, its result and its latency in nanoseconds.
@@ -675,10 +678,19 @@ impl Driver {
     /// Admits and attaches `count` guests before any of them calls.
     fn guests(&mut self, count: usize) -> Vec<Guest> {
         (0..count)
-            .map(|_| {
+            .map(|index| {
                 let participant = self.coordinator.enter().unwrap();
-                self.dispatcher.attach(participant.id()).unwrap();
+                let tag = self
+                    .dispatcher
+                    .attach(
+                        participant.id(),
+                        GuestVa(DATA + 0xd00 + 4 * index as u64),
+                        false,
+                    )
+                    .unwrap()
+                    .raw();
                 Guest {
+                    tag,
                     participant,
                     imports: self.imports.clone(),
                 }
@@ -689,9 +701,9 @@ impl Driver {
         &self,
         mut guest: Guest,
         body: impl FnOnce(&mut Guest) -> T + Send + 'static,
-    ) -> (ParticipantId, JoinHandle<T>) {
+    ) -> (u64, JoinHandle<T>) {
         let finished = self.finished.clone();
-        let id = guest.participant.id();
+        let id = guest.tag;
         let worker = thread::spawn(move || {
             let result = body(&mut guest);
             guest.participant.exit();
@@ -765,7 +777,7 @@ impl Driver {
             .into_iter()
             .map(|(id, worker)| {
                 let result = worker.join().unwrap();
-                self.dispatcher.detach(id, 0, false).unwrap();
+                self.dispatcher.exited(id, Ok(0)).unwrap();
                 result
             })
             .collect()
@@ -1130,7 +1142,7 @@ fn bench_waits() {
             row.add(cost, count as u64);
             for (id, worker) in workers {
                 let at = worker.join().unwrap();
-                d.dispatcher.detach(id, 0, false).unwrap();
+                d.dispatcher.exited(id, Ok(0)).unwrap();
                 row.samples.push(nanos(at - started));
             }
             d.dispatcher.waits().close(handle).unwrap();

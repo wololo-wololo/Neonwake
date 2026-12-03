@@ -125,14 +125,16 @@ Import calls and their answers, all #63:
 | Rust | Contract |
 | --- | --- |
 | `Request { import: ImportId, args: [u64; 6], rsp: GuestVa }` | `ImportId(u32)` is an opaque callee index assigned by the linker; `rsp` is the guest RSP at import entry: `[rsp]` is the return address and the seventh argument is at `[rsp + 8]` (then `[rsp + 16]`, ...), read through checked service access |
-| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Return { rax, rdx })` is the guest-visible answer. Guest error codes are ordinary return values chosen by the service; no host `Error` reaches the guest. `Err` is terminal (cancelled, closed or failed session) |
+| `Participant::call(Request) -> Result<Reply, Error>` | `Ok(Reply::Return { rax, rdx })` is the guest-visible answer. `Ok(Reply::Exit { value })` (#67 `ThreadExit`) ends the calling guest thread: the native runtime runs no guest instruction after the import and the run returns `Ok(value)`. Guest error codes are ordinary return values chosen by the service; no host `Error` reaches the guest. `Err` is terminal (cancelled, closed or failed session) |
 | `Coordinator::respond(&mut Sealed, ParticipantId, Reply)` | Answers a request in this sealed epoch |
 | `Coordinator::block(&mut Sealed, ParticipantId) -> WaitToken` | Answers a request with a wait; at `resume` the participant becomes blocked |
 | `Coordinator::complete(&mut Sealed, WaitToken, Reply) -> Result<(), (WaitToken, Error)>` | Delivers the reply of a blocked wait in a later sealed epoch; the participant rejoins at the next `resume` |
+| `Coordinator::reserve(&Sealed) -> Result<Participant, Error>` | (#67 thread creation) Takes a free slot in a sealed epoch for a thread a service creates: `Limit` when all 64 are taken, `OutOfOrder` outside the sealed phase, `StaleCapability` for another session's seal. The reserved participant has no memory access and quiescence ignores it; the service writes its initial state through `service`, and the next successful `resume` makes it running. Exiting it before then frees the slot. `Coordinator::enter` would be `Busy` whenever any participant asks for a stop, so admission after resume could starve |
 | `Coordinator::abort(Sealed, Error) -> Result<(), (Sealed, Error)>` | The terminal path for a host failure found while serving: consumes the seal, fails the session with that error and wakes parked and blocked participants with `Closed`; the port keeps its ownership (quarantine) |
 
-Each request is answered exactly once, by `respond` or `block`. `Reply` has
-no spawn or callback variant yet; those and floating-point arguments and
+Each request is answered exactly once, by `respond` or `block`. Thread
+creation uses `reserve`, not a `Reply` variant, and `Reply` has no callback
+variant yet; those and floating-point arguments and
 returns are future fields. `block` returns the token
 instead of taking it inside `Reply`, because the driver needs the move-only
 token afterward to call `complete`.

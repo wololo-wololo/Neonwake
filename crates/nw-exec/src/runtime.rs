@@ -123,6 +123,9 @@ struct State {
     /// running participant; inside one epoch no admitted instruction or
     /// other participant writes it.
     tls_cache: [Option<u64>; TLS_CACHE],
+    /// The exit value of a [`Reply::Exit`] answer; the sticky error is then
+    /// [`Error::Exited`] and the run returns `Ok` with this value.
+    exited: Option<u64>,
 }
 /// One entry per admitted FS displacement, -64 to -8.
 const TLS_CACHE: usize = 57;
@@ -484,6 +487,7 @@ impl Runtime {
                     participant,
                     poll,
                     tls_cache: [None; TLS_CACHE],
+                    exited: None,
                 });
                 // SAFETY: `invoke` and `sentinels` need `code.address()`
                 // to be a `Code` holding a patched translation that stays
@@ -506,6 +510,11 @@ impl Runtime {
                 let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
                 if state.cancel.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
+                }
+                // A thread-exit answer ended the guest frames on purpose:
+                // there is no return target to check.
+                if let (Some(Error::Exited), Some(value)) = (state.error, state.exited) {
+                    return Ok(value);
                 }
                 if let Some(error) = state.error {
                     return Err(error);
@@ -764,6 +773,13 @@ fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
         state.tls_cache = [None; TLS_CACHE];
         match reply? {
             Reply::Return { rax, rdx } => Ok(Some((rax, rdx))),
+            // The caller's thread ends: the sticky error leaves every guest
+            // frame at the poll after this import, and the run reports the
+            // value.
+            Reply::Exit { value } => {
+                state.exited = Some(value);
+                Err(Error::Exited)
+            }
         }
     })?;
     match reply {

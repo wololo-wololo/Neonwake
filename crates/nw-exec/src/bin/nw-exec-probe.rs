@@ -1593,6 +1593,38 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
                 coordinator.resume(sealed).map_err(|e| e.1)
             })?;
             ensure(all.len() == 1 && all[0].result == Err(Error::Stack))?;
+            // A thread-exit reply (#67 ThreadExit) ends the run at the
+            // import with its value: no guest instruction runs after it, so
+            // the clobbered return slot is never checked, and the run is Ok.
+            let all = run_all(&space, &[looping], &mut |_| {
+                let mut sealed = epoch(coordinator)?;
+                let requests: Vec<_> = sealed.requests().collect();
+                ensure(requests.len() == 1)?;
+                for (id, request) in requests {
+                    let slot = GuestVa(request.rsp.0 + 16);
+                    coordinator.service(&mut sealed, |access| access.write(slot, &[0; 8]))?;
+                    coordinator.respond(&mut sealed, id, Reply::Exit { value: 0x5eed })?;
+                }
+                coordinator.resume(sealed).map_err(|e| e.1)
+            })?;
+            ensure(all.len() == 1 && all[0].result == Ok(0x5eed))?;
+            // A thread started in a sealed epoch (#67 ThreadCreate): its
+            // block is written through the service, it runs from the
+            // resume, and its exit frees the slot. One dropped before the
+            // resume never runs and frees its slot too.
+            let mut sealed = epoch(coordinator)?;
+            let reserved =
+                GuestThread::start_reserved(coordinator, &mut sealed, &space.pool, &call(pair), 8)?;
+            ensure(running(&space) == 1)?;
+            coordinator.resume(sealed).map_err(|e| e.1)?;
+            let exit = reserved.run(&runtime);
+            ensure(exit.tag == 8 && exit.result == Ok(TEMPLATE) && running(&space) == 0)?;
+            let mut sealed = epoch(coordinator)?;
+            let dropped =
+                GuestThread::start_reserved(coordinator, &mut sealed, &space.pool, &call(pair), 9)?;
+            drop(dropped);
+            ensure(running(&space) == 0)?;
+            coordinator.resume(sealed).map_err(|e| e.1)?;
             // A started thread dropped without running exits its
             // participant (no ParticipantLost) and frees its slot.
             let dropped = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 9)?;
@@ -1665,7 +1697,7 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
     }
     runtime.close()?;
     println!(
-        "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo{ECHOES}+poll reuse={REUSE}+{REUSE_LATER}x return-slot=1 dropped=1 exhausted=1 late-reject=1 process=rejected exits={exits}"
+        "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo{ECHOES}+poll reuse={REUSE}+{REUSE_LATER}x return-slot=1 thread-exit=1 reserved=2 dropped=1 exhausted=1 late-reject=1 process=rejected exits={exits}"
     );
     Ok(())
 }

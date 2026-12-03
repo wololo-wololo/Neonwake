@@ -578,10 +578,13 @@ keys (`svc-module`, `svc-library`, `nid-*`).
 | `MutexLock` | handle, timeout (ns) | 0 |
 | `MutexTrylock`, `MutexUnlock`, `MutexClose` | handle | 0 |
 
+The thread, key and errno services are listed in Threads, thread keys and
+errno below.
+
 Every failure is the negated guest error number in RAX, sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, joins, sleeps, directories and module loading have no service.
+variables, sleeps, directories and module loading have no service.
 Their imports stay `Unsupported` until the matrix shows a need for them.
 Directories are typed unsupported: a directory path is ENOENT (no directory
 object exists), `O_DIRECTORY` on a file is ENOTDIR as in FreeBSD `vn_open`,
@@ -688,10 +691,10 @@ fabricated offset is not.
   order with reads, when that read ends. A negative result is EINVAL, overflow is
   EOVERFLOW, an unknown whence is EINVAL, and `SEEK_DATA`/`SEEK_HOLE` are
   EOPNOTSUPP.
-- **Sync.** `attach(participant)` gives each participant a wait-table thread
-  handle, and `detach(participant, value, joinable)` records its exit. A
-  detached thread's object is closed then, so attach/detach never exhausts
-  the object cap; a joinable one keeps its exit value until a join takes it
+- **Sync.** `attach(participant, errno, joinable)` gives each participant a
+  wait-table thread handle, and `exited(handle, Ok(value))` records its exit
+  (see Threads below). A detached thread's object is closed then, so
+  attaching and ending threads never exhausts the object cap; a joinable one keeps its exit value until a join takes it
   and releases the object. That handle is
   the caller identity and the mutex owner. Timeouts are relative monotonic
   nanoseconds: `u64::MAX` is infinite, and 0 polls (ETIMEDOUT if not ready).
@@ -813,7 +816,7 @@ checked with `nw_kernel::Services::open_files`.
 | A read buffer that cannot be allocated, with none allocated, aborts the session with `Host`; the reader wakes `Closed` | `a_read_buffer_that_cannot_be_allocated_is_a_host_failure` |
 | A joinable thread's object stays after its exit, a join returns its value and releases it | `a_joinable_thread_keeps_its_object_until_joined` |
 | A closed descriptor is EBADF for read, seek, stat and close and is never reused; EMFILE at 257; closed and wrong-kind sync handles are EINVAL; handles are never reused; kernel handles track descriptors (0 after close, 256 at the cap) | `handles_are_invalid_after_close_and_never_reused` |
-| 32 attach/detach rounds of detached threads under an 8-object cap, then an event and a mutex are still created | `detaching_releases_the_thread_object` |
+| 32 attach/exit rounds of detached threads under an 8-object cap, then an event and a mutex are still created | `detaching_releases_the_thread_object` |
 | Event waits across epochs: a poll, a 50 ms timeout that does not expire at 49 ms and expires at 50 ms, an infinite wait woken by a later signal, close while waiting is ECANCELED | `event_waits_block_across_epochs_time_out_and_cancel` |
 | Mutex: lock, self-trylock EBUSY, relock EDEADLK, close-owned EBUSY, foreign trylock EBUSY, foreign unlock EPERM, a 30 ms timed lock that expires, unlock handoff to a waiter blocked in an earlier epoch, abandonment by an exiting owner (ENOTRECOVERABLE, now and later) | `mutex_lock_trylock_unlock_timeouts_and_abandonment` |
 | 8 threads x 25 locked read-yield-write increments lose none | `contended_mutex_keeps_exactly_one_owner` |
@@ -905,9 +908,10 @@ would give the same register value today.
 ### Decisions
 
 - **Decision: failures return the negated FreeBSD error number in RAX** —
-  because the thread-local errno word (#66) does not exist yet. FreeBSD
-  system calls return the error number in a register, and `pthread_*`
-  functions return it directly. Every success here (descriptor, count,
+  because FreeBSD system calls return the error number in a register, and
+  `pthread_*` functions return it directly. Slice 6 added a per-thread
+  errno word (`ErrnoLocation`), which the guest's libc writes; services
+  never do. Every success here (descriptor, count,
   offset <= `i64::MAX`, 0) is non-negative, so the sign is unambiguous. A
   guest ABI that wants `-1` plus errno translates in `Errno::ret` alone.
 - **Decision: one guest error table, FreeBSD `errno.h` values** — because
@@ -1022,7 +1026,7 @@ would give the same register value today.
   needs them for a first boot, and FreeBSD itself refuses them on a file
   system without `FIOSEEKDATA`/`FIOSEEKHOLE` (`vn_seek` passes the
   `VOP_IOCTL` error through). It is never a fabricated offset.
-- **Decision: detach closes a detached participant's thread object, and a
+- **Decision: a detached thread's exit closes its thread object, and a
   joinable one stays until joined** — because a detached thread object that
   outlives its participant only fills the object cap (every waiter has
   already been woken by `exit`, and handles are never reused, so a stale
@@ -1049,9 +1053,11 @@ would give the same register value today.
   ECANCELED** — because nobody owns an abandoned mutex, permanently, which
   is FreeBSD's unrecoverable state. EOWNERDEAD would tell the caller it now
   owns the mutex. ECANCELED separates "the object went away" from a timeout.
-- **Decision: callers are identified by `attach`/`detach` per participant
-  slot** — because the #66 thread lifecycle is not here yet. A sync call
-  from an unattached participant is a host failure, never a guess.
+- **Decision: callers are identified by their participant slot's guest
+  thread** — because each slot runs one #66 guest thread at a time. Created
+  threads are bound by `start_threads`, the main thread by `attach`. A
+  sync call from a participant with no thread is a host
+  failure, never a guess.
 - **Decision: marshalling contention (`Memory(Busy)`) aborts instead of
   retrying** — because retrying needs a block-and-redecode path that no
   test demands yet. Aborting is correct, only slower to recover.
@@ -1080,8 +1086,8 @@ would give the same register value today.
   next slice's check: earlier slices stay written and count, as in FreeBSD.
 - The longest sealed phase is still a whole synchronous read of at most
   64 KiB, plus one slice copy.
-- `attach`/`detach` stand in for #66. The driver must call `detach` for
-  every exiting guest thread, or that slot cannot attach again.
+- The driver must report every thread's end, the main thread's included,
+  to `exited` by handle, or the thread's slot stays bound.
 - Benchmarks are in Startup service benchmarks; a direct bridge does not
   exist yet, so the trap path is measured against its own in-seal service
   time.
@@ -1260,6 +1266,293 @@ exits; this suite does not.
 - Pool reads (`sync_max = 0`) and seeks behind reads are not in the suite.
   The in-crate measurement still covers the pool.
 - No FPS or end-to-end startup claim follows from these microbenchmarks.
+
+### Threads, thread keys and errno (slice 6)
+
+The thread services run over #66 guest threads: every guest thread is a
+`GuestThread` on its own pool slot and participant, and its wait-table
+thread object (`Waits::thread`) is its guest-visible id, its wait identity
+and its mutex owner. `services::threads::Threads` keeps the rest: the slot
+that runs each thread, whether it is joinable, its errno word and its key
+values. `services::keys::Keys` is the process key table.
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `ThreadCreate` | entry (u64), argument (u64, the entry's RDI), attributes (`In`, 8 bytes, null allowed) | thread handle |
+| `ThreadExit` | value (u64) | does not return |
+| `ThreadJoin` | thread (u64), value (`Out`, 8 bytes, null allowed) | 0 |
+| `ThreadDetach` | thread | 0 |
+| `ThreadSelf` | none | the caller's handle |
+| `KeyCreate` | destructor (u64, 0 for none) | key (1 to `KEYS_MAX`) |
+| `KeyDelete` | key (i32) | 0 |
+| `KeySetValue` | key, value (u64) | 0 |
+| `KeyGetValue` | key | value (0 if unset or invalid) |
+| `ErrnoLocation` | none | the address of the caller's errno word |
+
+The attribute record is `[u32 detach state, u32 reserved]`: the state is
+`CREATE_JOINABLE` (0) or `CREATE_DETACHED` (1), the reserved word must be
+0, and a null pointer means joinable.
+
+**Create protocol.** `serve` validates the attributes and creates the
+thread object (EAGAIN at the object cap). It then leaves the creator
+unanswered and records a `Spawn { handle, entry, arg }`. After serving
+the epoch's requests and before `resume`, the driver calls
+`Dispatcher::start_threads(coordinator, sealed, start)`. For each spawn,
+`start` reserves a participant (`Coordinator::reserve`), writes the slot's
+TLS block and entry frame through `Coordinator::service`
+(`GuestThread::start_reserved` does both), and returns
+`Started { participant, errno }`. The dispatcher binds the thread to that
+slot and answers the creator with the handle in the same epoch. `resume`
+makes the reserved participant running, and the driver hands it to a host
+thread before its next quiesce. A start failure answers the creator
+instead: `Limit` (64 participants) and `Tls(Exhausted)` give EAGAIN;
+`MissingFunction`, `UnsupportedProfile` and other TLS errors give EINVAL.
+Either way the thread object is discarded (`Waits::discard`): no exit is
+recorded and no value invented. Until `start_threads` answers, the handle
+is unstarted: a `ThreadJoin` or `ThreadDetach` that guesses it is ESRCH,
+so nobody can wait on a thread that may never run. Any other error is a
+host failure. A driver that cannot give a started thread its host thread
+exits its participant, frees its slot and reports
+`exited(handle, Err(Error::Host))`, which ends the process.
+`resume` refuses an epoch whose creators are unanswered (`OutOfOrder`), so
+a driver that forgets `start_threads` fails loudly.
+
+**Host-started threads: driver order.** A driver that starts guest
+threads itself (the main thread, or any thread an authored driver
+starts) must enter and attach every one of them before any of them runs,
+and report a thread's end (`exited`) before attaching another
+host-started thread on its slot. `Coordinator::enter` is `Busy` as soon
+as any participant has posted a call (admission closes so quiescence
+stays bounded), and `attach` is `Busy` on a slot whose previous
+thread's end is still unreported. Threads the guest creates go through
+`ThreadCreate` and `start_threads` (a reserved slot), which need
+neither. The test drivers follow this order: `threads_tests` starts main
+bodies only when the driver first runs, and `dispatch_tests` admits all
+guests before spawning any. Proved by
+`attach_waits_for_the_previous_end_on_its_slot_to_be_reported`; a CI
+failure (`enter` refused while an earlier main had parked) showed the
+order matters.
+
+**Exit protocol.** A thread ends by returning from its entry or with
+`ThreadExit`. That service replies `Reply::Exit { value }`: the native
+runtime stops the run at the import (a sticky `Error::Exited`, so no guest
+instruction runs after it) and the run returns `Ok(value)`. The driver
+reports the end of every thread to `Dispatcher::exited(tag, result)`,
+where the tag is the thread's handle: a created thread's #66 `Exit::tag`,
+or the handle `attach` returned for the host-started main thread. Ends are
+never keyed by participant slot, because a slot can already run a newly
+created thread when the old thread's end reaches the driver:
+
+- `Ok(value)` clears the thread's key values (see destructors below), then
+  `Waits::exit` abandons its mutexes and hands `value` to a joiner. A
+  detached thread is released.
+- `Err(Cancelled | Closed)` forgets the thread. No value is invented for a
+  joiner, and the session is over anyway.
+- Any other error (a guest fault) is returned, and the driver aborts the
+  contained process with it, as FreeBSD ends a process whose thread
+  faults.
+
+The main thread, which the host starts, is attached with
+`attach(participant, errno, joinable)` before its first call.
+
+**Joins and detach.** These follow FreeBSD `pthread_join` and
+`pthread_detach`:
+
+- `ThreadJoin` checks in FreeBSD `join_common` order: EINVAL for 0
+  (NULL), EDEADLK for a self-join, ESRCH for an unknown, non-thread,
+  unstarted or released handle, EINVAL for a detached thread, and
+  EOPNOTSUPP (FreeBSD's ENOTSUP, 45) while another thread joins it.
+- A joined exited thread answers at once and is released. Otherwise the
+  caller blocks until the exit, through the `Waits` join.
+- The value destination is checked at decode (EFAULT; the thread stays
+  joinable). It is checked again when written at completion; an EFAULT
+  then does not undo the join, as FreeBSD's `pthread_join` does not.
+- `ThreadDetach` is EINVAL for 0 (NULL), ESRCH for an unknown or unstarted
+  thread, and EINVAL if the thread is detached already or being joined. A running thread is released at its
+  exit, and an exited, unjoined one is released at once.
+
+**Keys.** Keys follow FreeBSD libthr `thr_spec.c`:
+
+- Keys are 1-based. `KeyCreate` takes the lowest free index and bumps its
+  sequence number, and is EAGAIN once `KEYS_MAX` (256) keys exist.
+- `KeyDelete` and `KeySetValue` are EINVAL for a key out of range or not
+  allocated. A key is an `int`, so bits above 32 are ignored.
+- `KeyGetValue` returns 0 for an invalid key, an unset value and a value
+  stored under an older allocation of the same index (seqno mismatch).
+- Values are per thread, in a table allocated on the first set (ENOMEM if
+  allocation fails).
+- At exit, up to `DESTRUCTOR_ITERATIONS` (4) passes walk the values in key
+  order and clear each one. A destructor would run only for a live key
+  (allocated, same seqno) with a nonzero destructor and a nonzero value.
+  If one would, the exit is refused with `Error::KeyDestructor(address)`
+  before anything changes (`Keys::due`), and the driver aborts with it.
+
+**errno.** Each pool slot has an 8-byte errno word after its TLS block,
+zeroed at every start (`ThreadBlock::errno`). `ErrnoLocation` returns its
+address, as FreeBSD `__error()` does. Services never write it: they return
+the negated error number in RAX like FreeBSD system calls, and the guest's
+libc stub stores it.
+
+#### Costs
+
+T is the number of live threads, N the number of wait-table objects, W
+the number of waiters on one object, and K = `KEYS_MAX` (256).
+
+| Service | Cost |
+| --- | --- |
+| `ThreadCreate` serve | O(log N) |
+| `start_threads` | O(log T + TLS block bytes) per spawn |
+| `ThreadExit` | O(1); the exit is O(K x 4 + log T) plus `Waits::exit` (O(log N + mutexes owned + log W)) |
+| `ThreadJoin` | O(log N + log T + log W + P), P = creates pending in this epoch |
+| `ThreadDetach` | O(log N + log T) |
+| `ThreadSelf`, `ErrnoLocation` | O(log T) or less |
+| `KeyCreate` | O(K / 64) bitmap scan |
+| `KeyDelete` | O(1) |
+| `KeySetValue`, `KeyGetValue` | O(log T); the first set allocates K x 16 bytes for that thread |
+
+Memory: 8 bytes per pool slot for errno; the key table is fixed (K x 16
+bytes plus a 32-byte bitmap); each thread that sets a value holds K x 16
+bytes until it exits.
+
+#### Evidence
+
+`services/threads_tests.rs` (model port, real host threads; each guest
+thread has its own participant, pool slot and host thread):
+
+| Claim | Test |
+| --- | --- |
+| Values come back through returns and `ThreadExit`; `ThreadSelf` is the created handle; handles are distinct; ESRCH after a join, EDEADLK for a self-join, EINVAL for a join or detach of 0, ESRCH for an unknown or an event handle; bad attributes are EINVAL and an unmapped record EFAULT; an unknown entry is EINVAL; a read-only destination is EFAULT and leaves the thread joinable; a null destination joins | `create_and_join_return_values_through_returns_and_thread_exit` |
+| A thread that exits while another joins it hands over its value; meanwhile a detach is EINVAL and a second join EOPNOTSUPP | `a_thread_exiting_while_another_joins_it_hands_over_its_value` |
+| 32 detached threads fit under a 6-object cap (each is released at exit); detaching a running thread, a double detach, reaping an exited zombie, ESRCH afterwards | `detached_threads_release_their_objects` |
+| 63 threads plus main (64 participants) at once, the 64th create is EAGAIN, all joined with their values, twice, reusing all 63 slots | `sixty_three_threads_run_at_once_then_every_slot_is_reused` |
+| Key values are per thread across 8 concurrent threads; keys start at 1; 256 keys then EAGAIN; delete semantics and index reuse without the old value; out-of-range keys | `key_values_are_per_thread_and_keys_follow_libthr_limits` |
+| Exits needing no destructor call are clean (no destructor, null value, a deleted key); a destructor that would run stops the session with `KeyDestructor(address)` and the thread stays live | `key_destructors_that_would_run_stop_the_session_and_others_do_not` |
+| Every thread's errno word is distinct from main's and the others', zero at each start (slots reused), untouched by a failing service | `each_thread_has_its_own_errno_word` |
+| Cancel and close with three joins and three event waits blocked: `drain` returns 6 tokens, every thread ends with the session error and no value, no failure | `cancel_wakes_threads_blocked_in_join`, `close_wakes_threads_blocked_in_join` |
+| A thread that ends with a fault aborts the session with that fault | `a_thread_ended_by_a_fault_ends_the_process` |
+| A creator is answered only by `start_threads`; `resume` refuses before it; an unjoined exited thread stays a thread object | `a_create_is_answered_only_by_start_threads` |
+| Slot reuse while an old exit is in flight, zombie detach, unknown tags, forgotten cancelled threads, a fault returned | `attach_adopt_exit_and_detach_keep_slots_and_records_consistent` |
+| libthr key rules: lowest index, seqno staleness, the limit, destructor passes, `due` names the first call without changing anything | `keys::tests::*` |
+| A refused destructor exit leaves the thread live, bound, holding its value and unexited; with the value cleared the same exit goes through | `a_refused_key_destructor_changes_nothing` |
+| Review finding 1: main 1 ends, a created thread reuses its slot, then main 1's end arrives: it ends main 1 (its joiner gets 7), not the new thread | `an_exit_reported_after_its_slot_was_reused_ends_the_right_thread` |
+| Review finding 2: in one epoch, a create that fails and a join and detach of its guessed handle: ESRCH, no abort, no object left | `a_guessed_handle_of_an_unstarted_thread_is_esrch` |
+| Review finding 3: ten failed creates under a three-object cap, then a thread and an event still fit | `failed_creates_leave_no_object_behind` |
+| A reserved participant is running only from the next resume, and quiescence does not wait for it before | `a_reserved_participant_runs_only_from_the_next_resume` (tests/coordinator.rs) |
+| Reservations count toward the 64-participant limit, need the session's sealed epoch, and an exit before resume frees the slot | `reservations_count_toward_the_limit_and_need_a_sealed_epoch` |
+| Native: a `Reply::Exit` ends the run at the import with `Ok(value)` even with a clobbered return slot | `nw-exec-probe threads` (`thread-exit=1`) |
+| Native: `GuestThread::start_reserved` in a sealed epoch runs from the resume and returns its value; one dropped before the resume frees its slot | `nw-exec-probe threads` (`reserved=2`) |
+| Each pool slot has its own errno word, zeroed at each start | `every_thread_has_its_own_errno_word_zeroed_at_each_start` |
+
+The thread tests ran 100 times in debug and 100 times in release, each run
+under a timeout, with no failure.
+
+26 targeted mutations were run in a separate target directory, with the
+sources restored and checked by SHA-256. They covered key seqno, delete,
+limit and destructor liveness; the detached and reserved attribute words;
+the EAGAIN mapping; `ThreadExit` as a plain return; a dropped join value;
+the errno location; the second-joiner, detached-join, detach-while-joined
+and double-detach errors; a closed run treated as a fault; release at exit;
+slot binding and unbinding; the errno word overlapping the block; the
+reservation running count and free-slot choice; and the native exit value.
+All were killed but one, a redundant slot unbinding in `adopt`. That code
+was removed (`forget` already leaves a reused slot alone), and the guard
+that makes it redundant is itself mutated and killed.
+
+The review fixes added 14 more mutations, run the same way: a failed start
+leaving its object, join reaching an unstarted thread, NULL join and
+detach, the self-join order, ENOTSUP as EINVAL, the destructor refusal
+after the state changed, a lost destructor address, `forget` unbinding a
+reused slot, `due` ignoring the sequence number, and an unstarted detach
+answered other than ESRCH. All were killed but one, an unstarted check in
+`ThreadDetach`. That check was removed: a pending thread has no record and
+no exit, so `close` already refuses it as ESRCH (that mapping is mutated
+and killed).
+
+#### Decisions
+
+- **Decision: `ThreadCreate` reserves the new participant in the creator's
+  sealed epoch (`Coordinator::reserve`) and answers the creator in that
+  epoch; the driver launches the thread after `resume`** — because
+  `Coordinator::enter` is `Busy` whenever any participant requests a stop,
+  so admitting the thread after resume could fail or starve depending on
+  timing. A reservation is a slot that quiescence ignores until `resume`
+  makes it running, so decision 8 still holds: the thread starts after the
+  resume and is handed to a host thread before the next quiesce. Proved by
+  `a_reserved_participant_runs_only_from_the_next_resume` and
+  `a_create_is_answered_only_by_start_threads`.
+- **Decision: `ThreadExit` is a new `Reply::Exit`, not a host error** —
+  because the run must end at the import with the guest's value, and no
+  guest instruction may run after it. A sticky `Error::Exited` does that in
+  the native runtime and becomes `Ok(value)`. Proved by the probe's
+  `thread-exit` case and `create_and_join_...`.
+- **Decision: a run ended by cancellation or close forgets the thread with
+  no value; any other failure aborts the process** — because inventing an
+  exit value for a joiner would be a fabricated outcome. Proved by
+  `cancel_wakes_threads_blocked_in_join` and
+  `a_thread_ended_by_a_fault_ends_the_process`.
+- **Decision: key destructors are computed exactly, and one that would run
+  stops the session with `Error::KeyDestructor(address)`, found before the
+  exit changes anything** — because participant runs cannot call back into
+  guest code yet (callbacks are rejected, EXECUTION_COORDINATOR.md), and
+  skipping a destructor silently would leak or corrupt guest state. A typed
+  error names the reason and the destructor; checking first (`Keys::due`)
+  keeps the thread's state whole for the abort report. Clears that call
+  nothing (null value, deleted key, stale seqno, no destructor) stay
+  silent. The four-pass loop is in place for the callback slice. Proved by
+  `key_destructors_that_would_run_stop_the_session_and_others_do_not` and
+  `a_refused_key_destructor_changes_nothing`.
+- **Next slice: run destructors as guest callbacks** on the exiting
+  thread's own participant, before `Reply::Exit` ends it, in libthr's
+  pass order. Until then `KeyDestructor` stops the session.
+- **Decision: every thread ends through `exited(handle, result)`, the main
+  thread included; there is no slot-keyed detach** — because a slot can
+  run a newly created thread before the old thread's end reaches the
+  driver, so a slot-keyed end could finish the wrong thread (found in
+  review). Every thread now has an errno word, which also removes the
+  `ErrnoLocation` host failure for threads attached without one. Proved by
+  `an_exit_reported_after_its_slot_was_reused_ends_the_right_thread`.
+- **Decision: a failed start discards the thread object, and a handle
+  still pending is ESRCH** — because the guest was never told the handle,
+  so a guess must not reach a thread that may never run, and a discarded
+  thread has no exit value to invent. Proved by
+  `a_guessed_handle_of_an_unstarted_thread_is_esrch` and
+  `failed_creates_leave_no_object_behind`.
+- **Decision: `Error::Exited` stays as the runtime's internal marker** —
+  because the runtime's sticky stop carries an `Error` through every poll
+  and import path; a separate type would duplicate that path for one case.
+  No run or service returns it: `execute` turns it into `Ok(value)`.
+- **Decision: a per-thread errno word now, with services still returning
+  the negated error in RAX** — because #66 threads give each slot a place
+  for it. The word is Neonwake's (after the TLS block, not a TCB field, so
+  no guest layout is assumed) and services never write it, as FreeBSD
+  syscalls do not. Proved by `each_thread_has_its_own_errno_word`.
+- **Decision: FreeBSD `join_common` and `pthread_detach` order and codes**
+  (NULL EINVAL, self EDEADLK, unknown ESRCH, detached EINVAL, second
+  joiner ENOTSUP as EOPNOTSUPP) — because the guest's libthr returns them
+  in that order. A destination fault at completion does not undo the
+  join. Proved by `create_and_join_...` and
+  `a_thread_exiting_while_another_joins_it_hands_over_its_value`.
+- **Decision: the attribute record is an authored 8-byte
+  `[detach state, reserved 0]`** — because only the detach state is
+  served; any other attribute (stack, priority, affinity) is refused, not
+  ignored. The private matrix maps a console attribute object to it.
+
+#### Limits
+
+- Model port and native probe only; no real import is bound.
+- No guest callbacks: a key destructor that would run stops the session
+  (the next slice runs it).
+- Cancellation before `start_threads` invokes no start callback, and `drain`
+  clears the pending creates. The creator ends with `Cancelled`; shutdown
+  releases pool mappings/backings and host readers. Tested by
+  `cancel_before_start_drains_pending_creates_without_launching_threads`.
+- Stack size, priority, affinity, names, cancellation and signals are not
+  served.
+- At most 64 participants, main included: `ThreadCreate` is EAGAIN beyond
+  that.
+- A thread's errno word is Neonwake's, not the guest TCB's; a guest libc
+  that reads errno from a fixed TCB offset needs the matrix to bind
+  `ErrnoLocation` instead.
 
 ## Registry and clock evidence
 

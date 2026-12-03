@@ -1,14 +1,17 @@
-//! Event and mutex providers over the driver's wait table (#67 slice 7).
+//! Event, mutex and join providers over the driver's wait table (#67 slices
+//! 6 and 7).
 //!
 //! Every object lives in one [`Waits`] table; this module only maps guest
 //! arguments to table operations and table results to guest codes. Timeouts
 //! are relative monotonic nanoseconds (`u64::MAX` is infinite, 0 polls), as
 //! FreeBSD's umtx operations take them without `UMTX_ABSTIME`.
 use super::errno::Errno;
+use super::threads::Threads;
 use super::waits::{Handle, Kind, Limits, Outcome, Timeout, Wait, WaitError, Waits, deadline};
 use crate::Error;
-use crate::coordinator::{MAX_PARTICIPANTS, ParticipantId, WaitToken};
+use crate::coordinator::{ParticipantId, WaitToken};
 use nw_kernel::{Error as KernelError, GuestClock, Reset};
+use nw_memory::GuestVa;
 use std::time::Duration;
 
 /// The timeout argument that never expires.
@@ -31,8 +34,9 @@ pub(super) fn refused(error: WaitError) -> Result<Errno, Error> {
     })
 }
 
-/// The guest code of a finished event wait or mutex lock. Join and sleep
-/// outcomes have no provider here; seeing one is a host failure.
+/// The guest code of a finished event wait or mutex lock. A join's value is
+/// delivered by the dispatcher, and sleeps have no provider: seeing either
+/// here is a host failure.
 pub(super) fn finished(outcome: Outcome) -> Result<Result<u64, Errno>, Error> {
     Ok(match outcome {
         Outcome::Signaled | Outcome::Acquired => Ok(0),
@@ -43,10 +47,10 @@ pub(super) fn finished(outcome: Outcome) -> Result<Result<u64, Errno>, Error> {
     })
 }
 
-/// The wait table, the guest thread of each participant slot and the clock.
+/// The wait table, the guest threads and the clock.
 pub(super) struct Objects {
     pub(super) waits: Waits<WaitToken>,
-    threads: [Option<Handle>; MAX_PARTICIPANTS],
+    pub(super) threads: Threads,
     pub(super) clock: GuestClock,
 }
 
@@ -62,47 +66,24 @@ impl Objects {
     pub(super) fn new(clock: GuestClock, limits: Limits) -> Self {
         Self {
             waits: Waits::new(limits),
-            threads: [None; MAX_PARTICIPANTS],
+            threads: Threads::new(),
             clock,
         }
     }
 
-    /// Gives `participant` a guest thread: the caller identity of its waits
-    /// and of mutex ownership. A stand-in for the #66 thread lifecycle.
-    pub(super) fn attach(&mut self, participant: ParticipantId) -> Result<Handle, WaitError> {
-        let slot = &mut self.threads[participant.index()];
-        if slot.is_some() {
-            return Err(WaitError::Busy);
-        }
-        let thread = self.waits.thread()?;
-        *slot = Some(thread);
-        Ok(thread)
-    }
-    /// Records the exit of `participant`'s guest thread (its owned mutexes
-    /// become abandoned) and frees the slot. A detached thread's object is
-    /// released now (unless a joiner already took it), so attaching and
-    /// detaching never accumulate objects; a joinable one keeps its exit
-    /// value until a join releases it, as FreeBSD keeps an exited joinable
-    /// thread until `pthread_join`.
-    pub(super) fn detach(
+    /// Gives `participant` a guest thread: the caller identity of its
+    /// waits and of mutex ownership, with `errno` as its errno word.
+    pub(super) fn attach(
         &mut self,
         participant: ParticipantId,
-        value: u64,
+        errno: GuestVa,
         joinable: bool,
-    ) -> Result<usize, WaitError> {
-        let slot = &mut self.threads[participant.index()];
-        let thread = slot.ok_or(WaitError::InvalidHandle)?;
-        let woken = self.waits.exit(thread, value)?;
-        if !joinable && self.waits.kind(thread).is_some() {
-            self.waits.close(thread)?;
-        }
-        *slot = None;
-        Ok(woken)
+    ) -> Result<Handle, WaitError> {
+        self.threads
+            .attach(&mut self.waits, participant, errno, joinable)
     }
-    /// The guest thread of a calling participant. A participant that was
-    /// never attached is a driver bug, not a guest error.
     fn caller(&self, participant: ParticipantId) -> Result<Handle, Error> {
-        self.threads[participant.index()].ok_or(Error::Host)
+        self.threads.caller(participant)
     }
 
     /// A handle argument of the expected kind, else EINVAL. O(log N).
@@ -154,6 +135,53 @@ impl Objects {
             Ok(mutex) => table(self.waits.unlock(mutex, caller).map(|_| 0)),
             Err(errno) => Ok(Err(errno)),
         }
+    }
+
+    /// Joins the thread `raw` with no timeout, in FreeBSD `join_common`
+    /// order: EINVAL for 0 (NULL), EDEADLK for a self-join, ESRCH unless it
+    /// names a started thread (live, or exited and joinable), EINVAL for a
+    /// detached thread, EOPNOTSUPP (FreeBSD's ENOTSUP) while another thread
+    /// joins it. An exited thread answers at once with its value (and is
+    /// released); otherwise `block` parks the caller until its exit.
+    /// O(log N + log T + log W + P).
+    pub(super) fn join(
+        &mut self,
+        participant: ParticipantId,
+        raw: u64,
+        cookie: u64,
+        block: impl FnOnce() -> Result<WaitToken, Error>,
+    ) -> Result<Step, Error> {
+        let caller = self.caller(participant)?;
+        if raw == 0 {
+            return Ok(Step::Answer(Err(Errno::EINVAL)));
+        }
+        if raw == caller.raw() {
+            return Ok(Step::Answer(Err(Errno::EDEADLK)));
+        }
+        let Some(thread) = Handle::from_raw(raw)
+            .filter(|&t| self.waits.kind(t) == Some(Kind::Thread) && !self.threads.unstarted(t))
+        else {
+            return Ok(Step::Answer(Err(Errno::ESRCH)));
+        };
+        if self.threads.detached(thread) {
+            return Ok(Step::Answer(Err(Errno::EINVAL)));
+        }
+        let now = match super::waits::now(&self.clock) {
+            Ok(now) => now,
+            Err(_) => return Err(Error::Host),
+        };
+        Ok(Step::Answer(
+            match self
+                .waits
+                .wait(caller, Wait::Join(thread), None, now, cookie, block)
+            {
+                Ok(None) => return Ok(Step::Blocked),
+                Ok(Some(Outcome::Joined(value))) => Ok(value),
+                Ok(Some(_)) => return Err(Error::Host),
+                Err(WaitError::Busy) => Err(Errno::EOPNOTSUPP),
+                Err(error) => Err(refused(error)?),
+            },
+        ))
     }
 
     /// Waits for an event or locks a mutex, with a relative timeout in

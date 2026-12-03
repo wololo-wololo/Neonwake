@@ -91,3 +91,49 @@ fn model_port_identity_uses_memory_ownership_not_address_layout() {
         Err(Error::StaleCapability)
     );
 }
+
+#[test]
+fn reserved_start_checks_pool_identity_before_reservation_and_service_writes() {
+    for backend in [Backend::Model, Backend::Host] {
+        let a = Memory::with_backend(1 << 20, backend);
+        let b = Memory::with_backend(1 << 20, backend);
+        let pa = pool(&a, 11);
+        let pb = pool(&b, 22);
+        let existing = pb.lock().unwrap().start().unwrap();
+        let address = GuestVa(existing.tp().0 - 64);
+        let coordinator =
+            Coordinator::start(ModelPort::new(b.clone()), AddressMode::CheckedTranslated).unwrap();
+        let request = EntryRequest {
+            target: GuestVa(0x10000),
+            kind: EntryKind::Call,
+            args: [Arg::Value(0); 6],
+            block: None,
+        };
+        let quiesced = coordinator.quiesce(Duration::from_secs(2)).unwrap();
+        let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+        for _ in 0..65 {
+            assert!(matches!(
+                GuestThread::start_reserved(&coordinator, &mut sealed, &pa, &request, 0),
+                Err(Error::StaleCapability)
+            ));
+        }
+        assert_eq!(pa.lock().unwrap().running(), 0);
+        assert_eq!(pb.lock().unwrap().running(), 1);
+        let mut word = [0; 8];
+        coordinator
+            .service(&mut sealed, |access| access.read(address, &mut word))
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(word), 22);
+        pb.lock().unwrap().exit(existing).unwrap();
+        let guest =
+            GuestThread::start_reserved(&coordinator, &mut sealed, &pb, &request, 1).unwrap();
+        assert_eq!(pb.lock().unwrap().running(), 1);
+        drop(guest);
+        assert_eq!(pb.lock().unwrap().running(), 0);
+        coordinator.close(sealed).map_err(|e| e.1).unwrap();
+        pa.lock().unwrap().close().unwrap();
+        pb.lock().unwrap().close().unwrap();
+        assert_eq!(a.stats().unwrap().backings, 0);
+        assert_eq!(b.stats().unwrap().backings, 0);
+    }
+}
