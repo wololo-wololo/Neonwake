@@ -37,11 +37,14 @@ pub(super) fn id(s: &[u8]) -> Option<u16> {
     s.iter()
         .try_fold(0u16, |n, &c| n.checked_mul(64)?.checked_add(digit(c)?))
 }
+/// Whether `s` is a NID as the newer namespace profile requires: exactly 11
+/// bytes of the identity alphabet. Shared so providers cannot declare a NID
+/// that no decoded identity could ever carry.
+pub fn is_nid(s: &[u8]) -> bool {
+    s.len() == 11 && s.iter().all(|&b| digit(b).is_some())
+}
 pub(super) fn scoped(s: &[u8]) -> Option<(&[u8], u16, u16)> {
-    if !(15..=19).contains(&s.len())
-        || s[11] != b'#'
-        || !s[..11].iter().all(|&b| digit(b).is_some())
-    {
+    if !(15..=19).contains(&s.len()) || s[11] != b'#' || !is_nid(&s[..11]) {
         return None;
     }
     let mut fields = s[12..].split(|&b| b == b'#');

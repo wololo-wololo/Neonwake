@@ -14,11 +14,16 @@ include the required licence notices in any binary release.
 | `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush and worker fault calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
+| `iced-x86` | 1.21.0 | MIT | x86-64 instruction decoding behind `nw-exec`'s private decoder adapter (#63), pinned with `=` |
+| `lazy_static` | 1.5.1 | MIT (offered as MIT OR Apache-2.0) | Used by `iced-x86`'s `std` feature for its static decoder tables |
 
 Licences come from each crate's Cargo metadata, as shown by `cargo tree`. Their source
 code has not been audited.
 
-The MIT notices for `smallvec`, `windows-sys`, `windows-link` and `libc` are in `LICENSES`. The
+The MIT notices for `smallvec`, `windows-sys`, `windows-link`, `libc`, `iced-x86` and
+`lazy_static` are in `LICENSES`. The `iced-x86` package does not ship its licence file, so
+its notice is upstream `LICENSE.txt` at iced commit
+`c50f29b7bc305696895c075f3fc7719751426b12`, the 1.21.0 release source. The
 other crates' notices still need to be added before any binary release.
 
 `nw-host` uses these bindings instead of copied declarations:
@@ -32,7 +37,18 @@ other crates' notices still need to be added before any binary release.
   `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.
 - **`libc`:** only `memfd`, mapping, protection, closing descriptors and the page size.
 
-`nw-exec` uses these through `nw-host` and has no direct OS bindings. No OS
+`nw-exec` uses these through `nw-host` and has no direct OS bindings.
+
+`iced-x86` is used only with default features disabled and `std`, `decoder` and
+`instr_info` enabled: no encoder, block encoder, formatter or op-code tables, because no
+code-patching strategy is admitted yet. `std` enables its only normal dependency,
+`lazy_static` (no features; the optional `spin` dependency stays off). Neither crate has
+a build script. The resolved tree is the same on Windows and Linux. iced-x86 declares Rust
+1.57 as its minimum; Neonwake builds it with the pinned 1.98.1. The crate contains internal
+`unsafe` code that has not been audited; `nw-exec`'s adapter itself forbids unsafe code.
+RustSec lists one advisory for `iced-x86` (RUSTSEC-2021-0068, unsound `Decoder::new` in
+versions up to 1.10.3), which does not affect 1.21.0, and none for `lazy_static`, as
+checked on 2 December 2026. See `docs/CPU_DECODER.md`. No OS
 declarations or third-party implementation code are copied.
 
 The safe `nw-memory` API exposes no host handles or pointers. `nw-memory` and
@@ -46,6 +62,12 @@ and fixtures are authored locally, with public format research recorded in
 Sparse-loading tests add a workspace-only dev dependency from `nw-loader` to
 `nw-host`, enabling its explicit `fault-injection` test harness. Runtime dependencies
 do not enable that feature. It adds no third-party package or OS binding.
+
+`nw-loader` has a `test-fixtures` feature that exposes its authored synthetic
+container builders (`container::test_fixtures`) for other crates' tests. Its own
+tests use the same module. `nw-exec` enables it only as a dev dependency, for the
+#67 preflight tests over real linkage reports. Runtime builds never enable it,
+and it adds no third-party package.
 
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
