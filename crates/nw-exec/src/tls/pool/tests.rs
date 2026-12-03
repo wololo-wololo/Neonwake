@@ -12,7 +12,7 @@ use crate::tls::{
     tests::{LAYOUT, tls},
 };
 
-const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
+pub(in crate::tls) const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
 const BASE: GuestVa = GuestVa(0x4000_0000);
 const STACK: u64 = LAYOUT_PAGE;
 const MODULES: [(u64, u64, u64); 4] = [(5, 13, 8), (0, 0, 1), (24, 40, 32), (3, 3, 1)];
@@ -44,7 +44,7 @@ fn config(slots: usize) -> PoolConfig {
         guard_bytes: LAYOUT_PAGE,
     }
 }
-fn pool(memory: &Memory, slots: usize) -> Result<ThreadPool, Error> {
+pub(in crate::tls) fn pool(memory: &Memory, slots: usize) -> Result<ThreadPool, Error> {
     let t = templates();
     let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
     ThreadPool::new(memory, plan(), &refs, config(slots)).map_err(|error| {
@@ -52,12 +52,12 @@ fn pool(memory: &Memory, slots: usize) -> Result<ThreadPool, Error> {
         error.error()
     })
 }
-fn read(memory: &Memory, range: ByteRange) -> Vec<u8> {
+pub(in crate::tls) fn read(memory: &Memory, range: ByteRange) -> Vec<u8> {
     let mut out = vec![0; range.len() as usize];
     memory.read_exact(range.start(), &mut out).unwrap();
     out
 }
-fn word(bytes: &[u8], at: u64) -> u64 {
+pub(in crate::tls) fn word(bytes: &[u8], at: u64) -> u64 {
     u64::from_le_bytes(bytes[at as usize..at as usize + 8].try_into().unwrap())
 }
 
@@ -378,7 +378,7 @@ fn invalid_configs_and_templates_reject_before_allocation() {
 }
 
 /// Fails operation number `fail_at` (and every later one if `sticky`).
-struct Faulty<'a> {
+pub(in crate::tls) struct Faulty<'a> {
     memory: &'a Memory,
     fail_at: usize,
     sticky: bool,
@@ -387,7 +387,7 @@ struct Faulty<'a> {
     written: Cell<usize>,
 }
 impl<'a> Faulty<'a> {
-    fn new(memory: &'a Memory, fail_at: usize, sticky: bool) -> Self {
+    pub(in crate::tls) fn new(memory: &'a Memory, fail_at: usize, sticky: bool) -> Self {
         Self {
             memory,
             fail_at,
@@ -855,6 +855,31 @@ fn drop_closes_an_idle_pool_and_leaves_a_busy_one_to_shutdown() {
         let _ = running;
         memory.shutdown().unwrap();
         assert_eq!(memory.stats().unwrap().backings, 0);
+    }
+}
+
+/// Entry frames start at the stack end without rounding (tls::entry relies on
+/// it): every stack ends on a layout page, so on 16 bytes.
+#[test]
+fn every_stack_ends_on_a_layout_page() {
+    let memory = Memory::with_backend(64 << 20, Backend::Model);
+    for (stack_bytes, guard_bytes) in [(STACK, LAYOUT_PAGE), (3 * STACK, 2 * LAYOUT_PAGE)] {
+        let t = templates();
+        let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
+        let config = PoolConfig {
+            stack_bytes,
+            guard_bytes,
+            ..config(5)
+        };
+        let mut pool = ThreadPool::new(&memory, plan(), &refs, config).unwrap();
+        let blocks: Vec<_> = (0..5).map(|_| pool.start().unwrap()).collect();
+        for block in blocks {
+            let end = block.stack().start().0 + block.stack().len();
+            assert!(end.is_multiple_of(LAYOUT_PAGE));
+            assert!(end.is_multiple_of(16));
+            pool.exit(block).unwrap();
+        }
+        pool.close().unwrap();
     }
 }
 

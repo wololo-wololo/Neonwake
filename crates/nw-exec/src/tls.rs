@@ -9,7 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nw_loader::container::dynamic::Tls;
 
+mod entry;
 mod pool;
+pub use entry::{
+    Arg, ArgBlock, EntryContext, EntryKind, EntryRequest, GuestCaller, MAX_ENTRY_AUXV,
+    MAX_ENTRY_FRAME_BYTES, MAX_ENTRY_STRINGS, RETURN_SENTINEL,
+};
 pub use pool::{
     DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, PoolCreateError,
     ThreadBlock, ThreadPool,
@@ -60,6 +65,14 @@ pub enum Error {
     Busy,
     /// A thread block from another pool or an earlier start.
     StaleThread,
+    /// Malformed entry request: a NUL inside a string, auxv type 0, a process
+    /// entry without an argument block, or a block register without a block.
+    Entry,
+    /// The entry frame does not fit the thread's stack.
+    Stack,
+    /// A return to the entry's sentinel with a stack pointer other than the
+    /// entry RSP + 8: the guest left its stack unbalanced.
+    UnbalancedReturn,
     Memory(nw_memory::Error),
     /// The operation failed with `cause`, and releasing its partial work also
     /// failed with `cleanup`. Pool construction retains the unfinished resource
@@ -89,6 +102,9 @@ impl Error {
             Self::Exhausted => "thread-pool-exhausted",
             Self::Busy => "thread-pool-busy",
             Self::StaleThread => "stale-thread-block",
+            Self::Entry => "entry-request",
+            Self::Stack => "entry-stack-overflow",
+            Self::UnbalancedReturn => "entry-unbalanced-return",
             Self::Memory(_) => "guest-memory-error",
             Self::Rollback { .. } => "thread-pool-rollback-failed",
         }
