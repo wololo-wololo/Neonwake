@@ -2,6 +2,7 @@
 //!
 //! [`discover`] creates no logical device and runs no GPU work.
 
+pub mod binding;
 mod check;
 mod gpu;
 pub mod guest;
@@ -79,6 +80,9 @@ pub enum Error {
     GuestInterface,
     /// The device fails a requirement of the mesh path, named by the rejection.
     UnsupportedMesh(mesh::Rejection),
+    /// The device lacks what [`binding`]'s descriptor ring needs; the
+    /// rejection names the first missing feature or limit.
+    UnsupportedBinding(binding::Rejection),
     Vulkan(vk::Result),
 }
 
@@ -132,6 +136,8 @@ pub struct Details {
     pub non_coherent_atom_size: u64,
     /// Format name and raw optimal-tiling `VkFormatFeatureFlags` bits.
     pub formats: Vec<(&'static str, u32)>,
+    /// `None` if the device lacks `VK_EXT_descriptor_buffer`.
+    pub descriptor_buffer: Option<binding::DescriptorBufferProfile>,
     uuid: DeviceUuid,
 }
 
@@ -407,6 +413,10 @@ impl Context {
         let has_barycentric = has(ash::khr::fragment_shader_barycentric::NAME);
         let has_quad_control = has(ash::khr::shader_quad_control::NAME);
         let has_mesh = has(ash::ext::mesh_shader::NAME);
+        let has_descriptor_buffer = has(ash::ext::descriptor_buffer::NAME);
+        let mut descriptor_buffer = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+        let mut descriptor_buffer_properties =
+            vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
         let mut quad_control = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
@@ -428,11 +438,14 @@ impl Context {
         if has_mesh {
             features = features.push_next(&mut mesh);
         }
+        if has_descriptor_buffer {
+            features = features.push_next(&mut descriptor_buffer);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
         // available. The chain holds distinct, correctly typed structures that
         // are exclusively borrowed for the call. The reconvergence,
-        // barycentric, quad-control and mesh structures are chained only when
-        // the device has their extensions.
+        // barycentric, quad-control, mesh and descriptor-buffer structures
+        // are chained only when the device has their extensions.
         unsafe {
             self.instance
                 .get_physical_device_features2(device, &mut features)
@@ -453,8 +466,11 @@ impl Context {
         if has_mesh {
             properties = properties.push_next(&mut mesh_properties);
         }
-        // SAFETY: as above, with distinct property structures; the mesh one
-        // only when the device has its extension.
+        if has_descriptor_buffer {
+            properties = properties.push_next(&mut descriptor_buffer_properties);
+        }
+        // SAFETY: as above, with distinct property structures. The mesh and
+        // descriptor-buffer ones are included only with their extensions.
         unsafe {
             self.instance
                 .get_physical_device_properties2(device, &mut properties)
@@ -541,6 +557,10 @@ impl Context {
                 "shaderSampledImageArrayNonUniformIndexing",
                 features12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
             ),
+            (
+                "descriptorBuffer",
+                has_descriptor_buffer && descriptor_buffer.descriptor_buffer == vk::TRUE,
+            ),
         ];
         let formats = [
             ("R8G8B8A8_UNORM", vk::Format::R8G8B8A8_UNORM),
@@ -553,6 +573,12 @@ impl Context {
                 .into_iter()
                 .filter_map(|(name, supported)| (!supported).then_some(name))
                 .collect(),
+            descriptor_buffer: has_descriptor_buffer.then(|| {
+                binding::DescriptorBufferProfile::new(
+                    &descriptor_buffer,
+                    &descriptor_buffer_properties,
+                )
+            }),
             uuid: DeviceUuid(properties11.device_uuid),
             subgroup_size: properties11.subgroup_size,
             min_subgroup_size: properties13.min_subgroup_size,
@@ -634,6 +660,7 @@ mod tests {
                 min_storage_buffer_alignment: 0,
                 non_coherent_atom_size: 0,
                 formats: Vec::new(),
+                descriptor_buffer: None,
             }),
         }
     }

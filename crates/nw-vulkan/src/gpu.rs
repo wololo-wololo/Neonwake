@@ -157,6 +157,27 @@ pub struct Features {
     /// Lets a pipeline have mesh stages. The caller must also pass
     /// `VK_EXT_mesh_shader` in the extensions.
     pub mesh_shader: bool,
+    /// Enables `bufferDeviceAddress` and `descriptorBuffer`, so resources
+    /// bind through [`crate::binding`]'s descriptor ring. Only
+    /// [`crate::binding::check`] makes the proof, from a profile that has
+    /// them. The caller must also pass `VK_EXT_descriptor_buffer` in the
+    /// extensions.
+    pub descriptor_buffer: Option<crate::binding::Supported>,
+    /// Enables the descriptor-indexing features of the binding-model
+    /// measurement's bindless option.
+    #[cfg(test)]
+    pub bindless: bool,
+}
+
+/// Whether `optional` asks for the measurement's bindless features.
+fn bindless(optional: &Features) -> bool {
+    #[cfg(test)]
+    return optional.bindless;
+    #[cfg(not(test))]
+    {
+        let _ = optional;
+        false
+    }
 }
 
 /// A child of a device, to be destroyed by its [`Gpu`].
@@ -324,7 +345,8 @@ impl Gpu {
     /// `VK_KHR_shader_maximal_reconvergence` if `optional` requests maximal
     /// reconvergence, `VK_KHR_fragment_shader_barycentric` if it requests
     /// fragment barycentrics, `VK_KHR_shader_quad_control` if it requests
-    /// quad control, and `VK_EXT_mesh_shader` if it requests mesh shaders.
+    /// quad control, `VK_EXT_mesh_shader` if it requests mesh shaders, and
+    /// `VK_EXT_descriptor_buffer` if it requests descriptor buffers.
     /// Unsupported presentation extensions are an error.
     pub unsafe fn new(
         context: Context,
@@ -376,10 +398,19 @@ impl Gpu {
             .pipeline_creation_cache_control(true);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(optional.shader_int64)
+            .shader_storage_buffer_array_dynamic_indexing(bindless(&optional))
             .vertex_pipeline_stores_and_atomics(optional.graphics_stores)
             .fragment_stores_and_atomics(optional.graphics_stores);
-        let mut timeline_features =
-            vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut timeline_features = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .buffer_device_address(optional.descriptor_buffer.is_some());
+        #[cfg(test)]
+        if optional.bindless {
+            timeline_features = timeline_features
+                .runtime_descriptor_array(true)
+                .descriptor_binding_storage_buffer_update_after_bind(true)
+                .descriptor_binding_partially_bound(true);
+        }
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
             .shader_maximal_reconvergence(true);
         let info = vk::DeviceCreateInfo::default()
@@ -408,6 +439,11 @@ impl Gpu {
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
         if optional.mesh_shader {
             info = info.push_next(&mut mesh);
+        }
+        let mut descriptor_buffer =
+            vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        if optional.descriptor_buffer.is_some() {
+            info = info.push_next(&mut descriptor_buffer);
         }
         // SAFETY: `physical` belongs to the live instance in `context`, by the
         // preconditions. This query has no other requirements.
@@ -642,6 +678,22 @@ impl Gpu {
         needs: vk::MemoryRequirements,
         required: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
+        // SAFETY: the same precondition.
+        unsafe { self.allocate_with(needs, required, vk::MemoryAllocateFlags::empty()) }
+    }
+
+    /// [`Self::allocate`] with allocation `flags`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::allocate`]. `DEVICE_ADDRESS` also needs
+    /// `bufferDeviceAddress` enabled.
+    unsafe fn allocate_with(
+        &mut self,
+        needs: vk::MemoryRequirements,
+        required: vk::MemoryPropertyFlags,
+        flags: vk::MemoryAllocateFlags,
+    ) -> Result<vk::DeviceMemory, Error> {
         self.ensure_open()?;
         if self.usage.allocations >= self.max_allocations
             || self.usage.allocated_bytes.checked_add(needs.size).is_none()
@@ -650,14 +702,19 @@ impl Gpu {
         }
         let kind = memory_type(&self.memory, needs.memory_type_bits, required)
             .ok_or(Error::NoMemoryType)?;
-        let info = vk::MemoryAllocateInfo::default()
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(flags);
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind);
+        if !flags.flags.is_empty() {
+            info = info.push_next(&mut flags);
+        }
         injected(Call::Allocate)?;
         // SAFETY: `vkAllocateMemory` needs a live device, a non-zero size and a
         // memory type that exists and needs no extra feature. Vulkan never
         // reports a required size of zero. `kind` indexes this device's list,
         // by the field invariant, and `memory_type` only accepts basic flags.
+        // A `DEVICE_ADDRESS` flag has its feature enabled, by the precondition.
         let memory = unsafe { self.device.allocate_memory(&info, None) }?;
         // SAFETY: `own` needs a new, unowned child, which `memory` is.
         let device_local = self.memory.memory_types[kind as usize]
@@ -679,7 +736,10 @@ impl Gpu {
     /// # Safety
     ///
     /// The caller must ensure that `size` is not zero, and that `usage` is a
-    /// non-empty combination of transfer, vertex, indirect and storage-buffer flags.
+    /// non-empty combination of transfer, vertex, indirect and storage-buffer flags,
+    /// and, only on a device with `descriptor_buffer` enabled, shader device
+    /// address and resource descriptor buffer flags. Memory of a buffer with a
+    /// shader device address is allocated with `DEVICE_ADDRESS`.
     ///
     /// If this succeeds, the buffer is live until batch retirement or owner finalization, and its
     /// memory has every `required` flag and at least `size` bytes.
@@ -702,8 +762,15 @@ impl Gpu {
         // SAFETY: `vkGetBufferMemoryRequirements` needs a live buffer of this
         // device, which was just created.
         let needs = unsafe { self.device.get_buffer_memory_requirements(handle) };
-        // SAFETY: `needs` came from a buffer of this device.
-        let memory = unsafe { self.allocate(needs, required) }?;
+        let flags = if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            vk::MemoryAllocateFlags::DEVICE_ADDRESS
+        } else {
+            vk::MemoryAllocateFlags::empty()
+        };
+        // SAFETY: `needs` came from a buffer of this device, and a device
+        // address flag only comes with `bufferDeviceAddress`, by the
+        // precondition.
+        let memory = unsafe { self.allocate_with(needs, required, flags) }?;
         // SAFETY: `vkBindBufferMemory` needs an unbound buffer and memory of an
         // allowed type, with enough space at an aligned offset. Both handles
         // are new, `allocate` guarantees the type and size, and 0 is aligned.
@@ -784,6 +851,27 @@ impl Gpu {
     /// of `buffer.size` bytes until the memory is unmapped or freed. The caller
     /// must not access those bytes while the device may be using them.
     unsafe fn map(&mut self, buffer: Buffer) -> Result<MappedMemory<'_>, Error> {
+        // SAFETY: the guard's preconditions satisfy the persistent map
+        // requirements. The guard unmaps before its borrow of self ends.
+        let pointer = unsafe { self.map_persistent(buffer) }?;
+        Ok(MappedMemory {
+            device: &self.device,
+            memory: buffer.memory,
+            pointer,
+        })
+    }
+
+    /// Maps the whole allocation without a scoped unmap guard. Freeing the
+    /// allocation unmaps it, including on owner finalization.
+    ///
+    /// # Safety
+    ///
+    /// The caller must pass the unmodified buffer of this owner, with live,
+    /// host-visible and currently unmapped memory. The returned pointer
+    /// covers `buffer.size` bytes until unmap, retirement or finalization.
+    /// Use the pointer only while the allocation lives, and only on ranges
+    /// with no overlapping device access. Initialize bytes before reading.
+    pub(crate) unsafe fn map_persistent(&mut self, buffer: Buffer) -> Result<*mut u8, Error> {
         self.ensure_open()?;
         // SAFETY: `vkMapMemory` needs live, host-visible, unmapped memory,
         // exclusive access to it, and a range inside it. The preconditions
@@ -797,11 +885,7 @@ impl Gpu {
                 vk::MemoryMapFlags::empty(),
             )
         }?;
-        Ok(MappedMemory {
-            device: &self.device,
-            memory: buffer.memory,
-            pointer: pointer.cast(),
-        })
+        Ok(pointer.cast())
     }
 
     /// # Safety
@@ -1063,6 +1147,59 @@ impl Gpu {
             Ok(())
         }
     }
+
+    /// The device address of `buffer`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `buffer` is live on `self` and came from
+    /// [`Self::buffer`] with `SHADER_DEVICE_ADDRESS` usage, which needs
+    /// `bufferDeviceAddress` enabled.
+    pub unsafe fn address(&self, buffer: Buffer) -> Result<u64, Error> {
+        self.ensure_open()?;
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer.handle);
+        // SAFETY: `vkGetBufferDeviceAddress` needs the feature and a live
+        // buffer of this device with device-address usage, bound to memory
+        // allocated with `DEVICE_ADDRESS`, which `Self::buffer` does for it.
+        Ok(unsafe { self.device.get_buffer_device_address(&info) })
+    }
+
+    /// The `VK_EXT_descriptor_buffer` functions of this device. They exist
+    /// only if `new` enabled the extension.
+    pub fn descriptor_buffer(&self) -> Result<ash::ext::descriptor_buffer::Device, Error> {
+        self.ensure_open()?;
+        Ok(ash::ext::descriptor_buffer::Device::new(
+            &self.context().instance,
+            &self.device,
+        ))
+    }
+
+    /// Waits for `value` with a host wait. After [`TIMEOUT_NS`] it fails
+    /// with `Vulkan(TIMEOUT)`, and the work stays pending.
+    pub fn wait(&mut self, value: u64) -> Result<u64, Error> {
+        self.ensure_open()?;
+        if value > self.latest {
+            return Err(Error::CompletionUnknown);
+        }
+        injected(Call::Wait)?;
+        let semaphores = [self.timeline];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: `vkWaitSemaphores` needs live timeline semaphores of this
+        // device, which the field invariant gives. Waiting at most for
+        // `latest` waits only for a signal that was submitted.
+        unsafe { self.device.wait_semaphores(&info, TIMEOUT_NS) }?;
+        self.observed = self.observed.max(value);
+        if value == self.latest {
+            self.in_flight = false;
+        }
+        // A later value observed by a counter query may have signaled after
+        // the host wait. Return only the prefix covered by that wait.
+        Ok(value)
+    }
+
     pub fn completed(&mut self) -> Result<u64, Error> {
         if self.unknown {
             return Err(Error::CompletionUnknown);

@@ -7,7 +7,7 @@ use nw_shader::{
     memory::{self, Snapshot},
     resources::{ResourceSnapshot, ShaderResourcePlan, ShaderStage},
     spirv::{self, Module, status},
-    ssa::{Function, Op, Type, Value},
+    ssa::{Function, Op, Stage, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
         float_programs, int_programs, paired_waves, partial_waves,
@@ -16,6 +16,7 @@ use nw_shader::{
 };
 use nw_vulkan::{
     Error,
+    binding::{Dispatch, MAX_RECORDS, RingStats, run_compute_batch},
     guest::{GuestBuffer, GuestRun, ResolvedTable, run_compute},
 };
 
@@ -1860,8 +1861,9 @@ fn wave64_groups_past_the_first_have_their_workgroup_id() {
 /// Compiles each authored compute and graphics fixture through the module
 /// cache, cold (an empty cache) and warm (a hit), then creates and runs its
 /// pipeline twice on each device: the compile stages and the driver's
-/// pipeline creation time, first and repeated (each run is a new device with
-/// no `VkPipelineCache`, so a faster repeat is the driver's own cache). The
+/// pipeline creation time, first and repeated. Each device starts with an
+/// empty application Vulkan pipeline cache. The driver's own cache may
+/// affect subsequent timings. The
 /// compute results must still match the independent expectations. Run with
 /// `cargo test -p nw-vulkan --release --locked --test guest -- --ignored
 /// --nocapture compile_and_pipeline_creation_report`.
@@ -2017,4 +2019,152 @@ fn compile_and_pipeline_creation_report() {
         }
     }
     assert!(ran > 0, "no device created a pipeline");
+}
+
+/// `DISPATCHES` dispatches of one lowered program, each with its own input,
+/// output and control record, and the interpreter's output for each.
+fn batch(wave: u32, dispatches: usize) -> (Lowered, Vec<Dispatch>, Vec<Vec<u32>>) {
+    let program = int_programs::int_ops(wave);
+    let lowered = lower_program(&program, wave, [program.lanes as u32, 1, 1]);
+    let test = program.io_test(wave);
+    let mut seed = 0x2545_F491u32;
+    let mut expected = Vec::with_capacity(dispatches);
+    let list = (0..dispatches)
+        .map(|_| {
+            let input: Vec<u32> = (0..program.input.len())
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                })
+                .collect();
+            expected.push(test.run_workgroup(&input).unwrap());
+            Dispatch {
+                user_data: lowered.user_data.clone(),
+                table: lowered.table.clone(),
+                buffers: buffers(&lowered, &input, program.lanes),
+            }
+        })
+        .collect();
+    (lowered, list, expected)
+}
+
+#[test]
+fn batch_inputs_are_checked_before_any_device_work() {
+    // Each rejection happens before a Vulkan loader or device is touched, so
+    // this runs without one.
+    let (lowered, list, _) = batch(32, 2);
+    let reject = |dispatches: &[Dispatch], groups, records, per_submit| {
+        run_compute_batch(0, &lowered.module, dispatches, groups, records, per_submit).unwrap_err()
+    };
+    assert_eq!(reject(&[], 1, 4, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 0, 4, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, 0, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, MAX_RECORDS + 1, 1), Error::GuestInterface);
+    assert_eq!(reject(&list, 1, 4, 0), Error::GuestInterface);
+    // A submission's records must all fit the ring at once.
+    assert_eq!(reject(&list, 1, 4, 5), Error::GuestInterface);
+    // Bindings of one dispatch may not alias: each is a separate range.
+    let mut aliased = list.clone();
+    let input = aliased[0].buffers[0].clone();
+    aliased[0].buffers[1] = input;
+    assert_eq!(reject(&aliased, 1, 4, 1), Error::GuestInterface);
+
+    let vertex = nw_shader::testing::graphics_programs::module(32, Stage::Vertex).unwrap();
+    assert_eq!(
+        run_compute(usize::MAX, &vertex, &[], &ResolvedTable::empty(), &[], 1).unwrap_err(),
+        Error::GuestInterface,
+    );
+    let empty = Dispatch {
+        user_data: Vec::new(),
+        table: ResolvedTable::empty(),
+        buffers: Vec::new(),
+    };
+    assert_eq!(
+        run_compute_batch(usize::MAX, &vertex, &[empty], 1, 1, 1).unwrap_err(),
+        Error::GuestInterface,
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn batched_dispatches_rebind_through_the_descriptor_ring() {
+    // 16 records for 256 dispatches, 4 per submission: every record is
+    // reused 15 times, each only after the submission that used it retired.
+    // Every third dispatch binds its output 4 KiB away from the base its V#
+    // names, so its status must be `BINDING_BASE` and its output untouched:
+    // a status read from the wrong record, or before it retired, differs.
+    const DISPATCHES: usize = 256;
+    const RECORDS: usize = 16;
+    const PER_SUBMIT: usize = 4;
+    let (mut ran, mut paired) = (0, 0);
+    for (device, wave) in (0..devices()).flat_map(|device| [32, 64].map(|wave| (device, wave))) {
+        let (lowered, mut list, expected) = batch(wave, DISPATCHES);
+        let module = module_for(device, &lowered);
+        let mode = module.interface().wave_lowering;
+        let out = lowered
+            .bases
+            .iter()
+            .position(|&b| b == OUTPUT_BASE)
+            .unwrap();
+        let moved = |k: usize| k % 3 == 1;
+        for (k, dispatch) in list.iter_mut().enumerate() {
+            if moved(k) {
+                dispatch.buffers[out].base += 0x1000;
+            }
+        }
+        let run = match run_compute_batch(device, module, &list, 1, RECORDS, PER_SUBMIT) {
+            Ok(run) => run,
+            Err(Error::UnsupportedWave) => {
+                assert_ne!(mode, Some(WaveLowering::Paired), "device {device}");
+                eprintln!("device {device}: skipped, cannot run wave{wave}");
+                continue;
+            }
+            Err(Error::UnsupportedBinding(rejection)) => {
+                eprintln!("device {device}: wave{wave} skipped, {rejection}");
+                continue;
+            }
+            Err(error) => panic!("device {device}: {error:?}"),
+        };
+        assert!(run.messages.is_empty(), "{:?}", run.messages);
+        for (k, expected) in expected.iter().enumerate() {
+            let (status, expected) = if moved(k) {
+                (status::BINDING_BASE, &list[k].buffers[out].words)
+            } else {
+                (0, expected)
+            };
+            assert_eq!(run.status[k], status, "device {device}: dispatch {k}");
+            assert_eq!(
+                &run.buffers[k][out], expected,
+                "device {device}: dispatch {k}"
+            );
+        }
+        let bindings = 1 + lowered.bases.len() as u64;
+        assert_eq!(
+            RingStats {
+                waits: 0,
+                ..run.stats
+            },
+            RingStats {
+                records: RECORDS,
+                submissions: (DISPATCHES / PER_SUBMIT) as u64,
+                waits: 0,
+                reused: (DISPATCHES - RECORDS) as u64,
+                descriptor_writes: DISPATCHES as u64 * bindings,
+            }
+        );
+        // The ring only frees records by waiting, so a full ring waited.
+        assert!(run.stats.waits > 0);
+        eprintln!(
+            "device {device} wave{wave} {mode:?} {:?}: {:?}",
+            run.profile.api, run.stats
+        );
+        ran += 1;
+        paired += usize::from(mode == Some(WaveLowering::Paired));
+    }
+    assert!(ran > 0, "no device ran the batch");
+    if paired == 0 {
+        eprintln!("no descriptor-buffer device selected Paired");
+    }
 }

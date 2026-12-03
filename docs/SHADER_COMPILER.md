@@ -387,6 +387,10 @@ a read of one gives 0 and sets `ABSENT_LANE`.
 `guest::run_compute` binds guest memory: bindings with the same base, length and
 words share one host buffer, so a store through one is seen through the other, and
 any other overlap between bindings is rejected with `Error::GuestInterface`.
+`binding::run_compute_batch` binds the same layout through a
+`VK_EXT_descriptor_buffer` ring, many dispatches per submission, without
+creating a descriptor set per dispatch; the emitted modules are unchanged (see
+[GPU scheduling](GPU_SCHEDULING.md)).
 
 **Floats.** The IR's float operations are exact IEEE: round to nearest even,
 denormals kept, and `interp` computes them with Rust's f32 operations. The

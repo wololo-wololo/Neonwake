@@ -8,6 +8,7 @@
 use ash::vk;
 use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
+use nw_shader::ssa::Stage;
 use std::time::{Duration, Instant};
 
 use crate::check::{
@@ -37,8 +38,8 @@ pub struct GuestRun {
     /// Validation messages. A run with any is not a pass.
     pub messages: Vec<String>,
     /// Driver time to create the pipeline: its layouts, shader module and
-    /// `vkCreateComputePipelines`, with no `VkPipelineCache` (a driver's own
-    /// cache may still apply).
+    /// `vkCreateComputePipelines` with the device's initially empty Vulkan
+    /// pipeline cache. Driver-managed reuse may also apply.
     pub pipeline: Duration,
 }
 
@@ -88,7 +89,7 @@ impl ResolvedTable {
 }
 
 /// Largest storage buffer every device can bind (`maxStorageBufferRange`).
-const MAX_BUFFER_BYTES: usize = 1 << 27;
+pub(crate) const MAX_BUFFER_BYTES: usize = 1 << 27;
 
 /// Runs `module` as `groups` workgroups on the device at `index` in
 /// [`crate::discover`] order. `user_data` must hold the module's user-data
@@ -115,6 +116,9 @@ pub fn run_compute(
     groups: u32,
 ) -> Result<GuestRun, Error> {
     let interface = module.interface();
+    if interface.stage != Stage::Compute {
+        return Err(Error::GuestInterface);
+    }
     let control = control_words(interface, user_data, table.words(), buffers)?;
     let shared = shared_bindings(buffers)?;
     if !(1..=65535).contains(&groups) {
@@ -129,14 +133,7 @@ pub fn run_compute(
         messages,
     } = open(index)?;
     let subgroup = check_support(&profile, &limits, interface)?;
-    let features = Features {
-        subgroup_size_control: true,
-        compute_full_subgroups: true,
-        shader_int64: interface.int64,
-        maximal_reconvergence: true,
-        zero_initialize_workgroup_memory: interface.lds_bytes > 0,
-        ..Features::default()
-    };
+    let features = compute_features(interface);
     let extensions = [ash::khr::shader_maximal_reconvergence::NAME];
     // SAFETY: `open` gives a `physical` from `context` with a supported
     // profile, which means Vulkan 1.3 with the features `Gpu::new` always
@@ -169,21 +166,34 @@ pub fn run_compute(
     })
 }
 
+/// The device features a compute module with `interface` needs, once
+/// [`check_support`] found them supported.
+pub(crate) fn compute_features(interface: &Interface) -> Features {
+    Features {
+        subgroup_size_control: true,
+        compute_full_subgroups: true,
+        shader_int64: interface.int64,
+        maximal_reconvergence: true,
+        zero_initialize_workgroup_memory: interface.lds_bytes > 0,
+        ..Features::default()
+    }
+}
+
 /// A device [`open`] found: the one profiled at its index, with Vulkan 1.3
 /// and a graphics and compute queue family.
-struct Opened {
-    context: Context,
-    physical: vk::PhysicalDevice,
-    profile: Profile,
-    family: u32,
-    limits: vk::PhysicalDeviceLimits,
-    messages: Messages,
+pub(crate) struct Opened {
+    pub(crate) context: Context,
+    pub(crate) physical: vk::PhysicalDevice,
+    pub(crate) profile: Profile,
+    pub(crate) family: u32,
+    pub(crate) limits: vk::PhysicalDeviceLimits,
+    pub(crate) messages: Messages,
 }
 
 /// Opens the device at `index` in [`crate::discover`] order, under
 /// validation. Fails with [`Error::UnsupportedDevice`] unless its profile is
 /// supported and it has a graphics and compute queue family.
-fn open(index: usize) -> Result<Opened, Error> {
+pub(crate) fn open(index: usize) -> Result<Opened, Error> {
     let expected = profiles(true)?;
     let context = Context::new(true, false)?;
     let devices = context.devices()?;
@@ -213,7 +223,7 @@ fn open(index: usize) -> Result<Opened, Error> {
 
 /// The control binding's words: status, user data, each bound base, then the
 /// flattened table.
-fn control_words(
+pub(crate) fn control_words(
     interface: &Interface,
     user_data: &[u32],
     table: &[u32],
@@ -245,7 +255,7 @@ fn control_words(
 /// For each binding, the index of the first binding naming the same guest
 /// range, which it shares a host buffer with. O(b log b + w) time and O(b)
 /// memory for b bindings and w words. Callers reject empty bindings first.
-fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
+pub(crate) fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
     // A binding holds at most 2^27 bytes, so its end fits in a u128.
     let range = |b: &GuestBuffer| {
         let start = u128::from(b.base);
@@ -286,15 +296,18 @@ fn shared_bindings(buffers: &[GuestBuffer]) -> Result<Vec<usize>, Error> {
 /// the one [`nw_shader::wave::select`] picks for the device and its guest
 /// workgroup (which includes the host workgroup's limits) and is
 /// implemented, and the device has every subgroup operation and feature the
-/// module uses; with [`Error::GuestInterface`] for a module without a compute
-/// wave lowering or whose host workgroup is not the lowering's; and with
+/// module uses; with [`Error::GuestInterface`] for a non-compute module, one
+/// without a compute wave lowering or with an invalid host workgroup; and with
 /// [`Error::UnsupportedDevice`] unless its LDS, float controls and bindings
 /// fit. Returns the subgroup size the pipeline must require.
-fn check_support(
+pub(crate) fn check_support(
     profile: &Profile,
     limits: &vk::PhysicalDeviceLimits,
     interface: &Interface,
 ) -> Result<u32, Error> {
+    if interface.stage != Stage::Compute {
+        return Err(Error::GuestInterface);
+    }
     let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
     let feature = |name| has_feature(details, name);
     let compute = vk::ShaderStageFlags::COMPUTE;
@@ -310,7 +323,7 @@ fn check_support(
         return Err(Error::GuestInterface);
     }
     let selected = nw_shader::wave::select(
-        nw_shader::ssa::Stage::Compute,
+        Stage::Compute,
         interface.wave_size,
         threads,
         &details.waves(),
@@ -526,8 +539,8 @@ pub struct GraphicsRun {
     /// Validation messages. A run with any is not a pass.
     pub messages: Vec<String>,
     /// Driver time to create the pipeline: its set and pipeline layouts, both
-    /// shader modules and `vkCreateGraphicsPipelines`, with no `VkPipelineCache` (a driver's own
-    /// cache may still apply).
+    /// shader modules and `vkCreateGraphicsPipelines` with the device's
+    /// initially empty Vulkan pipeline cache. Driver-managed reuse may apply.
     pub pipeline: Duration,
 }
 
@@ -899,6 +912,27 @@ mod tests {
         assert_eq!(
             check_support(&profile, &vk::PhysicalDeviceLimits::default(), &interface),
             Err(Error::GuestInterface),
+        );
+    }
+
+    #[test]
+    fn compute_admission_rejects_mesh_stage_with_compute_shaped_workgroup() {
+        let profile = wave_device(32, 64, "");
+        let mut interface = compute_module(64).interface().clone();
+        let limits = vk::PhysicalDeviceLimits {
+            max_compute_shared_memory_size: 49152,
+            max_per_stage_descriptor_storage_buffers: 16,
+            max_descriptor_set_storage_buffers: 16,
+            max_per_stage_resources: 16,
+            ..Default::default()
+        };
+        assert_eq!(check_support(&profile, &limits, &interface), Ok(64));
+        // Native mesh lowering uses the same subgroup and workgroup shape,
+        // but a mesh entry point must not reach a compute pipeline.
+        interface.stage = Stage::Geometry;
+        assert_eq!(
+            check_support(&profile, &limits, &interface),
+            Err(Error::GuestInterface)
         );
     }
 
