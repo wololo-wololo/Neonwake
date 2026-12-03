@@ -132,7 +132,9 @@ shaders. `nw_vulkan::mesh` holds the device side:
   `VK_EXT_mesh_shader`, `meshShader`, `maxMeshWorkGroupSize[0..3]`,
   `maxMeshWorkGroupInvocations`, `maxMeshOutputVertices`, `maxMeshOutputPrimitives`,
   `maxMeshOutputComponents`, `maxMeshSharedMemorySize`,
-  `maxMeshPayloadAndSharedMemorySize`, `maxMeshOutputMemorySize`,
+  `maxMeshPayloadAndSharedMemorySize`, `shaderZeroInitializeWorkgroupMemory` when the
+  module zero-initializes workgroup memory (lowered guest LDS does, like the compute
+  path), `maxMeshOutputMemorySize`,
   `maxMeshPayloadAndOutputMemorySize`; with a required subgroup size,
   `subgroupSizeControl`, `MESH` in `requiredSubgroupSizeStages`, a power of two in the
   device's range and `maxComputeWorkgroupSubgroups` (which Vulkan also applies to mesh
@@ -151,7 +153,8 @@ shaders. `nw_vulkan::mesh` holds the device side:
   and primitives) has 32768 output bytes, or 128 bytes per vertex and primitive pair.
   `CullPrimitiveEXT` takes 16 of them, which leaves 112 per vertex: `Position` and six
   params. More exports need a smaller guest subgroup.
-- `meshShader` and `computeFullSubgroups` are enabled at device creation only when a
+- `meshShader`, `computeFullSubgroups` and, when requested,
+  `shaderZeroInitializeWorkgroupMemory` are enabled at device creation only when a
   caller asks, after the gate accepted the device; other checks never enable them.
   Mesh pipelines have mesh and fragment stages, no vertex input or input assembly, and
   dynamic rendering; the mesh stage can require a subgroup size and full subgroups.

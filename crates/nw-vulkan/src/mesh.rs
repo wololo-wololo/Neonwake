@@ -94,6 +94,9 @@ pub struct Requirements {
     pub primitive_output_bytes: u32,
     /// Bytes of `Workgroup` variables.
     pub shared_memory_bytes: u32,
+    /// Whether a `Workgroup` variable has a zero initializer, as lowered
+    /// guest LDS does.
+    pub zero_initialize_workgroup_memory: bool,
     /// The host subgroup size the pipeline requires, if any.
     pub subgroup_size: Option<u32>,
     /// Whether the pipeline requires full subgroups.
@@ -251,6 +254,9 @@ pub fn check(profile: &Profile, required: &Requirements) -> Result<(), Rejection
         mesh.max_mesh_payload_and_shared_memory_size.into(),
         shared,
     )?;
+    if required.zero_initialize_workgroup_memory {
+        feature(details, "shaderZeroInitializeWorkgroupMemory")?;
+    }
     let output = required.output_memory(mesh);
     limit(
         "maxMeshOutputMemorySize",
@@ -324,6 +330,7 @@ mod tests {
             ("subgroupSizeControl", true),
             ("computeFullSubgroups", true),
             ("shaderMaximalReconvergence", true),
+            ("shaderZeroInitializeWorkgroupMemory", true),
         ];
         details.subgroup_size = 32;
         details.min_subgroup_size = 32;
@@ -367,6 +374,8 @@ mod tests {
             vertex_output_bytes: 112,
             primitive_output_bytes: 16,
             shared_memory_bytes: 16384,
+            // Lowered guest LDS is zero-initialized.
+            zero_initialize_workgroup_memory: true,
             subgroup_size: Some(32),
             full_subgroups: true,
             subgroup_operations: (Ops::BASIC | Ops::BALLOT).as_raw(),
@@ -422,6 +431,7 @@ mod tests {
         mesh(&mut profile).mesh_shader = false;
         assert_eq!(rejected(&profile, &required), "meshShader is not supported");
         for name in [
+            "shaderZeroInitializeWorkgroupMemory",
             "subgroupSizeControl",
             "computeFullSubgroups",
             "shaderMaximalReconvergence",
@@ -618,6 +628,7 @@ mod tests {
             full_subgroups: false,
             subgroup_operations: 0,
             maximal_reconvergence: false,
+            zero_initialize_workgroup_memory: false,
             ..requirements()
         };
         assert_eq!(check(&profile, &required), Ok(()));

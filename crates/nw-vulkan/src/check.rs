@@ -857,6 +857,8 @@ fn mesh_requirements(profile: &Profile) -> mesh::Requirements {
         primitive_output_bytes: 16,
         // `vec2 positions[6]` and `uvec2 counts`.
         shared_memory_bytes: 56,
+        // `mesh.mesh` declares no initializers.
+        zero_initialize_workgroup_memory: false,
         subgroup_size: Some(MESH_INVOCATIONS.min(max)),
         full_subgroups: true,
         subgroup_operations: (vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT)
@@ -1269,6 +1271,7 @@ unsafe fn run(
                 subgroup_size_control: required.subgroup_size.is_some(),
                 full_subgroups: required.full_subgroups,
                 maximal_reconvergence: required.maximal_reconvergence,
+                zero_initialize_workgroup_memory: required.zero_initialize_workgroup_memory,
                 ..Features::default()
             },
         ),
@@ -1558,12 +1561,18 @@ mod tests {
         assert_eq!(required.vertex_output_bytes, 16 * vertex);
         assert_eq!(required.primitive_output_bytes, 16 * primitive);
         assert_eq!(required.subgroup_operations, module.subgroup_operations);
+        assert_eq!(
+            required.zero_initialize_workgroup_memory,
+            module.zero_initialized
+        );
     }
 
     /// What [`mesh_requirements`] must state about a mesh module.
     struct MeshModule {
         /// Bytes of all `Workgroup` variables.
         shared_bytes: u32,
+        /// Whether a `Workgroup` variable has an initializer.
+        zero_initialized: bool,
         /// Per-vertex and per-primitive outputs, without primitive indices.
         outputs: [u32; 2],
         /// `VkSubgroupFeatureFlags` bits of the declared subgroup capabilities.
@@ -1605,6 +1614,7 @@ mod tests {
             let mut pointers = HashMap::new();
             let mut module = Self {
                 shared_bytes: 0,
+                zero_initialized: false,
                 outputs: [0; 2],
                 subgroup_operations: 0,
             };
@@ -1648,6 +1658,8 @@ mod tests {
                     }
                     VARIABLE if o[2] == WORKGROUP => {
                         module.shared_bytes += sizes[&pointers[&o[0]]];
+                        // The optional fourth operand is the initializer.
+                        module.zero_initialized |= o.len() > 3;
                     }
                     VARIABLE
                         if o[2] == OUTPUT && !decorated(o[1], &[BUILT_IN, PRIMITIVE_INDICES]) =>
