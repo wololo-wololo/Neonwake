@@ -1,5 +1,9 @@
 //! Disposable worker: authored diagnostics only, no executable-file argument.
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "nw-exec-probe/containment.rs"]
+mod containment;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn main() {
     if let Err(error) = worker() {
         eprintln!("{}", error.code());
@@ -32,7 +36,14 @@ fn worker() -> Result<(), nw_exec::Error> {
         time::Instant,
     };
     let handler = FaultHandler::install().map_err(|_| Error::Host)?;
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = containment::run(&raw) {
+        return result.and_then(|()| handler.close().map_err(|_| Error::Host));
+    }
+    let args: Vec<_> = raw
+        .into_iter()
+        .map(|arg| arg.into_string().map_err(|_| Error::UnsupportedInstruction))
+        .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
         Some("illegal" | "access" | "divide" | "stack") => {
             let mode = args[0].clone();

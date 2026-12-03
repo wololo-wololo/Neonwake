@@ -16,6 +16,8 @@ pub mod native;
 mod platform;
 #[cfg(test)]
 mod tests;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod worker;
 
 fn failure(point: &str) -> io::Result<()> {
     #[cfg(feature = "fault-injection")]

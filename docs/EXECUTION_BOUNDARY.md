@@ -153,7 +153,9 @@ back-edge to 64 (74), a forward branch to its rel32 form,
 and an import call to 65 (its site number, the call and the poll after it), under the same per-function cap. AVX/AVX-512,
 arbitrary indirect control flow, general native data pointers and guest unwinding
 are not supported. An explicit diagnostic wait import requires cancellation; the
-test supervisor enforces a 120-second worker deadline (over 100 times the normal run), always reaps killed workers and reports the worker's status, elapsed time, stdout and stderr on any failure.
+[worker supervisor](WORKER_CONTAINMENT.md) enforces a 120-second test deadline.
+It bounds both capture and termination observation, and reports elapsed time,
+exit status, and incomplete output separately.
 
 For H loaded segments, F declared functions, B audited input bytes and I import
 calls, planning costs O(H log H + F log F + B + (F + I) log H + I log I) time and
