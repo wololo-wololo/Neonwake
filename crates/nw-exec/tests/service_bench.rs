@@ -2,9 +2,9 @@
 //! dispatch round trips, marshalling per argument kind, guest clock reads,
 //! waits and file reads. Each row reports p50/p95/p99 latency, process CPU
 //! time per operation, context switches where the OS reports them cheaply,
-//! and heap allocations. Model port only. Every benchmark is ignored, so CI
-//! time is unchanged. Run them one at a time in release (the counters are
-//! process-wide):
+//! and heap allocations. Model port only. Every benchmark is ignored, so no
+//! benchmark runs in CI (the binary is still built). Run them one at a time
+//! in release (the counters are process-wide):
 //!
 //! `cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --test-threads=1`
 //!
@@ -104,9 +104,14 @@ mod host {
             assert_ne!(ok, 0, "QueryThreadCycleTime failed");
             cycles
         }
-        /// Cycles per nanosecond: the highest of five 10 ms busy waits, so a
-        /// preempted wait (fewer cycles) does not count.
-        fn rate() -> f64 {
+        /// Cycles per nanosecond. Thread and process cycle times count the
+        /// invariant TSC, so this is its fixed rate (3.798 on the machine the
+        /// doc records, the 3.8 GHz base clock), not the momentary core
+        /// clock. A busy wait's cycles over its wall time can only fall
+        /// short of the rate, when the thread is preempted and the wall time
+        /// runs on without it, never exceed it, so the highest of five
+        /// 10 ms waits is the best estimate.
+        pub fn rate() -> f64 {
             static RATE: OnceLock<f64> = OnceLock::new();
             *RATE.get_or_init(|| {
                 (0..5)
@@ -182,19 +187,27 @@ mod host {
             None
         }
     }
+    #[cfg(windows)]
+    pub use os::rate;
     pub use os::{cpu_ns, switches};
 }
 
-/// Counters at one instant.
+/// Counters at one instant, and what reading the CPU counter costs now.
 #[derive(Clone, Copy)]
 struct Probe {
     at: Instant,
     cpu: Option<f64>,
     switches: Option<f64>,
     allocations: u64,
+    /// CPU time of one counter read, measured just before this probe with
+    /// the threads that are live now (it depends on their number), and half
+    /// the spread of those measurements.
+    read_cpu: f64,
+    read_noise: f64,
 }
 impl Probe {
     fn now() -> Self {
+        let (read_cpu, read_noise) = Self::read_cost();
         let allocations = ALLOCATIONS.load(Ordering::Relaxed);
         let cpu = host::cpu_ns();
         let switches = host::switches();
@@ -203,46 +216,48 @@ impl Probe {
             cpu,
             switches,
             allocations,
+            read_cpu,
+            read_noise,
         }
+    }
+    /// The median and half the range of five back-to-back counter reads.
+    /// On Windows one `QueryProcessCycleTime` costs 5-15 us, depending on
+    /// how many threads the process has.
+    fn read_cost() -> (f64, f64) {
+        let mut reads: Vec<f64> = (0..5)
+            .filter_map(|_| Some(-host::cpu_ns()? + host::cpu_ns()?))
+            .collect();
+        if reads.is_empty() {
+            return (0.0, 0.0);
+        }
+        reads.sort_by(f64::total_cmp);
+        (reads[2], (reads[4] - reads[0]) / 2.0)
     }
     /// What the process spent since this probe. CPU time is net of one
-    /// probe pair's own CPU time (`probe_cpu`).
+    /// counter read (the end of the first read and the start of the
+    /// second fall inside the span); `noise` carries its uncertainty.
     fn cost(self) -> Cost {
-        let cost = self.raw();
-        Cost {
-            cpu: cost.cpu.map(|c| (c - probe_cpu()).max(0.0)),
-            ..cost
-        }
-    }
-    fn raw(self) -> Cost {
         let at = Instant::now();
         let cpu = host::cpu_ns();
         let switches = host::switches();
         let allocations = ALLOCATIONS.load(Ordering::Relaxed);
         Cost {
             wall: nanos(at - self.at),
-            cpu: cpu.zip(self.cpu).map(|(b, a)| b - a),
+            cpu: cpu
+                .zip(self.cpu)
+                .map(|(b, a)| (b - a - self.read_cpu).max(0.0)),
+            noise: self.read_noise,
             switches: switches.zip(self.switches).map(|(b, a)| b - a),
             allocations: (allocations - self.allocations) as f64,
         }
     }
 }
-/// The CPU time one probe pair itself costs: the median of 101 empty pairs,
-/// measured once per process. On Windows `QueryProcessCycleTime` costs
-/// several microseconds, which single-operation probes would otherwise
-/// count as work.
-fn probe_cpu() -> f64 {
-    static CPU: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *CPU.get_or_init(|| {
-        let mut pairs: Vec<f64> = (0..101).filter_map(|_| Probe::now().raw().cpu).collect();
-        pairs.sort_by(f64::total_cmp);
-        pairs.get(pairs.len() / 2).copied().unwrap_or(0.0)
-    })
-}
 #[derive(Clone, Copy, Default)]
 struct Cost {
     wall: f64,
     cpu: Option<f64>,
+    /// Uncertainty of `cpu` from the probe's own counter reads.
+    noise: f64,
     switches: Option<f64>,
     allocations: f64,
 }
@@ -254,7 +269,9 @@ struct Row {
     cost: Cost,
     ops: f64,
 }
-const HEADER: &str = "p50 | p95 | p99 | n | CPU/op | CPU/wall | switches/op | allocations/op";
+/// p95 and p99 are printed only from 100 samples up; below that they would
+/// be the maximum under another name.
+const HEADER: &str = "p50 | p95 | p99 | max | n | CPU/op | CPU/wall | switches/op | allocations/op";
 impl Row {
     fn add(&mut self, cost: Cost, ops: u64) {
         let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
@@ -265,6 +282,7 @@ impl Row {
         self.cost = Cost {
             wall: self.cost.wall + cost.wall,
             cpu: sum(self.cost.cpu, cost.cpu),
+            noise: self.cost.noise + cost.noise,
             switches: sum(self.cost.switches, cost.switches),
             allocations: self.cost.allocations + cost.allocations,
         };
@@ -280,33 +298,56 @@ impl Row {
         sorted.sort_by(f64::total_cmp);
         Self::percentile(&sorted, 0.5)
     }
+    /// CPU per operation; marked `~` with its uncertainty when the probes'
+    /// own reads could move it by more than 10%.
+    fn cpu(&self) -> String {
+        let Some(cpu) = self.cost.cpu.filter(|_| self.ops > 0.0) else {
+            return "-".into();
+        };
+        let (per, noise) = (cpu / self.ops, self.cost.noise / self.ops);
+        if noise > 0.1 * per {
+            format!("~{} +/- {}", time(per), time(noise))
+        } else {
+            time(per)
+        }
+    }
     fn print(&self, name: &str, extra: &[String]) {
         let mut sorted = self.samples.clone();
         sorted.sort_by(f64::total_cmp);
-        let per = |v: Option<f64>, show: fn(f64) -> String| {
-            v.filter(|_| self.ops > 0.0)
-                .map_or("-".into(), |v| show(v / self.ops))
+        let per = |v: f64| format!("{:.2}", v / self.ops);
+        let tail = |q| {
+            if sorted.len() >= 100 {
+                time(Self::percentile(&sorted, q))
+            } else {
+                "-".into()
+            }
         };
         let mut columns = extra.to_vec();
         columns.extend([
             time(Self::percentile(&sorted, 0.5)),
-            time(Self::percentile(&sorted, 0.95)),
-            time(Self::percentile(&sorted, 0.99)),
+            tail(0.95),
+            tail(0.99),
+            time(sorted[sorted.len() - 1]),
             sorted.len().to_string(),
-            per(self.cost.cpu, time),
+            self.cpu(),
             self.cost
                 .cpu
                 .filter(|_| self.cost.wall > 0.0)
                 .map_or("-".into(), |c| format!("{:.2}", c / self.cost.wall)),
-            per(self.cost.switches, |v| format!("{v:.2}")),
-            per(Some(self.cost.allocations), |v| format!("{v:.2}")),
+            self.cost
+                .switches
+                .filter(|_| self.ops > 0.0)
+                .map_or("-".into(), per),
+            if self.ops > 0.0 {
+                per(self.cost.allocations)
+            } else {
+                "-".into()
+            },
         ]);
         println!("| {name} | {} |", columns.join(" | "));
     }
 }
 fn header(title: &str, extra: &str) {
-    // Measured before the row, so its probes are not inside a measurement.
-    probe_cpu();
     let extra = if extra.is_empty() {
         String::new()
     } else {
@@ -403,11 +444,18 @@ fn bench_registry_and_preflight() {
     // Samples: one build each.
     const BUILDS: u64 = 101;
     header("Registry::new (per build)", "P");
-    // One probe pair's own CPU time, which `Cost` subtracts. Single
-    // operations are still timed with `Instant` and probed once per row.
+    // Single operations are timed with `Instant` and probed once per row,
+    // so the probe's own counter reads are spread over many operations.
+    #[cfg(windows)]
     println!(
-        "| probe pair CPU (subtracted from every row) | - | {} |",
-        time(probe_cpu())
+        "| cycles per ns (QueryThreadCycleTime calibration) | {:.3} |",
+        host::rate()
+    );
+    let (read, noise) = Probe::read_cost();
+    println!(
+        "| one CPU counter read, now | {} +/- {} |",
+        time(read),
+        time(noise)
     );
     for p in [64, 512, 4096] {
         let list = providers(nids(p));
@@ -1069,10 +1117,11 @@ fn bench_waits() {
     let mut d = Driver::new(0, false);
     header(
         "Event signal -> wake (per waiter)",
-        "waiters | Waits::signal p50 / p99",
+        "waiters | Waits::signal p50 / p99 | allocations in signal (sum over all runs) | epochs, allocations per wake (signal to last return)",
     );
     for count in [1usize, 8, 64] {
         let (mut row, mut signal) = (Row::default(), Vec::new());
+        let (mut in_signal, mut epochs, mut in_wake) = (0, 0, 0.0);
         for _ in 0..EVENT_RUNS {
             let event = d
                 .dispatcher
@@ -1101,12 +1150,18 @@ fn bench_waits() {
             // The signal the EventSignal service runs, issued by the driver
             // between epochs so that 64 waiters fit the 64-participant cap.
             let handle = waits::Handle::from_raw(event).unwrap();
+            d.reset(0);
             span.start_at(Probe::now());
+            let before = ALLOCATIONS.load(Ordering::Relaxed);
             let started = Instant::now();
             assert_eq!(d.dispatcher.waits().signal(handle).unwrap(), count);
             signal.push(nanos(started.elapsed()));
+            in_signal += ALLOCATIONS.load(Ordering::Relaxed) - before;
             d.run_while(|d| d.finished.load(Ordering::SeqCst) < done);
-            row.add(span.cost(), count as u64);
+            let cost = span.cost();
+            in_wake += cost.allocations;
+            epochs += d.epochs;
+            row.add(cost, count as u64);
             for (id, worker) in workers {
                 let at = worker.join().unwrap();
                 d.dispatcher.detach(id, 0, false).unwrap();
@@ -1123,6 +1178,12 @@ fn bench_waits() {
                     "{} / {}",
                     time(Row::percentile(&signal, 0.5)),
                     time(Row::percentile(&signal, 0.99))
+                ),
+                in_signal.to_string(),
+                format!(
+                    "{:.1}, {:.1}",
+                    epochs as f64 / EVENT_RUNS as f64,
+                    in_wake / EVENT_RUNS as f64
                 ),
             ],
         );
