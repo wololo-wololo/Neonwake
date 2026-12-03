@@ -1,14 +1,15 @@
 //! Startup-service benchmarks (#67 slice 8): registry and preflight scaling,
 //! dispatch round trips, marshalling per argument kind, guest clock reads,
-//! waits and file reads, each with heap allocation counts. Model port only.
-//! Every benchmark is ignored, so CI time is unchanged. Run them one at a
-//! time in release (the allocation counter is process-wide):
+//! waits and file reads. Each row reports p50/p95/p99 latency, process CPU
+//! time per operation, context switches where the OS reports them cheaply,
+//! and heap allocations. Model port only. Every benchmark is ignored, so CI
+//! time is unchanged. Run them one at a time in release (the counters are
+//! process-wide):
 //!
 //! `cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --test-threads=1`
 //!
-//! Each row prints the median and the range of RUNS runs. Keys, NIDs, files
-//! and signatures are synthetic. See STARTUP_SERVICES.md, "Startup service
-//! benchmarks", for the recorded numbers and what they show.
+//! Keys, NIDs, files and signatures are synthetic. See STARTUP_SERVICES.md,
+//! "Startup service benchmarks", for the recorded numbers and what they show.
 use nw_exec::coordinator::{
     AddressMode, Coordinator, ImportId, MAX_PARTICIPANTS, ModelPort, Participant, ParticipantId,
     Reply, Request, Sealed, Wakeup,
@@ -29,8 +30,8 @@ use std::hint::black_box;
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -64,12 +65,256 @@ unsafe impl GlobalAlloc for Counting {
 }
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
-fn allocations() -> u64 {
-    ALLOCATIONS.load(Ordering::Relaxed)
+
+/// Process CPU time (user and kernel, every thread) and context switches.
+/// No dependency: two OS calls each, declared here.
+mod host {
+    /// Windows: `GetProcessTimes` advances in 15.625 ms ticks, far coarser
+    /// than one benchmark batch, so CPU time comes from
+    /// `QueryProcessCycleTime` (user and kernel cycles of every thread),
+    /// converted once with cycles per nanosecond calibrated against
+    /// `QueryThreadCycleTime` over a busy wait. Context switches are not
+    /// available cheaply (only through a whole-system
+    /// `NtQuerySystemInformation` snapshot), so they are not reported.
+    #[cfg(windows)]
+    mod os {
+        use std::sync::OnceLock;
+        use std::time::{Duration, Instant};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetCurrentThread() -> isize;
+            fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+            fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+        }
+        fn process_cycles() -> u64 {
+            let mut cycles = 0;
+            // SAFETY: the pseudo-handle is always valid for this process and
+            // `cycles` is a live, writable u64.
+            let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+            assert_ne!(ok, 0, "QueryProcessCycleTime failed");
+            cycles
+        }
+        fn thread_cycles() -> u64 {
+            let mut cycles = 0;
+            // SAFETY: the pseudo-handle is always valid for this thread and
+            // `cycles` is a live, writable u64.
+            let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+            assert_ne!(ok, 0, "QueryThreadCycleTime failed");
+            cycles
+        }
+        /// Cycles per nanosecond: the highest of five 10 ms busy waits, so a
+        /// preempted wait (fewer cycles) does not count.
+        fn rate() -> f64 {
+            static RATE: OnceLock<f64> = OnceLock::new();
+            *RATE.get_or_init(|| {
+                (0..5)
+                    .map(|_| {
+                        let cycles = thread_cycles();
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_millis(10) {}
+                        let ns = started.elapsed().as_nanos() as f64;
+                        (thread_cycles() - cycles) as f64 / ns
+                    })
+                    .fold(0.0, f64::max)
+            })
+        }
+        pub fn cpu_ns() -> Option<f64> {
+            // Calibrate (once) before reading, so the first probe does not
+            // count the calibration's busy wait.
+            let rate = rate();
+            Some(process_cycles() as f64 / rate)
+        }
+        pub fn switches() -> Option<f64> {
+            None
+        }
+    }
+    /// Linux: `getrusage(RUSAGE_SELF)` gives user and system time and the
+    /// voluntary and involuntary context switches of every thread.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    mod os {
+        #[repr(C)]
+        struct Timeval {
+            sec: i64,
+            usec: i64,
+        }
+        /// `struct rusage` on 64-bit Linux: two timevals, then 14 longs
+        /// from `ru_maxrss` to `ru_nivcsw`.
+        #[repr(C)]
+        struct Rusage {
+            user: Timeval,
+            system: Timeval,
+            counts: [i64; 14],
+        }
+        const RUSAGE_SELF: i32 = 0;
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        fn usage() -> Rusage {
+            let mut usage = Rusage {
+                user: Timeval { sec: 0, usec: 0 },
+                system: Timeval { sec: 0, usec: 0 },
+                counts: [0; 14],
+            };
+            // SAFETY: `usage` is a live, writable `struct rusage` with the
+            // 64-bit Linux layout.
+            let ok = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+            assert_eq!(ok, 0, "getrusage failed");
+            usage
+        }
+        pub fn cpu_ns() -> Option<f64> {
+            let u = usage();
+            let us = (u.user.sec + u.system.sec) * 1_000_000 + u.user.usec + u.system.usec;
+            Some(us as f64 * 1e3)
+        }
+        pub fn switches() -> Option<f64> {
+            let u = usage();
+            Some((u.counts[12] + u.counts[13]) as f64)
+        }
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+    mod os {
+        pub fn cpu_ns() -> Option<f64> {
+            None
+        }
+        pub fn switches() -> Option<f64> {
+            None
+        }
+    }
+    pub use os::{cpu_ns, switches};
 }
 
-/// Runs per row; each row prints the median and the range.
-const RUNS: usize = 7;
+/// Counters at one instant.
+#[derive(Clone, Copy)]
+struct Probe {
+    at: Instant,
+    cpu: Option<f64>,
+    switches: Option<f64>,
+    allocations: u64,
+}
+impl Probe {
+    fn now() -> Self {
+        let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+        let cpu = host::cpu_ns();
+        let switches = host::switches();
+        Self {
+            at: Instant::now(),
+            cpu,
+            switches,
+            allocations,
+        }
+    }
+    /// What the process spent since this probe. CPU time is net of one
+    /// probe pair's own CPU time (`probe_cpu`).
+    fn cost(self) -> Cost {
+        let cost = self.raw();
+        Cost {
+            cpu: cost.cpu.map(|c| (c - probe_cpu()).max(0.0)),
+            ..cost
+        }
+    }
+    fn raw(self) -> Cost {
+        let at = Instant::now();
+        let cpu = host::cpu_ns();
+        let switches = host::switches();
+        let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+        Cost {
+            wall: nanos(at - self.at),
+            cpu: cpu.zip(self.cpu).map(|(b, a)| b - a),
+            switches: switches.zip(self.switches).map(|(b, a)| b - a),
+            allocations: (allocations - self.allocations) as f64,
+        }
+    }
+}
+/// The CPU time one probe pair itself costs: the median of 101 empty pairs,
+/// measured once per process. On Windows `QueryProcessCycleTime` costs
+/// several microseconds, which single-operation probes would otherwise
+/// count as work.
+fn probe_cpu() -> f64 {
+    static CPU: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CPU.get_or_init(|| {
+        let mut pairs: Vec<f64> = (0..101).filter_map(|_| Probe::now().raw().cpu).collect();
+        pairs.sort_by(f64::total_cmp);
+        pairs.get(pairs.len() / 2).copied().unwrap_or(0.0)
+    })
+}
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    wall: f64,
+    cpu: Option<f64>,
+    switches: Option<f64>,
+    allocations: f64,
+}
+
+/// One printed row: latency samples (ns) and the cost of `ops` operations.
+#[derive(Default)]
+struct Row {
+    samples: Vec<f64>,
+    cost: Cost,
+    ops: f64,
+}
+const HEADER: &str = "p50 | p95 | p99 | n | CPU/op | CPU/wall | switches/op | allocations/op";
+impl Row {
+    fn add(&mut self, cost: Cost, ops: u64) {
+        let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            (None, b) if self.ops == 0.0 => b,
+            _ => None,
+        };
+        self.cost = Cost {
+            wall: self.cost.wall + cost.wall,
+            cpu: sum(self.cost.cpu, cost.cpu),
+            switches: sum(self.cost.switches, cost.switches),
+            allocations: self.cost.allocations + cost.allocations,
+        };
+        self.ops += ops as f64;
+    }
+    /// Nearest-rank percentile.
+    fn percentile(sorted: &[f64], q: f64) -> f64 {
+        let rank = (q * sorted.len() as f64).ceil() as usize;
+        sorted[rank.clamp(1, sorted.len()) - 1]
+    }
+    fn p50(&self) -> f64 {
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        Self::percentile(&sorted, 0.5)
+    }
+    fn print(&self, name: &str, extra: &[String]) {
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let per = |v: Option<f64>, show: fn(f64) -> String| {
+            v.filter(|_| self.ops > 0.0)
+                .map_or("-".into(), |v| show(v / self.ops))
+        };
+        let mut columns = extra.to_vec();
+        columns.extend([
+            time(Self::percentile(&sorted, 0.5)),
+            time(Self::percentile(&sorted, 0.95)),
+            time(Self::percentile(&sorted, 0.99)),
+            sorted.len().to_string(),
+            per(self.cost.cpu, time),
+            self.cost
+                .cpu
+                .filter(|_| self.cost.wall > 0.0)
+                .map_or("-".into(), |c| format!("{:.2}", c / self.cost.wall)),
+            per(self.cost.switches, |v| format!("{v:.2}")),
+            per(Some(self.cost.allocations), |v| format!("{v:.2}")),
+        ]);
+        println!("| {name} | {} |", columns.join(" | "));
+    }
+}
+fn header(title: &str, extra: &str) {
+    // Measured before the row, so its probes are not inside a measurement.
+    probe_cpu();
+    let extra = if extra.is_empty() {
+        String::new()
+    } else {
+        format!("{extra} | ")
+    };
+    println!("\n| {title} | {extra}{HEADER} |");
+}
+
 const LONG: Duration = Duration::from_secs(60);
 
 fn time(ns: f64) -> String {
@@ -80,19 +325,6 @@ fn time(ns: f64) -> String {
     } else {
         format!("{ns:.1} ns")
     }
-}
-/// `median [min - max]` of nanosecond samples.
-fn spread(mut ns: Vec<f64>) -> String {
-    ns.sort_by(f64::total_cmp);
-    format!(
-        "{} [{} - {}]",
-        time(ns[ns.len() / 2]),
-        time(ns[0]),
-        time(ns[ns.len() - 1])
-    )
-}
-fn row(name: &str, columns: &[String]) {
-    println!("| {name} | {} |", columns.join(" | "));
 }
 fn nanos(d: Duration) -> f64 {
     d.as_nanos() as f64
@@ -168,27 +400,37 @@ fn module(imports: usize, nids: &[[u8; 11]]) -> Vec<Vec<u8>> {
 #[test]
 #[ignore = "benchmark"]
 fn bench_registry_and_preflight() {
-    println!("\n| Registry build | P | median [range] | allocations |");
+    // Samples: one build each.
+    const BUILDS: u64 = 101;
+    header("Registry::new (per build)", "P");
+    // One probe pair's own CPU time, which `Cost` subtracts. Single
+    // operations are still timed with `Instant` and probed once per row.
+    println!(
+        "| probe pair CPU (subtracted from every row) | - | {} |",
+        time(probe_cpu())
+    );
     for p in [64, 512, 4096] {
         let list = providers(nids(p));
-        let mut samples = Vec::new();
-        let mut allocs = 0;
-        for _ in 0..RUNS {
-            let before = allocations();
+        let mut row = Row::default();
+        let batch = batch(BUILDS as usize, |_| {
             let started = Instant::now();
             let registry = Registry::new(black_box(&list)).unwrap();
-            samples.push(nanos(started.elapsed()));
-            allocs = allocations() - before;
+            let ns = nanos(started.elapsed());
             drop(black_box(registry));
-        }
-        row(
-            "Registry::new",
-            &[p.to_string(), spread(samples), allocs.to_string()],
-        );
+            ns
+        });
+        row.samples = batch.samples;
+        row.add(batch.cost, BUILDS);
+        row.print("Registry::new", &[p.to_string()]);
     }
-    println!("\n| Preflight | P | I | total | per import | allocations |");
     // I at fixed P (expect a flat per-import cost), then P at fixed I
-    // (expect per-import cost to grow with log P).
+    // (expect per-import cost to grow with log P). Samples: one preflight
+    // each, divided by I; the cost columns are per import.
+    const PREFLIGHTS: u64 = 21;
+    header(
+        "preflight (per import)",
+        "P | I | total p50 | allocations per preflight",
+    );
     let cases = [
         (4096, 4_095),
         (4096, 32_767),
@@ -202,25 +444,24 @@ fn bench_registry_and_preflight() {
         let buffers = module(imports, nids);
         let plan = checked(&buffers);
         let report = LinkageReport::new(&plan, LinkageLimits::default()).unwrap();
-        let mut total = Vec::new();
-        let mut allocs = 0;
-        for _ in 0..RUNS {
-            let before = allocations();
+        let mut row = Row::default();
+        let batch = batch(PREFLIGHTS as usize, |_| {
             let started = Instant::now();
             let bound = preflight(&registry, black_box(&report)).unwrap();
-            total.push(nanos(started.elapsed()));
-            allocs = allocations() - before;
+            let ns = nanos(started.elapsed());
             assert_eq!(bound.len(), imports);
-        }
-        let per: Vec<f64> = total.iter().map(|t| t / imports as f64).collect();
-        row(
+            ns / imports as f64
+        });
+        row.samples = batch.samples;
+        row.add(batch.cost, PREFLIGHTS * imports as u64);
+        let total = row.p50() * imports as f64;
+        row.print(
             "preflight",
             &[
                 p.to_string(),
                 imports.to_string(),
-                spread(total),
-                spread(per),
-                allocs.to_string(),
+                time(total),
+                format!("{:.0}", row.cost.allocations / PREFLIGHTS as f64),
             ],
         );
     }
@@ -317,6 +558,12 @@ impl Guest {
         let Reply::Return { rax, .. } = self.participant.call(request).unwrap();
         rax as i64
     }
+    /// The call, its result and its latency in nanoseconds.
+    fn timed(&mut self, service: Service, args: &[u64]) -> (i64, f64) {
+        let started = Instant::now();
+        let value = self.call(service, args);
+        (value, nanos(started.elapsed()))
+    }
     /// Writes a NUL-terminated path at DATA and returns its address.
     fn path(&mut self, path: &[u8]) -> u64 {
         let mut bytes = path.to_vec();
@@ -334,12 +581,12 @@ struct Driver {
     dispatcher: Dispatcher,
     imports: Arc<[ImportId]>,
     finished: Arc<AtomicUsize>,
-    /// Longest sealed phase (seal to resume), epochs, and the time spent in
-    /// `Dispatcher::serve` (decode and provider), since the last `reset`.
+    /// Longest sealed phase (seal to resume) and epochs since the last
+    /// `reset`, and each `Dispatcher::serve` time (decode, provider and
+    /// respond) while `serving` has spare capacity.
     max_sealed: Duration,
     epochs: u64,
-    serving: Duration,
-    served: u64,
+    serving: Vec<f64>,
     _kernel: Kernel,
     _tree: Tree,
 }
@@ -399,17 +646,17 @@ impl Driver {
             finished: Arc::new(AtomicUsize::new(0)),
             max_sealed: Duration::ZERO,
             epochs: 0,
-            serving: Duration::ZERO,
-            served: 0,
+            serving: Vec::new(),
             _kernel: kernel,
             _tree: tree,
         }
     }
-    fn reset(&mut self) {
+    /// Clears the counters and makes room for `serves` serve samples, so
+    /// recording them never allocates.
+    fn reset(&mut self, serves: usize) {
         self.max_sealed = Duration::ZERO;
         self.epochs = 0;
-        self.serving = Duration::ZERO;
-        self.served = 0;
+        self.serving = Vec::with_capacity(serves);
     }
     /// Admits and attaches `count` guests before any of them calls.
     fn guests(&mut self, count: usize) -> Vec<Guest> {
@@ -459,8 +706,9 @@ impl Driver {
             self.dispatcher
                 .serve(&self.coordinator, &mut sealed, id, request)
                 .unwrap();
-            self.serving += serving.elapsed();
-            self.served += 1;
+            if self.serving.len() < self.serving.capacity() {
+                self.serving.push(nanos(serving.elapsed()));
+            }
         }
         self.dispatcher
             .complete_ready(&self.coordinator, &mut sealed)
@@ -516,60 +764,67 @@ impl Driver {
     }
 }
 
-/// The guest's view of one batch of calls: wall time and the allocations
-/// made in the whole process meanwhile.
+/// A guest batch: each operation's latency and the batch's process cost.
 struct Batch {
-    elapsed: Duration,
-    allocations: u64,
+    samples: Vec<f64>,
+    cost: Cost,
 }
-fn batch(calls: impl FnOnce()) -> Batch {
-    let before = allocations();
-    let started = Instant::now();
-    calls();
+/// Runs `ops` timed operations; the sample vector is reserved first, so
+/// recording does not allocate.
+fn batch(ops: usize, mut op: impl FnMut(usize) -> f64) -> Batch {
+    let mut samples = Vec::with_capacity(ops);
+    let probe = Probe::now();
+    for i in 0..ops {
+        samples.push(op(i));
+    }
     Batch {
-        elapsed: started.elapsed(),
-        allocations: allocations() - before,
+        samples,
+        cost: probe.cost(),
     }
 }
 
 #[test]
 #[ignore = "benchmark"]
 fn bench_dispatch_round_trip() {
-    const CALLS: u64 = 2000;
-    println!(
-        "\n| Ordinary import (FileClose of a bad fd) | I | round trip | in serve | trap overhead | allocations/call |"
+    const CALLS: usize = 2000;
+    const RUNS: usize = 7;
+    header(
+        "Ordinary import (FileClose of a bad fd)",
+        "I | in serve mean / p99 | trap overhead (p50 - serve mean)",
     );
     for imports in [16, 4_095, 262_140] {
         let mut d = Driver::new(imports, false);
-        let (mut trip, mut serve, mut overhead) = (Vec::new(), Vec::new(), Vec::new());
-        let mut allocs = 0.0;
+        let (mut trip, mut serve) = (Row::default(), Vec::new());
         for _ in 0..RUNS {
-            d.reset();
+            d.reset(CALLS + 1);
             let batch = d.solo(|g| {
                 // One warm-up call, then the measured batch.
                 assert_eq!(g.call(Service::FileClose, &[99]), -9);
-                batch(|| {
-                    for _ in 0..CALLS {
-                        assert_eq!(g.call(Service::FileClose, &[99]), -9);
-                    }
+                batch(CALLS, |_| {
+                    let (value, ns) = g.timed(Service::FileClose, &[99]);
+                    assert_eq!(value, -9);
+                    ns
                 })
             });
-            assert_eq!(d.served, CALLS + 1);
-            let per = nanos(batch.elapsed) / CALLS as f64;
-            let served = nanos(d.serving) / d.served as f64;
-            trip.push(per);
-            serve.push(served);
-            overhead.push(per - served);
-            allocs = batch.allocations as f64 / CALLS as f64;
+            assert_eq!(d.serving.len(), CALLS + 1);
+            trip.samples.extend(batch.samples);
+            trip.add(batch.cost, CALLS as u64);
+            serve.extend_from_slice(&d.serving[1..]);
         }
-        row(
+        // Instant ticks at 100 ns on Windows, so a ~130 ns serve is
+        // reported by its mean, which averages the rounding out.
+        serve.sort_by(f64::total_cmp);
+        let serve_mean = serve.iter().sum::<f64>() / serve.len() as f64;
+        trip.print(
             "FileClose(99) -> EBADF",
             &[
                 imports.to_string(),
-                spread(trip),
-                spread(serve),
-                spread(overhead),
-                format!("{allocs:.2}"),
+                format!(
+                    "{} / {}",
+                    time(serve_mean),
+                    time(Row::percentile(&serve, 0.99))
+                ),
+                time(trip.p50() - serve_mean),
             ],
         );
     }
@@ -613,7 +868,11 @@ const STRING: Arg = Arg::Str {
 #[test]
 #[ignore = "benchmark"]
 fn bench_marshalling() {
-    const DECODES: u32 = 10_000;
+    // Samples: the mean of a group of GROUP decodes (a single decode is
+    // too short to time alone).
+    const GROUP: u32 = 100;
+    const GROUPS: usize = 100;
+    const RUNS: usize = 7;
     let memory = memory(true);
     // A string of each length at BUF (NUL-terminated), stack slots at STACK.
     let strings = [15usize, 255, 4095];
@@ -624,77 +883,56 @@ fn bench_marshalling() {
             .write_exact(GuestVa(BUF + (k as u64) * 8192), &bytes)
             .unwrap();
     }
-    let cases: Vec<(String, &'static [Arg], [u64; 6])> = vec![
-        ("no arguments".into(), &[], [0; 6]),
-        ("1 scalar".into(), &[U64], [7, 0, 0, 0, 0, 0]),
-        ("6 scalars".into(), &[U64; 6], [1, 2, 3, 4, 5, 6]),
+    let cases: Vec<(&str, &'static [Arg], [u64; 6])> = vec![
+        ("no arguments", &[], [0; 6]),
+        ("1 scalar", &[U64], [7, 0, 0, 0, 0, 0]),
+        ("6 scalars", &[U64; 6], [1, 2, 3, 4, 5, 6]),
         (
-            "16 scalars (10 on the stack)".into(),
+            "16 scalars (10 on the stack)",
             &[U64; 16],
             [1, 2, 3, 4, 5, 6],
         ),
+        ("In 64 B", vec![input(64)].leak(), [BUF, 0, 0, 0, 0, 0]),
+        ("In 4 KiB", vec![input(4096)].leak(), [BUF, 0, 0, 0, 0, 0]),
         (
-            "In 64 B".into(),
-            vec![input(64)].leak(),
-            [BUF, 0, 0, 0, 0, 0],
-        ),
-        (
-            "In 4 KiB".into(),
-            vec![input(4096)].leak(),
-            [BUF, 0, 0, 0, 0, 0],
-        ),
-        (
-            "In 64 KiB".into(),
+            "In 64 KiB",
             vec![input(64 << 10)].leak(),
             [BUF, 0, 0, 0, 0, 0],
         ),
+        ("Out 16 B", vec![output(16)].leak(), [BUF, 0, 0, 0, 0, 0]),
         (
-            "Out 16 B".into(),
-            vec![output(16)].leak(),
-            [BUF, 0, 0, 0, 0, 0],
-        ),
-        (
-            "Out 64 KiB".into(),
+            "Out 64 KiB",
             vec![output(64 << 10)].leak(),
             [BUF, 0, 0, 0, 0, 0],
         ),
         (
-            "Buffer 4 KiB".into(),
+            "Buffer 4 KiB",
             vec![buffer(4096)].leak(),
             [HUGE, 0, 0, 0, 0, 0],
         ),
         (
-            "Buffer 1 MiB".into(),
+            "Buffer 1 MiB",
             vec![buffer(1 << 20)].leak(),
             [HUGE, 0, 0, 0, 0, 0],
         ),
         (
-            "Buffer 64 MiB".into(),
+            "Buffer 64 MiB",
             vec![buffer(64 << 20)].leak(),
             [HUGE, 0, 0, 0, 0, 0],
         ),
-        ("String 15 B".into(), &[STRING], [BUF, 0, 0, 0, 0, 0]),
-        (
-            "String 255 B".into(),
-            &[STRING],
-            [BUF + 8192, 0, 0, 0, 0, 0],
-        ),
-        (
-            "String 4,095 B".into(),
-            &[STRING],
-            [BUF + 16384, 0, 0, 0, 0, 0],
-        ),
+        ("String 15 B", &[STRING], [BUF, 0, 0, 0, 0, 0]),
+        ("String 255 B", &[STRING], [BUF + 8192, 0, 0, 0, 0, 0]),
+        ("String 4,095 B", &[STRING], [BUF + 16384, 0, 0, 0, 0, 0]),
     ];
     let coordinator = Coordinator::start(
         ModelPort::new(memory.clone()),
         AddressMode::CheckedTranslated,
     )
     .unwrap();
-    println!("\n| decode | per decode | allocations/decode |");
+    header("decode (per decode; samples are means of 100)", "");
     for (name, args, regs) in cases {
         let signature = Signature { args, ret: RET };
-        let mut samples = Vec::new();
-        let mut allocs = 0.0;
+        let mut row = Row::default();
         for _ in 0..RUNS {
             let mut guest = coordinator.enter().unwrap();
             let request = Request {
@@ -713,26 +951,31 @@ fn bench_marshalling() {
                 .map_err(|e| e.1)
                 .unwrap();
             let (id, call) = sealed.requests().next().unwrap();
-            let (elapsed, count) = coordinator
+            let batch = coordinator
                 .service(&mut sealed, |access| {
                     // Warm the staging path once, then measure.
                     decode(access, &signature, &call)?.unwrap();
-                    let before = allocations();
-                    let started = Instant::now();
-                    for _ in 0..DECODES {
-                        let args = decode(access, black_box(&signature), black_box(&call))?;
-                        black_box(args.unwrap());
-                    }
-                    Ok((started.elapsed(), allocations() - before))
+                    let mut failed = None;
+                    let batch = batch(GROUPS, |_| {
+                        let started = Instant::now();
+                        for _ in 0..GROUP {
+                            match decode(access, black_box(&signature), black_box(&call)) {
+                                Ok(args) => drop(black_box(args.unwrap())),
+                                Err(error) => failed = Some(error),
+                            }
+                        }
+                        nanos(started.elapsed()) / f64::from(GROUP)
+                    });
+                    failed.map_or(Ok(batch), Err)
                 })
                 .unwrap();
             coordinator.respond(&mut sealed, id, RET.reply(0)).unwrap();
             coordinator.resume(sealed).map_err(|e| e.1).unwrap();
             worker.join().unwrap().unwrap();
-            samples.push(nanos(elapsed) / f64::from(DECODES));
-            allocs = count as f64 / f64::from(DECODES);
+            row.samples.extend(batch.samples);
+            row.add(batch.cost, GROUPS as u64 * u64::from(GROUP));
         }
-        row(&name, &[spread(samples), format!("{allocs:.2}")]);
+        row.print(name, &[]);
     }
 }
 
@@ -741,59 +984,96 @@ fn bench_marshalling() {
 #[test]
 #[ignore = "benchmark"]
 fn bench_clock() {
-    const READS: u32 = 200_000;
+    // Samples: the mean of a group of GROUP reads.
+    const GROUP: u32 = 1000;
+    const GROUPS: usize = 200;
+    const RUNS: usize = 7;
     let kernel = Kernel::new(false);
     let mut clock = GuestClock::new(kernel.services(), NonZeroU64::new(1_000_000_000).unwrap());
     clock.mark_process_start().unwrap();
     clock.set_wall(1_700_000_000_000_000_000).unwrap();
-    println!("\n| GuestClock::read | per read | allocations/read |");
-    for (name, domain) in [
-        ("Monotonic", Domain::Monotonic),
-        ("ProcessElapsed", Domain::ProcessElapsed),
-        ("Wall", Domain::Wall),
-        ("Tsc", Domain::Tsc),
-    ] {
-        let mut samples = Vec::new();
-        let mut allocs = 0.0;
+    header("GuestClock::read (samples are means of 1,000)", "");
+    let reads: [(&str, Option<Domain>); 5] = [
+        ("Monotonic", Some(Domain::Monotonic)),
+        ("ProcessElapsed", Some(Domain::ProcessElapsed)),
+        ("Wall", Some(Domain::Wall)),
+        ("Tsc", Some(Domain::Tsc)),
+        ("host Instant::now (baseline)", None),
+    ];
+    for (name, domain) in reads {
+        let mut row = Row::default();
         for _ in 0..RUNS {
-            let batch = batch(|| {
-                for _ in 0..READS {
-                    black_box(clock.read(black_box(domain)).unwrap());
+            let batch = batch(GROUPS, |_| {
+                let started = Instant::now();
+                for _ in 0..GROUP {
+                    match domain {
+                        Some(domain) => drop(black_box(clock.read(black_box(domain)).unwrap())),
+                        None => drop(black_box(Instant::now())),
+                    }
                 }
+                nanos(started.elapsed()) / f64::from(GROUP)
             });
-            samples.push(nanos(batch.elapsed) / f64::from(READS));
-            allocs = batch.allocations as f64 / f64::from(READS);
+            row.samples.extend(batch.samples);
+            row.add(batch.cost, GROUPS as u64 * u64::from(GROUP));
         }
-        row(name, &[spread(samples), format!("{allocs:.2}")]);
+        row.print(name, &[]);
     }
-    // The host baseline the kernel clock wraps.
-    let mut samples = Vec::new();
-    for _ in 0..RUNS {
-        let started = Instant::now();
-        for _ in 0..READS {
-            black_box(Instant::now());
-        }
-        samples.push(nanos(started.elapsed()) / f64::from(READS));
-    }
-    row(
-        "host Instant::now (baseline)",
-        &[spread(samples), "-".into()],
-    );
 }
 
 // ---------------------------------------------------------------------------
 
+/// Shared by the guests of one contended run: the barrier releases them
+/// together, its leader probes the start, the last guest to finish probes
+/// the end. Neither probe includes thread start or exit.
+struct Span {
+    start: Barrier,
+    probe: Mutex<Option<Probe>>,
+    left: AtomicUsize,
+    cost: Mutex<Option<Cost>>,
+}
+impl Span {
+    fn new(guests: usize) -> Arc<Self> {
+        Arc::new(Self {
+            start: Barrier::new(guests),
+            probe: Mutex::new(None),
+            left: AtomicUsize::new(guests),
+            cost: Mutex::new(None),
+        })
+    }
+    fn begin(&self) {
+        if self.start.wait().is_leader() {
+            *self.probe.lock().unwrap() = Some(Probe::now());
+        }
+        self.start.wait();
+    }
+    /// Starts the span from a probe taken elsewhere (no barrier).
+    fn start_at(&self, probe: Probe) {
+        *self.probe.lock().unwrap() = Some(probe);
+    }
+    fn end(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let probe = self.probe.lock().unwrap().unwrap();
+            *self.cost.lock().unwrap() = Some(probe.cost());
+        }
+    }
+    fn cost(&self) -> Cost {
+        self.cost.lock().unwrap().unwrap()
+    }
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_waits() {
+    // Samples: each waiter's latency from the signal to its return.
+    const EVENT_RUNS: usize = 31;
     let mut d = Driver::new(0, false);
-    println!(
-        "\n| Event signal -> wake | waiters | Waits::signal | median waiter woken | last waiter woken | allocations/wake |"
+    header(
+        "Event signal -> wake (per waiter)",
+        "waiters | Waits::signal p50 / p99",
     );
     for count in [1usize, 8, 64] {
-        let (mut signal, mut median, mut last) = (Vec::new(), Vec::new(), Vec::new());
-        let mut allocs = 0.0;
-        for _ in 0..RUNS {
+        let (mut row, mut signal) = (Row::default(), Vec::new());
+        for _ in 0..EVENT_RUNS {
             let event = d
                 .dispatcher
                 .waits()
@@ -802,91 +1082,101 @@ fn bench_waits() {
                 .raw();
             let guests = d.guests(count);
             let done = d.finished.load(Ordering::SeqCst) + count;
+            // Ends at the last waiter's return, not at the driver's next
+            // wakeup (guest exits do not wake the driver).
+            let span = Span::new(count);
             let workers: Vec<_> = guests
                 .into_iter()
                 .map(|guest| {
+                    let span = span.clone();
                     d.spawn(guest, move |g| {
                         assert_eq!(g.call(Service::EventWait, &[event, INFINITE]), 0);
-                        Instant::now()
+                        let at = Instant::now();
+                        span.end();
+                        at
                     })
                 })
                 .collect();
             d.run_while(|d| d.dispatcher.waits().waiting() < count);
             // The signal the EventSignal service runs, issued by the driver
             // between epochs so that 64 waiters fit the 64-participant cap.
-            let before = allocations();
-            let started = Instant::now();
             let handle = waits::Handle::from_raw(event).unwrap();
+            span.start_at(Probe::now());
+            let started = Instant::now();
             assert_eq!(d.dispatcher.waits().signal(handle).unwrap(), count);
             signal.push(nanos(started.elapsed()));
             d.run_while(|d| d.finished.load(Ordering::SeqCst) < done);
-            allocs = (allocations() - before) as f64 / count as f64;
-            let mut woken: Vec<f64> = workers
-                .into_iter()
-                .map(|(id, worker)| {
-                    let at = worker.join().unwrap();
-                    d.dispatcher.detach(id, 0, false).unwrap();
-                    nanos(at - started)
-                })
-                .collect();
-            woken.sort_by(f64::total_cmp);
-            median.push(woken[woken.len() / 2]);
-            last.push(woken[woken.len() - 1]);
+            row.add(span.cost(), count as u64);
+            for (id, worker) in workers {
+                let at = worker.join().unwrap();
+                d.dispatcher.detach(id, 0, false).unwrap();
+                row.samples.push(nanos(at - started));
+            }
             d.dispatcher.waits().close(handle).unwrap();
         }
-        row(
+        signal.sort_by(f64::total_cmp);
+        row.print(
             "manual-reset event",
             &[
                 count.to_string(),
-                spread(signal),
-                spread(median),
-                spread(last),
-                format!("{allocs:.2}"),
+                format!(
+                    "{} / {}",
+                    time(Row::percentile(&signal, 0.5)),
+                    time(Row::percentile(&signal, 0.99))
+                ),
             ],
         );
     }
+
+    // Samples: each lock + unlock pair's latency, waiting included.
     const PAIRS: usize = 50;
-    println!(
-        "\n| Mutex lock + unlock | contenders | per pair | epochs per pair | allocations/pair |"
+    const MUTEX_RUNS: usize = 7;
+    header(
+        "Mutex lock + unlock (per pair)",
+        "contenders | wall per pair | epochs per pair",
     );
     for count in [1usize, 8, 64] {
-        let (mut pair, mut epochs) = (Vec::new(), Vec::new());
-        let mut allocs = 0.0;
-        for _ in 0..RUNS {
+        let (mut row, mut throughput, mut epochs) = (Row::default(), Vec::new(), Vec::new());
+        for _ in 0..MUTEX_RUNS {
             let mutex = d.dispatcher.waits().mutex().unwrap().raw();
-            d.reset();
-            let before = allocations();
-            let spans: Vec<(Instant, Instant)> = d.run(
+            d.reset(0);
+            let span = Span::new(count);
+            let results: Vec<Vec<f64>> = d.run(
                 (0..count)
                     .map(|_| {
+                        let span = span.clone();
                         Box::new(move |g: &mut Guest| {
-                            let started = Instant::now();
+                            let mut samples = Vec::with_capacity(PAIRS);
+                            span.begin();
                             for _ in 0..PAIRS {
+                                let started = Instant::now();
                                 assert_eq!(g.call(Service::MutexLock, &[mutex, INFINITE]), 0);
                                 assert_eq!(g.call(Service::MutexUnlock, &[mutex]), 0);
+                                samples.push(nanos(started.elapsed()));
                             }
-                            (started, Instant::now())
+                            span.end();
+                            samples
                         }) as Body<_>
                     })
                     .collect(),
             );
-            let calls = (count * PAIRS) as f64;
-            allocs = (allocations() - before) as f64 / calls;
-            let first = spans.iter().map(|s| s.0).min().unwrap();
-            let end = spans.iter().map(|s| s.1).max().unwrap();
-            pair.push(nanos(end - first) / calls);
-            epochs.push(d.epochs as f64 / calls);
+            let pairs = (count * PAIRS) as u64;
+            let cost = span.cost();
+            throughput.push(cost.wall / pairs as f64);
+            epochs.push(d.epochs as f64 / pairs as f64);
+            row.add(cost, pairs);
+            row.samples.extend(results.into_iter().flatten());
             let handle = waits::Handle::from_raw(mutex).unwrap();
             d.dispatcher.waits().close(handle).unwrap();
         }
+        throughput.sort_by(f64::total_cmp);
         epochs.sort_by(f64::total_cmp);
-        row(
+        row.print(
             "mutex",
             &[
                 count.to_string(),
-                spread(pair),
-                format!("{:.2}", epochs[epochs.len() / 2]),
-                format!("{allocs:.2}"),
+                time(Row::percentile(&throughput, 0.5)),
+                format!("{:.2}", Row::percentile(&epochs, 0.5)),
             ],
         );
     }
@@ -897,99 +1187,116 @@ fn bench_waits() {
 #[test]
 #[ignore = "benchmark"]
 fn bench_files() {
-    const CALLS: u32 = 500;
+    const CALLS: usize = 500;
+    const RUNS: usize = 7;
     let mut d = Driver::new(0, true);
-    println!("\n| File metadata | per call | allocations/call |");
-    let mut rows: [(&str, Vec<f64>, f64); 4] = [
-        ("FileOpen", Vec::new(), 0.0),
-        ("FileStat", Vec::new(), 0.0),
-        ("PathStat", Vec::new(), 0.0),
-        ("FileClose", Vec::new(), 0.0),
-    ];
+    // Per-service latency and allocations; CPU is per four-call iteration
+    // (one probe per iteration would cost more than the calls).
+    let names = ["FileOpen", "FileStat", "PathStat", "FileClose"];
+    let mut rows: [Row; 4] = Default::default();
+    let mut iteration = Row::default();
     for _ in 0..RUNS {
-        let results = d.solo(|g| {
+        let (samples, allocations, cost) = d.solo(|g| {
             let path = g.path(b"/app/big.bin");
-            let mut spent = [Duration::ZERO; 4];
-            let mut counts = [0u64; 4];
-            let mut step = |i: usize, call: &mut dyn FnMut() -> i64| {
-                let before = allocations();
-                let started = Instant::now();
-                let value = call();
-                spent[i] += started.elapsed();
-                counts[i] += allocations() - before;
+            let mut samples: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(CALLS));
+            let mut allocations = [0u64; 4];
+            let probe = Probe::now();
+            let mut step = |i: usize, g: &mut Guest, service: Service, args: &[u64]| {
+                let before = ALLOCATIONS.load(Ordering::Relaxed);
+                let (value, ns) = g.timed(service, args);
+                allocations[i] += ALLOCATIONS.load(Ordering::Relaxed) - before;
+                samples[i].push(ns);
                 value
             };
             for _ in 0..CALLS {
-                let fd = step(0, &mut || g.call(Service::FileOpen, &[path, 0])) as u64;
+                let fd = step(0, g, Service::FileOpen, &[path, 0]) as u64;
                 assert!(fd >= 3);
-                assert_eq!(step(1, &mut || g.call(Service::FileStat, &[fd, RECORD])), 0);
-                assert_eq!(
-                    step(2, &mut || g.call(Service::PathStat, &[path, RECORD])),
-                    0
-                );
-                assert_eq!(step(3, &mut || g.call(Service::FileClose, &[fd])), 0);
+                assert_eq!(step(1, g, Service::FileStat, &[fd, RECORD]), 0);
+                assert_eq!(step(2, g, Service::PathStat, &[path, RECORD]), 0);
+                assert_eq!(step(3, g, Service::FileClose, &[fd]), 0);
             }
-            (spent, counts)
+            (samples, allocations, probe.cost())
         });
-        for (i, (_, samples, allocs)) in rows.iter_mut().enumerate() {
-            samples.push(nanos(results.0[i]) / f64::from(CALLS));
-            *allocs = results.1[i] as f64 / f64::from(CALLS);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.samples.extend(&samples[i]);
+            row.add(
+                Cost {
+                    allocations: allocations[i] as f64,
+                    ..Cost::default()
+                },
+                CALLS as u64,
+            );
         }
+        iteration.samples.push(cost.wall / CALLS as f64);
+        iteration.add(cost, CALLS as u64);
     }
-    for (name, samples, allocs) in rows {
-        row(name, &[spread(samples), format!("{allocs:.2}")]);
+    header("File metadata (per call)", "");
+    for (name, row) in names.iter().zip(&rows) {
+        row.print(name, &[]);
     }
+    iteration.print(
+        "open + fstat + pathstat + close (per iteration, run means)",
+        &[],
+    );
 
-    const PREADS: u32 = 200;
-    println!("\n| Synchronous pread | per call | longest sealed phase | allocations/call |");
+    const PREADS: usize = 200;
+    header(
+        "Synchronous pread (per call)",
+        "size | longest sealed phase p50",
+    );
     for size in [4096u64, 64 << 10] {
-        let (mut per, mut sealed) = (Vec::new(), Vec::new());
-        let mut allocs = 0.0;
+        let (mut row, mut sealed) = (Row::default(), Vec::new());
         for _ in 0..RUNS {
-            d.reset();
+            d.reset(0);
             let batch = d.solo(move |g| {
                 let path = g.path(b"/app/big.bin");
                 let fd = g.call(Service::FileOpen, &[path, 0]) as u64;
                 assert_eq!(g.call(Service::FilePread, &[fd, BUF, size, 0]), size as i64);
-                let batch = batch(|| {
-                    for k in 0..u64::from(PREADS) {
-                        let at = k * 4096 % (BIG_FILE as u64 - size);
-                        let n = g.call(Service::FilePread, &[fd, BUF, size, at]);
-                        assert_eq!(n, size as i64);
-                    }
+                let at = |k: usize| k as u64 * 4096 % (BIG_FILE as u64 - size);
+                let batch = batch(PREADS, |k| {
+                    let (n, ns) = g.timed(Service::FilePread, &[fd, BUF, size, at(k)]);
+                    assert_eq!(n, size as i64);
+                    ns
                 });
                 let mut got = [0; 8];
                 g.participant.read(GuestVa(BUF), &mut got).unwrap();
-                let at = (u64::from(PREADS) - 1) * 4096 % (BIG_FILE as u64 - size);
-                let want: Vec<u8> = (at as usize..at as usize + 8).map(pattern).collect();
+                let from = at(PREADS - 1) as usize;
+                let want: Vec<u8> = (from..from + 8).map(pattern).collect();
                 assert_eq!(&got[..], &want[..]);
                 assert_eq!(g.call(Service::FileClose, &[fd]), 0);
                 batch
             });
-            per.push(nanos(batch.elapsed) / f64::from(PREADS));
+            row.samples.extend(batch.samples);
+            row.add(batch.cost, PREADS as u64);
             sealed.push(nanos(d.max_sealed));
-            allocs = batch.allocations as f64 / f64::from(PREADS);
         }
-        row(
-            &format!("{} KiB", size >> 10),
-            &[spread(per), spread(sealed), format!("{allocs:.2}")],
+        sealed.sort_by(f64::total_cmp);
+        row.print(
+            "pread",
+            &[
+                format!("{} KiB", size >> 10),
+                time(Row::percentile(&sealed, 0.5)),
+            ],
         );
     }
 
-    println!("\n| Sliced pread | total | longest sealed phase | epochs | allocations/read |");
+    // Samples: one whole read each.
+    const READS: usize = 15;
+    header(
+        "Sliced pread (per read, default limits)",
+        "size | longest sealed phase p50 / max | epochs",
+    );
     for size in [4u64 << 20, 64 << 20] {
-        let (mut total, mut sealed, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut allocs = 0;
-        for _ in 0..RUNS {
-            d.reset();
+        let (mut row, mut sealed, mut epochs) = (Row::default(), Vec::new(), Vec::new());
+        for _ in 0..READS {
+            d.reset(0);
             let batch = d.solo(move |g| {
                 let path = g.path(b"/app/huge.bin");
                 let fd = g.call(Service::FileOpen, &[path, 0]) as u64;
-                let batch = batch(|| {
-                    assert_eq!(
-                        g.call(Service::FilePread, &[fd, HUGE, size, 0]),
-                        size as i64
-                    );
+                let batch = batch(1, |_| {
+                    let (n, ns) = g.timed(Service::FilePread, &[fd, HUGE, size, 0]);
+                    assert_eq!(n, size as i64);
+                    ns
                 });
                 // The last bytes landed, at the right file offset.
                 let end = size as usize;
@@ -1002,19 +1309,23 @@ fn bench_files() {
                 assert_eq!(g.call(Service::FileClose, &[fd]), 0);
                 batch
             });
-            total.push(nanos(batch.elapsed));
+            row.samples.extend(batch.samples);
+            row.add(batch.cost, 1);
             sealed.push(nanos(d.max_sealed));
-            epochs.push(d.epochs as f64);
-            allocs = batch.allocations;
+            epochs.push(d.epochs);
         }
-        epochs.sort_by(f64::total_cmp);
-        row(
-            &format!("{} MiB", size >> 20),
+        sealed.sort_by(f64::total_cmp);
+        epochs.sort();
+        row.print(
+            "pread",
             &[
-                spread(total),
-                spread(sealed),
+                format!("{} MiB", size >> 20),
+                format!(
+                    "{} / {}",
+                    time(Row::percentile(&sealed, 0.5)),
+                    time(sealed[sealed.len() - 1])
+                ),
                 format!("{}-{}", epochs[0], epochs[epochs.len() - 1]),
-                allocs.to_string(),
             ],
         );
     }
