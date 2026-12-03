@@ -709,7 +709,7 @@ disabled and Khronos validation enabled:
   vertex module now lowered as `LaneWave`.
 
 Mutations were applied one at a time, each after a baseline run that had to pass, with
-the sources restored from Git afterwards. Of 34, 32 are caught and 2 are equivalent:
+the sources restored from Git afterwards. Of 33, 31 are caught and 2 are equivalent:
 - lane id, ballot word, inverse-ballot word and lane-0 read in `single_lane`, and
   `single_lane` on every stage;
 - lane id, ballot word, lane read and `ABSENT_LANE` in the emitter;
