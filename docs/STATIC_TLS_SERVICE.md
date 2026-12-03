@@ -73,7 +73,8 @@ access still requires a separately evidenced layout. No title was executed.
 ## Costs and authored checks
 
 Per call: one 16-byte input staging allocation through the existing marshaller,
-O(log M + k) canonical range work over M mappings and k crossed mappings,
+O(log M + k log k) canonical range work over M mappings and k crossed
+mappings (k <= 16 for this pair), including inherited piece sorting/dedup,
 O(log T) thread-record lookup, one pool mutex, and O(1) checked slot/module
 lookup and arithmetic. T is bounded by the existing participant/thread limits;
 there are at most 256 static modules. Retained authority is O(T), with one Arc
