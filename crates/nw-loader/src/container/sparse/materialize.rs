@@ -75,7 +75,7 @@ impl<'a> SparseProcessPlan<'a> {
         mut phase: impl FnMut(&'static str) -> Result<(), E>,
         finalize: impl FnOnce(&Memory, &mut Vec<MaterializedSegment>) -> Result<T, E>,
     ) -> Result<(UnlinkedStorageImage<'a>, T), PrivateBuildError<E>> {
-        let memory = Memory::with_backend(self.cost.logical_bytes, self.backend);
+        let memory = Memory::with_backend(self.memory_capacity, self.backend);
         let result = (|| {
             phase("reserve")?;
             // One reusable buffer no larger than a chunk or the largest initialized

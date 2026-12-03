@@ -104,6 +104,11 @@ and execution gates remain unresolved. Initialization-array metadata still
 describes pre-relocation values; a later initialization driver must read linked
 canonical bytes rather than treat those stored values as final targets.
 
+Explicit [later allocation headroom](SPARSE_LOADING.md#explicit-later-allocation-capacity)
+can be selected on the sparse plan before linking. It stays within the retained
+logical ceiling and does not allocate storage, supply a dependency, qualify raw
+attributes, transfer TLS/catalog identities or discharge an execution gate.
+
 ## Costs and validation
 
 Incremental binding is O(S + S log P), patch planning O(R log R), and writes

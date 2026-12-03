@@ -103,6 +103,33 @@ Cleanup-fault tests intentionally suppress one OS call, leaving one known resour
 unreleased until test-process exit. They assert the cleanup error and suppressed
 call, not a false zero-resource conclusion from decremented logical counters.
 
+## Explicit later allocation capacity
+
+`SparseProcessPlan::with_memory_headroom(bytes)` admits extra logical allocation
+capacity in the same canonical Memory for later owners such as stacks and TLS.
+The default is zero, preserving exact LOAD-only capacity. Checked LOAD bytes plus
+the requested headroom must fit the original caller's `Limits::logical`, which
+is itself capped at 512 MiB. Calling it again replaces the previous request.
+Overflow or exceeding that retained ceiling returns `Error::Limit` before storage
+construction. `memory_headroom()` reports this declaration, not allocated bytes.
+
+The check takes O(1) time and space and stores two machine words in the plan.
+Materialization and diagnostic linking use the selected capacity without eagerly
+allocating or mapping it. Initial LOAD costs, copied bytes, backing identities,
+versions, permissions and cleanup are unchanged. This capacity does not reserve
+virtual addresses or select a thread layout. Later owners still validate region
+placement, rounded storage/window costs, canonical ownership and cleanup.
+Initial rounded-backing and mapped-window limits continue to describe LOAD
+preparation, not arbitrary future allocations. No policy or execution gate is
+removed. In particular, a diagnostic link result is not an executable process.
+
+Authored Model and Host checks cover zero default, exact fill and one-byte-over
+refusal, lowered and hard ceilings, overflow, replacement and reset, cleanup,
+and unchanged relocation/RELRO identities. Growth requests of 1 byte, 16 KiB
+and 1 MiB retain identical initial counters and add exactly one backing only
+when explicitly allocated. No guest code or real-file payload is needed by these
+tests. This is an allocation interface fix, not a startup or ABI acceptance claim.
+
 ## Cost and authored evidence
 
 For P headers, L LOADs, S normalized sources, F initialized bytes, M logical memory,

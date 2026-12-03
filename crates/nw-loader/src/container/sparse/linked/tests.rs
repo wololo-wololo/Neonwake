@@ -286,3 +286,66 @@ fn tls_calculation_capture_and_publication_faults_never_escape_storage() {
         assert_eq!((counts.live_backings, counts.live_views), (0, 0));
     }
 }
+
+#[test]
+fn headroom_preserves_relocated_bytes_relro_identity_and_policy_gates() {
+    let inputs = inputs();
+    let original = inputs.clone();
+    for backend in [Backend::Model, Backend::Host] {
+        let plan = process(&inputs, backend);
+        let target = GuestVa(plan.modules()[0].metadata().relocations()[0].target);
+        let image = plan
+            .with_memory_headroom(16 << 10)
+            .unwrap()
+            .link_diagnostic(Limits::default())
+            .unwrap();
+        let before = image.memory().stats().unwrap();
+        assert_eq!(image.plan().memory_headroom(), 16 << 10);
+        assert_eq!(before.logical_bytes, image.plan().cost().logical_bytes);
+        let piece = &image.segments()[1];
+        let version = image
+            .memory()
+            .lease_read(piece.mapping)
+            .unwrap()
+            .backing_version()
+            .unwrap();
+        assert_eq!(version, (piece.backing, 3));
+        let added = image.memory().allocate(16 << 10).unwrap();
+        assert_eq!(image.memory().allocate(1), Err(nw_memory::Error::Capacity));
+        let region = ByteRange::new(GuestVa(0x20_0000), 16 << 10).unwrap();
+        let mapping = image
+            .memory()
+            .map(region, added, 0, Protection::ReadWrite)
+            .unwrap();
+        image
+            .memory()
+            .write_exact(region.start(), &[0x5a; 16])
+            .unwrap();
+        let mut bytes = [0; 8];
+        image.memory().read_exact(target, &mut bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), (1 << 32) + 0x8000);
+        assert_eq!(
+            image.memory().write_exact(GuestVa(0x18000), &[0; 8]),
+            Err(nw_memory::Error::Permission)
+        );
+        assert_eq!(
+            image
+                .memory()
+                .lease_read(piece.mapping)
+                .unwrap()
+                .backing_version()
+                .unwrap(),
+            version
+        );
+        assert_eq!(
+            image.policy_gate(),
+            binding::PolicyGate::ConsoleBindingPolicyUnverified
+        );
+        assert_eq!(image.extension_gate(), tls::Gate::PolicyUnverified);
+        image.memory().unmap(mapping).unwrap();
+        image.memory().free(added).unwrap();
+        assert_eq!(image.memory().stats().unwrap(), before);
+        image.close().unwrap();
+    }
+    assert_eq!(inputs, original);
+}
