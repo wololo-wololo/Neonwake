@@ -231,6 +231,18 @@ mod tests {
     }
 
     #[test]
+    fn either_multiply_operand_may_be_the_lane() {
+        let mut f = function(true, 4, |f, _| f.const_u32(0x40));
+        let entry = f.entry;
+        let multiply = f.block(entry).insts.iter().copied();
+        let multiply = multiply
+            .filter(|&v| f.op(v) == Op::IMul)
+            .collect::<Vec<_>>();
+        f.value_mut(multiply[0]).args.swap(0, 1);
+        assert_eq!(plan(&f).unwrap().keys, [0x40]);
+    }
+
+    #[test]
     fn a_key_only_loaded_is_rejected() {
         let f = function(false, 4, |f, _| f.const_u32(0x40));
         assert_eq!(

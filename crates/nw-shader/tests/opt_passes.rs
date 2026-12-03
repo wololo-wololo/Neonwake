@@ -271,14 +271,14 @@ fn wave64_mask_words_project_from_their_own_word() {
     let mut code = prologue();
     code.push(vopc(0xC4, 256 + 2, 1)); // vcc = v2 > v1 (v_cmp_gt_u32)
     code.extend(vop3(0xC1, 20, 256 + 2, inline_u32(20), 0)); // s[20:21] = v2 < 20
-    // Words of different arithmetic: s22 = vcc_lo & s20 (s_and_b32), s23 = s21.
+    // Words of different arithmetic: s22 = vcc_lo & s20 (s_and_b32) and
+    // s23 = vcc_hi | s21 (s_or_b32), which fold leaves to projection.
     code.push(sop2(0x0E, 22, VCC_LO, 20));
-    code.push(s_mov_b32(23, 21));
+    code.push(sop2(0x10, 23, VCC_HI, 21));
     // Swapped words: lane l < 32 reads vcc's bit l + 32, and the reverse.
     code.push(s_mov_b32(24, VCC_HI));
     code.push(s_mov_b32(25, VCC_LO));
-    // A select fold leaves for projection: s0 (the input address's low
-    // word, 0) == 0 picks vcc, word by word.
+    // s0 (the input address's low word, 0) == 0 picks vcc, word by word.
     code.push(sopc(0x06, 0, inline_u32(0))); // s_cmp_eq_u32 s0, 0
     code.push(sop2(0x0B, 26, VCC_LO, 20)); // s[26:27] = scc ? vcc : s[20:21] (s_cselect_b64)
     code.extend(vop3(0x101, 3, inline_u32(0), inline_u32(1), 22)); // v3 = s[22:23] ? 1 : 0
@@ -302,7 +302,7 @@ fn wave64_mask_words_project_from_their_own_word() {
         let first = if lane < 32 {
             a(lane) && b(lane)
         } else {
-            b(lane)
+            a(lane) || b(lane)
         };
         let swapped = a(lane ^ 32);
         differs |= first != (a(lane) && b(lane));
