@@ -1034,3 +1034,13 @@ fn native_mesh_requests_compile_and_are_cached_per_lowering() {
     assert_eq!(requirements.local_size, [64, 4, 1]);
     assert_eq!(cache.statistics(), stats(1, 0, 2, 0));
 }
+
+#[test]
+fn mesh_user_data_index_cannot_wrap_the_register_bound() {
+    let mut request = geometry(&ngg().module, 64);
+    request.sgprs = vec![(8, InputValue::UserData(u32::MAX))];
+    assert!(matches!(
+        nw_shader::module_cache::check_mesh(&request, &ngg().module),
+        Err(Error::NggUserData { .. })
+    ));
+}

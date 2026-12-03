@@ -506,7 +506,7 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
         .sgprs
         .iter()
         .filter_map(|&(_, value)| match value {
-            InputValue::UserData(i) => Some(i + 1),
+            InputValue::UserData(i) => Some(i.saturating_add(1)),
             _ => None,
         })
         .max()
