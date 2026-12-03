@@ -16,7 +16,7 @@
 //! guessed code. A non-null guest pointer that cannot be read or written ends
 //! the session as a native dereference would; no code is invented for it.
 //! See docs/NETWORK_SERVICES.md for the contract and its sources.
-use super::{Args, Service, Value};
+use super::{Args, Service, dispatch::int};
 use crate::{
     Error,
     coordinator::{MemoryPort, ServiceAccess},
@@ -160,7 +160,6 @@ impl<const N: usize> Requests<N> {
             return Ok(self.codes.max);
         };
         self.slots[slot] = Some(Request::Ready);
-        // N <= 32 and both bases leave room below i32::MAX.
         Ok(self.base + slot as u32)
     }
     /// One use of a request: the offline operation finishes at once with
@@ -224,6 +223,10 @@ impl<const N: usize> Requests<N> {
     }
 }
 
+// Every request id is a positive i32, so it survives the 32-bit result.
+const _: () = assert!(np::REQUEST_BASE as u64 + NP_REQUESTS as u64 <= i32::MAX as u64);
+const _: () = assert!(auth::REQUEST_BASE as u64 + AUTH_REQUESTS as u64 <= i32::MAX as u64);
+
 /// The offline network state of one dispatcher: fixed tables, no heap.
 pub(super) struct Network {
     callbacks: [bool; NET_CALLBACKS],
@@ -231,15 +234,6 @@ pub(super) struct Network {
     auth: Requests<AUTH_REQUESTS>,
 }
 
-/// A decoded integer argument as its signed value; the signatures are fixed,
-/// so anything else is a provider bug.
-fn int(args: &Args, i: usize) -> Result<i64, Error> {
-    match args.value(i) {
-        Some(Value::Signed(v)) => Ok(v),
-        Some(Value::Unsigned(v)) => Ok(v as i64),
-        _ => Err(Error::Host),
-    }
-}
 /// A guest address argument.
 fn address(args: &Args, i: usize) -> Result<u64, Error> {
     int(args, i).map(|v| v as u64)
@@ -289,8 +283,8 @@ impl Network {
 
     /// Answers one call of a network service with its raw 32-bit result.
     /// O(1) for queries, O(N) table scans for N <= 32 request or 8 callback
-    /// slots, and at most one 40-byte read plus one 4-byte write of guest
-    /// memory. Never blocks.
+    /// slots, and at most two guest reads (an 8-byte size word, then a record
+    /// of at most 40 bytes) plus one 4-byte write. Never blocks.
     pub(super) fn call<P: MemoryPort>(
         &mut self,
         access: &mut ServiceAccess<'_, P>,

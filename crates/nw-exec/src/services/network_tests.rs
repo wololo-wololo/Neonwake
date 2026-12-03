@@ -128,7 +128,7 @@ struct Driver {
     finished: Arc<AtomicUsize>,
     /// Epochs sealed: each answers every pending call or fails.
     epochs: usize,
-    _kernel: Kernel,
+    kernel: Kernel,
 }
 impl Driver {
     fn new() -> Self {
@@ -161,7 +161,7 @@ impl Driver {
             dispatcher,
             finished: Arc::new(AtomicUsize::new(0)),
             epochs: 0,
-            _kernel: kernel,
+            kernel,
         }
     }
     fn guests(&self, count: usize) -> Vec<Guest> {
@@ -334,12 +334,44 @@ fn faulting_outputs_end_the_session_and_change_no_state() {
         g.call(Service::NpRequestPoll, &[id, ROM])
     });
     assert!(matches!(error, Error::Memory(_)));
+    // So does an authorization poll, after a create and a data call.
+    let mut d = Driver::new();
+    let (error, _) = d.aborts(|g| {
+        let p = g.create_param(auth::REQUEST_PARAM_SIZE);
+        let id = g.call(Service::NpAuthRequestCreate, &[p]).unwrap() as u64;
+        let p = g.param(auth::TOKEN_PARAM_SIZE, 1, &[ROM, ROM, ROM]);
+        assert_eq!(g.call(Service::NpAuthIdTokenGet, &[id, p, OUT]), Ok(0));
+        g.call(Service::NpAuthRequestPoll, &[id, ROM])
+    });
+    assert!(matches!(error, Error::Memory(_)));
+    // A readable size word whose record runs into an unmapped page.
+    let mut d = Driver::new();
+    let (error, _) = d.aborts(|g| {
+        let at = DATA + 0x1000 - 8;
+        g.0.write(GuestVa(at), &auth::CODE_PARAM_SIZE.to_le_bytes())
+            .unwrap();
+        g.call(Service::NpAuthCodeGet, &[1, at, OUT, OUT])
+    });
+    assert!(matches!(error, Error::Memory(_)));
+    // Read-only memory is readable: a create from it is only a bad size.
+    let mut d = Driver::new();
+    let results = d.solo(|g| {
+        [
+            g.call(Service::NpRequestCreate, &[ROM]),
+            g.call(Service::NpAuthRequestCreate, &[ROM]),
+        ]
+    });
+    assert_eq!(
+        results.map(Result::unwrap),
+        [code(np::INVALID_SIZE), code(auth::INVALID_SIZE)]
+    );
+    assert_eq!(d.dispatcher.network_live(), (0, 0, 0));
 }
 
 #[test]
 fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
     let mut d = Driver::new();
-    let (results, ids, live) = d.solo(|g| {
+    let (results, ids) = d.solo(|g| {
         let mut r = vec![
             g.call(Service::NetCallbackRegister, &[0, 0, OUT]),
             g.call(Service::NetCallbackRegister, &[0x4000, 0, 0]),
@@ -360,8 +392,7 @@ fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
             g.call(Service::NetCallbackRegister, &[0x4000, 0, PARAM]),
         ]);
         ids.push(g.word32(PARAM));
-        let live = r.len();
-        (r, ids, live)
+        (r, ids)
     });
     let mut expected = vec![code(net::INVALID_ADDR), code(net::INVALID_ADDR), 0];
     expected.extend([0; NET_CALLBACKS]);
@@ -377,7 +408,6 @@ fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
     assert_eq!(ok(results), expected);
     // Zero-based slots, and the lowest free slot is reused.
     assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 3]);
-    assert!(live > 0);
     assert_eq!(d.dispatcher.network_live(), (NET_CALLBACKS, 0, 0));
     // No callback was ever invoked: every reply was a return.
 }
@@ -644,39 +674,78 @@ fn authorization_requests_never_produce_a_code_or_token() {
 /// running, and the outcome does not change when guest time passes.
 #[test]
 fn no_network_call_blocks_or_depends_on_time() {
-    let mut d = Driver::new();
-    let calls = Service::NETWORK.len() * 2;
-    let results = d.solo(move |g| {
+    // One round: fresh requests, every service once, then the requests freed.
+    /// Each call's result, and the result word the last poll wrote.
+    type Round = (Vec<(Service, Result<i64, Error>)>, u32);
+    fn round(g: &mut Guest) -> Round {
+        g.fill(OUT, 64);
         let p = g.create_param(np::REQUEST_PARAM_SIZE);
         let np_id = g.call(Service::NpRequestCreate, &[p]).unwrap() as u64;
         let a = g.call(Service::NpAuthRequestCreate, &[p]).unwrap() as u64;
         let mut r = Vec::new();
-        for round in 0..2 {
-            for service in Service::NETWORK {
-                let args: Vec<u64> = match service {
-                    Service::NetCallbackRegister => vec![0x4000, 0, OUT],
-                    Service::NetCallbackUnregister => vec![0],
-                    Service::NetInfoGet => vec![5, OUT],
-                    Service::NetStateGet | Service::NpRequestCreate => vec![OUT],
-                    Service::NpAuthRequestCreate => vec![p],
-                    Service::NpRequestPoll | Service::NpReachabilityCheck => vec![np_id, OUT],
-                    Service::NpAccountAgeGet => vec![np_id, 1, OUT],
-                    Service::NpRequestAbort | Service::NpRequestDelete => vec![np_id + 9],
-                    Service::NpAuthRequestPoll => vec![a, OUT],
-                    Service::NpAuthRequestAbort | Service::NpAuthRequestDelete => vec![a + 9],
-                    _ => vec![1, OUT],
-                };
-                r.push((round, service, g.call(service, &args)));
-            }
+        for service in Service::NETWORK {
+            let args: Vec<u64> = match service {
+                Service::NetCallbackRegister => vec![0x4000, 0, OUT],
+                Service::NetCallbackUnregister => vec![0],
+                Service::NetInfoGet => vec![5, OUT],
+                Service::NetStateGet | Service::NpRequestCreate => vec![OUT],
+                Service::NpAuthRequestCreate => vec![OUT],
+                Service::NpRequestPoll | Service::NpReachabilityCheck => vec![np_id, OUT],
+                Service::NpAccountAgeGet => vec![np_id, 1, OUT],
+                Service::NpRequestAbort | Service::NpRequestDelete => vec![np_id + 9],
+                Service::NpAuthRequestPoll => vec![a, OUT],
+                Service::NpAuthRequestAbort | Service::NpAuthRequestDelete => vec![a + 9],
+                _ => vec![1, OUT],
+            };
+            r.push((service, g.call(service, &args)));
         }
-        r
-    });
-    assert_eq!(results.len(), calls);
-    // Two creates plus one epoch per call: nothing was answered later.
-    assert_eq!(d.epochs, calls + 2);
-    for (_, service, result) in &results {
+        // The reachability check used the identity request: it has finished.
+        r.push((
+            Service::NpRequestPoll,
+            g.call(Service::NpRequestPoll, &[np_id, OUT + 16]),
+        ));
+        let polled = g.word32(OUT + 16);
+        r.push((
+            Service::NpRequestDelete,
+            g.call(Service::NpRequestDelete, &[np_id]),
+        ));
+        r.push((
+            Service::NpAuthRequestDelete,
+            g.call(Service::NpAuthRequestDelete, &[a]),
+        ));
+        (r, polled)
+    }
+    let mut d = Driver::new();
+    let first = d.solo(round);
+    // An hour of guest time passes between the rounds.
+    d.kernel
+        .services()
+        .advance(Duration::from_secs(3600))
+        .unwrap();
+    let second = d.solo(round);
+    let calls = Service::NETWORK.len() + 5;
+    let ((first, written), (second, again)) = (first, second);
+    assert_eq!(first.len(), calls - 2);
+    // One epoch per call: nothing was answered later.
+    assert_eq!(d.epochs, 2 * calls);
+    assert_eq!(first, second, "the outcome does not depend on time");
+    assert_eq!(written, again);
+    for (service, result) in &first {
         assert!(result.is_ok(), "{service:?}");
     }
+    // A poll answers not-yet-used, or finished with the signed-out result,
+    // and never running.
+    let polled: Vec<_> = first
+        .iter()
+        .filter(|(s, _)| matches!(s, Service::NpRequestPoll | Service::NpAuthRequestPoll))
+        .map(|(_, r)| *r)
+        .collect();
+    assert_eq!(
+        polled,
+        [Ok(code(np::INVALID_ID)), Ok(code(auth::INVALID_ID)), Ok(0)]
+    );
+    assert_eq!(written, np::SIGNED_OUT);
+    assert_eq!(d.dispatcher.network_live(), (0, 0, 0));
 }
 
 /// Cancellation coverage: a session cancelled with registrations and
@@ -754,11 +823,10 @@ fn cancelling_while_threads_call_network_services_never_hangs() {
     }
     d.coordinator.cancel();
     assert_eq!(d.dispatcher.drain().unwrap().len(), 0);
-    for w in workers {
-        w.join().unwrap();
-    }
-    let (live, ..) = d.dispatcher.network_live();
-    assert!(live <= NET_CALLBACKS);
+    let answered: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    // Each thread has at most one registration in flight at the cancel, so
+    // all but those were answered before it.
+    assert!(answered >= 40 - 4, "{answered}");
 }
 
 /// Concurrent registrations from many threads fill the table exactly once:
@@ -838,11 +906,18 @@ fn network_families_must_be_bound_whole_in_one_scope() {
 
 #[test]
 fn the_manifest_selects_network_services_by_name() {
-    for service in Service::NETWORK {
+    // Every service, core and network, round-trips through its unique name.
+    let mut names = std::collections::BTreeSet::new();
+    for service in Service::each() {
+        assert!(names.insert(service.name()), "{service:?}");
         assert_eq!(Service::from_name(service.name().as_bytes()), Some(service));
     }
+    assert_eq!(names.len(), Service::ALL.len() + Service::NETWORK.len());
     let text = b"service NetStateGet net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
     assert!(manifest::parse(text, 1 << 20).is_ok());
-    let partial = b"service NetCallbackCheck net 0x101 net 0x1 ABCDEFGHIJK\n";
-    assert!(manifest::parse(partial, 1 << 20).is_err());
+    let partial = b"service NetCallbackCheck net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
+    assert!(matches!(
+        manifest::parse(partial, 1 << 20),
+        Err(manifest::ManifestError::Catalog(CatalogError::Ownership))
+    ));
 }

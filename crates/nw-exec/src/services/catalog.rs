@@ -117,8 +117,21 @@ fn family(service: Service) -> u8 {
         | NpAuthRequestAbort | NpAuthRequestDelete => 14,
     }
 }
-// One completeness bit per service.
-const _: () = assert!(Service::ALL.len() + Service::NETWORK.len() <= u128::BITS as usize);
+// One completeness bit per service, indexed by discriminant: `ALL` then
+// `NETWORK` must list every variant in discriminant order, below 128.
+const _: () = {
+    assert!(Service::ALL.len() + Service::NETWORK.len() <= u128::BITS as usize);
+    let mut i = 0;
+    while i < Service::ALL.len() {
+        assert!(Service::ALL[i] as usize == i);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < Service::NETWORK.len() {
+        assert!(Service::NETWORK[j] as usize == Service::ALL.len() + j);
+        j += 1;
+    }
+};
 fn bit(service: Service) -> u128 {
     1 << service as u32
 }

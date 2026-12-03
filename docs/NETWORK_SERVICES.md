@@ -142,7 +142,17 @@ Per-call checks, in order:
 - the out-of-range checks for the identity family come from one source;
 - signed-out outputs are left untouched rather than zeroed (neither choice
   fabricates data);
-- the callback slot count comes from one source.
+- the callback slot count comes from one source;
+- **asynchronous deferral**: a data call on a request returns 0 and the poll
+  reports `0x80550006`. One source derives this for reachability and the
+  authorization calls; for the account-age query, two other sources answer
+  `0x80550006` from the data call directly. This is the choice a guest is most
+  likely to observe;
+- user `-1` is an invalid argument (`0x80550003`). In the one source that has
+  it, that check depends on the SDK version, and an older SDK answers the
+  online-id query with `0x80550007` instead;
+- an account-age request id of 0 or below is looked up and answers not found.
+  One source rejects it with `0x80550003` first.
 
 ## Local loopback and sockets
 
@@ -176,10 +186,12 @@ the model-port coordinator.
 
 - **Failure:** every argument check and table limit for each of the 20 services,
   in the documented order. Unverified info codes end the session. Faulting
-  outputs end the session and leave no registration or request behind.
+  outputs, parameters and polled results end the session and leave no
+  registration or request behind.
 - **Timeout:** every service answers in the epoch it is called in, and no
   epoch leaves waits, reads or ready work behind. The epoch count equals the
-  call count. Polls never answer *running*.
+  call count. Two identical rounds an hour of guest time apart give identical
+  results, and polls never answer *running*.
 - **Cancellation:** cancelling with live registrations and requests holds no
   wait tokens, and every service then answers `Cancelled`. Cancelling while four
   threads register and unregister in a loop ends them all without a hang, with

@@ -489,7 +489,7 @@ pub(super) fn catalog_handlers(
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
-fn int(args: &Args, i: usize) -> Result<i64, Error> {
+pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
     match args.value(i) {
         Some(Value::Unsigned(v)) => Ok(v as i64),
         Some(Value::Signed(v)) => Ok(v),
