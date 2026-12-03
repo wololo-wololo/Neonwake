@@ -226,7 +226,12 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
         match case {
             0 => import.names[1].2 += 1,
             1 => import.symbols[0].kind = 1,
-            _ => import.symbols[0].binding = 2,
+            // #129: a weak reference binds to the implemented exact identity,
+            // never to another version or kind.
+            _ => {
+                import.symbols[0].binding = 2;
+                import.symbols[0].kind = 1;
+            }
         }
         let input = vec![bytes(&import, Role::Main)];
         assert!(
@@ -235,6 +240,15 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
                 .is_err()
         );
     }
+    let mut weak = Spec::importer();
+    weak.attrs.clear();
+    weak.symbols[0].binding = 2;
+    let input = vec![bytes(&weak, Role::Main)];
+    let image = checked(&input)
+        .link_diagnostic_with_services(Default::default(), NoTls, catalog(), layout())
+        .unwrap();
+    assert!(matches!(image.bindings()[1], Resolution::Service { .. }));
+    image.close().unwrap();
     let mut import = Spec::importer();
     import.attrs.clear();
     let input = pair(&import, &Spec::provider());
