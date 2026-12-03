@@ -44,7 +44,8 @@ sample and a full-span check followed by one copy of 16 bytes. An argument
 failure uses a thread lookup and one four-byte errno copy. With M mappings,
 K mapped pieces of the output and T tracked threads, the inherited cost
 includes O(log M + K log K) canonical copy bookkeeping and O(log T) errno
-lookup where used. K is at most 16. The provider stages one fixed-size stack
+lookup where used. K is at most 16. Cross-mapping copies use O(K) temporary
+storage in the canonical copy path. The provider stages one 16-byte stack
 record. The existing session costs apply to each request and resume.
 
 Authored scalar callers cover both checked translated and exact native
@@ -53,3 +54,10 @@ bytes, two-thread errno ownership, failure ordering, exact output and errno
 write widths, and an output spanning two adjacent aliases. They also check
 clock configuration and guard bytes where an output spans a hole. Guest
 startup execution and title playability remain separate acceptance.
+
+Windows source revision `015d057a` passed 941 tests in each profile, with
+60 existing tests ignored. Two 100-process service sweeps passed 2,800
+test executions. Nine compiled defects were caught at runtime revision
+`9b944c6c`, whose clock sources and clock regressions match the tested
+head. An initial sweep exposed a scheduling assumption in the inherited
+wall-timeout test and is excluded from that count.
