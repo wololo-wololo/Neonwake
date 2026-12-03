@@ -1123,3 +1123,92 @@ fn a_notifier_outliving_its_coordinator_does_nothing() {
     drop(coordinator);
     notifier.notify();
 }
+
+#[test]
+fn a_reserved_participant_runs_only_from_the_next_resume() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    // A participant asks for a thread; the service reserves it.
+    let mut creator = coordinator.enter().unwrap();
+    let creating = thread::spawn(move || {
+        let reply = creator.call(request(0, [0; 6]));
+        (creator, reply)
+    });
+    let mut sealed = seal_now(&coordinator);
+    let (id, _) = sealed.requests().next().unwrap();
+    let mut reserved = coordinator.reserve(&sealed).unwrap();
+    assert_ne!(reserved.id(), id);
+    // Before `resume` it has no memory access and cannot park; the service
+    // writes its initial state.
+    assert_eq!(reserved.write(DATA, &[1]), Err(Error::OutOfOrder));
+    assert_eq!(reserved.safepoint(), Err(Error::OutOfOrder));
+    coordinator
+        .service(&mut sealed, |access| access.write(DATA, &[0x42]))
+        .unwrap();
+    coordinator.respond(&mut sealed, id, value(9)).unwrap();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let (mut creator, reply) = creating.join().unwrap();
+    assert_eq!(reply, Ok(value(9)));
+    // Now it runs: it sees the service's write, and the next quiescence
+    // waits for it like any running participant.
+    let mut byte = [0];
+    reserved.read(DATA, &mut byte).unwrap();
+    assert_eq!(byte, [0x42]);
+    let worker = thread::spawn(move || {
+        let reply = reserved.call(request(1, [0; 6]));
+        (reserved, reply)
+    });
+    let creating = thread::spawn(move || {
+        while creator.safepoint().is_ok() {}
+        creator
+    });
+    let mut sealed = seal_now(&coordinator);
+    let (id, request) = sealed.requests().next().unwrap();
+    assert_eq!(request.import, ImportId(1));
+    coordinator.respond(&mut sealed, id, value(3)).unwrap();
+    coordinator.cancel();
+    let _ = coordinator.resume(sealed);
+    let (reserved, reply) = worker.join().unwrap();
+    assert_eq!(reply, Err(Error::Cancelled));
+    reserved.exit();
+    creating.join().unwrap().exit();
+    assert_eq!(coordinator.failure(), None);
+}
+
+#[test]
+fn reservations_count_toward_the_limit_and_need_a_sealed_epoch() {
+    let memory = memory();
+    let coordinator = start(&memory);
+    let sealed = seal_now(&coordinator);
+    let mut reserved: Vec<_> = (0..MAX_PARTICIPANTS)
+        .map(|_| coordinator.reserve(&sealed).unwrap())
+        .collect();
+    assert_eq!(coordinator.reserve(&sealed).err(), Some(Error::Limit));
+    // Quiescence does not wait for reserved slots: an exit before resume
+    // frees one at once.
+    reserved.pop().unwrap().exit();
+    let again = coordinator.reserve(&sealed).unwrap();
+    reserved.push(again);
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    // After the resume every reservation is running, so admission is full
+    // and a reservation needs the next seal.
+    assert_eq!(coordinator.enter().err(), Some(Error::Limit));
+    for participant in reserved {
+        participant.exit();
+    }
+    let other = start(&self::memory());
+    let foreign = seal_now(&other);
+    let quiesced = coordinator.quiesce(LONG).unwrap();
+    let sealed = coordinator.seal(quiesced).map_err(|e| e.1).unwrap();
+    assert_eq!(
+        coordinator.reserve(&foreign).err(),
+        Some(Error::StaleCapability)
+    );
+    // A reservation exited before resume never runs, and the session goes on.
+    coordinator.reserve(&sealed).unwrap().exit();
+    coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    let sealed = seal_now(&coordinator);
+    coordinator.close(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(coordinator.failure(), None);
+    other.close(foreign).map_err(|e| e.1).unwrap();
+}

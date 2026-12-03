@@ -76,14 +76,16 @@ and no donor offset is treated as console truth:
   to the guest's own thread library. Implemented: the constant in
   `crates/nw-exec/src/tls.rs`; tests `freebsd_amd64_layout_matches_struct_tcb`
   and `freebsd_amd64_layout_writes_only_self_and_dtv_words`.
-- **No emulator-written errno or handle words.** errno and thread handles belong
+- **No emulator-written errno or handle words in the TCB.** errno and thread handles belong
   to the guest's libc and thread library (FreeBSD keeps errno in the thread
   library's per-thread record, reached through the TCB). Writing guessed words
   would plant false console truth; a word is added to `TlsLayout` only when a
   loaded module is shown to read it before its own thread setup. Implemented:
   `TlsLayout` has no such field, and
   `freebsd_amd64_layout_writes_only_self_and_dtv_words` checks the thread
-  word stays zero.
+  word stays zero. The #67 `ErrnoLocation` word is outside the TCB: an
+  8-byte word after each slot's TLS block (`ThreadBlock::errno`,
+  `ERRNO_BYTES`), zeroed at every start and written only by the guest.
 - **No host FS/GS in any profile, ExactNative included.** Every FS-relative
   operand becomes a checked access at `tp + displacement` from the participant
   context. Windows offers no supported way to set a thread's FS base, and GS is
@@ -121,7 +123,8 @@ or holds a mapping snapshot. That failure is rolled back and transient: retry on
 the other operation finishes.
 
 `start()` takes the lowest free slot (64-bit busy mask), copies the shared block
-image (templates, explicit zero tail and padding, DTV generation), patches the
+image (templates, explicit zero tail and padding, DTV generation, and the zeroed
+errno word after the block), patches the
 `tp`-dependent words (self-pointer, DTV address, DTV entries) and writes the whole
 block in one `write_exact`. Only then does it mark the slot busy and return a
 `ThreadBlock { tp, block, stack }`. A failed write leaves the slot free. The zero
@@ -477,6 +480,12 @@ let exit: Exit = thread.run(&runtime); // runs on the calling host thread
   `Busy`/`Limit`/`Cancelled`/`Closed`, `Tls(Exhausted)`, a request rejected
   after the slot was taken such as `Tls(Stack)`, a write error `Memory(..)`)
   returns the slot and exits the participant.
+- **`start_reserved(coordinator, &mut sealed, pool, request, tag)`** is the
+  same start for a thread created by a service (#67 `ThreadCreate`): it takes
+  a reserved participant (`Coordinator::reserve`) and writes the TLS block and
+  entry frame through `Coordinator::service` inside the creator's sealed
+  epoch. The thread runs from the next `resume`. Errors return the slot and
+  exit the participant, as for `start`.
 - **`run`** hands the thread itself to `Runtime::run_entry` as its
   participant view and runs on the calling host thread: the entry's PC and
   argument registers; FS-relative loads read `tp + displacement` (decision 3);

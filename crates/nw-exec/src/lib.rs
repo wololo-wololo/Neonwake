@@ -55,6 +55,11 @@ pub enum Error {
     /// A guest thread's TLS block, slot or entry frame failed (#66). Never
     /// `tls::Error::Memory`: guest-memory failures are [`Error::Memory`].
     Tls(tls::Error),
+    /// A run's guest thread ended through a [`coordinator::Reply::Exit`]
+    /// answer. Internal to the native runtime: it stops the run's guest
+    /// frames like any sticky error, and the run then reports `Ok` with
+    /// the exit value instead.
+    Exited,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -97,6 +102,7 @@ impl Error {
             Self::ParticipantLost => "participant-lost",
             Self::Closed => "closed",
             Self::Tls(error) => error.code(),
+            Self::Exited => "guest-thread-exited",
         }
     }
 }

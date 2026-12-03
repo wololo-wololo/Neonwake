@@ -182,8 +182,10 @@ impl Guest {
             args: regs,
             rsp: GuestVa(STACK),
         };
-        let Reply::Return { rax, .. } = self.participant.call(request)?;
-        Ok(rax as i64)
+        match self.participant.call(request)? {
+            Reply::Return { rax, .. } => Ok(rax as i64),
+            Reply::Exit { .. } => Err(Error::Host),
+        }
     }
     /// Writes a NUL-terminated path at DATA and returns its address.
     fn path(&mut self, path: &[u8]) -> u64 {
@@ -447,7 +449,8 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
         },
     )
     .unwrap();
-    for (k, service) in Service::ALL.into_iter().enumerate() {
+    // This catalog covers the file and sync services (the first 16).
+    for (k, service) in Service::ALL[..NIDS.len()].iter().copied().enumerate() {
         assert_eq!(d.service(ImportId(k as u32)), Some(service));
     }
     assert_eq!(d.service(ImportId(TRAP_IMPORT)), None);
@@ -1147,8 +1150,10 @@ fn guest_error_numbers_are_freebsd_errno_values() {
     let table = [
         (Errno::EPERM, 1),
         (Errno::ENOENT, 2),
+        (Errno::ESRCH, 3),
         (Errno::EBADF, 9),
         (Errno::EDEADLK, 11),
+        (Errno::ENOMEM, 12),
         (Errno::EACCES, 13),
         (Errno::EFAULT, 14),
         (Errno::EBUSY, 16),
@@ -1180,7 +1185,9 @@ fn guest_error_numbers_are_freebsd_errno_values() {
     assert!(Service::FileOpen.path_arg(0) && Service::PathStat.path_arg(0));
     assert!(!Service::FileOpen.path_arg(1) && !Service::FileRead.path_arg(0));
     // A 32-bit status result carries the code sign-extended.
-    let Reply::Return { rax, rdx } = STATUS.reply(Errno::EBADF.ret());
+    let Reply::Return { rax, rdx } = STATUS.reply(Errno::EBADF.ret()) else {
+        panic!("a status reply is a return");
+    };
     assert_eq!((rax as i64, rdx), (-9, 0));
 }
 

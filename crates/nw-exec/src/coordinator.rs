@@ -116,11 +116,22 @@ pub struct Request {
 /// sees on return. Guest error codes are ordinary return values chosen by
 /// the service; no host [`Error`] ever reaches the guest. A host failure
 /// ends the session with [`Coordinator::abort`]. A blocking answer is
-/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. Spawn and
-/// callback answers are future work.
+/// [`Coordinator::block`], which hands the driver a [`WaitToken`]. A thread
+/// that a service creates is admitted with [`Coordinator::reserve`].
+/// Callback answers are future work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
-    Return { rax: u64, rdx: u64 },
+    Return {
+        rax: u64,
+        rdx: u64,
+    },
+    /// Ends the calling guest thread with `value` as its exit value (a
+    /// thread-exit service, #67): no guest instruction of the caller runs
+    /// after the import returns, and its run ends with `Ok(value)` as if
+    /// the entry had returned it. The participant still exits as usual.
+    Exit {
+        value: u64,
+    },
 }
 
 /// The part of a session a [`WaitToken`] can end, without its port type.
@@ -198,6 +209,11 @@ impl ParticipantId {
     pub fn index(self) -> usize {
         self.0
     }
+    /// A slot id for pure tests that need no session.
+    #[cfg(test)]
+    pub(crate) fn for_test(index: usize) -> Self {
+        Self(index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,6 +246,10 @@ enum Slot {
     },
     /// Dropped without `exit`: its stop is unproved.
     Lost,
+    /// Taken by [`Coordinator::reserve`] in a sealed epoch: not running, no
+    /// memory access and not waited for by quiescence until the next
+    /// `resume` makes it running.
+    Reserved,
 }
 
 struct State<P> {
@@ -490,6 +510,38 @@ impl<P: MemoryPort> Coordinator<P> {
             .ok_or(Error::Limit)?;
         state.slots[slot] = Slot::Running;
         state.running += 1;
+        Ok(Participant {
+            inner: self.inner.clone(),
+            slot,
+            released: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Admits a participant inside a sealed epoch, for a thread that a
+    /// service creates (design gap G4(a)): the slot is taken now, so the
+    /// service knows the answer at once ([`Error::Limit`] with every slot
+    /// taken), and the next successful `resume` makes it running together
+    /// with the readmitted participants. Until then it has no memory access
+    /// and quiescence does not wait for it; the service writes its initial
+    /// state through [`Coordinator::service`]. The driver must hand it to
+    /// its host thread after that `resume` and before the next quiesce, or
+    /// exit it. [`Self::enter`] cannot do this: it is `Busy` whenever any
+    /// participant has requested a stop, so admission after `resume` could
+    /// fail or starve. O(P).
+    pub fn reserve(&self, sealed: &Sealed) -> Result<Participant<P>, Error> {
+        let mut state = self.inner.lock();
+        self.inner.check(&state, sealed.coordinator, sealed.epoch)?;
+        state.live()?;
+        if state.phase != Phase::Sealed {
+            return Err(Error::OutOfOrder);
+        }
+        let slot = state
+            .slots
+            .iter()
+            .position(|s| matches!(s, Slot::Free))
+            .ok_or(Error::Limit)?;
+        state.slots[slot] = Slot::Reserved;
         Ok(Participant {
             inner: self.inner.clone(),
             slot,
@@ -793,6 +845,10 @@ impl<P: MemoryPort> Coordinator<P> {
                 ) => {
                     readmitted += 1;
                     Slot::Readmitted { reply: Some(reply) }
+                }
+                (Slot::Reserved, _) => {
+                    readmitted += 1;
+                    Slot::Running
                 }
                 (slot, _) => slot,
             };

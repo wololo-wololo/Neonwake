@@ -493,6 +493,14 @@ impl<T> Waits<T> {
             Object::Thread { .. } => Kind::Thread,
         })
     }
+    /// Whether another thread is joining `thread`; false for any other
+    /// object. O(log N).
+    pub fn joined(&self, thread: Handle) -> bool {
+        matches!(
+            self.objects.get(&thread),
+            Some(Object::Thread { joined: true, .. })
+        )
+    }
     /// Recorded waits, pending or resolved, not yet completed.
     pub fn waiting(&self) -> usize {
         self.waiters.len()

@@ -5,6 +5,7 @@
 mod dispatch;
 mod errno;
 pub(crate) mod files;
+mod keys;
 mod marshal;
 mod preflight;
 mod reads;
@@ -12,12 +13,14 @@ mod signature;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
+mod threads;
 pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
 pub use dispatch::{DispatchError, Dispatcher, Service};
 pub use errno::Errno;
+pub use keys::{DESTRUCTOR_ITERATIONS, KEYS_MAX};
 pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
@@ -27,6 +30,7 @@ pub use signature::{
     Arg, ArgError, Len, MAX_ARGS, MAX_BUFFER, MAX_COPY, MAX_STRING, MAX_UNSTAGED, Null, Ret,
     Signature, Value, Width,
 };
+pub use threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Spawn, Started};
 
 pub const MAX_PROVIDERS: usize = 4096;
 /// Longest module or library name a provider may declare, in bytes.
