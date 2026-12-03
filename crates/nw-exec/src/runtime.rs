@@ -143,8 +143,26 @@ struct State {
     // coordinator's `Arc`, which the participant owns). It is boxed, so its
     // address is stable, and only this worker thread stores to it.
     poll: Box<AtomicPtr<AtomicBool>>,
+    /// A guest thread's TLS words by displacement (`offset + 64`), read in
+    /// the current CPU epoch. Cleared whenever the participant may have
+    /// parked (after an import, after a slow poll), because only a sealed
+    /// epoch's services can change guest TLS and sealing parks every
+    /// running participant; inside one epoch no admitted instruction or
+    /// other participant writes it.
+    tls_cache: [Option<u64>; TLS_CACHE],
 }
+/// One entry per admitted FS displacement, -64 to -8.
+const TLS_CACHE: usize = 57;
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+
+/// Clears this thread's run state if a run on the calling thread unwinds
+/// before taking it, so a later run on the same thread is not `Reentry`.
+struct ClearState;
+impl Drop for ClearState {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|cell| cell.try_borrow_mut().map(|mut state| state.take()));
+    }
+}
 
 impl Runtime {
     pub fn new(mut plan: Plan) -> Result<Self, Error> {
@@ -259,29 +277,41 @@ impl Runtime {
     }
     /// Runs a guest thread's prepared call entry as `participant`, like
     /// [`Self::run_participant`] with `entry.rsp` as the stack, but with the
-    /// thread's own TLS: every FS-relative load reads `entry.tp +
-    /// displacement` through [`Participant::read`] (a checked access in the
-    /// participant's epoch), and no fixture TLS page is mapped. The native
-    /// frame still lives on the worker's host stack (the #17 profile cannot
-    /// execute on a guest-memory stack); the canonical guest stack holds the
-    /// entry's return target at `[entry.rsp]` and the import frame copy below
-    /// it. A clean native return is the guest's return only if
-    /// [`Entry::is_return`] accepts the target read back from `[entry.rsp]`
-    /// with `entry.rsp + 8` (the translation returns only at stack depth 0,
-    /// so the native stack is balanced); any other target is
-    /// [`Error::Stack`]. A process entry (no return target) is
-    /// [`Error::UnsupportedProfile`]. The participant exits on every path.
-    /// O(1) beyond [`Self::run_participant`]: one 8-byte read at return.
+    /// thread's own TLS: an FS-relative load reads `entry.tp + displacement`
+    /// through [`Participant::read`] (a checked access in the participant's
+    /// epoch) the first time in each CPU epoch, then from a per-run cache
+    /// that is cleared whenever the participant may have parked (after every
+    /// import and every slow poll), and no fixture TLS page is mapped. The
+    /// native frame lives on the calling thread's host stack (the #17
+    /// profile cannot execute on a guest-memory stack), and the run uses the
+    /// calling thread itself unless it is already running guest code; the
+    /// canonical guest stack holds the entry's return target at
+    /// `[entry.rsp]` and the import frame copy below it. A clean native
+    /// return is the guest's return only if [`Entry::is_return`] accepts the
+    /// target read back from `[entry.rsp]`; see `returned` for why the stack
+    /// is balanced by construction. Any other target is [`Error::Stack`]. A
+    /// process entry (no return target) is [`Error::UnsupportedProfile`].
+    /// The participant exits on every path. O(1) beyond
+    /// [`Self::run_participant`]: one 8-byte read at return.
     pub fn run_entry<P: MemoryPort + 'static>(
         &self,
         entry: &Entry,
         participant: Participant<P>,
     ) -> Result<u64, Error> {
+        self.run_thread(entry, Box::new(participant))
+    }
+    /// [`Self::run_entry`] for any participant view (a guest thread, whose
+    /// exit also returns its pool slot).
+    pub(crate) fn run_thread(
+        &self,
+        entry: &Entry,
+        participant: Box<dyn Safepoint>,
+    ) -> Result<u64, Error> {
         if entry.return_to.is_none() {
             participant.exit();
             return Err(Error::UnsupportedProfile);
         }
-        let guest = self.guest(Box::new(participant), entry.rsp)?;
+        let guest = self.guest(participant, entry.rsp)?;
         let cancel = Arc::new(AtomicBool::new(false));
         self.run_checked(
             entry.pc,
@@ -432,7 +462,9 @@ impl Runtime {
         memory.free(backing)?;
         result
     }
-    /// Runs translated `code` on a scoped worker with the run state set.
+    /// Runs translated `code` with the run state set: a guest thread on the
+    /// calling thread (when it is not already running guest code), anything
+    /// else on a scoped 1 MiB worker.
     /// `entry` is a guest thread's entry: its return target is checked at
     /// `[entry.rsp]` before the participant exits.
     #[allow(clippy::too_many_arguments)]
@@ -448,81 +480,86 @@ impl Runtime {
     ) -> Result<u64, Error> {
         let memory = &self.plan.memory;
         let callbacks = self.callbacks.clone();
+        let body = move || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            STATE.with(|cell| {
+                if cell.borrow().is_some() {
+                    return Err(Error::Reentry);
+                }
+                let (participant, flag) = match stop {
+                    Stop::Cancel => (None, Arc::as_ptr(&cancel)),
+                    Stop::Forced => (None, &SET as *const AtomicBool),
+                    Stop::Participant(guest) => {
+                        let flag = guest
+                            .participant
+                            .as_ref()
+                            .map(|p| p.stop_flag() as *const _);
+                        (Some(guest), flag.ok_or(Error::Reentry)?)
+                    }
+                };
+                let poll = Box::new(AtomicPtr::new(flag.cast_mut()));
+                // The boxed cell's address; moving the box into the
+                // state does not move the cell.
+                let poll_cell = &*poll as *const AtomicPtr<AtomicBool> as u64;
+                *cell.borrow_mut() = Some(State {
+                    memory: memory.clone(),
+                    tls,
+                    callbacks,
+                    sites: self.sites.clone(),
+                    cancel,
+                    depth: 0,
+                    error: None,
+                    calls: self.calls.clone(),
+                    polls: self.polls.clone(),
+                    participant,
+                    poll,
+                    tls_cache: [None; TLS_CACHE],
+                });
+                // SAFETY: `invoke` and `sentinels` need `code.address()`
+                // to be a `Code` holding a patched translation that stays
+                // live until the call returns. `code` is a `self.code`
+                // entry, so the `code` invariant gives the first part.
+                // `self` is borrowed until this call returns (inline)
+                // or this scoped thread is joined, and closing a `Code`
+                // needs the `Runtime` by value.
+                // They also need `poll_cell` to be a poll cell live until the
+                // call returns: it is `State::poll`, whose invariant
+                // holds while `State` is set, and only the `take`
+                // below, after the call, clears it.
+                let value = unsafe {
+                    match sentinels {
+                        Some(mode) => native::sentinels(code.address(), args[2], mode, poll_cell),
+                        None => native::invoke(code.address(), args, poll_cell),
+                    }
+                };
+                // Dropping the state exits the participant.
+                let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
+                if state.cancel.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(error) = state.error {
+                    return Err(error);
+                }
+                if let Some(entry) = entry {
+                    returned(&entry, &mut state)?;
+                }
+                Ok(value)
+            })
+        };
+        // A guest thread runs on the calling thread unless that thread is
+        // already running guest code: no extra worker per thread. Fixture
+        // runs keep their dedicated worker (and its fixed stack size).
+        if entry.is_some() && STATE.with(|cell| cell.borrow().is_none()) {
+            let _clear = ClearState;
+            return body();
+        }
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .name("guest-fixture".into())
                 .stack_size(1 << 20)
-                .spawn_scoped(scope, move || {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(Error::Cancelled);
-                    }
-                    STATE.with(|cell| {
-                        if cell.borrow().is_some() {
-                            return Err(Error::Reentry);
-                        }
-                        let (participant, flag) = match stop {
-                            Stop::Cancel => (None, Arc::as_ptr(&cancel)),
-                            Stop::Forced => (None, &SET as *const AtomicBool),
-                            Stop::Participant(guest) => {
-                                let flag = guest
-                                    .participant
-                                    .as_ref()
-                                    .map(|p| p.stop_flag() as *const _);
-                                (Some(guest), flag.ok_or(Error::Reentry)?)
-                            }
-                        };
-                        let poll = Box::new(AtomicPtr::new(flag.cast_mut()));
-                        *cell.borrow_mut() = Some(State {
-                            memory: memory.clone(),
-                            tls,
-                            callbacks,
-                            sites: self.sites.clone(),
-                            cancel,
-                            depth: 0,
-                            error: None,
-                            calls: self.calls.clone(),
-                            polls: self.polls.clone(),
-                            participant,
-                            poll,
-                        });
-                        // From the stored box, as `dispatch` takes it.
-                        let poll_cell = cell
-                            .borrow()
-                            .as_ref()
-                            .map(|state| &*state.poll as *const AtomicPtr<AtomicBool> as u64)
-                            .ok_or(Error::Reentry)?;
-                        // SAFETY: `invoke` and `sentinels` need `code.address()`
-                        // to be a `Code` holding a patched translation that stays
-                        // live until the call returns. `code` is a `self.code`
-                        // entry, so the `code` invariant gives the first part.
-                        // `self` is borrowed until this scoped thread is joined,
-                        // and closing a `Code` needs the `Runtime` by value.
-                        // They also need `poll_cell` to be a poll cell live until the
-                        // call returns: it is `State::poll`, whose invariant
-                        // holds while `State` is set, and only the `take`
-                        // below, after the call, clears it.
-                        let value = unsafe {
-                            match sentinels {
-                                Some(mode) => {
-                                    native::sentinels(code.address(), args[2], mode, poll_cell)
-                                }
-                                None => native::invoke(code.address(), args, poll_cell),
-                            }
-                        };
-                        // Dropping the state exits the participant.
-                        let mut state = cell.borrow_mut().take().ok_or(Error::Reentry)?;
-                        if state.cancel.load(Ordering::Acquire) {
-                            return Err(Error::Cancelled);
-                        }
-                        if let Some(error) = state.error {
-                            return Err(error);
-                        }
-                        if let Some(entry) = entry {
-                            returned(&entry, &mut state)?;
-                        }
-                        Ok(value)
-                    })
-                })
+                .spawn_scoped(scope, body)
                 .map_err(|_| Error::Thread)?;
             worker.join().map_err(|_| Error::Thread)?
         })
@@ -633,8 +670,10 @@ fn dispatch(operation: u64, x: u64, y: u64) -> Result<u64, Error> {
 
 /// A guest thread's FS-relative load (operation 8, the only service a
 /// guest-thread run reaches here: its imports are coordinator requests):
-/// the 8-byte word at `tp + offset`, read through the participant, so it is
-/// a checked access in the participant's epoch. O(1) plus the port read.
+/// the 8-byte word at `tp + offset`. The first load of a displacement in a
+/// CPU epoch reads it through the participant (a checked access in the
+/// epoch, under the coordinator lock); later loads in the same epoch use
+/// `State::tls_cache` and take no lock. O(1), plus the port read on a miss.
 fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Result<u64, Error> {
     let offset = offset as i64;
     if operation != 8 {
@@ -643,6 +682,15 @@ fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Re
     if !(-64..=-8).contains(&offset) {
         return Err(Error::Range);
     }
+    let slot = (offset + 64) as usize;
+    if let Some(word) = state.tls_cache[slot] {
+        return Ok(word);
+    }
+    let word = read_tls(state, tp, offset)?;
+    state.tls_cache[slot] = Some(word);
+    Ok(word)
+}
+fn read_tls(state: &mut State, tp: GuestVa, offset: i64) -> Result<u64, Error> {
     let address = tp.0.checked_add_signed(offset).ok_or(Error::Range)?;
     let participant = state
         .participant
@@ -656,9 +704,16 @@ fn thread_tls(state: &mut State, tp: GuestVa, operation: u64, offset: u64) -> Re
 
 /// Whether a guest thread's clean native return is its entry's return: the
 /// target is the word at `[entry.rsp]` on the canonical guest stack, read
-/// through the participant before it exits, and the stack after the pop is
-/// `entry.rsp + 8` (the translation returns only at depth 0). A target other
-/// than the entry's sentinel is [`Error::Stack`]. O(1).
+/// through the participant before it exits. A target other than the
+/// entry's sentinel is [`Error::Stack`]. O(1).
+///
+/// The stack balance is not observed here: the guest's RSP is a host value
+/// in this profile, and `audit` admits `RET` only at stack depth 0, so a
+/// native return always leaves the guest stack where the entry put it. The
+/// `rsp_after` passed is therefore `entry.rsp + 8` by that translator
+/// invariant, and [`crate::tls::Error::UnbalancedReturn`] cannot arise on
+/// this path; it stays in the call so a bridge that does observe RSP (#63's
+/// derived-code dispatch) uses the same check.
 fn returned(entry: &Entry, state: &mut State) -> Result<(), Error> {
     let participant = state
         .participant
@@ -736,7 +791,10 @@ fn import(args: [u64; 6], stack: u64, site: u64) -> Result<(u64, u64), Error> {
             args,
             rsp: guest.rsp,
         };
-        match participant.call(request)? {
+        let reply = participant.call(request);
+        // The call parked: a sealed epoch may have written guest TLS.
+        state.tls_cache = [None; TLS_CACHE];
+        match reply? {
             Reply::Return { rax, rdx } => Ok(Some((rax, rdx))),
         }
     })?;
@@ -804,14 +862,17 @@ fn poll() -> Result<(), Error> {
         if state.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        match state
+        let parked = match state
             .participant
             .as_mut()
             .and_then(|guest| guest.participant.as_mut())
         {
             Some(participant) => participant.safepoint(),
             None => Ok(()),
-        }
+        };
+        // A slow poll may have parked through a sealed epoch.
+        state.tls_cache = [None; TLS_CACHE];
+        parked
     })
 }
 

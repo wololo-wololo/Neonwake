@@ -285,7 +285,12 @@ impl ThreadPool {
 
     /// Returns a slot. The next start rewrites the whole block. O(1).
     pub fn exit(&mut self, block: ThreadBlock) -> Result<(), Error> {
-        if !self.is_running(&block) {
+        self.release(&block)
+    }
+    /// [`Self::exit`] for an owner that keeps the (now stale) block value: a
+    /// second release of the same start is `StaleThread`. O(1).
+    pub(crate) fn release(&mut self, block: &ThreadBlock) -> Result<(), Error> {
+        if !self.is_running(block) {
             return Err(Error::StaleThread);
         }
         self.busy &= !(1 << block.slot);

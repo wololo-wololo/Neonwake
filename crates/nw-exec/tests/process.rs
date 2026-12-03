@@ -179,7 +179,7 @@ fn guest_threads_are_participants_with_their_own_slots_repeat_100_times() {
     passes(
         "threads",
         "100",
-        "threads passed rounds=100 concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 reuse=1000+20x return-slot=1 dropped=1 exhausted=1 process=rejected exits=10280",
+        "threads passed rounds=100 concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo6+poll reuse=1000+20x return-slot=1 dropped=1 exhausted=1 late-reject=1 process=rejected exits=10280",
     );
 }
 
@@ -190,6 +190,17 @@ fn guest_threads_are_participants_with_their_own_slots_repeat_100_times() {
 #[ignore = "benchmark; timing, not a correctness check"]
 fn poll_benchmark() {
     let probe = run("bench", "1");
+    assert!(probe.success(), "{}", probe.report());
+    print!("{}", probe.stdout);
+}
+
+/// Prints the guest-thread benchmark (see docs/TLS_LIFECYCLE.md, guest
+/// threads): start-to-exit cost and TLS loads on 1, 16 and 64 threads.
+/// Timing only: run with `--ignored --nocapture`, in release.
+#[test]
+#[ignore = "benchmark; timing, not a correctness check"]
+fn guest_thread_benchmark() {
+    let probe = run("threads-bench", "1");
     assert!(probe.success(), "{}", probe.report());
     print!("{}", probe.stdout);
 }

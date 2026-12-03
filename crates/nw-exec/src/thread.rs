@@ -9,11 +9,14 @@
 //! error, cancellation, a failed start, a drop or a panic.
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nw_memory::{ByteRange, GuestVa};
 
-use crate::coordinator::{Coordinator, MemoryPort, Participant, ParticipantId};
+use crate::coordinator::{
+    Coordinator, MemoryPort, Participant, ParticipantId, Reply, Request, Safepoint,
+};
 use crate::tls::{Entry, EntryRequest, ThreadBlock, ThreadPool};
 use crate::{Error, Runtime};
 
@@ -24,8 +27,8 @@ pub struct Exit {
     /// The caller's tag from [`GuestThread::start`] (for #67, the guest
     /// thread handle).
     pub tag: u64,
-    /// The guest's RAX on a balanced return to the entry's sentinel, or why
-    /// the thread ended.
+    /// The guest's RAX on a return to the entry's sentinel, or why the
+    /// thread ended.
     pub result: Result<u64, Error>,
 }
 impl Exit {
@@ -45,11 +48,9 @@ impl Exit {
 pub struct GuestThread<P: MemoryPort> {
     pool: Arc<Mutex<ThreadPool>>,
     tag: u64,
-    // Field order matters only for the drop path: the participant exits
-    // before the slot is released (see `Drop`).
-    participant: Option<Participant<P>>,
-    block: Option<ThreadBlock>,
-    entry: Option<Entry>,
+    participant: Participant<P>,
+    block: ThreadBlock,
+    entry: Entry,
 }
 
 fn lock(pool: &Mutex<ThreadPool>) -> MutexGuard<'_, ThreadPool> {
@@ -66,8 +67,10 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     /// entry for the native runtime ([`Runtime::run_entry`]). Errors:
     /// admission ([`Error::Busy`] while a stop is requested, `Limit` with 64
     /// participants, `Closed`/`Cancelled`), `Tls(Exhausted)` with every slot
-    /// running, `Tls(..)` for an invalid request, and the participant's write
-    /// errors. On any error the participant exits and the slot stays free.
+    /// running, `Tls(..)` for an invalid request (including one rejected
+    /// after the slot was taken), and the participant's write errors
+    /// (`Memory(..)`). On any error the participant exits and the slot is
+    /// free again.
     ///
     /// The participant is running from here on, so the driver's next
     /// quiescence waits for this thread to reach a safepoint: start it, then
@@ -79,85 +82,114 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         request: &EntryRequest,
         tag: u64,
     ) -> Result<Self, Error> {
-        let mut thread = Self {
+        let mut participant = coordinator.enter()?;
+        let mut slots = lock(pool);
+        let mut block = match slots.start_by(|at, bytes| participant.write(at, bytes)) {
+            Ok(block) => block,
+            Err(error) => {
+                participant.exit();
+                return Err(error);
+            }
+        };
+        let prepared = slots.prepare_entry_by(&mut block, request, |at, bytes| {
+            participant.write(at, bytes)
+        });
+        let entry = match prepared {
+            Ok(context) => context.entry(),
+            Err(error) => {
+                // The slot was taken: give it back before the participant
+                // leaves, as every other exit path does.
+                let _ = slots.exit(block);
+                participant.exit();
+                return Err(error);
+            }
+        };
+        drop(slots);
+        Ok(Self {
             pool: pool.clone(),
             tag,
-            participant: Some(coordinator.enter()?),
-            block: None,
-            entry: None,
-        };
-        // Declared after `thread`, so an early return unlocks before the
-        // thread's drop takes the lock again.
-        let mut pool = lock(pool);
-        let participant = thread.participant.as_mut().ok_or(Error::Reentry)?;
-        let block = pool.start_by(|at, bytes| participant.write(at, bytes))?;
-        let block = thread.block.insert(block);
-        let context =
-            pool.prepare_entry_by(block, request, |at, bytes| participant.write(at, bytes))?;
-        thread.entry = Some(context.entry());
-        drop(pool);
-        Ok(thread)
+            participant,
+            block,
+            entry,
+        })
     }
 
+    /// Runs the entry on `runtime` as this thread's participant
+    /// ([`Runtime::run_entry`]: TLS loads read `tp + displacement`, imports
+    /// are coordinator requests, the frame copy lives on the slot's guest
+    /// stack), on the calling thread. The participant has exited and the
+    /// slot is free before this returns, on every path: the runtime ends a
+    /// run by exiting its participant, which for a guest thread is
+    /// [`Drop`]. O(1) beyond the run: one pool lock and one O(1) release.
+    pub fn run(self, runtime: &Runtime) -> Exit {
+        let tag = self.tag;
+        let entry = self.entry;
+        Exit {
+            tag,
+            result: runtime.run_thread(&entry, Box::new(self)),
+        }
+    }
+}
+
+impl<P: MemoryPort> GuestThread<P> {
     /// The participant this thread runs as.
-    pub fn id(&self) -> Option<ParticipantId> {
-        self.participant.as_ref().map(Participant::id)
+    pub fn id(&self) -> ParticipantId {
+        self.participant.id()
     }
     pub fn tag(&self) -> u64 {
         self.tag
     }
     /// The prepared entry: PC, RSP, argument registers, thread pointer and
     /// return target.
-    pub fn entry(&self) -> Option<Entry> {
+    pub fn entry(&self) -> Entry {
         self.entry
     }
     /// The guest thread pointer (FS base).
-    pub fn tp(&self) -> Option<GuestVa> {
-        self.block.as_ref().map(ThreadBlock::tp)
+    pub fn tp(&self) -> GuestVa {
+        self.block.tp()
     }
     /// The slot's guest stack, without its guard gaps.
-    pub fn stack(&self) -> Option<ByteRange> {
-        self.block.as_ref().map(ThreadBlock::stack)
-    }
-
-    /// Runs the entry on `runtime` as this thread's participant
-    /// ([`Runtime::run_entry`]: TLS loads read `tp + displacement`, imports
-    /// are coordinator requests, the frame copy lives on the slot's guest
-    /// stack), then releases the slot. The participant has exited and the
-    /// slot is free before this returns, on every path. O(1) beyond the
-    /// run: one pool lock and one O(1) [`ThreadPool::exit`].
-    pub fn run(mut self, runtime: &Runtime) -> Exit {
-        let result = match (self.participant.take(), self.entry) {
-            (Some(participant), Some(entry)) => runtime.run_entry(&entry, participant),
-            _ => Err(Error::OutOfOrder),
-        };
-        let released = self.release();
-        Exit {
-            tag: self.tag,
-            result: result.and_then(|rax| released.map(|()| rax)),
-        }
+    pub fn stack(&self) -> ByteRange {
+        self.block.stack()
     }
 }
 
-impl<P: MemoryPort> GuestThread<P> {
-    /// Exits the participant if this thread still holds it (no guest access
-    /// after this), then returns the slot. O(1).
-    fn release(&mut self) -> Result<(), Error> {
-        if let Some(participant) = self.participant.take() {
-            participant.exit();
-        }
-        match self.block.take() {
-            Some(block) => lock(&self.pool).exit(block).map_err(Error::from),
-            None => Ok(()),
-        }
+/// The runtime holds a guest thread as its participant: every guest access,
+/// poll and import goes to the thread's participant, and the runtime's exit
+/// drops the thread, which exits the participant and frees the slot.
+impl<P: MemoryPort + 'static> Safepoint for GuestThread<P> {
+    fn stop_flag(&self) -> &AtomicBool {
+        Safepoint::stop_flag(&self.participant)
+    }
+    fn safepoint(&mut self) -> Result<(), Error> {
+        self.participant.safepoint()
+    }
+    fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        self.participant.call(request)
+    }
+    fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        self.participant.write(address, bytes)
+    }
+    fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        self.participant.read(address, out)
+    }
+    fn coordinator(&self) -> u64 {
+        Safepoint::coordinator(&self.participant)
+    }
+    fn exit(self: Box<Self>) {
+        drop(self);
     }
 }
 
-/// A thread dropped without [`GuestThread::run`] (or unwinding through it)
-/// still exits its participant, so the session does not lose it, and frees
-/// its slot.
+/// Every end of a guest thread (a run's exit, a drop without running, or an
+/// unwind through either) exits its participant first, so no guest access
+/// follows and the session never sees it lost, then frees its slot, so a
+/// joiner woken by the exit can start a thread there. O(1).
 impl<P: MemoryPort> Drop for GuestThread<P> {
     fn drop(&mut self) {
-        let _ = self.release();
+        self.participant.leave();
+        // Only this start's token can release the slot; a stale block is
+        // already free.
+        let _ = lock(&self.pool).release(&self.block);
     }
 }

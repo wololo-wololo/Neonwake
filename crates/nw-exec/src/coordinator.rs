@@ -974,6 +974,12 @@ impl<P: MemoryPort> Participant<P> {
     pub fn exit(mut self) {
         self.release(Slot::Free);
     }
+    /// [`Self::exit`] for an owner that cannot move the participant out (a
+    /// guest thread's `Drop`). Idempotent; the later drop does nothing.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn leave(&mut self) {
+        self.release(Slot::Free);
+    }
     fn release(&mut self, to: Slot) {
         if self.released {
             return;

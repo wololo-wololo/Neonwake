@@ -56,6 +56,10 @@ fn worker() -> Result<(), nw_exec::Error> {
             bench()?;
             return handler.close().map_err(|_| Error::Host);
         }
+        Some("threads-bench") => {
+            threads_bench()?;
+            return handler.close().map_err(|_| Error::Host);
+        }
         Some("suite" | "loops" | "imports" | "threads") => {}
         _ => return Err(Error::UnsupportedInstruction),
     }
@@ -1153,10 +1157,18 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
     use std::sync::{Arc, Mutex, mpsc};
     let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
     let at = |index: u64| f::TEXT + index * 4096;
-    let functions = vec![f::tls_import_loop(at(0)), f::tls_load()];
+    let functions = vec![
+        f::tls_import_loop(at(0)),
+        f::tls_load(),
+        f::tls_echo_loop(at(2)),
+        f::tls_spin(),
+        f::tls_pair(),
+    ];
     let (program, declarations) = f::load(&functions)?;
     let runtime = Runtime::new(audit(&program, &declarations)?)?;
     let (looping, faulting) = (declarations[0].address, declarations[1].address);
+    let (echo, spin) = (declarations[2].address, declarations[3].address);
+    let pair = declarations[4].address;
     // One module: 8 initialized bytes and an 8-byte zero tail, so the
     // guest's `fs:[-8]` is the zero tail and `fs:[-64]` lies below the block.
     const TEMPLATE: u64 = 0x7715_cafe_0000_0001;
@@ -1230,15 +1242,15 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
     /// Started threads by participant index.
     type Table = [Option<Seen>; 64];
     let seen = |thread: &GuestThread<ModelPort>| -> Result<(usize, Seen), Error> {
-        let entry = thread.entry().ok_or(Error::Host)?;
-        ensure(thread.tp() == Some(entry.tp))?;
+        let entry = thread.entry();
+        ensure(thread.tp() == entry.tp)?;
         Ok((
-            thread.id().ok_or(Error::Host)?.index(),
+            thread.id().index(),
             Seen {
                 tag: thread.tag(),
                 tp: entry.tp,
                 rsp: entry.rsp,
-                stack: thread.stack().ok_or(Error::Host)?,
+                stack: thread.stack(),
                 imports: 0,
             },
         ))
@@ -1341,6 +1353,7 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
         }
     };
     const IMPORTS: u64 = 4;
+    const ECHOES: u64 = 6;
     // The first round reuses one slot 1,000 times, later rounds 20 times:
     // each reuse spawns two host threads, and 1,000 in every round would
     // take the 100-round probe to a fifth of the process deadline.
@@ -1412,6 +1425,93 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
             ensure(space.coordinator.failure().is_none())?;
             finish(space)?;
         }
+        // The per-epoch TLS cache: a service write to a thread's TLS in a
+        // sealed epoch is seen after resume, both by the thread whose import
+        // it served (the cache is cleared after the import) and by another
+        // thread that was held at a back-edge poll (cleared after the poll).
+        {
+            let space = space(64)?;
+            let coordinator = &space.coordinator;
+            // Echo: each import's RDI is the TLS word read just before it,
+            // which the previous import's service set.
+            let all = run_all(&space, &[echo], &mut |table| {
+                let thread = table.iter_mut().flatten().next().ok_or(Error::Host)?;
+                let mut expected = 0;
+                for k in 1..=ECHOES {
+                    // An epoch may find the thread at its back-edge poll
+                    // instead of its import: resume until it posts.
+                    let (mut sealed, id, request) = loop {
+                        // Quiesce only once the thread posts: until then no
+                        // stop is requested, so the poll after its previous
+                        // import takes the fast path and only the import's
+                        // own cache clear can show the new word.
+                        ensure(coordinator.wait_for_request(LONG)?)?;
+                        let sealed = epoch(coordinator)?;
+                        let first = sealed.requests().next();
+                        match first {
+                            Some((id, request)) => break (sealed, id, request),
+                            None => coordinator.resume(sealed).map_err(|e| e.1)?,
+                        }
+                    };
+                    ensure(request.args[0] == expected)?;
+                    expected = 0x11 * k;
+                    let tp = thread.tp;
+                    coordinator.service(&mut sealed, |access| {
+                        access.write(GuestVa(tp.0 - 8), &expected.to_le_bytes())
+                    })?;
+                    let rax = if k == ECHOES { u64::MAX } else { 0 };
+                    coordinator.respond(&mut sealed, id, Reply::Return { rax, rdx: 0 })?;
+                    coordinator.resume(sealed).map_err(|e| e.1)?;
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 1 && all[0].result == Ok(0))?;
+            // Spin (tag 0) waits for a nonzero TLS word; loop (tag 1)
+            // makes one import, whose service sets spin's word. Spin is
+            // running from its start, so it parks at a back-edge poll
+            // (after at least one load) before the epoch is sealed.
+            let all = run_all(&space, &[spin, looping], &mut |table| {
+                let spinner = table
+                    .iter()
+                    .flatten()
+                    .find(|s| s.tag == 0)
+                    .map(|s| s.tp)
+                    .ok_or(Error::Host)?;
+                let quiesced = coordinator.quiesce(LONG)?;
+                let mut sealed = coordinator.seal(quiesced).map_err(|e| e.1)?;
+                let requests: Vec<_> = sealed.requests().collect();
+                ensure(requests.len() == 1)?;
+                coordinator.service(&mut sealed, |access| {
+                    access.write(GuestVa(spinner.0 - 8), &7u64.to_le_bytes())
+                })?;
+                let reply = Reply::Return {
+                    rax: u64::MAX,
+                    rdx: 0,
+                };
+                coordinator.respond(&mut sealed, requests[0].0, reply)?;
+                coordinator.resume(sealed).map_err(|e| e.1)?;
+                // Both end on their own; a stale cache would spin forever.
+                let deadline = std::time::Instant::now() + LONG;
+                while running(&space) != 0 {
+                    ensure(std::time::Instant::now() < deadline)?;
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 2 && all[0].result == Ok(7) && all[1].result == Ok(0))?;
+            // Two displacements in one epoch are two cache entries: the
+            // template at tp - 16 plus the zero tail at tp - 8.
+            let all = run_all(&space, &[pair], &mut |_| {
+                let deadline = std::time::Instant::now() + LONG;
+                while running(&space) != 0 {
+                    ensure(std::time::Instant::now() < deadline)?;
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })?;
+            ensure(all.len() == 1 && all[0].result == Ok(TEMPLATE))?;
+            finish(space)?;
+        }
         // One slot reused 1,000 times in one session: same tp each time,
         // freed by every exit, the block rewritten by every start.
         {
@@ -1461,6 +1561,28 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
                 Err(Error::Tls(nw_exec::tls::Error::Exhausted))
             ))?;
             drop(held);
+            // A request rejected after the slot was taken (its argument
+            // block does not fit the 16 KiB stack): the slot is free again,
+            // the participant has exited, and the same slot starts next.
+            let long = vec![b'x'; 9000];
+            let strings: [&[u8]; 2] = [&long, &long];
+            let oversized = EntryRequest {
+                block: Some(ArgBlock {
+                    argv: &strings,
+                    envp: &[],
+                    auxv: &[],
+                }),
+                ..call(looping)
+            };
+            let rejected = GuestThread::start(&space.coordinator, &space.pool, &oversized, 4);
+            ensure(matches!(
+                rejected,
+                Err(Error::Tls(nw_exec::tls::Error::Stack))
+            ))?;
+            ensure(running(&space) == 0)?;
+            let next = GuestThread::start(&space.coordinator, &space.pool, &call(looping), 5)?;
+            ensure(Some(next.tp()) == tp && running(&space) == 1)?;
+            drop(next);
             // A process entry is not admitted by the native runtime; the
             // participant exits and the slot is freed.
             let strings: [&[u8]; 1] = [b"a"];
@@ -1496,8 +1618,119 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
     }
     runtime.close()?;
     println!(
-        "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 reuse={REUSE}+{REUSE_LATER}x return-slot=1 dropped=1 exhausted=1 process=rejected exits={exits}"
+        "threads passed rounds={rounds} concurrent=1+8+64 distinct-tls=1 stacks=isolated cancel=64 fault=1-of-8 tls-cache=echo{ECHOES}+poll reuse={REUSE}+{REUSE_LATER}x return-slot=1 dropped=1 exhausted=1 late-reject=1 process=rejected exits={exits}"
     );
+    Ok(())
+}
+
+/// Guest-thread costs (see docs/TLS_LIFECYCLE.md, guest threads): the start,
+/// run and exit of a thread with one TLS load and no import, and TLS-heavy
+/// loops on 1, 16 and 64 concurrent threads. Best of five; timing only.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn threads_bench() -> Result<(), nw_exec::Error> {
+    use nw_exec::coordinator::{AddressMode, Coordinator, ModelPort};
+    use nw_exec::thread::GuestThread;
+    use nw_exec::tls::{
+        Arg, EntryKind, EntryRequest, PoolConfig, StaticTlsPlan, ThreadPool, TlsCaps, TlsLayout,
+    };
+    use nw_exec::{Error, Runtime, audit, fixture as f};
+    use nw_loader::container::dynamic::Tls;
+    use nw_memory::{Backend, GuestVa, Memory};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    let (program, declarations) = f::load(&[f::tls_word(), f::tls_loop()])?;
+    let runtime = Runtime::new(audit(&program, &declarations)?)?;
+    let module = Tls {
+        address: 0,
+        initialized_bytes: 8,
+        memory_bytes: 16,
+        alignment: 16,
+    };
+    let memory = Memory::with_backend(64 << 20, Backend::Model);
+    let plan = StaticTlsPlan::new(&[&module], TlsLayout::FREEBSD_AMD64, TlsCaps::MAX)?;
+    let config = PoolConfig {
+        base: GuestVa(0x1000_0000),
+        slots: 64,
+        stack_bytes: 16 << 10,
+        guard_bytes: 16 << 10,
+    };
+    let pool = Arc::new(Mutex::new(ThreadPool::new(
+        &memory,
+        plan,
+        &[&7u64.to_le_bytes()],
+        config,
+    )?));
+    let coordinator = Coordinator::start(
+        ModelPort::new(memory.clone()),
+        AddressMode::CheckedTranslated,
+    )?;
+    let request = |target: GuestVa, n: u64| EntryRequest {
+        target,
+        kind: EntryKind::Call,
+        args: [
+            Arg::Value(n),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+            Arg::Value(0),
+        ],
+        block: None,
+    };
+    let ensure = |ok: bool| if ok { Ok(()) } else { Err(Error::Host) };
+    // Start, run (one TLS load) and exit, one thread at a time.
+    const STARTS: u32 = 2000;
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let at = Instant::now();
+        for _ in 0..STARTS {
+            let thread =
+                GuestThread::start(&coordinator, &pool, &request(declarations[0].address, 0), 0)?;
+            ensure(thread.run(&runtime).result == Ok(0))?;
+        }
+        best = best.min(at.elapsed().as_nanos() as f64 / f64::from(STARTS));
+    }
+    println!("start+run+exit, one TLS load: {best:.0} ns per thread");
+    // TLS-heavy loops: T threads, N loads each, all concurrent.
+    const N: u64 = 200_000;
+    for threads in [1usize, 16, 64] {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let started: Vec<_> = (0..threads)
+                .map(|tag| {
+                    GuestThread::start(
+                        &coordinator,
+                        &pool,
+                        &request(declarations[1].address, N),
+                        tag as u64,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            let at = Instant::now();
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let runs: Vec<_> = started
+                    .into_iter()
+                    .map(|thread| scope.spawn(|| thread.run(&runtime)))
+                    .collect();
+                runs.into_iter().map(|run| run.join()).collect()
+            });
+            let wall = at.elapsed().as_nanos() as f64;
+            for result in results {
+                ensure(result.map_err(|_| Error::Thread)?.result == Ok(0))?;
+            }
+            best = best.min(wall);
+        }
+        println!(
+            "TLS loop, {threads} threads x {N} loads: {:.1} ns per load per thread (wall / N), {:.2} ns per load aggregate (wall / (T N))",
+            best / N as f64,
+            best / (N as f64 * threads as f64)
+        );
+    }
+    let sealed = coordinator
+        .seal(coordinator.quiesce(driver::LONG)?)
+        .map_err(|e| e.1)?;
+    coordinator.close(sealed).map_err(|e| e.1)?;
+    runtime.close()?;
     Ok(())
 }
 
