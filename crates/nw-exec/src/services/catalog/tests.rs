@@ -396,8 +396,9 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
 
 #[test]
 fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
-    // The pre-#132 definition, kept as the oracle while ALL still fits u32.
-    let old = |f: u8| -> u32 {
+    // The pre-#132 runtime fold, widened to the mask now that ALL no
+    // longer fits u32 (#136), kept as the oracle of the const table.
+    let old = |f: u8| -> Mask {
         Service::ALL
             .iter()
             .filter(|s| family(**s) == f)
@@ -405,7 +406,7 @@ fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
     };
     let mut union: Mask = 0;
     for f in 0..FAMILIES as u8 {
-        assert_eq!(complete(f), Mask::from(old(f)), "family {f}");
+        assert_eq!(complete(f), old(f), "family {f}");
         assert_ne!(complete(f), 0, "family {f} is non-empty");
         assert_eq!(union & complete(f), 0, "families are disjoint");
         union |= complete(f);

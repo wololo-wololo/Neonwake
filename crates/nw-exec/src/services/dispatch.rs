@@ -9,6 +9,7 @@
 use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
+use super::input::{Local, Profile, STATE_LEN, USER_LIST_LEN};
 use super::marshal::checked;
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
@@ -94,6 +95,20 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// `() -> 0`; EALREADY when repeated (#136).
+    UserInitialize,
+    /// `(user id out, 4 bytes) -> 0`; ENOENT with no configured user.
+    UserInitial,
+    /// `(user list out, USER_LIST_LEN bytes) -> user count`.
+    UserList,
+    /// `() -> 0`; ENODEV without a host input source.
+    InputInitialize,
+    /// `(user id) -> device handle`.
+    InputOpen,
+    /// `(handle) -> 0`.
+    InputClose,
+    /// `(handle, state out, STATE_LEN bytes) -> 0`.
+    InputRead,
 }
 
 const I32: Arg = Arg::Int {
@@ -153,12 +168,22 @@ const SIZE: Ret = Ret::Int {
     width: Width::W64,
     signed: true,
 };
+/// A fixed-length output record that must not be null.
+const fn out(len: u32) -> Arg {
+    Arg::Out {
+        len: Len::Fixed(len),
+        null: Null::Rejected,
+    }
+}
+const USER_OUT: Arg = out(4);
+const USER_LIST_OUT: Arg = out(USER_LIST_LEN as u32);
+const STATE_OUT: Arg = out(STATE_LEN as u32);
 const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
     Signature { args, ret }
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 37] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,6 +214,13 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::UserInitialize,
+        Self::UserInitial,
+        Self::UserList,
+        Self::InputInitialize,
+        Self::InputOpen,
+        Self::InputClose,
+        Self::InputRead,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -228,6 +260,12 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            Self::UserInitialize | Self::InputInitialize => signature(&[], STATUS),
+            Self::UserInitial => signature(&[USER_OUT], STATUS),
+            Self::UserList => signature(&[USER_LIST_OUT], STATUS),
+            Self::InputOpen => signature(&[U32], SIZE),
+            Self::InputClose => signature(&[U64], STATUS),
+            Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -301,6 +339,8 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// Local users and input devices; none until [`Self::with_local`].
+    local: Local,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -406,7 +446,16 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            local: Local::new(Profile::default(), None),
         })
+    }
+
+    /// Supplies the session's local users and input source. Without it
+    /// there is no user (ENOENT) and no input source (ENODEV). Call it
+    /// before the first guest call: it replaces all user and device state.
+    pub fn with_local(mut self, local: Local) -> Self {
+        self.local = local;
+        self
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -1023,6 +1072,29 @@ impl Dispatcher {
             | Service::KeySetValue
             | Service::StaticTlsGetAddr => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
+            Service::UserInitialize => Ok(self.local.user_init()),
+            Service::UserInitial => match self.local.initial_user() {
+                Ok(user) => deliver(access, &args, &user.to_le_bytes()),
+                Err(errno) => Ok(Err(errno)),
+            },
+            Service::UserList => match self.local.user_list() {
+                Ok((record, count)) => Ok(deliver(access, &args, &record)?.map(|_| count)),
+                Err(errno) => Ok(Err(errno)),
+            },
+            Service::InputInitialize => Ok(self.local.input_init()),
+            Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
+            Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
+            Service::InputRead => {
+                let now = self
+                    .sync
+                    .clock
+                    .read(nw_kernel::clock::Domain::Monotonic)
+                    .map_err(|_| Error::Host)?;
+                match self.local.read(int(&args, 0)? as u64, now)? {
+                    Ok(record) => deliver(access, &args, &record),
+                    Err(errno) => Ok(Err(errno)),
+                }
+            }
         }
     }
 

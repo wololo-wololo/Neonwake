@@ -36,7 +36,7 @@ pub struct Catalog {
 /// widening this type is then the whole change.
 type Mask = u64;
 /// Number of abstract families [`family`] returns (0..FAMILIES).
-const FAMILIES: usize = 7;
+const FAMILIES: usize = 9;
 const fn family(service: Service) -> u8 {
     use Service::*;
     match service {
@@ -48,6 +48,8 @@ const fn family(service: Service) -> u8 {
         PosixClockGettime => 4,
         StaticTlsGetAddr => 5,
         CxaExitRegister | CxaExitFinalize => 6,
+        UserInitialize | UserInitial | UserList => 7,
+        InputInitialize | InputOpen | InputClose | InputRead => 8,
     }
 }
 /// Whether every service fits the mask and `Service::ALL` is dense in
