@@ -18,9 +18,12 @@
 //!
 //! The command decoder does not track graphics registers, so
 //! [`NggRegisters`] folds its graphics-queue `SetRegisters` and `ClearState`
-//! commands. A register that was never written, or a context register after
-//! `CLEAR_STATE` (whose defaults are driver-chosen), is missing: decoding
-//! fails rather than assuming a value.
+//! commands. `CLEAR_STATE` loads the clear-state values into the context
+//! registers ([`NggRegister::clear_state`]), and drivers then skip writes of
+//! equal values, so a cleared register decodes to its clear-state value and
+//! the stage records it ([`NggStage::cleared`]). A register that was never
+//! written nor cleared is missing: decoding fails rather than assuming a
+//! value.
 
 use crate::decode::{Op, RegSpace};
 
@@ -131,6 +134,28 @@ impl NggRegister {
             | Self::PaScModeCntl0 => 0,
         }
     }
+
+    /// The value `CLEAR_STATE` loads, for context registers; `None` for SH
+    /// and uconfig registers, which it leaves alone.
+    ///
+    /// From the amdgpu kernel's GFX10 clear-state table
+    /// (`drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h`, `gfx10_cs_data`,
+    /// which `gfx_v10_0.c` uses for every GFX10 and GFX10.3 part), cross-
+    /// checked against Mesa's `si_set_tracked_regs_to_clear_state`
+    /// (`si_gfx_cs.c` at `mesa-25.2.0`): every register here is 0 except
+    /// `PA_SU_SC_MODE_CNTL` = 0x4 (`FACE`). `GE_NGG_SUBGRP_CNTL` is a hole
+    /// in the kernel table, written as 0; `SPI_SHADER_IDX_FORMAT` is not
+    /// tracked by Mesa. The PS5's clear-state buffer is unverified until
+    /// #19 captures it.
+    pub const fn clear_state(self) -> Option<u32> {
+        match self.location().0 {
+            RegSpace::Context => Some(match self {
+                Self::PaSuScModeCntl => 0x4,
+                _ => 0,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Fields that must be zero: each changes what the program does or how it
@@ -159,17 +184,40 @@ const UNSUPPORTED: [(NggRegister, u32, &str); 12] = [
     (NggRegister::VgtShaderStagesEn, 1 << 24, "NGG_WAVE_ID_EN"),
 ];
 
-/// The register values that have been written, by [`NggRegister`].
+/// One register's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Slot {
+    /// Never written nor cleared.
+    #[default]
+    Missing,
+    Written(u32),
+    /// Loaded by `CLEAR_STATE` and not written since.
+    Cleared,
+}
+
+/// The register values that have been written or cleared, by
+/// [`NggRegister`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NggRegisters([Option<u32>; NggRegister::ALL.len()]);
+pub struct NggRegisters([Slot; NggRegister::ALL.len()]);
 
 impl NggRegisters {
+    /// The register's value: written, or its clear-state value after
+    /// `CLEAR_STATE`. `None` if neither.
     pub fn get(&self, register: NggRegister) -> Option<u32> {
-        self.0[register as usize]
+        match self.0[register as usize] {
+            Slot::Missing => None,
+            Slot::Written(value) => Some(value),
+            Slot::Cleared => register.clear_state(),
+        }
+    }
+
+    /// Whether the register's value comes from `CLEAR_STATE`.
+    pub fn is_cleared(&self, register: NggRegister) -> bool {
+        self.0[register as usize] == Slot::Cleared
     }
 
     pub fn set(&mut self, register: NggRegister, value: u32) {
-        self.0[register as usize] = Some(value);
+        self.0[register as usize] = Slot::Written(value);
     }
 
     /// Records `values` written from `offset` in `space`. O(1): each of the
@@ -187,8 +235,9 @@ impl NggRegisters {
     }
 
     /// Applies one decoded command of a **graphics-queue** submission:
-    /// register writes, and `CLEAR_STATE`, which makes every context
-    /// register missing. SH and uconfig registers keep their values. Other
+    /// register writes, and `CLEAR_STATE`, which puts every context register
+    /// in its cleared state ([`NggRegister::clear_state`]). SH and uconfig
+    /// registers keep their values. Other
     /// commands change nothing. O(1). Compute-queue commands must not be
     /// folded: their SH writes belong to another pipe.
     ///
@@ -205,8 +254,8 @@ impl NggRegisters {
             } => self.write(*space, *offset, &data[values.clone()]),
             Op::ClearState => {
                 for register in NggRegister::ALL {
-                    if register.location().0 == RegSpace::Context {
-                        self.0[register as usize] = None;
+                    if register.clear_state().is_some() {
+                        self.0[register as usize] = Slot::Cleared;
                     }
                 }
             }
@@ -331,11 +380,11 @@ pub enum PolygonMode {
 /// `SPI_SHADER_FORMAT` of a position or index export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExportFormat {
-    None,
-    OneComponent,
-    TwoComponents,
-    FourCompressed,
-    FourComponents,
+    None = 0,
+    OneComponent = 1,
+    TwoComponents = 2,
+    FourCompressed = 3,
+    FourComponents = 4,
 }
 
 impl ExportFormat {
@@ -506,8 +555,14 @@ pub struct NggModule {
     pub float: FloatControls,
     pub output: OutputPrimitive,
     pub provoking: ProvokingVertex,
-    /// `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE`.
+    /// `VGT_PRIMITIVEID_EN.PRIMITIVEID_EN`: the program reads a primitive id.
+    pub primitive_id: bool,
+    /// `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE`. Contract §9.12 keys on
+    /// it; §7 lists it as former state (see `docs/GPU_COMMANDS.md`).
     pub provoking_reuse_disabled: bool,
+    /// `PA_CL_NGG_CNTL.INDEX_BUF_EDGE_FLAG_ENA`: edge flags arrive with the
+    /// vertex inputs.
+    pub index_buffer_edge_flags: bool,
     pub outputs: VsOutControl,
     pub exports: ExportConfig,
     pub transform: VertexTransform,
@@ -528,21 +583,37 @@ pub struct NggStage {
     pub vgprs: u16,
     pub limits: SubgroupLimits,
     pub input: InputPrimitive,
-    /// `VGT_PRIMITIVEID_EN.PRIMITIVEID_EN`.
-    pub primitive_id: bool,
     /// `VGT_PRIMITIVEID_EN.DISABLE_RESET_ON_EOI`.
     pub primitive_id_no_reset: bool,
     /// `PA_CL_NGG_CNTL.VERTEX_REUSE_OFF`.
     pub vertex_reuse_off: bool,
-    /// `PA_CL_NGG_CNTL.INDEX_BUF_EDGE_FLAG_ENA`.
-    pub index_buffer_edge_flags: bool,
     /// `PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH`.
     pub vertex_reuse_depth: u8,
+    /// The registers whose values came from `CLEAR_STATE`, for diagnostics.
+    pub cleared: ClearedRegisters,
+}
+
+/// A set of [`NggRegister`]s, one bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClearedRegisters(u32);
+
+impl ClearedRegisters {
+    pub const fn contains(self, register: NggRegister) -> bool {
+        self.0 >> register as u32 & 1 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn insert(&mut self, register: NggRegister) {
+        self.0 |= 1 << register as u32;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NggError {
-    /// Never written, or a context register after `CLEAR_STATE`.
+    /// Never written nor cleared by `CLEAR_STATE`.
     Missing(NggRegister),
     /// A reserved, invalid or unmodelled value; `value` is the field's
     /// value (the set bits for `reserved`).
@@ -567,8 +638,12 @@ impl NggStage {
     pub fn decode(registers: &NggRegisters) -> Result<Self, NggError> {
         use NggRegister as R;
         let mut values = [0; NggRegister::ALL.len()];
+        let mut cleared = ClearedRegisters::default();
         for register in NggRegister::ALL {
             let value = registers.get(register).ok_or(NggError::Missing(register))?;
+            if registers.is_cleared(register) {
+                cleared.insert(register);
+            }
             if value & register.reserved() != 0 {
                 return Err(NggError::Unsupported {
                     register,
@@ -819,7 +894,9 @@ impl NggStage {
                 },
                 output,
                 provoking,
+                primitive_id: flag(primitive_id, 0),
                 provoking_reuse_disabled: flag(primitive_id, 2),
+                index_buffer_edge_flags: flag(ngg, 1),
                 outputs,
                 exports,
                 transform,
@@ -831,11 +908,10 @@ impl NggStage {
             vgprs: vgprs as u16,
             limits,
             input,
-            primitive_id: flag(primitive_id, 0),
             primitive_id_no_reset: flag(primitive_id, 1),
             vertex_reuse_off: flag(ngg, 0),
-            index_buffer_edge_flags: flag(ngg, 1),
             vertex_reuse_depth: bits(ngg, 2, 9) as u8,
+            cleared,
         })
     }
 }

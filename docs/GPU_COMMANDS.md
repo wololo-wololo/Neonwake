@@ -167,12 +167,13 @@ no graphics register state:
 - `NggRegisters::apply` folds the twenty registers below from `SetRegisters`
   commands and `CLEAR_STATE`. Fold only **graphics-queue** submissions: compute
   SH writes belong to another pipe.
-- `CLEAR_STATE` makes the context registers missing, because their defaults are
-  chosen by the driver. SH and uconfig values are kept.
-- `NggStage::decode` validates the registers. A missing register fails with
-  `NggError::Missing`. A reserved, invalid or unmodelled value fails with
-  `NggError::Unsupported`, which names the register, the field and its value.
-  Nothing is defaulted.
+- `CLEAR_STATE` puts every context register in a `Cleared` state that reads as
+  its clear-state value (`NggRegister::clear_state`). SH and uconfig values are
+  kept. See "Clear state" below.
+- `NggStage::decode` validates the registers. A register never written nor
+  cleared fails with `NggError::Missing`. A reserved, invalid or unmodelled
+  value fails with `NggError::Unsupported`, which names the register, the field
+  and its value. Nothing else is defaulted.
 
 **Decoder and policy are separate.** The decoder stays true to the hardware: it
 rejects only encodings that are reserved, invalid, or hardware state nothing
@@ -209,6 +210,11 @@ Their meanings come from Mesa's NGG programming at the same tag:
 | `SPI_VS_OUT_CONFIG` (context 0x1B1; 0x286C4) | `VS_EXPORT_COUNT`, `VS_HALF_PACK`, `NO_PC_EXPORT`, `PRIM_EXPORT_COUNT` | Bits 0 and 13-31 |
 | `SPI_SHADER_IDX_FORMAT` / `POS_FORMAT` (context 0x1C2 / 0x1C3; 0x28708 / 0x2870C) | `IDX0_EXPORT_FORMAT`; `POS0..4_EXPORT_FORMAT` | Formats 5-15; `IDX` bits 4-31, `POS` bits 20-31 |
 
+Only `SPI_SHADER_PGM_LO_ES` / `HI_ES` are read for the program address.
+`SPI_SHADER_PGM_LO_GS` stays unknown (contract §8): which of the two a guest
+driver writes for a merged NGG program is not established, and the contract
+names `LO_ES`.
+
 `VGT_SHADER_STAGES_EN` rejections:
 
 - `PRIMGEN_EN` = 0, the legacy pipeline;
@@ -222,6 +228,38 @@ Their meanings come from Mesa's NGG programming at the same tag:
 - fast launch without `GS_EN`;
 - passthrough with fast launch, and `NO_MSG` without passthrough.
 
+### Clear state
+
+Drivers skip register writes equal to the clear-state value: radeonsi's
+`si_set_tracked_regs_to_clear_state` and `radeon_opt_set_context_reg`
+([`si_gfx_cs.c`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/gallium/drivers/radeonsi/si_gfx_cs.c)
+lines 272-360). Treating cleared registers as missing would refuse every draw
+of a normal stream. The hardware really holds the value after `CLEAR_STATE`,
+since it loads the kernel's clear-state buffer. So a cleared context register
+decodes to that value, and `NggStage::cleared` records which registers came
+from clear state, for first-boot diagnostics.
+
+**Source.** The values come from the amdgpu kernel's GFX10 table,
+`drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h` (`gfx10_cs_data`). The header
+was last changed at commit `1f43631be5f98738ecac57366745d78812638d0f`.
+`gfx_v10_0.c` uses that table for every GFX10 and GFX10.3 part. The values were
+cross-checked against Mesa's tracked list:
+
+| Register | Clear-state value | Mesa tracked value |
+| --- | --- | --- |
+| `PA_SU_SC_MODE_CNTL` | 0x4 (`FACE`, not read) | 0x4 |
+| `VGT_SHADER_STAGES_EN`, `GE_MAX_OUTPUT_PER_SUBGROUP`, `VGT_GS_ONCHIP_CNTL`, `VGT_GS_OUT_PRIM_TYPE`, `VGT_PRIMITIVEID_EN`, `PA_CL_VTE_CNTL`, `PA_SC_MODE_CNTL_0`, `PA_CL_VS_OUT_CNTL`, `PA_CL_NGG_CNTL`, `SPI_VS_OUT_CONFIG`, `SPI_SHADER_POS_FORMAT` | 0 | 0 |
+| `GE_NGG_SUBGRP_CNTL` | 0 (a `HOLE` entry in the kernel table, written as 0) | 0 |
+| `SPI_SHADER_IDX_FORMAT` | 0 | not tracked |
+
+A stream that draws straight after `CLEAR_STATE` therefore decodes the legacy
+pipeline (`VGT_SHADER_STAGES_EN` = 0) and is rejected as `PRIMGEN_EN`. A stream
+that writes only the non-default registers decodes, with the rest marked
+cleared. **The PS5's clear-state buffer contents are unverified until #19
+captures them.**
+
+### Module and former parts
+
 `NggStage` is split in two. `NggStage::module` (`NggModule`) is what the
 generated module depends on (contract §9.12). It holds:
 
@@ -229,11 +267,18 @@ generated module depends on (contract §9.12). It holds:
 - LDS bytes and the user SGPR count;
 - both VGPR component counts and the float controls;
 - the output primitive, the provoking vertex and the provoking-reuse bit;
+- `PRIMITIVEID_EN` and `INDEX_BUF_EDGE_FLAG_ENA`, which decide what the
+  program's v2/v3 inputs hold;
 - `PA_CL_VS_OUT_CNTL`, the export configuration and the viewport-transform flags;
 - the polygon mode and line stipple.
 
 The rest is what the subgroup former and the draw need: the program address, the
-VGPR count, `SubgroupLimits`, the input primitive, primitive id and vertex reuse.
+VGPR count, `SubgroupLimits`, the input primitive, `DISABLE_RESET_ON_EOI`, vertex
+reuse, and the cleared-register set.
+
+**Inconsistency in the contract.** `NGG_DISABLE_PROVOK_REUSE` is listed as
+module state in §9.12 but as former state in §7. It is kept in the module,
+following §9.12. Keying on it at worst compiles one extra variant.
 
 ### Mesh lowering policy (`check_mesh`)
 
@@ -256,10 +301,16 @@ It then rejects, as `Error::MeshPolicy { field, value }`:
 - `OUTPRIM_TYPE` = `RECTLIST` (§9.9);
 - `POLY_MODE` ≠ fill (§9.9);
 - `LINE_STIPPLE_ENABLE` (§9.10);
-- `PRIM_EXPORT_COUNT` ≠ 0 and `VS_HALF_PACK` (§9.8);
+- `PRIM_EXPORT_COUNT` ≠ 0 (§9.8);
 - any `POSn_EXPORT_FORMAT` other than `4COMP` or `NONE` (§9.8);
 - `USE_VTX_RENDER_TARGET_INDX`, `USE_VTX_VIEWPORT_INDX`, `USE_VTX_EDGE_FLAG`,
   `USE_VTX_VRS_RATE` and `USE_VTX_LINE_WIDTH` (§9.8);
+
+It also rejects the following. These are **additional v1 policy**, not yet
+listed in the contract:
+
+- `VS_HALF_PACK`;
+- an `IDX0_EXPORT_FORMAT` other than `1COMP`;
 - a `PA_CL_VTE_CNTL` that is neither Mesa's clip shape (`VTX_W0_FMT` and all six
   `VPORT_*_ENA`) nor its window shape (`VTX_XY_FMT` and `VTX_Z_FMT`).
 
@@ -303,9 +354,13 @@ Tests:
     and from literal lists;
   - every input and output type and every export format code;
   - the polygon modes and the viewport-transform flags;
-  - register-range folding.
+  - register-range folding;
+  - the clear-state values as literals;
+  - cleared registers decoding to their values and being recorded, with writes
+    overriding them and never-written registers staying missing.
 - `tests/ngg.rs` decodes stages from authored PM4 streams, including across
-  `CLEAR_STATE` and with an API geometry shader.
+  `CLEAR_STATE`, with a stream that relies on clear-state values, and with an
+  API geometry shader.
 - In `nw-shader`, `tests/module_cache.rs` checks:
   - each request mismatch;
   - each policy rejection, and the accepted alternatives;

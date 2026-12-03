@@ -337,7 +337,10 @@ fn lower(
 /// First the request must match the stage: a geometry translation in the
 /// stage's wave size and float mode, reading no more user SGPRs than the
 /// stage loads. Then the stage must be inside the mesh lowering's v1 policy
-/// (`docs/NGG_CONTRACT.md` §2.3, §9.2, §9.8-9.10). The decoder
+/// (`docs/NGG_CONTRACT.md` §2.3, §9.2, §9.8-9.10), plus additional v1 policy
+/// the contract does not list yet: `VS_HALF_PACK`, an
+/// `IDX0_EXPORT_FORMAT` other than 1COMP, and a `PA_CL_VTE_CNTL` that is
+/// neither of Mesa's shapes. The decoder
 /// (`nw_gpu::ngg`) rejects only reserved, invalid or unmodelled hardware
 /// state; this policy rejects what decodes but has no lowering yet, so it can
 /// widen as the lowering grows.
@@ -372,8 +375,13 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
     if exports.primitive_params != 0 {
         return policy("PRIM_EXPORT_COUNT", u32::from(exports.primitive_params));
     }
+    // Additional v1 policy: the fixtures have unpacked parameters and a
+    // one-component `exp prim`.
     if exports.half_pack {
         return policy("VS_HALF_PACK", 1);
+    }
+    if exports.index != ExportFormat::OneComponent {
+        return policy("IDX0_EXPORT_FORMAT", exports.index as u32);
     }
     if let Some(format) = exports
         .positions
@@ -394,6 +402,7 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
             return policy(field, 1);
         }
     }
+    // Additional v1 policy: Mesa's clip and window shapes only.
     if ngg.transform.position_space().is_none() {
         return policy("PA_CL_VTE_CNTL", 0);
     }
@@ -404,13 +413,7 @@ pub fn check_mesh(options: &TranslateOptions, ngg: &NggModule) -> Result<(), Err
             registers: ngg.wave.lanes(),
         });
     }
-    let float = ngg.float;
-    let registers = FloatMode {
-        mode: float.mode,
-        dx10_clamp: float.dx10_clamp,
-        ieee: float.ieee,
-        fp16_overflow: float.fp16_overflow,
-    };
+    let registers = FloatMode::from(ngg.float);
     if options.float_mode != registers {
         return Err(Error::NggFloatMode {
             options: options.float_mode,

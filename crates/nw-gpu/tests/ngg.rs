@@ -1,6 +1,6 @@
 //! NGG stages decoded from authored PM4 streams through the command decoder:
 //! register writes in all three spaces, multi-register packets, and state
-//! that `CLEAR_STATE` makes missing.
+//! that `CLEAR_STATE` resets to its clear-state values.
 
 use nw_gpu::{
     decode::{Op, Queue, decode},
@@ -159,11 +159,18 @@ fn draws_see_the_registers_written_before_them() {
     assert_eq!(m.exports.param_count_minus_one, 2);
     assert_eq!(m.exports.positions[0], ExportFormat::FourComponents);
     assert_eq!(m.exports.index, ExportFormat::OneComponent);
-    assert!(first.primitive_id);
+    assert!(m.primitive_id);
+    assert!(first.cleared.is_empty());
 
+    // After CLEAR_STATE, VGT_SHADER_STAGES_EN holds its clear-state 0: the
+    // legacy pipeline.
     assert_eq!(
         stages[1],
-        Err(NggError::Missing(NggRegister::VgtShaderStagesEn))
+        Err(NggError::Unsupported {
+            register: NggRegister::VgtShaderStagesEn,
+            field: "PRIMGEN_EN",
+            value: 0,
+        })
     );
 
     let third = stages[2].unwrap();
@@ -178,6 +185,49 @@ fn draws_see_the_registers_written_before_them() {
     same.module.passthrough = Passthrough::Off;
     same.module.provoking = ProvokingVertex::First;
     assert_eq!(same, first);
+}
+
+/// A stream that relies on the clear-state values, as drivers do when they
+/// skip writes equal to them: after CLEAR_STATE, PA_SU_SC_MODE_CNTL,
+/// PA_SC_MODE_CNTL_0, PA_CL_VS_OUT_CNTL, PA_CL_NGG_CNTL and
+/// VGT_PRIMITIVEID_EN are not written again.
+#[test]
+fn draws_after_clear_state_see_the_clear_state_values() {
+    let ngg = 2 << 3 | 1 << 13;
+    let words = [
+        set(op::SET_SH_REG, 0x8A, &[15, 12 << 1 | 8 << 19]),
+        set(op::SET_SH_REG, 0xC8, &[0x0020_0000, 0x01]),
+        set(op::SET_UCONFIG_REG, 0x242, &[6]),
+        set(op::SET_UCONFIG_REG, 0x25B, &[32 | 96 << 9]),
+        packet(op::CLEAR_STATE, &[0]),
+        set(op::SET_CONTEXT_REG, 0x1B1, &[2 << 1]),
+        set(op::SET_CONTEXT_REG, 0x1C2, &[1, 4]),
+        set(op::SET_CONTEXT_REG, 0x206, &[0x43F]),
+        set(op::SET_CONTEXT_REG, 0x1FF, &[96]),
+        set(op::SET_CONTEXT_REG, 0x291, &[96 | 32 << 11 | 64 << 22]),
+        set(op::SET_CONTEXT_REG, 0x29B, &[2]),
+        set(op::SET_CONTEXT_REG, 0x2D3, &[2]),
+        set(op::SET_CONTEXT_REG, 0x2D5, &[ngg]),
+        draw(),
+    ]
+    .concat();
+    let stage = stages(&words)[0].unwrap();
+    let cleared: Vec<_> = NggRegister::ALL
+        .into_iter()
+        .filter(|&r| stage.cleared.contains(r))
+        .collect();
+    assert_eq!(
+        cleared,
+        [
+            NggRegister::VgtPrimitiveidEn,
+            NggRegister::PaSuScModeCntl,
+            NggRegister::PaScModeCntl0,
+            NggRegister::PaClVsOutCntl,
+            NggRegister::PaClNggCntl,
+        ]
+    );
+    assert_eq!(stage.module.provoking, ProvokingVertex::First);
+    assert!(!stage.module.primitive_id && !stage.module.line_stipple);
 }
 
 #[test]

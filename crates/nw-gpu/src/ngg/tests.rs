@@ -57,7 +57,9 @@ fn expected() -> NggStage {
             },
             output: OutputPrimitive::TriStrip,
             provoking: ProvokingVertex::First,
+            primitive_id: false,
             provoking_reuse_disabled: false,
+            index_buffer_edge_flags: false,
             outputs: VsOutControl {
                 clip_distances: 0,
                 cull_distances: 0,
@@ -113,11 +115,10 @@ fn expected() -> NggStage {
             break_at_instance_end: false,
         },
         input: InputPrimitive::TriList,
-        primitive_id: false,
         primitive_id_no_reset: false,
         vertex_reuse_off: false,
-        index_buffer_edge_flags: false,
         vertex_reuse_depth: 0,
+        cleared: ClearedRegisters::default(),
     }
 }
 
@@ -152,7 +153,7 @@ fn baseline_decodes_every_field() {
 fn every_register_is_required() {
     for register in NggRegister::ALL {
         let mut r = baseline();
-        r.0[register as usize] = None;
+        r.0[register as usize] = Slot::Missing;
         assert_eq!(
             NggStage::decode(&r),
             Err(NggError::Missing(register)),
@@ -691,6 +692,11 @@ fn vertex_outputs_and_exports() {
     let e = config(5 << 1 | 3 << 8);
     assert_eq!((e.param_count_minus_one, e.primitive_params), (5, 3));
     assert!(!e.half_pack && !e.no_param_export);
+    // VS_HALF_PACK [6] and NO_PC_EXPORT [7] one at a time.
+    let e = config(1 << 6);
+    assert!(e.half_pack && !e.no_param_export);
+    let e = config(1 << 7);
+    assert!(!e.half_pack && e.no_param_export);
 
     let formats = [
         ExportFormat::None,
@@ -741,7 +747,7 @@ fn primitive_id_and_vertex_reuse() {
         let s = with(R::VgtPrimitiveidEn, value).unwrap();
         assert_eq!(
             (
-                s.primitive_id,
+                s.module.primitive_id,
                 s.primitive_id_no_reset,
                 s.module.provoking_reuse_disabled
             ),
@@ -750,13 +756,13 @@ fn primitive_id_and_vertex_reuse() {
     }
     let ngg = |value| with(R::PaClNggCntl, value).unwrap();
     let s = ngg(1 | 0xAB << 2);
-    assert!(s.vertex_reuse_off && !s.index_buffer_edge_flags);
+    assert!(s.vertex_reuse_off && !s.module.index_buffer_edge_flags);
     assert_eq!(s.vertex_reuse_depth, 0xAB);
     let s = ngg(2 | 0xFF << 2);
-    assert!(!s.vertex_reuse_off && s.index_buffer_edge_flags);
+    assert!(!s.vertex_reuse_off && s.module.index_buffer_edge_flags);
     assert_eq!(s.vertex_reuse_depth, 0xFF);
-    // None of these is part of the module.
-    assert_eq!(ngg(3 | 0xFF << 2).module, expected().module);
+    // Vertex reuse is not part of the module.
+    assert_eq!(ngg(1 | 0xFF << 2).module, expected().module);
 }
 
 #[test]
@@ -786,13 +792,16 @@ fn register_writes_follow_offsets_and_spaces() {
     r.write(RegSpace::Context, u32::MAX, &[0]);
     assert_eq!(r.get(R::PaSuScModeCntl), Some(113));
 
-    // CLEAR_STATE: context registers become missing; SH and uconfig stay.
+    // CLEAR_STATE: context registers take their clear-state values; SH and
+    // uconfig stay.
     let before = r.clone();
     r.apply(&Op::ClearState, &[]);
     for register in NggRegister::ALL {
-        let kept = register.location().0 != RegSpace::Context;
-        assert_eq!(r.get(register).is_some(), kept, "{register:?}");
-        if kept {
+        let context = register.location().0 == RegSpace::Context;
+        assert_eq!(r.is_cleared(register), context, "{register:?}");
+        if context {
+            assert_eq!(r.get(register), register.clear_state());
+        } else {
             assert_eq!(r.get(register), before.get(register));
         }
     }
@@ -808,4 +817,90 @@ fn register_writes_follow_offsets_and_spaces() {
     assert_eq!(r.get(R::GeCntl), Some(6));
     r.apply(&Op::Acquire, &data);
     assert_eq!(r.get(R::GeCntl), Some(6));
+}
+
+/// The GFX10 clear-state values (`clearstate_gfx10.h`), as literals.
+#[test]
+fn clear_state_values() {
+    let table = [
+        (R::VgtShaderStagesEn, 0),
+        (R::GeNggSubgrpCntl, 0),
+        (R::GeMaxOutputPerSubgroup, 0),
+        (R::VgtGsOnchipCntl, 0),
+        (R::VgtGsOutPrimType, 0),
+        (R::VgtPrimitiveidEn, 0),
+        (R::PaClVteCntl, 0),
+        (R::PaSuScModeCntl, 0x4),
+        (R::PaScModeCntl0, 0),
+        (R::PaClVsOutCntl, 0),
+        (R::PaClNggCntl, 0),
+        (R::SpiVsOutConfig, 0),
+        (R::SpiShaderPosFormat, 0),
+        (R::SpiShaderIdxFormat, 0),
+    ];
+    for register in NggRegister::ALL {
+        let want = table.iter().find(|(r, _)| *r == register).map(|&(_, v)| v);
+        assert_eq!(register.clear_state(), want, "{register:?}");
+    }
+}
+
+/// Cleared registers decode to their clear-state values and are recorded;
+/// a write after the clear overrides; never-written ones stay missing.
+#[test]
+fn cleared_registers_decode_to_clear_state() {
+    let mut r = baseline();
+    r.apply(&Op::ClearState, &[]);
+    // The registers whose clear-state value isn't a valid NGG stage.
+    let rewritten = [
+        R::VgtShaderStagesEn,
+        R::GeNggSubgrpCntl,
+        R::GeMaxOutputPerSubgroup,
+        R::VgtGsOnchipCntl,
+        R::VgtGsOutPrimType,
+        R::PaClVteCntl,
+        R::SpiVsOutConfig,
+        R::SpiShaderPosFormat,
+        R::SpiShaderIdxFormat,
+    ];
+    let first = rewritten[0];
+    assert_eq!(
+        NggStage::decode(&r),
+        rejected(first, "PRIMGEN_EN", 0),
+        "the clear-state stage is the legacy pipeline"
+    );
+    let base = baseline();
+    for register in rewritten {
+        r.set(register, base.get(register).unwrap());
+    }
+    let stage = NggStage::decode(&r).unwrap();
+    let mut want = expected();
+    // PA_SU_SC_MODE_CNTL's clear value 0x4 is FACE, which isn't read.
+    want.cleared = stage.cleared;
+    assert_eq!(stage, want);
+    for register in NggRegister::ALL {
+        let cleared = register.clear_state().is_some() && !rewritten.contains(&register);
+        assert_eq!(stage.cleared.contains(register), cleared, "{register:?}");
+    }
+    assert!(stage.cleared.contains(R::PaSuScModeCntl));
+    assert_eq!(r.get(R::PaSuScModeCntl), Some(0x4));
+    // A write after the clear overrides it.
+    r.set(R::PaSuScModeCntl, 1 << 19);
+    let stage = NggStage::decode(&r).unwrap();
+    assert!(!stage.cleared.contains(R::PaSuScModeCntl));
+    assert_eq!(stage.module.provoking, ProvokingVertex::Last);
+    // A written stage records nothing.
+    assert!(NggStage::decode(&baseline()).unwrap().cleared.is_empty());
+
+    // Never written: CLEAR_STATE doesn't make SH or uconfig registers
+    // present, nor context ones before it.
+    let mut r = NggRegisters::default();
+    assert_eq!(r.get(R::PaSuScModeCntl), None);
+    r.apply(&Op::ClearState, &[]);
+    assert_eq!(
+        NggStage::decode(&r),
+        Err(NggError::Missing(R::SpiShaderPgmRsrc1Gs))
+    );
+    for register in NggRegister::ALL {
+        assert_eq!(r.get(register).is_some(), register.clear_state().is_some());
+    }
 }

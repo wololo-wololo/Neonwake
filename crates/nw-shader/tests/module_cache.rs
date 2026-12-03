@@ -583,6 +583,14 @@ fn mesh_policy_rejections_name_their_field() {
     rejected(&|m| m.exports.primitive_params = 2, "PRIM_EXPORT_COUNT", 2);
     rejected(&|m| m.exports.half_pack = true, "VS_HALF_PACK", 1);
     for (format, value) in [
+        (ExportFormat::None, 0),
+        (ExportFormat::TwoComponents, 2),
+        (ExportFormat::FourCompressed, 3),
+        (ExportFormat::FourComponents, 4),
+    ] {
+        rejected(&|m| m.exports.index = format, "IDX0_EXPORT_FORMAT", value);
+    }
+    for (format, value) in [
         (ExportFormat::OneComponent, 1),
         (ExportFormat::TwoComponents, 2),
         (ExportFormat::FourCompressed, 3),
@@ -669,13 +677,11 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
             ..base
         },
         NggStage {
-            primitive_id: true,
             primitive_id_no_reset: true,
             ..base
         },
         NggStage {
             vertex_reuse_off: true,
-            index_buffer_edge_flags: true,
             vertex_reuse_depth: 14,
             ..base
         },
@@ -685,7 +691,7 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
         assert_eq!(key(stage), key(base));
     }
     // Each module field: a distinct key.
-    let changes: [&dyn Fn(&mut NggModule); 17] = [
+    let changes: [&dyn Fn(&mut NggModule); 19] = [
         &|m| m.wave = WaveSize::Wave32,
         &|m| m.fast_launch = true,
         &|m| m.passthrough = Passthrough::On,
@@ -697,6 +703,8 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
         &|m| m.output = OutputPrimitive::LineStrip,
         &|m| m.provoking = ProvokingVertex::Last,
         &|m| m.provoking_reuse_disabled = true,
+        &|m| m.primitive_id = true,
+        &|m| m.index_buffer_edge_flags = true,
         &|m| m.outputs.clip_distances = 1,
         &|m| m.exports.param_count_minus_one = 0,
         &|m| m.exports.index = ExportFormat::TwoComponents,

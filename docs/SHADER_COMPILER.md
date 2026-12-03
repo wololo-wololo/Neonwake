@@ -144,9 +144,12 @@ check apart:
 - **Request match:** a geometry translation in the stage's wave size and
   `RSRC1_GS` float mode, reading no more user SGPRs than `RSRC2_GS` loads.
 - **The contract's v1 policy:** fast launch, wave32, `RECTLIST`, polygon mode,
-  line stipple, per-primitive or half-packed parameters, compressed or partial
-  position formats, the per-vertex layer, viewport, edge flag, VRS rate and line
-  width, and viewport-transform shapes other than Mesa's two.
+  line stipple, per-primitive parameters, compressed or partial position
+  formats, and the per-vertex layer, viewport, edge flag, VRS rate and line
+  width.
+- **Additional v1 policy, not yet in the contract:** half-packed parameters, an
+  index export format other than 1COMP, and viewport-transform shapes other
+  than Mesa's two.
 
 The policy lives here, and not in the register decoder, because it widens as the
 lowering grows while the decoder stays true to the hardware. Every request then
