@@ -2,10 +2,13 @@
 //! They do not test guest shader translation.
 
 use std::io::Cursor;
+use std::path::Path;
+use std::time::Instant;
 
 use ash::vk;
 
 use crate::gpu::{Buffer, Features, Gpu, Object};
+use crate::pipeline_cache::{CacheMeasurement, Load, PipelineStats};
 use crate::{Context, Error, Profile, profiles};
 
 const WORDS: u32 = 16 << 10;
@@ -378,19 +381,25 @@ pub(crate) unsafe fn compute_pipeline(
     if subgroup.is_some() {
         stage = stage.push_next(&mut required);
     }
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let infos = [vk::ComputePipelineCreateInfo::default()
         .layout(layout)
-        .stage(stage)];
+        .stage(stage)
+        .push_next(&mut feedback_info)];
+    let cache = gpu.pipeline_cache();
+    let start = Instant::now();
     // SAFETY: `vkCreateComputePipelines` needs live objects, an existing compute
     // entry point, a layout that matches the shader, and a workgroup within
     // limits. The precondition gives the entry point, workgroup and resources,
     // which match the set and push layouts created above. A required subgroup
     // size needs the feature, stage support and range the precondition gives;
-    // `required` outlives the call.
-    let pipeline = single(unsafe {
-        gpu.device()
-            .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
+    // `required` outlives the call. The cache is live and externally
+    // synchronized by `&mut Gpu`, and creation feedback without stage entries
+    // is always valid on Vulkan 1.3.
+    let pipeline = single(unsafe { gpu.device().create_compute_pipelines(cache, &infos, None) })?;
+    gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `pipeline` is new, and `gpu` owns its layout and module.
     unsafe { gpu.own(Object::Pipeline(pipeline)) };
@@ -625,6 +634,9 @@ pub(crate) unsafe fn graphics_pipeline(
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     let mut rendering =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let infos = [vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(vertex_input)
@@ -634,17 +646,19 @@ pub(crate) unsafe fn graphics_pipeline(
         .multisample_state(&multisample)
         .color_blend_state(&blend)
         .layout(layout)
-        .push_next(&mut rendering)];
+        .push_next(&mut rendering)
+        .push_next(&mut feedback_info)];
+    let cache = gpu.pipeline_cache();
+    let start = Instant::now();
     // SAFETY: `vkCreateGraphicsPipelines` needs live objects, existing entry
     // points with matching interfaces, complete state within limits, and
     // `dynamicRendering`, as there is no render pass. The precondition gives
     // the modules, entry points, interfaces, layout, formats and their limits. The state
     // needs no optional feature, and `Gpu::device` enables dynamic rendering.
-    // All borrowed state outlives the call.
-    let pipeline = single(unsafe {
-        gpu.device()
-            .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
-    })?;
+    // All borrowed state outlives the call. The cache and feedback are as for
+    // `compute_pipeline`.
+    let pipeline = single(unsafe { gpu.device().create_graphics_pipelines(cache, &infos, None) })?;
+    gpu.created_pipeline(feedback, start.elapsed());
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `pipeline` is new, and `gpu` owns its layout and modules.
     unsafe { gpu.own(Object::Pipeline(pipeline)) };
@@ -1244,6 +1258,78 @@ pub fn check_devices() -> CheckRun {
     CheckRun { results, error }
 }
 
+/// Creates every authored pipeline on the device at `index` through a cache
+/// loaded from `path`, then saves the cache back to `path`. Validation messages,
+/// including teardown's, are added to `messages`.
+fn cache_pass(
+    expected: &[Profile],
+    index: usize,
+    path: &Path,
+    messages: &mut Vec<String>,
+) -> Result<(Load, PipelineStats, usize), Error> {
+    let context = Context::new(true, false)?;
+    let devices = context.devices()?;
+    let &physical = devices.get(index).ok_or(Error::DevicesChanged)?;
+    let log = context.messages();
+    // SAFETY: `physical` was enumerated from `context`, by the safety-usable
+    // invariant of `devices`.
+    let profile = unsafe { context.profile(physical) };
+    same_device(expected, index, devices.len(), &profile)?;
+    // SAFETY: as above.
+    let family = unsafe { context.graphics_compute_family(physical) }
+        .filter(|_| profile.is_supported())
+        .ok_or(Error::UnsupportedDevice)?;
+    let result = (|| {
+        // SAFETY: `physical` came from `context`, and a supported profile means
+        // Vulkan 1.3 with every feature `Gpu::new` always enables; `family` is
+        // one of its graphics and compute families.
+        let mut gpu = unsafe { Gpu::new(context, physical, family, &[], Features::default()) }?;
+        let load = gpu.load_pipeline_cache(path)?;
+        let compute: [(&[u8], u32, u32); 4] = [
+            (include_bytes!("../shaders/sentinel.comp.spv"), 1, 0),
+            (include_bytes!("../shaders/schedule.comp.spv"), 1, 16),
+            (include_bytes!("../shaders/guard.comp.spv"), 2, 12),
+            (include_bytes!("../shaders/residency.comp.spv"), 4, 24),
+        ];
+        for (code, bindings, push) in compute {
+            // SAFETY: the authored compute shaders were built for Vulkan 1.3,
+            // passed `spirv-val`, use only the `Shader` capability and declare
+            // `main` with 64 or 1 invocations. Their storage buffers and push
+            // bytes are those listed, as `record_compute` and the scheduler's
+            // driver also rely on.
+            unsafe { compute_pipeline(&mut gpu, code, bindings, push, None) }?;
+        }
+        for fetched in [false, true] {
+            // SAFETY: the pipelines are never used.
+            unsafe { triangle_pipeline(&mut gpu, fetched) }?;
+        }
+        let saved = gpu.save_pipeline_cache(path)?;
+        Ok((load, gpu.pipeline_stats(), saved))
+    })();
+    // Read last, so that messages from teardown are included.
+    messages.extend(log.take());
+    result
+}
+
+/// Measures pipeline creation on the device at `index`, first through a cache
+/// loaded from `path` (normally missing, so cold), which is then saved, then
+/// on a new device through the saved cache (warm). Both passes create the same
+/// six authored pipelines with validation on.
+pub fn measure_pipeline_cache(index: usize, path: &Path) -> Result<CacheMeasurement, Error> {
+    let expected = profiles(true)?;
+    let mut messages = Vec::new();
+    let (cold_load, cold, saved_bytes) = cache_pass(&expected, index, path, &mut messages)?;
+    let (warm_load, warm, _) = cache_pass(&expected, index, path, &mut messages)?;
+    Ok(CacheMeasurement {
+        cold_load,
+        cold,
+        saved_bytes,
+        warm_load,
+        warm,
+        messages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,5 +1567,94 @@ mod tests {
                 assert_eq!(result.messages, [probe.hazard()], "{probe:?}");
             }
         }
+    }
+
+    /// Cold and warm pipeline creation through the host cache, on every
+    /// supported device. Skips with a typed reason when none is available.
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn warm_pipeline_cache_hits_and_validation_is_clean() {
+        let expected = match profiles(true) {
+            Ok(expected) => expected,
+            Err(reason) => return eprintln!("skipped: {reason:?}"),
+        };
+        let supported: Vec<_> = (0..expected.len())
+            .filter(|&index| expected[index].is_supported())
+            .collect();
+        if supported.is_empty() {
+            return eprintln!("skipped: {:?}", Error::UnsupportedDevice);
+        }
+        for index in supported {
+            let dir = std::env::temp_dir().join(format!(
+                "nw-pipeline-cache-gpu-{}-{index}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("cache.bin");
+            let _ = std::fs::remove_file(&path);
+            let run = measure_pipeline_cache(index, &path).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            println!("device {index}: {run:?}");
+            assert_eq!(run.messages, Vec::<String>::new(), "validation messages");
+            assert_eq!(run.cold_load, Load::Missing);
+            assert_eq!(run.cold.created, 6);
+            assert_eq!(run.cold.cache_hits, 0, "an empty cache can't hit");
+            assert!(run.saved_bytes > 0);
+            assert_eq!(
+                run.warm_load,
+                Load::Warm {
+                    bytes: run.saved_bytes
+                }
+            );
+            assert_eq!(run.warm.created, 6);
+            assert_eq!(run.warm.cache_hits, 6, "every warm pipeline hits");
+        }
+    }
+
+    /// A blob saved on this device, rewritten so that it is intact but names
+    /// another driver version, is refused, never reaches the driver, and is
+    /// replaced by the next save.
+    #[test]
+    #[ignore = "needs a Vulkan 1.3 GPU and the Khronos validation layer"]
+    fn stale_blob_is_refused_and_replaced_on_the_device() {
+        use crate::pipeline_cache::{Identity, Rejected, encode};
+
+        let expected = match profiles(true) {
+            Ok(expected) => expected,
+            Err(reason) => return eprintln!("skipped: {reason:?}"),
+        };
+        let Some(index) = (0..expected.len()).find(|&i| expected[i].is_supported()) else {
+            return eprintln!("skipped: {:?}", Error::UnsupportedDevice);
+        };
+        let dir =
+            std::env::temp_dir().join(format!("nw-pipeline-cache-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin");
+        let _ = std::fs::remove_file(&path);
+        let mut messages = Vec::new();
+        cache_pass(&expected, index, &path, &mut messages).unwrap();
+        // Our header stores vendor, device and driver at bytes 12, 16 and 20,
+        // the cache UUID at 24 and the payload from 56.
+        let blob = std::fs::read(&path).unwrap();
+        let word = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
+        let stale = Identity {
+            vendor: word(12),
+            device: word(16),
+            driver: word(20) ^ 1,
+            uuid: blob[24..40].try_into().unwrap(),
+        };
+        std::fs::write(&path, encode(&stale, &blob[56..])).unwrap();
+
+        let (load, stats, _) = cache_pass(&expected, index, &path, &mut messages).unwrap();
+        assert_eq!(load, Load::Refused(Rejected::DriverVersion));
+        assert_eq!(
+            stats.cache_hits, 0,
+            "the refused blob never reached the driver"
+        );
+        let (load, stats, _) = cache_pass(&expected, index, &path, &mut messages).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(load, Load::Warm { .. }), "replaced: {load:?}");
+        assert_eq!(stats.cache_hits, stats.created);
+        assert_eq!(messages, Vec::<String>::new());
     }
 }

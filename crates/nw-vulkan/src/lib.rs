@@ -6,6 +6,7 @@ mod check;
 mod gpu;
 pub mod guest;
 mod messages;
+pub mod pipeline_cache;
 #[cfg(windows)]
 mod present;
 pub mod residency;
@@ -18,7 +19,7 @@ use std::fmt;
 use ash::ext::{debug_utils, layer_settings};
 use ash::{Entry, Instance, vk};
 
-pub use check::{CheckResult, CheckRun, check_devices};
+pub use check::{CheckResult, CheckRun, check_devices, measure_pipeline_cache};
 use messages::Messages;
 #[cfg(windows)]
 pub use present::check_presentation;
@@ -67,6 +68,8 @@ pub enum Error {
     /// required to have the wave's size, or lack an operation or feature the
     /// module uses.
     UnsupportedWave,
+    /// A pipeline cache file could not be read or written.
+    CacheFile(std::io::ErrorKind),
     /// Guest inputs do not match the module's interface.
     GuestInterface,
     Vulkan(vk::Result),
