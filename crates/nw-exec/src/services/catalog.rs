@@ -75,14 +75,20 @@ const _: () = assert!(
     "Service::ALL must be dense and fit the catalog family Mask (widen Mask), \
      and each family must be named by one of its own members"
 );
-/// The bit of the service at `index`, or `None` past `Mask::BITS`. `fits`
-/// covers `Service::ALL` only, not a variant left out of it; a plain shift
-/// would wrap that one onto another service's bit in release builds.
-const fn bit_at(index: u32) -> Option<Mask> {
-    (1 as Mask).checked_shl(index)
+/// The bit of the service at `index`, or `None` unless `index` is in
+/// `Service::ALL`. `fits` makes `ALL` dense, so a variant left out of it has
+/// an index `>= ALL.len()`: refusing it here keeps both the shift below
+/// `Mask::BITS` (no wrap onto another service's bit) and its family's index
+/// inside `COMPLETE` (no out-of-bounds panic in `complete`).
+const fn bit_at(index: usize) -> Option<Mask> {
+    if index < Service::ALL.len() {
+        Some(1 << index)
+    } else {
+        None
+    }
 }
 const fn bit(service: Service) -> Option<Mask> {
-    bit_at(service as u32)
+    bit_at(service as usize)
 }
 /// The exact service set of each family, indexed by its leader's
 /// discriminant (other entries stay empty), built once at compile time.
@@ -96,7 +102,9 @@ const COMPLETE: [Mask; Service::ALL.len()] = {
     }
     complete
 };
-/// The members of the family led by `f`. O(1).
+/// The members of the family led by `f`. O(1). In bounds for every `f` that
+/// is the family of a service `bit` accepted: that service is in `ALL`, and
+/// the `COMPLETE` build fails to compile if its leader is not.
 fn complete(f: Service) -> Mask {
     COMPLETE[f as usize]
 }
