@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Error;
+pub use crate::stack_frame::StackFrameClaim;
 use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, MappingInfo, MappingSnapshot, Memory};
 use nw_memory::{Error as MemoryError, Protection};
 use std::{
@@ -70,6 +71,11 @@ impl QuiescedEpoch {
 /// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
 pub trait MemoryPort: Send {
     fn kind(&self) -> PortKind;
+    /// Proves that writes through this port target the pool's canonical Memory.
+    /// Ports without this capability reject thread-pool starts before writing.
+    fn check_memory(&self, _memory: &Memory) -> Result<(), Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Freezes mappings and permissions; returns the frozen space identity.
     fn prepare_address_space(&mut self, mode: AddressMode) -> Result<u64, Error>;
     /// Reserves CPU ownership of every accessible backing without waiting, or
@@ -83,6 +89,12 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Claims the 16 canonical bytes of a native import frame after checking
+    /// writable access in an active epoch. Ports without this capability reject
+    /// native participant runs before writing or entering guest code.
+    fn claim_stack_frame(&self, _epoch: u64, _address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Ends CPU ownership. Returns the sorted version of every backing the
     /// epoch could write. On failure the port keeps ownership (quarantine).
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error>;
@@ -264,8 +276,21 @@ struct Inner<P> {
     stop: AtomicBool,
     state: Mutex<State<P>>,
     changed: Condvar,
+    /// Bumped (under the lock) by every [`Inner::notify`]: waiters spin on
+    /// it briefly before sleeping on `changed`.
+    generation: AtomicU64,
 }
+/// Polls of `generation` a waiter makes before it sleeps on the condition
+/// variable. Bounded, so a wait costs at most a few microseconds of CPU
+/// before parking (see docs/EXECUTION_COORDINATOR.md).
+const SPIN: u32 = 256;
 impl<P> Inner<P> {
+    /// Wakes every waiter. Called with the lock held, so a waiter that
+    /// re-locks and still sees its generation cannot have missed it.
+    fn notify(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.changed.notify_all();
+    }
     /// A panic under the lock (a port bug) poisons it. The next locker ends
     /// the session and wakes every waiter, so no parked participant hangs.
     fn lock(&self) -> MutexGuard<'_, State<P>> {
@@ -273,11 +298,30 @@ impl<P> Inner<P> {
         self.recover(state)
     }
     /// Waits for a change until `deadline`, or without one if it is `None`.
+    /// Like a condition-variable wait it may return early; every caller
+    /// re-checks the state under the returned guard. It first releases the
+    /// lock and spins up to `SPIN` polls of `generation`, then re-locks:
+    /// if the generation moved (a notify ran, under the lock) it returns at
+    /// once, otherwise it sleeps on `changed`. No wakeup is lost: a notify
+    /// after the re-lock needs the lock, which the condition variable wait
+    /// releases atomically.
     fn wait<'a>(
-        &self,
+        &'a self,
         state: MutexGuard<'a, State<P>>,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, State<P>> {
+        let seen = self.generation.load(Ordering::Acquire);
+        drop(state);
+        for _ in 0..SPIN {
+            if self.generation.load(Ordering::Acquire) != seen {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let state = self.lock();
+        if self.generation.load(Ordering::Acquire) != seen {
+            return state;
+        }
         match deadline {
             None => self.recover(self.changed.wait(state)),
             Some(deadline) => {
@@ -303,7 +347,7 @@ impl<P> Inner<P> {
             state.phase = Phase::Failed(error);
         }
         self.stop.store(true, Ordering::Release);
-        self.changed.notify_all();
+        self.notify();
         error
     }
     fn check(&self, state: &State<P>, coordinator: u64, epoch: u64) -> Result<(), Error> {
@@ -405,6 +449,14 @@ impl Sealed {
 }
 
 impl<P: MemoryPort> Coordinator<P> {
+    /// Checks canonical address-space identity without admitting a participant
+    /// or changing the epoch. O(1) for ModelPort; matching VAs do not suffice.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        let state = self.inner.lock();
+        state.live()?;
+        state.port.check_memory(memory)
+    }
     /// Freezes the address space and begins the first CPU epoch. A model port
     /// cannot be started in [`AddressMode::ExactNative`].
     pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
@@ -428,6 +480,7 @@ impl<P: MemoryPort> Coordinator<P> {
                     notified: false,
                 }),
                 changed: Condvar::new(),
+                generation: AtomicU64::new(0),
             }),
         })
     }
@@ -536,7 +589,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Quiescing;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         while state.running > 0 && !state.lost {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(self.inner.fail(&mut state, Error::QuiescenceTimeout));
@@ -805,7 +858,7 @@ impl<P: MemoryPort> Coordinator<P> {
         state.epoch = epoch;
         state.phase = Phase::Cpu;
         self.inner.stop.store(false, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         Ok(())
     }
 
@@ -825,7 +878,7 @@ impl<P: MemoryPort> Coordinator<P> {
         }
         state.phase = Phase::Closed;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
         Ok(())
     }
 
@@ -850,7 +903,7 @@ impl<P: MemoryPort> Coordinator<P> {
         let mut state = self.inner.lock();
         state.cancelled = true;
         self.inner.stop.store(true, Ordering::Release);
-        self.inner.changed.notify_all();
+        self.inner.notify();
     }
 }
 
@@ -996,7 +1049,7 @@ impl<P: MemoryPort> Participant<P> {
         state.slots[self.slot] = Slot::Parked { request };
         state.running -= 1;
         inner.stop.store(true, Ordering::Release);
-        inner.changed.notify_all();
+        inner.notify();
         loop {
             // A session that failed after readmission reports the failure,
             // not the reply. A blocked participant keeps waiting here.
@@ -1021,6 +1074,10 @@ impl<P: MemoryPort> Participant<P> {
         let epoch = state.epoch;
         state.port.write(epoch, address, bytes)
     }
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        let state = self.admitted()?;
+        state.port.claim_stack_frame(state.epoch, address)
+    }
     fn admitted(&self) -> Result<MutexGuard<'_, State<P>>, Error> {
         let state = self.inner.lock();
         state.live()?;
@@ -1034,6 +1091,12 @@ impl<P: MemoryPort> Participant<P> {
 
     /// Leaves the roster. The participant performs no further guest access.
     pub fn exit(mut self) {
+        self.release(Slot::Free);
+    }
+    /// [`Self::exit`] for an owner that cannot move the participant out (a
+    /// guest thread's `Drop`). Idempotent; the later drop does nothing.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn leave(&mut self) {
         self.release(Slot::Free);
     }
     fn release(&mut self, to: Slot) {
@@ -1052,12 +1115,50 @@ impl<P: MemoryPort> Participant<P> {
             state.lost = true;
         }
         state.slots[self.slot] = to;
-        self.inner.changed.notify_all();
+        self.inner.notify();
     }
 }
 impl<P: MemoryPort> Drop for Participant<P> {
     fn drop(&mut self) {
         self.release(Slot::Lost);
+    }
+}
+
+/// The participant view the native runtime keeps for its inserted polls and
+/// import calls, so it can hold any participant without being generic.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) trait Safepoint: Send {
+    /// The coordinator's stop request, read without a lock by inserted polls.
+    fn stop_flag(&self) -> &AtomicBool;
+    fn safepoint(&mut self) -> Result<(), Error>;
+    fn call(&mut self, request: Request) -> Result<Reply, Error>;
+    fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
+    /// Guest thread TLS loads at `tp + displacement` (#66 guest threads).
+    fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error>;
+    fn exit(self: Box<Self>);
+}
+impl<P: MemoryPort> Safepoint for Participant<P> {
+    fn stop_flag(&self) -> &AtomicBool {
+        &self.inner.stop
+    }
+    fn safepoint(&mut self) -> Result<(), Error> {
+        Participant::safepoint(self)
+    }
+    fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        Participant::call(self, request)
+    }
+    fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
+        Participant::write(self, address, bytes)
+    }
+    fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        Participant::read(self, address, out)
+    }
+    fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        Participant::claim_stack_frame(self, address)
+    }
+    fn exit(self: Box<Self>) {
+        Participant::exit(*self)
     }
 }
 
@@ -1310,6 +1411,13 @@ impl ModelPort {
 }
 
 impl MemoryPort for ModelPort {
+    fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        if self.memory.same_address_space(memory) {
+            Ok(())
+        } else {
+            Err(Error::StaleCapability)
+        }
+    }
     fn kind(&self) -> PortKind {
         PortKind::Model
     }
@@ -1375,6 +1483,15 @@ impl MemoryPort for ModelPort {
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
+        self.resolve(epoch, address, 16, true)?;
+        let PortState::Active { space, .. } = &self.state else {
+            return Err(Error::OutOfOrder);
+        };
+        let info = &space.entries()[Self::containing(space, address)?];
+        let offset = info.offset as u64 + (address.0 - info.mapping.range().start().0);
+        StackFrameClaim::new(info.backing, offset)
     }
     fn seal_cpu_epoch(&mut self, quiesced: &QuiescedEpoch) -> Result<Vec<(BackingId, u64)>, Error> {
         let result = match &self.state {

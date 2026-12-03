@@ -113,7 +113,11 @@ impl View {
             }
         }
     }
+    /// An empty copy only checks access, so it never fails at `copy`.
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+        if !out.is_empty() {
+            failure("copy")?;
+        }
         match self {
             Self::Host(v) => v.read(offset, out).map_err(host),
             Self::Model {
@@ -131,6 +135,9 @@ impl View {
         }
     }
     pub fn write(&self, offset: usize, input: &[u8]) -> Result<(), Error> {
+        if !input.is_empty() {
+            failure("copy")?;
+        }
         match self {
             Self::Host(v) => v.write(offset, input).map_err(host),
             Self::Model {

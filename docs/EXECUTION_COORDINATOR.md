@@ -8,9 +8,13 @@ executor, which keeps its tests and profile.
 
 What it proves: coordinator behavior (roster, safepoints, quiescence, import
 phase transfers, capability ordering and terminal failures) over a model port
-built on real `nw-memory` ownership. What it does not prove: native placement,
-native execution under an epoch, version sealing of in-place native writes,
-GPU handoff or target-title fit. Those gates stay open until #64's provider
+built on real `nw-memory` ownership, a native Windows x64 guest loop with
+no import that stops at an inserted safepoint poll (see
+[Native safepoint polls](#native-safepoint-polls)), and native guest import
+calls that are coordinator requests (see
+[Native participant imports](#native-participant-imports)). What it does not prove:
+native placement, native guest memory access under an epoch, version sealing
+of in-place native writes, GPU handoff or target-title fit. Those gates stay open until #64's provider
 implements the port below and passes its tests.
 
 ## Decisions
@@ -47,20 +51,22 @@ decoder adapter's explicit classification (separate PR). Every instruction is
 classified before code is admitted; an unknown or invalid decode stops
 admission, it is never skipped.
 
-Planned stop points. Only the participant API exists today; the translator does not yet insert polls or dispatch indirect transfers (next slices):
+Stop points. The translator inserts polls at admitted loop back-edges (see
+[Native safepoint polls](#native-safepoint-polls)); it does not yet dispatch
+indirect transfers, which stay rejected:
 
 | Stop point | Mechanism |
 | --- | --- |
-| Loop headers and backward branch targets | An inserted safepoint poll (`Participant::safepoint`), O(1) and lock-free unless a stop is requested |
+| Backward branches (implemented for one form) | An inserted safepoint poll before the branch: a flag-free inline test of the run's stop flag, then `Participant::safepoint` only when a stop is requested |
 | Indirect transfers (call/jmp through register or memory, RET to a non-local target) | Dispatch through the validated derived-code table, which polls first |
-| Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call. A waiting import leaves the roster as blocked (see Phases) |
+| Import calls | `Participant::call`: the participant parks with its request; the call is a phase transfer, not a reentrant host call. A waiting import leaves the roster as blocked (see Phases). Native participant runs do this for every import call; native fixture imports (`Runtime::run`) are still host calls. Both are followed by a poll |
 | Callback entry | Admission check (`Coordinator::enter`); rejected while a service runs |
 
-Once polls are inserted, straight-line code between them is finite because
-function extents are bounded, so every admitted path reaches a stop point in
-bounded work. Until then, the #17 auditor keeps rejecting loops and indirect
-transfers. `SuspendThread`-style
-asynchronous stops are not used.
+Every admitted backward branch is polled, and code between polls is
+straight-line forward code in a bounded function extent, so every admitted
+path reaches a stop point, an import or its return in bounded work. Indirect
+transfers, unconditional back-edges and other loop forms stay rejected.
+`SuspendThread`-style asynchronous stops are not used.
 
 Rejected until separately proved: non-temporal stores (no store-drain proof
 before acknowledgment), self-modifying
@@ -339,7 +345,12 @@ the snapshot) and B accessible backings:
 | Coordinator phase log | O(1) per operation | at most 1,024 entries |
 
 `quiesce` waits at most its timeout (a timeout too large for the clock means
-no deadline). A parked or blocked participant's wait ends on readmission,
+no deadline). Every coordinator wait (the driver's and the participants')
+first releases the lock and spins up to 256 polls of a generation counter
+that each wakeup bumps under the lock (about 3.6 us of `PAUSE` on the
+benchmark machine), then sleeps on the condition variable; after the spin
+it re-locks and sleeps only if the generation has not moved, so no wakeup is
+lost, and callers re-check the state as after any wakeup. A parked or blocked participant's wait ends on readmission,
 cancellation, close, failure or coordinator drop. No lock is held while a
 service closure runs or while a participant waits. A panic while the coordinator lock is held
 (a port bug) poisons it; the next locker, at the latest the coordinator's
@@ -381,18 +392,343 @@ These mutations are each caught by those tests or by the #67 read tests:
 the flag is never set, the flag is never checked, and the flag is consumed
 without being reported.
 
+## Native safepoint polls
+
+The #17 translator (`audit.rs`) admits one loop form: a backward conditional
+branch (`Jcc rel8` or `Jcc rel32`, any of the 16 conditions) whose target is an
+earlier instruction start of the same function at the same guest stack depth.
+`DEC` of a volatile register (EAX, ECX, EDX, ESI, EDI, 32 or 64 bit) is
+admitted so a loop can count. Rejected as before: forward branches, a branch to
+itself or before the function, unconditional `JMP` back-edges, `LOOP`/`JRCXZ`,
+indirect branches and `DEC` of RSP or a nonvolatile register. A target that is
+not an instruction start is `Range`; one at another stack depth is `Stack`.
+
+Before each admitted branch, and after each import call, the translation
+inserts a poll. Its stack argument (entry RSP + 8, the seventh `Entry`
+argument) is the address of the run's poll cell, a word holding the address
+of the flag to test: the run's cancellation flag, or the coordinator's stop
+flag for `Runtime::run_participant`.
+
+1. Back-edge fast path, flag-free (6 instructions, then the branch):
+   `mov r11, rcx; mov rcx, [rsp+136+depth]; mov rcx, [rcx];
+   movzx ecx, byte [rcx]; jrcxz fast; ...; fast: mov rcx, r11; jcc target`.
+   No flag save, call, lock or atomic read-modify-write. R11 is the scratch
+   register: no admitted encoding reads or writes it, so it is never guest
+   visible (the import and TLS sequences already use it).
+2. Back-edge slow path, when the flag is set: restore RCX, `pushfq`, align
+   the stack (at depth 8) and call `nw_exec_poll`. It saves every volatile
+   integer register and the full FXSAVE state (the same macros as the TLS
+   helper), then calls `nw_exec_safepoint`, which catches panics and asks the
+   run's stop source: the cancellation flag (stop: `Cancelled`), or
+   `Participant::safepoint`, which acknowledges and parks until `resume`, or
+   returns `Cancelled` or `Closed`. Then `popfq` and the branch.
+3. Import poll: after the call returns, `mov r11, [rsp+144]; mov r11, [r11];
+   cmp byte [r11], 0` and the same slow path without the flag save. It
+   changes only R11 and the flags, both dead after a SysV call; RAX and RDX,
+   the result, are kept.
+   Imports are therefore also safepoints.
+4. Any sticky error (a stop error from a poll, a failed or panicking import,
+   a TLS helper failure) is recorded once and re-points the run's poll cell
+   at an always-set flag. The poll that sees it returns from the guest frame
+   at once with RSP restored (`xor eax, eax; ret`): after an import that is
+   the next instruction, otherwise the next back-edge. No guest instruction
+   of that frame runs after the poll, a callback's caller leaves at the poll
+   after its import, and nothing unwinds through guest frames. A TLS helper
+   failure is the one sticky error that is not followed by a poll at once:
+   that frame continues straight-line to its next import, poll or return,
+   with no service effects: once a run has a sticky error every service
+   (import, callback or TLS load) returns that error before doing anything,
+   and the poll after the import leaves the frame.
+
+The participant is the guest thread: `run_participant` takes it by value and
+it exits on every path, including a run that fails before entering guest
+code, so it is never left lost. The native runtime's guest memory is not
+routed through the coordinator's port in this slice; that is next slice 3.
+Its import calls are coordinator requests (see
+[Native participant imports](#native-participant-imports)).
+
+The polls' only change to `coordinator.rs` is the crate-internal `Safepoint`
+trait (`stop_flag`, `safepoint`, `exit`; the imports slice adds `call` and
+`write`) and its implementation for `Participant`, so the Windows runtime can
+hold any participant without being generic.
+
+Costs: a poll's fast path is O(1); the slow path is O(1) plus the
+coordinator's `safepoint` (which parks while stopped). Translation stays O(B)
+for B input bytes: an instruction-start index of two bytes per input byte
+gives each branch target in O(1). A back-edge expands to a fixed 65 bytes at
+stack depth 0 (75 at depth 8, which aligns the stack around the call) and an
+import call to 65 bytes (19 before its poll, 13 before the imports slice
+added the site number), within the existing 32 KiB
+per-function translation cap (the cap check keeps a 128-byte margin).
+
+Benchmark: a polled loop costs about 2x the same loop without a poll (0.40
+against 0.20 ns/iter), against about 18x for the first version, which saved
+the flags with `PUSHFQ`/`POPFQ` at every back-edge (3.6 ns/iter, review
+measurement). Measured with `cargo test -p nw-exec --release --test process --
+--ignored --nocapture poll_benchmark` on an AMD Ryzen 7 9800X3D, Windows 11,
+release, best of five runs, with no other build or test running (two runs
+agreed within 0.01 ns). Results vary with load: a run on a loaded machine
+measured 1.6x to 3x (review measurement). Each figure runs a
+loop of n iterations (`dec rdi; jnz`) k times inside one call, n * k = 10^8,
+so worker setup is negligible; the translated loop's back-edges (inner and
+outer) are polled with the flag clear, the baseline is the same nested loop in
+inline asm with no poll:
+
+| Loop length n (k runs) | No poll (inline asm) | Translated, polled |
+| --- | --- | --- |
+| 1,000 (100,000) | 0.20 ns/iter | 0.41 ns/iter |
+| 1,000,000 (100) | 0.20 ns/iter | 0.40 ns/iter |
+| 100,000,000 (1) | 0.20 ns/iter | 0.40 ns/iter |
+
+Reading the
+flag through the poll cell, rather than directly, measured no difference
+(0.392 against 0.392 ns/iter at 10^6 in a standalone harness). A loop that
+also makes a translated TLS load costs about 251 to 257 ns/iter (n = 1,000 to
+10^6), dominated by the checked service call; that sequence still saves
+the flags with `PUSHFQ`/`POPFQ` (a few ns, about 1%), and moving them into the
+helper would run the same instructions, so it is unchanged.
+
+Evidence (Windows x64, `nw-exec-probe loops 100` under the process supervisor,
+test `polled_loops_stop_at_safepoints_without_imports_repeat_100_times`; each
+round runs every case below):
+
+| Proof | Result |
+| --- | --- |
+| Counted loops (rel8/rel32, depth 0/8) return 3n for n = 1, 1,000, 1,000,000 | Exact; no slow poll taken |
+| Every poll takes the slow path, then every poll takes the fast path: Windows nonvolatiles and all 16 XMM (mode 0), RDI/RSI/all XMM, RAX and CF (mode 2), the six SysV argument registers including RCX (mode 0, arguments 1 to 6) | Preserved on both paths; exactly 9 slow polls. The helper deliberately clobbers every volatile register before calling Rust, so a missing restore fails deterministically |
+| An entered loop (seen through an import before the loop) is cancelled, at depth 0 and 8 | `Cancelled`, exactly one slow poll |
+| A coordinator quiesces, seals and resumes a loop with no import three times, then cancels it while sealed | Exactly one slow poll per stop; `Cancelled` |
+| Cancel while running; close while parked | `Cancelled`; `Closed` |
+| An import error or import panic followed by an endless loop | `MissingImport` / `ImportPanic`, one import, one slow poll (the one after the import) |
+| A participant whose run returns, fails with `Limit` before entry, or names no function | It exits each time; the next quiesce and seal succeed with no session failure |
+| A participant's TLS load fails (its block is made inaccessible while the guest is held at a safepoint), then the guest makes an import (a fixture write or callback request) | No request reaches the driver and nothing is written; the run returns the TLS error (`Permission`) |
+| A loop in a fixture callback (`Runtime::run`) is cancelled once entered | Both frames leave: `Cancelled`, the outer frame's second import never runs, exactly two slow polls |
+| Rejected forms and exact growth (1/16/128 loops: 84/1,089/8,593 bytes at depth 0, 102/1,257/9,881 at depth 8) | `cargo test -p nw-exec --test audit` |
+
+## Native participant imports
+
+In `Runtime::run_participant` every guest import call is
+`Participant::call(Request { import, args, rsp })`, so the driver serves it
+with `quiesce`, `seal`, `service`, `respond`/`block` and `resume`, like any
+other participant's import. `Runtime::run` (the #17 fixture profile) is
+unchanged: its imports are still served on the guest thread.
+
+- **Call path.** Each translated import call is `mov r10d, site; mov r11,
+  nw_exec_import_entry; call r11`, then the import poll. The site number
+  indexes the plan's site table (callee and guest return address). The
+  assembly stub loads the guest's stack argument slot, aligns the stack and
+  calls `nw_exec_import(six argument registers, stack slot, site)`, a SysV
+  function returning a `repr(C)` pair of `u64`s in RAX:RDX. The import poll
+  keeps both: its slow path saves RDX with the other volatile registers and
+  RAX separately. R10, like R11, is never guest visible. A fixture import
+  returns RDX = 0.
+- **Depth.** Imports are admitted only at guest stack depth 8
+  (`audit::IMPORT_DEPTH`), where the guest's `[rsp]` is the 8 bytes it
+  reserved; the stub reads it at `[rsp + audit::IMPORT_SLOT]` (136), which
+  the asm takes as a `const` operand. The translation's only import guard is
+  `audit::import_admitted(depth)`. A compile-time assertion requires
+  `IMPORT_DEPTH == 8`, `IMPORT_SLOT == 136`, `import_admitted(8)` and
+  `!import_admitted(0)`, so changing either constant or widening that
+  predicate to depth 0 (where the slot would be a host return address)
+  fails to build. A guard rewritten to bypass the predicate builds, and is
+  caught by the audit tests instead (mutation: guard `stack == 0`).
+- **Decision: the import id is the slot's rank** until #65 supplies provider
+  ids, because the fixture binds every slot to one service token, so the
+  slot is the only identity there is. `audit` ranks the plan's distinct
+  import slots by guest address (0 to I - 1; `Plan::import_id`,
+  `Runtime::import_id`); the fixture has a second slot (`GOT2`) so two ids
+  are tested. Enforced by `import_slots_get_ranked_ids_and_calls_have_exact_growth`
+  and the exact-request case of `imports` (mutations: wrong id, ids not
+  ranked).
+- **Decision: the guest frame is a one-way copy in the port's memory** until
+  #66 gives guest threads canonical stacks, because in this profile the
+  guest frame lives on the worker's host stack, which is not guest memory.
+  `run_participant` takes the guest entry RSP, `stack`. Before each request
+  the run copies the frame's visible words with `Participant::write`:
+  `[stack - 16]` is the guest return address (the instruction after the
+  call, a `GuestVa`) and `[stack - 8]` the seventh argument (the guest's
+  `[rsp]` at the call). `Request::rsp` is `stack - 16`, so the seventh
+  argument is `[rsp + 8]`, read through checked service access. A service
+  write there does not reach the guest; `[rsp + 16]` (the entry's own return
+  slot) is not copied. Enforced by the one-way case of `imports` (a service
+  overwrites the copied seventh argument; the guest still reads its own
+  value; mutation: the stub writes RAX back into the guest slot).
+  #66 guest threads (`Runtime::run_entry`,
+  [TLS lifecycle](TLS_LIFECYCLE.md#guest-threads-nw_execthreadguestthread-slice-6))
+  keep this copy, because the native frame still cannot live in guest
+  memory before #64's native placement, but its target is the thread's own
+  canonical stack: `stack` is the entry RSP, so `[rsp + 16]` is the entry's
+  sentinel there, and their TLS loads read `tp + displacement` through the
+  participant, once per displacement and CPU epoch (then from a per-run
+  cache cleared after every import and slow poll).
+- **Decision: claim canonical frame bytes before entry.** `stack` must be
+  8 mod 16 and its 16-byte frame must be writable in the active port epoch.
+  The port resolves the frozen mapping to its process-unique backing identity
+  and backing offset before any write. The claim rejects both exact aliases
+  and partially overlapping canonical intervals, across runtime instances and
+  coordinators. A frame crossing mappings remains unsupported. Ports without
+  canonical claims reject participant execution explicitly.
+- **Decision: share one canonical interval registry.** Separate memories may
+  reuse guest addresses; distinct aliases of one backing may not reuse live
+  frame bytes. Lookup/insertion/removal cost O(log R), total storage O(R), for
+  R live frames across the process (at most 64 per runtime). A lookup compares
+  at most two neighboring intervals; no temporary allocation. Tests exercise
+  1, 8 and 64 live intervals, both overlap directions and exact adjacency.
+  `canonical_stack` checks two runtimes, canonical aliases, separate memories,
+  permission/range failures, and retry after failed entry. Existing `imports`
+  checks retain the native ABI and request-frame assertions.
+- **Decision: the claim is released before the participant exits**, because
+  a driver that observes the exit (the participant leaves the roster) must
+  be able to start the next run on that stack at once. The claim lives in
+  the run's participant guard and is dropped just before `exit`; no guest
+  code runs after either. Enforced by the reuse case of `imports` (20 times
+  a round: quiesce until the roster is empty, then the driver's own thread
+  runs on the same stack and never gets `Stack`; mutation: the claim held
+  until `run_participant` returns, as before). Swapping the two drops (exit,
+  then release) leaves a window of one uncontended lock, too short for the
+  test to observe; the order is kept by the comment in `Guest::drop`.
+- **Reply and errors.** `Reply::Return { rax, rdx }` sets the guest's RAX and
+  RDX. An `Err` from `call` (cancelled, closed, failed or aborted session) or
+  from the frame copy is the run's sticky error, with no value returned to
+  guest code: the poll after the call leaves the frame. A sticky error from
+  an earlier service (a failed TLS load) makes later imports fail before
+  posting anything. `abort(sealed, error)` fails the session with `error`, and
+  the run ends with `Closed`, the coordinator's answer to every parked or
+  blocked participant of a failed session.
+- **Waits.** A blocked import stays inside `call` on the guest thread, outside
+  the roster, while other participants run; `complete` in a later epoch and
+  the next `resume` return its reply to the guest.
+- **Decision: callbacks are not available in participant runs**, because a
+  participant import's service is the driver's `service` closure, which
+  cannot run guest code: `Reply` has no callback variant and
+  `Coordinator::enter` is `Reentry` while a service runs. A participant run
+  never calls the fixture dispatcher, so a fixture callback request
+  (operation 2) is forwarded as an ordinary request and the reply, not a
+  callback result, is what the guest sees. Enforced by the callback case of
+  `imports` (`enter` inside the service is `Reentry`; the guest returns the
+  reply; one import; mutation: forwarding operation 2 to the fixture
+  dispatcher). A `Reply::Callback` continuation run by the participant's own
+  thread in the CPU phase (the #66/#67 design note) is the later #66 slice.
+  `Runtime::run` keeps fixture callbacks.
+
+Costs. Per import on the participant side: O(1) with no allocation (a
+bounds-checked site-table index, a 16-byte `Participant::write` and a
+`Request` on the stack), plus the coordinator's documented costs: the model
+port write (O(log M + log B)), `call`, and the driver's `quiesce`, `seal`,
+`respond` (O(R)) and `resume` (O(P)), which stop every participant. Audit adds
+O(I log I) to rank import slots. A fixture import runs the same stub and one
+extra branch on the participant check, and the safepoint poll's fast path is
+unchanged.
+
+Benchmark (`poll_benchmark`, release, same machine as above, best of five
+per invocation; five invocations alternating with a build of the parent
+commit plus the same benchmark, on a machine with other agents' builds
+running). A loop of n imports in one run (`L: call; add rax, 1; jnz L`);
+smaller n includes worker and coordinator setup:
+
+| Import (ns per import) | n = 1,000 | n = 10,000 | n = 100,000 |
+| --- | --- | --- | --- |
+| Fixture (`Runtime::run`, a checked TLS read and write), before this slice | 468 to 485 | 385 to 392 | 383 to 388 |
+| Fixture, this slice | 474 to 494 | 391 to 408 | 384 to 404 |
+
+| Import (ns per import) | n = 100 | n = 1,000 | n = 10,000 |
+| --- | --- | --- | --- |
+| Participant round trip: post and park, driver quiesce, seal, respond, resume, guest wakes (one participant, model port); condition-variable waits only | 6,158 to 7,092 | 3,983 to 5,394 | 2,901 to 4,761 |
+| Same, with waits that spin up to 256 polls before parking (this slice) | 2,463 to 3,311 | 949 to 1,257 | 829 to 871 |
+
+Absolute numbers vary with load: a second run of the spin build on a
+loaded machine measured 4,598, 4,001 and 1,255 ns at n = 100, 1,000 and
+10,000. The paired table above compares builds under the same load.
+
+The second row was measured in five invocations alternating with a build of
+the commit before the spin (rows from those paired runs merged with the
+earlier ones). A sweep of the spin bound (0, 256, 1,024, 2,048 and 8,192
+polls; two runs each) gave 4,100 to 4,400 ns at 0 and 820 to 900 ns at
+every bound from 256 up at n = 10,000, so 256 (about 3.6 us of `PAUSE`
+here) is the smallest bound on the plateau and spends the least CPU when no
+wakeup comes. n = 100 includes coordinator start and worker spawn.
+
+Where the time goes, from these runs: the two sleeping cross-thread wakeups
+(participant to driver and back) were about 75 to 80% of the old round trip
+on this machine; the reviewer's machine measured 40 to 50% (3.6 to 3.9 us
+down to 1.9 to 2.5 us with a busy spin). The remaining 0.8 to 0.9 us is the
+protocol (four lock round trips: post, quiesce, seal, respond and resume)
+and the model port's per-epoch work, mainly re-acquiring its leases at
+`resume`. It is still a per-import phase transfer, not a host call: the
+"every import stops all participants" limit below is the next cost to
+remove.
+
+The poll benchmark's loops were unchanged (0.40 ns/iter polled). The fixture
+path is unchanged within noise: best 383.5 against 383.4 ns at n = 100,000
+for the parent commit, and 384 to 433 ns at n = 100,000 for the parent, the
+spin commit and this slice alike, alternated on a loaded machine.
+
+Evidence (Windows x64, `nw-exec-probe imports 100` under the process
+supervisor, test
+`participant_imports_are_coordinator_requests_repeat_100_times`; each round
+runs every case below):
+
+| Proof | Result |
+| --- | --- |
+| Through each of two import slots: import id, the six argument registers (full 64-bit values), `rsp` = stack - 16; `[rsp]` and `[rsp + 8]` read through `ServiceAccess` | `ImportId(0)`/`ImportId(1)`, exact args and `rsp`; `[rsp]` = the guest return address, `[rsp + 8]` = the seventh argument |
+| The reply's RAX and RDX reach the guest | The guest returns RAX + RDX exactly |
+| Two participants each loop over 20 imports across many epochs (some epochs find one parked at its back-edge poll instead) | Both return; 40 requests served, each with its own `rsp`; at least 20 epochs per round |
+| A blocked import: the other participant is served in at least three epochs while it waits; `complete` in a later epoch | The blocked guest returns the completed reply's RAX + RDX |
+| Abort while parked in an import | Session failure is the abort's error; the run ends with `Closed` |
+| Cancel and close while parked; cancel while blocked | `Cancelled`, `Closed`, `Cancelled`; no session failure |
+| A fixture callback request in a participant run | An ordinary request; `enter` inside the service is `Reentry`; the guest sees the reply; one import |
+| A misaligned guest stack; a stack outside the port's memory (a function with an import, and one without); a read-only stack | `Stack`; `Memory(OutOfBounds)` twice; `Memory(Permission)`: all before entry, no import counted, no request, every participant exits |
+| Two concurrent runs with one stack | Exactly one is `Stack` before entry; the other posts the only request and returns the reply |
+| 20 times a round: quiesce until the run's participant has left the roster, then start the next run on the same stack from the driver's thread | Never `Stack` (the claim is released before the exit) |
+| Runs of two coordinators (two model address spaces) on one stack address, both requests posted before either reply | Neither is `Stack`; both requests exact; both return the reply |
+| A service overwrites the copied seventh argument | The guest reads its own unchanged slot after the import (one-way copy) |
+| A fixture import (`Runtime::run`) through the same stub | The guest's RAX + RDX is exactly the returned value: RDX is 0 |
+| Import ids are slot ranks; exact growth (1/16/128 import calls: 90/1,065/8,345 bytes) | `import_slots_get_ranked_ids_and_calls_have_exact_growth` |
+
+Mutations (each restored with `git checkout`): wrong `ImportId`, `rsp` off by
+8, RDX not set, wrong stack-slot offset in the stub, site and stack slot
+swapped, guest return address off by 6, frame not copied, import ids not
+ranked, argument registers swapped, a failed import not recorded as sticky,
+and the sticky check before posting removed (caught by the `loops`
+deadline). Review fixes added: import depth 0 and a stub slot offset
+without the return address (both fail to build: the compile-time
+assertion), `import_admitted` widened to depth 0 (fails to build), the
+audit guard rewritten to `stack == 0` (three audit tests fail), no pre-entry stack write, no stack claim, fixture RDX = RAX,
+the stub writing RAX back into the guest's slot (one-way copy), operation 2
+forwarded to the fixture dispatcher in a participant run (callbacks), a
+wait that skips the generation re-check after spinning, and a notify that
+does not bump the generation (both lose wakeups: caught by the `imports`,
+`loops` and coordinator test deadlines), the stack claim held until
+`run_participant` returns (the reuse case gets `Stack`) and the claim keyed
+by the stack alone (the two-space case gets `Stack`). 24 caught. One
+survivor is a narrow race, not an equivalent: releasing the claim just
+after the exit instead of just before (see the claim decision above). Two
+survivors are
+equivalent: turning a terminal `call` error into a zero reply still ends
+the run with the same error, because every terminal path sets the stop
+flag and the poll after the call reports it before any guest instruction
+runs; and ignoring a failed frame copy at an import, which the pre-entry
+check now rules out (the frozen space cannot unmap the stack, and a closed
+or cancelled session also fails the `call` that follows).
+
 ## Next slices
 
 1. iced-x86 decoder adapter and admitted-instruction classification (separate
    PR, in progress).
-2. Native safepoint polls: translate a bounded backward loop with an inserted
-   poll that calls `Participant::safepoint`, and stop it on Windows without an
-   import.
+2. Native safepoint polls: done for one backward-branch form (above). Other
+   loop forms and indirect transfers wait for the decoder adapter and the
+   derived-code dispatch table.
 3. Replace the model with #64's provider: native alias A write / B read and
    CPU -> real GPU -> CPU exact-byte and version tests. Model tests cannot close
    this gate. Phase drains use the scheduler's `poll`, not `finish`.
 4. #66 entry/stack/TLS contexts and #67 typed services on `Request`,
-   `Reply`, `block`/`complete` and `check`.
+   `Reply`, `block`/`complete` and `check`. Native participant imports are
+   done (above): a participant run's imports are typed requests, so #67's
+   services can be driven against native guest code. #66 guest threads run
+   as participants on canonical stacks and TLS blocks (the frame copy now
+   targets the thread's stack). Next on this path: native stack placement
+   (#64, removing the frame copy), linker import ids from #65, and a
+   `Reply::Callback` continuation for #66 callbacks.
 
 Known limits of this slice, to resolve in those slices:
 
@@ -419,6 +755,20 @@ Known limits of this slice, to resolve in those slices:
   recorded.
 - `check` does not see contention; a copy failure after a landed write is
   terminal instead (see the model port).
+- Native polls: one participant serves one run (callbacks are not available
+  in participant runs: a callback request is forwarded as an ordinary
+  request, and `enter` inside a service is `Reentry`); a guest thread that makes several runs needs several participants for now.
+  A TLS helper failure leaves its frame at the next import poll, back-edge
+  or return, not at once; services after it have no effect. The benchmark
+  covers one machine and one loop shape.
+- Native participant imports: only one stack argument exists (admitted code
+  calls imports at stack depth 8). No floating-point arguments or returns.
+  The frame copy, slot-rank ids and missing callbacks are decisions above,
+  each with its replacement. The benchmark measures the model port on one
+  machine.
+- Coordinator waits wake every waiter (`notify_all`), and each waiter spins
+  up to 256 polls before sleeping. With many participants a per-slot wakeup
+  (one condition variable or generation per slot) is the scaling fix.
 - Every import stops all participants, O(P + B) per call. Decision: no fast
   path in this profile, clock reads included — because one stop rule keeps
   every service ordered against guest memory, and no measurement yet shows

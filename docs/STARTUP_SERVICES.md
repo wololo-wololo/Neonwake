@@ -1205,26 +1205,58 @@ They are caught now. CI and contributor review are still required.
 
 ## Decisions made, and why
 
-- **[WOLOLO/#63]** An unreadable stack-argument slot is a host failure
-  (`Error::Stack`) that ends the session, not a guest error code. A native
-  callee would fault on the same read.
-- **[WOLOLO/#64]** Only `OutOfBounds`, `Permission` and `Overflow` from a range
-  check are guest faults. Any other port error is a host failure. The real
-  port must report bad guest ranges with exactly these errors.
-- **[WOLOLO]** A zero-length buffer at a non-null address touches no memory and
-  is accepted even when that address is unmapped. Null is still rejected
-  where declared.
-- **[WOLOLO]** Outputs are checked at decode time and again before writing.
-  If the recheck fails after a provider has had side effects, the provider
+- **An unreadable stack-argument slot is a host failure (`Error::Stack`) that
+  ends the session, not a guest error code.** Decision: host failure — because
+  a native callee would fault on the same read before it could return a code,
+  and the SysV psABI gives the caller no error path for its own argument
+  area. #63's port must report the read failure, never a guest code.
+  Implemented: `decode` reads stack slots with one checked read and returns
+  `Error::Stack`; test
+  `unreadable_stack_slots_are_a_host_failure_never_a_guest_code`.
+- **Only `OutOfBounds`, `Permission` and `Overflow` from a range check are
+  guest faults; any other port error is a host failure.** Decision: these
+  three — because they are the errors that describe the guest's own range
+  (unmapped, not permitted, wrapping); every other error describes host
+  state. #64's port must report bad guest ranges with exactly these errors.
+  Implemented: `checked` in `services/marshal.rs`; test
+  `host_check_failures_are_never_guest_faults`.
+- **A zero-length buffer at a non-null address touches no memory and is
+  accepted even when that address is unmapped; null is still rejected where
+  declared.** Decision: accept — because no byte is read or written, so
+  there is no guest range to fault on, while a declared non-null rule is about
+  the pointer, not the bytes. Implemented: the
+  `len > 0` guards in `decode` and `Args::write`; tests
+  `length_relations_are_capped_and_checked_before_use` and
+  `a_zero_length_output_at_a_hole_is_written_without_touching_memory`.
+- **Outputs are checked at decode time and again before writing.** Decision:
+  check twice; if the recheck fails after a provider side effect, the provider
   undoes what it can (see Provider obligations) and replies with the fault
-  code. Each wait service must specify the side effects it cannot undo, for
-  example a mutex that is still held.
-- **[WOLOLO]** Large guest buffers use `Buffer`: checked whole and copied by
-  the provider in bounded chunks, capped at 64 MiB per call. Staged arguments
-  stay capped at 64 KiB per call.
-- **[WOLOLO/#63]** `Memory(Busy)` from decoding is contention, not a guest
-  error. The provider blocks and retries or aborts, and never returns a guest
-  code for it.
+  code — because guest memory can change between decode and write, and a
+  fault code is what a native callee would return after a failed copy-out.
+  Each wait service states the side effects it cannot undo, for example a
+  mutex that is still held. Implemented: `Args::write` rechecks every
+  destination before the first write; tests
+  `outputs_are_rechecked_before_the_first_write`,
+  `outputs_are_written_all_or_nothing`.
+- **Large guest buffers use `Buffer`, checked whole and copied by the provider
+  in bounded chunks, capped at 64 MiB per call; staged arguments stay capped
+  at 64 KiB per call.** Decision: these caps — because staging copies into
+  host memory, so it must stay small, while chunked copies keep host memory
+  bounded for large guest I/O. Implemented: `MAX_UNSTAGED`, `MAX_COPY`; tests
+  `unstaged_buffers_are_checked_whole_and_copied_in_chunks`,
+  `length_relations_are_capped_and_checked_before_use`.
+- **`Memory(Busy)` from decoding is contention, not a guest error.** Decision:
+  never a guest code; the provider blocks and retries, or aborts — because
+  Busy describes another owner holding the backing, not the guest's range.
+  #63's driver retries in a later sealed epoch. Implemented: `checked` passes
+  Busy through as a host error; test
+  `host_copy_failures_abort_and_never_become_guest_codes`.
+
+The zero-length write path was mutation-checked in this revision: removing the
+write-time `len == 0` skip fails
+`a_zero_length_output_at_a_hole_is_written_without_touching_memory`, and
+removing each decode-time `len > 0` guard fails a test; sources restored
+exactly.
 
 - **Weak imports with no provider are blocked, never bound to null.** Decision:
   block, with an explicit `DiagnosticTrap` as the only opt-in — because #62

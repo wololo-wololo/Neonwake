@@ -26,7 +26,7 @@ impl Default for InspectionLimits {
             symbols: 262_144,
             relocations: 1_000_000,
             strings: 16 << 20,
-            arrays: 262_144,
+            arrays: super::MAX_PROCESS_ARRAY_ENTRIES,
             reads: 256 << 20,
             workspace: 256 << 20,
         }
