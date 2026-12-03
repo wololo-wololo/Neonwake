@@ -135,6 +135,41 @@ impl EntryContext<'_> {
     /// a process entry, is `Ok(false)`. The bridge checks this before any
     /// derived-code lookup. O(1).
     pub fn is_return(&self, target: GuestVa, rsp_after: GuestVa) -> Result<bool, Error> {
+        self.entry().is_return(target, rsp_after)
+    }
+    /// Stack bytes written for this entry: `[rsp, stack end)`.
+    pub fn frame(&self) -> ByteRange {
+        self.frame
+    }
+    /// The context's register values, without the thread borrow, for a
+    /// runner that owns the thread itself (a guest thread). O(1).
+    pub fn entry(&self) -> Entry {
+        Entry {
+            pc: self.pc,
+            rsp: self.rsp,
+            args: self.args,
+            tp: self.thread.tp(),
+            return_to: self.return_to,
+        }
+    }
+}
+
+/// The register values of an [`EntryContext`]: PC, RSP, argument registers,
+/// thread pointer and return target. Plain values; whoever holds one must
+/// own the thread it was prepared for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub pc: GuestVa,
+    pub rsp: GuestVa,
+    /// RDI, RSI, RDX, RCX, R8, R9.
+    pub args: [u64; 6],
+    pub tp: GuestVa,
+    /// [`RETURN_SENTINEL`] for a call entry, `None` for a process entry.
+    pub return_to: Option<GuestVa>,
+}
+impl Entry {
+    /// [`EntryContext::is_return`]. O(1).
+    pub fn is_return(&self, target: GuestVa, rsp_after: GuestVa) -> Result<bool, Error> {
         if self.return_to != Some(target) {
             return Ok(false);
         }
@@ -143,10 +178,6 @@ impl EntryContext<'_> {
         } else {
             Err(Error::UnbalancedReturn)
         }
-    }
-    /// Stack bytes written for this entry: `[rsp, stack end)`.
-    pub fn frame(&self) -> ByteRange {
-        self.frame
     }
 }
 
@@ -271,6 +302,36 @@ impl ThreadPool {
         thread: &'t mut ThreadBlock,
         request: &EntryRequest,
     ) -> Result<EntryContext<'t>, Error> {
+        self.prepare_entry_by(thread, request, |at, bytes| {
+            port.write(at, bytes).map_err(Error::from)
+        })
+    }
+    /// [`Self::prepare_entry`] with the frame written by one call of `write`,
+    /// for a writer other than this pool's `Memory` (a coordinator
+    /// participant). Nothing is written when a check fails.
+    pub(crate) fn prepare_entry_by<'t, E: From<Error>>(
+        &self,
+        thread: &'t mut ThreadBlock,
+        request: &EntryRequest,
+        write: impl FnOnce(GuestVa, &[u8]) -> Result<(), E>,
+    ) -> Result<EntryContext<'t>, E> {
+        let (entry, frame, bytes) = self.frame(thread, request)?;
+        write(entry.rsp, &bytes)?;
+        Ok(EntryContext {
+            thread,
+            pc: entry.pc,
+            rsp: entry.rsp,
+            args: entry.args,
+            return_to: entry.return_to,
+            frame,
+        })
+    }
+    /// Checks a request and encodes its frame. O(n + b).
+    fn frame(
+        &self,
+        thread: &ThreadBlock,
+        request: &EntryRequest,
+    ) -> Result<(Entry, ByteRange, Vec<u8>), Error> {
         if !self.is_running(thread) {
             return Err(Error::StaleThread);
         }
@@ -321,15 +382,14 @@ impl ThreadPool {
         if let (Some(block), Some(sizes)) = (&request.block, &sizes) {
             encode(&mut bytes, block, sizes, at);
         }
-        port.write(GuestVa(rsp), &bytes)?;
-        Ok(EntryContext {
-            thread,
+        let entry = Entry {
             pc: request.target,
             rsp: GuestVa(rsp),
             args,
+            tp: thread.tp(),
             return_to,
-            frame,
-        })
+        };
+        Ok((entry, frame, bytes))
     }
 }
 

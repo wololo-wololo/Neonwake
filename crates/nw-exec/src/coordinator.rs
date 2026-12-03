@@ -71,6 +71,11 @@ impl QuiescedEpoch {
 /// with [`Error::Closed`]. A failed operation leaves the port's phase unchanged.
 pub trait MemoryPort: Send {
     fn kind(&self) -> PortKind;
+    /// Proves that writes through this port target the pool's canonical Memory.
+    /// Ports without this capability reject thread-pool starts before writing.
+    fn check_memory(&self, _memory: &Memory) -> Result<(), Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Freezes mappings and permissions; returns the frozen space identity.
     fn prepare_address_space(&mut self, mode: AddressMode) -> Result<u64, Error>;
     /// Reserves CPU ownership of every accessible backing without waiting, or
@@ -398,6 +403,14 @@ impl Sealed {
 }
 
 impl<P: MemoryPort> Coordinator<P> {
+    /// Checks canonical address-space identity without admitting a participant
+    /// or changing the epoch. O(1) for ModelPort; matching VAs do not suffice.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        let state = self.inner.lock();
+        state.live()?;
+        state.port.check_memory(memory)
+    }
     /// Freezes the address space and begins the first CPU epoch. A model port
     /// cannot be started in [`AddressMode::ExactNative`].
     pub fn start(mut port: P, mode: AddressMode) -> Result<Self, Error> {
@@ -1001,6 +1014,12 @@ impl<P: MemoryPort> Participant<P> {
     pub fn exit(mut self) {
         self.release(Slot::Free);
     }
+    /// [`Self::exit`] for an owner that cannot move the participant out (a
+    /// guest thread's `Drop`). Idempotent; the later drop does nothing.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn leave(&mut self) {
+        self.release(Slot::Free);
+    }
     fn release(&mut self, to: Slot) {
         if self.released {
             return;
@@ -1035,6 +1054,8 @@ pub(crate) trait Safepoint: Send {
     fn safepoint(&mut self) -> Result<(), Error>;
     fn call(&mut self, request: Request) -> Result<Reply, Error>;
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error>;
+    /// Guest thread TLS loads at `tp + displacement` (#66 guest threads).
+    fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error>;
     fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error>;
     fn exit(self: Box<Self>);
 }
@@ -1050,6 +1071,9 @@ impl<P: MemoryPort> Safepoint for Participant<P> {
     }
     fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         Participant::write(self, address, bytes)
+    }
+    fn read(&mut self, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
+        Participant::read(self, address, out)
     }
     fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
         Participant::claim_stack_frame(self, address)
@@ -1308,6 +1332,13 @@ impl ModelPort {
 }
 
 impl MemoryPort for ModelPort {
+    fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
+        if self.memory.same_address_space(memory) {
+            Ok(())
+        } else {
+            Err(Error::StaleCapability)
+        }
+    }
     fn kind(&self) -> PortKind {
         PortKind::Model
     }

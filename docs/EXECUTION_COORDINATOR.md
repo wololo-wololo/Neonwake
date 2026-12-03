@@ -519,6 +519,14 @@ unchanged: its imports are still served on the guest thread.
   slot) is not copied. Enforced by the one-way case of `imports` (a service
   overwrites the copied seventh argument; the guest still reads its own
   value; mutation: the stub writes RAX back into the guest slot).
+  #66 guest threads (`Runtime::run_entry`,
+  [TLS lifecycle](TLS_LIFECYCLE.md#guest-threads-nw_execthreadguestthread-slice-6))
+  keep this copy, because the native frame still cannot live in guest
+  memory before #64's native placement, but its target is the thread's own
+  canonical stack: `stack` is the entry RSP, so `[rsp + 16]` is the entry's
+  sentinel there, and their TLS loads read `tp + displacement` through the
+  participant, once per displacement and CPU epoch (then from a per-run
+  cache cleared after every import and slow poll).
 - **Decision: claim canonical frame bytes before entry.** `stack` must be
   8 mod 16 and its 16-byte frame must be writable in the active port epoch.
   The port resolves the frozen mapping to its process-unique backing identity
@@ -682,9 +690,11 @@ or cancelled session also fails the `call` that follows).
 4. #66 entry/stack/TLS contexts and #67 typed services on `Request`,
    `Reply`, `block`/`complete` and `check`. Native participant imports are
    done (above): a participant run's imports are typed requests, so #67's
-   services can be driven against native guest code. Next on this path:
-   canonical guest stacks from #66 (removing the frame copy), linker import
-   ids from #65, and a `Reply::Callback` continuation for #66 callbacks.
+   services can be driven against native guest code. #66 guest threads run
+   as participants on canonical stacks and TLS blocks (the frame copy now
+   targets the thread's stack). Next on this path: native stack placement
+   (#64, removing the frame copy), linker import ids from #65, and a
+   `Reply::Callback` continuation for #66 callbacks.
 
 Known limits of this slice, to resolve in those slices:
 

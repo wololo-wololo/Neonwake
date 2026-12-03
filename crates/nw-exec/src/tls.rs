@@ -12,7 +12,7 @@ use nw_loader::container::dynamic::Tls;
 mod entry;
 mod pool;
 pub use entry::{
-    Arg, ArgBlock, EntryContext, EntryKind, EntryRequest, GuestCaller, MAX_ENTRY_AUXV,
+    Arg, ArgBlock, Entry, EntryContext, EntryKind, EntryRequest, GuestCaller, MAX_ENTRY_AUXV,
     MAX_ENTRY_FRAME_BYTES, MAX_ENTRY_STRINGS, RETURN_SENTINEL,
 };
 pub use pool::{

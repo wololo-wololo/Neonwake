@@ -330,6 +330,66 @@ pub fn write_data(address: u64) -> Vec<u8> {
     code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
     code
 }
+/// `mov rax, fs:[-8]`: the TLS word just below the thread pointer.
+const TLS_WORD: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff];
+/// [`import_loop`], then `mov rax, fs:[-8]` before returning: a guest thread
+/// returns the word just below its thread pointer once an import returns
+/// `u64::MAX`.
+pub fn tls_import_loop(address: u64) -> Vec<u8> {
+    let mut code = import_loop(address);
+    let epilogue = code.split_off(code.len() - 5);
+    code.extend_from_slice(&TLS_WORD);
+    code.extend(epilogue);
+    code
+}
+/// `mov rax, fs:[-8]; ret`.
+pub fn tls_word() -> Vec<u8> {
+    [&TLS_WORD[..], &[0xc3]].concat()
+}
+/// `L: mov rax, fs:[-8]; dec rdi; jnz L; ret`: RDI (>= 1) TLS loads.
+pub fn tls_loop() -> Vec<u8> {
+    let mut code = TLS_WORD.to_vec();
+    code.extend_from_slice(&[0x48, 0xff, 0xcf]);
+    back_edge(&mut code, 0, false);
+    code.push(0xc3);
+    code
+}
+/// `L: mov rax, fs:[-8]; add rax, 0; jz L; ret`: spins until the TLS word
+/// below the thread pointer is nonzero and returns it.
+pub fn tls_spin() -> Vec<u8> {
+    let mut code = TLS_WORD.to_vec();
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 0]);
+    let displacement = -((code.len() + 2) as i64);
+    code.extend_from_slice(&[0x74, displacement as i8 as u8]);
+    code.push(0xc3);
+    code
+}
+/// `mov rax, fs:[-16]; mov rdi, rax; mov rax, fs:[-8]; add rax, rdi; ret`:
+/// the sum of the two TLS words below the thread pointer.
+pub fn tls_pair() -> Vec<u8> {
+    let mut code = vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff];
+    code.extend_from_slice(&[0x48, 0x89, 0xc7]);
+    code.extend_from_slice(&TLS_WORD);
+    code.extend_from_slice(&[0x48, 0x01, 0xf8, 0xc3]);
+    code
+}
+/// At depth 8: `L: (mov rax, fs:[-8]; mov rdi, rax; call service) twice;
+/// add rax, 1; jnz L`: each import receives the TLS word read just before
+/// it (the second one right after the first import returns, with no poll
+/// between), until the second import of a pair returns `u64::MAX`.
+pub fn tls_echo_loop(address: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 8];
+    let target = code.len();
+    for _ in 0..2 {
+        code.extend_from_slice(&TLS_WORD);
+        code.extend_from_slice(&[0x48, 0x89, 0xc7]);
+        call_service(&mut code, address);
+    }
+    code.extend_from_slice(&[0x48, 0x83, 0xc0, 1]);
+    back_edge(&mut code, target, false);
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 8, 0xc3]);
+    code
+}
 /// `L: mov edi, 1; mov esi, 1; call service; add rax, 1; jnz L` at depth 8:
 /// it loops until an import returns `u64::MAX`. With the fixture service
 /// (operation 1 adds 1 to the TLS word and returns it) and a TLS template of

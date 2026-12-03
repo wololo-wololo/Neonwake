@@ -348,6 +348,12 @@ impl Drop for CopyPins<'_> {
 }
 
 impl Memory {
+    /// Whether both handles own the same address space. Clones compare equal;
+    /// independently created memories do not, even with identical guest VAs.
+    /// O(1), without taking the address-space lock.
+    pub fn same_address_space(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn new(limit: usize) -> Self {
         Self::with_backend(limit, Backend::Host)
     }

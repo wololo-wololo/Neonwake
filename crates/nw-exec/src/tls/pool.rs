@@ -322,6 +322,16 @@ impl ThreadPool {
         self.start_with(&memory)
     }
     fn start_with(&mut self, port: &impl Port) -> Result<ThreadBlock, Error> {
+        self.start_by(|at, bytes| port.write(at, bytes).map_err(Error::from))
+    }
+    /// [`Self::start`] with the block written by one call of `write`, for a
+    /// writer other than this pool's `Memory`: a coordinator participant,
+    /// whose epoch owns the backing while the space is frozen. A failed
+    /// write leaves the slot free and publishes nothing.
+    pub(crate) fn start_by<E: From<Error>>(
+        &mut self,
+        write: impl FnOnce(GuestVa, &[u8]) -> Result<(), E>,
+    ) -> Result<ThreadBlock, E> {
         let index = (!self.busy).trailing_zeros() as usize;
         let slot = self.slots.get(index).ok_or(Error::Exhausted)?;
         let token = fresh()?;
@@ -347,14 +357,14 @@ impl ThreadPool {
                 );
             }
         }
-        port.write(slot.block, &bytes)?;
         let block = ThreadBlock {
             slot: index,
             token,
             tp: slot.tp,
-            block: ByteRange::new(slot.block, self.plan.block_bytes())?,
+            block: ByteRange::new(slot.block, self.plan.block_bytes()).map_err(Error::from)?,
             stack: slot.stack,
         };
+        write(slot.block, &bytes)?;
         self.slots[index].token = token;
         self.busy |= 1 << index;
         Ok(block)
@@ -362,7 +372,12 @@ impl ThreadPool {
 
     /// Returns a slot. The next start rewrites the whole block. O(1).
     pub fn exit(&mut self, block: ThreadBlock) -> Result<(), Error> {
-        if !self.is_running(&block) {
+        self.release(&block)
+    }
+    /// [`Self::exit`] for an owner that keeps the (now stale) block value: a
+    /// second release of the same start is `StaleThread`. O(1).
+    pub(crate) fn release(&mut self, block: &ThreadBlock) -> Result<(), Error> {
+        if !self.is_running(block) {
             return Err(Error::StaleThread);
         }
         self.busy &= !(1 << block.slot);
@@ -375,7 +390,7 @@ impl ThreadPool {
             .get(block.slot)
             .is_some_and(|slot| self.busy & (1 << block.slot) != 0 && slot.token == block.token)
     }
-    pub(super) fn memory(&self) -> &Memory {
+    pub(crate) fn memory(&self) -> &Memory {
         &self.memory
     }
 
