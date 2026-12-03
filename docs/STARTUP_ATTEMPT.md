@@ -27,6 +27,8 @@ file buffers, retains each handle and reads at most its admitted size plus one.
 A changed byte count refuses the attempt. This does not claim an atomic snapshot
 of files concurrently modified by another process. Retain private before/after
 fingerprints when reporting a real-file attempt.
+The `input_bytes` count is the metadata size admitted so far, not a byte-read
+counter. A refusal while checking a later file retains the preceding size sum.
 
 Input zero is main; the rest are companions. Diagnostic placements use disjoint
 4 GiB-spaced biases, checked by `SparseProcessPlan`, with the model memory backend.

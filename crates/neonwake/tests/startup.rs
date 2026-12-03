@@ -104,6 +104,12 @@ fn input_failures_are_reported_from_the_worker_without_parsing_or_path_disclosur
     drop(file);
     assert!(run(&[&input]).contains(r#""phase":"input","reason":"input-limit""#));
     assert_eq!(fs::metadata(&input.0).unwrap().len(), (512 << 20) + 1);
+    let file = fs::OpenOptions::new().write(true).open(&input.0).unwrap();
+    file.set_len(300 << 20).unwrap();
+    drop(file);
+    // Each handle fits the per-process cap alone; their combined input does not.
+    assert!(run(&[&input, &input]).contains(r#""phase":"input","reason":"input-limit""#));
+    assert_eq!(fs::metadata(&input.0).unwrap().len(), 300 << 20);
     fs::remove_file(&input.0).unwrap();
     assert!(run(&[&input]).contains(r#""reason":"input-unavailable""#));
 }
