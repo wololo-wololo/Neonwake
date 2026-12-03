@@ -114,6 +114,24 @@ fn close(s: &Setup) {
 }
 
 #[test]
+fn import_targets_must_use_the_admitted_guest_address_profile() {
+    let s = setup(&[0xc3], false, &[]);
+    let ranges = [ByteRange::new(GuestVa(s.base), 1).unwrap()];
+    for address in [1 << 47, 1 << 48, u64::MAX] {
+        assert!(matches!(
+            Machine::from_ranges(&s.memory, &ranges, &[(GuestVa(address), ImportId(1))]),
+            Err(Error::Range)
+        ));
+    }
+    // The highest admitted address remains a valid logical import target; no
+    // native code or host pointer is used to dispatch it.
+    assert!(
+        Machine::from_ranges(&s.memory, &ranges, &[(GuestVa((1 << 47) - 1), ImportId(1))]).is_ok()
+    );
+    close(&s);
+}
+
+#[test]
 fn guest_frames_nested_calls_and_stack_pointers_are_canonical() {
     // main: arbitrary 256-byte frame, stack pointer passed to a second function;
     // function reads canonical bytes, returns through a logical guest PC.

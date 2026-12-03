@@ -155,31 +155,43 @@ fn native_workers_join_before_seal_and_shutdown_cannot_release_their_bytes() {
 #[test]
 fn native_failures_are_terminal_and_preserve_the_primary_diagnostic() {
     for boundary in ["native_map", "native_protect", "seal"] {
-        let m = Memory::with_backend(4096, Backend::Host);
-        let b = m.allocate(4096).unwrap();
-        let a = NEXT.fetch_add(0x100000, Ordering::Relaxed);
-        m.map(
-            ByteRange::new(GuestVa(a), 4096).unwrap(),
-            b,
-            0,
-            Protection::ReadWrite,
-        )
-        .unwrap();
-        let snapshot = Arc::new(m.snapshot_mappings(2).unwrap());
-        let mut epoch = m.begin_cpu_epoch(&snapshot).unwrap();
-        if boundary == "seal" {
-            epoch.enable_native().unwrap();
-            let (result, _) = nw_host::fault_injection::with_fault("native_protect", 1, || {
-                epoch.seal_retaining_native()
-            });
-            assert!(result.is_err());
-        } else {
-            let (result, _) =
-                nw_host::fault_injection::with_fault(boundary, 1, || epoch.enable_native());
-            assert!(result.is_err());
-            assert_eq!(epoch.read(GuestVa(a), &mut [0]), Err(Error::Shutdown));
+        for nth in 1..=2 {
+            let m = Memory::with_backend(4096, Backend::Host);
+            let b = m.allocate(4096).unwrap();
+            let a = NEXT.fetch_add(0x100000, Ordering::Relaxed);
+            m.map(
+                ByteRange::new(GuestVa(a), 4096).unwrap(),
+                b,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+            m.map(
+                ByteRange::new(GuestVa(a + 65536), 4096).unwrap(),
+                b,
+                0,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+            let snapshot = Arc::new(m.snapshot_mappings(2).unwrap());
+            let mut epoch = m.begin_cpu_epoch(&snapshot).unwrap();
+            if boundary == "seal" {
+                epoch.enable_native().unwrap();
+                let (result, report) =
+                    nw_host::fault_injection::with_fault("native_protect", nth, || {
+                        epoch.seal_retaining_native()
+                    });
+                assert!(report.matched_calls >= nth);
+                assert!(result.is_err());
+            } else {
+                let (result, report) =
+                    nw_host::fault_injection::with_fault(boundary, nth, || epoch.enable_native());
+                assert!(report.matched_calls >= nth);
+                assert!(result.is_err());
+                assert_eq!(epoch.read(GuestVa(a), &mut [0]), Err(Error::Shutdown));
+            }
+            assert!(m.take_native_failure().is_some(), "{boundary}");
+            assert_eq!(m.read_exact(GuestVa(a), &mut [0]), Err(Error::Shutdown));
         }
-        assert!(m.take_native_failure().is_some(), "{boundary}");
-        assert_eq!(m.read_exact(GuestVa(a), &mut [0]), Err(Error::Shutdown));
     }
 }

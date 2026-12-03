@@ -172,7 +172,7 @@ fn partial_failures_clean_owned_pieces_and_preserve_secondary_errors() {
         "native_initial_mask",
         "native_protect",
     ] {
-        for nth in 1..=2 {
+        for nth in 1..=if point == "native_split" { 3 } else { 2 } {
             let b = Backing::new(16384).unwrap();
             let a = address();
             let regions = vec![

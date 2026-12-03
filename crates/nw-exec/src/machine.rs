@@ -144,6 +144,7 @@ impl Machine {
         }
         let mut table = BTreeMap::new();
         for &(address, id) in imports {
+            guest_range(address.0, 1)?;
             if table.insert(address, id).is_some() {
                 return Err(Error::MissingImport);
             }
