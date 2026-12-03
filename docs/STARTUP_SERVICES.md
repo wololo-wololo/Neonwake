@@ -596,7 +596,17 @@ fabricated offset is not.
   A wait that cannot finish, or a read above `sync_max`, answers with
   `block`, and `complete_ready` answers it in a later epoch with the
   service's own return type. `has_ready()` tells the run loop when a sealed
-  epoch has such work. After `Coordinator::cancel` or `close`, `drain()`
+  epoch has such work.
+- **Driver loop.** The loop seals an epoch when `has_ready()` holds or a
+  participant requests a stop. With no read in flight it blocks in
+  `Coordinator::wait_for_request` (bounded by the next wait deadline). With
+  reads in flight it blocks on `Dispatcher::wake()` instead, with the next
+  wait deadline as its timeout: the reader pool signals that `Wake` as each
+  slice lands, and a `RequestWatch` thread signals it when a participant
+  requests a stop (the coordinator has no external notify). It reads
+  `Wake::generation()` before looking for work, so a signal between the
+  look and the wait is not lost, and calls `Wake::epoch_done()` after each
+  epoch, which lets the watch look for the next request. After `Coordinator::cancel` or `close`, `drain()`
   returns every token still held (waits and reads). `Err` is a host failure, and the driver answers it with
   `Coordinator::abort`. Host failures are: an unbound or trap import
   (`MissingImport`), a copy failure or contention from marshalling, a kernel
@@ -645,9 +655,11 @@ fabricated offset is not.
   is read and copied inside the caller's sealed phase, in one 64 KiB scratch
   buffer. A larger span blocks the caller and is read by a bounded pool of
   host reader threads (`workers`, default 2) into pooled `slice`-sized
-  buffers (`buffers`, default 4, allocated fallibly on demand). Each sealed
-  epoch copies at most one slice (4 MiB) in all, rechecking the destination
-  before each write; the read is answered through the ready path when the
+  buffers (`buffers`, default 4, allocated fallibly on demand; the readers
+  zero them, off the seal). Each read keeps two slices in the pool, so the
+  next is read while the current one waits for its epoch; slices copy in
+  file order. Each sealed epoch copies at most one slice (4 MiB) in all,
+  rechecking the destination before each write; the read is answered through the ready path when the
   span is copied or a slice falls short. Reads at one descriptor's offset are
   serialized in arrival order, as FreeBSD's `foffset_lock` does, and each
   moves the offset by what it copied. A close during a read removes the
@@ -691,26 +703,37 @@ R is the number of reads in flight. The slice budget bounds the sealed
 phase, not the read: guests run between slices.
 
 Measured on the development machine (release, Windows, model port, a warm
-file; `measure_read_stall_and_small_read_latency`, `#[ignore]`):
+file; `measure_read_stall_and_small_read_latency`, `#[ignore]`, six runs
+each):
 
-| Case | Longest sealed phase | Total |
+| 64 MiB read | Longest sealed phase | Total |
 | --- | --- | --- |
-| 64 MiB read, one sealed phase (`sync_max = u64::MAX`, before) | 11.5-12.1 ms | 15.6-26.1 ms, 2 epochs |
-| 64 MiB read, 4 MiB slices (default, after) | 0.48-0.56 ms | 252-268 ms, 18 epochs |
-| 4 KiB pread, synchronous (default) | 20 us | 92 us per call |
-| 4 KiB pread, forced through the pool (`sync_max = 0`) | 27 us | 15.5 ms per call |
-| 64 KiB pread, synchronous (default) | 20 us | 41 us per call |
-| 64 KiB pread, forced through the pool | 43 us | 15.6 ms per call |
+| Before: one sealed phase (`sync_max = u64::MAX`) | 11.5-16.1 ms | 15.6-26.6 ms, 2 epochs |
+| After slicing, driver polls on a timer | 0.48-0.56 ms | 252-268 ms, 18 epochs |
+| After the wake, two slices in flight, zeroing off the seal (default) | 0.12-0.22 ms | 9.8-16.5 ms, 18-24 epochs |
 
-Slicing cuts the longest stall per epoch about 24 times. An asynchronous
-read costs at least one run-loop poll per slice: the test driver sleeps in
-`wait_for_request(2 ms)` when nothing is ready, and Windows rounds that to
-its ~15.6 ms timer tick. That poll, not the host read, dominates the totals.
-Small reads therefore stay synchronous.
+| Small pread, 200 calls (after the wake) | Longest sealed phase | Per call |
+| --- | --- | --- |
+| 4 KiB, synchronous (default) | 23-25 us | 15-87 us |
+| 4 KiB, through the pool (`sync_max = 0`) | 21-44 us | 41-111 us |
+| 64 KiB, synchronous (default) | 25-31 us | 33-42 us |
+| 64 KiB, through the pool | 20-23 us | 42-114 us |
+
+Before the wake, a small read through the pool cost 15.5-15.6 ms per call
+(one timer tick); synchronous reads were unchanged.
+
+Slicing cut the longest stall about 24 times but, while the driver slept on
+a timer between epochs (Windows rounds a 2 ms wait to its ~15.6 ms tick),
+made the read 10 times slower. With the wake, each landed slice starts the
+next epoch at once, and with two slices in flight the host read of slice
+k + 1 overlaps the copy of slice k: the sliced read is now as fast as one
+sealed phase, or faster, and stalls guests 60 to 100 times less. Moving the
+buffer zeroing to the readers took the longest sealed phase from about
+1 ms (two fresh 4 MiB buffers zeroed in the first epoch) to 0.2 ms.
 
 ### Evidence
 
-`cargo test -p nw-exec`: `services::dispatch::tests` has 23 tests (21 over
+`cargo test -p nw-exec`: `services::dispatch::tests` has 25 tests (23 over
 the model-port coordinator with real participant threads, plus the dispatch
 table and errno pins) and one ignored measurement; `services::files::tests`
 has 1 normalization test. Each test generates its read-only tree in a fresh
@@ -734,11 +757,13 @@ checked with `nw_kernel::Services::open_files`.
 | A read of length `IOSIZE_MAX` over a sparse 68 MiB + 123-byte file returns the file size, in ceil(n / 4 MiB) slices of at most 4 MiB per epoch, every marker and zero correct; the next read is 0 | `a_read_above_64_mib_completes_in_slices_with_any_length` |
 | A second participant's calls are answered while a sliced read is in flight | `other_participants_run_guest_code_while_a_read_is_in_flight` |
 | Cancelling after 3 slices: one read token is drained, the reader wakes `Cancelled`, exactly the copied slices are written, nothing after, even once the host reader finishes | `cancelling_mid_read_returns_the_buffer_and_writes_nothing_after` |
-| Closing the descriptor during a read: close succeeds and the descriptor is EBADF at once, the kernel handle stays until the read completes in full, then reaches 0 | `closing_a_descriptor_mid_read_keeps_the_file_until_the_read_ends` |
+| Closing the descriptor during a (held) read: close succeeds and the descriptor is EBADF at once, the read has two slices outstanding, the kernel handle stays until the read completes in full, then reaches 0 | `closing_a_descriptor_mid_read_keeps_the_file_until_the_read_ends` |
 | Two concurrent 512 KiB reads at one descriptor offset get disjoint whole halves and leave the offset at 1 MiB | `reads_at_one_descriptor_offset_are_serialized` |
 | A synchronous-size read that arrives while a sliced read holds the offset waits and reads from where that read ends | `a_small_read_waits_behind_a_read_at_the_same_offset` |
 | A sliced read whose first slice copies nothing is EFAULT; a sliced pread copies the right bytes and leaves the descriptor offset at 0 | `an_async_read_that_copies_nothing_faults_and_pread_keeps_the_offset` |
 | Two concurrent preads whose slices are both ready before an epoch: no epoch copies more than one slice | `concurrent_reads_share_one_slice_budget_per_epoch` |
+| A 17-slice read wakes the driver for every slice: no driver wait reaches its 50 ms timeout, and the read ends within 800 ms | `landed_slices_wake_the_driver_instead_of_a_timer` |
+| With a read held in flight, 40 calls of another participant are served within 1 s (one timer per call would take 2 s): the request watch wakes the driver | `participant_calls_wake_the_driver_while_a_read_is_held` |
 | A closed descriptor is EBADF for read, seek, stat and close and is never reused; EMFILE at 257; closed and wrong-kind sync handles are EINVAL; handles are never reused; kernel handles track descriptors (0 after close, 256 at the cap) | `handles_are_invalid_after_close_and_never_reused` |
 | 32 attach/detach rounds under an 8-object cap, then an event and a mutex are still created | `detaching_releases_the_thread_object` |
 | Event waits across epochs: a poll, a 50 ms timeout that does not expire at 49 ms and expires at 50 ms, an infinite wait woken by a later signal, close while waiting is ECANCELED | `event_waits_block_across_epochs_time_out_and_cancel` |
@@ -749,10 +774,10 @@ checked with `nw_kernel::Services::open_files`.
 
 The `services::dispatch` tests were run 100 times in debug and 100 times in
 release, as separate test-binary runs, each under a 120-second timeout:
-all 200 runs passed, with no timeouts. A first batch found a test race (a cancelled reader joined after the session closed saw `Closed`); the test now joins it before closing. Every driver loop also bounds itself (20 s).
+all 200 runs passed, with no timeouts. Earlier batches found two test races, both fixed: a cancelled reader joined after the session closed saw `Closed` (the test now joins it before closing), and `solo` counted finished guests after spawning one, so a guest with an empty body could finish first and the driver waited for it until its 20 s limit (2 of 300 release runs; it now counts before the spawn). Every driver loop also bounds itself (20 s).
 
-Thirty targeted mutations of `files.rs`, `reads.rs`, `sync.rs`,
-`dispatch.rs` and `errno.rs` were each caught by a failing test, never by a
+Thirty-four targeted mutations of `files.rs`, `reads.rs`, `wake.rs`,
+`sync.rs`, `dispatch.rs` and `errno.rs` were each caught by a failing test, never by a
 build error, in a separate `CARGO_TARGET_DIR`. The sources were restored
 byte-identical (SHA-256) after each:
 
@@ -785,6 +810,10 @@ byte-identical (SHA-256) after each:
 - non-owner unlock EBUSY
 - abandoned mutex reported as acquired
 - wrong errno value in the table
+- the reader pool never signals the wake
+- the request watch never signals
+- one slice in flight per read
+- slices copied out of their file order
 
 Replying with each service's own return type (rather than one shared type)
 has no mutation: every wait service returns a 32-bit status, so a wrong type
@@ -860,14 +889,24 @@ would give the same register value today.
   inside the sealed phase stopped every guest for the whole read (12 ms for
   64 MiB, measured), while one 4 MiB slice costs about 0.5 ms. The pool and
   buffers are fixed and allocated fallibly, so memory is bounded (16 MiB of
-  slices) whatever the guest asks. One read has one slice in flight at a
-  time, which keeps its slices in order; two workers let two reads progress
-  at once.
-- **Decision: reads of at most 64 KiB stay synchronous** — by measurement:
-  a 4 KiB pread costs 92 us synchronous and 15.5 ms through the pool, a
-  64 KiB pread 41 us versus 15.6 ms, while either adds at most 20 us to a
-  sealed phase. 64 KiB is also the existing scratch size, so no new memory
-  is needed.
+  slices) whatever the guest asks. Each read keeps two slices in the pool
+  so host I/O overlaps the copy; slices copy in file order whatever order
+  they land in.
+- **Decision: the reader pool wakes the driver through a `Wake`, and a
+  `RequestWatch` thread bridges participant requests to it** — because a
+  driver that sleeps between epochs adds a timer tick to every slice (the
+  sliced 64 MiB read took 252-268 ms against 15.6-26.6 ms in one seal). The
+  coordinator has no external notify and this slice does not change it, so
+  the watch blocks in `wait_for_request` and signals the `Wake`. The driver
+  blocks on the `Wake` only while reads are in flight, so ordinary import
+  calls keep the direct `wait_for_request` path and gain no hop. A
+  coordinator notify hook would make the watch thread unnecessary.
+- **Decision: reads of at most 64 KiB stay synchronous** — by measurement
+  after the wake: a synchronous 64 KiB pread costs 33-42 us per call and a
+  pooled one 42-114 us (4 KiB: 15-87 us against 41-111 us), while either
+  keeps the longest sealed phase near 20-30 us. The pool adds a second
+  epoch and two thread handoffs for no shorter stall. 64 KiB is also the
+  existing scratch size, so no new memory is needed.
 - **Decision: reads at one descriptor offset are serialized, and a close
   mid-read defers the kernel close to the read's end** — because FreeBSD
   holds `foffset_lock` across a read, so two reads at one offset never
@@ -918,10 +957,9 @@ would give the same register value today.
   or `/proc/self/fd` / `F_GETPATH`) is under the mount root. Today's tests
   pass handles they opened themselves. `docs/KERNEL_CONTRACT.md` states the
   same rule.
-- Asynchronous completion waits for the run loop: the slice is copied in the
-  first sealed epoch after the host read ends. The pool does not wake the
-  driver, so a loop that sleeps between epochs adds its sleep to every
-  slice (about 15.6 ms on Windows, measured).
+- The request watch is one more host thread per session. It wakes on every
+  participant request (CPU, not latency) and polls its stop flag every
+  10 ms, so dropping it takes up to one poll.
 - A guest that remaps its destination between slices is not seen until the
   next slice's check: earlier slices stay written and count, as in FreeBSD.
 - The longest sealed phase is still a whole synchronous read of at most
