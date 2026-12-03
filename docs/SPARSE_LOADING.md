@@ -129,6 +129,7 @@ and unchanged relocation/RELRO identities. Growth requests of 1 byte, 16 KiB
 and 1 MiB retain identical initial counters and add exactly one backing only
 when explicitly allocated. No guest code or real-file payload is needed by these
 tests. This is an allocation interface fix, not a startup or ABI acceptance claim.
+
 ## Cost and authored evidence
 
 For P headers, L LOADs, S normalized sources, F initialized bytes, M logical memory,

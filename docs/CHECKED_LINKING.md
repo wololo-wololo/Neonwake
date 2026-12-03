@@ -108,6 +108,7 @@ Explicit [later allocation headroom](SPARSE_LOADING.md#explicit-later-allocation
 can be selected on the sparse plan before linking. It stays within the retained
 logical ceiling and does not allocate storage, supply a dependency, qualify raw
 attributes, transfer TLS/catalog identities or discharge an execution gate.
+
 ## Costs and validation
 
 Incremental binding is O(S + S log P), patch planning O(R log R), and writes
