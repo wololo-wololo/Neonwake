@@ -14,7 +14,9 @@
 //! private requirement matrix's decision.
 use super::errno::Errno;
 use crate::Error;
-use crate::coordinator::{Coordinator, MemoryPort, Notifier, Reply, Sealed, WaitToken};
+use crate::coordinator::{
+    Coordinator, MAX_PARTICIPANTS, MemoryPort, Notifier, Reply, Sealed, WaitToken,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -370,7 +372,8 @@ pub(super) struct Audio {
     /// Set by a device stream when its played count grew.
     woken: Arc<AtomicBool>,
     /// Blocked callers ready to be answered (a device result, or ECANCELED
-    /// after a close), at most one per port plus closed ports' callers.
+    /// after a close). Each entry is a distinct blocked participant, so it
+    /// never holds more than MAX_PARTICIPANTS and never grows past `new`.
     ready: Vec<(WaitToken, Result<(), Errno>)>,
     /// One granule copied from the guest, reused by every output.
     pub(super) scratch: Vec<u8>,
@@ -387,7 +390,7 @@ impl Audio {
         let mut scratch = Vec::new();
         scratch.try_reserve_exact(GRANULE_BYTES_MAX).ok()?;
         let mut ready = Vec::new();
-        ready.try_reserve_exact(MAX_PORTS).ok()?;
+        ready.try_reserve_exact(MAX_PARTICIPANTS).ok()?;
         Some(Self {
             ports: Ports::new(sink, depth, wake)?,
             woken,
