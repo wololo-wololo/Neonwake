@@ -1,6 +1,6 @@
 //! Explicit scalar initializer calls on the thread that will enter the process.
 use super::*;
-use crate::init::{self, Lifecycle, State};
+use crate::init::{self, Lifecycle};
 use crate::machine::{Machine, StopReason};
 use crate::tls::RETURN_SENTINEL;
 
@@ -25,7 +25,7 @@ impl<P: MemoryPort> GuestThread<P> {
         constructor_args: [u64; 6],
         mut budget: u64,
     ) -> Result<Exit, init::Error> {
-        if lifecycle.state() != State::Initializing {
+        if !lifecycle.is_fresh() {
             return Err(init::Error::Order);
         }
         let precheck = machine

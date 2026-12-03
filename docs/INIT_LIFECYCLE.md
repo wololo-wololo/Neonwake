@@ -251,7 +251,8 @@ a walk rooted at position 0 instead of main.
 ## Canonical scalar initialization and entry
 
 `GuestThread::run_initialized` consumes one pooled thread and a fresh Lifecycle.
-It checks the Machine/participant Memory identity and all initializer code ranges
+It rejects externally advanced lifecycle progress: this owner must execute every
+initializer itself. It checks the Machine/participant Memory identity and all initializer code ranges
 before any constructor; a permissive planner admission closure cannot bypass
 that runtime range check. Instructions remain checked on demand, so a valid entry
 range is not proof of complete instruction coverage. Logical import addresses are

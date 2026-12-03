@@ -462,3 +462,17 @@ fn constructor_faults_preserve_prefix_and_never_execute_main() {
         }
     }
 }
+
+#[test]
+fn external_lifecycle_progress_cannot_skip_calls_on_the_owned_thread() {
+    let s = setup(&[0xc3, 0xc3, 0xc3], false, 1);
+    let mut life = make_lifecycle(&s, &[1, 2]);
+    assert!(life.begin_init().unwrap().is_some());
+    life.finish(Ok(())).unwrap(); // This is bookkeeping, not a call on our thread.
+    let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+    assert!(matches!(
+        t.run_initialized(&s.machine, &mut life, [0; 6], 100),
+        Err(nw_exec::init::Error::Order)
+    ));
+    close(&s);
+}
