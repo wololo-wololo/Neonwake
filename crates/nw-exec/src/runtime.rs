@@ -820,9 +820,7 @@ fn follow(mut reply: Reply) -> Result<Reply, Error> {
                 .as_mut()
                 .and_then(|guest| guest.participant.as_mut())
                 .ok_or(Error::Reentry)?;
-            let reply = participant.returned(rax);
-            // The post parked: a sealed epoch may have written guest TLS.
-            reply
+            participant.returned(rax)
         })?;
     }
     Ok(reply)
@@ -856,8 +854,7 @@ fn end(value: u64, entry: Option<Entry>) -> Result<u64, Error> {
         else {
             return Ok(None);
         };
-        let reply = participant.exiting(value);
-        reply
+        participant.exiting(value)
     })?;
     match reply.map(follow).transpose()? {
         None => Ok(value),
