@@ -8,6 +8,7 @@
 use ash::vk;
 use nw_shader::resources::ResourceSnapshot;
 use nw_shader::spirv::{FIRST_BUFFER_BINDING, Interface, Module};
+use std::time::{Duration, Instant};
 
 use crate::check::{
     COPY_WRITE, EXTENT, HOST_READ, Rendering, SHADER_WRITE, compute_pipeline, graphics_pipeline,
@@ -35,6 +36,10 @@ pub struct GuestRun {
     pub buffers: Vec<Vec<u32>>,
     /// Validation messages. A run with any is not a pass.
     pub messages: Vec<String>,
+    /// Driver time to create the pipeline: its layouts, shader module and
+    /// `vkCreateComputePipelines`, with no `VkPipelineCache` (a driver's own
+    /// cache may still apply).
+    pub pipeline: Duration,
 }
 
 impl GuestRun {
@@ -141,7 +146,7 @@ pub fn run_compute(
     // SAFETY: `run` needs a module this device supports, with every feature it
     // uses enabled, which `check_support` established, and control and buffer
     // words that match its interface, which `control_words` checked.
-    let words = unsafe { run(&mut gpu, module, &control, buffers, &shared, groups) }?;
+    let (words, pipeline) = unsafe { run(&mut gpu, module, &control, buffers, &shared, groups) }?;
     let mut words = words.into_iter();
     // `run` returns the control binding first, and it holds the status word.
     let status = words
@@ -154,6 +159,7 @@ pub fn run_compute(
         status,
         buffers: words.collect(),
         messages: messages.take(),
+        pipeline,
     })
 }
 
@@ -337,7 +343,8 @@ fn has_float_controls(details: &Details, interface: &Interface) -> bool {
         && (!interface.denorm_preserve32 || feature("shaderDenormPreserveFloat32"))
 }
 
-/// Uploads the bindings, dispatches and reads every binding back.
+/// Uploads the bindings, dispatches and reads every binding back. Returns
+/// each binding's words and the pipeline's creation time.
 ///
 /// # Safety
 ///
@@ -354,7 +361,7 @@ unsafe fn run(
     buffers: &[GuestBuffer],
     shared: &[usize],
     groups: u32,
-) -> Result<Vec<Vec<u32>>, Error> {
+) -> Result<(Vec<Vec<u32>>, Duration), Error> {
     // The control binding, then each binding that owns its host buffer.
     let owners: Vec<usize> = (0..buffers.len()).filter(|&i| shared[i] == i).collect();
     let contents: Vec<&[u32]> = std::iter::once(control)
@@ -389,6 +396,8 @@ unsafe fn run(
         .chain(slots.iter().map(|&k| created[k]))
         .collect();
     let interface = module.interface();
+    let code = module.bytes();
+    let begin = Instant::now();
     // SAFETY: the precondition gives a module the device supports, with its
     // bindings and workgroup within limits. A `Module` only comes from
     // `emit_compute`, which rejects a function that fails SSA verification
@@ -401,12 +410,13 @@ unsafe fn run(
     let pipeline = unsafe {
         compute_pipeline(
             gpu,
-            &module.bytes(),
+            &code,
             FIRST_BUFFER_BINDING + interface.buffers,
             0,
             Some(interface.wave_size),
         )
     }?;
+    let created_in = begin.elapsed();
     let commands = gpu.begin()?;
     // SAFETY: `commands` is recording outside rendering, by `begin`. The
     // pipeline came from `gpu` with one binding per buffer and no push
@@ -445,9 +455,10 @@ unsafe fn run(
                 .collect())
         })
         .collect::<Result<_, Error>>()?;
-    Ok(std::iter::once(words[0].clone())
+    let words = std::iter::once(words[0].clone())
         .chain(slots.iter().map(|&k| words[k].clone()))
-        .collect())
+        .collect();
+    Ok((words, created_in))
 }
 
 /// What a guest draw produced.
@@ -462,6 +473,10 @@ pub struct GraphicsRun {
     pub targets: Vec<Vec<[u32; 4]>>,
     /// Validation messages. A run with any is not a pass.
     pub messages: Vec<String>,
+    /// Driver time to create the pipeline: its set and pipeline layouts, both
+    /// shader modules and `vkCreateGraphicsPipelines`, with no `VkPipelineCache` (a driver's own
+    /// cache may still apply).
+    pub pipeline: Duration,
 }
 
 /// Width and height of a guest draw's targets.
@@ -560,12 +575,13 @@ pub fn run_graphics(
     // interface component limits, as checked above.
     let words = unsafe { draw(&mut gpu, [vertex, pixel], &controls, targets, clear) }?;
     drop(gpu);
-    let (status, targets) = words;
+    let (status, targets, pipeline) = words;
     Ok(GraphicsRun {
         profile,
         status,
         targets,
         messages: messages.take(),
+        pipeline,
     })
 }
 
@@ -590,10 +606,11 @@ fn graphics_limits(
         && pixel_outputs <= limits.max_fragment_combined_output_resources
 }
 
-/// A draw's status words and target pixels.
-type Drawn = ([u32; 2], Vec<Vec<[u32; 4]>>);
+/// A draw's status words, target pixels and pipeline creation time.
+type Drawn = ([u32; 2], Vec<Vec<[u32; 4]>>, Duration);
 
-/// Records and runs [`run_graphics`]'s draw: its status words and targets.
+/// Records and runs [`run_graphics`]'s draw: its status words, targets and
+/// pipeline creation time.
 ///
 /// # Safety
 ///
@@ -643,6 +660,8 @@ unsafe fn draw(
     // its interface's descriptor set: 0 for the vertex module, 1 for the
     // pixel module.
     let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
+    let code = modules.map(Module::bytes);
+    let begin = Instant::now();
     let mut set_layouts = Vec::with_capacity(2);
     for stage in stages {
         // SAFETY: one binding is within every device's limit.
@@ -651,13 +670,13 @@ unsafe fn draw(
     // SAFETY: `gpu` owns both set layouts; no push ranges are passed.
     let layout = unsafe { pipeline_layout(gpu, &set_layouts, &[]) }?;
     let mut shaders = Vec::with_capacity(2);
-    for module in modules {
+    for code in &code {
         // SAFETY: the precondition gives modules the device supports with
         // their features enabled. A `Module` only comes from the `nw_shader`
         // emitter, whose output is SPIR-V for Vulkan 1.3 (checked by
         // `spirv-val` over its fixtures, and here by the validation layer,
         // whose messages fail the run).
-        shaders.push(unsafe { shader(gpu, &module.bytes()) }?);
+        shaders.push(unsafe { shader(gpu, code) }?);
     }
     let formats = vec![format; targets as usize];
     // SAFETY: the emitter gives the vertex module a `main` vertex entry point
@@ -677,6 +696,7 @@ unsafe fn draw(
             &formats,
         )
     }?;
+    let created_in = begin.elapsed();
     let mut sets = Vec::with_capacity(2);
     for (&set_layout, &buffer) in set_layouts.iter().zip(&buffers) {
         // SAFETY: each layout has one binding, from `storage_set_layout`, and
@@ -758,6 +778,7 @@ unsafe fn draw(
     Ok((
         status,
         pixels.chunks(per_target).map(<[_]>::to_vec).collect(),
+        created_in,
     ))
 }
 

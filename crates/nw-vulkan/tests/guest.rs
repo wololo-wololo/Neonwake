@@ -75,6 +75,17 @@ fn lower_run(
     )
     .unwrap();
     let module = spirv::emit_compute(&function, &plan, local, lds_bytes).unwrap();
+    bind(module, &plan, user_data, constants)
+}
+
+/// `module`, with `plan`'s resources materialized from `user_data` and
+/// `constants` at `CONST_BASE`.
+fn bind(
+    module: Module,
+    plan: &ShaderResourcePlan,
+    user_data: Vec<u32>,
+    constants: &[u32],
+) -> Lowered {
     // The boundary reads the scalar loads it performs from this snapshot,
     // which holds the constants.
     let mem = Memory::new(4096);
@@ -86,7 +97,7 @@ fn lower_run(
         mem.write_exact(GuestVa(CONST_BASE), &bytes).unwrap();
     }
     let snapshot = Snapshot::capture(&mem, mapping, range).unwrap();
-    let (resources, _) = memory::materialize(&plan, &user_data, &snapshot).unwrap();
+    let (resources, _) = memory::materialize(plan, &user_data, &snapshot).unwrap();
     assert!(resources.deferred_table_reads.is_empty());
     let bases = resources
         .buffers
@@ -1384,4 +1395,146 @@ fn fused_multiply_add_matches_native_oracle() {
         }
     }
     assert!(ran > 0, "no device ran the fma oracle");
+}
+
+/// Compiles each authored compute and graphics fixture through the module
+/// cache, cold (an empty cache) and warm (a hit), then creates and runs its
+/// pipeline twice on each device: the compile stages and the driver's
+/// pipeline creation time, first and repeated (each run is a new device with
+/// no `VkPipelineCache`, so a faster repeat is the driver's own cache). The
+/// compute results must still match the independent expectations. Run with
+/// `cargo test -p nw-vulkan --release --test guest -- --ignored --nocapture
+/// compile_and_pipeline_creation_report`.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn compile_and_pipeline_creation_report() {
+    use nw_shader::module_cache::{Lowered as Cached, Lowering, Measurement, ModuleCache, Served};
+    use nw_shader::spirv::status;
+    use nw_shader::ssa::Stage;
+    use nw_shader::testing::graphics_programs as g;
+    use nw_shader::translate::TranslateOptions;
+    use nw_vulkan::guest::run_graphics;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Cold and warm lookups of `code` at `address`.
+    fn compile(
+        code: &[u32],
+        address: u64,
+        options: &TranslateOptions,
+        lowering: Lowering,
+    ) -> (Arc<Cached>, Measurement, Measurement) {
+        let size = code.len() as u64 * 4;
+        let mem = Memory::new(size as usize);
+        let backing = mem.allocate(size as usize).unwrap();
+        let range = ByteRange::new(GuestVa(address), size).unwrap();
+        let mapping = mem.map(range, backing, 0, Protection::ReadWrite).unwrap();
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        mem.write_exact(GuestVa(address), &bytes).unwrap();
+        let mut cache = ModuleCache::new();
+        let (lowered, cold) = cache
+            .module_measured(&mem, mapping, range, options, lowering)
+            .unwrap();
+        let (_, warm) = cache
+            .module_measured(&mem, mapping, range, options, lowering)
+            .unwrap();
+        assert_eq!((cold.served, warm.served), (Served::Compiled, Served::Hit));
+        (lowered, cold, warm)
+    }
+    let us = |d: Duration| d.as_secs_f64() * 1e6;
+    let line = |device: usize,
+                name: &str,
+                cold: &Measurement,
+                warm: &Measurement,
+                driver: &[Duration]| {
+        let words = cold.stages.map_or(0, |s| s.spirv_words);
+        eprintln!(
+            "device {device} {name:<28} cold {:>8.1} us, warm {:>5.2} us, {words:>6} words, driver {:>9.1} us, repeat {:>9.1} us",
+            us(cold.total),
+            us(warm.total),
+            us(driver[0]),
+            us(driver[1]),
+        );
+    };
+
+    let profiles = match nw_vulkan::discover() {
+        Ok(profiles) if !profiles.is_empty() => profiles,
+        Ok(_) => return eprintln!("skipped: no Vulkan device"),
+        Err(error) => return eprintln!("skipped: {error:?}"),
+    };
+    let mut ran = 0;
+    for device in 0..profiles.len() {
+        for wave in [32, 64] {
+            for program in int_programs::all(wave) {
+                let test = program.io_test(wave).run;
+                let lowering = Lowering::Compute {
+                    local_size: [program.lanes as u32, 1, 1],
+                    lds_bytes: program.lds_bytes,
+                };
+                let (cached, cold, warm) =
+                    compile(&test.code, test.code_address, &test.options(true), lowering);
+                let lowered = bind(
+                    cached.module.clone(),
+                    &cached.plan,
+                    test.user_data.clone(),
+                    &program.constants,
+                );
+                let bound = buffers(&lowered, &program.input, program.lanes);
+                let name = format!("{} wave{wave}", program.name);
+                let driver: Option<Vec<Duration>> = (0..2)
+                    .map(|_| {
+                        run(device, &lowered, &bound).map(|run| {
+                            assert_eq!(run.status, 0, "{name}");
+                            assert_eq!(output(&lowered, &run), program.expected, "{name}");
+                            run.pipeline
+                        })
+                    })
+                    .collect();
+                let Some(driver) = driver else {
+                    eprintln!(
+                        "device {device}: {name} skipped: {:?}",
+                        Error::UnsupportedWave
+                    );
+                    continue;
+                };
+                line(device, &name, &cold, &warm, &driver);
+                ran += 1;
+            }
+            let modules: Vec<_> = [
+                (Stage::Vertex, Lowering::Vertex),
+                (Stage::Pixel, Lowering::Pixel),
+            ]
+            .into_iter()
+            .map(|(stage, lowering)| {
+                let options = g::options(wave, stage);
+                compile(&g::code(wave, stage), g::CODE_ADDRESS, &options, lowering)
+            })
+            .collect();
+            let name = format!("graphics wave{wave}");
+            let driver: Result<Vec<Duration>, Error> = (0..2)
+                .map(|_| {
+                    run_graphics(device, &modules[0].0.module, &modules[1].0.module, [0; 4]).map(
+                        |run| {
+                            assert!(run.messages.is_empty(), "{:?}", run.messages);
+                            assert!(run.status.iter().all(|&s| s & !status::WAVE_LAYOUT == 0));
+                            run.pipeline
+                        },
+                    )
+                })
+                .collect();
+            let driver = match driver {
+                Ok(driver) => driver,
+                Err(error @ (Error::UnsupportedWave | Error::UnsupportedDevice)) => {
+                    eprintln!("device {device}: {name} skipped: {error:?}");
+                    continue;
+                }
+                Err(error) => panic!("device {device}: {error:?}"),
+            };
+            for ((_, cold, warm), stage) in modules.iter().zip(["vertex", "pixel"]) {
+                line(device, &format!("{name} {stage}"), cold, warm, &driver);
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no device created a pipeline");
 }

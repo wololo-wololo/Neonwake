@@ -21,6 +21,10 @@
 //! needs no new module: [`crate::memory::materialize`] (or the resource
 //! materialization cache, which misses on any changed word) resolves the new
 //! descriptors for the same module.
+//!
+//! A variant's key is its code, options, lowering and [`COMPILER_VERSION`].
+//! [`ModuleCache::module_measured`] also times each compile stage; the plain
+//! [`ModuleCache::module`] reads no clock.
 
 use crate::hash::HashMap;
 use crate::ir_types::{Program, VCC_HI, VCC_LO};
@@ -31,6 +35,18 @@ use crate::ssa::Stage;
 use crate::translate::{InputValue, TranslateOptions};
 use nw_memory::{ByteRange, Mapping, Memory};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The version of the compiler's output, part of every module's key, so that a
+/// module is never reused by a compiler that would produce a different one.
+///
+/// Bump it in any change that can change, for the same code bytes, options
+/// and lowering, the decoded program, the IR, the resource plan, the emitted
+/// SPIR-V or its interface: decoding, translation, optimization, planning or
+/// emission semantics. Changes that only make the compiler faster without
+/// changing its output, or that only reject more input, need no bump.
+/// Persistent or shipped caches must key on it too.
+pub const COMPILER_VERSION: u32 = 1;
 
 /// How a function is lowered: the emitter and its parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +88,58 @@ pub enum Error {
     Emit(spirv::Error),
 }
 
+/// How a lookup was served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// Warm: the code snapshot was current and held the variant.
+    Hit,
+    /// Warm after a write or remap: the captured code bytes were unchanged
+    /// and held the variant.
+    Revalidated,
+    /// Cold: the variant was compiled.
+    Compiled,
+}
+
+/// One measured lookup ([`ModuleCache::module_measured`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measurement {
+    pub served: Served,
+    /// The whole lookup.
+    pub total: Duration,
+    /// Capturing the code again and comparing it with the cached bytes; zero
+    /// while its snapshot is current.
+    pub capture: Duration,
+    /// The compile stages, exactly when the lookup compiled.
+    pub stages: Option<Stages>,
+}
+
+/// The time and size of each stage of one compilation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stages {
+    /// Checking the options and decoding the captured code within its
+    /// budgets.
+    pub decode: Duration,
+    /// Building, verifying and optimizing the IR: the
+    /// [`crate::translate::PHASES`], including any jump-table re-decode.
+    pub ir: Duration,
+    /// Resource planning.
+    pub plan: Duration,
+    /// SPIR-V emission.
+    pub emit: Duration,
+    /// Decoded guest instructions.
+    pub guest_instructions: usize,
+    /// IR blocks and instructions before optimization (after SSA
+    /// construction) and after it: the IR's growth over the guest program.
+    pub ir_blocks_before_opt: usize,
+    pub ir_blocks: usize,
+    pub ir_instructions_before_opt: usize,
+    pub ir_instructions: usize,
+    /// The emitted module's size in 32-bit words.
+    pub spirv_words: usize,
+}
+
 struct Variant {
+    compiler: u32,
     options: TranslateOptions,
     lowering: Lowering,
     lowered: Arc<Lowered>,
@@ -90,6 +157,8 @@ pub struct ModuleCache {
     variants: usize,
     statistics: ModuleCacheStatistics,
     capacity: usize,
+    /// [`COMPILER_VERSION`]; a field so that tests can change it.
+    compiler: u32,
 }
 
 impl Default for ModuleCache {
@@ -112,6 +181,7 @@ impl ModuleCache {
             variants: 0,
             statistics: ModuleCacheStatistics::default(),
             capacity,
+            compiler: COMPILER_VERSION,
         }
     }
 
@@ -150,6 +220,52 @@ impl ModuleCache {
         options: &TranslateOptions,
         lowering: Lowering,
     ) -> Result<Arc<Lowered>, Error> {
+        self.lookup(memory, mapping, range, options, lowering, None)
+            .map(|(lowered, _)| lowered)
+    }
+
+    /// [`Self::module`], with how the lookup was served and the time of each
+    /// stage: the same lookup, plus O(1) clock reads per stage. A failed
+    /// lookup returns only its error.
+    pub fn module_measured(
+        &mut self,
+        memory: &Memory,
+        mapping: Mapping,
+        range: ByteRange,
+        options: &TranslateOptions,
+        lowering: Lowering,
+    ) -> Result<(Arc<Lowered>, Measurement), Error> {
+        let begin = Instant::now();
+        let mut measurement = Measurement {
+            served: Served::Compiled,
+            total: Duration::ZERO,
+            capture: Duration::ZERO,
+            stages: None,
+        };
+        let (lowered, served) = self.lookup(
+            memory,
+            mapping,
+            range,
+            options,
+            lowering,
+            Some(&mut measurement),
+        )?;
+        measurement.served = served;
+        measurement.total = begin.elapsed();
+        Ok((lowered, measurement))
+    }
+
+    /// [`Self::module`] and how it was served, recording the capture and
+    /// compile stages into `measurement` when given.
+    fn lookup(
+        &mut self,
+        memory: &Memory,
+        mapping: Mapping,
+        range: ByteRange,
+        options: &TranslateOptions,
+        lowering: Lowering,
+        mut measurement: Option<&mut Measurement>,
+    ) -> Result<(Arc<Lowered>, Served), Error> {
         let start = range.start().0;
         let current = self.codes.get(&start).is_some_and(|code| {
             let identity = code.source.identity();
@@ -158,6 +274,7 @@ impl ModuleCache {
                 && code.source.is_current(memory).unwrap_or(false)
         });
         if !current {
+            let begin = measurement.is_some().then(Instant::now);
             // The code may have changed: capture it again.
             let source = Snapshot::capture(memory, mapping, range).map_err(Error::Memory)?;
             match self.codes.get_mut(&start) {
@@ -176,25 +293,27 @@ impl ModuleCache {
                     );
                 }
             }
+            if let (Some(measurement), Some(begin)) = (measurement.as_deref_mut(), begin) {
+                measurement.capture = begin.elapsed();
+            }
         }
         let code = self
             .codes
             .get_mut(&start)
             .expect("present or just inserted");
-        if let Some(variant) = code
-            .variants
-            .iter()
-            .find(|v| v.options == *options && v.lowering == lowering)
-        {
-            let count = if current {
-                &mut self.statistics.hits
+        if let Some(variant) = code.variants.iter().find(|v| {
+            v.compiler == self.compiler && v.options == *options && v.lowering == lowering
+        }) {
+            let (count, served) = if current {
+                (&mut self.statistics.hits, Served::Hit)
             } else {
-                &mut self.statistics.revalidated
+                (&mut self.statistics.revalidated, Served::Revalidated)
             };
             *count += 1;
-            return Ok(variant.lowered.clone());
+            return Ok((variant.lowered.clone(), served));
         }
-        let lowered = match lower(code.source.clone(), options, lowering) {
+        let stages = measurement.map(|measurement| measurement.stages.insert(Stages::default()));
+        let lowered = match lower(code.source.clone(), options, lowering, stages) {
             Ok(lowered) => Arc::new(lowered),
             Err(error) => {
                 if code.variants.is_empty() {
@@ -208,16 +327,27 @@ impl ModuleCache {
             if code.variants.is_empty() {
                 self.codes.remove(&start);
             }
-            return Ok(lowered);
+            return Ok((lowered, Served::Compiled));
         }
         code.variants.push(Variant {
+            compiler: self.compiler,
             options: options.clone(),
             lowering,
             lowered: lowered.clone(),
         });
         self.variants += 1;
-        Ok(lowered)
+        Ok((lowered, Served::Compiled))
     }
+}
+
+/// `f` and its duration when `measured`; unmeasured, it reads no clock.
+fn timed<T>(measured: bool, f: impl FnOnce() -> T) -> (T, Duration) {
+    if !measured {
+        return (f(), Duration::ZERO);
+    }
+    let begin = Instant::now();
+    let value = f();
+    (value, begin.elapsed())
 }
 
 /// The resource plan of `program` translated with `options`: its stage, and
@@ -268,24 +398,52 @@ pub fn plan(program: Program, options: &TranslateOptions) -> Result<ShaderResour
     .map_err(Error::Plan)
 }
 
-/// Compiles, plans and lowers the captured code.
+/// Compiles ([`memory::compile`]), plans and lowers the captured code,
+/// recording each stage into `stages` when given.
 fn lower(
     source: Snapshot,
     options: &TranslateOptions,
     lowering: Lowering,
+    stages: Option<&mut Stages>,
 ) -> Result<Lowered, Error> {
-    let compiled = memory::compile(source, options).map_err(Error::Memory)?;
-    let plan = plan(compiled.program, options)?;
+    let measured = stages.is_some();
+    let (program, decode) = timed(measured, || {
+        memory::check_options(options)?;
+        memory::decode(&source)
+    });
+    let program = program.map_err(Error::Memory)?;
+    let guest_instructions = program.instructions.len();
+    let (compiled, ir) = timed(measured, || {
+        memory::translate_program(source, program, options)
+    });
+    let compiled = compiled.map_err(Error::Memory)?;
+    let (plan, plan_time) = timed(measured, || plan(compiled.program, options));
+    let plan = plan?;
     let function = &compiled.compiled.function;
-    let module = match lowering {
+    let (module, emit) = timed(measured, || match lowering {
         Lowering::Compute {
             local_size,
             lds_bytes,
         } => spirv::emit_compute(function, &plan, local_size, lds_bytes),
         Lowering::Vertex => spirv::emit_vertex(function, &plan),
         Lowering::Pixel => spirv::emit_pixel(function, &plan),
+    });
+    let module = module.map_err(Error::Emit)?;
+    if let Some(stages) = stages {
+        let stats = &compiled.compiled.stats;
+        *stages = Stages {
+            decode,
+            ir,
+            plan: plan_time,
+            emit,
+            guest_instructions,
+            ir_blocks_before_opt: stats.ir_blocks,
+            ir_blocks: function.order.len(),
+            ir_instructions_before_opt: stats.instructions_before_opt,
+            ir_instructions: stats.instructions,
+            spirv_words: module.words().len(),
+        };
     }
-    .map_err(Error::Emit)?;
     Ok(Lowered { plan, module })
 }
 
@@ -317,6 +475,41 @@ mod tests {
             assert_eq!(cache.codes.len(), 0, "{attempts} failed compilations");
             assert!(cache.is_empty());
         }
+    }
+
+    /// A module compiled by another compiler version is never reused, and
+    /// each version keeps hitting its own module.
+    #[test]
+    fn another_compiler_version_misses() {
+        let memory = Memory::new(4);
+        let backing = memory.allocate(4).unwrap();
+        let range = ByteRange::new(GuestVa(0x1000), 4).unwrap();
+        let mapping = memory
+            .map(range, backing, 0, Protection::ReadWrite)
+            .unwrap();
+        memory
+            .write_exact(range.start(), &crate::testing::asm::S_ENDPGM.to_le_bytes())
+            .unwrap();
+        let mut options = TranslateOptions::compute(32, 0);
+        options.strict_mode_writes = true;
+        let lowering = Lowering::Compute {
+            local_size: [32, 1, 1],
+            lds_bytes: 0,
+        };
+        let mut cache = ModuleCache::new();
+        assert_eq!(cache.compiler, COMPILER_VERSION);
+        let lookup =
+            |cache: &mut ModuleCache| cache.module(&memory, mapping, range, &options, lowering);
+        let old = lookup(&mut cache).unwrap();
+        cache.compiler += 1;
+        let new = lookup(&mut cache).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(cache.statistics().misses, 2);
+        assert!(Arc::ptr_eq(&new, &lookup(&mut cache).unwrap()));
+        cache.compiler -= 1;
+        assert!(Arc::ptr_eq(&old, &lookup(&mut cache).unwrap()));
+        assert_eq!(cache.statistics().hits, 2);
+        assert_eq!(cache.statistics().misses, 2);
     }
 
     #[test]

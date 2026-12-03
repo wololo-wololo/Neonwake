@@ -126,6 +126,13 @@ pub fn compile(
     source: Snapshot,
     options: &translate::TranslateOptions,
 ) -> Result<CompiledShader, Error> {
+    check_options(options)?;
+    let program = decode(&source)?;
+    translate_program(source, program, options)
+}
+
+/// Rejects options outside the strict compiler profile.
+pub(crate) fn check_options(options: &translate::TranslateOptions) -> Result<(), Error> {
     use translate::InputValue;
     if !matches!(options.wave_size, 32 | 64)
         || !options.strict_mode_writes
@@ -146,12 +153,17 @@ pub fn compile(
     {
         return Err(Error::InvalidOptions);
     }
+    Ok(())
+}
+
+/// Decodes the captured program within the compile budgets.
+pub(crate) fn decode(source: &Snapshot) -> Result<Program, Error> {
     // A one-dword minimum means this also bounds decoding before any CFG work.
     if source.bytes.len() / 4 > MAX_COMPILE_INSTRUCTIONS {
         return Err(Error::CompileBudget);
     }
     let (program, _) = crate::program::decode_segment(
-        &source,
+        source,
         source.identity.range.start().0,
         Some(source.bytes.len() as u32),
         true,
@@ -172,6 +184,16 @@ pub fn compile(
     if control_flow > MAX_CONTROL_FLOW_INSTRUCTIONS {
         return Err(Error::CompileBudget);
     }
+    Ok(program)
+}
+
+/// Translates a program [`decode`] returned for `source` with options
+/// [`check_options`] accepted.
+pub(crate) fn translate_program(
+    source: Snapshot,
+    program: Program,
+    options: &translate::TranslateOptions,
+) -> Result<CompiledShader, Error> {
     let compiled = crate::stack::with_large_stack(|| {
         translate::compile_checked(&program, options, Some(&source))
     })

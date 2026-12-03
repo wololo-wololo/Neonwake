@@ -7,13 +7,14 @@
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory, Protection};
 use nw_shader::{
     memory::{self, Snapshot},
-    module_cache::{Error, Lowering, ModuleCache, ModuleCacheStatistics},
+    module_cache::{Error, Lowering, ModuleCache, ModuleCacheStatistics, Served},
     spirv,
     ssa::Stage,
     testing::{asm::*, int_programs::store, raw_buffer_descriptor},
     translate::{FloatMode, InputValue, TranslateOptions},
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 const CODE: u64 = 0x1000;
 const LOCAL: Lowering = Lowering::Compute {
@@ -418,4 +419,163 @@ fn a_different_range_at_the_address_is_new_code() {
         .unwrap();
     assert_eq!(cache.statistics(), stats(0, 0, 2, 1));
     assert_eq!(cache.len(), 1);
+}
+
+/// A cold lookup compiles and measures each stage, with the sizes the
+/// compiler itself reports; a warm hit measures no capture and no stage; a
+/// revalidation captures again and compiles nothing.
+#[test]
+fn measured_lookups_report_cold_and_warm_stages() {
+    let code = program(7);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let mut cache = ModuleCache::new();
+    let (cold, measured) = cache
+        .module_measured(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert_eq!(measured.served, Served::Compiled);
+    let stages = measured.stages.unwrap();
+    // The same compilation through the unmeasured boundary.
+    let source = Snapshot::capture(&mem, mapping, range).unwrap();
+    let compiled = memory::compile(source, &options()).unwrap();
+    let statistics = &compiled.compiled.stats;
+    // v_mov_b32, buffer_store_dword and s_endpgm.
+    assert_eq!(stages.guest_instructions, 3);
+    assert_eq!(stages.ir_blocks_before_opt, statistics.ir_blocks);
+    assert_eq!(stages.ir_blocks, compiled.compiled.function.order.len());
+    assert_eq!(
+        stages.ir_instructions_before_opt,
+        statistics.instructions_before_opt
+    );
+    assert_eq!(stages.ir_instructions, statistics.instructions);
+    assert_eq!(stages.spirv_words, cold.module.words().len());
+    assert!(stages.spirv_words > 5, "a header and more");
+    // IR building and planning each start a large-stack thread.
+    assert!(stages.ir > Duration::ZERO && stages.plan > Duration::ZERO);
+    let parts = measured.capture + stages.decode + stages.ir + stages.plan + stages.emit;
+    assert!(parts <= measured.total, "{measured:?}");
+
+    let (warm, measured) = cache
+        .module_measured(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert!(Arc::ptr_eq(&cold, &warm));
+    assert_eq!(measured.served, Served::Hit);
+    assert_eq!((measured.capture, measured.stages), (Duration::ZERO, None));
+
+    mem.write_exact(GuestVa(CODE), &bytes(&code)).unwrap();
+    let (same, measured) = cache
+        .module_measured(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert!(Arc::ptr_eq(&cold, &same));
+    assert_eq!(measured.served, Served::Revalidated);
+    assert_eq!(measured.stages, None);
+    assert!(measured.capture <= measured.total);
+    // Measured and unmeasured lookups share one set of statistics.
+    cache
+        .module(&mem, mapping, range, &options(), LOCAL)
+        .unwrap();
+    assert_eq!(cache.statistics(), stats(2, 1, 1, 0));
+}
+
+/// Without retention every lookup is cold, and a failed measured lookup
+/// returns only its error.
+#[test]
+fn unretained_and_failed_measured_lookups() {
+    let code = program(7);
+    let (mem, mapping) = fixture(&code);
+    let range = mapping.range();
+    let mut disabled = ModuleCache::with_capacity(0);
+    for _ in 0..2 {
+        let (_, measured) = disabled
+            .module_measured(&mem, mapping, range, &options(), LOCAL)
+            .unwrap();
+        assert_eq!(measured.served, Served::Compiled);
+        assert!(measured.stages.is_some());
+    }
+    assert_eq!(
+        disabled
+            .module_measured(&mem, mapping, range, &options(), Lowering::Vertex)
+            .err(),
+        Some(Error::Emit(spirv::Error::Stage(Stage::Compute)))
+    );
+    assert_eq!(disabled.statistics(), stats(0, 0, 2, 0));
+}
+
+/// The authored compute and graphics fixtures, compiled cold (an empty
+/// cache) and looked up warm (a hit): each stage's time and size. Run with
+/// `cargo test -p nw-shader --release --test module_cache -- --ignored
+/// --nocapture compile_stage_report`.
+#[test]
+#[ignore = "prints a timing report"]
+fn compile_stage_report() {
+    use nw_shader::testing::{graphics_programs as g, int_programs};
+
+    let mut fixtures = Vec::new();
+    for wave in [32, 64] {
+        for program in int_programs::all(wave) {
+            let run = program.io_test(wave).run;
+            let lowering = Lowering::Compute {
+                local_size: [program.lanes as u32, 1, 1],
+                lds_bytes: program.lds_bytes,
+            };
+            let name = format!("{} wave{wave}", program.name);
+            let options = run.options(true);
+            fixtures.push((name, run.code, run.code_address, options, lowering));
+        }
+        for (stage, lowering) in [
+            (Stage::Vertex, Lowering::Vertex),
+            (Stage::Pixel, Lowering::Pixel),
+        ] {
+            let name = format!("graphics {stage:?} wave{wave}");
+            let (code, options) = (g::code(wave, stage), g::options(wave, stage));
+            fixtures.push((name, code, g::CODE_ADDRESS, options, lowering));
+        }
+    }
+    let us = |d: Duration| d.as_secs_f64() * 1e6;
+    eprintln!(
+        "{:<26} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11} {:>6} {:>8}",
+        "fixture",
+        "guest",
+        "decode us",
+        "ir us",
+        "plan us",
+        "emit us",
+        "cold us",
+        "ir blocks",
+        "ir insts",
+        "words",
+        "warm us"
+    );
+    for (name, code, address, options, lowering) in fixtures {
+        let size = code.len() as u64 * 4;
+        let mem = Memory::new(size as usize);
+        let backing = mem.allocate(size as usize).unwrap();
+        let range = ByteRange::new(GuestVa(address), size).unwrap();
+        let mapping = mem.map(range, backing, 0, Protection::ReadWrite).unwrap();
+        mem.write_exact(GuestVa(address), &bytes(&code)).unwrap();
+        let mut cache = ModuleCache::new();
+        let (_, cold) = cache
+            .module_measured(&mem, mapping, range, &options, lowering)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (_, warm) = cache
+            .module_measured(&mem, mapping, range, &options, lowering)
+            .unwrap();
+        assert_eq!((cold.served, warm.served), (Served::Compiled, Served::Hit));
+        let s = cold.stages.unwrap();
+        eprintln!(
+            "{name:<26} {:>5} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>5}->{:<5} {:>5}->{:<5} {:>6} {:>8.2}",
+            s.guest_instructions,
+            us(s.decode),
+            us(s.ir),
+            us(s.plan),
+            us(s.emit),
+            us(cold.total),
+            s.ir_blocks_before_opt,
+            s.ir_blocks,
+            s.ir_instructions_before_opt,
+            s.ir_instructions,
+            s.spirv_words,
+            us(warm.total),
+        );
+    }
 }
