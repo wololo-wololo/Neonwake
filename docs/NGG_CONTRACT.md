@@ -259,17 +259,30 @@ Offsets are MMIO byte addresses (context registers from `0x28000`, uconfig from
 **Registers a draw never wrote.** After `CLEAR_STATE`, context registers hold the
 clear-state buffer's values. Drivers skip writes that equal the tracked value:
 `radeon_opt_set_context_reg` → `radeon_opt_set_reg`
-(`M:src/gallium/drivers/radeonsi/si_build_pm4.h:71-79, 221-222`). radeonsi seeds its
-tracker with the clear-state values (`M:src/gallium/drivers/radeonsi/si_gfx_cs.c:272-376`).
-For example, `PA_SU_SC_MODE_CNTL` = `0x4`, while `PA_CL_VTE_CNTL`,
-`VGT_SHADER_STAGES_EN`, `GE_NGG_SUBGRP_CNTL`, `PA_CL_NGG_CNTL` and
-`VGT_PRIMITIVEID_EN` are 0.
+(`M:src/gallium/drivers/radeonsi/si_build_pm4.h:71-79, 221-222`).
 
-- **Decision:** the register decoder starts every context from these GFX10.3
-  clear-state values. Because: an unwritten register is not "unknown" on the guest; it
-  holds the clear-state value, and a driver that skips redundant writes relies on that.
-- The guest's clear-state buffer contents are **unverified** until #19 captures them
-  (§10).
+The GFX10 clear-state table is `gfx10_cs_data` in the amdgpu kernel's
+`drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h` (Linux `v6.12`, commit
+`adc218676eef25575469234709c2d87185ca223a`; extents at `:961-975`).
+
+- Every NGG context register this note decodes clears to 0, except
+  `PA_SU_SC_MODE_CNTL` = `0x4` (`:528`).
+- `GE_NGG_SUBGRP_CNTL` and `GE_MAX_OUTPUT_PER_SUBGROUP` sit at entries the table labels
+  `HOLE` and `VGT_GS_MAX_PRIMS_PER_SUBGROUP`; both are 0.
+- This agrees with Mesa's tracker seed (`M:src/gallium/drivers/radeonsi/si_gfx_cs.c:272-376`).
+
+**Decision:** the decoder tracks three states per context register. Because: an
+unwritten register holds the clear-state value only if `CLEAR_STATE` ran, and a value
+that was never set must not be invented.
+
+- **Cleared:** `CLEAR_STATE` was seen. The register decodes to the GFX10.3 clear-state
+  value above.
+- **Written:** a later write overrides the cleared value.
+- **Missing:** never written nor cleared. It is never defaulted; a stage that
+  needs it reports it as missing.
+
+The decoded stage records which values came from clear state. The guest's clear-state
+buffer contents are **unverified** until #19 captures them (§10).
 
 Bounds from Mesa's sizing (`M:src/amd/common/ac_shader_util.c`; [inference: driver
 policy that matches the 9-bit count fields, not a hardware document]):
@@ -503,8 +516,9 @@ flow; its arguments are taken from the workgroup's first invocation.
   request, or a missing request outside no-message mode. All are diagnosed and culled
   (§9.4), based on Mesa's hang notes, not a hardware document.
 - Whether ended waves leave the `s_barrier` count (§9.6).
-- The guest's clear-state buffer contents (§6). The decoder uses Mesa's GFX10.3 values
-  until #19 captures confirm them, in aggregate only.
+- The guest's clear-state buffer contents (§6). Cleared registers decode to the GFX10.3
+  values of the kernel table `clearstate_gfx10.h` until #19 captures confirm them,
+  in aggregate only.
 - RDNA2 ISA document citations for `s_lshr_b64`, `s_barrier` and the export formats.
   They are taken here from LLVM and Mesa; add the ISA section numbers when the PDF is
   reachable.
