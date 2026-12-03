@@ -1,0 +1,119 @@
+# System-module lifecycle (#134)
+
+Part of #67, launch gate L1. `nw_exec::services::modules` separates two kinds of
+module lifecycle request that a title can import, and qualifies only the one
+that the existing linked image can already answer. No console import is bound
+by this slice, and no `Service` is added yet: the dispatcher wiring follows in
+a separate change once the service family mask can take new variants.
+
+## Two operation classes
+
+| Class | What the guest asks for | This profile |
+| --- | --- | --- |
+| System-module identifier | Make a module named by a numeric identifier usable. | Qualified only for an identifier the caller explicitly maps to a module the issuing `Catalog` already covers. |
+| ELF image lifecycle | Load (and start) or stop (and unload) an image by path or handle in the running process. | Always refused. |
+
+A system-module identifier is not an image. When its module's providers are
+already in the catalog, they were linked with the main image (dependency-first
+commit, #65), and host providers have no guest initializers. Activation
+therefore loads, relocates, maps and initializes nothing: the once-only
+initializer rule of [the initializer lifecycle](INIT_LIFECYCLE.md) is kept by
+not running anything. Activation counts one guest reference.
+
+An ELF image lifecycle request would publish new guest code into a running
+process. That needs dependency-first commit of a new image, relocation against
+the live namespace, constructor and finalizer order, dynamic TLS for an image
+added after threads started, and safe retirement of code that other threads may
+still execute. None of those has a qualified profile:
+[guest loading](GUEST_LOADING.md) publishes one process image atomically,
+[TLS lifecycle](TLS_LIFECYCLE.md) keeps dynamic TLS refused, and the initializer
+lifecycle excludes dynamic load and unload. These requests stop the run.
+
+## Contract
+
+- **Table.** `SystemModules::new(&Catalog, &[SystemModule])` takes explicit
+  `(identifier, Coverage)` pairs. Each coverage must be an exact module name
+  and version that the catalog itself covers (`Catalog::covers`, the same
+  check linking uses to accept a module import), otherwise `Uncovered(index)`.
+  Two entries with one identifier, or two identifiers for one coverage, are
+  rejected with both input indexes. At most 4,096 entries, checked before any
+  allocation. Identifiers come from the caller's private requirement matrix;
+  the repository declares none and never derives one from a name or NID.
+- **Catalog identity.** The table records the catalog's process-unique
+  generation. A call with another catalog is refused as `StaleCatalog`.
+- **Load.** A declared identifier increments its activation count and
+  succeeds. An undeclared identifier is `Unqualified`. Count overflow is
+  `Limit`, never a wrap.
+- **Unload.** A declared identifier with an outstanding activation decrements
+  it and succeeds. With none it is `Retirement`: the module's providers stay
+  referenced by the linked image's static bindings, which the linked image
+  retains with its catalog, so they are never retired, and an unbalanced
+  release is not guessed into a success or an error code.
+- **Images.** `image(ImageLoadStart | ImageStopUnload)` always refuses with
+  `ImageLifecycle`. No path or handle is read or retained.
+- **Evidence.** Every refusal is returned, and the first one is retained
+  (`first_stop`) with its operation, reason and the raw identifier (zero for
+  image operations). Later refusals never replace it. No refusal is a guest
+  error code: the dispatcher change will end the run with it, preserving the
+  existing import-phase failure report (logical PC and import token; see
+  [startup failure reports](STARTUP_FAILURE_REPORTS.md)).
+
+## Research
+
+Public SDK declarations, used as research leads only and not as proof of the
+target provider or version, describe a system-module activation call that
+takes a narrow unsigned identifier and returns a 32-bit status, with zero for
+success, and separate path-based image load/start and handle-based
+stop/unload calls with argument vectors, flags, options and a result pointer.
+Nothing is copied from them. The argument width and status convention will be
+declared by the `Service` signatures in the dispatcher change and remain
+subject to private confirmation for each bound import.
+
+FreeBSD's runtime linker (BSD-licensed, used as a reference for semantics, not
+code) counts references per loaded object and unloads an object only when its
+last reference is released and no other loaded object depends on it. This
+profile keeps that rule in its strongest form: objects linked at startup are
+always referenced, so only guest-made activations are counted and released.
+
+## Decisions
+
+- Decision: system-module activation succeeds only for identifiers mapped to
+  existing catalog coverage, because a provider the catalog does not cover has
+  no qualified implementation (enforced by
+  `undeclared_identifiers_never_succeed` and
+  `building_requires_exact_coverage_and_unique_identity`).
+- Decision: a release without an outstanding activation is a terminal
+  refusal, not a success or an invented code, because static bindings still
+  reference the providers and the console's code for an unbalanced release is
+  unproven (enforced by `release_without_activation_is_refused_not_retired`).
+- Decision: runtime ELF image load/start and stop/unload are refused, not
+  modelled, because dependency commit, initializer order, dynamic TLS and
+  retirement of executing code have no qualified profile; research them
+  separately (enforced by `image_lifecycle_is_always_refused`).
+- Decision: the first refusal is retained and never overwritten, because the
+  first stop is the evidence a launch attempt needs (enforced by
+  `first_refusal_is_retained`).
+- Decision: a table is bound to one catalog generation, because coverage
+  checked against one catalog says nothing about another (enforced by
+  `a_table_serves_only_its_catalog_generation`).
+
+## Costs
+
+For S entries and C catalog coverage records: building is O(S log C) coverage
+checks plus two in-place O(S log S) sorts, with O(S) memory in three fallible
+allocations. Load, unload and activation queries are one O(log S) binary search
+and O(1) arithmetic, with no allocation. Image refusals are O(1). There is no
+recursion and no work proportional to guest input beyond the identifier.
+
+The growth test builds and exercises tables of 1, 64 and 4,096 covered modules.
+That is authored evidence of bounded behaviour, not a title result.
+
+## Limits
+
+- No `Service`, dispatcher handler or console binding exists yet.
+- Identifiers that map to supplied guest images (rather than catalog
+  providers) are not qualified: their initializers already ran through the
+  startup lifecycle, but activation of a guest image needs its own evidence.
+- Whether the target calls any lifecycle import before its first frame is not
+  established by this change; it needs a private run.
+- Dynamic TLS, image unload and finalizer order stay refused.

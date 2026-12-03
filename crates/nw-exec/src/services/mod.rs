@@ -9,6 +9,7 @@ mod errno;
 pub(crate) mod files;
 mod keys;
 mod marshal;
+pub mod modules;
 mod preflight;
 mod process_exit;
 mod reads;
