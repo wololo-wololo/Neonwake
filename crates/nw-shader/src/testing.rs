@@ -3471,7 +3471,8 @@ pub mod graphics_programs {
     /// and the fragment coordinate's x and y, as f32 bits.
     pub type PixelLaunch = [u32; 6];
 
-    fn options(wave: u32, stage: Stage) -> TranslateOptions {
+    /// The vertex (`stage` Vertex) or pixel program's translation options.
+    pub fn options(wave: u32, stage: Stage) -> TranslateOptions {
         let mut o = TranslateOptions::with_user_data(wave, stage, 0);
         o.vgprs = if stage == Stage::Vertex {
             vec![(0, InputValue::System(SystemValue::VertexIndex))]

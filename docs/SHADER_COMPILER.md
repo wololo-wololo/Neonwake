@@ -105,7 +105,8 @@ up to 64 extensions. The largest such program tested took 1.2 s to compile in a
 release build.
 
 No environment variable changes the result. A future persistent cache must still
-include a compiler version, all semantic options and backend capabilities in its key.
+include `module_cache::COMPILER_VERSION`, all semantic options and backend
+capabilities in its key.
 
 **Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
 resource plans) by code address. A module is a pure function of the code bytes,
@@ -137,7 +138,39 @@ being retained. `clear` releases retained entries; caller-held modules remain
 valid. Failed first compilations retain no source. Retained space is bounded by
 capacity times the compiler-bounded source, module and plan sizes; this is not a
 physical-residency measurement. The cache is in memory only, and a persistent one
-would also need the compiler version and device capabilities in its key.
+would also need device capabilities in its key.
+
+**Compiler version.** Each variant's key also holds `COMPILER_VERSION`, so a
+module is never reused by a compiler that would produce a different one. Bump it
+in any change that can change, for the same code bytes, options and lowering, the
+decoded program, the IR, the resource plan, the emitted SPIR-V or its interface,
+or that rejects input that used to compile. Only a change with identical output
+for everything that compiled before, rejecting only input that already failed,
+needs no bump. In one process the version is constant; it
+matters to any cache that outlives the process, which must key on it too.
+
+**Compile measurements.** `ModuleCache::module_measured` is the same lookup as
+`module`, also returning a `Measurement`: whether it was a hit, a revalidation
+or a compilation (warm or cold), its total and re-capture time, and on a
+compilation the `Stages`: decode, IR, planning and SPIR-V emission times, the
+guest instruction count, the IR's blocks and instructions before and after
+optimization, and the module's words. The IR and planning times include
+starting the large-stack thread each runs on, which dominates for small
+shaders; `phases` is the compiler's own `translate::PHASES` time without it. It
+adds O(1) clock reads per stage; `module` adds no clock reads to the compiler's
+own phase timings and allocates nothing more. The
+guest Vulkan runs report the driver's pipeline creation time (layouts, shader
+modules and `vkCreate*Pipelines`, with no `VkPipelineCache`) as `pipeline`.
+Print the reports for the authored fixtures with:
+
+```powershell
+cargo test -p nw-shader --release --locked --test module_cache -- --ignored --nocapture compile_stage_report
+cargo test -p nw-vulkan --release --locked --test guest -- --ignored --nocapture compile_and_pipeline_creation_report
+```
+
+The second runs each fixture twice on each device and checks the compute
+results. Its driver times include the validation layer's work, and a faster
+repeat comes from the driver's own cache, not Neonwake's.
 
 **Mesh requests.** `Lowering::Mesh { ngg, mesh }` carries `nw_gpu::ngg::NggModule`
 and a `mesh::MeshLowering`: the wave lowering and the waves per subgroup, which fix
