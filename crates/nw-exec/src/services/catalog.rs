@@ -382,6 +382,9 @@ impl Resolver for Catalog {
         for d in report.dependencies() {
             // Exact, ambiguous and other-version outcomes mean a supplied guest
             // declares the same name; a catalog claim beside it is a conflict.
+            // The provided-name pass below would also refuse every exact or
+            // ambiguous case (each implies a matching export or SONAME); this
+            // declaration rule is the contract and alone catches other versions.
             if matches!(
                 d.outcome,
                 Outcome::ExactCandidate | Outcome::AmbiguousCandidates | Outcome::VersionMismatch
