@@ -156,9 +156,8 @@ pub mod builtin {
     pub const POSITION: u32 = 0;
     pub const FRAG_COORD: u32 = 15;
     pub const WORKGROUP_ID: u32 = 26;
-    pub const LOCAL_INVOCATION_ID: u32 = 27;
-    pub const GLOBAL_INVOCATION_ID: u32 = 28;
-    pub const LOCAL_INVOCATION_INDEX: u32 = 29;
+    // LocalInvocationId (27), GlobalInvocationId (28) and LocalInvocationIndex
+    // (29) are never read: guest ids come from the subgroup built-ins.
     pub const SUBGROUP_SIZE: u32 = 36;
     pub const SUBGROUP_ID: u32 = 40;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;

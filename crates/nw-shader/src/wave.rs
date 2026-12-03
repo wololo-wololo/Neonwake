@@ -3,8 +3,9 @@
 //! How a guest wave is carried by host invocations, and which lowering a
 //! device can run (NW-07; `docs/WAVE_LOWERING.md`).
 //!
-//! [`select`] is a pure function of the stage, the guest wave size and the
-//! device's subgroup facts. It returns the lowering to emit, or a rejection
+//! [`select`] is a pure function of the stage, the guest wave size, the
+//! compute workgroup's thread count and the device's subgroup facts and
+//! workgroup limits. It returns the lowering to emit, or a rejection
 //! that names every constraint that failed. It never picks a lowering that
 //! splits one guest wave across host subgroups, and it never falls back to
 //! host-shaped behaviour.
@@ -43,6 +44,44 @@ impl WaveLowering {
     pub const fn implemented(self) -> bool {
         matches!(self, Self::Native { .. })
     }
+
+    /// Guest lanes each invocation carries: 2 for `Paired`, else 1.
+    const fn lanes_per_invocation(self) -> u32 {
+        match self {
+            Self::Paired => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Most threads a guest compute workgroup has.
+pub const MAX_GROUP_THREADS: u32 = 1024;
+
+/// The workgroup a compute pipeline dispatches for a guest workgroup of
+/// `threads` threads in waves of `wave_size` lanes under `lowering`:
+/// `[S, waves, 1]`, one host subgroup of S invocations per guest wave, so
+/// that every lane of every wave exists (the last wave's lanes past
+/// `threads` are absent lanes). `None` for a lowering without a required
+/// subgroup size (graphics), for `threads` outside `1..=1024`, and for a
+/// wave size other than 32 or 64.
+///
+/// O(1).
+pub const fn host_local_size(
+    lowering: WaveLowering,
+    wave_size: u32,
+    threads: u32,
+) -> Option<[u32; 3]> {
+    let Some(subgroup) = lowering.required_subgroup() else {
+        return None;
+    };
+    if !matches!(wave_size, 32 | 64)
+        || threads == 0
+        || threads > MAX_GROUP_THREADS
+        || subgroup * lowering.lanes_per_invocation() != wave_size
+    {
+        return None;
+    }
+    Some([subgroup, threads.div_ceil(wave_size), 1])
 }
 
 /// Raw `VkShaderStageFlags` bits.
@@ -77,6 +116,12 @@ pub struct DeviceWaves {
     pub quad_control: bool,
     pub demote_to_helper: bool,
     pub fragment_stores_and_atomics: bool,
+    /// `maxComputeWorkGroupSize`.
+    pub max_workgroup_size: [u32; 3],
+    /// `maxComputeWorkGroupInvocations`.
+    pub max_workgroup_invocations: u32,
+    /// `maxComputeWorkgroupSubgroups`.
+    pub max_workgroup_subgroups: u32,
 }
 
 /// A constraint a candidate lowering failed.
@@ -97,6 +142,15 @@ pub enum Constraint {
     QuadControl,
     DemoteToHelper,
     FragmentStoresAndAtomics,
+    /// The host workgroup ([`host_local_size`]) exceeds
+    /// `maxComputeWorkGroupSize` in some dimension.
+    WorkgroupSize([u32; 3]),
+    /// The host workgroup has more invocations than
+    /// `maxComputeWorkGroupInvocations` allows.
+    WorkgroupInvocations(u32),
+    /// The host workgroup has more subgroups than
+    /// `maxComputeWorkgroupSubgroups` allows.
+    WorkgroupSubgroups(u32),
 }
 
 /// Why no lowering was selected.
@@ -104,6 +158,9 @@ pub enum Constraint {
 pub enum Rejection {
     /// The guest wave size is neither 32 nor 64.
     GuestWave(u32),
+    /// A compute workgroup with no threads or more than
+    /// [`MAX_GROUP_THREADS`].
+    Threads(u32),
     /// No lowering is designed for this stage here: geometry (NGG, #88 for
     /// the mesh path), hull, domain and unknown stages.
     Stage(Stage),
@@ -115,24 +172,31 @@ pub enum Rejection {
 /// `device`: the first candidate whose constraints all hold.
 ///
 /// - Compute: `Native` with the guest's size, then, for wave64, `Paired`.
+///   `threads` is the guest workgroup's thread count: each candidate's host
+///   workgroup ([`host_local_size`]) must fit the device's compute limits.
 /// - Pixel: `QuadWave`, whatever the fragment stage's subgroup size.
 /// - Vertex (hardware VS): `LaneWave`, which needs nothing from subgroups.
 ///
-/// `stage` is the guest *hardware* stage, not the API stage. An NGG program
-/// runs in the guest's geometry stage even when it shades vertices, so a
-/// caller passes [`Stage::Geometry`] for it (rejected until #88 or the
-/// passthrough package), never [`Stage::Vertex`]. `nw_gpu::waves` reads the
-/// wave size per hardware stage. An invalid wave size is reported before
-/// the stage.
+/// Graphics stages ignore `threads`. `stage` is the guest *hardware* stage,
+/// not the API stage. An NGG program runs in the guest's geometry stage
+/// even when it shades vertices, so a caller passes [`Stage::Geometry`] for
+/// it (rejected until #88 or the passthrough package), never
+/// [`Stage::Vertex`]. `nw_gpu::waves` reads the wave size per hardware
+/// stage. An invalid wave size is reported first, then an invalid compute
+/// thread count, then the stage.
 ///
 /// O(1) time and memory.
 pub fn select(
     stage: Stage,
     wave_size: u32,
+    threads: u32,
     device: &DeviceWaves,
 ) -> Result<WaveLowering, Rejection> {
     if !matches!(wave_size, 32 | 64) {
         return Err(Rejection::GuestWave(wave_size));
+    }
+    if stage == Stage::Compute && !(1..=MAX_GROUP_THREADS).contains(&threads) {
+        return Err(Rejection::Threads(threads));
     }
     let candidates: &[WaveLowering] = match stage {
         Stage::Compute if wave_size == 64 => {
@@ -147,7 +211,10 @@ pub fn select(
     };
     let mut failed = Vec::with_capacity(candidates.len());
     for &candidate in candidates {
-        let constraints = failures(candidate, device);
+        let mut constraints = failures(candidate, device);
+        if let Some(size) = host_local_size(candidate, wave_size, threads) {
+            constraints.extend(workgroup_failures(size, device));
+        }
         if constraints.is_empty() {
             return Ok(candidate);
         }
@@ -156,7 +223,30 @@ pub fn select(
     Err(Rejection::Device(failed))
 }
 
-/// Every constraint `lowering` fails on `device`.
+/// The compute limits a host workgroup of `size` (`[S, waves, 1]`) exceeds.
+fn workgroup_failures(size: [u32; 3], device: &DeviceWaves) -> Vec<Constraint> {
+    let mut failed = Vec::new();
+    if size
+        .iter()
+        .zip(device.max_workgroup_size)
+        .any(|(&d, max)| d > max)
+    {
+        failed.push(Constraint::WorkgroupSize(size));
+    }
+    // S <= 64 and at most 32 waves, so the product fits.
+    let invocations = size[0] * size[1] * size[2];
+    if invocations > device.max_workgroup_invocations {
+        failed.push(Constraint::WorkgroupInvocations(invocations));
+    }
+    // One subgroup per guest wave.
+    if size[1] > device.max_workgroup_subgroups {
+        failed.push(Constraint::WorkgroupSubgroups(size[1]));
+    }
+    failed
+}
+
+/// Every constraint `lowering` fails on `device`, apart from the workgroup
+/// limits.
 fn failures(lowering: WaveLowering, device: &DeviceWaves) -> Vec<Constraint> {
     let mut failed = Vec::new();
     let mut need = |ok: bool, constraint| {

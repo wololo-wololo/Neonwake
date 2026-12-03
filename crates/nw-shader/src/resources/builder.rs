@@ -322,7 +322,8 @@ impl Builder<'_> {
             };
             state.exec = match initial_exec {
                 InitialExec::All => self.graph.constant_bool(true),
-                InitialExec::NotSystem(_) => {
+                // Absent lanes of a partial compute wave start inactive.
+                InitialExec::NotSystem(_) | InitialExec::Present => {
                     self.graph.unknown_entry_exec(EXEC_LOW, ValueType::Bool)
                 }
             };

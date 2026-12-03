@@ -77,9 +77,11 @@ fn details_json(details: &Details) -> String {
         details.required_subgroup_stages
     );
     let limits = format!(
-        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
+        r#"{{"max_storage_buffer_range":{},"max_compute_shared_memory":{},"max_compute_workgroup_size":{:?},"max_compute_workgroup_invocations":{},"min_storage_buffer_alignment":{},"non_coherent_atom_size":{}}}"#,
         details.max_storage_buffer_range,
         details.max_compute_shared_memory,
+        details.max_workgroup_size,
+        details.max_workgroup_invocations,
         details.min_storage_buffer_alignment,
         details.non_coherent_atom_size
     );
@@ -102,7 +104,8 @@ fn details_json(details: &Details) -> String {
 
 /// The device's row of the wave-lowering matrix (`docs/WAVE_LOWERING.md`):
 /// per stage and guest wave size, the selected lowering and whether it is
-/// implemented, or the rejection with every failed constraint.
+/// implemented, or the rejection with every failed constraint. Compute rows
+/// are for the largest guest workgroup, 1024 threads.
 fn waves_json(details: &Details) -> String {
     use nw_shader::{ssa::Stage, wave};
     let device = details.waves();
@@ -117,7 +120,7 @@ fn waves_json(details: &Details) -> String {
         (Stage::Geometry, 64),
     ];
     list(&rows, |&(stage, size)| {
-        let result = match wave::select(stage, size, &device) {
+        let result = match wave::select(stage, size, wave::MAX_GROUP_THREADS, &device) {
             Ok(lowering) => format!(
                 r#""lowering":{},"implemented":{}"#,
                 quote(&format!("{lowering:?}")),

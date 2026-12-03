@@ -111,6 +111,8 @@ pub struct Buffer {
 pub struct Features {
     /// Lets a pipeline require a subgroup size (guest waves).
     pub subgroup_size_control: bool,
+    /// Lets a compute pipeline require full subgroups (guest waves).
+    pub compute_full_subgroups: bool,
     pub shader_int64: bool,
     /// Lets a module zero-initialize workgroup memory (guest LDS).
     pub zero_initialize_workgroup_memory: bool,
@@ -324,6 +326,7 @@ impl Gpu {
             .synchronization2(true)
             .dynamic_rendering(true)
             .subgroup_size_control(optional.subgroup_size_control)
+            .compute_full_subgroups(optional.compute_full_subgroups)
             .shader_zero_initialize_workgroup_memory(optional.zero_initialize_workgroup_memory)
             .shader_demote_to_helper_invocation(optional.demote_to_helper);
         let core = vk::PhysicalDeviceFeatures::default()

@@ -57,7 +57,7 @@ never compile it as 0.
 
 | Lowering | Stage | Host shape | Implemented |
 |---|---|---|---|
-| `Native { subgroup }` | compute | One guest lane per invocation, host subgroup = guest wave | Yes, as before WP1 (guest local size, `local_index`-checked layout) |
+| `Native { subgroup }` | compute | One guest lane per invocation, host subgroup = guest wave | Yes; since WP2 a host workgroup of one full subgroup per guest wave |
 | `Paired` | compute, W = 64 on S = 32 | Two guest lanes per invocation | No (WP3) |
 | `QuadWave` | pixel | Each 2x2 quad is one guest wave | No (WP4) |
 | `LaneWave` | hardware vertex | Each vertex is one guest wave | No (WP4) |
@@ -89,17 +89,16 @@ The device facts are backend-neutral (`nw_shader::wave::DeviceWaves`). `nw-vulka
 them from its profile.
 
 Selection decides the lowering only. Module-level needs (SHUFFLE, 64-bit integers,
-float controls, limits) are checked after emission, as before. In WP1 the workgroup
-limits still apply to the guest local size, which is what `Native` emits. WP2 moves them
-to the host shape `(S, waves, 1)` and into selection.
+float controls, LDS and binding limits) are checked after emission, as before. In WP1
+the workgroup limits applied to the guest local size; WP2 moved them to the host shape
+`(S, waves, 1)` and into selection (below).
 
 `run_compute` selects for the device and runs a module only if its recorded lowering is
 the one selected. Otherwise it fails with `Error::UnsupportedWave`.
 
-Selection requires `computeFullSubgroups` (mandatory in Vulkan 1.3), but WP1 neither
-enables the feature nor sets `REQUIRE_FULL_SUBGROUPS` on the pipeline. `Native` still
-relies on the module's `local_index` layout check (`status::WAVE_LAYOUT`). WP2 enables
-both when it derives lane identity from the subgroup built-ins.
+Selection requires `computeFullSubgroups` (mandatory in Vulkan 1.3). WP1 neither
+enabled the feature nor set `REQUIRE_FULL_SUBGROUPS`; WP2 does both, and derives lane
+identity from the subgroup built-ins.
 
 **Behaviour.**
 - wave32 on NVIDIA and AMD selects `Native { 32 }`, as the device check required before.
@@ -120,8 +119,9 @@ both when it derives lane identity from the subgroup built-ins.
 
 `vulkan-info` prints these facts and a `waves` array per device. Each row gives a stage
 and guest wave size, then either the selected lowering and whether it is implemented, or
-the rejection. Compute workgroup limits are still read from `VkPhysicalDeviceLimits`
-when a module runs. WP2 adds them to the profile when it moves the limits into selection.
+the rejection. Since WP2 the profile also records the compute workgroup limits
+(`maxComputeWorkGroupSize`, `maxComputeWorkGroupInvocations`,
+`maxComputeWorkgroupSubgroups`), and compute rows are for a 1024-thread workgroup.
 
 ## Tests
 
@@ -154,6 +154,139 @@ Every new operation is O(1) time and memory:
 - the extra cache-key field, which compares in O(1).
 
 The per-address variant scan is unchanged: O(k) for k variants.
+
+## Work package 2 (WP2): partial waves and lane identity (`Native`)
+
+WP2 changes how every compute module is emitted and run. Design: #8 part 3, §9.1, §9.2,
+§9.4 and §13.
+
+**Model.** A compute workgroup of T threads in guest waves of W lanes has
+`ceil(T / W)` waves. Every lane of every wave exists. Guest thread `f = W * g + j` is
+lane `j` of wave `g`. A lane with `f >= T` is *absent*:
+- its EXEC bit starts clear;
+- its launch values (local id, local index, global id) are 0, and its workgroup id and
+  wave number are those of its wave. The hardware leaves them undefined; #8 part 3 §9.2
+  suggested `WorkgroupId * (X, Y, Z)` for the global id, but 0 throughout is simpler and
+  the translator never reads a global id or local index;
+- it takes part in ballots, `s_cbranch_exec*` tests and lane reads, as on the hardware.
+  For example, a guest loop that shifts EXEC until it is empty runs W iterations whatever
+  T is;
+- a buffer or LDS store or an LDS atomic it makes with its EXEC bit set (the guest
+  forced EXEC on) is not performed. Its address and data would come from launch state
+  that the hardware has but the host does not model. The device sets
+  `status::ABSENT_ACCESS` (64); the interpreter sets `Machine::absent_access`. Loads have
+  no side effect, so they are performed with the lane's registers (for example
+  `ds_read_addtid` or a `v_mbcnt`-addressed load under forced EXEC) and not reported.
+  `ds_append`/`ds_consume` take one wave-wide count and no EXEC operand, so they are not
+  gated.
+
+**Mapping (`Native { S = W }`).** The host workgroup is `(S, ceil(T / W), 1)`
+(`wave::host_local_size`), recorded as `Interface::host_local_size`. The guest shape
+stays in `Interface::local_size`. The pipeline enables `computeFullSubgroups` and sets
+`REQUIRE_FULL_SUBGROUPS` with the required size S. With full subgroups of size S, the
+workgroup's `S * ceil(T / W)` invocations are exactly `ceil(T / W)` subgroups, so
+`(SubgroupId, SubgroupLocalInvocationId)` is a dense index of them. The relevant valid
+usage: with `REQUIRE_FULL_SUBGROUPS` and a required size, X must be a multiple of that
+size (X = S); the flag needs `computeFullSubgroups` and a compute (or mesh/task) stage;
+the required size must be a power of two in `[minSubgroupSize, maxSubgroupSize]`, and
+the workgroup at most `maxComputeWorkgroupSubgroups` subgroups of it. Selection checks
+the device facts and limits; the Khronos validation layer checks the pipelines in every
+device test. The prologue derives the guest
+thread, its presence and its launch values from those two built-ins and `WorkgroupId`.
+Modules no longer use `LocalInvocationId`, `GlobalInvocationId` or
+`LocalInvocationIndex`. The `WAVE_LAYOUT` check reduces to `SubgroupSize == W`.
+
+**Initial EXEC.** `InitialExec::compute(W, T)` selects one of two translations:
+- `All` when T is a multiple of W. EXEC starts as the constant all-ones, so folding and
+  descriptor resolution are exactly as before WP2.
+- `Present` when the last wave is partial. EXEC starts as `LanePresent != 0`, a new
+  compute-only system value. Entry EXEC is then not a constant, so resource planning
+  treats it as unknown, as it already did for `NotSystem`.
+
+Translating every compute program with `Present` was tried first. It broke folding of
+the entry mask and descriptor-phi splitting, so programs that resolve their descriptors
+today would no longer resolve. `Function::partial_waves` records the choice. The
+emitter refuses a partial group with an `All` translation (`Error::PartialWave`), and
+the translator refuses `Present` for graphics stages.
+
+**Lane reads.** In compute, a lane read inside the wave always reads that lane, absent
+or not. An absent lane's registers hold what the program wrote under forced EXEC;
+unwritten registers read 0 (`OpConstantNull`, as in the interpreter). A lane at or past
+W sets `status::UNDEFINED`. `status::ABSENT_LANE` is now graphics-only: there the host
+packs vertices and pixels into subgroups, and a lane it did not launch has no value.
+
+**Selection and limits.** `wave::select` takes the thread count. It rejects compute
+outside 1..=1024 threads (`Rejection::Threads`) and checks each candidate's host
+workgroup against `maxComputeWorkGroupSize`, `maxComputeWorkGroupInvocations` and
+`maxComputeWorkgroupSubgroups` (`Constraint::WorkgroupSize`, `WorkgroupInvocations`,
+`WorkgroupSubgroups`). The device profile now records those limits. `run_compute` no
+longer checks them separately, so a workgroup that does not fit now fails with
+`UnsupportedWave`, which names the constraint, instead of `UnsupportedDevice`. Before
+selecting, `run_compute` requires the interface's host shape to be the one
+`host_local_size` gives (`GuestInterface` otherwise). The `vulkan-info` compute rows are
+for a 1024-thread workgroup.
+
+### WP2 tests
+
+- **Interpreter fixtures** (`testing::partial_waves`), each with expected words worked
+  out without the compiler, at wave32 and wave64:
+  - `local-ids` for shapes (8,8,1), (4,4,4), (5,5,5) and (7,3,2): each thread stores its
+    packed local id at its own flattened index;
+  - `absent-ids` for (3,1,1), (4,4,4), (5,5,5) and (7,3,2): each thread reads its
+    wave's last lane's ids with `v_readlane`, which are 0 when that lane is absent;
+  - `scan`, the compiler's inclusive-scan idiom (forced EXEC, `v_mbcnt`,
+    `ds_bpermute` steps, the wave total read from lane W - 1), for T in
+    {1, 4, 33, 40, 63, 64, 65, 100, 125};
+  - `exec-loop` for the same T: W iterations whatever T is;
+  - `ballot-count` for the same T: a `v_cmp` under forced EXEC counts W lanes, because
+    absent lanes vote too;
+  - T in {1000, 1024} for the three above as well: 32 waves of wave32, the most a
+    32-lane host runs in one workgroup;
+  - `wave-ids` and `lds-group` for T in {1, 40, 100, 1000, 1024}: each thread's
+    `s_get_waveid_in_workgroup`; LDS shared by several waves, the last partial, with an
+    `s_barrier` and an LDS atomic counter that only present lanes increment;
+  - `absent-store`, `absent-lds` and `absent-load` for T in {1, 20, W - 1, W + 8,
+    3W + 1} (one wave, and several with the last partial): absent lanes' buffer stores,
+    LDS stores and LDS atomics are not performed and the run reports them; their loads
+    are performed and not reported.
+- **Modules** of every fixture declare `LocalSize (W, ceil(T / W), 1)`, use
+  `WorkgroupId`, `SubgroupSize`, `SubgroupId` and `SubgroupLocalInvocationId`, and none
+  of built-ins 27, 28 and 29. They pass `spirv-val` for Vulkan 1.3.
+- **Initial EXEC:** `All` for full groups, with no `LanePresent` read; `Present` for
+  partial ones. A full-wave translation of a partial group is refused, as is `Present`
+  for a vertex program.
+- **Selection:** host shapes, per-candidate workgroup limits (an AMD-shaped device with
+  512 invocations selects `Paired` for a 1024-thread wave64 group), the thread range.
+- **Device:** every fixture runs on the device and must match its expected words and
+  status. The device check rejects an inconsistent host shape. A one-subgroup device
+  rejects a two-wave wave32 group but runs a one-wave wave64 group.
+- The interpreter now gives each wave its wave id (`SubgroupId`), local index and
+  global id, as the emitter does, and the harness checks that a run's thread count
+  matches its shape.
+- Existing device tests changed meaning: `lane_mask` in a 4-thread wave32 group now
+  succeeds (absent lane 5 reads 0), and a lane read past the wave sets `UNDEFINED`.
+
+**WP2 limits.**
+- `InitialExec` is the caller's choice. It must match the workgroup the module is
+  emitted for (`InitialExec::compute(W, T)`); a mismatch fails emission with
+  `Error::PartialWave` rather than running absent lanes.
+- Every device test dispatches one workgroup, so a nonzero `WorkgroupId` is not
+  exercised. DPP reading an absent source lane is not tested; absent lanes are inactive
+  lanes there, as for any lane with EXEC clear.
+- Absent-lane values on the hardware are undefined. The model fixes them so the
+  interpreter and the device agree; no guest program should depend on them.
+- wave64 cases need 64-lane subgroups (AMD). On a 32-lane host they are skipped until
+  `Paired` (WP3).
+
+### WP2 costs
+
+- Prologue: O(1) per invocation (a multiply, an add, a compare, three divisions or
+  remainders by constants, and selects).
+- Each buffer or LDS store or LDS atomic in a partial group: three extra boolean
+  operations and a status update. Groups of full waves emit none of it.
+- Selection: O(1); host-shape and limit checks are fixed arithmetic.
+- The host workgroup has `S * ceil(T / W)` invocations, so a partial last wave runs up
+  to W - 1 idle lanes, as on the hardware.
 
 ## Validation (WP1)
 
@@ -196,3 +329,51 @@ An independent review found no blockers. Its fixes are included:
 These are authored and structural checks. They are no evidence about the target title.
 Not tested: AMD hardware, and devices without quad control, mesh shading or
 `computeFullSubgroups`.
+
+## Validation (WP2)
+
+Windows, pinned toolchain, final source:
+- **Formatting and lint:** `cargo fmt --check` and Clippy with `-D warnings` are clean.
+- **Workspace tests:** debug and release each pass 609 tests, 0 failures. 49 hardware
+  and SDK tests are ignored by default.
+- **CLI checks:** the replay fixture and `--status` pass.
+
+Hardware runs used an RTX 5090 with driver 617.42 (Vulkan 1.4.351), implicit layers
+disabled and Khronos validation enabled:
+- **SPIR-V validation:** 28 tests pass in debug and in release, including every
+  partial-wave module.
+- **nw-vulkan and nw-replay with ignored tests included:** 121 tests pass in debug and in
+  release, none ignored.
+- **Partial-wave fixtures on the device:** all 66 wave32 cases run and match, including
+  1024-thread groups of 32 subgroups. All 66 wave64 cases are skipped (no 64-lane
+  subgroups on this device). The other 133 skipped cases are exactly WP1's set.
+
+Twenty-two mutations were applied one at a time. A test failed for each of the 21 that
+one device can observe:
+- presence off by one, in the emitter and in the interpreter;
+- absent-lane writes performed, LDS writes not gated, or the gate skipped for every group;
+- absent loads gated and reported;
+- absent launch values not zero; local y derived with a division;
+- out-of-wave compute lane reads not flagged;
+- a full-wave translation accepted for a partial group, or chosen for one;
+- partial groups testing EXEC through the entry mask; graphics translated with absent
+  lanes;
+- the interpreter not reporting absent accesses, dropping absent lanes from ballots,
+  dropping a group's report, or giving every wave id 0;
+- the host workgroup set to the guest thread count;
+- selection ignoring the subgroup limit or the thread count;
+- the device check skipping the host-shape comparison;
+- `computeFullSubgroups` not enabled (reported by validation).
+
+Dropping `REQUIRE_FULL_SUBGROUPS` is not observable on a device that already runs full
+subgroups. It is recorded, not counted as caught. The sources were byte-identical
+afterwards.
+
+An independent review found no blockers. Its fixes are included: absent-lane loads are
+performed and not reported; new fixtures cover LDS writes, several waves, LDS across a
+partial last wave, 1000 and 1024 threads and wave ids; the interpreter gives each wave
+its id; and the docs were corrected.
+
+These are authored and structural checks. They are no evidence about the target title.
+Not tested: AMD hardware (wave64 `Native`), nonzero workgroup ids, DPP reading an absent
+lane, Linux hardware runs.

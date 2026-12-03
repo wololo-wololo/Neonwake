@@ -398,8 +398,12 @@ pub fn raw_buffer_descriptor(base: u64, bytes: u32) -> [u32; 4] {
 pub struct ComputeRun {
     pub code: Vec<u32>,
     pub wave_size: u32,
-    /// Invocations in the wave.
+    /// Threads in the workgroup: one wave, or with [`Self::run_group`] all
+    /// of its waves.
     pub threads: u32,
+    /// The workgroup's shape, whose product is `threads`: thread f has the
+    /// local id `(f % X, (f / X) % Y, f / (X * Y))`.
+    pub shape: [u32; 3],
     pub user_data: Vec<u32>,
     /// Address the code object is mapped at (S_GETPC_B64 bases).
     pub code_address: u64,
@@ -427,6 +431,7 @@ impl ComputeRun {
             code,
             wave_size,
             threads,
+            shape: [threads, 1, 1],
             user_data,
             code_address: 0x10_0000_0000,
             thread_id_vgprs: 1,
@@ -449,6 +454,7 @@ impl ComputeRun {
             o.sgprs
                 .push((n + k, InputValue::System(SystemValue::WorkgroupId(k))));
         }
+        o.initial_exec = crate::translate::InitialExec::compute(self.wave_size, self.threads);
         o.vgprs = (0..self.thread_id_vgprs as u16)
             .map(|a| {
                 (
@@ -478,17 +484,59 @@ impl ComputeRun {
         m
     }
 
-    /// A machine for the invocations `ids` (along x), without memory.
+    /// A workgroup of `shape` threads, with all three local id components
+    /// in v0..v2.
+    pub fn with_shape(
+        code: Vec<u32>,
+        wave_size: u32,
+        shape: [u32; 3],
+        user_data: Vec<u32>,
+    ) -> Self {
+        let threads = shape.iter().product();
+        let mut run = Self::new(code, wave_size, threads, user_data);
+        run.shape = shape;
+        run.thread_id_vgprs = 3;
+        run
+    }
+
+    /// A machine for the wave of threads `ids`, without memory. A wave of
+    /// fewer threads than its size is partial: it still has all of its
+    /// lanes, and the lanes past `ids` are absent ([`Machine::present`]),
+    /// with every launch value 0.
     fn lanes(&self, ids: std::ops::Range<u32>) -> Machine<'static> {
-        let count = ids.len();
-        let mut m = Machine::new(self.wave_size, count as u32);
+        assert_eq!(
+            self.threads,
+            self.shape.iter().product::<u32>(),
+            "a run's threads are its shape's"
+        );
+        let present = ids.len() as u32;
+        let count = present.max(self.wave_size);
+        let mut m = Machine::new(self.wave_size, count);
+        m.present = (present < count).then_some(present);
         m.user_data = self.user_data.clone();
-        m.system
-            .insert(SystemValue::LocalInvocationId(0), ids.collect());
-        for c in 1..3 {
+        let [x, y, _] = self.shape;
+        let id = |f: u32, c: u8| match c {
+            0 => f % x,
+            1 => (f / x) % y,
+            _ => f / (x * y),
+        };
+        let launch = |value: &dyn Fn(u32) -> u32| -> Vec<u32> {
+            (0..count)
+                .map(|l| if l < present { value(ids.start + l) } else { 0 })
+                .collect()
+        };
+        for c in 0..3 {
+            // One workgroup (id 0), so the global id is the local id.
             m.system
-                .insert(SystemValue::LocalInvocationId(c), vec![0; count]);
+                .insert(SystemValue::LocalInvocationId(c), launch(&|f| id(f, c)));
+            m.system
+                .insert(SystemValue::GlobalInvocationId(c), launch(&|f| id(f, c)));
         }
+        m.system
+            .insert(SystemValue::LocalInvocationIndex, launch(&|f| f));
+        let wave = ids.start / self.wave_size;
+        m.system
+            .insert(SystemValue::SubgroupId, vec![wave; count as usize]);
         m
     }
 
@@ -518,7 +566,8 @@ impl ComputeRun {
     /// Runs `f` as the workgroup's `threads / wave_size` waves, one thread
     /// each, sharing memory and LDS through a [`WaveGroup`]: one wave runs
     /// at a time and hands over at `s_barrier`. `setup` prepares the shared
-    /// memory; the memory after every wave ended is returned.
+    /// memory; the memory after every wave ended is returned, with whether
+    /// any wave reported [`Machine::absent_access`].
     pub fn run_group(
         &self,
         f: &Function,
@@ -531,10 +580,11 @@ impl ComputeRun {
             memory: std::mem::take(&mut first.memory),
             lds: std::mem::take(&mut first.lds),
             gds: std::mem::take(&mut first.gds),
+            absent_access: false,
         };
         let waves = self.threads.div_ceil(wave);
         let group = std::sync::Arc::new(WaveGroup::new(waves, shared));
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<bool, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..waves)
                 .map(|w| {
                     let group = group.clone();
@@ -542,7 +592,9 @@ impl ComputeRun {
                         let first = w * wave;
                         let mut m = self.lanes(first..self.threads.min(first + wave));
                         m.group = Some(group);
-                        m.run(f).map_err(|e| format!("wave {w}: {e}"))
+                        m.run(f)
+                            .map(|()| m.absent_access)
+                            .map_err(|e| format!("wave {w}: {e}"))
                     })
                 })
                 .collect();
@@ -551,9 +603,11 @@ impl ComputeRun {
                 .map(|h| h.join().unwrap_or_else(|_| Err("a wave panicked".into())))
                 .collect()
         });
-        results.into_iter().collect::<Result<(), String>>()?;
+        let absent = results.into_iter().collect::<Result<Vec<bool>, String>>()?;
         let group = std::sync::Arc::into_inner(group).ok_or("a wave kept its group")?;
-        Ok(group.into_memory())
+        let mut memory = group.into_memory();
+        memory.absent_access = absent.contains(&true);
+        Ok(memory)
     }
 
     /// Run both unoptimized and optimized; the memory must agree. Returns
@@ -565,6 +619,9 @@ impl ComputeRun {
     ) -> Result<Machine<'static>, String> {
         let plain = self.run_with(false, setup)?;
         let opt = self.run_with(true, setup)?;
+        if plain.absent_access != opt.absent_access {
+            return Err("optimized run differs in its absent-lane accesses".into());
+        }
         for &(addr, n) in outputs {
             let a = plain.memory.read_words(addr, n);
             let b = opt.memory.read_words(addr, n);
@@ -695,12 +752,25 @@ impl IoTest {
     /// [`Self::run`] for a workgroup of one or more waves: more than one runs
     /// through [`ComputeRun::run_group`], sharing memory and LDS.
     pub fn run_workgroup(&self, input: &[u32]) -> Result<Vec<u32>, String> {
+        self.run_reporting(input).map(|(words, _)| words)
+    }
+
+    /// [`Self::run_workgroup`], and whether an absent lane had EXEC set at a
+    /// memory access ([`Machine::absent_access`]).
+    pub fn run_reporting(&self, input: &[u32]) -> Result<(Vec<u32>, bool), String> {
+        let ob = self.output_base;
         if self.run.threads <= self.run.wave_size {
-            return self.run(input);
+            let m = self
+                .run
+                .run_checked(&self.setup(input), &[(ob, self.dwords)])?;
+            return Ok((m.memory.read_words(ob, self.dwords), m.absent_access));
         }
         let function = self.run.compile(true)?;
         let shared = self.run.run_group(&function, &self.setup(input))?;
-        Ok(shared.memory.read_words(self.output_base, self.dwords))
+        Ok((
+            shared.memory.read_words(ob, self.dwords),
+            shared.absent_access,
+        ))
     }
 
     fn setup<'a>(&'a self, input: &'a [u32]) -> impl Fn(&mut Machine) + 'a {
@@ -711,6 +781,497 @@ impl IoTest {
             m.memory.write_words(ib, input);
             m.memory.write_words(ob, &vec![0xDEAD_BEEF; n]);
         }
+    }
+}
+
+/// Compute programs on workgroups whose last wave is partial, in the
+/// [`IoTest`] layout, with expectations worked out here from the ISA's
+/// rules (issue #8 part 3, section 9.1): every lane of a wave exists, the
+/// lanes past the workgroup's threads are absent and start with EXEC clear,
+/// and their launch values are 0. Shared by the interpreter and device
+/// tests. Added for Neonwake on 2026-12-03.
+pub mod partial_waves {
+    use super::IoTest;
+    use super::asm::*;
+    use super::int_programs::{prologue, store};
+
+    pub struct PartialProgram {
+        pub name: &'static str,
+        /// The workgroup; its last wave is partial unless the thread count
+        /// is a multiple of the wave size.
+        pub shape: [u32; 3],
+        pub code: Vec<u32>,
+        /// LDS the module declares.
+        pub lds_bytes: u32,
+        pub input: Vec<u32>,
+        /// Output words: one per lane of every wave. Words past the threads,
+        /// and those no thread stores, keep 0xDEADBEEF.
+        pub expected: Vec<u32>,
+        /// An absent lane had EXEC set at a memory access, which the run
+        /// reports (`Machine::absent_access`, `status::ABSENT_ACCESS`).
+        pub absent_access: bool,
+    }
+
+    impl PartialProgram {
+        pub fn threads(&self) -> u32 {
+            self.shape.iter().product()
+        }
+
+        /// The harness for this program at `wave`, with v0..v2 holding the
+        /// local id. Run it with [`IoTest::run_workgroup`].
+        pub fn io_test(&self, wave: u32) -> IoTest {
+            let threads = self.threads();
+            let mut test = IoTest::with_wave(&self.code, wave, threads, self.expected.len());
+            test.run.shape = self.shape;
+            test.run.thread_id_vgprs = 3;
+            test
+        }
+    }
+
+    /// Output words for `threads` threads in waves of `wave`: every lane.
+    fn words(wave: u32, threads: u32) -> usize {
+        (threads.div_ceil(wave) * wave) as usize
+    }
+
+    fn input(words: usize) -> Vec<u32> {
+        (0..words as u32).map(|i| (i * 7 + 3) % 101).collect()
+    }
+
+    /// Each thread stores its local id `x | y << 8 | z << 16` at its
+    /// flattened index `x + X * (y + Y * z)`, which it computes itself.
+    pub fn local_ids(wave: u32, shape: [u32; 3]) -> PartialProgram {
+        let mut code = vec![
+            vop2(0x1A, 7, inline_u32(8), 1),  // v_lshlrev_b32 v7, 8, v1
+            vop2(0x1A, 8, inline_u32(16), 2), // v_lshlrev_b32 v8, 16, v2
+            vop2(0x25, 6, vgpr(0), 7),        // v_add_nc_u32 v6, v0, v7
+            vop2(0x25, 6, vgpr(6), 8),        // v_add_nc_u32 v6, v6, v8
+        ];
+        code.extend(store_at_own_index(shape));
+        let threads: u32 = shape.iter().product();
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = packed_id(shape, f);
+        }
+        PartialProgram {
+            name: "local-ids",
+            shape,
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Thread `f`'s local id in `shape`, as `x | y << 8 | z << 16`.
+    fn packed_id(shape: [u32; 3], f: u32) -> u32 {
+        let [x, y, _] = shape;
+        (f % x) | (((f / x) % y) << 8) | ((f / (x * y)) << 16)
+    }
+
+    /// Stores v6 at the thread's flattened index `x + X * (y + Y * z)`,
+    /// computed from v0..v2, and ends the program.
+    fn store_at_own_index(shape: [u32; 3]) -> Vec<u32> {
+        let [x, y, _] = shape;
+        let mut code = vop3(0x143, 5, vgpr(2), inline_u32(y), vgpr(1)); // v_mad_u32_u24 v5, v2, Y, v1
+        code.extend(vop3(0x143, 5, vgpr(5), inline_u32(x), vgpr(0))); // v_mad_u32_u24 v5, v5, X, v0
+        code.extend(mubuf(
+            OP_BUFFER_STORE_DWORD,
+            6,
+            5,
+            1,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        ));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// Each thread reads the local id of its wave's last lane with
+    /// `v_readlane` and stores it packed as in [`local_ids`]. When that lane
+    /// is absent its launch values are 0, so the threads of a partial last
+    /// wave store 0.
+    pub fn absent_ids(wave: u32, shape: [u32; 3]) -> PartialProgram {
+        let mut code = Vec::new();
+        for (s, v) in [(20, 0), (21, 1), (22, 2)] {
+            code.extend(vop3(0x360, s, vgpr(v), inline_u32(wave - 1), 0)); // v_readlane_b32 s, v, W-1
+        }
+        code.push(sop2(0x1E, 21, 21, inline_u32(8))); // s_lshl_b32 s21, s21, 8
+        code.push(sop2(0x1E, 22, 22, inline_u32(16))); // s_lshl_b32 s22, s22, 16
+        code.push(sop2(0x00, 20, 20, 21)); // s_add_u32 s20, s20, s21
+        code.push(sop2(0x00, 20, 20, 22)); // s_add_u32 s20, s20, s22
+        code.push(vop1(OP_V_MOV_B32, 6, 20));
+        code.extend(store_at_own_index(shape));
+        let threads: u32 = shape.iter().product();
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let last = f - f % wave + wave - 1;
+            expected[f as usize] = if last < threads {
+                packed_id(shape, last)
+            } else {
+                0
+            };
+        }
+        PartialProgram {
+            name: "absent-ids",
+            shape,
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// `s_or_saveexec` of all lanes into s[10:11] (s10 in wave32).
+    fn force_exec(wave: u32) -> u32 {
+        let op = if wave == 64 { 0x25 } else { 0x3D };
+        sop1(op, 10, inline_neg(1))
+    }
+
+    /// EXEC back from s[10:11] (s10 in wave32).
+    fn restore_exec(wave: u32) -> u32 {
+        let op = if wave == 64 { 0x04 } else { 0x03 };
+        sop1(op, EXEC_LO, 10)
+    }
+
+    /// The compiler's inclusive scan on a partial wave: under all-ones EXEC
+    /// v3 = 0, then each thread's input; a scan of v3 within each 32-lane
+    /// half by `ds_bpermute` (which stays inside its half, also in wave64);
+    /// in wave64 lane 31's sum added to the upper half; the wave's total
+    /// read from lane W - 1, which is an absent lane of a partial wave.
+    /// Each thread stores `prefix + (total << 16)`.
+    pub fn scan(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, vgpr(2)));
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.push(vop2(0x1B, 8, inline_u32(31), 5)); // v_and_b32 v8, 31, v5
+        for k in [1, 2, 4, 8, 16] {
+            code.push(vop2(0x27, 6, inline_u32(k), 5)); // v_subrev_nc_u32 v6, k, v5
+            code.push(vop2(0x1A, 6, inline_u32(2), 6)); // v_lshlrev_b32 v6, 2, v6
+            code.extend(ds(0xB3, 7, 6, 3, 0, 0, 0)); // ds_bpermute_b32 v7, v6, v3
+            code.push(vopc(0xC3, inline_u32(k), 8)); // v_cmp_le_u32 vcc, k, v8
+            code.push(vop2(0x01, 7, inline_u32(0), 7)); // v_cndmask_b32 v7, 0, v7, vcc
+            code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        }
+        if wave == 64 {
+            code.extend(vop3(0x360, 20, vgpr(3), inline_u32(31), 0)); // v_readlane_b32 s20, v3, 31
+            code.push(vop1(OP_V_MOV_B32, 9, 20));
+            code.push(vopc(0xC3, inline_u32(32), 5)); // v_cmp_le_u32 vcc, 32, v5
+            code.push(vop2(0x01, 7, inline_u32(0), 9)); // v_cndmask_b32 v7, 0, v9, vcc
+            code.push(vop2(0x25, 3, vgpr(3), 7)); // v_add_nc_u32 v3, v3, v7
+        }
+        code.extend(vop3(0x360, 21, vgpr(3), inline_u32(wave - 1), 0)); // v_readlane_b32 s21, v3, W-1
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 10, 21));
+        code.push(vop2(0x1A, 10, inline_u32(16), 10)); // v_lshlrev_b32 v10, 16, v10
+        code.push(vop2(0x25, 4, vgpr(3), 10)); // v_add_nc_u32 v4, v3, v10
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+
+        let n = words(wave, threads);
+        let input = input(n);
+        let value = |f: u32| if f < threads { input[f as usize] } else { 0 };
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let base = f - f % wave;
+            let lane = f - base;
+            let half = lane - lane % 32;
+            let mut prefix: u32 = (half..=lane).map(|j| value(base + j)).sum();
+            if half == 32 {
+                prefix += (0..32).map(|j| value(base + j)).sum::<u32>();
+            }
+            let total: u32 = (0..wave).map(|j| value(base + j)).sum();
+            expected[f as usize] = prefix + (total << 16);
+        }
+        PartialProgram {
+            name: "scan",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC, a loop that shifts EXEC left once per iteration
+    /// until it is empty: W iterations whatever the thread count, because
+    /// every lane of the wave exists. Each thread stores the count.
+    pub fn exec_loop(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.push(s_mov_b32(20, inline_u32(0)));
+        let start = code.len();
+        code.push(sop2(0x00, 20, 20, inline_u32(1))); // s_add_u32 s20, s20, 1
+        let shift = if wave == 64 { 0x1F } else { 0x1E };
+        code.push(sop2(shift, EXEC_LO, EXEC_LO, inline_u32(1))); // s_lshl exec, exec, 1
+        let delta = start as i32 - (code.len() as i32 + 1);
+        code.push(branch(SOPP_CBRANCH_EXECNZ, delta));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        expected[..threads as usize].fill(wave);
+        PartialProgram {
+            name: "exec-loop",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC, `v_cmp` of a condition every lane meets, then
+    /// the mask's bit count: W whatever the thread count, because absent
+    /// lanes vote too. Each thread stores the count.
+    pub fn ballot_count(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0xC3, 20, inline_u32(0), vgpr(0), 0)); // v_cmp_le_u32 s[20:21], 0, v0
+        // s_bcnt1_i32_b64 s16, s[20:21] (b32 of s20 in wave32, where the
+        // compare writes only s20)
+        let count = if wave == 64 { 0x10 } else { 0x0F };
+        code.push(sop1(count, 16, 20));
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 16));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        expected[..threads as usize].fill(wave);
+        PartialProgram {
+            name: "ballot-count",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane stores `100 + lane` at its thread id,
+    /// which is 0 in an absent lane. The absent lanes' stores are not
+    /// performed, so word 0 keeps lane 0's 100, and the run reports them.
+    pub fn absent_store(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.push(vop2(0x25, 3, LITERAL, 5)); // v_add_nc_u32 v3, 100, v5
+        code.push(100);
+        code.extend(store(3));
+        code.push(restore_exec(wave));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = 100 + f % wave;
+        }
+        PartialProgram {
+            name: "absent-store",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: true,
+        }
+    }
+
+    const S_BARRIER: u32 = 0x0A;
+
+    /// Each thread stores its wave's number, from
+    /// `s_get_waveid_in_workgroup`: `f / W`.
+    pub fn wave_ids(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.extend(smem(0x2A, 20, 0, 0, NULL)); // s_get_waveid_in_workgroup s20
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = f / wave;
+        }
+        PartialProgram {
+            name: "wave-ids",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input: input(n),
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane loads `input[tid]` (tid 0 in an absent
+    /// lane: loads have no side effect, so it is performed and not
+    /// reported); each thread stores what its wave's last lane loaded.
+    pub fn absent_load(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = vec![force_exec(wave)];
+        code.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            2,
+            0,
+            0,
+            inline_u32(0),
+            0,
+            true,
+            false,
+            false,
+        )); // buffer_load_dword v2, v0, s[0:3] idxen
+        code.extend(vop3(0x360, 20, vgpr(2), inline_u32(wave - 1), 0)); // v_readlane_b32 s20, v2, W-1
+        code.push(restore_exec(wave));
+        code.push(vop1(OP_V_MOV_B32, 3, 20));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let input = input(n);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            let last = f - f % wave + wave - 1;
+            expected[f as usize] = input[if last < threads { last as usize } else { 0 }];
+        }
+        PartialProgram {
+            name: "absent-load",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: 0,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// The LDS word counting the atomics, past every thread's word.
+    const COUNTER: u32 = 4096;
+
+    /// Several waves, the last partial, share LDS. Each thread writes its
+    /// input at dword tid and adds 1 to the counter; after `s_barrier` it
+    /// reads dword `T - 1 - tid` and the counter, which every thread (and
+    /// no absent lane) incremented: it stores `input[T - 1 - tid] + (T << 16)`.
+    pub fn lds_group(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), COUNTER]);
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(1)));
+        code.extend(ds(0x00, 0, 7, 8, 0, 0, 0)); // ds_add_u32 v7, v8
+        code.push(sopp(S_BARRIER, 0));
+        code.extend([vop1(OP_V_MOV_B32, 6, LITERAL), threads - 1]);
+        code.push(vop2(0x27, 5, vgpr(0), 6)); // v_subrev_nc_u32 v5, v0, v6
+        code.push(vop2(0x1A, 5, inline_u32(2), 5)); // v_lshlrev_b32 v5, 2, v5
+        code.extend(ds(0x36, 3, 5, 0, 0, 0, 0)); // ds_read_b32 v3, v5
+        code.extend(ds(0x36, 9, 7, 0, 0, 0, 0)); // ds_read_b32 v9, v7
+        code.push(vop2(0x1A, 9, inline_u32(16), 9)); // v_lshlrev_b32 v9, 16, v9
+        code.push(vop2(0x25, 3, vgpr(3), 9)); // v_add_nc_u32 v3, v3, v9
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let input = input(n);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = input[(threads - 1 - f) as usize] + (threads << 16);
+        }
+        PartialProgram {
+            name: "lds-group",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: COUNTER + 4,
+            input,
+            expected,
+            absent_access: false,
+        }
+    }
+
+    /// Under all-ones EXEC every lane writes `100 + lane` to LDS at its
+    /// thread id (0 in an absent lane) and adds 1 to the counter. The
+    /// absent lanes' writes are not performed and the run reports them.
+    /// After `s_barrier` each thread reads its own word and the counter, T,
+    /// and stores `100 + lane + (T << 16)`.
+    pub fn absent_lds(wave: u32, threads: u32) -> PartialProgram {
+        let mut code = prologue();
+        code.push(force_exec(wave));
+        code.extend(vop3(0x365, 5, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32 v5, -1, 0
+        if wave == 64 {
+            code.extend(vop3(0x366, 5, inline_neg(1), vgpr(5), 0)); // v_mbcnt_hi_u32_b32 v5, -1, v5
+        }
+        code.extend([vop2(0x25, 3, LITERAL, 5), 100]); // v_add_nc_u32 v3, 100, v5
+        code.extend(ds(0x0D, 0, 1, 3, 0, 0, 0)); // ds_write_b32 v1, v3
+        code.extend([vop1(OP_V_MOV_B32, 7, LITERAL), COUNTER]);
+        code.push(vop1(OP_V_MOV_B32, 8, inline_u32(1)));
+        code.extend(ds(0x00, 0, 7, 8, 0, 0, 0)); // ds_add_u32 v7, v8
+        code.push(restore_exec(wave));
+        code.push(sopp(S_BARRIER, 0));
+        code.extend(ds(0x36, 4, 1, 0, 0, 0, 0)); // ds_read_b32 v4, v1
+        code.extend(ds(0x36, 9, 7, 0, 0, 0, 0)); // ds_read_b32 v9, v7
+        code.push(vop2(0x1A, 9, inline_u32(16), 9)); // v_lshlrev_b32 v9, 16, v9
+        code.push(vop2(0x25, 4, vgpr(4), 9)); // v_add_nc_u32 v4, v4, v9
+        code.extend(store(4));
+        code.push(S_ENDPGM);
+        let n = words(wave, threads);
+        let mut expected = vec![0xDEAD_BEEF; n];
+        for f in 0..threads {
+            expected[f as usize] = 100 + f % wave + (threads << 16);
+        }
+        PartialProgram {
+            name: "absent-lds",
+            shape: [threads, 1, 1],
+            code,
+            lds_bytes: COUNTER + 4,
+            input: input(n),
+            expected,
+            absent_access: true,
+        }
+    }
+
+    /// Every program and shape the tests run at `wave`: partial last waves
+    /// at several thread counts (and some full ones, which must agree).
+    pub fn all(wave: u32) -> Vec<PartialProgram> {
+        let mut programs: Vec<PartialProgram> = [[8, 8, 1], [4, 4, 4], [5, 5, 5], [7, 3, 2]]
+            .into_iter()
+            .map(|shape| local_ids(wave, shape))
+            .collect();
+        for shape in [[3, 1, 1], [4, 4, 4], [5, 5, 5], [7, 3, 2]] {
+            programs.push(absent_ids(wave, shape));
+        }
+        // 1000 and 1024 threads are 32 waves of wave32: the most a 32-lane
+        // host must run in one workgroup.
+        for threads in [1, 4, 33, 40, 63, 64, 65, 100, 125, 1000, 1024] {
+            programs.push(scan(wave, threads));
+            programs.push(exec_loop(wave, threads));
+            programs.push(ballot_count(wave, threads));
+        }
+        for threads in [1, 40, 100, 1000, 1024] {
+            programs.push(wave_ids(wave, threads));
+            programs.push(lds_group(wave, threads));
+        }
+        // One wave, and several with the last partial.
+        for threads in [1, 20, wave - 1, wave + 8, 3 * wave + 1] {
+            programs.push(absent_store(wave, threads));
+            programs.push(absent_lds(wave, threads));
+            programs.push(absent_load(wave, threads));
+        }
+        programs
     }
 }
 

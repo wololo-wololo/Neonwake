@@ -10,7 +10,7 @@ use nw_shader::{
     ssa::{Function, Op, Type, Value},
     testing::{
         CONST_BASE, ComputeRun, INPUT_BASE, IoTest, OUTPUT_BASE, asm::*, buffer_descriptor,
-        float_programs, int_programs,
+        float_programs, int_programs, partial_waves,
     },
 };
 use nw_vulkan::{
@@ -33,9 +33,16 @@ struct Lowered {
     constants: Vec<u32>,
 }
 
+/// The harness for `code` at `wave` in a workgroup of `local`.
+fn io_test(code: &[u32], wave: u32, local: [u32; 3]) -> IoTest {
+    let mut test = IoTest::with_wave(code, wave, local.iter().product(), LANES);
+    test.run.shape = local;
+    test
+}
+
 fn lower(code: &[u32], wave: u32, local: [u32; 3], lds_bytes: u32) -> Lowered {
     lower_run(
-        &IoTest::with_wave(code, wave, wave, LANES).run,
+        &io_test(code, wave, local).run,
         &[],
         local,
         lds_bytes,
@@ -206,6 +213,43 @@ fn guest_programs_match_independent_expectations() {
     assert!(ran > 0, "no device ran any guest program");
 }
 
+/// Partial compute waves: every lane of a wave exists, the absent ones start
+/// with EXEC clear, and launch ids come from the subgroup built-ins. A store
+/// an absent lane makes under forced EXEC isn't performed and is reported.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn partial_waves_match_independent_expectations() {
+    let mut ran = 0;
+    for device in 0..devices() {
+        for wave in [32, 64] {
+            for program in partial_waves::all(wave) {
+                let test = program.io_test(wave);
+                let lowered = lower_run(&test.run, &[], program.shape, program.lds_bytes, |_| {});
+                let bound = buffers(&lowered, &program.input, program.expected.len());
+                let name = format!("{} {:?} wave{wave}", program.name, program.shape);
+                let Some(run) = run(device, &lowered, &bound) else {
+                    eprintln!("device {device}: {name} skipped");
+                    continue;
+                };
+                let want = if program.absent_access {
+                    status::ABSENT_ACCESS
+                } else {
+                    0
+                };
+                assert_eq!(run.status, want, "device {device}: {name}");
+                assert_eq!(
+                    output(&lowered, &run),
+                    program.expected,
+                    "device {device}: {name}"
+                );
+                ran += 1;
+            }
+            eprintln!("device {device}: wave{wave} partial waves done");
+        }
+    }
+    assert!(ran > 0, "no device ran any partial wave");
+}
+
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn unsupported_runs_report_status_instead_of_results() {
@@ -272,17 +316,26 @@ fn unsupported_runs_report_status_instead_of_results() {
             assert_eq!(run.status, status::BINDING_BASE);
         }
 
-        // readlane(v2, 5) in a wave of four launched lanes.
+        // readlane(v2, 5) in a wave of four threads: lane 5 exists but is
+        // absent, so it never loaded and its v2 is still 0. Inputs 3 and 9
+        // are odd, so the four present lanes store 2 + 0, as the interpreter
+        // does.
         let program = int_programs::lane_mask(32);
         let lowered = lower(&program.code, 32, [4, 1, 1], 0);
         let bound = buffers(&lowered, &program.input, LANES);
         if let Some(run) = run(device, &lowered, &bound) {
-            assert_eq!(run.status, status::ABSENT_LANE);
+            let mut want = vec![0xDEAD_BEEF; LANES];
+            want[..4].fill(2);
+            let (interpreted, absent) = io_test(&program.code, 32, [4, 1, 1])
+                .run_reporting(&program.input)
+                .unwrap();
+            assert_eq!((interpreted, absent), (want.clone(), false));
+            assert_eq!(run.status, 0);
+            assert_eq!(output(&lowered, &run), want);
         }
 
-        // readlane past a full wave, which the translator never emits. In
-        // wave64, lane 69 reads bit 69 & 31 = 5 of the launched mask's high
-        // word, which is set; in wave32 the high word is empty.
+        // readlane past the wave, which the translator never emits: the lane
+        // doesn't exist, so the result is undefined.
         for (wave, lane) in [(32, 37), (64, 69)] {
             let program = int_programs::lane_mask(wave);
             let test = IoTest::with_wave(&program.code, wave, wave, LANES);
@@ -297,7 +350,7 @@ fn unsupported_runs_report_status_instead_of_results() {
             });
             let bound = buffers(&lowered, &program.input, LANES);
             if let Some(run) = run(device, &lowered, &bound) {
-                assert_eq!(run.status, status::ABSENT_LANE, "wave{wave} lane {lane}");
+                assert_eq!(run.status, status::UNDEFINED, "wave{wave} lane {lane}");
             }
         }
 

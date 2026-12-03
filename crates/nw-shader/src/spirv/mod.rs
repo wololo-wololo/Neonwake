@@ -62,10 +62,12 @@ pub const MAX_LDS_BYTES: u32 = 65536;
 pub mod status {
     /// An in-range buffer access reached past the bound host buffer.
     pub const BINDING_RANGE: u32 = 1;
-    /// The host subgroup is not the guest wave: its size, or its invocations'
-    /// lane and wave numbers, differ from the guest layout.
+    /// The host subgroup is not the guest wave: its size differs from the
+    /// guest wave size (compute), or is larger than it (graphics).
     pub const WAVE_LAYOUT: u32 = 2;
-    /// A lane read named a lane the host did not launch (a partial wave).
+    /// Graphics: a lane read named a lane the host did not launch (a
+    /// partially filled wave). Compute launches every lane of its waves, so
+    /// a compute lane read sets [`UNDEFINED`] only for a lane past the wave.
     pub const ABSENT_LANE: u32 = 4;
     /// A buffer access's V# base differs from the base the host bound.
     pub const BINDING_BASE: u32 = 8;
@@ -76,6 +78,12 @@ pub mod status {
     /// [`MAX_LOOP_ITERATIONS`](super::MAX_LOOP_ITERATIONS) loop iterations and
     /// returned.
     pub const LOOP_LIMIT: u32 = 32;
+    /// Compute: an absent lane of a partial wave (one past the workgroup's
+    /// threads) had its EXEC bit set at a buffer or LDS store or an LDS
+    /// atomic. On the hardware its address and data would come from launch
+    /// state the host does not model, so the write was not performed (the
+    /// interpreter's `Machine::absent_access`). Loads are performed.
+    pub const ABSENT_ACCESS: u32 = 64;
 }
 
 /// Loop iterations one invocation may start, over all loops, before it returns
@@ -91,6 +99,12 @@ pub enum Error {
     WaveLowering(WaveLowering),
     /// A workgroup dimension is zero or the workgroup is too large.
     LocalSize,
+    /// The workgroup's last wave is partial, but the function was translated
+    /// for full waves (`InitialExec::All`, so EXEC starts all ones), which
+    /// would run its absent lanes.
+    PartialWave {
+        threads: u32,
+    },
     /// An operation outside the supported subset; `value` is its SSA number.
     Unsupported {
         value: u32,
@@ -131,12 +145,14 @@ pub enum Error {
 }
 
 /// What the host must provide to run a module. A compute pipeline must
-/// request the subgroup size of its `wave_lowering`
+/// require the subgroup size of its `wave_lowering`
 /// (`VK_EXT_subgroup_size_control`, core in 1.3; today always `wave_size`,
-/// as only `Native` is emitted) and dispatch workgroups of `local_size`; a graphics stage
-/// runs in subgroups of at most `wave_size` (a larger one sets
-/// [`status::WAVE_LAYOUT`]). Graphics operations that still depend on wave
-/// packing after translation are rejected.
+/// as only `Native` is emitted) with full subgroups, and its workgroup is
+/// `host_local_size`: one subgroup per guest wave, so guest lane identity
+/// comes from the subgroup built-ins. A graphics stage runs in subgroups of
+/// at most `wave_size` (a larger one sets [`status::WAVE_LAYOUT`]). Graphics
+/// operations that still depend on wave packing after translation are
+/// rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub stage: Stage,
@@ -147,8 +163,12 @@ pub struct Interface {
     /// ([`WaveLowering::required_subgroup`]). `None` for graphics modules,
     /// which still use the per-lane subset described above.
     pub wave_lowering: Option<WaveLowering>,
-    /// `[1, 1, 1]` for a graphics stage.
+    /// The guest workgroup. `[1, 1, 1]` for a graphics stage.
     pub local_size: [u32; 3],
+    /// The workgroup the pipeline dispatches
+    /// ([`crate::wave::host_local_size`]): `[S, waves, 1]` for compute,
+    /// `[1, 1, 1]` for a graphics stage.
+    pub host_local_size: [u32; 3],
     /// Vertex: the params it exports (bit n: `exp paramN`, a `u32x4` output
     /// at location n). Pixel: the attributes it interpolates (bit n: a
     /// per-vertex `u32x4` input at location n,
@@ -262,6 +282,14 @@ pub fn emit_compute(
 /// Only `Native` with the function's wave size is implemented; any other
 /// lowering fails with [`Error::WaveLowering`] instead of emitting a module
 /// shaped for another one.
+///
+/// The module runs each guest wave as one host subgroup of a workgroup of
+/// [`crate::wave::host_local_size`]: guest thread `W * SubgroupId +
+/// SubgroupLocalInvocationId`, an absent lane past the `local_size`
+/// threads. Absent lanes take part in ballots and lane reads and start
+/// with EXEC clear; their launch values are 0. A function translated for
+/// full waves fails with [`Error::PartialWave`] when the last wave is
+/// partial.
 pub fn emit_compute_lowered(
     function: &Function,
     plan: &ShaderResourcePlan,
@@ -343,13 +371,22 @@ fn emit(
     let invocations = local_size
         .iter()
         .try_fold(1u32, |n, &d| (d != 0).then(|| n.checked_mul(d)).flatten());
-    if !invocations.is_some_and(|n| n <= MAX_WORKGROUP_INVOCATIONS) {
+    let Some(threads) = invocations.filter(|&n| n <= MAX_WORKGROUP_INVOCATIONS) else {
         return Err(Error::LocalSize);
-    }
-    check_workgroup_sites(
-        function,
-        invocations.is_some_and(|n| n > function.wave_size),
-    )?;
+    };
+    let host_local_size = if stage == Stage::Compute {
+        let lowering = WaveLowering::Native {
+            subgroup: function.wave_size,
+        };
+        if threads % function.wave_size != 0 && !function.partial_waves {
+            return Err(Error::PartialWave { threads });
+        }
+        crate::wave::host_local_size(lowering, function.wave_size, threads)
+            .ok_or(Error::LocalSize)?
+    } else {
+        [1; 3]
+    };
+    check_workgroup_sites(function, threads > function.wave_size)?;
     let buffers = plan.info.buffers.len() as u32;
     let mut bindings = HashMap::default();
     let mut slots = HashMap::default();
@@ -416,6 +453,7 @@ fn emit(
             subgroup: function.wave_size,
         }),
         local_size,
+        host_local_size,
         params,
         targets,
         barycentric,
@@ -451,18 +489,24 @@ enum TypeKey {
 /// Builtin input values, loaded once in the entry block.
 struct Builtins {
     lane: u32,
-    /// The lanes the host launched in this subgroup, as a `u32x2` mask.
-    present: u32,
+    /// Graphics: the lanes the host launched in this subgroup, as a `u32x2`
+    /// mask. Compute launches every lane.
+    launched: Option<u32>,
     /// Those of a compute module.
     compute: Option<ComputeBuiltins>,
 }
 
+/// The guest's launch values, derived from the subgroup built-ins (see
+/// [`emit_compute_lowered`]); 0 in an absent lane.
 struct ComputeBuiltins {
     local_id: u32,
     workgroup_id: u32,
     global_id: u32,
     local_index: u32,
+    /// The guest wave: `SubgroupId`.
     wave: u32,
+    /// Whether the lane holds a thread (a bool).
+    present: u32,
 }
 
 struct Emitter<'f> {
@@ -1137,41 +1181,32 @@ impl<'f> Emitter<'f> {
         }
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
-        // Every invocation is active here, so this is the launched lanes.
-        let true_id = self.constant(Type::BOOL, 1)?;
-        let present = self.ballot(true_id)?;
         let wave_size = self.u32(self.interface.wave_size)?;
         let bad = if self.interface.stage == Stage::Compute {
-            let local_id = self.builtin(builtin::LOCAL_INVOCATION_ID, Type::U32X3)?;
-            let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
-            let global_id = self.builtin(builtin::GLOBAL_INVOCATION_ID, Type::U32X3)?;
-            let local_index = self.builtin(builtin::LOCAL_INVOCATION_INDEX, Type::U32)?;
+            // Full subgroups of the required size W, with X = W and
+            // ceil(T / W) of them, so the pair (SubgroupId,
+            // SubgroupLocalInvocationId) is a dense index of the
+            // workgroup's invocations: guest thread f = W * wave + lane.
+            // A conforming driver never sets the bit.
             let wave = self.builtin(builtin::SUBGROUP_ID, Type::U32)?;
-            let size_ok = self.icmp(op::I_EQUAL, size, wave_size)?;
-            let lane_expected = self.iop(op::U_MOD, local_index, wave_size)?;
-            let lane_ok = self.icmp(op::I_EQUAL, lane, lane_expected)?;
-            let wave_expected = self.iop(op::U_DIV, local_index, wave_size)?;
-            let wave_ok = self.icmp(op::I_EQUAL, wave, wave_expected)?;
-            let ok = self.and(size_ok, lane_ok)?;
-            let ok = self.and(ok, wave_ok)?;
+            let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
+            let compute = self.guest_launch(lane, wave, workgroup_id)?;
             self.builtins = Some(Builtins {
                 lane,
-                present,
-                compute: Some(ComputeBuiltins {
-                    local_id,
-                    workgroup_id,
-                    global_id,
-                    local_index,
-                    wave,
-                }),
+                launched: None,
+                compute: Some(compute),
             });
-            self.emit(op::LOGICAL_NOT, Type::BOOL, &[ok])?
+            self.icmp(op::I_NOT_EQUAL, size, wave_size)?
         } else {
-            // The guest packs vertices and pixels into waves as it likes, so
-            // a subgroup no larger than the wave is a partial guest wave.
+            // Every invocation is active here, so this is the launched
+            // lanes. The guest packs vertices and pixels into waves as it
+            // likes, so a subgroup no larger than the wave is a partial
+            // guest wave.
+            let true_id = self.constant(Type::BOOL, 1)?;
+            let launched = self.ballot(true_id)?;
             self.builtins = Some(Builtins {
                 lane,
-                present,
+                launched: Some(launched),
                 compute: None,
             });
             self.icmp(op::U_GREATER_THAN, size, wave_size)?
@@ -1180,6 +1215,73 @@ impl<'f> Emitter<'f> {
         let first = self.label(self.f.entry);
         inst(&mut self.body, op::BRANCH, &[first]);
         Ok(())
+    }
+
+    /// The guest launch values of the compute lane `lane` of guest wave
+    /// `wave` (see [`emit_compute_lowered`]).
+    fn guest_launch(
+        &mut self,
+        lane: u32,
+        wave: u32,
+        workgroup_id: u32,
+    ) -> Result<ComputeBuiltins, Error> {
+        let [x, y, z] = self.interface.local_size;
+        let threads = x * y * z;
+        let wave_size = self.interface.wave_size;
+        let base = self.iop_imm(op::I_MUL, wave, wave_size)?;
+        let thread = self.iop(op::I_ADD, base, lane)?;
+        let present = if threads % wave_size == 0 {
+            self.constant(Type::BOOL, 1)?
+        } else {
+            let limit = self.u32(threads)?;
+            self.icmp(op::U_LESS_THAN, thread, limit)?
+        };
+        let zero = self.u32(0)?;
+        // Launch values of an absent lane are 0 (docs/WAVE_LOWERING.md).
+        let launch = |e: &mut Self, value: u32| e.select(Type::U32, present, value, zero);
+        let id_x = self.iop_imm(op::U_MOD, thread, x)?;
+        let row = self.iop_imm(op::U_DIV, thread, x)?;
+        let id_y = self.iop_imm(op::U_MOD, row, y)?;
+        let id_z = self.iop_imm(op::U_DIV, thread, x * y)?;
+        let mut local = [0; 3];
+        let mut global = [0; 3];
+        for (c, id) in [id_x, id_y, id_z].into_iter().enumerate() {
+            local[c] = launch(self, id)?;
+            let group = self.extract(Type::U32, workgroup_id, c as u32)?;
+            let first = self.iop_imm(op::I_MUL, group, self.interface.local_size[c])?;
+            let id = self.iop(op::I_ADD, first, id)?;
+            global[c] = launch(self, id)?;
+        }
+        let local_id = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &local)?;
+        let global_id = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &global)?;
+        let local_index = launch(self, thread)?;
+        Ok(ComputeBuiltins {
+            local_id,
+            workgroup_id,
+            global_id,
+            local_index,
+            wave,
+            present,
+        })
+    }
+
+    /// Compute: the EXEC operand `exec` of a per-lane memory write with
+    /// absent lanes removed; an absent lane whose bit is set sets
+    /// [`status::ABSENT_ACCESS`]. Other stages, and groups of full waves:
+    /// `exec`.
+    fn present_exec(&mut self, exec: u32) -> Result<u32, Error> {
+        let Some(compute) = &self.builtins().compute else {
+            return Ok(exec);
+        };
+        let present = compute.present;
+        let threads: u32 = self.interface.local_size.iter().product();
+        if threads.is_multiple_of(self.interface.wave_size) {
+            return Ok(exec);
+        }
+        let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[present])?;
+        let absent_active = self.and(exec, absent)?;
+        self.flag(absent_active, status::ABSENT_ACCESS)?;
+        self.and(exec, present)
     }
 
     fn ballot(&mut self, condition: u32) -> Result<u32, Error> {
@@ -1266,7 +1368,7 @@ impl<'f> Emitter<'f> {
         inst(&mut header, op::ENTRY_POINT, &entry);
         match self.interface.stage {
             Stage::Compute => {
-                let [x, y, z] = self.interface.local_size;
+                let [x, y, z] = self.interface.host_local_size;
                 inst(
                     &mut header,
                     op::EXECUTION_MODE,
@@ -1618,6 +1720,16 @@ impl<'f> Emitter<'f> {
             args.push(self.arg(a)?);
         }
         self.flag_undefined(data.op, t, &data.args, &mut args)?;
+        // Every per-lane memory write's last operand is its EXEC bit. Loads
+        // have no side effect: an absent lane loads what its registers
+        // address, as on the hardware.
+        if matches!(
+            data.op,
+            Op::BufferStore { .. } | Op::LdsStore { .. } | Op::LdsAtomic { .. }
+        ) && let Some(exec) = args.last_mut()
+        {
+            *exec = self.present_exec(*exec)?;
+        }
         let simple = match data.op {
             Op::IAdd => Some(op::I_ADD),
             Op::ISub => Some(op::I_SUB),
@@ -1864,16 +1976,22 @@ impl<'f> Emitter<'f> {
             // shuffle too: `OpGroupNonUniformBroadcast` takes a non-constant
             // lane only with `subgroupBroadcastDynamicId`.
             Op::ReadLane | Op::Shuffle => {
-                // `mask_bit` reads bit `lane & 31` of a word, so a lane at or
-                // past the wave would alias a launched one: check it first,
-                // as the interpreter stops there too.
-                let present = self.builtins().present;
+                // A lane past the wave is undefined, as the interpreter
+                // reports. Graphics: `mask_bit` reads bit `lane & 31` of a
+                // word, so a lane at or past the wave would alias a launched
+                // one: check it first. Compute launches every lane of the
+                // wave, absent ones included.
                 let wave = self.u32(self.interface.wave_size)?;
                 let in_wave = self.icmp(op::U_LESS_THAN, args[1], wave)?;
-                let launched = self.mask_bit(present, args[1])?;
-                let readable = self.emit(op::LOGICAL_AND, Type::BOOL, &[in_wave, launched])?;
-                let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[readable])?;
-                self.flag(absent, status::ABSENT_LANE)?;
+                if let Some(launched) = self.builtins().launched {
+                    let launched = self.mask_bit(launched, args[1])?;
+                    let readable = self.emit(op::LOGICAL_AND, Type::BOOL, &[in_wave, launched])?;
+                    let absent = self.emit(op::LOGICAL_NOT, Type::BOOL, &[readable])?;
+                    self.flag(absent, status::ABSENT_LANE)?;
+                } else {
+                    let outside = self.emit(op::LOGICAL_NOT, Type::BOOL, &[in_wave])?;
+                    self.flag(outside, status::UNDEFINED)?;
+                }
                 // Never name a lane past the subgroup, whose result is undefined.
                 let zero = self.u32(0)?;
                 let lane = self.select(Type::U32, in_wave, args[1], zero)?;
@@ -1901,12 +2019,17 @@ impl<'f> Emitter<'f> {
                         self.emit_to(op::COPY_OBJECT, type_id, id, &[index]);
                         return Ok(());
                     }
+                    // The host subgroup is the guest wave, by construction.
                     SystemValue::SubgroupId => {
-                        // The prologue checked that the host subgroup id is
-                        // the guest wave.
-                        let index = b.local_index;
-                        let wave = self.u32(self.interface.wave_size)?;
-                        self.emit_to(op::U_DIV, type_id, id, &[index, wave]);
+                        let wave = b.wave;
+                        self.emit_to(op::COPY_OBJECT, type_id, id, &[wave]);
+                        return Ok(());
+                    }
+                    SystemValue::LanePresent => {
+                        let present = b.present;
+                        let one = self.u32(1)?;
+                        let zero = self.u32(0)?;
+                        self.emit_to(op::SELECT, type_id, id, &[present, one, zero]);
                         return Ok(());
                     }
                     _ => return Err(self.unsupported(v)),
@@ -3124,7 +3247,8 @@ fn stage_supports(stage: Stage, op: Op) -> bool {
             | SystemValue::WorkgroupId(_)
             | SystemValue::GlobalInvocationId(_)
             | SystemValue::LocalInvocationIndex
-            | SystemValue::SubgroupId => compute,
+            | SystemValue::SubgroupId
+            | SystemValue::LanePresent => compute,
             SystemValue::VertexIndex | SystemValue::InstanceIndex => stage == Stage::Vertex,
             SystemValue::FragCoord(c) => stage == Stage::Pixel && c < 4,
             SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,

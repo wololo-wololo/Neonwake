@@ -107,6 +107,9 @@ pub struct Details {
     pub required_subgroup_stages: u32,
     /// Most subgroups one compute workgroup can have.
     pub max_workgroup_subgroups: u32,
+    /// `maxComputeWorkGroupSize` and `maxComputeWorkGroupInvocations`.
+    pub max_workgroup_size: [u32; 3],
+    pub max_workgroup_invocations: u32,
     /// `subgroupQuadOperationsInAllStages`. Recorded only: quad operations
     /// are always available in the fragment stage, which is all Quad-wave
     /// needs.
@@ -149,6 +152,9 @@ impl Details {
             quad_control: feature("shaderQuadControl"),
             demote_to_helper: feature("shaderDemoteToHelperInvocation"),
             fragment_stores_and_atomics: feature("fragmentStoresAndAtomics"),
+            max_workgroup_size: self.max_workgroup_size,
+            max_workgroup_invocations: self.max_workgroup_invocations,
+            max_workgroup_subgroups: self.max_workgroup_subgroups,
         }
     }
 }
@@ -544,6 +550,8 @@ impl Context {
             subgroup_operations: properties11.subgroup_supported_operations.as_raw(),
             required_subgroup_stages: properties13.required_subgroup_size_stages.as_raw(),
             max_workgroup_subgroups: properties13.max_compute_workgroup_subgroups,
+            max_workgroup_size: limits.max_compute_work_group_size,
+            max_workgroup_invocations: limits.max_compute_work_group_invocations,
             quad_operations_in_all_stages: properties11.subgroup_quad_operations_in_all_stages
                 == vk::TRUE,
             mesh: has_mesh.then_some(MeshLimits {
@@ -611,6 +619,8 @@ mod tests {
                 subgroup_operations: 0,
                 required_subgroup_stages: 0,
                 max_workgroup_subgroups: 0,
+                max_workgroup_size: [0; 3],
+                max_workgroup_invocations: 0,
                 quad_operations_in_all_stages: false,
                 mesh: None,
                 max_storage_buffer_range: 0,

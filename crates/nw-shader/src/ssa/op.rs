@@ -369,6 +369,11 @@ pub enum SystemValue {
     GlobalInvocationId(u8),
     /// Wave index within the workgroup.
     SubgroupId,
+    /// Compute: 1 if the lane holds one of the workgroup's threads, 0 if it is
+    /// an absent lane of a partial wave. Every compute wave has all of its
+    /// lanes; absent ones start with their EXEC bit clear
+    /// ([`crate::translate::InitialExec::Present`]).
+    LanePresent,
     VertexIndex,
     InstanceIndex,
     PrimitiveId,

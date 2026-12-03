@@ -118,7 +118,9 @@ range at the address, evict them all. A failed compilation caches nothing, and
 options without a dense, unique user-data prefix starting at s0 and ending before
 VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
 entry EXEC words as unknown: a partial wave must not prune a live resource branch
-or supply a guessed descriptor base. Unevaluable branch conditions retain both
+or supply a guessed descriptor base. A compute caller chooses `TranslateOptions::initial_exec`
+with `InitialExec::compute(W, T)` for the workgroup it lowers: a full-wave translation
+of a group whose last wave is partial fails emission (`Error::PartialWave`). Unevaluable branch conditions retain both
 bindings; unresolved resource addresses fail explicitly. The legacy research
 planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
 user data and table words come from the run's control binding, and each V# base
@@ -165,10 +167,13 @@ guest wave. The pipeline requires a subgroup size equal to the wave size
 (`subgroupSizeControl`). That is the `Native` wave lowering. The module's
 `Interface::wave_lowering` records it, and `nw_shader::wave::select` decides per
 device which lowering a program needs (see [WAVE_LOWERING.md](WAVE_LOWERING.md)). A
-module runs only where its lowering is the one selected. The module's prologue compares the subgroup size, lane
-and subgroup numbers with the local invocation index. Host waves that don't match
-the guest layout set a status bit, as does a lane read from a lane the host didn't
-launch (a partial wave). Modules declare `MaximallyReconvergesKHR`
+module runs only where its lowering is the one selected. A compute module's host
+workgroup is one full subgroup per guest wave, and the prologue derives each guest
+lane's thread, presence and launch values from `SubgroupId` and
+`SubgroupLocalInvocationId`. Lanes past the workgroup's threads exist, start with EXEC
+clear and have launch values 0 (see WAVE_LOWERING.md, WP2). A subgroup of another size
+sets `WAVE_LAYOUT`. In a graphics stage, a lane read from a lane the host didn't launch
+sets `ABSENT_LANE`. Modules declare `MaximallyReconvergesKHR`
 (`VK_KHR_shader_maximal_reconvergence`), so lanes that leave a divergent selection
 run its merge together, as in the interpreter, and a later lane operation sees the
 whole wave. A lane read, whose lane is a guest value rather than a constant, lowers
@@ -267,7 +272,8 @@ address computation is still lowered, a program with `s_load` needs `shaderInt64
 `emit_compute` first runs `ssa::verify` and checks each operation's operand types,
 including buffer accesses, so a function built or edited outside the translator is
 rejected (`Error::Invalid` or `Error::Unsupported`) instead of lowered to invalid
-SPIR-V. A lane read past the wave sets `ABSENT_LANE` and reads lane 0.
+SPIR-V. A lane read past the wave sets `UNDEFINED` in compute (`ABSENT_LANE` in a
+graphics stage) and reads lane 0.
 
 `guest::run_compute` binds guest memory: bindings with the same base, length and
 words share one host buffer, so a store through one is seen through the other, and
@@ -529,8 +535,9 @@ values computed in the test.
 - Aliased bindings: the load and store V#s name one guest buffer; both bindings
   read back the interpreter's result. Partially overlapping bindings are rejected.
 - Negative runs that must set `BINDING_RANGE`, `BINDING_BASE` (also for scalar
-  loads, with a moved and an unaligned base), `ABSENT_LANE`
-  (a lane outside the launched lanes, and a lane past a full wave),
+  loads, with a moved and an unaligned base); a lane read of an absent lane in a
+  4-thread group, which succeeds and reads 0; a lane read past a full wave
+  (`UNDEFINED`);
   `UNDEFINED` (a shift by a guest value, made by editing the SSA) and
   `LOOP_LIMIT` (an endless guest loop).
 

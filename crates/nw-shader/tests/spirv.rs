@@ -14,6 +14,7 @@ use nw_shader::{
         asm::*,
         compile_planned, float_programs, graphics_programs,
         int_programs::{self, IntProgram},
+        partial_waves,
     },
     translate::TranslateOptions,
 };
@@ -399,6 +400,20 @@ fn every_fixture_validates_for_vulkan_1_3() {
         for program in int_programs::all(wave) {
             let module = lower_program(&program, wave);
             validate(&format!("{}-wave{wave}", program.name), &module);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn partial_wave_fixtures_validate_for_vulkan_1_3() {
+    for wave in [32, 64] {
+        for program in partial_waves::all(wave) {
+            let (function, plan) = compile_test(&program.io_test(wave));
+            let module =
+                spirv::emit_compute(&function, &plan, program.shape, program.lds_bytes).unwrap();
+            let [x, y, z] = program.shape;
+            validate(&format!("{}-{x}x{y}x{z}-wave{wave}", program.name), &module);
         }
     }
 }

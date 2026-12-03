@@ -51,10 +51,31 @@ pub enum InputValue {
 /// Initial EXEC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialExec {
-    /// Every invocation that runs is active (compute, vertex).
+    /// Every invocation that runs is active (vertex; compute when every wave
+    /// of the workgroup is full, so EXEC starts as the constant `true` the
+    /// optimizer can fold).
     All,
     /// Active where the system value is zero (pixel helper invocations).
     NotSystem(SystemValue),
+    /// Compute with a partial wave: active where the lane holds a thread
+    /// ([`SystemValue::LanePresent`]). Every lane of a compute wave exists,
+    /// so the absent lanes start inactive, as on the hardware. The function
+    /// records it ([`crate::ssa::Function::partial_waves`]); the emitter
+    /// refuses a workgroup with a partial wave without it.
+    Present,
+}
+
+impl InitialExec {
+    /// The initial EXEC of a compute workgroup of `threads` threads in waves
+    /// of `wave_size` lanes: [`Self::All`] when every wave is full,
+    /// [`Self::Present`] otherwise.
+    pub const fn compute(wave_size: u32, threads: u32) -> Self {
+        if wave_size != 0 && threads.is_multiple_of(wave_size) {
+            Self::All
+        } else {
+            Self::Present
+        }
+    }
 }
 
 /// The float controls of SPI_SHADER_PGM_RSRC1 / COMPUTE_PGM_RSRC1.
@@ -211,13 +232,15 @@ pub mod rewrites {
     /// otherwise, as the lazy arm of a select
     /// ([`crate::ssa::Function::lazy_selects`]).
     pub const HALF_FMA_FAST: u32 = 1 << 4;
-    /// Not an optimisation: s_cbranch_execz/execnz look only at the lanes
-    /// the host runs (present at entry). The guest may enable every lane
-    /// of its wave (`s_mov_b64 exec, -1`); on the hardware those lanes
-    /// exist and clear their bits again, here a lane the host lacks (a
-    /// partial wave, wave64 on a 32-lane host) never does, and a waterfall
-    /// loop waiting for EXEC to empty would never end. The EXEC words keep
-    /// the guest's bits (the hardware reads them back as written).
+    /// Not an optimisation: in graphics stages, s_cbranch_execz/execnz look
+    /// only at the lanes the host runs (present at entry). The guest may
+    /// enable every lane of its wave (`s_mov_b64 exec, -1`); on the hardware
+    /// those lanes exist and clear their bits again, here a lane the host
+    /// lacks (a partially filled wave) never does, and a waterfall loop
+    /// waiting for EXEC to empty would never end. The EXEC words keep the
+    /// guest's bits (the hardware reads them back as written). Compute
+    /// ([`InitialExec::Present`]) never needs it: every lane of its waves
+    /// exists, so EXEC tests read the real words.
     pub const PRESENT_EXEC: u32 = 1 << 5;
     /// The NaN an f32 add/sub/mul/fma returns is chosen among the sources
     /// off the result's dependency chain, and the result passes through one
@@ -710,7 +733,17 @@ pub fn translate_structured(
             reason,
         });
     }
+    // Only compute waves have absent lanes (docs/WAVE_LOWERING.md).
+    let partial_waves = options.initial_exec == InitialExec::Present;
+    if partial_waves && options.stage != Stage::Compute {
+        return Err(TranslateError::Unsupported {
+            pc: 0,
+            opcode: "initial EXEC".into(),
+            reason: format!("absent lanes in a {:?} program", options.stage),
+        });
+    }
     let mut func = Function::new(options.wave_size, options.stage, program.address);
+    func.partial_waves = partial_waves;
     let entry = func.new_block();
     func.entry = entry;
     func.order.push(entry);
@@ -834,13 +867,15 @@ impl<'a> Translator<'a> {
             let v = self.input_value(input);
             self.b().set_reg(Reg::Vgpr(reg), v);
         }
+        let zero_test = |t: &mut Self, sv, predicate| {
+            let s = t.b().emit(Op::SystemValue(sv), Type::U32, vec![]);
+            let zero = t.b().u32(0);
+            t.b().icmp(predicate, s, zero)
+        };
         let exec = match opts.initial_exec {
             InitialExec::All => self.b().bool(true),
-            InitialExec::NotSystem(sv) => {
-                let s = self.b().emit(Op::SystemValue(sv), Type::U32, vec![]);
-                let zero = self.b().u32(0);
-                self.b().icmp(ICmp::Eq, s, zero)
-            }
+            InitialExec::NotSystem(sv) => zero_test(self, sv, ICmp::Eq),
+            InitialExec::Present => zero_test(self, SystemValue::LanePresent, ICmp::Ne),
         };
         self.b().set_reg(Reg::SgprBit(Reg::EXEC), exec);
         let (lo, hi) = self.b().ballot(exec);
@@ -848,13 +883,16 @@ impl<'a> Translator<'a> {
         self.b().set_reg(Reg::Sgpr(Reg::EXEC), lo);
         self.b().set_reg(Reg::Sgpr(Reg::EXEC + 1), hi);
         if opts.rewrites & rewrites::PRESENT_EXEC != 0 {
-            self.present = Some(match opts.initial_exec {
-                InitialExec::All => (lo, hi),
+            self.present = match opts.initial_exec {
+                InitialExec::All => Some((lo, hi)),
                 InitialExec::NotSystem(_) => {
                     let all = self.b().bool(true);
-                    self.b().ballot(all)
+                    Some(self.b().ballot(all))
                 }
-            });
+                // Every lane of a compute wave exists: EXEC tests read the
+                // real words.
+                InitialExec::Present => None,
+            };
         }
     }
 

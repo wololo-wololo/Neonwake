@@ -11,7 +11,7 @@ use nw_shader::{
     spirv,
     ssa::Stage,
     testing::{asm::*, int_programs::store, raw_buffer_descriptor},
-    translate::{FloatMode, InputValue, TranslateOptions},
+    translate::{FloatMode, InitialExec, InputValue, TranslateOptions},
     wave::WaveLowering,
 };
 use std::sync::Arc;
@@ -431,8 +431,20 @@ fn partial_entry_exec_cannot_prune_resource_branches() {
         lds_bytes: 0,
         wave: WaveLowering::Native { subgroup: 32 },
     };
-    let lowered = ModuleCache::new()
-        .module(&mem, mapping, range, &options(), lowering)
+    // A one-thread group has a partial wave: options for full waves are
+    // refused, rather than running the absent lanes.
+    let mut cache = ModuleCache::new();
+    assert_eq!(
+        cache
+            .module(&mem, mapping, range, &options(), lowering)
+            .err(),
+        Some(Error::Emit(spirv::Error::PartialWave { threads: 1 }))
+    );
+    let mut options = options();
+    options.initial_exec = InitialExec::compute(32, 1);
+    assert_eq!(options.initial_exec, InitialExec::Present);
+    let lowered = cache
+        .module(&mem, mapping, range, &options, lowering)
         .unwrap();
     let source = Snapshot::capture(&mem, mapping, range).unwrap();
     let left = raw_buffer_descriptor(0x2_0000_0000, 4);
