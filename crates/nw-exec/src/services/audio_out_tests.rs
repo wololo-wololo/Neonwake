@@ -573,3 +573,38 @@ fn host_sink_completes_from_the_device() {
     }
     assert_eq!(ports.close(h), Ok(None));
 }
+
+/// A port keeps its copy buffer across blocks, so only its first block
+/// allocates, and `has_pending` (an O(1) count) follows every way a blocked
+/// caller leaves: progress, close and drain.
+#[test]
+fn copy_buffer_is_reused_and_blocked_count_is_exact() {
+    let mut r = rig(1);
+    let f = stereo(256);
+    let (a, b) = (r.ports.open(f).unwrap(), r.ports.open(f).unwrap());
+    assert_eq!(r.out(a, Some(&granule(f, 1)), 0), Ok(Step::Done));
+    assert_eq!(r.out(a, Some(&granule(f, 2)), 1), Ok(Step::Blocked));
+    let first = r.ports.ports[&a].copy.as_ptr();
+    assert!(r.ports.has_pending());
+    r.play(0, 1);
+    assert_eq!(r.progress(), vec![(1, Ok(()))]);
+    assert!(!r.ports.has_pending());
+    // The answered port still holds its buffer's capacity for the next block.
+    assert!(r.ports.ports[&a].copy.capacity() >= f.granule_bytes());
+    assert_eq!(r.out(a, Some(&granule(f, 3)), 2), Ok(Step::Blocked));
+    assert_eq!(r.ports.ports[&a].copy.as_ptr(), first);
+    assert_eq!(r.ports.ports[&a].copy, granule(f, 3));
+    assert_eq!(r.ports.close(a), Ok(Some(2)));
+    assert!(!r.ports.has_pending());
+    assert_eq!(r.out(b, Some(&granule(f, 4)), 3), Ok(Step::Done));
+    assert_eq!(r.out(b, None, 4), Ok(Step::Blocked));
+    assert_eq!(r.ports.drain(), vec![4]);
+    assert!(!r.ports.has_pending());
+    assert_eq!(r.out(b, None, 5), Ok(Step::Blocked));
+    assert!(r.ports.has_pending());
+    r.play(1, 1);
+    assert_eq!(r.progress(), vec![(5, Ok(()))]);
+    assert!(!r.ports.has_pending());
+    let queued = r.device(0).lock().unwrap().granules.clone();
+    assert_eq!(queued, vec![granule(f, 1), granule(f, 2)]);
+}
