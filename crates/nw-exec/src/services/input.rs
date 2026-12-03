@@ -255,7 +255,7 @@ impl Local {
     /// | 16..24 | this handle's sample number, from 1 (u64) |
     /// | 24..32 | `now_ns`, the guest monotonic time of the read (u64) |
     ///
-    /// Disconnected reads have zero controls; intercepted reads neutral ones.
+    /// Disconnected and intercepted reads have neutral controls.
     pub fn read(
         &mut self,
         handle: u64,
@@ -275,14 +275,7 @@ impl Local {
             return Err(Error::Host);
         }
         let (controls, flags) = match sample {
-            Sample::Disconnected => (
-                Controls {
-                    buttons: 0,
-                    sticks: [0; 4],
-                    triggers: [0; 2],
-                },
-                0,
-            ),
+            Sample::Disconnected => (NEUTRAL, 0),
             Sample::Connected {
                 controls,
                 focused: true,
@@ -290,7 +283,7 @@ impl Local {
             Sample::Connected { focused: false, .. } => (NEUTRAL, CONNECTED | INTERCEPTED),
         };
         let open = self.open[slot].as_mut().ok_or(Error::Host)?;
-        open.samples += 1;
+        open.samples = open.samples.checked_add(1).ok_or(Error::Host)?;
         let mut record = [0; STATE_LEN];
         record[..4].copy_from_slice(&controls.buttons.to_le_bytes());
         record[4..8].copy_from_slice(&controls.sticks);
@@ -375,18 +368,38 @@ impl Source for Fixture {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+const _: () = assert!(PORTS == nw_host::xinput::PORTS);
+
+/// How long a port the host reported empty stays disconnected before the
+/// host is asked again. XInput re-enumerates devices when an empty slot is
+/// read, so polling one every frame would stall the driver thread.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const REPROBE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a port last seen empty at `empty` must be asked again at `now`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn due(empty: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    empty.is_none_or(|at| now.saturating_duration_since(at) >= REPROBE)
+}
+
 /// The supported host input source: XInput gamepads, ports 0 to 3. Focus
 /// is the window owner's flag; it starts unfocused, so input reaches the
-/// guest only after the host window reports focus.
+/// guest only after the host window reports focus. A connected port is
+/// read every time; an empty one again only after [`REPROBE`].
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub struct Host {
     focus: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    empty: [Option<std::time::Instant>; PORTS as usize],
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl Host {
     /// `focus` is set by the host window's owner while it has focus.
     pub fn new(focus: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self { focus }
+        Self {
+            focus,
+            empty: [None; PORTS as usize],
+        }
     }
 }
 /// Maps a host gamepad: buttons by position, sticks with y pointing down
@@ -400,22 +413,40 @@ fn host_controls(pad: &nw_host::xinput::Gamepad) -> Controls {
         .fold(0, |bits, (i, _)| bits | 1 << i);
     let axis = |v: i16| ((i32::from(v) + 32768) >> 8) as u8;
     let [lx, ly, rx, ry] = pad.sticks;
+    // Negating y keeps 0 at 128; MIN saturates to MAX, so up is 0, down 255.
     Controls {
         buttons,
-        sticks: [axis(lx), 255 - axis(ly), axis(rx), 255 - axis(ry)],
+        sticks: [
+            axis(lx),
+            axis(ly.saturating_neg()),
+            axis(rx),
+            axis(ry.saturating_neg()),
+        ],
         triggers: pad.triggers,
     }
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl Source for Host {
     fn sample(&mut self, port: u8) -> Result<Sample, Error> {
+        let empty = self.empty.get_mut(port as usize).ok_or(Error::Host)?;
+        let now = std::time::Instant::now();
+        if !due(*empty, now) {
+            return Ok(Sample::Disconnected);
+        }
         Ok(
             match nw_host::xinput::read(port).map_err(|_| Error::Host)? {
-                None => Sample::Disconnected,
-                Some(pad) => Sample::Connected {
-                    controls: host_controls(&pad),
-                    focused: self.focus.load(std::sync::atomic::Ordering::Acquire),
-                },
+                None => {
+                    *empty = Some(now);
+                    Sample::Disconnected
+                }
+                Some(pad) => {
+                    *empty = None;
+                    Sample::Connected {
+                        controls: host_controls(&pad),
+                        // The flag publishes no other data.
+                        focused: self.focus.load(std::sync::atomic::Ordering::Relaxed),
+                    }
+                }
             },
         )
     }

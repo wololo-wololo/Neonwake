@@ -85,6 +85,26 @@ fn users_come_from_the_profile_in_login_order() {
 }
 
 #[test]
+fn a_full_profile_lists_every_user() {
+    let users = [(9, 3), (8, 2), (7, 1), (6, 0)];
+    let mut l = local(&users, &[]);
+    l.user_init().unwrap();
+    let (record, count) = l.user_list().unwrap();
+    assert_eq!(count, 4);
+    for (chunk, (id, _)) in record.as_chunks::<4>().0.iter().zip(users) {
+        assert_eq!(u32::from_le_bytes(*chunk), id);
+    }
+}
+
+#[test]
+fn sample_counter_overflow_is_a_host_failure() {
+    let mut l = ready(&[(10, 0)], &[]);
+    let h = l.open(10).unwrap();
+    l.open[0].as_mut().unwrap().samples = u64::MAX;
+    assert_eq!(l.read(h, 0), Err(Error::Host));
+}
+
+#[test]
 fn input_needs_a_host_source_and_initialization() {
     let mut none = Local::new(Profile::new(&[(1, 0)]).unwrap(), None);
     assert_eq!(none.input_init(), Err(Errno::ENODEV));
@@ -135,7 +155,7 @@ fn no_device_is_always_connected() {
     let mut l = ready(&[(10, 3)], &[step(0, 0, connected(PRESS, true))]);
     let h = l.open(10).unwrap();
     for n in 1..=5 {
-        assert_eq!(read(&mut l, h, 7), (0, [0; 4], [0; 2], 0, n, 7));
+        assert_eq!(read(&mut l, h, 7), (0, [128; 4], [0; 2], 0, n, 7));
     }
 }
 
@@ -152,7 +172,8 @@ fn reads_follow_the_fixture_connection_and_focus() {
     let h = l.open(10).unwrap();
     let pressed = (PRESS.buttons, PRESS.sticks, PRESS.triggers);
     let neutral = (0, [128; 4], [0; 2]);
-    let off = (0, [0; 4], [0; 2]);
+    // Disconnected reads neutral too; only the flags differ.
+    let off = (0, [128; 4], [0; 2]);
     let expected = [
         (off, 0),
         (off, 0),
@@ -311,7 +332,7 @@ mod host {
         let all = Gamepad {
             buttons: BUTTONS.iter().fold(0, |a, b| a | b),
             triggers: [3, 250],
-            sticks: [i16::MIN, i16::MAX, 0, -1],
+            sticks: [i16::MIN, i16::MAX, 0, 0],
         };
         let c = host_controls(&all);
         assert_eq!(c.buttons, buttons::ALL);
@@ -321,9 +342,29 @@ mod host {
         let down = Gamepad {
             buttons: 0,
             triggers: [0; 2],
-            sticks: [i16::MAX, i16::MIN, -1, 0],
+            sticks: [i16::MAX, i16::MIN, -1, 1],
         };
         assert_eq!(host_controls(&down).sticks, [255, 255, 127, 127]);
+        let rest = Gamepad {
+            buttons: 0,
+            triggers: [0; 2],
+            sticks: [0; 4],
+        };
+        assert_eq!(host_controls(&rest).sticks, [128; 4]);
+    }
+
+    #[test]
+    fn empty_host_ports_are_asked_again_only_after_the_reprobe_interval() {
+        let t = std::time::Instant::now();
+        assert!(due(None, t));
+        assert!(!due(Some(t), t));
+        assert!(!due(
+            Some(t),
+            t + REPROBE - std::time::Duration::from_nanos(1)
+        ));
+        assert!(due(Some(t), t + REPROBE));
+        // A clock that seems to go back never skips forever.
+        assert!(!due(Some(t + REPROBE), t));
     }
 
     /// Real host call: whatever is plugged in, a port reads either
