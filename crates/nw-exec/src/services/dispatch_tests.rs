@@ -2223,7 +2223,12 @@ fn a_posix_seek_answered_after_cancellation_writes_no_errno() {
         .abort(sealed, Error::Cancelled)
         .map_err(|e| e.1)
         .unwrap();
-    assert_eq!(seek.join().unwrap(), Err(Error::Cancelled));
+    // The seeker wakes cancelled, or sees the abort first.
+    let seeked = seek.join().unwrap();
+    assert!(
+        matches!(seeked, Err(Error::Cancelled | Error::Closed)),
+        "{seeked:?}"
+    );
     // The reader was answered before the cancellation, or is cancelled.
     let _ = read.join().unwrap();
     d.dispatcher.drain().unwrap();
