@@ -1208,7 +1208,9 @@ fn threads(rounds: usize) -> Result<(), nw_exec::Error> {
             stack_bytes: 16 << 10,
             guard_bytes: 16 << 10,
         };
-        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)?;
+        // Failure aborts this private Memory; no caller retries its addresses.
+        let pool = ThreadPool::new(&memory, plan, &[&TEMPLATE.to_le_bytes()], config)
+            .map_err(|error| error.error())?;
         let coordinator = Coordinator::start(
             ModelPort::new(memory.clone()),
             AddressMode::CheckedTranslated,
@@ -1654,12 +1656,11 @@ fn threads_bench() -> Result<(), nw_exec::Error> {
         stack_bytes: 16 << 10,
         guard_bytes: 16 << 10,
     };
-    let pool = Arc::new(Mutex::new(ThreadPool::new(
-        &memory,
-        plan,
-        &[&7u64.to_le_bytes()],
-        config,
-    )?));
+    // Failure aborts this private Memory; no caller retries its addresses.
+    let pool = Arc::new(Mutex::new(
+        ThreadPool::new(&memory, plan, &[&7u64.to_le_bytes()], config)
+            .map_err(|error| error.error())?,
+    ));
     let coordinator = Coordinator::start(
         ModelPort::new(memory.clone()),
         AddressMode::CheckedTranslated,

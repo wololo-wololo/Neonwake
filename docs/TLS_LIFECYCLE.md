@@ -113,12 +113,21 @@ wrongly sized templates return `Template`; zeroes are never substituted.
 
 Creation publishes nothing until every slot is mapped and a mapping-table read
 shows the window holds only the pool's own mappings, so every guard gap is a hole.
-Any failure unmaps and frees everything already created. If cleanup also fails the
-result is `Rollback { cause, cleanup }`; the pool does not retry, and only
-`Memory::shutdown` reclaims the leftovers. They never become a usable pool.
-Creation also fails with `Memory(Busy)` while another thread is building a mapping
-or holds a mapping snapshot. That failure is rolled back and transient: retry once
-the other operation finishes.
+On failure, `ThreadPool::new` returns `PoolCreateError`. Its `error()` reports the
+original error, or `Rollback { cause, cleanup }` when cleanup also failed. The
+error retains every unfinished backing/mapping record: `pending_regions()` counts
+them and `retry_cleanup()` retries without waiting. After the blocking mapping
+snapshot or backing lease is released, finish cleanup before retrying pool
+creation at the same addresses. Successfully released records are removed; an
+unmapped backing whose free failed stays owned for the next attempt. This costs
+O(T) time per retry and O(T) retained metadata for at most 128 regions.
+
+No failed construction becomes a usable pool. Dropping `PoolCreateError` makes one
+best-effort cleanup attempt; if that is still blocked, the resources remain in
+`Memory` until shutdown. Dropping the error does not prove rollback completed.
+There is deliberately no automatic conversion that discards cleanup ownership
+into the Copy TLS `Error`. Callers that abort the whole memory may report
+`error()` explicitly; callers that continue must retain and retry the owner.
 
 `start()` takes the lowest free slot (64-bit busy mask), copies the shared block
 image (templates, explicit zero tail and padding, DTV generation), patches the

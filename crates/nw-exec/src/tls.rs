@@ -16,7 +16,8 @@ pub use entry::{
     MAX_ENTRY_FRAME_BYTES, MAX_ENTRY_STRINGS, RETURN_SENTINEL,
 };
 pub use pool::{
-    DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, ThreadBlock, ThreadPool,
+    DEFAULT_STACK_BYTES, MAX_STACK_BYTES, MAX_THREAD_SLOTS, PoolConfig, PoolCreateError,
+    ThreadBlock, ThreadPool,
 };
 
 /// Hard upper bounds. A caller's [`TlsCaps`] may be lower, never higher.
@@ -74,8 +75,8 @@ pub enum Error {
     UnbalancedReturn,
     Memory(nw_memory::Error),
     /// The operation failed with `cause`, and releasing its partial work also
-    /// failed with `cleanup`. The leftover memory is not retried by the pool;
-    /// only `Memory::shutdown` reclaims it.
+    /// failed with `cleanup`. Pool construction retains the unfinished resource
+    /// ownership in `PoolCreateError` for explicit retry.
     Rollback {
         cause: nw_memory::Error,
         cleanup: nw_memory::Error,
