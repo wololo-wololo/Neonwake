@@ -63,6 +63,12 @@ Sparse-loading tests add a workspace-only dev dependency from `nw-loader` to
 `nw-host`, enabling its explicit `fault-injection` test harness. Runtime dependencies
 do not enable that feature. It adds no third-party package or OS binding.
 
+`nw-loader` has a `test-fixtures` feature that exposes its authored synthetic
+container builders (`container::test_fixtures`) for other crates' tests. Its own
+tests use the same module. `nw-exec` enables it only as a dev dependency, for the
+#67 preflight tests over real linkage reports. Runtime builds never enable it,
+and it adds no third-party package.
+
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay
 consumer uses canonical host memory. No third-party Rust dependency was added.
