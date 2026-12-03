@@ -160,70 +160,208 @@ The fixes use independently written checks and authored fixtures.
 
 ## NGG stage registers
 
-`nw_gpu::ngg` decodes the NGG primitive-shader stage of a draw for #88. The
-decoder itself still keeps no graphics register state. `NggRegisters::apply`
-folds its `SetRegisters` commands and `CLEAR_STATE` into the eleven registers
-below, and `NggStage::decode` validates them. `CLEAR_STATE` makes the context
-registers missing, because their defaults are chosen by the driver. SH and
-uconfig values are kept. A register that is missing fails with
-`NggError::Missing`. A value outside the subset fails with
-`NggError::Unsupported`, which names the register, the field and its value.
-Nothing is defaulted.
+`nw_gpu::ngg` decodes the NGG primitive-shader stage of a draw for #88, following
+the [guest NGG contract](NGG_CONTRACT.md). The command decoder itself still keeps
+no graphics register state:
 
-Offsets and fields come from Mesa's
-[`gfx103.json`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/amd/registers/gfx103.json).
-Their meanings come from Mesa's NGG programming: radeonsi
-`gfx/si_state_shaders.cpp` (`gfx10_shader_ngg`), radv `radv_cmd_buffer.c`
-(`radv_emit_vgt_shader_config_gfx6`), radv `radv_shader.c` and
-`ac_shader_util.{c,h}`.
+- `NggRegisters::apply` folds the twenty registers below from `SetRegisters`
+  commands and `CLEAR_STATE`. Fold only **graphics-queue** submissions: compute
+  SH writes belong to another pipe.
+- `CLEAR_STATE` puts every context register in a `Cleared` state that reads as
+  its clear-state value (`NggRegister::clear_state`). SH and uconfig values are
+  kept. See "Clear state" below.
+- `NggStage::decode` validates the registers. A register never written nor
+  cleared fails with `NggError::Missing`. A reserved, invalid or unmodelled
+  value fails with `NggError::Unsupported`, which names the register, the field
+  and its value. Nothing else is defaulted.
 
-| Register (space, offset; byte address) | Decoded | Rejected |
+**Decoder and policy are separate.** The decoder stays true to the hardware: it
+rejects only encodings that are reserved, invalid, or hardware state nothing
+models. What the mesh lowering supports is the contract's v1 policy, and
+`nw_shader::module_cache::check_mesh` enforces it with named errors. The policy
+will widen as the lowering grows; the decode should not change with it.
+
+Offsets and fields come from Mesa `mesa-25.2.0`
+([`gfx103.json`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/amd/registers/gfx103.json)).
+Their meanings come from Mesa's NGG programming at the same tag:
+
+- radeonsi [`si_state_shaders.cpp`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/gallium/drivers/radeonsi/si_state_shaders.cpp) (`gfx10_shader_ngg`);
+- radv [`radv_cmd_buffer.c`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/amd/vulkan/radv_cmd_buffer.c) (`radv_emit_vgt_shader_config_gfx6`) and [`radv_shader.c`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/amd/vulkan/radv_shader.c);
+- [`ac_shader_util.c`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/amd/common/ac_shader_util.c).
+
+| Register (space offset; byte address) | Decoded | Rejected by the decoder |
 | --- | --- | --- |
-| `SPI_SHADER_PGM_RSRC1_GS` (SH 0x08A; 0xB228) | `VGPRS`: (n + 1) × 8 in wave32, × 4 in wave64. `GS_VGPR_COMP_CNT` | `PRIV`; bits 22 and 28; wave32 `VGPRS` > 31 (more than 256 VGPRs) |
+| `SPI_SHADER_PGM_RSRC1_GS` (SH 0x08A; 0xB228) | `VGPRS`: (n + 1) × 8 in wave32, × 4 in wave64. `GS_VGPR_COMP_CNT`. `FLOAT_MODE`, `DX10_CLAMP`, `IEEE_MODE`, `FP16_OVFL` | `PRIV`; bits 22 and 28; wave32 `VGPRS` > 31 (more than 256 VGPRs) |
 | `SPI_SHADER_PGM_RSRC2_GS` (SH 0x08B; 0xB22C) | `USER_SGPR` \| `USER_SGPR_MSB` << 5, at most 32. `ES_VGPR_COMP_CNT`. `LDS_SIZE` × 512 bytes, at most 64 KiB | `SCRATCH_EN`, `TRAP_PRESENT`, `EXCP_EN`, `OC_LDS_EN`, `SHARED_VGPR_CNT` |
-| `VGT_SHADER_STAGES_EN` (context 0x2D5; 0x28B54) | `GS_W32_EN` (wave size), `GS_EN`, `GS_FAST_LAUNCH` = 1, `PRIMGEN_PASSTHRU_EN`/`_NO_MSG` | `PRIMGEN_EN` = 0 (legacy pipeline); `LS_EN`, `HS_EN`, `DYNAMIC_HS` (tessellation); `VS_EN`, `DISPATCH_DRAW_EN`, `NGG_WAVE_ID_EN`; fast launch 2 or 3; `ES_EN` other than 2 (ES_STAGE_REAL), or other than 0 with fast launch; fast launch without `GS_EN`; passthrough with `GS_EN` or fast launch, or `NO_MSG` without passthrough; bits 27-31 |
+| `SPI_SHADER_PGM_LO_ES` / `HI_ES` (SH 0x0C8 / 0x0C9; 0xB320 / 0xB324) | The merged program's address, bits 47:8 (contract §8) | `HI_ES` bits 8-31 |
+| `VGT_SHADER_STAGES_EN` (context 0x2D5; 0x28B54) | `GS_W32_EN` (wave size), `GS_FAST_LAUNCH` = 1, `PRIMGEN_PASSTHRU_EN` / `_NO_MSG` | See below |
 | `GE_CNTL` (uconfig 0x25B; 0x3096C) | `PRIM_GRP_SIZE`, `VERT_GRP_SIZE` (1-256), `BREAK_WAVE_AT_EOI` | 0 or > 256; bits 20-31 |
-| `GE_NGG_SUBGRP_CNTL` (context 0x2D3; 0x28B4C) | `PRIM_AMP_FACTOR` (1-256), `THDS_PER_SUBGRP` (0-256, kept as written) | out of range; bits 18-31 |
-| `GE_MAX_OUTPUT_PER_SUBGROUP` (context 0x1FF; 0x287FC) | `MAX_VERTS_PER_SUBGROUP` (1-256) | out of range; bits 10-31 |
-| `VGT_GS_ONCHIP_CNTL` (context 0x291; 0x28A44) | `ES_VERTS_PER_SUBGRP`, `GS_PRIMS_PER_SUBGRP` (1-256), `GS_INST_PRIMS_IN_SUBGRP` (`GS_PRIMS` to 256) | out of range |
+| `GE_NGG_SUBGRP_CNTL` (context 0x2D3; 0x28B4C) | `PRIM_AMP_FACTOR` (1-256), `THDS_PER_SUBGRP` (0-256, kept as written) | Out of range; bits 18-31 |
+| `GE_MAX_OUTPUT_PER_SUBGROUP` (context 0x1FF; 0x287FC) | `MAX_VERTS_PER_SUBGROUP` (1-256) | Out of range; bits 10-31 |
+| `VGT_GS_ONCHIP_CNTL` (context 0x291; 0x28A44) | `ES_VERTS_PER_SUBGRP`, `GS_PRIMS_PER_SUBGRP` (1-256), `GS_INST_PRIMS_IN_SUBGRP` (`GS_PRIMS` to 256) | Out of range |
 | `VGT_PRIMITIVE_TYPE` (uconfig 0x242; 0x30908) | Every named `DI_PT_*` type | `NONE`, unused codes, `PATCH`, `TRI_WITH_WFLAGS`; bits 6-31 |
 | `VGT_GS_OUT_PRIM_TYPE` (context 0x29B; 0x28A6C) | `OUTPRIM_TYPE` 0-3. `OUTPRIM_TYPE_1..3` are unused without per-stream types | `UNIQUE_TYPE_PER_STREAM`; other types; bits 6, 7, 14, 15, 28-30 |
-| `PA_CL_VTE_CNTL` (context 0x206; 0x28818) | Clip (`VTX_W0_FMT` and all six `VPORT_*_ENA`) or window (`VTX_XY_FMT`, `VTX_Z_FMT`) positions. `PERFCOUNTER_REF` is ignored | Any other combination; bits 6, 7, 12-31 |
-| `PA_SU_SC_MODE_CNTL` (context 0x205; 0x28814) | `PROVOKING_VTX_LAST` | Nothing: the other fields are rasterizer state |
+| `VGT_PRIMITIVEID_EN` (context 0x2A1; 0x28A84) | `PRIMITIVEID_EN`, `DISABLE_RESET_ON_EOI`, `NGG_DISABLE_PROVOK_REUSE` | Bits 3-31 |
+| `PA_CL_VTE_CNTL` (context 0x206; 0x28818) | The six `VPORT_*_ENA` and `VTX_XY_FMT` / `VTX_Z_FMT` / `VTX_W0_FMT` as flags. `PERFCOUNTER_REF` is not kept | Bits 6, 7, 12-31 |
+| `PA_SU_SC_MODE_CNTL` (context 0x205; 0x28814) | `PROVOKING_VTX_LAST`; `POLY_MODE` with `POLYMODE_FRONT/BACK_PTYPE` in dual mode | `POLY_MODE` 2-3; types 3-7 in dual mode. Other fields are rasterizer state and aren't read |
+| `PA_SC_MODE_CNTL_0` (context 0x292; 0x28A48) | `LINE_STIPPLE_ENABLE` | Nothing: the other fields are rasterizer state and aren't read |
+| `PA_CL_VS_OUT_CNTL` (context 0x207; 0x2881C) | Every field: clip/cull distance enables, the `USE_VTX_*` flags, the misc and clip/cull vectors, side bus, cut flag, the rate-combiner bypasses | Bits 26 and 31 |
+| `PA_CL_NGG_CNTL` (context 0x20E; 0x28838) | `VERTEX_REUSE_OFF`, `INDEX_BUF_EDGE_FLAG_ENA`, `VERTEX_REUSE_DEPTH` | Bits 10-31 |
+| `SPI_VS_OUT_CONFIG` (context 0x1B1; 0x286C4) | `VS_EXPORT_COUNT`, `VS_HALF_PACK`, `NO_PC_EXPORT`, `PRIM_EXPORT_COUNT` | Bits 0 and 13-31 |
+| `SPI_SHADER_IDX_FORMAT` / `POS_FORMAT` (context 0x1C2 / 0x1C3; 0x28708 / 0x2870C) | `IDX0_EXPORT_FORMAT`; `POS0..4_EXPORT_FORMAT` | Formats 5-15; `IDX` bits 4-31, `POS` bits 20-31 |
 
-Decisions:
+Only `SPI_SHADER_PGM_LO_ES` / `HI_ES` are read for the program address.
+`SPI_SHADER_PGM_LO_GS` stays unknown (contract §8): which of the two a guest
+driver writes for a merged NGG program is not established, and the contract
+names `LO_ES`.
+
+`VGT_SHADER_STAGES_EN` rejections:
+
+- `PRIMGEN_EN` = 0, the legacy pipeline;
+- tessellation: `LS_EN`, `HS_EN` and `DYNAMIC_HS`;
+- `VS_EN`, `DISPATCH_DRAW_EN` and `NGG_WAVE_ID_EN`;
+- fast launch 2 or 3;
+- `ES_EN` other than 2 (ES_STAGE_REAL), or other than 0 with fast launch;
+- `GS_EN` = 1 without fast launch: an API geometry shader. Its registers
+  (`VGT_GS_INSTANCE_CNT`, `VGT_GS_MAX_VERT_OUT`, `VGT_ESGS_RING_ITEMSIZE`) aren't
+  decoded, and the contract doesn't cover it;
+- fast launch without `GS_EN`;
+- passthrough with fast launch, and `NO_MSG` without passthrough.
+
+### Clear state
+
+Drivers skip register writes equal to the clear-state value: radeonsi's
+`si_set_tracked_regs_to_clear_state` and `radeon_opt_set_context_reg`
+([`si_gfx_cs.c`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.0/src/gallium/drivers/radeonsi/si_gfx_cs.c)
+lines 272-360). Treating cleared registers as missing would refuse every draw
+of a normal stream. The hardware really holds the value after `CLEAR_STATE`,
+since it loads the kernel's clear-state buffer. So a cleared context register
+decodes to that value, and `NggStage::cleared` records which registers came
+from clear state, for first-boot diagnostics.
+
+**Source.** The values come from the amdgpu kernel's GFX10 table,
+`drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h` (`gfx10_cs_data`). The header
+was last changed at commit `1f43631be5f98738ecac57366745d78812638d0f`.
+`gfx_v10_0.c` uses that table for every GFX10 and GFX10.3 part. The values were
+cross-checked against Mesa's tracked list:
+
+| Register | Clear-state value | Mesa tracked value |
+| --- | --- | --- |
+| `PA_SU_SC_MODE_CNTL` | 0x4 (`FACE`, not read) | 0x4 |
+| `VGT_SHADER_STAGES_EN`, `GE_MAX_OUTPUT_PER_SUBGROUP`, `VGT_GS_ONCHIP_CNTL`, `VGT_GS_OUT_PRIM_TYPE`, `VGT_PRIMITIVEID_EN`, `PA_CL_VTE_CNTL`, `PA_SC_MODE_CNTL_0`, `PA_CL_VS_OUT_CNTL`, `PA_CL_NGG_CNTL`, `SPI_VS_OUT_CONFIG`, `SPI_SHADER_POS_FORMAT` | 0 | 0 |
+| `GE_NGG_SUBGRP_CNTL` | 0 (a `HOLE` entry in the kernel table, written as 0) | 0 |
+| `SPI_SHADER_IDX_FORMAT` | 0 | not tracked |
+
+A stream that draws straight after `CLEAR_STATE` therefore decodes the legacy
+pipeline (`VGT_SHADER_STAGES_EN` = 0) and is rejected as `PRIMGEN_EN`. A stream
+that writes only the non-default registers decodes, with the rest marked
+cleared. **The PS5's clear-state buffer contents are unverified until #19
+captures them.**
+
+### Module and former parts
+
+`NggStage` is split in two. `NggStage::module` (`NggModule`) is what the
+generated module depends on (contract §9.12). It holds:
+
+- wave size, fast launch and passthrough;
+- LDS bytes and the user SGPR count;
+- both VGPR component counts and the float controls;
+- the output primitive, the provoking vertex and the provoking-reuse bit;
+- `PRIMITIVEID_EN` and `INDEX_BUF_EDGE_FLAG_ENA`, which decide what the
+  program's v2/v3 inputs hold;
+- `PA_CL_VS_OUT_CNTL`, the export configuration and the viewport-transform flags;
+- the polygon mode and line stipple.
+
+The rest is what the subgroup former and the draw need: the program address, the
+VGPR count, `SubgroupLimits`, the input primitive, `DISABLE_RESET_ON_EOI`, vertex
+reuse, and the cleared-register set.
+
+**Inconsistency in the contract.** `NGG_DISABLE_PROVOK_REUSE` is listed as
+module state in §9.12 but as former state in §7. It is kept in the module,
+following §9.12. Keying on it at worst compiles one extra variant.
+
+### Mesh lowering policy (`check_mesh`)
+
+The stage reaches the compiler as `module_cache::Lowering::Mesh { ngg: NggModule }`.
+The key holds only the module part: keying on the subgroup limits would compile
+identical modules twice. `ModuleCache::module` runs `check_mesh`, then fails with
+`Error::MeshNotImplemented` until #88's lowering exists, and caches nothing.
+
+`check_mesh` first requires the request to match the stage:
+
+- a geometry translation (`Error::NggStage`);
+- the stage's wave size (`Error::NggWaveSize`);
+- the float mode of `RSRC1_GS` (`Error::NggFloatMode`);
+- no more user-data SGPRs than `RSRC2_GS` loads (`Error::NggUserData`).
+
+It then rejects, as `Error::MeshPolicy { field, value }`:
+
+- `GS_FAST_LAUNCH` = 1 (§2.3);
+- `GS_W32_EN` = 1 (§9.2);
+- `OUTPRIM_TYPE` = `RECTLIST` (§9.9);
+- `POLY_MODE` ≠ fill (§9.9);
+- `LINE_STIPPLE_ENABLE` (§9.10);
+- `PRIM_EXPORT_COUNT` ≠ 0 (§9.8);
+- any `POSn_EXPORT_FORMAT` other than `4COMP` or `NONE` (§9.8);
+- `USE_VTX_RENDER_TARGET_INDX`, `USE_VTX_VIEWPORT_INDX`, `USE_VTX_EDGE_FLAG`,
+  `USE_VTX_VRS_RATE` and `USE_VTX_LINE_WIDTH` (§9.8);
+- `VS_HALF_PACK` (§9.8);
+- an `IDX0_EXPORT_FORMAT` other than `1COMP` (§9.8);
+- a `PA_CL_VTE_CNTL` that is neither Mesa's clip shape (`VTX_W0_FMT` and all six
+  `VPORT_*_ENA`) nor its window shape (`VTX_XY_FMT` and `VTX_Z_FMT`) (§9.8).
+
+### Decisions
 
 - **Limits of 256.** Mesa's NGG workgroup holds at most 256 threads and 256
   output vertices (`ac_ngg_compute_subgroup_info`). Larger encodings are
-  rejected, not clamped.
+  rejected, not clamped. The lower bound of 1 for `PRIM_AMP_FACTOR` and
+  `MAX_VERTS_PER_SUBGROUP` is kept. A 0 can occur only on the API
+  geometry-shader path, where a GS may emit nothing, and that path is rejected.
+- **LDS.** `lds_bytes` is the encoded size, `LDS_SIZE` × 512. GFX10.3 rounds the
+  allocation up to 1 KiB (`ac_shader_get_lds_alloc_granularity`). The host's
+  workgroup memory uses the encoded size, which a correct guest program can't
+  exceed.
 - **No total SGPR count.** GFX10+ allocates SGPRs without a register field.
   radv writes `RSRC1.SGPRS` only before GFX10, so that field isn't read. The
   user SGPR count is what a translation's entry layout needs.
 - **`SPI_SHADER_PGM_RSRC3_GS` and `RSRC4_GS` are not read.** Their fields are
   CU masks, wave limits, a FIFO depth and late allocation. Those choose where
   and how fast waves run, not what a program computes.
+- **Scratch.** `SCRATCH_EN` is rejected, so guest programs that spill to
+  scratch are refused. The shader census is expected to contain some.
 - **Primitive types are data.** Every named input type decodes. Whether a type
-  can be lowered is for the mesh lowering to decide.
+  can be formed into subgroups is the former's decision.
 - **The wave size type joins #89.** `ngg::WaveSize` matches #89's
   `waves::WaveSize`, and becomes a re-export of it once #89 merges.
 
-The stage reaches the compiler as `module_cache::Lowering::Mesh { ngg }`. Every
-field is part of the variant key. `ModuleCache::module` checks that the
-translation is a geometry stage in the stage's wave size
-(`Error::NggStage`/`Error::NggWaveSize`). It then fails with
-`Error::MeshNotImplemented` until #88's lowering exists, and caches nothing.
+### Costs and tests
 
-Costs: `NggRegisters::apply` is O(1) per command. It checks each of the eleven
-registers against the written range once, however long the range is.
-Folding a submission therefore costs O(C) for C commands. `NggStage::decode`
-is O(1) time and memory. The new cache-key field compares in O(1).
+`NggRegisters::apply` is O(1) per command. It checks each of the twenty
+registers against the written range once, however long the range is. Folding
+a submission therefore costs O(C) for C commands. `NggStage::decode` is O(1)
+time and memory. `check_mesh` is O(s) for s initial SGPR entries, which the
+strict compiler profile bounds. The cache-key field compares in O(1).
 
-Tests: `src/ngg/tests.rs` checks each field at its boundaries, every reserved
-bit and unmodelled field, every input and output type code, every
-viewport-control combination and register-range folding. `tests/ngg.rs`
-decodes stages from authored PM4 streams, including across `CLEAR_STATE`. In
-`nw-shader`, `tests/module_cache.rs` checks the request and that every field
-makes a distinct key.
+Tests:
+
+- `src/ngg/tests.rs`:
+  - each field at its boundaries;
+  - every reserved bit and every unmodelled field, from the decoder's own tables
+    and from literal lists;
+  - every input and output type and every export format code;
+  - the polygon modes and the viewport-transform flags;
+  - register-range folding;
+  - the clear-state values as literals;
+  - cleared registers decoding to their values and being recorded, with writes
+    overriding them and never-written registers staying missing.
+- `tests/ngg.rs` decodes stages from authored PM4 streams, including across
+  `CLEAR_STATE`, with a stream that relies on clear-state values, and with an
+  API geometry shader.
+- In `nw-shader`, `tests/module_cache.rs` checks:
+  - each request mismatch;
+  - each policy rejection, and the accepted alternatives;
+  - that the key excludes the former's fields and distinguishes every module
+    field.
 
 ## NGG subgroup formation
 

@@ -1,21 +1,29 @@
 //! The NGG primitive-shader stage of a draw, decoded from GFX10.3 register
-//! values (#88): wave size, LDS, launch inputs, subgroup limits, primitive
-//! types and provoking vertex.
+//! values (#88): program address, wave size, LDS, float controls, launch
+//! inputs, exports, subgroup limits, primitive types and provoking vertex.
 //!
 //! Offsets and fields follow Mesa's gfx10.3 register database
-//! (`src/amd/registers/gfx103.json`). Field meanings follow Mesa's NGG
-//! programming in `src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp`
-//! (`gfx10_shader_ngg`), `src/amd/vulkan/radv_cmd_buffer.c`
-//! (`radv_emit_vgt_shader_config_gfx6`), `src/amd/vulkan/radv_shader.c` and
-//! `src/amd/common/ac_shader_util.{c,h}`. See `docs/GPU_COMMANDS.md`,
-//! "NGG stage registers".
+//! (`src/amd/registers/gfx103.json` at `mesa-25.2.0`). Field meanings follow
+//! Mesa's NGG programming in radeonsi `si_state_shaders.cpp`
+//! (`gfx10_shader_ngg`), radv `radv_cmd_buffer.c`
+//! (`radv_emit_vgt_shader_config_gfx6`), radv `radv_shader.c` and
+//! `ac_shader_util.{c,h}`; see `docs/NGG_CONTRACT.md` and
+//! `docs/GPU_COMMANDS.md`, "NGG stage registers".
+//!
+//! This is a decoder: it rejects only encodings that are reserved, invalid,
+//! or hardware state that nothing here models (the API geometry shader,
+//! tessellation, scratch, traps). What the mesh lowering supports is a
+//! separate policy, checked in `nw-shader` (`module_cache::check_mesh`), so
+//! the policy can widen while the decode stays true to the hardware.
 //!
 //! The command decoder does not track graphics registers, so
-//! [`NggRegisters`] folds its `SetRegisters` and `ClearState` commands. A
-//! register that was never written, or a context register after
-//! `CLEAR_STATE` (whose defaults are driver-chosen), is missing: decoding
-//! fails rather than assuming a value. Every value outside the supported
-//! subset fails with the register and field named.
+//! [`NggRegisters`] folds its graphics-queue `SetRegisters` and `ClearState`
+//! commands. `CLEAR_STATE` loads the clear-state values into the context
+//! registers ([`NggRegister::clear_state`]), and drivers then skip writes of
+//! equal values, so a cleared register decodes to its clear-state value and
+//! the stage records it ([`NggStage::cleared`]). A register that was never
+//! written nor cleared is missing: decoding fails rather than assuming a
+//! value.
 
 use crate::decode::{Op, RegSpace};
 
@@ -26,6 +34,8 @@ pub mod subgroup;
 pub enum NggRegister {
     SpiShaderPgmRsrc1Gs,
     SpiShaderPgmRsrc2Gs,
+    SpiShaderPgmLoEs,
+    SpiShaderPgmHiEs,
     VgtShaderStagesEn,
     GeCntl,
     GeNggSubgrpCntl,
@@ -33,14 +43,23 @@ pub enum NggRegister {
     VgtGsOnchipCntl,
     VgtPrimitiveType,
     VgtGsOutPrimType,
+    VgtPrimitiveidEn,
     PaClVteCntl,
     PaSuScModeCntl,
+    PaScModeCntl0,
+    PaClVsOutCntl,
+    PaClNggCntl,
+    SpiVsOutConfig,
+    SpiShaderPosFormat,
+    SpiShaderIdxFormat,
 }
 
 impl NggRegister {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 20] = [
         Self::SpiShaderPgmRsrc1Gs,
         Self::SpiShaderPgmRsrc2Gs,
+        Self::SpiShaderPgmLoEs,
+        Self::SpiShaderPgmHiEs,
         Self::VgtShaderStagesEn,
         Self::GeCntl,
         Self::GeNggSubgrpCntl,
@@ -48,8 +67,15 @@ impl NggRegister {
         Self::VgtGsOnchipCntl,
         Self::VgtPrimitiveType,
         Self::VgtGsOutPrimType,
+        Self::VgtPrimitiveidEn,
         Self::PaClVteCntl,
         Self::PaSuScModeCntl,
+        Self::PaScModeCntl0,
+        Self::PaClVsOutCntl,
+        Self::PaClNggCntl,
+        Self::SpiVsOutConfig,
+        Self::SpiShaderPosFormat,
+        Self::SpiShaderIdxFormat,
     ];
 
     /// The register's space and dword offset in it: gfx103.json's byte
@@ -59,33 +85,77 @@ impl NggRegister {
         match self {
             Self::SpiShaderPgmRsrc1Gs => (RegSpace::Sh, 0x08A), // 0xB228
             Self::SpiShaderPgmRsrc2Gs => (RegSpace::Sh, 0x08B), // 0xB22C
+            // The merged NGG program's address (contract §8).
+            Self::SpiShaderPgmLoEs => (RegSpace::Sh, 0x0C8), // 0xB320
+            Self::SpiShaderPgmHiEs => (RegSpace::Sh, 0x0C9), // 0xB324
             Self::VgtShaderStagesEn => (RegSpace::Context, 0x2D5), // 0x28B54
             Self::GeNggSubgrpCntl => (RegSpace::Context, 0x2D3), // 0x28B4C
             Self::GeMaxOutputPerSubgroup => (RegSpace::Context, 0x1FF), // 0x287FC
             Self::VgtGsOnchipCntl => (RegSpace::Context, 0x291), // 0x28A44
             Self::VgtGsOutPrimType => (RegSpace::Context, 0x29B), // 0x28A6C
+            Self::VgtPrimitiveidEn => (RegSpace::Context, 0x2A1), // 0x28A84
             Self::PaSuScModeCntl => (RegSpace::Context, 0x205), // 0x28814
-            Self::PaClVteCntl => (RegSpace::Context, 0x206),    // 0x28818
-            Self::GeCntl => (RegSpace::Uconfig, 0x25B),         // 0x3096C
+            Self::PaClVteCntl => (RegSpace::Context, 0x206), // 0x28818
+            Self::PaClVsOutCntl => (RegSpace::Context, 0x207), // 0x2881C
+            Self::PaClNggCntl => (RegSpace::Context, 0x20E), // 0x28838
+            Self::PaScModeCntl0 => (RegSpace::Context, 0x292), // 0x28A48
+            Self::SpiVsOutConfig => (RegSpace::Context, 0x1B1), // 0x286C4
+            Self::SpiShaderIdxFormat => (RegSpace::Context, 0x1C2), // 0x28708
+            Self::SpiShaderPosFormat => (RegSpace::Context, 0x1C3), // 0x2870C
+            Self::GeCntl => (RegSpace::Uconfig, 0x25B),      // 0x3096C
             Self::VgtPrimitiveType => (RegSpace::Uconfig, 0x242), // 0x30908
         }
     }
 
     /// Bits gfx103.json defines no field for. Set bits are rejected: they
     /// mean the value was written for another register layout.
-    /// `PA_SU_SC_MODE_CNTL` is rasterizer state of which only the provoking
-    /// vertex is read here, so its other bits are not checked.
+    /// `PA_SU_SC_MODE_CNTL` and `PA_SC_MODE_CNTL_0` are rasterizer state of
+    /// which only a few fields are read here, so their other bits are not
+    /// checked.
     const fn reserved(self) -> u32 {
         match self {
             Self::SpiShaderPgmRsrc1Gs => 1 << 22 | 1 << 28,
+            Self::SpiShaderPgmHiEs => 0xFFFF_FF00,
             Self::VgtShaderStagesEn => 0xF800_0000,
             Self::GeCntl => 0xFFF0_0000,
             Self::GeNggSubgrpCntl => 0xFFFC_0000,
             Self::GeMaxOutputPerSubgroup => 0xFFFF_FC00,
             Self::VgtPrimitiveType => 0xFFFF_FFC0,
             Self::VgtGsOutPrimType => 3 << 6 | 3 << 14 | 7 << 28,
+            Self::VgtPrimitiveidEn => 0xFFFF_FFF8,
             Self::PaClVteCntl => 3 << 6 | 0xFFFF_F000,
-            Self::SpiShaderPgmRsrc2Gs | Self::VgtGsOnchipCntl | Self::PaSuScModeCntl => 0,
+            Self::PaClVsOutCntl => 1 << 26 | 1 << 31,
+            Self::PaClNggCntl => 0xFFFF_FC00,
+            Self::SpiVsOutConfig => 1 | 0xFFFF_E000,
+            Self::SpiShaderPosFormat => 0xFFF0_0000,
+            Self::SpiShaderIdxFormat => 0xFFFF_FFF0,
+            Self::SpiShaderPgmRsrc2Gs
+            | Self::SpiShaderPgmLoEs
+            | Self::VgtGsOnchipCntl
+            | Self::PaSuScModeCntl
+            | Self::PaScModeCntl0 => 0,
+        }
+    }
+
+    /// The value `CLEAR_STATE` loads, for context registers; `None` for SH
+    /// and uconfig registers, which it leaves alone.
+    ///
+    /// From the amdgpu kernel's GFX10 clear-state table
+    /// (`drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h`, `gfx10_cs_data`,
+    /// which `gfx_v10_0.c` uses for every GFX10 and GFX10.3 part), cross-
+    /// checked against Mesa's `si_set_tracked_regs_to_clear_state`
+    /// (`si_gfx_cs.c` at `mesa-25.2.0`): every register here is 0 except
+    /// `PA_SU_SC_MODE_CNTL` = 0x4 (`FACE`). `GE_NGG_SUBGRP_CNTL` is a hole
+    /// in the kernel table, written as 0; `SPI_SHADER_IDX_FORMAT` is not
+    /// tracked by Mesa. The PS5's clear-state buffer is unverified until
+    /// #19 captures it.
+    pub const fn clear_state(self) -> Option<u32> {
+        match self.location().0 {
+            RegSpace::Context => Some(match self {
+                Self::PaSuScModeCntl => 0x4,
+                _ => 0,
+            }),
+            _ => None,
         }
     }
 }
@@ -94,6 +164,7 @@ impl NggRegister {
 /// is launched, and none is modelled.
 const UNSUPPORTED: [(NggRegister, u32, &str); 12] = [
     (NggRegister::SpiShaderPgmRsrc1Gs, 1 << 20, "PRIV"),
+    // Refuses programs that spill to scratch.
     (NggRegister::SpiShaderPgmRsrc2Gs, 1, "SCRATCH_EN"),
     (NggRegister::SpiShaderPgmRsrc2Gs, 1 << 6, "TRAP_PRESENT"),
     (NggRegister::SpiShaderPgmRsrc2Gs, 0x1FF << 7, "EXCP_EN"),
@@ -115,21 +186,44 @@ const UNSUPPORTED: [(NggRegister, u32, &str); 12] = [
     (NggRegister::VgtShaderStagesEn, 1 << 24, "NGG_WAVE_ID_EN"),
 ];
 
-/// The register values that have been written, by [`NggRegister`].
+/// One register's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Slot {
+    /// Never written nor cleared.
+    #[default]
+    Missing,
+    Written(u32),
+    /// Loaded by `CLEAR_STATE` and not written since.
+    Cleared,
+}
+
+/// The register values that have been written or cleared, by
+/// [`NggRegister`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NggRegisters([Option<u32>; NggRegister::ALL.len()]);
+pub struct NggRegisters([Slot; NggRegister::ALL.len()]);
 
 impl NggRegisters {
+    /// The register's value: written, or its clear-state value after
+    /// `CLEAR_STATE`. `None` if neither.
     pub fn get(&self, register: NggRegister) -> Option<u32> {
-        self.0[register as usize]
+        match self.0[register as usize] {
+            Slot::Missing => None,
+            Slot::Written(value) => Some(value),
+            Slot::Cleared => register.clear_state(),
+        }
+    }
+
+    /// Whether the register's value comes from `CLEAR_STATE`.
+    pub fn is_cleared(&self, register: NggRegister) -> bool {
+        self.0[register as usize] == Slot::Cleared
     }
 
     pub fn set(&mut self, register: NggRegister, value: u32) {
-        self.0[register as usize] = Some(value);
+        self.0[register as usize] = Slot::Written(value);
     }
 
     /// Records `values` written from `offset` in `space`. O(1): each of the
-    /// eleven registers is checked once against the written range, whatever
+    /// twenty registers is checked once against the written range, whatever
     /// its length.
     pub fn write(&mut self, space: RegSpace, offset: u32, values: &[u32]) {
         for register in NggRegister::ALL {
@@ -142,9 +236,12 @@ impl NggRegisters {
         }
     }
 
-    /// Applies one decoded command: register writes, and `CLEAR_STATE`,
-    /// which makes every context register missing. SH and uconfig
-    /// registers keep their values. Other commands change nothing. O(1).
+    /// Applies one decoded command of a **graphics-queue** submission:
+    /// register writes, and `CLEAR_STATE`, which puts every context register
+    /// in its cleared state ([`NggRegister::clear_state`]). SH and uconfig
+    /// registers keep their values. Other
+    /// commands change nothing. O(1). Compute-queue commands must not be
+    /// folded: their SH writes belong to another pipe.
     ///
     /// # Panics
     ///
@@ -159,8 +256,8 @@ impl NggRegisters {
             } => self.write(*space, *offset, &data[values.clone()]),
             Op::ClearState => {
                 for register in NggRegister::ALL {
-                    if register.location().0 == RegSpace::Context {
-                        self.0[register as usize] = None;
+                    if register.clear_state().is_some() {
+                        self.0[register as usize] = Slot::Cleared;
                     }
                 }
             }
@@ -200,8 +297,8 @@ pub enum Passthrough {
 
 /// `VGT_PRIMITIVE_TYPE.PRIM_TYPE` (gfx103.json `VGT_DI_PRIM_TYPE`). Every
 /// named type except `DI_PT_NONE`, `DI_PT_PATCH` (tessellation) and
-/// `DI_PT_TRI_WITH_WFLAGS` (edge flags); whether a lowering supports one is
-/// the lowering's decision.
+/// `DI_PT_TRI_WITH_WFLAGS` (edge flags); whether the former supports one is
+/// its decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputPrimitive {
     PointList,
@@ -262,6 +359,49 @@ pub enum ProvokingVertex {
     Last,
 }
 
+/// `PA_SU_SC_MODE_CNTL.POLYMODE_*_PTYPE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolygonType {
+    Points,
+    Lines,
+    Triangles,
+}
+
+/// `PA_SU_SC_MODE_CNTL.POLY_MODE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolygonMode {
+    /// `X_DISABLE_POLY_MODE`: polygons are filled.
+    Disabled,
+    /// `X_DUAL_MODE`: front and back faces drawn as these types.
+    Dual {
+        front: PolygonType,
+        back: PolygonType,
+    },
+}
+
+/// `SPI_SHADER_FORMAT` of a position or index export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExportFormat {
+    None = 0,
+    OneComponent = 1,
+    TwoComponents = 2,
+    FourCompressed = 3,
+    FourComponents = 4,
+}
+
+impl ExportFormat {
+    const fn from_field(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::OneComponent,
+            2 => Self::TwoComponents,
+            3 => Self::FourCompressed,
+            4 => Self::FourComponents,
+            _ => return None,
+        })
+    }
+}
+
 /// The two `PA_CL_VTE_CNTL` shapes Mesa programs for NGG
 /// (`gfx10_shader_ngg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -274,8 +414,97 @@ pub enum PositionSpace {
     Window,
 }
 
-/// Subgroup limits. Every count is 1 to 256 (Mesa's NGG maximum workgroup
-/// size, `ac_ngg_compute_subgroup_info`) unless noted.
+/// `PA_CL_VTE_CNTL` flags. `PERFCOUNTER_REF` only selects a performance
+/// counter and is not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexTransform {
+    /// `VPORT_X/Y/Z_SCALE_ENA`.
+    pub scale: [bool; 3],
+    /// `VPORT_X/Y/Z_OFFSET_ENA`.
+    pub offset: [bool; 3],
+    pub xy_fmt: bool,
+    pub z_fmt: bool,
+    pub w0_fmt: bool,
+}
+
+impl VertexTransform {
+    /// The shape, if it is one Mesa programs.
+    pub const fn position_space(self) -> Option<PositionSpace> {
+        let viewport = [
+            self.scale[0],
+            self.scale[1],
+            self.scale[2],
+            self.offset[0],
+            self.offset[1],
+            self.offset[2],
+        ];
+        match (viewport, self.xy_fmt, self.z_fmt, self.w0_fmt) {
+            ([true, true, true, true, true, true], false, false, true) => Some(PositionSpace::Clip),
+            ([false, false, false, false, false, false], true, true, false) => {
+                Some(PositionSpace::Window)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `PA_CL_VS_OUT_CNTL`: which vertex outputs the program writes and the
+/// rasterizer uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VsOutControl {
+    /// `CLIP_DIST_ENA_0..7`, bit per distance.
+    pub clip_distances: u8,
+    /// `CULL_DIST_ENA_0..7`.
+    pub cull_distances: u8,
+    pub point_size: bool,
+    pub edge_flag: bool,
+    pub render_target_index: bool,
+    pub viewport_index: bool,
+    pub kill_flag: bool,
+    /// `VS_OUT_MISC_VEC_ENA`: the misc vector in pos1.
+    pub misc_vector: bool,
+    /// `VS_OUT_CCDIST0/1_VEC_ENA`.
+    pub clip_cull_vectors: [bool; 2],
+    pub misc_side_bus: bool,
+    pub gs_cut_flag: bool,
+    pub line_width: bool,
+    pub vrs_rate: bool,
+    pub bypass_vertex_rate_combiner: bool,
+    pub bypass_primitive_rate_combiner: bool,
+}
+
+/// `SPI_VS_OUT_CONFIG`, `SPI_SHADER_POS_FORMAT` and `SPI_SHADER_IDX_FORMAT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExportConfig {
+    /// `VS_EXPORT_COUNT`: parameter exports minus one.
+    pub param_count_minus_one: u8,
+    pub half_pack: bool,
+    /// `NO_PC_EXPORT`: no parameter exports.
+    pub no_param_export: bool,
+    /// `PRIM_EXPORT_COUNT`: per-primitive parameters.
+    pub primitive_params: u8,
+    /// `POS0..4_EXPORT_FORMAT`.
+    pub positions: [ExportFormat; 5],
+    /// `IDX0_EXPORT_FORMAT`: the `exp prim` format.
+    pub index: ExportFormat,
+}
+
+/// The float controls of `SPI_SHADER_PGM_RSRC1_GS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FloatControls {
+    /// `FLOAT_MODE` [19:12].
+    pub mode: u8,
+    /// `DX10_CLAMP` [21].
+    pub dx10_clamp: bool,
+    /// `IEEE_MODE` [23].
+    pub ieee: bool,
+    /// `FP16_OVFL` [31].
+    pub fp16_overflow: bool,
+}
+
+/// Subgroup limits, for the host's subgroup former. Every count is 1 to 256
+/// (Mesa's NGG maximum workgroup size, `ac_ngg_compute_subgroup_info`)
+/// unless noted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SubgroupLimits {
     /// `VGT_GS_ONCHIP_CNTL.ES_VERTS_PER_SUBGRP`: input vertices.
@@ -300,17 +529,22 @@ pub struct SubgroupLimits {
     pub break_at_instance_end: bool,
 }
 
-/// One draw's NGG stage.
+/// What the generated module depends on (contract §9.12): the shader cache
+/// keys on this part only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NggStage {
+pub struct NggModule {
     /// `VGT_SHADER_STAGES_EN.GS_W32_EN`.
     pub wave: WaveSize,
-    /// `SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE` × 512 (Mesa's GFX7+ encode
-    /// granularity, `ac_shader_encode_lds_size`), at most 64 KiB.
+    /// `VGT_SHADER_STAGES_EN.GS_FAST_LAUNCH` = 1, the only nonzero mode on
+    /// GFX10.3 (radv's mesh programming; mode 2 is GFX11). Fast launch
+    /// requires `GS_EN`.
+    pub fast_launch: bool,
+    pub passthrough: Passthrough,
+    /// `RSRC2_GS.LDS_SIZE` × 512: the encoded size (Mesa's GFX7+ encode
+    /// granularity, `ac_shader_encode_lds_size`), at most 64 KiB. GFX10.3
+    /// rounds the allocation up to 1 KiB; the host's workgroup memory uses
+    /// the encoded size, which the guest program cannot exceed.
     pub lds_bytes: u32,
-    /// Allocated VGPRs: `(RSRC1_GS.VGPRS + 1)` × 8 in wave32, × 4 in wave64
-    /// (`radv_postprocess_binary_config`), at most 256.
-    pub vgprs: u16,
     /// `RSRC2_GS.USER_SGPR | USER_SGPR_MSB << 5`, at most 32 (there are 32
     /// `SPI_SHADER_USER_DATA_GS_*` registers). The total SGPR count is not
     /// a register field on GFX10+: Mesa writes `RSRC1.SGPRS` only before
@@ -320,25 +554,71 @@ pub struct NggStage {
     pub es_vgpr_components: u8,
     /// `RSRC1_GS.GS_VGPR_COMP_CNT`, 0 to 3.
     pub gs_vgpr_components: u8,
-    /// `VGT_SHADER_STAGES_EN.GS_EN`: an API geometry shader is merged in.
-    pub geometry_shader: bool,
-    /// `VGT_SHADER_STAGES_EN.GS_FAST_LAUNCH` = 1, the only nonzero mode on
-    /// GFX10.3 (radv's mesh programming; mode 2 is GFX11).
-    pub fast_launch: bool,
-    pub passthrough: Passthrough,
-    pub limits: SubgroupLimits,
-    pub input: InputPrimitive,
+    pub float: FloatControls,
     pub output: OutputPrimitive,
     pub provoking: ProvokingVertex,
-    pub position: PositionSpace,
+    /// `VGT_PRIMITIVEID_EN.PRIMITIVEID_EN`: the program reads a primitive id.
+    pub primitive_id: bool,
+    /// `VGT_PRIMITIVEID_EN.NGG_DISABLE_PROVOK_REUSE`. Contract §9.12 keys on
+    /// it; §7 lists it as former state (see `docs/GPU_COMMANDS.md`).
+    pub provoking_reuse_disabled: bool,
+    /// `PA_CL_NGG_CNTL.INDEX_BUF_EDGE_FLAG_ENA`: edge flags arrive with the
+    /// vertex inputs.
+    pub index_buffer_edge_flags: bool,
+    pub outputs: VsOutControl,
+    pub exports: ExportConfig,
+    pub transform: VertexTransform,
+    pub polygon_mode: PolygonMode,
+    /// `PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE`.
+    pub line_stipple: bool,
+}
+
+/// One draw's NGG stage: the module part, and what the subgroup former and
+/// draw need besides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NggStage {
+    pub module: NggModule,
+    /// `SPI_SHADER_PGM_LO/HI_ES`: the program's guest address (bits 47:8).
+    pub program: u64,
+    /// Allocated VGPRs: `(RSRC1_GS.VGPRS + 1)` × 8 in wave32, × 4 in wave64
+    /// (`radv_postprocess_binary_config`), at most 256.
+    pub vgprs: u16,
+    pub limits: SubgroupLimits,
+    pub input: InputPrimitive,
+    /// `VGT_PRIMITIVEID_EN.DISABLE_RESET_ON_EOI`.
+    pub primitive_id_no_reset: bool,
+    /// `PA_CL_NGG_CNTL.VERTEX_REUSE_OFF`.
+    pub vertex_reuse_off: bool,
+    /// `PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH`.
+    pub vertex_reuse_depth: u8,
+    /// The registers whose values came from `CLEAR_STATE`, for diagnostics.
+    pub cleared: ClearedRegisters,
+}
+
+/// A set of [`NggRegister`]s, one bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClearedRegisters(u32);
+
+impl ClearedRegisters {
+    pub const fn contains(self, register: NggRegister) -> bool {
+        self.0 >> register as u32 & 1 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn insert(&mut self, register: NggRegister) {
+        self.0 |= 1 << register as u32;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NggError {
-    /// Never written, or a context register after `CLEAR_STATE`.
+    /// Never written nor cleared by `CLEAR_STATE`.
     Missing(NggRegister),
-    /// A value outside the supported subset; `value` is the field's value
-    /// (the set bits for `reserved`).
+    /// A reserved, invalid or unmodelled value; `value` is the field's
+    /// value (the set bits for `reserved`).
     Unsupported {
         register: NggRegister,
         field: &'static str,
@@ -351,13 +631,21 @@ const fn bits(value: u32, lo: u32, hi: u32) -> u32 {
     value >> lo & (u32::MAX >> (31 - (hi - lo)))
 }
 
+const fn flag(value: u32, bit: u32) -> bool {
+    value >> bit & 1 != 0
+}
+
 impl NggStage {
     /// Decodes and validates the stage. O(1).
     pub fn decode(registers: &NggRegisters) -> Result<Self, NggError> {
         use NggRegister as R;
         let mut values = [0; NggRegister::ALL.len()];
+        let mut cleared = ClearedRegisters::default();
         for register in NggRegister::ALL {
             let value = registers.get(register).ok_or(NggError::Missing(register))?;
+            if registers.is_cleared(register) {
+                cleared.insert(register);
+            }
             if value & register.reserved() != 0 {
                 return Err(NggError::Unsupported {
                     register,
@@ -378,7 +666,7 @@ impl NggStage {
                 });
             }
         }
-        let unsupported = |register, field, value| NggError::Unsupported {
+        let unsupported = |register: R, field: &'static str, value: u32| NggError::Unsupported {
             register,
             field,
             value,
@@ -394,7 +682,7 @@ impl NggStage {
         };
 
         let stages = get(R::VgtShaderStagesEn);
-        if bits(stages, 13, 13) == 0 {
+        if !flag(stages, 13) {
             return Err(unsupported(R::VgtShaderStagesEn, "PRIMGEN_EN", 0));
         }
         let fast_launch = match bits(stages, 19, 20) {
@@ -403,7 +691,7 @@ impl NggStage {
             other => return Err(unsupported(R::VgtShaderStagesEn, "GS_FAST_LAUNCH", other)),
         };
         let es = bits(stages, 3, 4);
-        let geometry_shader = bits(stages, 5, 5) != 0;
+        let gs = flag(stages, 5);
         let passthrough = match bits(stages, 25, 26) {
             0 => Passthrough::Off,
             1 => Passthrough::On,
@@ -422,15 +710,18 @@ impl NggStage {
         if es != if fast_launch { 0 } else { 2 } {
             return Err(unsupported(R::VgtShaderStagesEn, "ES_EN", es));
         }
-        if fast_launch && !geometry_shader {
-            return Err(unsupported(R::VgtShaderStagesEn, "GS_EN", 0));
+        // GS_EN without fast launch is an API geometry shader merged in. Its
+        // registers (VGT_GS_INSTANCE_CNT, VGT_GS_MAX_VERT_OUT,
+        // VGT_ESGS_RING_ITEMSIZE) are not decoded, and the contract does not
+        // cover it. Fast launch requires GS_EN.
+        if gs != fast_launch {
+            return Err(unsupported(R::VgtShaderStagesEn, "GS_EN", u32::from(gs)));
         }
-        // radv enables passthrough only without a geometry shader, and
-        // never with fast launch.
-        if passthrough != Passthrough::Off && (geometry_shader || fast_launch) {
+        // radv never enables passthrough with fast launch.
+        if passthrough != Passthrough::Off && fast_launch {
             return Err(unsupported(R::VgtShaderStagesEn, "PRIMGEN_PASSTHRU_EN", 1));
         }
-        let wave = if bits(stages, 22, 22) != 0 {
+        let wave = if flag(stages, 22) {
             WaveSize::Wave32
         } else {
             WaveSize::Wave64
@@ -452,6 +743,9 @@ impl NggStage {
         }
         let lds_bytes = within(R::SpiShaderPgmRsrc2Gs, "LDS_SIZE", 19, 26, 0..=128)? as u32 * 512;
 
+        // The lower bound of 1 for PRIM_AMP_FACTOR and MAX_VERTS_PER_SUBGROUP
+        // holds because the API geometry shader, where a GS may emit no
+        // vertices, is rejected above.
         let limit = 1..=256;
         let primitives = within(
             R::VgtGsOnchipCntl,
@@ -487,7 +781,7 @@ impl NggStage {
             threads: within(R::GeNggSubgrpCntl, "THDS_PER_SUBGRP", 9, 17, 0..=256)?,
             group_primitives: within(R::GeCntl, "PRIM_GRP_SIZE", 0, 8, limit.clone())?,
             group_vertices: within(R::GeCntl, "VERT_GRP_SIZE", 9, 17, limit)?,
-            break_at_instance_end: bits(get(R::GeCntl), 18, 18) != 0,
+            break_at_instance_end: flag(get(R::GeCntl), 18),
         };
 
         let prim = bits(get(R::VgtPrimitiveType), 0, 5);
@@ -497,7 +791,7 @@ impl NggStage {
             prim,
         ))?;
         let out = get(R::VgtGsOutPrimType);
-        if bits(out, 31, 31) != 0 {
+        if flag(out, 31) {
             return Err(unsupported(
                 R::VgtGsOutPrimType,
                 "UNIQUE_TYPE_PER_STREAM",
@@ -514,35 +808,112 @@ impl NggStage {
             other => return Err(unsupported(R::VgtGsOutPrimType, "OUTPRIM_TYPE", other)),
         };
 
-        const CLIP: u32 = 0x3F | 1 << 10;
-        const WINDOW: u32 = 1 << 8 | 1 << 9;
-        // PERFCOUNTER_REF (bit 11) only selects a performance counter.
-        let position = match get(R::PaClVteCntl) & !(1 << 11) {
-            CLIP => PositionSpace::Clip,
-            WINDOW => PositionSpace::Window,
-            other => return Err(unsupported(R::PaClVteCntl, "viewport transform", other)),
+        let vte = get(R::PaClVteCntl);
+        let transform = VertexTransform {
+            scale: [flag(vte, 0), flag(vte, 2), flag(vte, 4)],
+            offset: [flag(vte, 1), flag(vte, 3), flag(vte, 5)],
+            xy_fmt: flag(vte, 8),
+            z_fmt: flag(vte, 9),
+            w0_fmt: flag(vte, 10),
         };
-        let provoking = if bits(get(R::PaSuScModeCntl), 19, 19) != 0 {
+
+        let su = get(R::PaSuScModeCntl);
+        let provoking = if flag(su, 19) {
             ProvokingVertex::Last
         } else {
             ProvokingVertex::First
         };
+        let polygon_type = |field, lo, hi| match bits(su, lo, hi) {
+            0 => Ok(PolygonType::Points),
+            1 => Ok(PolygonType::Lines),
+            2 => Ok(PolygonType::Triangles),
+            other => Err(unsupported(R::PaSuScModeCntl, field, other)),
+        };
+        let polygon_mode = match bits(su, 3, 4) {
+            0 => PolygonMode::Disabled,
+            1 => PolygonMode::Dual {
+                front: polygon_type("POLYMODE_FRONT_PTYPE", 5, 7)?,
+                back: polygon_type("POLYMODE_BACK_PTYPE", 8, 10)?,
+            },
+            other => return Err(unsupported(R::PaSuScModeCntl, "POLY_MODE", other)),
+        };
 
+        let vs = get(R::PaClVsOutCntl);
+        let outputs = VsOutControl {
+            clip_distances: bits(vs, 0, 7) as u8,
+            cull_distances: bits(vs, 8, 15) as u8,
+            point_size: flag(vs, 16),
+            edge_flag: flag(vs, 17),
+            render_target_index: flag(vs, 18),
+            viewport_index: flag(vs, 19),
+            kill_flag: flag(vs, 20),
+            misc_vector: flag(vs, 21),
+            clip_cull_vectors: [flag(vs, 22), flag(vs, 23)],
+            misc_side_bus: flag(vs, 24),
+            gs_cut_flag: flag(vs, 25),
+            line_width: flag(vs, 27),
+            vrs_rate: flag(vs, 28),
+            bypass_vertex_rate_combiner: flag(vs, 29),
+            bypass_primitive_rate_combiner: flag(vs, 30),
+        };
+
+        let format = |register: R, field, lo| {
+            let value = bits(get(register), lo, lo + 3);
+            ExportFormat::from_field(value).ok_or(unsupported(register, field, value))
+        };
+        let config = get(R::SpiVsOutConfig);
+        let exports = ExportConfig {
+            param_count_minus_one: bits(config, 1, 5) as u8,
+            half_pack: flag(config, 6),
+            no_param_export: flag(config, 7),
+            primitive_params: bits(config, 8, 12) as u8,
+            positions: [
+                format(R::SpiShaderPosFormat, "POS0_EXPORT_FORMAT", 0)?,
+                format(R::SpiShaderPosFormat, "POS1_EXPORT_FORMAT", 4)?,
+                format(R::SpiShaderPosFormat, "POS2_EXPORT_FORMAT", 8)?,
+                format(R::SpiShaderPosFormat, "POS3_EXPORT_FORMAT", 12)?,
+                format(R::SpiShaderPosFormat, "POS4_EXPORT_FORMAT", 16)?,
+            ],
+            index: format(R::SpiShaderIdxFormat, "IDX0_EXPORT_FORMAT", 0)?,
+        };
+
+        let primitive_id = get(R::VgtPrimitiveidEn);
+        let ngg = get(R::PaClNggCntl);
         Ok(Self {
-            wave,
-            lds_bytes,
+            module: NggModule {
+                wave,
+                fast_launch,
+                passthrough,
+                lds_bytes,
+                user_sgprs: user_sgprs as u8,
+                es_vgpr_components: bits(rsrc2, 16, 17) as u8,
+                gs_vgpr_components: bits(rsrc1, 29, 30) as u8,
+                float: FloatControls {
+                    mode: bits(rsrc1, 12, 19) as u8,
+                    dx10_clamp: flag(rsrc1, 21),
+                    ieee: flag(rsrc1, 23),
+                    fp16_overflow: flag(rsrc1, 31),
+                },
+                output,
+                provoking,
+                primitive_id: flag(primitive_id, 0),
+                provoking_reuse_disabled: flag(primitive_id, 2),
+                index_buffer_edge_flags: flag(ngg, 1),
+                outputs,
+                exports,
+                transform,
+                polygon_mode,
+                line_stipple: flag(get(R::PaScModeCntl0), 2),
+            },
+            program: u64::from(get(R::SpiShaderPgmHiEs)) << 40
+                | u64::from(get(R::SpiShaderPgmLoEs)) << 8,
             vgprs: vgprs as u16,
-            user_sgprs: user_sgprs as u8,
-            es_vgpr_components: bits(rsrc2, 16, 17) as u8,
-            gs_vgpr_components: bits(rsrc1, 29, 30) as u8,
-            geometry_shader,
-            fast_launch,
-            passthrough,
             limits,
             input,
-            output,
-            provoking,
-            position,
+            primitive_id_no_reset: flag(primitive_id, 1),
+            vertex_reuse_off: flag(ngg, 0),
+            vertex_reuse_depth: bits(ngg, 2, 9) as u8,
+            cleared,
         })
     }
 }
