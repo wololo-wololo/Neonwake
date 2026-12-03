@@ -7,8 +7,15 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Authored synthetic container builders for other crates' tests. Never for production.
+test-fixtures = []
+
 [dependencies]
 nw-memory = { path = "../nw-memory" }
+
+[dev-dependencies]
+nw-host = { path = "../nw-host", features = ["fault-injection"] }
 
 [lints]
 workspace = true

@@ -351,11 +351,14 @@ impl Context {
     ) -> Details {
         // SAFETY: `device` belongs to this live instance.
         let extensions = unsafe { self.instance.enumerate_device_extension_properties(device) };
-        let has_reconvergence = extensions.is_ok_and(|list| {
-            list.iter().any(|e| {
-                e.extension_name_as_c_str() == Ok(ash::khr::shader_maximal_reconvergence::NAME)
-            })
-        });
+        let has = |name| {
+            extensions
+                .as_ref()
+                .is_ok_and(|list| list.iter().any(|e| e.extension_name_as_c_str() == Ok(name)))
+        };
+        let has_reconvergence = has(ash::khr::shader_maximal_reconvergence::NAME);
+        let has_barycentric = has(ash::khr::fragment_shader_barycentric::NAME);
+        let mut barycentric = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -365,15 +368,20 @@ impl Context {
         if has_reconvergence {
             features = features.push_next(&mut reconvergence);
         }
+        if has_barycentric {
+            features = features.push_next(&mut barycentric);
+        }
         // SAFETY: `device` belongs to this live 1.3 instance, so the function is
         // available. The chain holds distinct, correctly typed structures that
-        // are exclusively borrowed for the call. The reconvergence structure is
-        // chained only when the device has its extension.
+        // are exclusively borrowed for the call. The reconvergence and
+        // barycentric structures are chained only when the device has their
+        // extensions.
         unsafe {
             self.instance
                 .get_physical_device_features2(device, &mut features)
         };
         let int64 = features.features.shader_int64;
+        let core = features.features;
         let reconverges =
             has_reconvergence && reconvergence.shader_maximal_reconvergence == vk::TRUE;
 
@@ -425,6 +433,22 @@ impl Context {
                 features13.subgroup_size_control == vk::TRUE,
             ),
             ("shaderMaximalReconvergence", reconverges),
+            (
+                "vertexPipelineStoresAndAtomics",
+                core.vertex_pipeline_stores_and_atomics == vk::TRUE,
+            ),
+            (
+                "fragmentStoresAndAtomics",
+                core.fragment_stores_and_atomics == vk::TRUE,
+            ),
+            (
+                "shaderDemoteToHelperInvocation",
+                features13.shader_demote_to_helper_invocation == vk::TRUE,
+            ),
+            (
+                "fragmentShaderBarycentric",
+                has_barycentric && barycentric.fragment_shader_barycentric == vk::TRUE,
+            ),
             (
                 "shaderZeroInitializeWorkgroupMemory",
                 features13.shader_zero_initialize_workgroup_memory == vk::TRUE,

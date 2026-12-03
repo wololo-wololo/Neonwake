@@ -8,13 +8,14 @@ use nw_shader::{
     interp::Machine,
     resources::{ShaderResourcePlan, ShaderStage},
     spirv::{self, Error, Module},
-    ssa::{Function, Op, Type},
+    ssa::{Function, Op, Stage, Type},
     testing::{
         INPUT_BASE, IoTest, OUTPUT_BASE,
         asm::*,
-        float_programs,
+        compile_planned, float_programs, graphics_programs,
         int_programs::{self, IntProgram},
     },
+    translate::TranslateOptions,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -323,8 +324,36 @@ fn ordered_multiwave_atomics_validate_for_vulkan_1_3() {
     }
 }
 
-/// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory.
+/// The reviewed SPIRV-Tools builds (Vulkan SDK 1.4.363.0 and 1.4.363.1),
+/// the first line of `spirv-val --version`. Moving these pins means
+/// running every validation test with the new build and updating
+/// docs/DEPENDENCIES.md.
+const SPIRV_TOOLS: [&str; 2] = [
+    "SPIRV-Tools v2026.4 v2026.4.rc2-0-gef96ed76",
+    "SPIRV-Tools v2026.4 v2026.4-0-gef96ed76",
+];
+
+/// `spirv-val` from `PATH`, else from the Vulkan SDK's `Bin` directory,
+/// checked to be the pinned [`SPIRV_TOOLS`] build.
 fn spirv_val() -> PathBuf {
+    static CHECKED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let path = find_spirv_val();
+            let output = Command::new(&path).arg("--version").output().unwrap();
+            let version = String::from_utf8_lossy(&output.stdout);
+            let first = version.lines().next().unwrap_or_default().trim();
+            assert!(
+                output.status.success() && SPIRV_TOOLS.contains(&first),
+                "{} is not the pinned SPIRV-Tools build",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
+
+fn find_spirv_val() -> PathBuf {
     let name = if cfg!(windows) {
         "spirv-val.exe"
     } else {
@@ -405,7 +434,7 @@ fn module_size_grows_linearly_with_the_program() {
 #[test]
 fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
     let (_, plan) = compile(&[S_ENDPGM], 32);
-    for operation in [Op::FAdd, Op::FSub, Op::FMul] {
+    for operation in [Op::FAdd, Op::FSub, Op::FMul, Op::FFma] {
         let sizes: Vec<_> = [1, 10, 100]
             .into_iter()
             .map(|n| {
@@ -416,12 +445,19 @@ fn portable_arithmetic_has_fixed_cost_and_no_native_float_operations() {
                 let b = function.const_f32(f32::from_bits(1));
                 let mut value = a;
                 for _ in 0..n {
-                    value = function.append(block, operation, Type::F32, vec![value, b]);
+                    let mut args = vec![value, b];
+                    if operation == Op::FFma {
+                        args.push(b);
+                    }
+                    value = function.append(block, operation, Type::F32, args);
                 }
                 function.block_mut(block).term = nw_shader::ssa::Terminator::Return;
                 let module = spirv::emit_compute(&function, &plan, [32, 1, 1], 0).unwrap();
                 assert!(!module.interface().denorm_preserve32);
-                assert_eq!(module.interface().int64, operation == Op::FMul);
+                assert_eq!(
+                    module.interface().int64,
+                    matches!(operation, Op::FMul | Op::FFma)
+                );
                 let words = module.words();
                 let mut at = 5;
                 while at < words.len() {
@@ -655,8 +691,12 @@ fn float_programs_declare_their_controls_and_validate() {
                 IoTest::with_wave(&code, wave, lanes, float_programs::WORDS).with_float_mode(mode);
             test.run(&input).unwrap();
             let (function, plan) = compile_test(&test);
-            let module = spirv::emit_compute(&function, &plan, [lanes, 1, 1], 0).unwrap();
-            assert!(module.interface().float32, "{name}");
+            let module =
+                spirv::emit_compute(&function, &plan, [lanes, 1, 1], float_programs::LDS_BYTES)
+                    .unwrap();
+            // The float LDS atomics compute on the bits alone.
+            let float = !name.starts_with("ds_");
+            assert_eq!(module.interface().float32, float, "{name}");
             let words = module.words();
             // OpExecutionMode %main <mode> 32
             let declares = |mode| {
@@ -665,7 +705,7 @@ fn float_programs_declare_their_controls_and_validate() {
                     .any(|w| w[0] == (4 << 16) | 16 && w[2] == mode && w[3] == 32)
             };
             for mode in [4461, 4462] {
-                assert!(declares(mode), "{name}: mode {mode}");
+                assert_eq!(declares(mode), float, "{name}: mode {mode}");
             }
             // Arithmetic is entirely integer: native floating operations would
             // silently reintroduce a dependency on optional denormal controls.
@@ -695,13 +735,12 @@ fn float_programs_declare_their_controls_and_validate() {
     }
 }
 
-/// Float LDS atomics, with their own rounding and NaN rules, and 64-bit ones
-/// are rejected rather than lowered as integer ones.
+/// 64-bit LDS atomics, which would need LDS aliased as 64-bit words, are
+/// rejected rather than lowered as 32-bit ones.
 #[test]
-fn float_and_wide_lds_atomics_are_rejected() {
-    // ds_add_f32, ds_cmpst_rtn_f32, ds_min_rtn_f32, ds_add_rtn_f32,
-    // ds_add_rtn_u64
-    for op in [0x15, 0x31, 0x32, 0x55, 0x60] {
+fn wide_lds_atomics_are_rejected() {
+    // ds_add_u64, ds_add_rtn_u64, ds_wrxchg_rtn_b64, ds_cmpst_rtn_b64
+    for op in [0x40, 0x60, 0x6D, 0x70] {
         let mut code = int_programs::prologue();
         code.push(vop1(OP_V_MOV_B32, 3, inline_u32(0)));
         code.extend(ds(op, 4, 1, 2, 3, 0, 0));
@@ -711,5 +750,211 @@ fn float_and_wide_lds_atomics_are_rejected() {
             matches!(lower(&code, 32, 256), Err(Error::Unsupported { .. })),
             "opcode {op:#x}"
         );
+    }
+}
+
+/// `code` translated for `stage` (no launch values) and its resource plan.
+fn compile_stage(code: &[u32], wave: u32, stage: Stage) -> (Function, ShaderResourcePlan) {
+    let options = TranslateOptions::with_user_data(wave, stage, 0);
+    compile_planned(code, graphics_programs::CODE_ADDRESS, &options).unwrap()
+}
+
+#[test]
+fn graphics_programs_lower_with_their_interfaces() {
+    for wave in [32, 64] {
+        let vertex = graphics_programs::module(wave, Stage::Vertex).unwrap();
+        let i = vertex.interface();
+        assert_eq!((i.stage, i.params, i.targets), (Stage::Vertex, 1, 0));
+        assert!(!i.barycentric);
+        assert_eq!(i.descriptor_set(), 0);
+        let pixel = graphics_programs::module(wave, Stage::Pixel).unwrap();
+        let i = pixel.interface();
+        assert_eq!((i.stage, i.params, i.targets), (Stage::Pixel, 1, 0b111));
+        assert!(i.barycentric);
+        assert_eq!(i.descriptor_set(), 1);
+        // Two subgroup scalars, FragCoord, and both barycentric triples.
+        assert_eq!(i.pixel_builtin_components, 12);
+        // The interpreter runs both: the vertices get their positions.
+        let f = graphics_programs::compile(wave, Stage::Vertex).unwrap();
+        let exports = graphics_programs::run_vertex(&f).unwrap();
+        assert_eq!(exports.len(), 2);
+        for (v, &(words, exec)) in exports[0].lanes.iter().enumerate() {
+            assert!(exec);
+            assert_eq!(words, graphics_programs::POSITIONS[v].map(f32::to_bits));
+        }
+        for (v, &(words, _)) in exports[1].lanes.iter().enumerate() {
+            assert_eq!(words, graphics_programs::PARAMS[v].map(f32::to_bits));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires spirv-val from the Vulkan SDK"]
+fn graphics_programs_validate() {
+    for wave in [32, 64] {
+        for stage in [Stage::Vertex, Stage::Pixel] {
+            validate(
+                &format!("{stage:?}-wave{wave}"),
+                &graphics_programs::module(wave, stage).unwrap(),
+            );
+        }
+    }
+}
+
+/// Each stage rejects what another stage owns, and exports it can't lower.
+#[test]
+fn stages_reject_operations_of_other_stages() {
+    let exp_to = |target, compressed: bool| {
+        let mut word = exp(target, 0xF, [0, 0, 0, 0], true, true);
+        word[0] |= u32::from(compressed) << 10;
+        let mut code = word.to_vec();
+        code.push(S_ENDPGM);
+        code
+    };
+    let unsupported = |code: &[u32], stage| {
+        let (function, plan) = compile_stage(code, 32, stage);
+        let result = match stage {
+            Stage::Vertex => spirv::emit_vertex(&function, &plan),
+            Stage::Pixel => spirv::emit_pixel(&function, &plan),
+            _ => spirv::emit_compute(&function, &plan, [32, 1, 1], 0),
+        };
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{stage:?}: {result:?}"
+        );
+    };
+    // A color export in a vertex module, a param export in a pixel module,
+    // an export in a compute module, and depth or compressed exports.
+    unsupported(&exp_to(0, false), Stage::Vertex);
+    unsupported(&exp_to(32, false), Stage::Pixel);
+    unsupported(&exp_to(12, false), Stage::Compute);
+    unsupported(&exp_to(8, false), Stage::Pixel);
+    unsupported(&exp_to(0, true), Stage::Pixel);
+    // A partly enabled export: exp pos0 v0, v0, v0 (w left undefined).
+    let mut partial = exp(12, 0x7, [0, 0, 0, 0], true, false).to_vec();
+    partial.push(S_ENDPGM);
+    unsupported(&partial, Stage::Vertex);
+    // Attribute 40, past the vertex module's param locations.
+    let mut far = vec![v_interp_mov(1, 2, 40, 0)];
+    far.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
+    far.push(S_ENDPGM);
+    unsupported(&far, Stage::Pixel);
+    // LDS in a pixel module: ds_read_b32 v1, v0, exported.
+    let mut code = ds(0x36, 1, 0, 0, 0, 0, 0);
+    code.extend(exp(0, 0xF, [1, 1, 1, 1], true, true));
+    code.push(S_ENDPGM);
+    unsupported(&code, Stage::Pixel);
+    // A compute module from a vertex function, and the reverse.
+    let (function, plan) = compile_stage(&graphics_programs::vertex(), 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_compute(&function, &plan, [32, 1, 1], 0),
+        Err(Error::Stage(Stage::Vertex))
+    ));
+    assert!(matches!(
+        spirv::emit_pixel(&function, &plan),
+        Err(Error::Stage(Stage::Vertex))
+    ));
+}
+
+#[test]
+fn graphics_reject_missing_required_exports() {
+    let (function, plan) = compile_stage(&[S_ENDPGM], 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Invalid(_))
+    ));
+    let mut position = exp(12, 0xF, [0; 4], false, false).to_vec();
+    position.push(S_ENDPGM);
+    let (function, plan) = compile_stage(&position, 32, Stage::Vertex);
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Invalid(_))
+    ));
+    for (done, vm) in [(true, false), (false, true)] {
+        let mut color = exp(0, 0xF, [0; 4], done, vm).to_vec();
+        color.push(S_ENDPGM);
+        let (function, plan) = compile_stage(&color, 32, Stage::Pixel);
+        assert!(matches!(
+            spirv::emit_pixel(&function, &plan),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn graphics_reject_operations_that_observe_wave_packing() {
+    let mut exec_hi = vec![vop1(OP_V_MOV_B32, 0, EXEC_HI)];
+    exec_hi.extend(exp(0, 0xF, [0; 4], true, true));
+    exec_hi.push(S_ENDPGM);
+    let (function, plan) = compile_stage(&exec_hi, 64, Stage::Pixel);
+    assert!(matches!(
+        spirv::emit_pixel(&function, &plan),
+        Err(Error::Unsupported { .. })
+    ));
+
+    let mut vertex = vop3(0x360, 0, vgpr(0), inline_u32(0), 0).to_vec(); // v_readlane_b32
+    vertex.push(vop1(OP_V_MOV_B32, 0, 0));
+    vertex.extend(exp(12, 0xF, [0; 4], true, false));
+    vertex.push(S_ENDPGM);
+    let mut options = TranslateOptions::with_user_data(32, Stage::Vertex, 0);
+    options.vgprs = vec![(
+        0,
+        nw_shader::translate::InputValue::System(nw_shader::ssa::SystemValue::VertexIndex),
+    )];
+    let (function, plan) =
+        compile_planned(&vertex, graphics_programs::CODE_ADDRESS, &options).unwrap();
+    assert!(matches!(
+        spirv::emit_vertex(&function, &plan),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
+/// The pixel program on the interpreter: what each lane writes, against values
+/// computed here from the fixture's attributes.
+#[test]
+fn graphics_pixel_program_writes_kills_and_overwrites() {
+    use graphics_programs::{KILL_I, NARROW_J, PARAMS, run_pixel, written};
+    let params = PARAMS.map(|p| p.map(f32::to_bits));
+    let p0 = |c: usize| PARAMS[0][c];
+    let p10 = |c: usize| PARAMS[1][c] - PARAMS[0][c];
+    let p20 = |c: usize| PARAMS[2][c] - PARAMS[0][c];
+    // (i, j, linear i, linear j): kept; kept with the second export; killed.
+    let lanes = [
+        [0.25f32, 0.5, 0.375, 0.25],
+        [0.25, 0.125, 0.5, 0.0625],
+        [0.75, 0.125, 0.5, 0.25],
+    ];
+    assert!(lanes[1][1] < NARROW_J && lanes[0][1] >= NARROW_J && lanes[2][0] >= KILL_I);
+    let launch: Vec<_> = lanes
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let [i, j, li, lj] = l.map(f32::to_bits);
+            [i, j, li, lj, (k as f32 + 0.5).to_bits(), 0.5f32.to_bits()]
+        })
+        .collect();
+    for wave in [32, 64] {
+        let f = graphics_programs::compile(wave, Stage::Pixel).unwrap();
+        let exports = run_pixel(&f, params, &launch).unwrap();
+        let completion = exports.last().unwrap();
+        assert!(completion.attr.done && !completion.attr.valid_mask);
+        assert!(completion.lanes.iter().all(|&(_, exec)| !exec));
+        for (k, &[i, j, li, lj]) in lanes.iter().enumerate() {
+            let got = written(&exports, k);
+            if k == 2 {
+                assert_eq!(got, [None; 3], "a killed pixel writes nothing");
+                continue;
+            }
+            let x = j.mul_add(p20(0), i.mul_add(p10(0), p0(0)));
+            let y = lj.mul_add(p20(1), li.mul_add(p10(1), p0(1)));
+            let first = if k == 1 {
+                [p10(0), p10(1), p0(2), j]
+            } else {
+                [x, y, p0(0), p20(0)]
+            };
+            let fragment = [k as f32 + 0.5, 0.5, p10(2), p20(3)];
+            let expected = [first, [i, j, li, lj], fragment].map(|t| Some(t.map(f32::to_bits)));
+            assert_eq!(got, expected, "wave{wave} lane {k}");
+        }
     }
 }

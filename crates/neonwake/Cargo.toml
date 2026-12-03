@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 nw-gpu = { path = "../nw-gpu" }
+nw-loader = { path = "../nw-loader" }
 nw-memory = { path = "../nw-memory" }
 nw-replay = { path = "../nw-replay" }
 nw-shader = { path = "../nw-shader" }

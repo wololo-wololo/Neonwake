@@ -328,6 +328,35 @@ pub mod asm {
 
     pub const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// `exp target, v[src0..]` with component mask `enable`.
+    pub const fn exp(target: u32, enable: u32, src: [u32; 4], done: bool, vm: bool) -> [u32; 2] {
+        [
+            (0x3E << 26)
+                | ((vm as u32) << 12)
+                | ((done as u32) << 11)
+                | ((target & 0x3F) << 4)
+                | (enable & 0xF),
+            src[0] | (src[1] << 8) | (src[2] << 16) | (src[3] << 24),
+        ]
+    }
+
+    /// VINTRP `op` 0 (`v_interp_p1_f32`) or 1 (`v_interp_p2_f32`) of
+    /// `vdst` with the barycentric in `vsrc`, or 2 (`v_interp_mov_f32`) with
+    /// `vsrc` selecting P10 (0), P20 (1) or P0 (2), from `attr.chan`.
+    pub const fn v_interp(op: u32, vdst: u32, vsrc: u32, attr: u32, chan: u32) -> u32 {
+        (0x32 << 26)
+            | ((vdst & 0xFF) << 18)
+            | ((op & 3) << 16)
+            | ((attr & 0x3F) << 10)
+            | ((chan & 3) << 8)
+            | (vsrc & 0xFF)
+    }
+
+    /// `v_interp_mov_f32 vdst, p, attr.chan` (see [`v_interp`]).
+    pub const fn v_interp_mov(vdst: u32, p: u32, attr: u32, chan: u32) -> u32 {
+        v_interp(2, vdst, p, attr, chan)
+    }
+
     /// s_branch / s_cbranch_*: `op` SOPP opcode, `delta` dwords from the next
     /// instruction.
     pub const fn branch(op: u32, delta: i32) -> u32 {
@@ -440,20 +469,7 @@ impl ComputeRun {
 
     /// Compile (`optimize` selects the optimization pipeline).
     pub fn compile(&self, optimize: bool) -> Result<Function, String> {
-        let bytes: Vec<u8> = self.code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let program = decode_blob(&bytes, self.code_address).map_err(|e| format!("decode: {e}"))?;
-        let addr = self.code_address;
-        let code = self.code.clone();
-        let reader = move |a: u64| -> Option<u32> {
-            let off = a.checked_sub(addr)?;
-            if off % 4 != 0 {
-                return None;
-            }
-            code.get((off / 4) as usize).copied()
-        };
-        let c = compile(&program, &self.options(optimize), Some(&reader))
-            .map_err(|e| format!("compile: {e}"))?;
-        Ok(c.function)
+        compile_code(&self.code, self.code_address, &self.options(optimize))
     }
 
     fn machine(&self) -> Machine<'static> {
@@ -562,6 +578,47 @@ impl ComputeRun {
         }
         Ok(opt)
     }
+}
+
+/// Translates `code`, mapped at `address`, with `options`.
+pub fn compile_code(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<Function, String> {
+    translate_code(code, address, options).map(|(function, _)| function)
+}
+
+/// [`compile_code`], and the program's resource plan
+/// ([`crate::module_cache::plan`]).
+pub fn compile_planned(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<(Function, crate::resources::ShaderResourcePlan), String> {
+    let (function, program) = translate_code(code, address, options)?;
+    let plan = crate::module_cache::plan(program, options).map_err(|e| format!("plan: {e:?}"))?;
+    Ok((function, plan))
+}
+
+/// Decodes and translates `code`: the function and the decoded program.
+fn translate_code(
+    code: &[u32],
+    address: u64,
+    options: &TranslateOptions,
+) -> Result<(Function, crate::ir_types::Program), String> {
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = decode_blob(&bytes, address).map_err(|e| format!("decode: {e}"))?;
+    let code = code.to_vec();
+    let reader = move |a: u64| -> Option<u32> {
+        let off = a.checked_sub(address)?;
+        if off % 4 != 0 {
+            return None;
+        }
+        code.get((off / 4) as usize).copied()
+    };
+    let c = compile(&program, options, Some(&reader)).map_err(|e| format!("compile: {e}"))?;
+    Ok((c.function, program))
 }
 
 /// The execution test layout: s[0:3] = input V#, s[4:7] =
@@ -1780,8 +1837,52 @@ pub mod float_programs {
     /// Input words: two per lane.
     pub const WORDS: usize = 2 * LANES;
 
-    /// Invocations: two per edge case.
-    pub const LANES: usize = 2 * EDGES.len();
+    /// The LDS the programs use: a dword per lane.
+    pub const LDS_BYTES: u32 = 4 * LANES as u32;
+
+    /// Invocations: one per edge case, then one per pair of [`PAIRS`].
+    pub const LANES: usize = EDGES.len() + PAIRS.len();
+
+    /// Pairs (a, b) the edge pairing misses: ties between denormals and
+    /// zeros of their sign or equal values, a quiet or signaling NaN with a
+    /// number both ways round, two signaling NaNs, infinities with numbers
+    /// and an invalid product,
+    /// sums of normals that are denormal or zero, overflows and rounding
+    /// ties of an addition.
+    pub const PAIRS: [(u32, u32); 32] = [
+        (0x0000_0001, 0x0000_0000),
+        (0x0000_0000, 0x0000_0001),
+        (0x8000_0001, 0x8000_0000),
+        (0x8000_0000, 0x8000_0001),
+        (0x0000_0001, 0x0000_0002),
+        (0x0000_0002, 0x0000_0001),
+        (0x8000_0002, 0x8000_0001),
+        (0x8000_0001, 0x8000_0002),
+        (0x0000_0001, 0x0000_0001),
+        (0x3F80_0000, 0x3F80_0000),
+        (0x7FA0_0000, 0x7FA0_0001),
+        (0x7FA0_0001, 0x7FA0_0000),
+        (0x3F80_0000, 0x7FA0_0000), // a number with a signaling NaN
+        (0x7FA0_0000, 0xC020_0000), // a signaling NaN with a number
+        (0xFF80_0000, 0x0000_0000), // an invalid product
+        (0x7F80_0000, 0x3F80_0000), // infinities with numbers
+        (0x0080_0001, 0x8080_0000), // sums to 2^-149
+        (0x8080_0001, 0x0080_0000), // sums to -2^-149
+        (0x8080_0000, 0x0080_0000), // sums to +0
+        (0xFF7F_FFFF, 0xFF7F_FFFF), // overflows to -inf
+        (0x7FC0_0000, 0x3F80_0000), // a NaN with a number
+        (0x3F80_0001, 0xB380_0000), // a tie that rounds down to even
+        (0x3F80_0003, 0x3380_0000), // a tie that rounds up to even
+        (0x3F80_0000, 0x7FC0_0000), // a number with a NaN
+        (0x3F80_0000, 0xFFC0_0000),
+        (0xC2F6_E979, 0xFF80_0000),
+        (0x8000_0000, 0x8000_0000),
+        (0x8040_0000, 0x8000_0000),
+        (0x007F_FFFF, 0x0000_0001),
+        (0x0080_0000, 0x007F_FFFF),
+        (0x8080_0000, 0x807F_FFFF),
+        (0xBF80_0000, 0x8000_0001),
+    ];
 
     /// Edge cases, in neighbouring pairs that meet each other in
     /// [`inputs`]: signed zeros, denormals (with a negation, and one that
@@ -1824,16 +1925,13 @@ pub mod float_programs {
         0xFFC0_0000, // negative NaN
     ];
 
-    /// The inputs: lane t takes edge t mod 32 as `a`, paired in the first 32
-    /// lanes with its neighbour (so each pair meets both ways round) and in
-    /// the others with an edge 7t + 3 on.
+    /// The inputs: lane t < 32 takes edge t as `a`, paired with its
+    /// neighbour (so each pair meets both ways round); the other lanes take
+    /// [`PAIRS`].
     pub fn inputs() -> Vec<u32> {
-        let n = EDGES.len();
-        (0..LANES)
-            .flat_map(|t| {
-                let b = if t < n { t ^ 1 } else { t * 7 + 3 };
-                [EDGES[t % n], EDGES[b % n]]
-            })
+        (0..EDGES.len())
+            .flat_map(|t| [EDGES[t], EDGES[t ^ 1]])
+            .chain(PAIRS.iter().flat_map(|&(a, b)| [a, b]))
             .collect()
     }
 
@@ -1887,13 +1985,87 @@ pub mod float_programs {
         pairs
     }
 
+    /// `v_fma_f32 v3, a, b, c` with each lane's three input words (a, b, c).
+    pub fn fma_program() -> Vec<u32> {
+        let mut code = vec![vop2(0x0B, 5, inline_u32(3), 0)]; // v_mul_u32_u24 v5, 3, v0
+        for (reg, offset) in [(2, 0), (4, 4), (6, 8)] {
+            code.extend(mubuf(
+                OP_BUFFER_LOAD_DWORD,
+                reg,
+                5,
+                0,
+                inline_u32(0),
+                offset,
+                true,
+                false,
+                false,
+            ));
+        }
+        code.extend(vop3(0x14B, 3, vgpr(2), vgpr(4), vgpr(6)));
+        code.extend(store(3));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// (a, b, c) triples for `fma_program`: every edge triple; products
+    /// with the negated rounded product as addend, whose sum is the
+    /// product's exact rounding error (the deepest cancellation); addends
+    /// from far below to far above the product, of both signs; and
+    /// fixed-seed full-bit random words.
+    pub fn fma_inputs() -> Vec<u32> {
+        let mut words = Vec::new();
+        for a in EDGES {
+            for b in EDGES {
+                for c in EDGES {
+                    words.extend([a, b, c]);
+                }
+            }
+        }
+        let mut state = 0xBB67_AE85u32;
+        let mut next = move || {
+            // A fixed-seed xorshift, unrelated to the arithmetic under test.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..4096 {
+            let (a, b) = (next(), next());
+            let product = f32::from_bits(a) * f32::from_bits(b);
+            words.extend([a, b, (-product).to_bits()]);
+        }
+        for _ in 0..512 {
+            // Operands near 1, whose product sits in binade 0 or 1.
+            let a = 0x3F80_0000 | (next() & 0x7F_FFFF);
+            let b = 0x3F80_0000 | (next() & 0x7F_FFFF);
+            let fraction = next() & 0x7F_FFFF;
+            for exp in (0u32..255).step_by(3) {
+                let c = (exp << 23) | fraction;
+                words.extend([a, b, c, a, b, c ^ 0x8000_0000]);
+            }
+        }
+        for _ in 0..16384 {
+            words.extend([next(), next(), next()]);
+        }
+        words
+    }
+
     /// The float modes each program runs in: the default (f32 denormals
-    /// flushed by the translator, DX10 clamp) and denormals kept with IEEE
-    /// mode. Arithmetic preserves denormals on integer bits in either case;
-    /// explicit guest-mode operations decide whether to flush them.
-    pub fn modes() -> [(&'static str, FloatMode); 2] {
+    /// flushed by the translator, DX10 clamp), input denormals kept but
+    /// results flushed, and denormals kept with IEEE mode. Arithmetic
+    /// preserves denormals on integer bits in each case; explicit guest-mode
+    /// operations decide whether to flush them.
+    pub fn modes() -> [(&'static str, FloatMode); 3] {
         [
             ("default", FloatMode::default()),
+            // f32 input denormals kept and result denormals flushed.
+            (
+                "mixed",
+                FloatMode {
+                    mode: 0xD0,
+                    ..FloatMode::default()
+                },
+            ),
             (
                 "ieee",
                 FloatMode {
@@ -1904,6 +2076,15 @@ pub mod float_programs {
                 },
             ),
         ]
+    }
+
+    /// The mode of [`modes`] called `name`.
+    pub fn mode(name: &str) -> FloatMode {
+        modes()
+            .into_iter()
+            .find(|&(n, _)| n == name)
+            .expect("a float mode name")
+            .1
     }
 
     /// Loads a and b, runs `body`, stores v3 and ends.
@@ -1992,6 +2173,254 @@ pub mod float_programs {
                 ]),
             ));
         }
+        // LDS atomics: lane t's dword 4t holds b, the atomic applies a, and
+        // v3 is the dword read back, XOR the returned old value rotated.
+        for (name, atomic) in [
+            ("ds_add_rtn_f32", ds(0x55, 8, 7, 2, 0, 0, 0)),
+            ("ds_min_rtn_f32", ds(0x32, 8, 7, 2, 0, 0, 0)),
+            ("ds_max_rtn_f32", ds(0x33, 8, 7, 2, 0, 0, 0)),
+            // Comparator a, new value 0x12345678.
+            ("ds_cmpst_rtn_f32", ds(0x31, 8, 7, 2, 9, 0, 0)),
+        ] {
+            let mut body = vec![
+                vop2(0x1A, 7, inline_u32(2), 0), // v_lshlrev_b32 v7, 2, v0
+                vop1(OP_V_MOV_B32, 9, 255),
+                0x1234_5678,
+            ];
+            body.extend(ds(0x0D, 0, 7, 4, 0, 0, 0)); // ds_write_b32 v7, v4
+            body.extend(atomic);
+            body.extend(ds(0x36, 3, 7, 0, 0, 0, 0)); // ds_read_b32 v3, v7
+            // v3 ^= the returned old value rotated by 16:
+            // v_alignbit_b32 v8, v8, v8, 16; v_xor_b32 v3, v8, v3
+            body.extend(vop3(0x14E, 8, vgpr(8), vgpr(8), inline_u32(16)));
+            body.push(vop2(0x1D, 3, vgpr(8), 3));
+            out.push((name, program(&body)));
+        }
         out
+    }
+}
+
+/// A guest vertex and pixel program pair drawing one triangle. The vertex
+/// program picks each vertex's clip position and attribute 0 by its index;
+/// the pixel program reads attribute 0's P0, P10 and P20 with
+/// `v_interp_mov_f32`, interpolates channel x with the perspective and
+/// channel y with the linear barycentrics through the fused
+/// `v_interp_p1/p2_f32`, exports its first target again
+/// with EXEC narrowed to the pixels whose perspective j is below
+/// [`NARROW_J`], and sends a valid mask for pixels whose perspective i is
+/// below [`KILL_I`] before completing the exports with EXEC clear.
+pub mod graphics_programs {
+    use super::asm::*;
+    use super::{compile_code, compile_planned};
+    use crate::interp::{ExportRecord, Machine};
+    use crate::ssa::{Function, InterpParam, Stage, SystemValue};
+    use crate::translate::{InputValue, TranslateOptions};
+
+    pub const CODE_ADDRESS: u64 = 0x10_0000_0000;
+
+    /// Clip-space positions, with different w so that the perspective and
+    /// linear barycentrics differ.
+    pub const POSITIONS: [[f32; 4]; 3] = [
+        [-0.75, -0.8, 0.25, 1.0],
+        [1.7, -1.0, 0.5, 2.0],
+        [-0.45, 1.35, 0.6, 1.5],
+    ];
+
+    /// Attribute 0 of each vertex: values whose differences round, a
+    /// denormal and a large magnitude.
+    pub const PARAMS: [[f32; 4]; 3] = [
+        [1.0, 0.1, 1.0e-38, -3.5],
+        [1000.5, 0.2, 3.0e-38, 7.25],
+        [-7.25, 0.3, -2.0e-38, 1.0e20],
+    ];
+
+    /// Pixels whose perspective i is not below this are killed.
+    pub const KILL_I: f32 = 0.6;
+
+    /// Pixels whose perspective j is below this export target 0 twice.
+    pub const NARROW_J: f32 = 0.3;
+
+    /// The color targets the pixel program exports: (x interpolated with the
+    /// perspective barycentrics, y with the linear ones, P0.x, P20.x), or
+    /// after the second export (P10.x, P10.y, P0.z, j); the four
+    /// barycentrics (i, j, linear i, linear j); and (FragCoord x and y,
+    /// P10.z, P20.w).
+    pub const TARGETS: usize = 3;
+
+    /// Moves `values[vertex]` into `dst` by the vertex index in v0, through
+    /// v9.
+    fn pick(dst: u32, values: [u32; 3]) -> Vec<u32> {
+        let mut code = Vec::new();
+        for (vertex, value) in [(1, values[1]), (2, values[2])] {
+            code.push(vopc(0xC2, inline_u32(vertex), vgpr(0))); // v_cmp_eq_u32 vcc
+            code.extend([vop1(0x01, 9, LITERAL), value]); // v_mov_b32 v9
+            let other = if vertex == 1 { LITERAL } else { vgpr(dst) };
+            code.push(vop2(0x01, dst, other, 9)); // v_cndmask_b32
+            if vertex == 1 {
+                code.push(values[0]);
+            }
+        }
+        code
+    }
+
+    /// The vertex program: v0 is the vertex index.
+    pub fn vertex() -> Vec<u32> {
+        let mut code = Vec::new();
+        for c in 0..4 {
+            code.extend(pick(1 + c as u32, POSITIONS.map(|p| p[c].to_bits())));
+            code.extend(pick(5 + c as u32, PARAMS.map(|p| p[c].to_bits())));
+        }
+        code.extend(exp(12, 0xF, [1, 2, 3, 4], true, false)); // pos0
+        code.extend(exp(32, 0xF, [5, 6, 7, 8], false, false)); // param0
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// The pixel program for a `wave`-lane wave: v0..v3 are the perspective
+    /// and linear i and j, and v4, v5 the fragment coordinate's x and y.
+    pub fn pixel(wave: u32) -> Vec<u32> {
+        let mut code = Vec::new();
+        // (destination, P0, P10, P20, channel, i, j) per interpolated value.
+        for (dst, p0, p10, p20, chan, i, j) in [(9, 6, 7, 8, 0, 0, 1), (11, 12, 13, 14, 1, 2, 3)] {
+            code.push(v_interp_mov(p0, 2, 0, chan));
+            code.push(v_interp_mov(p10, 0, 0, chan));
+            code.push(v_interp_mov(p20, 1, 0, chan));
+            code.push(v_interp(0, dst, i, 0, chan)); // v_interp_p1_f32
+            code.push(v_interp(1, dst, j, 0, chan)); // v_interp_p2_f32
+        }
+        // P0.z, P10.z and P20.w, which hold a denormal and a large value.
+        code.push(v_interp_mov(15, 2, 0, 2));
+        code.push(v_interp_mov(16, 0, 0, 2));
+        code.push(v_interp_mov(17, 1, 0, 3));
+        code.extend(exp(0, 0xF, [9, 11, 6, 8], false, false));
+        code.extend(exp(1, 0xF, [0, 1, 2, 3], false, true)); // initial VM
+        // s_mov_b32/b64 s0, exec; v_cmpx_gt_f32 exec, NARROW_J, v1; exp
+        // mrt0; s_mov exec, s0.
+        let mov = if wave == 32 { 0x03 } else { 0x04 };
+        code.push(sop1(mov, 0, EXEC_LO));
+        code.extend([vopc(0x14, LITERAL, 1), NARROW_J.to_bits()]);
+        code.extend(exp(0, 0xF, [7, 13, 15, 1], false, false));
+        code.push(sop1(mov, EXEC_LO, 0));
+        // v_cmpx_gt_f32 exec, KILL_I, v0: keeps i < KILL_I.
+        code.extend([vopc(0x14, LITERAL, 0), KILL_I.to_bits()]);
+        code.extend(exp(2, 0xF, [4, 5, 16, 17], false, true)); // final VM
+        // DONE completes the exports without changing the saved valid mask.
+        code.push(sop1(mov, EXEC_LO, inline_u32(0)));
+        code.extend(exp(9, 0, [0; 4], true, false));
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// A pixel lane's launch values: perspective i and j, linear i and j,
+    /// and the fragment coordinate's x and y, as f32 bits.
+    pub type PixelLaunch = [u32; 6];
+
+    fn options(wave: u32, stage: Stage) -> TranslateOptions {
+        let mut o = TranslateOptions::with_user_data(wave, stage, 0);
+        o.vgprs = if stage == Stage::Vertex {
+            vec![(0, InputValue::System(SystemValue::VertexIndex))]
+        } else {
+            (0..4u8)
+                .map(|n| {
+                    (
+                        u16::from(n),
+                        InputValue::System(SystemValue::Barycentric(n)),
+                    )
+                })
+                .chain((0..2u8).map(|c| {
+                    (
+                        4 + u16::from(c),
+                        InputValue::System(SystemValue::FragCoord(c)),
+                    )
+                }))
+                .collect()
+        };
+        o.strict_mode_writes = true;
+        o
+    }
+
+    /// The vertex (`stage` Vertex) or pixel program.
+    pub fn code(wave: u32, stage: Stage) -> Vec<u32> {
+        if stage == Stage::Vertex {
+            vertex()
+        } else {
+            pixel(wave)
+        }
+    }
+
+    /// Translates the vertex (`stage` Vertex) or pixel program.
+    pub fn compile(wave: u32, stage: Stage) -> Result<Function, String> {
+        compile_code(&code(wave, stage), CODE_ADDRESS, &options(wave, stage))
+    }
+
+    /// The vertex (`stage` Vertex) or pixel program's module.
+    pub fn module(wave: u32, stage: Stage) -> Result<crate::spirv::Module, String> {
+        let (function, plan) =
+            compile_planned(&code(wave, stage), CODE_ADDRESS, &options(wave, stage))?;
+        let emit = if stage == Stage::Vertex {
+            crate::spirv::emit_vertex
+        } else {
+            crate::spirv::emit_pixel
+        };
+        emit(&function, &plan).map_err(|e| format!("{e:?}"))
+    }
+
+    /// What lane `lane` of a pixel run writes to each target: the last export
+    /// to it with the lane's EXEC set, if any, and none at all unless its last
+    /// valid-mask export had EXEC set.
+    pub fn written(exports: &[ExportRecord], lane: usize) -> [Option<[u32; 4]>; TARGETS] {
+        let alive = exports
+            .iter()
+            .rev()
+            .find(|e| e.attr.valid_mask)
+            .is_some_and(|e| e.lanes[lane].1);
+        std::array::from_fn(|t| {
+            exports
+                .iter()
+                .rev()
+                .filter(|e| alive && usize::from(e.attr.target) == t)
+                .find_map(|e| e.lanes[lane].1.then_some(e.lanes[lane].0))
+        })
+    }
+
+    /// Runs the vertex program on vertices 0, 1 and 2: its exports.
+    pub fn run_vertex(f: &Function) -> Result<Vec<ExportRecord>, String> {
+        let mut m = Machine::new(f.wave_size, 3);
+        m.system.insert(SystemValue::VertexIndex, vec![0, 1, 2]);
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
+    }
+
+    /// Runs the pixel program on `lanes` (at most a wave), interpolating from
+    /// the three vertices' attribute 0 words `params`: its exports.
+    pub fn run_pixel(
+        f: &Function,
+        params: [[u32; 4]; 3],
+        lanes: &[PixelLaunch],
+    ) -> Result<Vec<ExportRecord>, String> {
+        let mut m = Machine::new(f.wave_size, lanes.len() as u32);
+        let values: [SystemValue; 6] = [
+            SystemValue::Barycentric(0),
+            SystemValue::Barycentric(1),
+            SystemValue::Barycentric(2),
+            SystemValue::Barycentric(3),
+            SystemValue::FragCoord(0),
+            SystemValue::FragCoord(1),
+        ];
+        for (k, value) in values.into_iter().enumerate() {
+            m.system.insert(value, lanes.iter().map(|l| l[k]).collect());
+        }
+        m.interp = Some(Box::new(move |attr, chan, param, _lane| {
+            let at = |v: usize| f32::from_bits(params[v][usize::from(chan)]);
+            assert_eq!(attr, 0, "the program reads attribute 0 only");
+            match param {
+                InterpParam::P0 => at(0),
+                InterpParam::P10 => at(1) - at(0),
+                InterpParam::P20 => at(2) - at(0),
+                _ => unreachable!("the program reads f32 parameters only"),
+            }
+        }));
+        m.run(f).map_err(|e| format!("run: {e}"))?;
+        Ok(m.exports)
     }
 }

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Lowering of verified SSA to SPIR-V 1.6 for Vulkan 1.3 compute.
+//! Lowering of verified SSA to SPIR-V 1.6 for Vulkan 1.3 compute, vertex and
+//! fragment stages.
 //!
 //! Written for Neonwake from the SPIR-V specification; no upstream emitter is
 //! used. One SPIR-V invocation runs one guest lane, so the host subgroup must
-//! be the guest wave (see [`Interface`]). The supported subset is integer and
-//! boolean arithmetic, exact f32 operations (including integer software
-//! add/subtract/multiply), lane masks,
+//! be the guest wave, or for a graphics stage part of one (see [`Interface`]).
+//! The supported subset is integer and boolean arithmetic, exact f32
+//! operations (including integer software add/subtract/multiply), lane masks,
 //! lane reads, user data, compute system values, raw dword buffer loads and
-//! stores, LDS and its integer atomics, barriers and scalar loads. Anything
-//! else is rejected with [`Error::Unsupported`].
+//! stores, LDS and its 32-bit atomics, barriers, scalar loads, and the vertex
+//! and pixel inputs, interpolation parameters and exports. Anything else is
+//! rejected with [`Error::Unsupported`].
 //!
 //! Modules need `VK_KHR_shader_maximal_reconvergence`, so lanes reconverge at
 //! a divergent selection's merge as in the interpreter. Undefined arithmetic
@@ -41,10 +43,10 @@ use crate::cfg::dom;
 use crate::hash::{HashMap, HashSet};
 use crate::resources::{ResourceBinding, ResourceOperand, ShaderResourcePlan};
 use crate::ssa::{
-    Access, AtomicOp, BufferAttr, BufferData, FCmp, Function, ICmp, Merge, Op, Rounding, Scalar,
-    Stage, SystemValue, Terminator, Type, Value,
+    Access, AtomicOp, BufferAttr, BufferData, ExportAttr, FCmp, Function, ICmp, InterpParam, Merge,
+    Op, Rounding, Scalar, Stage, SystemValue, Terminator, Type, Value,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use words::{builtin, capability, decoration, glsl, inst, op, storage};
 
 pub const CONTROL_BINDING: u32 = 0;
@@ -81,7 +83,7 @@ pub const MAX_LOOP_ITERATIONS: u32 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Only compute programs are lowered.
+    /// The function's stage differs from the requested module stage.
     Stage(Stage),
     WaveSize(u32),
     /// A workgroup dimension is zero or the workgroup is too large.
@@ -125,13 +127,31 @@ pub enum Error {
     Invalid(String),
 }
 
-/// What the host must provide to run a module. The pipeline must request a
-/// subgroup size of `wave_size` (`VK_EXT_subgroup_size_control`, core in 1.3)
-/// and dispatch workgroups of `local_size`.
+/// What the host must provide to run a module. A compute pipeline must
+/// request a subgroup size of `wave_size` (`VK_EXT_subgroup_size_control`,
+/// core in 1.3) and dispatch workgroups of `local_size`; a graphics stage
+/// runs in subgroups of at most `wave_size` (a larger one sets
+/// [`status::WAVE_LAYOUT`]). Graphics operations that still depend on wave
+/// packing after translation are rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
+    pub stage: Stage,
     pub wave_size: u32,
+    /// `[1, 1, 1]` for a graphics stage.
     pub local_size: [u32; 3],
+    /// Vertex: the params it exports (bit n: `exp paramN`, a `u32x4` output
+    /// at location n). Pixel: the attributes it interpolates (bit n: a
+    /// per-vertex `u32x4` input at location n,
+    /// `VK_KHR_fragment_shader_barycentric`).
+    pub params: u32,
+    /// Pixel: the color targets it exports (bit n: `exp mrtN`, a `u32x4`
+    /// output at location n, the 32-bit ABGR export format).
+    pub targets: u32,
+    /// Pixel: the module reads barycentric coordinates or per-vertex inputs
+    /// (`fragmentShaderBarycentric`).
+    pub barycentric: bool,
+    /// Pixel: components occupied by declared built-in inputs.
+    pub pixel_builtin_components: u32,
     pub user_data_words: u32,
     /// Plan buffers, bound at `FIRST_BUFFER_BINDING..FIRST_BUFFER_BINDING + buffers`.
     pub buffers: u32,
@@ -158,6 +178,12 @@ pub struct Interface {
 impl Interface {
     pub const STATUS_WORD: u32 = 0;
 
+    /// The descriptor set of the module's buffers: 1 for a pixel module, so
+    /// that it and its vertex module can share a pipeline layout; else 0.
+    pub fn descriptor_set(&self) -> u32 {
+        u32::from(self.stage == Stage::Pixel)
+    }
+
     pub fn user_data_word(&self, index: u32) -> u32 {
         1 + index
     }
@@ -178,7 +204,7 @@ impl Interface {
     }
 }
 
-/// A module [`emit_compute`] produced. Its fields are private so that a
+/// A module produced by this emitter. Its fields are private so that a
 /// `Module` always holds the emitter's output for its interface, which the
 /// Vulkan runner relies on.
 #[derive(Clone, Debug)]
@@ -219,7 +245,33 @@ pub fn emit_compute(
     if lds_bytes > MAX_LDS_BYTES {
         return Err(Error::LdsSize(lds_bytes));
     }
-    if function.stage != Stage::Compute {
+    emit(function, plan, Stage::Compute, local_size, lds_bytes)
+}
+
+/// Lowers a vertex `function` as [`emit_compute`] does, to a vertex module.
+/// `exp pos0` writes the position and `exp paramN` the `u32x4` output at
+/// location n: a pixel module's attribute n reads it.
+pub fn emit_vertex(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
+    emit(function, plan, Stage::Vertex, [1; 3], 0)
+}
+
+/// Lowers a pixel `function` as [`emit_compute`] does, to a fragment module.
+/// Attribute n interpolates from the three vertices' `u32x4` input at
+/// location n, `exp mrtN` writes the `u32x4` output at location n, and an
+/// invocation whose EXEC is off at its last valid-mask export is demoted:
+/// it writes no target. A path missing a valid-mask or `done` export fails.
+pub fn emit_pixel(function: &Function, plan: &ShaderResourcePlan) -> Result<Module, Error> {
+    emit(function, plan, Stage::Pixel, [1; 3], 0)
+}
+
+fn emit(
+    function: &Function,
+    plan: &ShaderResourcePlan,
+    stage: Stage,
+    local_size: [u32; 3],
+    lds_bytes: u32,
+) -> Result<Module, Error> {
+    if function.stage != stage {
         return Err(Error::Stage(function.stage));
     }
     // The emitter assumes well-formed SSA and operand types, so a function
@@ -243,7 +295,7 @@ pub fn emit_compute(
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !types_supported(data.op, data.ty, &args) {
+        if !types_supported(data.op, data.ty, &args) || !stage_supports(stage, data.op) {
             return Err(Error::Unsupported {
                 value: index as u32,
                 op: data.op.name(),
@@ -283,16 +335,54 @@ pub fn emit_compute(
         }
     }
     let mut user_data_words = 0;
+    let mut params = 0;
+    let mut targets = 0;
+    let mut barycentric = false;
+    let mut exports_done = false;
+    let mut exports_valid_mask = false;
     for &block in &function.order {
         for &v in &function.block(block).insts {
-            if let Op::UserData(i) = function.op(v) {
-                user_data_words = user_data_words.max(i + 1);
+            match function.op(v) {
+                Op::UserData(i) => user_data_words = user_data_words.max(i + 1),
+                Op::Export(e) => match stage {
+                    Stage::Vertex if e.target == 12 => exports_done |= e.done,
+                    Stage::Vertex => params |= 1 << (e.target - 32),
+                    Stage::Pixel => {
+                        if e.target < 8 {
+                            targets |= 1 << e.target;
+                        }
+                        exports_done |= e.done;
+                        exports_valid_mask |= e.valid_mask;
+                    }
+                    _ => {}
+                },
+                Op::InterpParam { attr, .. } => {
+                    params |= 1 << attr;
+                    barycentric = true;
+                }
+                Op::SystemValue(SystemValue::Barycentric(_)) => barycentric = true,
+                _ => {}
             }
         }
     }
+    if stage == Stage::Vertex && !exports_done {
+        return Err(Error::Invalid(
+            "vertex shader has no DONE POS0 export".into(),
+        ));
+    }
+    if stage == Stage::Pixel && !(exports_done && exports_valid_mask) {
+        return Err(Error::Invalid(
+            "pixel shader requires DONE and VM exports".into(),
+        ));
+    }
     let interface = Interface {
+        stage,
         wave_size: function.wave_size,
         local_size,
+        params,
+        targets,
+        barycentric,
+        pixel_builtin_components: 0,
         user_data_words,
         buffers,
         int64: false,
@@ -315,22 +405,27 @@ enum TypeKey {
     Pair(Type),
     Words,
     Buffer,
-    /// `u32[n]`, the LDS array.
-    Array(u32),
+    /// `element[n]`: the LDS array and the per-vertex inputs.
+    Array(Type, u32),
     Pointer(u32, u32),
     Function,
 }
 
 /// Builtin input values, loaded once in the entry block.
 struct Builtins {
+    lane: u32,
+    /// The lanes the host launched in this subgroup, as a `u32x2` mask.
+    present: u32,
+    /// Those of a compute module.
+    compute: Option<ComputeBuiltins>,
+}
+
+struct ComputeBuiltins {
     local_id: u32,
     workgroup_id: u32,
     global_id: u32,
     local_index: u32,
-    lane: u32,
     wave: u32,
-    /// The lanes the host launched in this subgroup, as a `u32x2` mask.
-    present: u32,
 }
 
 struct Emitter<'f> {
@@ -366,6 +461,21 @@ struct Emitter<'f> {
     /// Word positions of phi parent labels, patched with the predecessor's
     /// last label once every block is emitted.
     phi_parents: Vec<(usize, u32)>,
+    /// Builtin input variables, by builtin.
+    inputs: HashMap<u32, u32>,
+    /// Export output variables, by export target.
+    outputs: HashMap<u8, u32>,
+    /// Per export target, a bool variable: whether an export with EXEC set
+    /// wrote it (ordered, so modules are deterministic).
+    written: BTreeMap<u8, u32>,
+    /// Per-vertex attribute input variables, by attribute.
+    vertices: HashMap<u8, u32>,
+    /// Whether the last position (vertex) or pixel export sent DONE.
+    export_done: u32,
+    /// Pixel: whether any export sent VM.
+    valid_mask_written: u32,
+    /// Pixel: whether the last VM export had EXEC set.
+    alive: u32,
 }
 
 impl<'f> Emitter<'f> {
@@ -402,6 +512,13 @@ impl<'f> Emitter<'f> {
             current: 0,
             end_labels: vec![0; f.blocks.len()],
             phi_parents: Vec::new(),
+            inputs: HashMap::default(),
+            outputs: HashMap::default(),
+            written: BTreeMap::new(),
+            vertices: HashMap::default(),
+            export_done: 0,
+            valid_mask_written: 0,
+            alive: 0,
         }
     }
 
@@ -430,7 +547,7 @@ impl<'f> Emitter<'f> {
                 vec![t, t]
             }
             TypeKey::Words => vec![self.ty(Type::U32)?],
-            TypeKey::Array(n) => vec![self.ty(Type::U32)?, self.u32(n)?],
+            TypeKey::Array(element, n) => vec![self.ty(element)?, self.u32(n)?],
             TypeKey::Buffer => vec![self.type_key(TypeKey::Words)?],
             TypeKey::Pointer(class, pointee) => vec![class, pointee],
             TypeKey::Function => vec![self.type_key(TypeKey::Void)?],
@@ -440,7 +557,7 @@ impl<'f> Emitter<'f> {
             TypeKey::Void => op::TYPE_VOID,
             TypeKey::Pair(_) | TypeKey::Buffer => op::TYPE_STRUCT,
             TypeKey::Words => op::TYPE_RUNTIME_ARRAY,
-            TypeKey::Array(_) => op::TYPE_ARRAY,
+            TypeKey::Array(..) => op::TYPE_ARRAY,
             TypeKey::Pointer(..) => op::TYPE_POINTER,
             TypeKey::Function => op::TYPE_FUNCTION,
             TypeKey::Data(_) => unreachable!(),
@@ -730,7 +847,11 @@ impl<'f> Emitter<'f> {
         inst(
             &mut self.decorations,
             op::DECORATE,
-            &[id, decoration::DESCRIPTOR_SET, 0],
+            &[
+                id,
+                decoration::DESCRIPTOR_SET,
+                self.interface.descriptor_set(),
+            ],
         );
         inst(
             &mut self.decorations,
@@ -747,18 +868,183 @@ impl<'f> Emitter<'f> {
         Ok(id)
     }
 
-    /// Declares and loads a builtin input.
+    /// Loads a builtin input, declaring it on its first use.
     fn builtin(&mut self, which: u32, t: Type) -> Result<u32, Error> {
         let type_id = self.ty(t)?;
-        let variable = self.variable(storage::INPUT, type_id)?;
-        inst(
-            &mut self.decorations,
-            op::DECORATE,
-            &[variable, decoration::BUILT_IN, which],
-        );
+        let variable = match self.inputs.get(&which) {
+            Some(&variable) => variable,
+            None => {
+                let variable = self.variable(storage::INPUT, type_id)?;
+                self.decorate(variable, &[decoration::BUILT_IN, which]);
+                if self.interface.stage == Stage::Pixel {
+                    self.interface.pixel_builtin_components += t.components();
+                    // Vulkan requires integer fragment inputs to be flat.
+                    if t.is_int() {
+                        self.decorate(variable, &[decoration::FLAT]);
+                    }
+                }
+                self.inputs.insert(which, variable);
+                variable
+            }
+        };
         let id = self.fresh();
         self.emit_to(op::LOAD, type_id, id, &[variable]);
         Ok(id)
+    }
+
+    fn decorate(&mut self, id: u32, operands: &[u32]) {
+        let mut words_ = vec![id];
+        words_.extend(operands);
+        inst(&mut self.decorations, op::DECORATE, &words_);
+    }
+
+    /// A vertex or pixel system value as u32 bits (see `stage_supports`).
+    fn graphics_system_value(&mut self, s: SystemValue) -> Result<u32, Error> {
+        let (which, vector, component) = match s {
+            SystemValue::VertexIndex => return self.builtin(builtin::VERTEX_INDEX, Type::U32),
+            SystemValue::InstanceIndex => {
+                return self.builtin(builtin::INSTANCE_INDEX, Type::U32);
+            }
+            SystemValue::FragCoord(c) => (builtin::FRAG_COORD, Type::F32X4, c),
+            // The guest's i and j weight vertices 1 and 2 (`InterpParam`).
+            SystemValue::Barycentric(n) => {
+                self.capabilities
+                    .insert(capability::FRAGMENT_BARYCENTRIC_KHR);
+                let which = if n < 2 {
+                    builtin::BARY_COORD_KHR
+                } else {
+                    builtin::BARY_COORD_NO_PERSP_KHR
+                };
+                (which, Type::Vector(Scalar::F32, 3), 1 + (n & 1))
+            }
+            _ => unreachable!("stage_supports admits these graphics values only"),
+        };
+        let all = self.builtin(which, vector)?;
+        let value = self.extract(Type::F32, all, component.into())?;
+        self.emit(op::BITCAST, Type::U32, &[value])
+    }
+
+    /// `InterpParam`: from attribute `attr`'s per-vertex input, vertex 0's
+    /// `chan`, or vertex 1's or 2's less vertex 0's in f32.
+    fn interp_param(
+        &mut self,
+        id: u32,
+        attr: u8,
+        chan: u8,
+        param: InterpParam,
+    ) -> Result<(), Error> {
+        let array_type = self.type_key(TypeKey::Array(Type::U32X4, 3))?;
+        let variable = match self.vertices.get(&attr) {
+            Some(&variable) => variable,
+            None => {
+                self.capabilities
+                    .insert(capability::FRAGMENT_BARYCENTRIC_KHR);
+                let variable = self.variable(storage::INPUT, array_type)?;
+                self.decorate(variable, &[decoration::LOCATION, attr.into()]);
+                self.decorate(variable, &[decoration::PER_VERTEX_KHR]);
+                self.vertices.insert(attr, variable);
+                variable
+            }
+        };
+        let u32_type = self.ty(Type::U32)?;
+        let pointer_type = self.pointer(storage::INPUT, u32_type)?;
+        // Vertex k's channel, through an access chain to it alone.
+        let vertex = |e: &mut Self, k: u32| -> Result<u32, Error> {
+            let index = e.u32(k)?;
+            let component = e.u32(chan.into())?;
+            let pointer = e.fresh();
+            e.emit_to(
+                op::ACCESS_CHAIN,
+                pointer_type,
+                pointer,
+                &[variable, index, component],
+            );
+            let id = e.fresh();
+            e.emit_to(op::LOAD, u32_type, id, &[pointer]);
+            Ok(id)
+        };
+        let first = vertex(self, 0)?;
+        let bits = match param {
+            InterpParam::P0 => first,
+            InterpParam::P10 | InterpParam::P20 => {
+                let other = vertex(self, if param == InterpParam::P10 { 1 } else { 2 })?;
+                self.float_arithmetic_bits(Op::FSub, other, first)?
+            }
+            _ => unreachable!("stage_supports admits f32 parameters only"),
+        };
+        let type_id = self.ty(Type::F32)?;
+        self.emit_to(op::BITCAST, type_id, id, &[bits]);
+        Ok(())
+    }
+
+    /// The output variable of export target `target`: the position (pos0,
+    /// f32x4) or a `u32x4` at the param's or color target's location.
+    fn output(&mut self, target: u8) -> Result<(u32, Type), Error> {
+        let t = if target == 12 {
+            Type::F32X4
+        } else {
+            Type::U32X4
+        };
+        if let Some(&variable) = self.outputs.get(&target) {
+            return Ok((variable, t));
+        }
+        let type_id = self.ty(t)?;
+        let variable = self.variable(storage::OUTPUT, type_id)?;
+        match target {
+            12 => self.decorate(variable, &[decoration::BUILT_IN, builtin::POSITION]),
+            32.. => self.decorate(variable, &[decoration::LOCATION, u32::from(target - 32)]),
+            _ => self.decorate(variable, &[decoration::LOCATION, target.into()]),
+        }
+        self.outputs.insert(target, variable);
+        Ok((variable, t))
+    }
+
+    /// `Export` `(x, y, z, w, exec)` of all four components (`stage_supports`):
+    /// lanes with EXEC set write them and mark the target written; a pixel's
+    /// last VM export decides whether it is written at all (see `exit`).
+    /// The null target writes nothing.
+    fn export(&mut self, attr: ExportAttr, args: &[u32]) -> Result<(), Error> {
+        let exec = args[4];
+        if attr.target != 9 {
+            let written = self.written[&attr.target];
+            let true_id = self.constant(Type::BOOL, 1)?;
+            let (variable, t) = self.output(attr.target)?;
+            let component = t.scalar().map(Type::Scalar).expect("a vector output");
+            let component_type = self.ty(component)?;
+            let pointer_type = self.pointer(storage::OUTPUT, component_type)?;
+            self.guarded(exec, |e| {
+                for (c, &value) in args[..4].iter().enumerate() {
+                    if attr.enable & (1 << c) == 0 {
+                        continue;
+                    }
+                    let index = e.u32(c as u32)?;
+                    let pointer = e.fresh();
+                    e.emit_to(op::ACCESS_CHAIN, pointer_type, pointer, &[variable, index]);
+                    let value = if component == Type::F32 {
+                        e.emit(op::BITCAST, Type::F32, &[value])?
+                    } else {
+                        value
+                    };
+                    inst(&mut e.body, op::STORE, &[pointer, value]);
+                }
+                inst(&mut e.body, op::STORE, &[written, true_id]);
+                Ok(())
+            })?;
+        }
+        if self.interface.stage == Stage::Pixel || attr.target == 12 {
+            let done = self.constant(Type::BOOL, u64::from(attr.done))?;
+            inst(&mut self.body, op::STORE, &[self.export_done, done]);
+        }
+        if self.interface.stage == Stage::Pixel && attr.valid_mask {
+            let true_id = self.constant(Type::BOOL, 1)?;
+            inst(
+                &mut self.body,
+                op::STORE,
+                &[self.valid_mask_written, true_id],
+            );
+            inst(&mut self.body, op::STORE, &[self.alive, exec]);
+        }
+        Ok(())
     }
 
     /// The function's own entry block: the status variable, builtin loads and
@@ -781,34 +1067,78 @@ impl<'f> Emitter<'f> {
             op::VARIABLE,
             &[status_pointer, self.iterations, storage::FUNCTION, zero],
         );
-        let local_id = self.builtin(builtin::LOCAL_INVOCATION_ID, Type::U32X3)?;
-        let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
-        let global_id = self.builtin(builtin::GLOBAL_INVOCATION_ID, Type::U32X3)?;
-        let local_index = self.builtin(builtin::LOCAL_INVOCATION_INDEX, Type::U32)?;
+        if self.interface.stage != Stage::Compute {
+            let bool_type = self.ty(Type::BOOL)?;
+            let pointer = self.pointer(storage::FUNCTION, bool_type)?;
+            let false_id = self.constant(Type::BOOL, 0)?;
+            let flag = |e: &mut Self| {
+                let id = e.fresh();
+                inst(
+                    &mut e.body,
+                    op::VARIABLE,
+                    &[pointer, id, storage::FUNCTION, false_id],
+                );
+                id
+            };
+            self.export_done = flag(self);
+            if self.interface.stage == Stage::Pixel {
+                self.valid_mask_written = flag(self);
+                self.alive = flag(self);
+            }
+            let f = self.f;
+            for &block in &f.order {
+                for &v in &f.block(block).insts {
+                    if let Op::Export(e) = f.op(v)
+                        && e.target != 9
+                        && !self.written.contains_key(&e.target)
+                    {
+                        let id = flag(self);
+                        self.written.insert(e.target, id);
+                    }
+                }
+            }
+        }
         let lane = self.builtin(builtin::SUBGROUP_LOCAL_INVOCATION_ID, Type::U32)?;
         let size = self.builtin(builtin::SUBGROUP_SIZE, Type::U32)?;
-        let wave = self.builtin(builtin::SUBGROUP_ID, Type::U32)?;
         // Every invocation is active here, so this is the launched lanes.
         let true_id = self.constant(Type::BOOL, 1)?;
         let present = self.ballot(true_id)?;
-        self.builtins = Some(Builtins {
-            local_id,
-            workgroup_id,
-            global_id,
-            local_index,
-            lane,
-            wave,
-            present,
-        });
         let wave_size = self.u32(self.interface.wave_size)?;
-        let size_ok = self.icmp(op::I_EQUAL, size, wave_size)?;
-        let lane_expected = self.iop(op::U_MOD, local_index, wave_size)?;
-        let lane_ok = self.icmp(op::I_EQUAL, lane, lane_expected)?;
-        let wave_expected = self.iop(op::U_DIV, local_index, wave_size)?;
-        let wave_ok = self.icmp(op::I_EQUAL, wave, wave_expected)?;
-        let ok = self.and(size_ok, lane_ok)?;
-        let ok = self.and(ok, wave_ok)?;
-        let bad = self.emit(op::LOGICAL_NOT, Type::BOOL, &[ok])?;
+        let bad = if self.interface.stage == Stage::Compute {
+            let local_id = self.builtin(builtin::LOCAL_INVOCATION_ID, Type::U32X3)?;
+            let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
+            let global_id = self.builtin(builtin::GLOBAL_INVOCATION_ID, Type::U32X3)?;
+            let local_index = self.builtin(builtin::LOCAL_INVOCATION_INDEX, Type::U32)?;
+            let wave = self.builtin(builtin::SUBGROUP_ID, Type::U32)?;
+            let size_ok = self.icmp(op::I_EQUAL, size, wave_size)?;
+            let lane_expected = self.iop(op::U_MOD, local_index, wave_size)?;
+            let lane_ok = self.icmp(op::I_EQUAL, lane, lane_expected)?;
+            let wave_expected = self.iop(op::U_DIV, local_index, wave_size)?;
+            let wave_ok = self.icmp(op::I_EQUAL, wave, wave_expected)?;
+            let ok = self.and(size_ok, lane_ok)?;
+            let ok = self.and(ok, wave_ok)?;
+            self.builtins = Some(Builtins {
+                lane,
+                present,
+                compute: Some(ComputeBuiltins {
+                    local_id,
+                    workgroup_id,
+                    global_id,
+                    local_index,
+                    wave,
+                }),
+            });
+            self.emit(op::LOGICAL_NOT, Type::BOOL, &[ok])?
+        } else {
+            // The guest packs vertices and pixels into waves as it likes, so
+            // a subgroup no larger than the wave is a partial guest wave.
+            self.builtins = Some(Builtins {
+                lane,
+                present,
+                compute: None,
+            });
+            self.icmp(op::U_GREATER_THAN, size, wave_size)?
+        };
         self.flag(bad, status::WAVE_LAYOUT)?;
         let first = self.label(self.f.entry);
         inst(&mut self.body, op::BRANCH, &[first]);
@@ -872,25 +1202,47 @@ impl<'f> Emitter<'f> {
             op::EXTENSION,
             &words::string("SPV_KHR_maximal_reconvergence"),
         );
+        if self.interface.barycentric {
+            inst(
+                &mut header,
+                op::EXTENSION,
+                &words::string("SPV_KHR_fragment_shader_barycentric"),
+            );
+        }
         header.extend(imports);
         inst(
             &mut header,
             op::MEMORY_MODEL,
             &[words::ADDRESSING_LOGICAL, words::MEMORY_MODEL_GLSL450],
         );
-        let mut entry = vec![words::EXECUTION_MODEL_GL_COMPUTE, main];
+        let model = match self.interface.stage {
+            Stage::Vertex => words::EXECUTION_MODEL_VERTEX,
+            Stage::Pixel => words::EXECUTION_MODEL_FRAGMENT,
+            _ => words::EXECUTION_MODEL_GL_COMPUTE,
+        };
+        let mut entry = vec![model, main];
         entry.extend(words::string("main"));
         entry.extend(&self.variables);
         if entry.len() > words::MAX_OPERANDS {
             return Err(Error::TooLarge);
         }
         inst(&mut header, op::ENTRY_POINT, &entry);
-        let [x, y, z] = self.interface.local_size;
-        inst(
-            &mut header,
-            op::EXECUTION_MODE,
-            &[main, words::EXECUTION_MODE_LOCAL_SIZE, x, y, z],
-        );
+        match self.interface.stage {
+            Stage::Compute => {
+                let [x, y, z] = self.interface.local_size;
+                inst(
+                    &mut header,
+                    op::EXECUTION_MODE,
+                    &[main, words::EXECUTION_MODE_LOCAL_SIZE, x, y, z],
+                );
+            }
+            Stage::Pixel => inst(
+                &mut header,
+                op::EXECUTION_MODE,
+                &[main, words::EXECUTION_MODE_ORIGIN_UPPER_LEFT],
+            ),
+            _ => {}
+        }
         inst(
             &mut header,
             op::EXECUTION_MODE,
@@ -994,6 +1346,33 @@ impl<'f> Emitter<'f> {
 
     /// Flushes this invocation's status to the control word and returns.
     fn exit(&mut self) -> Result<(), Error> {
+        if self.interface.stage != Stage::Compute {
+            self.require_export(self.export_done)?;
+        }
+        // An output a vertex, or a pixel that is written, leaves unwritten is
+        // undefined in Vulkan, while the guest's is whatever its export
+        // buffer held.
+        let alive = if self.interface.stage == Stage::Pixel {
+            self.require_export(self.valid_mask_written)?;
+            let bool_type = self.ty(Type::BOOL)?;
+            let alive = self.fresh();
+            self.emit_to(op::LOAD, bool_type, alive, &[self.alive]);
+            Some(alive)
+        } else {
+            None
+        };
+        let flags: Vec<u32> = self.written.values().copied().collect();
+        for written in flags {
+            let bool_type = self.ty(Type::BOOL)?;
+            let done = self.fresh();
+            self.emit_to(op::LOAD, bool_type, done, &[written]);
+            let missing = self.emit(op::LOGICAL_NOT, Type::BOOL, &[done])?;
+            let missing = match alive {
+                Some(alive) => self.and(missing, alive)?,
+                None => missing,
+            };
+            self.flag(missing, status::UNDEFINED)?;
+        }
         let u32_type = self.ty(Type::U32)?;
         let status = self.fresh();
         self.emit_to(op::LOAD, u32_type, status, &[self.status]);
@@ -1011,8 +1390,27 @@ impl<'f> Emitter<'f> {
             )?;
             Ok(())
         })?;
+        // A pixel whose last VM export had EXEC off writes no target.
+        if let Some(alive) = alive {
+            let killed = self.emit(op::LOGICAL_NOT, Type::BOOL, &[alive])?;
+            self.capabilities
+                .insert(capability::DEMOTE_TO_HELPER_INVOCATION);
+            self.guarded(killed, |e| {
+                inst(&mut e.body, op::DEMOTE_TO_HELPER_INVOCATION, &[]);
+                Ok(())
+            })?;
+        }
         inst(&mut self.body, op::RETURN, &[]);
         Ok(())
+    }
+
+    /// An invocation reaching an exit without a required export fails.
+    fn require_export(&mut self, flag: u32) -> Result<(), Error> {
+        let bool_type = self.ty(Type::BOOL)?;
+        let written = self.fresh();
+        self.emit_to(op::LOAD, bool_type, written, &[flag]);
+        let missing = self.emit(op::LOGICAL_NOT, Type::BOOL, &[written])?;
+        self.flag(missing, status::UNDEFINED)
     }
 
     /// Counts a loop iteration, and returns once this invocation has started
@@ -1201,7 +1599,7 @@ impl<'f> Emitter<'f> {
             Op::Or => Some(op::BITWISE_OR),
             Op::Xor => Some(op::BITWISE_XOR),
             Op::Not => Some(op::NOT),
-            Op::Select => Some(op::SELECT),
+            Op::Select if t != Type::F32 => Some(op::SELECT),
             Op::FToS => Some(op::CONVERT_F_TO_S),
             Op::FToU => Some(op::CONVERT_F_TO_U),
             Op::SToF(Rounding::Rte) => Some(op::CONVERT_S_TO_F),
@@ -1218,6 +1616,21 @@ impl<'f> Emitter<'f> {
         match data.op {
             Op::FAdd | Op::FSub | Op::FMul => {
                 self.float_arithmetic(id, data.op, args[0], args[1])?
+            }
+            Op::FFma => {
+                let [a, b, c] =
+                    [args[0], args[1], args[2]].map(|x| self.emit(op::BITCAST, Type::U32, &[x]));
+                let bits = self.fma_float_bits(a?, b?, c?)?;
+                self.emit_to(op::BITCAST, type_id, id, &[bits]);
+            }
+            // Selected as u32 bits: without float controls, a driver may
+            // assume that an f32 a select yields is not a denormal, and drop
+            // a later flush of it on the bits.
+            Op::Select => {
+                let a = self.emit(op::BITCAST, Type::U32, &[args[1]])?;
+                let b = self.emit(op::BITCAST, Type::U32, &[args[2]])?;
+                let r = self.select(Type::U32, args[0], a, b)?;
+                self.emit_to(op::BITCAST, type_id, id, &[r]);
             }
             Op::Bitcast if arg_types[0] == t => self.emit_to(op::COPY_OBJECT, type_id, id, &args),
             Op::Bitcast if !t.is_bool() && !arg_types[0].is_bool() => {
@@ -1436,7 +1849,12 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
             }
             Op::SystemValue(s) if t == Type::U32 => {
-                let b = self.builtins();
+                if self.interface.stage != Stage::Compute {
+                    let value = self.graphics_system_value(s)?;
+                    self.emit_to(op::COPY_OBJECT, type_id, id, &[value]);
+                    return Ok(());
+                }
+                let b = self.compute_builtins();
                 let (vector, component) = match s {
                     SystemValue::LocalInvocationId(c) => (b.local_id, c),
                     SystemValue::WorkgroupId(c) => (b.workgroup_id, c),
@@ -1490,6 +1908,8 @@ impl<'f> Emitter<'f> {
                 self.emit_to(op::COPY_OBJECT, type_id, id, &[result]);
             }
             Op::Barrier => self.control_barrier(words::SCOPE_WORKGROUP)?,
+            Op::Export(attr) => self.export(attr, &args)?,
+            Op::InterpParam { attr, chan, param } => self.interp_param(id, attr, chan, param)?,
             Op::SubgroupLdsBarrier => self.control_barrier(words::SCOPE_SUBGROUP)?,
             _ => return Err(self.unsupported(v)),
         }
@@ -1498,6 +1918,15 @@ impl<'f> Emitter<'f> {
 
     fn builtins(&self) -> &Builtins {
         self.builtins.as_ref().expect("prologue loads the builtins")
+    }
+
+    /// The compute builtins: only compute modules read compute system
+    /// values or synchronize workgroups (see `stage_supports`).
+    fn compute_builtins(&self) -> &ComputeBuiltins {
+        self.builtins()
+            .compute
+            .as_ref()
+            .expect("stage_supports admits compute values in compute only")
     }
 
     /// A raw dword buffer load (`data` is `None`) or store of `n` dwords,
@@ -1718,23 +2147,24 @@ impl<'f> Emitter<'f> {
     /// Decided on the bits, as [`Self::float_compare`], so a device can't
     /// flush a denormal operand to a zero.
     fn float_min_max(&mut self, id: u32, max: bool, a: u32, b: u32) -> Result<(), Error> {
-        let f = Type::F32;
+        // Selected as u32 bits, as an f32 `Op::Select` is.
+        let u = Type::U32;
+        let a = self.emit(op::BITCAST, u, &[a])?;
+        let b = self.emit(op::BITCAST, u, &[b])?;
         let first = if max { FCmp::OGe } else { FCmp::OLt };
-        let first = self.float_compare(first, a, b)?;
-        let pick = self.select(f, first, a, b)?;
-        let a_bits = self.emit(op::BITCAST, Type::U32, &[a])?;
-        let b_bits = self.emit(op::BITCAST, Type::U32, &[b])?;
-        let either = self.iop(op::BITWISE_OR, a_bits, b_bits)?;
+        let first = self.float_compare_bits(first, a, b)?;
+        let pick = self.select(u, first, a, b)?;
+        let either = self.iop(op::BITWISE_OR, a, b)?;
         let zeros = self.is_zero(either)?;
         let signed = if max { op::BITWISE_AND } else { op::BITWISE_OR };
-        let zero_bits = self.iop(signed, a_bits, b_bits)?;
-        let signed_zero = self.emit(op::BITCAST, f, &[zero_bits])?;
-        let r = self.select(f, zeros, signed_zero, pick)?;
-        let a_nan = self.is_nan(a_bits)?;
-        let r = self.select(f, a_nan, b, r)?;
-        let b_nan = self.is_nan(b_bits)?;
-        let type_id = self.ty(f)?;
-        self.emit_to(op::SELECT, type_id, id, &[b_nan, a, r]);
+        let signed_zero = self.iop(signed, a, b)?;
+        let r = self.select(u, zeros, signed_zero, pick)?;
+        let a_nan = self.is_nan(a)?;
+        let r = self.select(u, a_nan, b, r)?;
+        let b_nan = self.is_nan(b)?;
+        let r = self.select(u, b_nan, a, r)?;
+        let type_id = self.ty(Type::F32)?;
+        self.emit_to(op::BITCAST, type_id, id, &[r]);
         Ok(())
     }
 
@@ -1761,6 +2191,11 @@ impl<'f> Emitter<'f> {
     fn float_compare(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
         let a = self.emit(op::BITCAST, Type::U32, &[a])?;
         let b = self.emit(op::BITCAST, Type::U32, &[b])?;
+        self.float_compare_bits(p, a, b)
+    }
+
+    /// [`Self::float_compare`] of the f32 bits `a` and `b` (u32 ids).
+    fn float_compare_bits(&mut self, p: FCmp, a: u32, b: u32) -> Result<u32, Error> {
         let a_nan = self.is_nan(a)?;
         let b_nan = self.is_nan(b)?;
         let unordered = self.emit(op::LOGICAL_OR, Type::BOOL, &[a_nan, b_nan])?;
@@ -1864,7 +2299,7 @@ impl<'f> Emitter<'f> {
         if let Some(id) = self.lds {
             return Ok(id);
         }
-        let array = self.type_key(TypeKey::Array(self.lds_words))?;
+        let array = self.type_key(TypeKey::Array(Type::U32, self.lds_words))?;
         let zero = self.fresh();
         inst(&mut self.globals, op::CONSTANT_NULL, &[array, zero]);
         let pointer = self.pointer(storage::WORKGROUP, array)?;
@@ -2124,7 +2559,7 @@ impl<'f> Emitter<'f> {
         }
         let zero = self.u32(0)?;
         let limit = self.u32(waves)?;
-        let wave = self.builtins().wave;
+        let wave = self.compute_builtins().wave;
         self.control_barrier(words::SCOPE_WORKGROUP)?;
         let state = self.while_loop(
             &[(Type::U32, zero), (Type::U32, zero)],
@@ -2227,7 +2662,7 @@ impl<'f> Emitter<'f> {
         )
     }
 
-    /// `interp::atomic`'s new value for one of [`INTEGER_ATOMICS`].
+    /// `interp::atomic`'s new value for `DsFAdd` or one of [`LDS_ATOMICS`].
     fn atomic_value(
         &mut self,
         op_: AtomicOp,
@@ -2287,8 +2722,105 @@ impl<'f> Emitter<'f> {
                 };
                 self.select(u, fits, less, otherwise)?
             }
-            _ => unreachable!("types_supported admits integer operations only"),
+            AtomicOp::FCmpSwap => {
+                let equal = self.float_compare_bits(FCmp::OEq, old, extra())?;
+                self.select(u, equal, data, old)?
+            }
+            AtomicOp::DsFAdd {
+                flush_inputs,
+                flush_result,
+            } => self.ds_add_f32(old, data, flush_inputs, flush_result)?,
+            AtomicOp::DsFMin | AtomicOp::DsFMax => {
+                self.ds_float_min_max(old, data, op_ == AtomicOp::DsFMax)?
+            }
+            _ => unreachable!("types_supported admits DsFAdd and LDS_ATOMICS only"),
         })
+    }
+
+    /// `x | 0x0040_0000`: the NaN `x` quieted.
+    fn quiet(&mut self, x: u32) -> Result<u32, Error> {
+        self.iop_imm(op::BITWISE_OR, x, 0x0040_0000)
+    }
+
+    /// `interp::ds_add_f32`: denormals flushed to a signed zero as `flush_*`
+    /// says, a NaN operand returned quieted (`data` first), and an invalid
+    /// sum stored as 0xFFC00000. The sum is the software f32 add's, on the
+    /// bits.
+    fn ds_add_f32(
+        &mut self,
+        old: u32,
+        data: u32,
+        flush_inputs: bool,
+        flush_result: bool,
+    ) -> Result<u32, Error> {
+        let u = Type::U32;
+        let flush = |e: &mut Self, x: u32, on: bool| -> Result<u32, Error> {
+            if !on {
+                return Ok(x);
+            }
+            let exponent = e.iop_imm(op::BITWISE_AND, x, 0x7F80_0000)?;
+            let zero = e.u32(0)?;
+            let tiny = e.icmp(op::I_EQUAL, exponent, zero)?;
+            let sign = e.iop_imm(op::BITWISE_AND, x, 0x8000_0000)?;
+            e.select(u, tiny, sign, x)
+        };
+        let a = flush(self, old, flush_inputs)?;
+        let b = flush(self, data, flush_inputs)?;
+        let sum = self.float_arithmetic_bits(Op::FAdd, a, b)?;
+        // An invalid sum is already 0xFFC00000.
+        let r = flush(self, sum, flush_result)?;
+        let old_nan = self.is_nan(old)?;
+        let old_quiet = self.quiet(old)?;
+        let r = self.select(u, old_nan, old_quiet, r)?;
+        let data_nan = self.is_nan(data)?;
+        let data_quiet = self.quiet(data)?;
+        self.select(u, data_nan, data_quiet, r)
+    }
+
+    /// `interp::ds_float_min_max`, on the bits: denormals order as zeros of
+    /// their sign (positive ones just above +0), `min` keeps `src` on a tie,
+    /// a NaN operand yields the other and a signaling NaN is returned
+    /// quieted, the old value's first.
+    fn ds_float_min_max(&mut self, old: u32, src: u32, max: bool) -> Result<u32, Error> {
+        let u = Type::U32;
+        let zero = self.u32(0)?;
+        let one = self.u32(1)?;
+        // (NaN, signaling NaN, an unsigned key that orders the values).
+        let classify = |e: &mut Self, bits: u32| -> Result<(u32, u32, u32), Error> {
+            let nan = e.is_nan(bits)?;
+            let quiet_bit = e.iop_imm(op::BITWISE_AND, bits, 0x0040_0000)?;
+            let unquiet = e.icmp(op::I_EQUAL, quiet_bit, zero)?;
+            let signaling = e.and(nan, unquiet)?;
+            let abs = e.iop_imm(op::BITWISE_AND, bits, 0x7FFF_FFFF)?;
+            let smallest_normal = e.u32(0x0080_0000)?;
+            let tiny = e.icmp(op::U_LESS_THAN, abs, smallest_normal)?;
+            let sign = e.iop_imm(op::BITWISE_AND, bits, 0x8000_0000)?;
+            let positive = e.icmp(op::I_EQUAL, sign, zero)?;
+            let nonzero = e.icmp(op::I_NOT_EQUAL, abs, zero)?;
+            let above_zero = e.and(positive, nonzero)?;
+            let tiny_key = e.select(u, above_zero, one, sign)?;
+            let key = e.select(u, tiny, tiny_key, bits)?;
+            let top = e.iop_imm(op::BITWISE_AND, key, 0x8000_0000)?;
+            let negative = e.icmp(op::I_NOT_EQUAL, top, zero)?;
+            let flipped = e.emit(op::NOT, u, &[key])?;
+            let raised = e.iop_imm(op::BITWISE_OR, key, 0x8000_0000)?;
+            let key = e.select(u, negative, flipped, raised)?;
+            Ok((nan, signaling, key))
+        };
+        let (l_nan, l_signaling, l_key) = classify(self, old)?;
+        let (r_nan, r_signaling, r_key) = classify(self, src)?;
+        let choose = if max {
+            self.icmp(op::U_GREATER_THAN, r_key, l_key)?
+        } else {
+            self.icmp(op::U_LESS_THAN_EQUAL, r_key, l_key)?
+        };
+        let result = self.select(u, choose, src, old)?;
+        let result = self.select(u, l_nan, src, result)?;
+        let result = self.select(u, r_nan, old, result)?;
+        let src_quiet = self.quiet(src)?;
+        let result = self.select(u, r_signaling, src_quiet, result)?;
+        let old_quiet = self.quiet(old)?;
+        self.select(u, l_signaling, old_quiet, result)
     }
 
     /// `LdsAppend`, as the interpreter's: one atomic add (or subtract) of
@@ -2408,9 +2940,10 @@ impl<'f> Emitter<'f> {
     }
 }
 
-/// The 32-bit LDS atomic operations lowered; the float ones have their own
-/// rounding and NaN rules.
-const INTEGER_ATOMICS: [AtomicOp; 17] = [
+/// The 32-bit LDS atomic operations lowered besides `DsFAdd` (which carries
+/// its flush flags): the integer ones and those of `ds_cmpst_f32` and
+/// `ds_min_f32`/`ds_max_f32`, which keep `interp`'s flushing and NaN rules.
+const LDS_ATOMICS: [AtomicOp; 20] = [
     AtomicOp::Swap,
     AtomicOp::CmpSwap,
     AtomicOp::Add,
@@ -2428,6 +2961,9 @@ const INTEGER_ATOMICS: [AtomicOp; 17] = [
     AtomicOp::MaskOr,
     AtomicOp::CSub,
     AtomicOp::Wrap,
+    AtomicOp::FCmpSwap,
+    AtomicOp::DsFMin,
+    AtomicOp::DsFMax,
 ];
 
 /// Fails with [`Error::SkippableBarrier`] or [`Error::SkippableAtomic`] unless
@@ -2527,6 +3063,59 @@ fn dwords(n: u8) -> Type {
     }
 }
 
+/// Whether a module of `stage` can hold `op`: workgroup memory and
+/// synchronization and compute system values in compute only, and each
+/// graphics stage's own inputs and exports: the vertex and instance index,
+/// position and params in a vertex module; the fragment coordinate,
+/// barycentrics, f32 attribute parameters and uncompressed color (or null)
+/// exports in a pixel module.
+fn stage_supports(stage: Stage, op: Op) -> bool {
+    let compute = stage == Stage::Compute;
+    match op {
+        // Graphics subgroup packing is implementation-dependent. The lane
+        // optimizer can remove EXEC/VCC mask operations whose results only
+        // depend on the current invocation. Reject operations it leaves.
+        Op::LaneId | Op::Ballot | Op::InverseBallot | Op::ReadLane | Op::Shuffle => compute,
+        Op::LdsLoad { .. }
+        | Op::LdsStore { .. }
+        | Op::LdsAtomic { .. }
+        | Op::LdsAppend { .. }
+        | Op::Barrier
+        | Op::SubgroupLdsBarrier => compute,
+        Op::SystemValue(value) => match value {
+            SystemValue::LocalInvocationId(_)
+            | SystemValue::WorkgroupId(_)
+            | SystemValue::GlobalInvocationId(_)
+            | SystemValue::LocalInvocationIndex
+            | SystemValue::SubgroupId => compute,
+            SystemValue::VertexIndex | SystemValue::InstanceIndex => stage == Stage::Vertex,
+            SystemValue::FragCoord(c) => stage == Stage::Pixel && c < 4,
+            SystemValue::Barycentric(n) => stage == Stage::Pixel && n < 4,
+            _ => false,
+        },
+        // Partly enabled exports would leave components Vulkan calls
+        // undefined.
+        Op::Export(e) => {
+            !e.compressed
+                && (e.enable == 0xF || e.target == 9)
+                && match stage {
+                    Stage::Vertex => e.target == 12 || (!e.done && (32..64).contains(&e.target)),
+                    Stage::Pixel => e.target < 8 || e.target == 9,
+                    _ => false,
+                }
+        }
+        // Attributes 32 and up are past the 32 output locations a vertex
+        // module has for params.
+        Op::InterpParam { attr, chan, param } => {
+            stage == Stage::Pixel
+                && attr < 32
+                && chan < 4
+                && matches!(param, InterpParam::P0 | InterpParam::P10 | InterpParam::P20)
+        }
+        _ => true,
+    }
+}
+
 /// Whether `op`'s result type `t` and operand types `a` are ones its lowering
 /// handles with the interpreter's meaning. Vector arithmetic is rejected: the
 /// interpreter computes only its first component. Lane reads take 32-bit
@@ -2582,16 +3171,25 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::BitFieldInsert => t == Type::U32 && a == [Type::U32; 4],
         Op::ReadLane | Op::Shuffle => t == Type::U32 && a == [Type::U32; 2],
         Op::LaneId => t == Type::U32 && a.is_empty(),
+        Op::Export(_) => {
+            t == Type::Void
+                && matches!(a, [Type::U32, Type::U32, Type::U32, Type::U32, x] if x.is_bool())
+        }
+        Op::InterpParam { .. } => t == Type::F32 && a.is_empty(),
         Op::Ballot => t == Type::U32X2 && a == [Type::BOOL],
         Op::InverseBallot => t.is_bool() && a == [Type::U32; 2],
         Op::LdsLoad { .. } => a == [Type::U32, Type::BOOL],
-        // 32-bit integer operations; the float ones have their own rounding
-        // and NaN rules, and 64-bit ones need shaderSharedInt64Atomics.
+        // 32-bit operations; 64-bit ones would need LDS aliased as 64-bit
+        // words (VK_KHR_workgroup_memory_explicit_layout) and
+        // shaderSharedInt64Atomics.
         Op::LdsAtomic { op } => {
-            let integer = INTEGER_ATOMICS.contains(&op);
-            let second = matches!(op, AtomicOp::CmpSwap | AtomicOp::MaskOr | AtomicOp::Wrap);
+            let supported = matches!(op, AtomicOp::DsFAdd { .. }) || LDS_ATOMICS.contains(&op);
+            let second = matches!(
+                op,
+                AtomicOp::CmpSwap | AtomicOp::FCmpSwap | AtomicOp::MaskOr | AtomicOp::Wrap
+            );
             let data = if second { 2 } else { 1 };
-            integer
+            supported
                 && t == Type::U32
                 && a.len() == 2 + data
                 && a[..1 + data].iter().all(|&x| x == Type::U32)
@@ -2601,17 +3199,16 @@ fn types_supported(op: Op, t: Type, a: &[Type]) -> bool {
         Op::FAdd | Op::FSub | Op::FMul | Op::FMin | Op::FMax => {
             t == Type::F32 && a == [Type::F32; 2]
         }
+        Op::FFma => t == Type::F32 && a == [Type::F32; 3],
         Op::FNeg | Op::FAbs | Op::FFloor | Op::FCeil | Op::FTrunc | Op::FRoundEven => {
             t == Type::F32 && a == [Type::F32]
         }
         Op::FCmp(_) => t.is_bool() && a == [Type::F32; 2],
         Op::FToS | Op::FToU => t == Type::U32 && a == [Type::F32],
         Op::SToF(Rounding::Rte) | Op::UToF(Rounding::Rte) => t == Type::F32 && a == [Type::U32],
-        // Vulkan doesn't round these exactly (or, for fma, fuse them), and
-        // the RTZ conversions need a rounding mode Vulkan allows only for
-        // 16-bit results.
+        // Vulkan doesn't round these exactly, and the RTZ conversions need a
+        // rounding mode Vulkan allows only for 16-bit results.
         Op::FDiv
-        | Op::FFma
         | Op::FSqrt
         | Op::FInvSqrt
         | Op::FRcp

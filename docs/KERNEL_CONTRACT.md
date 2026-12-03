@@ -27,6 +27,8 @@ synthetic rules, not an inferred target title contract.
 Deadlines are absolute Durations from a service-local monotonic origin. The real
 clock uses Instant; the manual clock advances only via advance(), which wakes the
 threads whose deadlines have passed. Overflow is rejected. Spurious wakeups retain the original deadline.
+Guest clock domains (wall, elapsed, virtual TSC) derive from this clock; see
+[STARTUP_SERVICES.md](STARTUP_SERVICES.md).
 Cancelling a token immediately wakes the threads that are waiting with it. Closing a token makes
 its future use invalid. Thread join has a deadline and is interrupted by shutdown
 when its target is still running; an already exited target may still be joined.
@@ -81,6 +83,27 @@ work returns Busy. Closing/unmounting removes future lookups while in-flight Arc
 owners remain valid. Shutdown reports retained I/O and waits for it on retry.
 Input file immutability is not implied by read-only guest access: external host
 writers remain possible, so reproducible capture must verify its inputs separately.
+
+### Host manifest builder rule (#67)
+
+No manifest builder exists yet; tests pass handles they opened themselves.
+The builder that later turns a host directory into a mount must keep the
+"never follows a link" property for the files it selects, not only for guest
+lookups:
+
+- Enumerate with `symlink_metadata` (`lstat`), never `metadata`, and reject
+  every entry that is a symlink, a junction or any other reparse point, or
+  not a regular file.
+- Open each file without following a link: `FILE_FLAG_OPEN_REPARSE_POINT`
+  on Windows (and reject the handle if it is a reparse point), `O_NOFOLLOW`
+  elsewhere, so a link swapped in after enumeration is not followed.
+- Verify that the opened handle's final path (`GetFinalPathNameByHandleW`,
+  `F_GETPATH`, or `/proc/self/fd/N`) lies under the canonical mount root,
+  and that it is still a regular file, before the handle enters the manifest.
+
+`Services::open_files()` reports the open handles (from `open_file`, not yet
+closed) so adapters can test that refused opens, stats and closes release
+theirs.
 
 ## Consumer fixture contract and later imports
 

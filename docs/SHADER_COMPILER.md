@@ -107,28 +107,58 @@ release build.
 No environment variable changes the result. A future persistent cache must still
 include a compiler version, all semantic options and backend capabilities in its key.
 
+**Module cache.** `module_cache::ModuleCache` keeps lowered modules (and their
+resource plans) by code address. A module is a pure function of the code bytes,
+the `TranslateOptions` and the lowering (stage, workgroup size, LDS), so each
+address holds one code `Snapshot` and the variants compiled from it, reused while
+the snapshot is current and the caller's mapping is its own. After a code write,
+an alias write to the backing or a remap, the code is captured again: unchanged
+bytes revalidate every variant without compiling, and changed bytes, or another
+range at the address, evict them all. A failed compilation caches nothing, and
+options without a dense, unique user-data prefix starting at s0 and ending before
+VCC are rejected (`module_cache::plan`). Canonical module planning treats raw
+entry EXEC words as unknown: a partial wave must not prune a live resource branch
+or supply a guessed descriptor base. Unevaluable branch conditions retain both
+bindings; unresolved resource addresses fail explicitly. The legacy research
+planner retains its separate initial-mask model. A module holds no descriptor words: buffer bases,
+user data and table words come from the run's control binding, and each V# base
+is checked against the bound one, so new descriptors keep the module and are
+resolved by `memory::materialize` or the resource materialization cache, which
+misses on any changed word. A lookup takes O(k * o) time for k variants and o
+option entries (bounded by the strict compiler profile), or O(n + k * o) after
+invalidation for n code bytes, plus compilation on a miss. Retention defaults to
+128 variants; `with_capacity` sets the limit and zero disables retention. At
+capacity, a new variant still compiles and returns its correct result without
+being retained. `clear` releases retained entries; caller-held modules remain
+valid. Failed first compilations retain no source. Retained space is bounded by
+capacity times the compiler-bounded source, module and plan sizes; this is not a
+physical-residency measurement. The cache is in memory only, and a persistent one
+would also need the compiler version and device capabilities in its key.
+
 ## SPIR-V lowering
 
 `spirv::emit_compute(function, plan, local_size, lds_bytes)` (`src/spirv/`) lowers
-verified compute SSA to a SPIR-V 1.6 module for Vulkan 1.3. It was written for Neonwake from
+verified compute SSA to a SPIR-V 1.6 module for Vulkan 1.3, and
+`spirv::emit_vertex(function, plan)` and `spirv::emit_pixel(function, plan)` lower
+vertex and pixel SSA (see Graphics stages). It was written for Neonwake from
 the SPIR-V specification. Neither the upstream `ps5gpu` emitter nor `rspirv` is used,
 so it adds no dependency and no imported code.
 
 **Supported:** scalar 32- and 64-bit integer and boolean arithmetic, comparisons,
 selects, phis, register windows (`Pick`), and building, splitting and bitcasting
 vectors; lane masks, 32-bit lane reads and shuffles, and the lane id; user data;
-compute system values; raw buffer loads and stores of 1 to 4 dwords; LDS reads and
-writes of bytes, half-words and 1 to 4 dwords; 32-bit integer LDS atomics,
-`ds_append` and `ds_consume`; `s_barrier`; scalar loads that
-the host performs or that read a planned buffer; and exact f32 operations, including
-integer software arithmetic (see Floats). Everything
+compute system values; the vertex and pixel inputs and exports of Graphics stages;
+raw buffer loads and stores of 1 to 4 dwords; LDS reads and writes of bytes,
+half-words and 1 to 4 dwords; 32-bit LDS atomics, `ds_append` and `ds_consume`;
+`s_barrier`; scalar loads that the host performs or that read a planned buffer; and
+exact f32 operations, including integer software arithmetic (see Floats). Everything
 else returns `Error::Unsupported` and is never lowered approximately. This includes
-the other float operations, f16 and f64, vector arithmetic (the
-interpreter computes only its first component), 16-bit integers, sub-dword and
-formatted buffer accesses, scalar loads from device addresses, float and 64-bit LDS
-atomics, GDS, images and buffer atomics.
-Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit integers
-only, so 64-bit forms are rejected, except a 64-bit bit count, which is split.
+the other float operations, f16 and f64, vector arithmetic (the interpreter computes
+only its first component), 16-bit integers, sub-dword and formatted buffer accesses,
+scalar loads from device addresses, 64-bit LDS atomics, GDS, images and buffer
+atomics. Vulkan allows bit reversal, bit-field and find-bit operations on 32-bit
+integers only, so 64-bit forms are rejected, except a 64-bit bit count, which is
+split.
 
 **Waves.** Each invocation runs one guest lane, so the host subgroup must be the
 guest wave. The pipeline requires a subgroup size equal to the wave size
@@ -144,6 +174,47 @@ non-constant lane only with `subgroupBroadcastDynamicId`; so do the LDS atomics'
 broadcasts. Modules that use them need the device's subgroup shuffle support
 (`Interface::shuffle`). The lane-id builtin must be scalar u32; other result types
 are rejected before module creation.
+
+**Graphics stages.** A vertex module's guest program reads the vertex and instance
+index, exports `pos0` to `Position` and `exp paramN` to a `u32x4` output at location
+N (`Interface::params`). A pixel module reads the fragment coordinate, the
+perspective and linear barycentrics (`BaryCoordKHR` and `BaryCoordNoPerspKHR`, whose
+second and third components are the guest's i and j, the weights of vertices 1 and
+2), and attribute parameters: attribute N's P0 is vertex 0's channel of the
+per-vertex `u32x4` input at location N, and P10 and P20 are vertex 1's and 2's less
+vertex 0's with the software f32 subtract (`VK_KHR_fragment_shader_barycentric`,
+`Interface::barycentric`). Attribute N reads the vertex module's param N; mapping
+them through the guest's `SPI_PS_INPUT_CNTL` registers is the scheduler's work. `exp
+mrtN` writes a `u32x4` output at location N (`Interface::targets`), the raw bits of
+the 32-bit ABGR export format. An export writes all four components (partly enabled
+exports are rejected) for the lanes whose EXEC is set, so a target keeps the last
+such export. The last valid-mask (VM) export captures pixel coverage independently
+of DONE. A pixel whose EXEC was clear at that VM export is demoted to a helper
+invocation (`shaderDemoteToHelperInvocation`) and writes no target. Emission
+rejects a vertex shader without DONE POS0 or a pixel shader without DONE and VM;
+a path that skips a required export sets `UNDEFINED` before status publication. A vertex lane, or a written pixel, that leaves one of the module's
+outputs unwritten sets `UNDEFINED`: Vulkan leaves that output undefined, while the
+guest's holds whatever its export buffer did. Integer builtin fragment inputs are
+flat; the per-vertex inputs are not interpolated. The modules' buffers are at set 0
+for a vertex and set 1 for a pixel module (`Interface::descriptor_set`), so the pair
+shares one pipeline layout, and their status words need stores in those stages
+(`vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`). Rejected: LDS,
+barriers, compute system values, compressed or partly enabled exports, depth
+(`mrtz`) and other targets, attributes 32 and up, f16 interpolation and the other
+pixel system values. `run_graphics` also needs the device's color attachment and
+interface component limits to cover each stage, including its built-ins. Distinct
+fragment output locations plus the fragment status buffer must also fit
+`maxFragmentCombinedOutputResources`.
+
+Graphics supports per-lane programs whose optimized SSA does not observe wave
+packing. Retained ballots, inverse ballots, lane IDs, reads and shuffles are
+rejected until guest graphics packing is modeled. For this subset, a host subgroup
+no larger than the wave may run its present lanes; a larger subgroup sets
+`WAVE_LAYOUT`. This does not establish general graphics wave64 support. The
+AMD device tested runs vertex and fragment shaders in 64-lane subgroups, so its
+wave32 pair reports `WAVE_LAYOUT` and is skipped. Per-vertex inputs are read one
+element at a time: the AMD driver tested crashes in `vkCreateGraphicsPipelines`
+when a module loads a whole per-vertex array, with or without validation.
 
 **Undefined results and loops.** A lane that computes a division by zero (the
 divisor is replaced by one), a shift by at least the width or a bit field past 32
@@ -234,9 +305,15 @@ a denormal compares as itself; minimum and maximum with `interp`'s rule (a NaN
 operand yields the other, and -0 < +0), also on the bits; conversions from 32-bit
 integers with round to nearest even;
 and conversions to 32-bit integers, where NaN or a truncated value outside the
-integer's range sets `UNDEFINED` and converts 0. Rejected: division, square root,
-reciprocals, exponentials, logarithms, sines and cosines, which Vulkan computes
-within some ULPs; `fma`, which Vulkan may not fuse; `ldexp`, whose overflow Vulkan
+integer's range sets `UNDEFINED` and converts 0; and `fma` on the bits, rounded
+once: the exact 48-bit product and the addend share a 64-bit word, the larger's
+leading bit at bit 62, and the smaller is jammed only below bit 47, so a
+cancellation moves the leading bit at most one place and the sticky bit stays
+below the rounding bits; infinity times zero and infinities of opposite signs are
+invalid (0xFFC00000), and a NaN operand returns quieted, a's before b's before
+c's (the translator's guest NaN rules apply on top). Rejected: division, square
+root, reciprocals, exponentials, logarithms, sines and cosines, which Vulkan
+computes within some ULPs; `ldexp`, whose overflow Vulkan
 leaves undefined; round-toward-zero conversions, since Vulkan allows the
 `FPRoundingMode` decoration only on 16-bit results; and width conversions.
 
@@ -254,9 +331,10 @@ it and its later reads must. The runner rejects allocations above the device's
 `maxComputeSharedMemorySize`, or devices without
 `shaderZeroInitializeWorkgroupMemory`, with `UnsupportedDevice`.
 
-**LDS atomics.** An `LdsAtomic` with a 32-bit integer operation (swap,
-compare-swap, add, subtract, reverse subtract, signed and unsigned min and max,
-and, or, xor, inc, dec, mask-or, clamped subtract and wrap) follows `interp`:
+**LDS atomics.** An `LdsAtomic` with a 32-bit operation (swap, compare-swap,
+add, subtract, reverse subtract, signed and unsigned min and max, and, or, xor,
+inc, dec, mask-or, clamped subtract, wrap, and the float `ds_cmpst_f32`,
+`ds_add_f32` and `ds_min_f32`/`ds_max_f32`) follows `interp`:
 active lanes whose dword lies inside the allocation apply it in lane order, each
 getting the value it replaced, and other lanes get 0. A wave's entire instruction
 has one order across addresses, matching the wavefront-wide global LDS order
@@ -277,8 +355,17 @@ accesses. In a multiwave workgroup, atomic and append sites need the same
 all-invocation reachability proof as a workgroup barrier, including loop-limit
 exits; optional sites, sites following or inside loops, and sites bypassed by
 an exit fail with `Error::SkippableAtomic`. Singlewave sites keep the existing
-lowering without these workgroup barriers or restrictions. Float atomics, with their own rounding and NaN rules, and 64-bit ones,
-which need `shaderSharedInt64Atomics`, are rejected.
+lowering without these workgroup barriers or restrictions. The float operations
+keep `interp`'s rules on the bits alone, so they need no float controls:
+`ds_cmpst_f32` compares as floats (+0 equals -0, a NaN equals nothing, denormals
+as themselves); `ds_add_f32` flushes denormal operands and sums to zeros of their
+sign as the float mode says, adds with the software f32 add (an invalid sum is
+0xFFC00000) and returns a NaN operand quieted, the data's first; `ds_min_f32` and
+`ds_max_f32` order denormals as zeros of their sign, with positive ones just above
++0, keep the data on a tie for min, yield the other operand for a NaN one and
+return a signaling NaN quieted. 64-bit atomics, which would need LDS aliased as
+64-bit words (`VK_KHR_workgroup_memory_explicit_layout`) and
+`shaderSharedInt64Atomics`, are rejected.
 
 **Limits.**
 
@@ -332,17 +419,18 @@ checks the word counts.
 
 Software float arithmetic has a substantial constant cost: for 1, 10
 and 100 raw SSA operations, add emits 1,126 / 7,255 / 68,545 SPIR-V words,
-subtract 1,131 / 7,305 / 69,045, and multiply 1,081 / 6,544 / 61,174. Each additional
-operation costs 681, 686 and 607 words respectively, including explicit exceptional
-handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
+subtract 1,131 / 7,305 / 69,045, multiply 1,091 / 6,644 / 62,174, and fused
+multiply-add 1,620 / 11,862 / 114,282. Each additional operation costs 681, 686,
+617 and 1,138 words respectively, including explicit exceptional handling. `portable_arithmetic_has_fixed_cost_and_no_native_float_operations`
 checks this linear growth and absence of native float arithmetic/denormal capability.
 These are emitted-code costs, not GPU timing or throughput measurements.
 
 **Tests.** `tests/spirv.rs` checks module structure, rejections (including operand
 types without the interpreter's meaning) and growth. Its
 ignored tests run `spirv-val --target-env vulkan1.3` on every fixture, and on
-every float program, after checking that it declares the float controls and
-has no native float arithmetic or denormal capability.
+every float program, after checking that it declares the float controls (the
+float LDS atomics, on the bits alone, declare none) and has no native float
+arithmetic or denormal capability.
 `nw-vulkan/tests/guest.rs` has these ignored GPU tests:
 
 - Twelve integer fixtures (`testing::int_programs`), compared with expected values
@@ -368,15 +456,20 @@ has no native float arithmetic or denormal capability.
   past 2^32, across a record's end with an 11-byte stride, inside a 2-byte
   stride's records only because they span more than 2^32 bytes, and unaligned
   where those records would cover it.
-- `testing::float_programs`: 29 single-instruction programs (add, subtract,
-  multiply, minimum, maximum, the four roundings, four conversions, 14
-  comparisons, and an add with negated absolute operands and a clamped multiply),
-  over 64 lanes: 32 edge cases (signed zeros, a denormal and its negation, ties,
-  integers that round to even, the integer limits, infinities, quiet, signaling
-  and payload NaNs), each met by its neighbour both ways round and by another
-  edge, at wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp)
-  and in IEEE mode with denormals, compared bit for bit with the interpreter,
-  NaN payloads included.
+- `testing::float_programs`: 33 programs (add, subtract, multiply, minimum,
+  maximum, the four roundings, four conversions, 14 comparisons, an add with
+  negated absolute operands, a clamped multiply, and `ds_add_rtn_f32`,
+  `ds_min_rtn_f32`, `ds_max_rtn_f32` and `ds_cmpst_rtn_f32` applied to a dword
+  per lane) over 64 lanes: 32 edge cases (signed zeros, a denormal and its
+  negation, ties, integers that round to even, the integer limits, infinities,
+  quiet, signaling and payload NaNs), each met by its neighbour both ways round,
+  and 32 designed pairs (denormal and zero ties, a quiet or signaling NaN with a
+  number both ways round, two signaling NaNs, infinities with numbers, an
+  invalid product, sums that are denormal, zero or overflow, addition ties), at
+  wave32 and wave64, in the default MODE (denormals flushed, DX10 clamp), with
+  input denormals kept but results flushed, and in IEEE mode with denormals,
+  compared bit for bit with the interpreter, NaN payloads included. The LDS
+  programs check the returned old value too.
 - `portable_float_arithmetic_matches_native_oracle`: 45,494 pairs per add/subtract/
   multiply (136,482 exact results for one supported wave), using every edge pair,
   every finite exponent near cancellation/rounding distances, explicit multiplication
@@ -385,6 +478,13 @@ has no native float arithmetic or denormal capability.
   source-order/quiet rules. `UnsupportedDevice` fails this test; only an unsupported
   wave size is skipped. Buffers/status and synchronization-validation messages
   are checked on every dispatch.
+- `fused_multiply_add_matches_native_oracle`: `v_fma_f32` over 140,288 triples
+  in IEEE mode: every edge triple; 4,096 random products with the negated
+  rounded product as addend, so the result is the product's exact rounding
+  error; addends every third exponent below and above products near 1, of both
+  signs; and 16,384 full-bit random triples. Every lane must match the
+  interpreter bit for bit, and where no operand is a NaN the interpreter must
+  match the CPU's correctly rounded `f32::mul_add`.
 - Negation and absolute value, which the translator folds into integer operations,
   through an SSA edit, against the sign bit flipped or cleared.
 - Each edge case converted alone to a signed and an unsigned integer through an SSA
@@ -402,6 +502,22 @@ has no native float arithmetic or denormal capability.
   adding ordered phases; the interpreter passes it.
 - `ordered_lds_appends_keep_each_waves_result`: multiwave append and consume
   phases retain each wave's own returned counter value.
+- `guest_triangles_match_the_interpreter`: `testing::graphics_programs` draws one
+triangle, its three vertices at different w, onto three `R32G32B32A32_UINT` 64x64
+targets. The vertex program picks each vertex's position and attribute by its index;
+the pixel program reads attribute 0's P0, P10 and P20, interpolates one channel with
+the perspective and one with the linear barycentrics through the fused
+`v_interp_p1/p2_f32`, exports raw parameters of a denormal and a large channel, the
+barycentrics and fragment coordinate, exports its first target again with EXEC
+narrowed to j < 0.3, and keeps only pixels with i < 0.6. Each written pixel is
+replayed on the interpreter with the barycentrics and coordinate the device gave it,
+and every target must match bit for bit, as the last export with the lane's EXEC
+set. Pixels clearly inside the triangle and the kept region must be written, and
+those clearly outside or killed must leave every target clear. The device's
+perspective and linear i and j must be within 0.01 of the CPU's, at wave32 and
+wave64 per device. `graphics_pixel_program_writes_kills_and_overwrites` checks the
+pixel program's interpreter run, including the kill and the narrowed export, against
+values computed in the test.
 - `lds_across_waves`: a 64-invocation workgroup (two wave32 waves, or one wave64)
   exchanges LDS values across three `s_barrier`s, 20 times per device. On the CPU,
   `ComputeRun::run_group` runs the same program as an interpreter wave group.
@@ -458,6 +574,6 @@ check harness above.
 Low-level lenient MODE behavior remains available for upstream regression
 experiments; the canonical-memory entry point always rejects it.
 
-Next: scalar loads through the device-address table, float and 64-bit LDS atomics,
-GDS, the float operations Vulkan doesn't compute exactly, a guest vertex and
-fragment pair, and binding guest memory through the scheduler.
+Next: scalar loads through the device-address table, 64-bit LDS atomics, GDS, the
+other float operations Vulkan doesn't compute exactly, vertex fetch and pixel
+buffers in graphics stages, and binding guest memory through the scheduler.
