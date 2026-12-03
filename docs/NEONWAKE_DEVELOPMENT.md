@@ -174,6 +174,9 @@ does not cover them. They run the full command logic and each probe. To run them
 cargo test -p nw-vulkan --locked -- --include-ignored --test-threads=1
 ```
 
+The [host memory import](HOST_MEMORY_IMPORT.md) measurement is one of them.
+Run it in release, with `--nocapture`, to print its table.
+
 These include the guest compute tests, which run lowered guest programs on each
 device. Validating the lowered modules needs `spirv-val` on `PATH` or in the Vulkan
 SDK, and is also ignored by default:

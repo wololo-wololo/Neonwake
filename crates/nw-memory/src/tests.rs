@@ -941,3 +941,182 @@ fn copies_reserve_backings_in_identity_order_not_address_order() {
         }
     }
 }
+
+const PAGE: u64 = 4096;
+fn at(address: u64, len: u64) -> ByteRange {
+    ByteRange::new(GuestVa(address), len).unwrap()
+}
+
+#[test]
+fn host_imports_cover_only_aligned_windows_inside_the_leased_mapping() {
+    let m = Memory::new(8 * PAGE as usize);
+    let b = m.allocate(8 * PAGE as usize).unwrap();
+    // Backing pages 1-3 at an aligned offset, then an alias at offset 100.
+    let aligned = m
+        .map(at(0x10000, 3 * PAGE), b, PAGE, Protection::ReadWrite)
+        .unwrap();
+    let unaligned = m
+        .map(at(0x40000, 2 * PAGE), b, 100, Protection::Read)
+        .unwrap();
+    let lease = m.try_lease_read(aligned).unwrap();
+    let (_, version) = lease.backing_version().unwrap();
+    let import = |r, alignment, v| {
+        lease
+            .host_import(r, alignment, v)
+            .map(|i| (i.len(), i.offset()))
+    };
+    // An unaligned range is widened to whole pages and keeps its offset.
+    let i = lease
+        .host_import(at(0x10000 + 100, 200), 4096, version)
+        .unwrap();
+    assert_eq!((i.len(), i.offset(), i.version()), (4096, 100, version));
+    assert_eq!(i.address().as_ptr().addr() % 4096, 0);
+    drop(i);
+    assert_eq!(
+        import(at(0x10000 + 4000, 200), 4096, version),
+        Ok((8192, 4000))
+    );
+    assert_eq!(
+        import(at(0x10000, 3 * PAGE), 4096, version),
+        Ok((3 * 4096, 0))
+    );
+    // Outside the mapping, or a window that would leave it.
+    assert_eq!(
+        import(at(0x10000 + 3 * PAGE - 4, 8), 4096, version).err(),
+        Some(Error::OutOfBounds)
+    );
+    assert_eq!(
+        import(at(0x10000, 3 * PAGE), 8192, version).err(),
+        Some(Error::OutOfBounds)
+    );
+    assert_eq!(
+        import(at(0x10000, 8), 3, version).err(),
+        Some(Error::InvalidOperation)
+    );
+    assert_eq!(
+        import(at(0x10000, 8), 0, version).err(),
+        Some(Error::InvalidOperation)
+    );
+    // A version this lease's admission did not see is never imported.
+    assert_eq!(
+        import(at(0x10000, 8), 4096, version + 1).err(),
+        Some(Error::Conflict)
+    );
+    drop(lease);
+    // The alias starts 100 bytes into a page, so no aligned window fits in it.
+    let lease = m.try_lease_read(unaligned).unwrap();
+    assert_eq!(
+        lease.host_import(at(0x40000, 16), 4096, version).err(),
+        Some(Error::OutOfBounds)
+    );
+    assert_eq!(
+        lease
+            .host_import(at(0x40000, 16), 4, version)
+            .map(|i| i.len()),
+        Ok(16)
+    );
+    drop(lease);
+    // A write lease could change the bytes under the device.
+    let lease = m.try_lease(aligned).unwrap();
+    assert_eq!(
+        lease.host_import(at(0x10000, 8), 4096, version).err(),
+        Some(Error::InvalidOperation)
+    );
+    drop(lease);
+    m.protect(aligned, Protection::None).unwrap();
+    let lease = m.try_lease_read(aligned).unwrap();
+    assert_eq!(
+        lease.host_import(at(0x10000, 8), 4096, version).err(),
+        Some(Error::Permission)
+    );
+}
+
+#[test]
+fn a_host_import_excludes_every_change_until_it_drops() {
+    let m = Memory::new(2 * PAGE as usize);
+    let b = m.allocate(2 * PAGE as usize).unwrap();
+    let whole = at(0, 2 * PAGE);
+    let mapping = m.map(whole, b, 0, Protection::ReadWrite).unwrap();
+    m.write_exact(GuestVa(0), &[1; 16]).unwrap();
+    let lease = m.try_lease_read(mapping).unwrap();
+    let (_, version) = lease.backing_version().unwrap();
+    let import = lease.host_import(at(0, 16), 4096, version).unwrap();
+    // The import holds its own reservation, whatever happens to its lease.
+    drop(lease);
+    assert_eq!(m.write_exact(GuestVa(0), &[2]), Err(Error::Busy));
+    assert_eq!(m.try_lease(mapping).err(), Some(Error::Busy));
+    assert_eq!(m.protect(mapping, Protection::Read), Err(Error::Busy));
+    assert_eq!(m.unmap(mapping), Err(Error::Busy));
+    assert_eq!(m.free(b), Err(Error::BackingInUse));
+    assert!(matches!(
+        m.begin_publication(mapping, at(0, 4), version),
+        Err(Error::Busy)
+    ));
+    // Reads share the backing.
+    let mut bytes = [0; 16];
+    m.read_exact(GuestVa(0), &mut bytes).unwrap();
+    assert_eq!(bytes, [1; 16]);
+    drop(import);
+    m.write_exact(GuestVa(0), &[2]).unwrap();
+    m.unmap(mapping).unwrap();
+    m.free(b).unwrap();
+    // Shutdown waits for an import like any other owner.
+    let b = m.allocate(PAGE as usize).unwrap();
+    let mapping = m.map(at(0, PAGE), b, 0, Protection::Read).unwrap();
+    let lease = m.try_lease_read(mapping).unwrap();
+    let import = lease.host_import(at(0, 16), 4096, 0).unwrap();
+    drop(lease);
+    assert_eq!(m.shutdown(), Err(Error::Busy));
+    drop(import);
+    m.shutdown().unwrap();
+}
+
+#[test]
+fn failed_host_imports_release_their_reservation() {
+    let model = Memory::with_backend(PAGE as usize, Backend::Model);
+    let b = model.allocate(PAGE as usize).unwrap();
+    let mapping = model.map(at(0, PAGE), b, 0, Protection::ReadWrite).unwrap();
+    let lease = model.try_lease_read(mapping).unwrap();
+    // Model storage has no OS window to import.
+    assert_eq!(
+        lease.host_import(at(0, 16), 4096, 0).err(),
+        Some(Error::InvalidOperation)
+    );
+    drop(lease);
+    model.write_exact(GuestVa(0), &[1]).unwrap();
+
+    let m = Memory::new(PAGE as usize);
+    let b = m.allocate(PAGE as usize).unwrap();
+    let mapping = m.map(at(0, PAGE), b, 0, Protection::ReadWrite).unwrap();
+    let lease = m.try_lease_read(mapping).unwrap();
+    storage::FAIL.set("host_window");
+    assert_eq!(
+        lease.host_import(at(0, 16), 4096, 0).err(),
+        Some(Error::Host(-123))
+    );
+    storage::FAIL.set("");
+    drop(lease);
+    m.write_exact(GuestVa(0), &[1]).unwrap();
+    m.unmap(mapping).unwrap();
+    m.shutdown().unwrap();
+}
+
+#[test]
+fn dropping_a_host_import_wakes_a_waiting_writer() {
+    let m = Memory::new(PAGE as usize);
+    let b = m.allocate(PAGE as usize).unwrap();
+    let mapping = m.map(at(0, PAGE), b, 0, Protection::ReadWrite).unwrap();
+    let lease = m.try_lease_read(mapping).unwrap();
+    let import = lease.host_import(at(0, 16), 4096, 0).unwrap();
+    drop(lease);
+    let entry = Memory::entry(&m.0.space.lock().unwrap(), mapping).unwrap();
+    let other = m.clone();
+    let writer = std::thread::spawn(move || {
+        let mut lease = other.lease(mapping)?;
+        lease.write(GuestVa(0), &[9])
+    });
+    drop(wait_for_waiters(&entry.backing, 1));
+    drop(import);
+    assert_eq!(writer.join().unwrap(), Ok(()));
+    assert_eq!(version(&entry), 1);
+}

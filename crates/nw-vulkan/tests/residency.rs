@@ -341,6 +341,9 @@ fn first_access_growth_reports_actual_allocations_and_uploads() {
         let usage = s.allocation_usage();
         // Data, output and two six-word table rows.
         assert_eq!(usage.uploaded_bytes, size as u64 + 16 + 2 * 24);
+        // #111 decided against importing host memory: every read-only
+        // group, constants to megabytes, takes the upload path.
+        assert_eq!(usage.imported_bytes, 0);
         // The read-only data group has an upload and a device buffer, the
         // output group also a readback, and the walk adds the arena, the
         // table, and the result buffer and its readback.

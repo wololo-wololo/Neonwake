@@ -50,6 +50,11 @@ is waited on at ALL_COMMANDS; the final batch signals the new value at ALL_COMMA
 There are no forward same-queue waits or host signals on this retirement timeline.
 Guest queue/wait/cache decoding remains #19; replay rejects queues other than zero.
 
+Read-only groups are always uploaded, never imported as host memory.
+[Host memory import](HOST_MEMORY_IMPORT.md) records the #111 measurements and
+that decision. `AllocationUsage::imported_bytes` counts imports, and a hardware
+test asserts that it stays zero.
+
 ## Completion, retirement and failure
 
 Opaque tokens contain an instance epoch and timeline value. A token from another

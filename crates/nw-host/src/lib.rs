@@ -147,6 +147,18 @@ impl Backing {
         }
         Ok(view)
     }
+    /// Maps `len` bytes from `offset` for a device to import by address
+    /// (`VK_EXT_external_memory_host`). The window is a separate mapping, so
+    /// no alias's unmap or protection change can invalidate it, and safe code
+    /// can neither change its protection nor write through it.
+    ///
+    /// The OS mapping is readable and writable: a driver may pin the pages for
+    /// writing, and one measured driver rejects importing read-only pages (see
+    /// `docs/HOST_MEMORY_IMPORT.md`). O(1) plus the OS mapping.
+    pub fn host_window(&self, offset: usize, len: usize) -> io::Result<HostWindow> {
+        failure("host_window")?;
+        Ok(HostWindow(self.view(offset, len, Protection::ReadWrite)?))
+    }
     /// Consumes this owner. Other clones/views must be released first.
     /// A failed OS close is reported and never retried (Linux fd reuse/EINTR).
     pub fn close(self) -> io::Result<()> {
@@ -306,6 +318,37 @@ impl View {
         // SAFETY: 0 is at most `len`.
         let start = unsafe { self.at(0) };
         Ok(f(start, self.len))
+    }
+}
+
+/// A mapping of a backing range whose address a device imports.
+///
+/// This type never dereferences [`Self::address`] and offers no write. Its
+/// holder must keep it alive until no imported device memory uses the address
+/// any more, and must exclude writes through every alias while the device
+/// reads. Dropping it unmaps it.
+pub struct HostWindow(View);
+
+impl HostWindow {
+    /// The first byte of the window, readable for [`Self::len`] bytes while
+    /// `self` lives. On Windows it is a multiple of the 64 KiB allocation
+    /// granularity plus the offset's remainder modulo it; on Linux, of the page.
+    pub fn address(&self) -> NonNull<u8> {
+        // SAFETY: `add` needs an in-bounds offset that fits in `isize`. The view
+        // is live, so `base` starts a mapping of `window` bytes, and
+        // `bias < bias + len == window`, which `Backing::new` bounds by `isize::MAX`.
+        unsafe { self.0.base.add(self.0.bias) }
+    }
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+    /// Never true: views are not empty.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    /// Unmaps the window and reports any OS failure. It is leaked on failure.
+    pub fn close(self) -> io::Result<()> {
+        self.0.close()
     }
 }
 
