@@ -376,3 +376,106 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
         Err(Error::Signature)
     ));
 }
+
+#[test]
+fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
+    // The build-time assertion, observable: dense ALL within Mask::BITS.
+    assert!(fits(&Service::ALL, Mask::BITS));
+    for (i, s) in Service::ALL.iter().enumerate() {
+        assert_eq!(*s as usize, i, "Service::ALL is dense in order");
+    }
+    // One service more than a mask holds is refused, as is a gap or reorder.
+    let len = Service::ALL.len() as u32;
+    assert!(fits(&Service::ALL, len));
+    assert!(!fits(&Service::ALL, len - 1));
+    assert!(!fits(&Service::ALL[1..], Mask::BITS));
+    let mut swapped = Service::ALL;
+    swapped.swap(0, 1);
+    assert!(!fits(&swapped, Mask::BITS));
+}
+
+#[test]
+fn family_masks_partition_every_service_exactly_as_the_u32_fold_did() {
+    // The pre-#132 definition, kept as the oracle while ALL still fits u32.
+    let old = |f: u8| -> u32 {
+        Service::ALL
+            .iter()
+            .filter(|s| family(**s) == f)
+            .fold(0, |bits, s| bits | (1 << *s as u32))
+    };
+    let mut union: Mask = 0;
+    for f in 0..FAMILIES as u8 {
+        assert_eq!(complete(f), Mask::from(old(f)), "family {f}");
+        assert_ne!(complete(f), 0, "family {f} is non-empty");
+        assert_eq!(union & complete(f), 0, "families are disjoint");
+        union |= complete(f);
+    }
+    assert_eq!(union.count_ones() as usize, Service::ALL.len());
+    for s in Service::ALL {
+        assert_eq!(bit(s).count_ones(), 1);
+        assert_ne!(complete(family(s)) & bit(s), 0);
+    }
+}
+
+#[test]
+fn every_family_is_admitted_only_complete_in_one_scope() {
+    const MEMBER_NIDS: [&[u8]; 10] = [
+        b"family00001",
+        b"family00002",
+        b"family00003",
+        b"family00004",
+        b"family00005",
+        b"family00006",
+        b"family00007",
+        b"family00008",
+        b"family00009",
+        b"family00010",
+    ];
+    let build = |members: &[Service], split: bool| {
+        let pairs: Vec<_> = members
+            .iter()
+            .zip(MEMBER_NIDS)
+            .enumerate()
+            .map(|(i, (&s, nid))| {
+                let key = ProviderKey {
+                    module: b"module",
+                    library: b"library",
+                    nid,
+                    module_version: 0x102,
+                    library_version: if split && i == 0 { 8 } else { 7 },
+                };
+                (key, s)
+            })
+            .collect();
+        let providers: Vec<_> = pairs.iter().map(|(k, s)| s.provider(*k)).collect();
+        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20)
+    };
+    // Each family alone and complete admits; dropping any one member, or
+    // splitting it across library versions, refuses with Ownership.
+    for f in 0..FAMILIES as u8 {
+        let members: Vec<Service> = Service::ALL
+            .into_iter()
+            .filter(|s| family(*s) == f)
+            .collect();
+        assert!(members.len() <= MEMBER_NIDS.len());
+        assert!(build(&members, false).is_ok(), "family {f} complete");
+        for skip in 0..members.len() {
+            let mut partial = members.clone();
+            partial.remove(skip);
+            if !partial.is_empty() {
+                assert!(
+                    matches!(build(&partial, false), Err(Error::Ownership)),
+                    "family {f} without member {skip}"
+                );
+            }
+        }
+        if members.len() > 1 {
+            assert!(matches!(build(&members, true), Err(Error::Ownership)));
+        }
+    }
+    // A complete family beside an incomplete one in the same scope refuses.
+    assert!(matches!(
+        build(&Service::ALL[..10], false),
+        Err(Error::Ownership)
+    ));
+}
