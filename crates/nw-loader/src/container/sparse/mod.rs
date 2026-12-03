@@ -194,6 +194,8 @@ pub struct SparseProcessPlan<'a> {
     modules: Vec<PlannedModule<'a>>,
     cost: StorageCost,
     backend: Backend,
+    memory_capacity: usize,
+    logical_limit: usize,
     inspection: dynamic::InspectionUsage,
     _workspace: Vec<Reservation>,
 }
@@ -206,6 +208,27 @@ impl<'a> SparseProcessPlan<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         process::plan(inputs, backend, limits)
+    }
+    /// Allow later allocations in the same canonical address space. The default
+    /// is zero headroom. Reconfiguration replaces the previous request.
+    ///
+    /// LOAD bytes plus headroom must fit the original bounded `Limits::logical`.
+    /// This O(1) check allocates no backing and reserves no virtual addresses.
+    /// Later owners must validate their placement, OS storage costs and cleanup.
+    /// It does not discharge any linking, TLS, ABI or execution policy gate.
+    pub fn with_memory_headroom(mut self, bytes: usize) -> Result<Self, Error> {
+        self.memory_capacity = self
+            .cost
+            .logical_bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= self.logical_limit)
+            .ok_or(Error::Limit)?;
+        Ok(self)
+    }
+    /// Unallocated logical capacity selected for later owners, not reserved VAs
+    /// or currently allocated bytes. Zero unless explicitly configured.
+    pub fn memory_headroom(&self) -> usize {
+        self.memory_capacity - self.cost.logical_bytes
     }
     pub fn modules(&self) -> &[PlannedModule<'a>] {
         &self.modules
