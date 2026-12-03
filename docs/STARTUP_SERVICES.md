@@ -8,7 +8,8 @@ first concrete providers (read-only files and events/mutexes behind an import
 dispatcher, `nw_exec::services::Dispatcher`). The first two are non-executing.
 Marshalling, waits and providers run over the execution coordinator's
 interface without changing it, and are proved on the model port only. None of
-them binds a relocation or closes #67 or #16.
+them binds a relocation or closes #67 or #16. A benchmark suite measures
+all of them (see Startup service benchmarks).
 
 ## Provider registry
 
@@ -168,7 +169,7 @@ bits and sets RDX to zero. `Void` returns zero.
 
 | Operation | Cost | Cap, checked first |
 | --- | --- | --- |
-| `Registry::new` | O(P log P) key comparisons of names up to 255 bytes, O(P) memory, two fallible allocations | P <= 4,096. Names are 1 to 255 bytes. Signatures are checked in O(A), A <= 16. |
+| `Registry::new` | O(P log P) key comparisons of names up to 255 bytes, O(P) memory, two fallible allocations, plus the standard library's stable-sort scratch buffer (infallible) when the index list does not fit its on-stack buffer, measured at P = 4,096 and not at P = 512 | P <= 4,096. Names are 1 to 255 bytes. Signatures are checked in O(A), A <= 16. |
 | Provider lookup | O(log P) key comparisons: two range searches and one version search | none |
 | `preflight` | O(I log P) for I report symbols, O(I) output memory with fallible growth | I <= 262,144, the #62 default symbol cap |
 | NID check | O(1), 11 bytes | none |
@@ -181,7 +182,8 @@ bits and sets RDX to zero. `Void` returns zero.
 The import cap is compared with the report's exact symbol count before any
 classification. These timings are from two runs of a throwaway, uncommitted
 release-build harness on one development machine, where every import binds.
-They are not a benchmark:
+They are not a benchmark, and the committed suite (see Startup service
+benchmarks) supersedes them:
 
 | Providers | Imports | Registry build (noise) | Preflight | Per import |
 | --- | --- | --- | --- | --- |
@@ -192,10 +194,16 @@ They are not a benchmark:
 The registry build column is dominated by fixed overhead and timer noise. It is
 not even monotonic between the two smaller sizes, so read it only as "well under
 a millisecond". Per-import preflight time grows with log P and cache size, not
-linearly with P.
+linearly with P. The suite's registry builds take 3.4-4.5 us, 53-83 us and
+0.57-0.61 ms at P = 64, 512 and 4,096 (still under a millisecond), with
+different synthetic keys, so the columns are not comparable.
 
 Marshalling memory per call is one staging buffer of at most 64 KiB, reserved
-once with a fallible allocation, plus fixed arrays of 16 entries. String
+once with a fallible allocation, plus fixed arrays of 16 entries. Every
+checked copy (an input, a string chunk, the stack slots) also makes five
+heap allocations inside `nw_memory::Memory`'s copy path on the model port;
+checks alone (outputs, `Buffer`s) make none (measured in Startup service
+benchmarks). String
 copies were counted on the model port, with a 4 KiB maximum. These are
 counts, not timings:
 
@@ -530,8 +538,8 @@ registry keeps their imports `Unsupported`.
   are unsupported.
 - No remaining-time write-back. A service that needs it adds the deadline
   to `Completion` with its first user.
-- Benchmarks (trap path versus direct bridge at 1/8/64 waiters) are a later
-  slice.
+- Wait benchmarks at 1/8/64 waiters are in Startup service benchmarks. A
+  direct bridge does not exist yet, so only the trap path is measured.
 
 ## Providers
 
@@ -715,7 +723,11 @@ phase, not the read: guests run between slices.
 
 Measured on the development machine (release, Windows, model port, a warm
 file; `measure_read_stall_and_small_read_latency`, `#[ignore]`; six runs
-each before the notify hook, three after):
+each before the notify hook, three after). The per-call and total columns
+time the whole guest body from the driver: thread start, open and the
+driver's idle wait after the guest exits (up to its 2 ms cap, about 10 us
+per call over 200 calls) are included. Steady-state per-call costs, timed
+by the guest, are in Startup service benchmarks:
 
 | 64 MiB read | Longest sealed phase | Total |
 | --- | --- | --- |
@@ -1069,7 +1081,226 @@ would give the same register value today.
   64 KiB, plus one slice copy.
 - `attach`/`detach` stand in for #66. The driver must call `detach` for
   every exiting guest thread, or that slot cannot attach again.
-- Benchmarks (trap path versus a direct bridge) are slice 8.
+- Benchmarks are in Startup service benchmarks; a direct bridge does not
+  exist yet, so the trap path is measured against its own in-seal service
+  time.
+
+## Startup service benchmarks
+
+`crates/nw-exec/tests/service_bench.rs` (#67 slice 8) measures every
+service layer in release on the model port, with synthetic keys, NIDs,
+files and signatures. Each benchmark is `#[ignore]`, so CI time does not
+change. The binary counts heap allocations process-wide, so run the
+benchmarks one at a time:
+
+```
+cargo test --release -p nw-exec --test service_bench -- --ignored --nocapture --test-threads=1
+```
+
+Each row prints the median and range of 7 runs. The suite was run three
+times. Each cell below gives the lowest to highest of the three medians, and
+a note marks rows where single runs spread further. The machine was an AMD
+Ryzen 5 7600 (6 cores, 12 threads) with 31 GiB of RAM, on Windows 11 Pro
+26300 with Rust 1.98.1, mains power and other desktop programs open. The
+whole suite takes about 12 s. Per-call times are steady state: the guest
+times a batch after one warm-up call, so thread start and the driver's idle
+wait after the guest exits are not included. Allocation counts cover the
+whole process during the batch: guest, driver and reader threads.
+
+### Registry and preflight
+
+The report is a real #62 `LinkageReport` over authored modules. Imports are
+split across modules of 65,535, the per-module symbol cap. Import `j` names
+provider `j mod P`, so every import binds.
+
+| `Registry::new` | Time | Allocations |
+| --- | --- | --- |
+| P = 64 | 3.4-4.5 us | 2 |
+| P = 512 | 53-83 us | 2 |
+| P = 4,096 | 0.57-0.61 ms | 3 |
+
+| `preflight` | Total | Per import | Allocations |
+| --- | --- | --- | --- |
+| P = 4,096, I = 4,095 | 0.92-1.00 ms | 225-243 ns | 12 |
+| P = 4,096, I = 32,767 | 7.6-8.1 ms | 233-246 ns | 15 |
+| P = 4,096, I = 262,140 | 61.7-64.1 ms | 236-245 ns | 18 |
+| P = 64, I = 32,767 | 3.9-4.1 ms | 119-125 ns | 15 |
+| P = 512, I = 32,767 | 6.0-6.1 ms | 184-187 ns | 15 |
+
+Preflight allocations grow with log I, as its output vector grows by
+doubling. The registry build is slower than the 144 us that the throwaway
+harness recorded at P = 4,096. `Registry::new` has not changed since then,
+but the keys have. These synthetic NIDs are not in key order, and a stable
+sort runs much faster on presorted input.
+
+### Dispatch: trap path and in-seal service
+
+This is an ordinary import, `FileClose` of a bad descriptor (EBADF). It
+crosses park, quiesce, seal, serve, respond and resume. "In serve" is
+`Dispatcher::serve` alone: the O(1) lookup, decode, provider and respond.
+No direct bridge exists yet. "In serve" is the work a direct bridge would
+still do with the same semantics, so the difference is the trap path's cost.
+The call goes to the last import of an I-entry table.
+
+| Import table | Round trip | In serve | Trap overhead | Allocations per call |
+| --- | --- | --- | --- | --- |
+| I = 16 | 1.39-1.45 us | 124-129 ns | 1.26-1.32 us | 5 |
+| I = 4,095 | 1.42-1.44 us | 128-134 ns | 1.29-1.32 us | 5 |
+| I = 262,140 | 1.43-1.53 us | 128-139 ns | 1.30-1.39 us | 5 |
+
+### Marshalling per argument kind
+
+`decode` runs 10,000 times inside one sealed service call. Strings have a
+4,096-byte maximum.
+
+| Signature | Per decode | Allocations |
+| --- | --- | --- |
+| No arguments | 42-44 ns | 0 |
+| 1 scalar | 42-45 ns | 0 |
+| 6 scalars | 51-54 ns | 0 |
+| 16 scalars, 10 on the stack | 298-324 ns | 5 |
+| `In` 64 B | 305-313 ns | 6 |
+| `In` 4 KiB | 368-387 ns | 6 |
+| `In` 64 KiB | 1.76-3.79 us (bimodal: two suites near 1.8, one near 3.8) | 6 |
+| `Out` 16 B / 64 KiB | 58-70 ns / 58-64 ns | 0 |
+| `Buffer` 4 KiB / 1 MiB / 64 MiB | 54-70 ns / 55-66 ns / 54-58 ns | 0 |
+| String of 15 B | 272-287 ns | 6 |
+| String of 255 B | 811-822 ns | 16 |
+| String of 4,095 B | 2.50-2.57 us | 36 |
+
+### Guest clock
+
+The clock is a real kernel clock with process start and wall time set. It
+makes 200,000 reads per run.
+
+| Read | Per read | Allocations |
+| --- | --- | --- |
+| `Monotonic`, `ProcessElapsed`, `Wall` | 28.5-29.5 ns | 0 |
+| `Tsc` | 36.2-37.2 ns | 0 |
+| Host `Instant::now` (baseline) | 22.8 ns | none counted |
+
+### Waits
+
+The event is manual-reset. W guests wait on it with an infinite timeout.
+The driver signals it between epochs with `Waits::signal`, the table
+operation that `EventSignal` runs, because 64 waiters fill the
+64-participant cap. Wake latency runs from just before the signal to each
+guest's return. In the mutex rows, each of C guests runs 50 `MutexLock` +
+`MutexUnlock` pairs at once. A pair's time is wall time divided by all
+pairs.
+
+| Event | `Waits::signal` | Median waiter woken | Last waiter woken | Allocations per signal |
+| --- | --- | --- | --- | --- |
+| W = 1 | 0.8-1.3 us | 5.6-6.1 us | 5.6-6.1 us | 3 |
+| W = 8 | 1.5-1.6 us | 26-31 us | 35-51 us | 3 |
+| W = 64 | 5.6-5.9 us | 128-176 us (single runs 81-451 us) | 333-395 us (single runs 165-678 us) | 3 |
+
+| Mutex | Per pair | Epochs per pair | Allocations per pair |
+| --- | --- | --- | --- |
+| C = 1 | 4.8-4.9 us | 2.0 | 10.1 |
+| C = 8 | 9.9-11.1 us | 1.0 | 5.1 |
+| C = 64 | 200-204 us | 1.0 | 5.4 |
+
+### Files
+
+The tree is generated per run: a 1 MiB file and a 64 MiB file, both filled
+with a byte pattern (not sparse), so reads copy cached data. The
+destination is warm after the first run. One run per suite of the sliced
+4 MiB row took 1.04-1.05 ms, most likely the first, which touches fresh
+guest pages. Each read's last bytes are checked against the file.
+
+| Metadata, 500 iterations | Per call | Allocations |
+| --- | --- | --- |
+| `FileOpen` | 9.6-9.9 us | 12 |
+| `FileStat` | 3.8-5.5 us (single runs 3.0-8.1 us) | 10 |
+| `PathStat` | 9.4-9.7 us | 17 |
+| `FileClose` | 3.4-5.5 us (single runs 2.7-6.4 us) | 5 |
+
+| Synchronous `FilePread`, 200 calls | Per call | Longest sealed phase | Allocations per call |
+| --- | --- | --- | --- |
+| 4 KiB | 5.3-5.8 us | 32-34 us | 10 |
+| 64 KiB | 11.8-12.3 us | 29-34 us | 10 |
+
+| Sliced `FilePread` (default limits) | Total | Longest sealed phase | Epochs | Allocations |
+| --- | --- | --- | --- | --- |
+| 4 MiB | 0.58-0.60 ms | 137-140 us | 4 | 14 |
+| 64 MiB | 6.87-7.02 ms | 139-140 us | 19-21 | 149 |
+
+### Big O check
+
+| Claim | Measured | Result |
+| --- | --- | --- |
+| `Registry::new` O(P log P) | 512 -> 4,096: x7-11, where P log P predicts x10.7. 64 -> 512: x15-20, where it predicts x12; at P = 64 fixed costs dominate. | Consistent |
+| `preflight` O(I log P) | Per import stays at 225-246 ns while I grows 64 times. It rises about 60 ns per eightfold P (119 -> 186 -> 240 ns), linear in log P. | Verified |
+| Import lookup O(1) | The round trip stays flat from I = 16 to 262,140. | Verified |
+| `decode` O(A + B); a `Buffer` costs one check, not a copy | `Buffer` takes 54-70 ns from 4 KiB to 64 MiB. `In` grows with B. Scalars add about 2 ns each. | Verified |
+| String: O(L) copy, O(log max) checks | 15 / 255 / 4,095 B take 1 / 3 / 7 checked reads (from the allocation counts) and 0.28 / 0.82 / 2.5 us. | Verified, matches the string table above |
+| Clock reads O(1) | 6 ns above the host clock, and `Tsc` costs 8 ns more for its u128 conversion. | Verified |
+| `signal` O(log N + k log W) | 0.8-1.3 / 1.5-1.6 / 5.6-5.9 us at k = W = 1 / 8 / 64, which is below k log W growth. | Consistent |
+| Service round trip: O(P) quiesce (coordinator `resume` O(P)) | The mutex pair costs 20 times more at 64 contenders than at 8. Waking the last of 64 waiters takes about 5-6 us per waiter. | Consistent with O(P), with a large constant (see Findings) |
+| Reads of 64 KiB or less: O(n) in the sealed phase | 5.5 us at 4 KiB and 12 us at 64 KiB. | Verified |
+| Reads above 64 KiB: O(n) in total, O(s) per sealed phase | 16 times the data costs 12 times the total, because fixed costs dominate at 4 MiB. The longest seal stays at 137-140 us for 1 or 16 slices. | Verified |
+
+### Findings
+
+None of these are regressions. The 64 MiB longest sealed phase,
+0.137-0.140 ms, matches the 0.135-0.137 ms recorded after the notify hook.
+The in-crate `measure_read_stall_and_small_read_latency`, rerun on the same
+machine and day, gives the same ordinary call cost as the table recorded
+before (4.87 us against 4.5-4.8 us). Per-import preflight is no slower than
+the earlier harness at matching sizes. Code changes are left to the owning
+issues:
+
+- **Thread wakes per epoch (coordinator, #63).** Every participant parks and
+  resumes on one `Condvar` with `notify_all`. Each park and each resume
+  therefore wakes every parked or blocked participant thread, not only the
+  thread whose slot changed. Per epoch this is O(P) host context switches,
+  not O(P) loop steps. At 64 contenders a mutex pair costs 200 us, against
+  10 us at 8. Per-slot wakeups would make that cost proportional to the
+  participants that changed.
+- **Allocations per round trip (coordinator and model port).** An import
+  round trip makes five heap allocations. They come from the request lists
+  in quiesce and seal, plus the model port's per-epoch version and lease
+  lists. Each checked copy through `nw_memory::Memory` makes five more
+  (segment, backing, access, pin and view lists). This affects stack
+  arguments, inputs, strings and every write-back. Beyond these, a string
+  decode adds its one staging buffer and `normalize` adds one path string.
+  Waits add 3 per signal, independent of W. Clock reads and decoding
+  scalars, outputs and buffers allocate nothing.
+- **Infallible allocation in `Registry::new`.** At P = 4,096, `sort_by_key`
+  allocates a scratch buffer that cannot report failure. Every other
+  `Registry::new` allocation is fallible. An unstable sort keyed on
+  `(key, index)` would give the same deterministic order without that
+  allocation. Code change not made here.
+
+### Decisions
+
+- **Decision: one integration-test binary with a counting global allocator
+  and `#[ignore]` benchmarks.** This reuses the repository's patterns: the
+  allocation counter in `nw-shader/tests/structurize_memory.rs` and ignored
+  measurement tests run with `--ignored --nocapture`. It adds no
+  dependency, leaves CI time unchanged and keeps service sources untouched.
+- **Decision: guest-side steady-state timing.** The earlier per-call
+  columns included the driver's idle wait after the guest exited (up to
+  2 ms over 200 calls, so about 10 us per call). That is a cost of the test
+  harness, not of the service.
+- **Decision: measure the trap path against its own in-seal service time.**
+  No direct bridge exists. Its lower bound with the same semantics is the
+  decode, provider and respond work that "In serve" times.
+- **Decision: report code findings, don't fix them here.** This slice
+  measures. Each finding belongs to the issue that owns the code.
+
+### Limits
+
+- Only the model port was measured, on one Windows machine. The real #64
+  port, Linux and other CPUs were not. Timings are host-specific, so
+  compare ratios, not absolute values.
+- No p95/p99 wait percentiles, CPU time or context-switch counts. These
+  would need per-thread OS counters or more samples. The median and last
+  waiter stand in for p50 and the maximum.
+- Pool reads (`sync_max = 0`) and seeks behind reads are not in the suite.
+  The in-crate measurement still covers the pool.
+- No FPS or end-to-end startup claim follows from these microbenchmarks.
 
 ## Registry and clock evidence
 
