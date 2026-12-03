@@ -8,6 +8,7 @@
 //! exits and the slot returns to the pool on every path: a clean return, an
 //! error, cancellation, a failed start, a drop or a panic.
 #![forbid(unsafe_code)]
+mod initialized;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -64,7 +65,7 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
     /// Admits a participant, takes the pool's lowest free slot, writes its
     /// complete TLS block (O(S + K) bytes, one checked write) and the entry
     /// frame (O(n + b), one checked write) through the participant, and
-    /// returns the thread ready to [`run`](Self::run). Nothing runs yet.
+    /// returns the thread ready to [`run_machine`](Self::run_machine). Nothing runs yet.
     ///
     /// `request` must be an [`EntryKind::Call`](crate::tls::EntryKind::Call)
     /// entry for the Windows fixture runtime. The canonical machine also accepts

@@ -10,7 +10,7 @@ use crate::{
     coordinator::{ImportId, MemoryPort, Participant},
 };
 use nw_memory::{ByteRange, CpuLease, GuestVa, Memory};
-pub use run::Outcome;
+pub use run::{Outcome, StopReason};
 use std::collections::BTreeMap;
 
 pub const MAX_CODE_RANGES: usize = 4096;
@@ -89,6 +89,23 @@ pub enum Event {
 }
 
 impl Machine {
+    pub(crate) fn check_participant<P: MemoryPort>(
+        &self,
+        participant: &Participant<P>,
+    ) -> Result<(), Error> {
+        participant.check_memory(&self.memory)
+    }
+    /// A scalar call must start in retained code, never a logical import slot.
+    /// Individual instructions remain checked when reached; this is not a full
+    /// function or target-title compatibility proof.
+    pub(crate) fn check_entry(&self, entry: GuestVa) -> Result<(), Error> {
+        if self.imports.contains_key(&entry) {
+            return Err(Error::MissingFunction);
+        }
+        self.range(entry.0)
+            .map(|_| ())
+            .map_err(|_| Error::MissingFunction)
+    }
     pub fn new(
         program: &nw_loader::LoadedProgram,
         imports: &[(GuestVa, ImportId)],
