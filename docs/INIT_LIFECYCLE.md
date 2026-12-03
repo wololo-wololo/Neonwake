@@ -100,9 +100,10 @@ or another, is therefore not observed.
 
 Other rejections, all before ordering or reading: caps (`Limit`); not exactly one
 main (`MainModule`); dependency out of range (`Dependency`); unknown or repeated
-record tag, more than five records, or a preinit array outside main (`Record`). The
+record tag, more than five records, or a nonempty preinit array outside main (`Record`). The
 gABI allows DT_PREINIT_ARRAY only in executables. rtld ignores it in other objects,
-but the default profile rejects it. The explicit `Lifecycle::with_ownership`
+but the default profile rejects a nonempty shared array. An explicit zero-length
+record is vacuous metadata and adds no call or read. The explicit `Lifecycle::with_ownership`
 policy can delegate selected shared preinit spans to their retained DT_INIT.
 It checks and records the exact relocated aligned span and initializer, without
 reading slots or pre-admitting their targets. Canonical execution checks actual
@@ -248,7 +249,7 @@ a walk rooted at position 0 instead of main.
   returning the recorded state". A typed refusal cannot be mistaken for a second
   successful run, and `state()` still reports the recorded outcome. Tested by
   `reentry_duplicate_and_out_of_order_runs_are_refused`.
-- DT_PREINIT_ARRAY outside main rejects by default, as rtld runs preinit only for
+- Nonempty DT_PREINIT_ARRAY outside main rejects by default, as rtld runs preinit only for
   main (`records_must_be_known_unique_and_preinit_only_in_main`). Explicit
   companion CRT ownership is the separate policy described above.
 - A module whose initializers fail part-way is not finalized, because its

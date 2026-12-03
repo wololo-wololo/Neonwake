@@ -22,13 +22,21 @@ semantics, or the meaning of a returned status.
 ## Implemented ownership policy
 
 `Lifecycle::with_ownership` allows an explicit owner to delegate a selected shared module's preinit array
-   to that module's DT_INIT. Preserve rejection by default. Select modules
+   to that module's DT_INIT. Preserve nonempty shared-array rejection by default. Select modules
    individually, require a nonempty preinit array and a nonzero DT_INIT, and
    retain existing graph, record, count and target checks. The loader must not
    read, schedule or report a separate call to a delegated array entry. Retained
    `DelegatedPreinit` records bind each choice to its exact relocated, aligned
    array span and DT_INIT address. Main
    ownership and other arrays remain governed by their existing rules.
+
+An explicit zero-length shared PREINIT record is accepted as empty metadata,
+with no array read, address arithmetic, scheduled call or delegation record.
+The production inspector retains paired pointer/size tags when size is zero;
+zero count is distinct from a nonempty array whose slots contain zero. Tag
+uniqueness, graph and cap checks still apply. The selected-owner API continues
+to require a nonempty span. This case adds one constant-time count check and
+no allocation or guest operation. It does not select a module-start ABI.
 The change adds O(M+S) validation and O(S) retained ownership for M modules
 and S explicitly delegated modules, bounded by the existing module cap. A fixed
 module-cap bitmap detects duplicate choices without a nested scan. It changes

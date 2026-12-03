@@ -6,6 +6,70 @@ use nw_loader::container::{
 };
 
 #[test]
+fn empty_shared_preinit_does_not_prevent_actual_companion_startup() {
+    let mut code = vec![0x90; 64];
+    let entry = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, 0xc3];
+    code[..entry.len()].copy_from_slice(&entry);
+    let init = [
+        0x64, 0x48, 0x83, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff, 1, 0xc3,
+    ];
+    code[32..32 + init.len()].copy_from_slice(&init);
+    for native in [false, true] {
+        let s = setup(&code, native, 1);
+        let records = [
+            Initialization {
+                tag: 12,
+                address: s.pc.0 + 32,
+                values: vec![],
+            },
+            Initialization {
+                tag: 32,
+                address: u64::MAX,
+                values: vec![],
+            },
+        ];
+        let modules = [
+            InitModule {
+                placement: ModulePlacement {
+                    ordinal: 0,
+                    role: Role::Main,
+                    bias: 0,
+                },
+                needed: &[1],
+                records: &[],
+            },
+            InitModule {
+                placement: ModulePlacement {
+                    ordinal: 1,
+                    role: Role::Shared,
+                    bias: 0,
+                },
+                needed: &[],
+                records: &records,
+            },
+        ];
+        let mut life = Lifecycle::with_main_owner(
+            &modules,
+            &s.memory,
+            InitCaps::MAX,
+            MainOwner::EntryOwnsInitFini,
+            |_| true,
+        )
+        .unwrap();
+        assert!(life.shared_preinit().is_empty());
+        let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
+        assert_eq!(
+            t.run_initialized(&s.machine, &mut life, [0; 6], 100)
+                .unwrap()
+                .result,
+            Ok(43)
+        );
+        assert_eq!(life.completed(), [1]);
+        close(&s);
+    }
+}
+
+#[test]
 fn shared_crt_executes_its_delegated_preinit_once() {
     let mut code = vec![0x90; 128];
     // Main reads the TLS effect. Preinit increments it; DT_INIT calls the

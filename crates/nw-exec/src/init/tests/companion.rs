@@ -198,3 +198,30 @@ fn delegated_span_is_checked_and_relocated_without_reading_slots() {
         ));
     }
 }
+
+#[test]
+fn empty_shared_preinit_is_metadata_without_calls_reads_or_ownership() {
+    for main in 0..2 {
+        let shared = 1 - main;
+        let mut specs = vec![spec(main == 0, &[]), spec(main == 1, &[])];
+        specs[main].needed = vec![shared];
+        specs[shared].records = vec![rec(DT_PREINIT_ARRAY, u64::MAX, 0), rec(DT_INIT, CODE, 0)];
+        let mut life = plan(&specs).unwrap();
+        assert!(life.shared_preinit().is_empty());
+        assert_eq!(life.init_calls().len(), 1);
+        assert_eq!(life.init_calls()[0].phase, Phase::Init);
+        assert_eq!(life.init_calls()[0].module, shared);
+        let mut caller = Model::default();
+        life.run_init(&mut caller).unwrap();
+        assert_eq!(caller.calls.len(), 1);
+        // A declared slot is nonempty even if its raw pointer is zero.
+        specs[shared].records[0].values.push(0);
+        assert!(matches!(plan(&specs), Err(Error::Record { .. })));
+        specs[shared].records[0].values.clear();
+        specs[shared].records.push(rec(DT_PREINIT_ARRAY, 0, 0));
+        assert!(matches!(plan(&specs), Err(Error::Record { .. })));
+        specs[shared].records.pop();
+        specs[shared].needed = vec![main];
+        assert!(matches!(plan(&specs), Err(Error::Cycle(_))));
+    }
+}

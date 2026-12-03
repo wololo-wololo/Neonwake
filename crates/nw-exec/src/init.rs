@@ -127,7 +127,7 @@ pub enum Error {
     /// Not reachable from main through dependencies. Preloading is not
     /// supported in the first profile.
     Unreachable { module: usize },
-    /// Unknown/repeated record tag, or shared preinit without explicit ownership.
+    /// Unknown/repeated tag, or nonempty shared preinit without explicit ownership.
     Record { module: usize },
     /// Misaligned or overflowing array, or an overflowing DT_INIT/DT_FINI.
     Address { module: usize, phase: Phase },
@@ -222,7 +222,7 @@ impl<'a> Records<'a> {
                 .position(|&t| t == r.tag)
                 .ok_or(Error::Record { module })?;
             if slots[slot].replace(r).is_some()
-                || (r.tag == DT_PREINIT_ARRAY && !main && !delegated)
+                || (r.tag == DT_PREINIT_ARRAY && !main && !delegated && !r.values.is_empty())
             {
                 return Err(Error::Record { module });
             }
