@@ -797,6 +797,26 @@ impl<D: Driver> Core<D> {
             Status::Submitted
         })
     }
+    /// Fresh health/publication/retirement check, not historical token status.
+    /// The caller holds exclusive scheduler access across this observation.
+    fn cpu_readmission(&mut self, memory: &Memory, required: &[Token]) -> Result<bool, Error> {
+        if !self.memory.same_address_space(memory) {
+            return Err(Error::Invalid);
+        }
+        if self.closing {
+            return Err(self.failure.unwrap_or(Error::Shutdown));
+        }
+        if required.len() > MAX_WALK_OUTCOMES {
+            return Err(Error::Capacity);
+        }
+        self.poll()?;
+        for &token in required {
+            if self.status(token)? != Status::CpuVisible {
+                return Ok(false);
+            }
+        }
+        Ok(self.pending.is_empty())
+    }
     pub fn finish(&mut self) -> Result<(), Error> {
         self.closing = true;
         self.poll()?;
@@ -844,6 +864,14 @@ pub struct Scheduler {
     core: Core<crate::schedule_driver::Vulkan>,
 }
 impl Scheduler {
+    /// Poll actual completion, publish canonical bytes and retire finished uses.
+    /// Return true only for this Memory, a healthy nonterminal scheduler, all
+    /// required tokens published and no pending batches. False means pending;
+    /// errors never grant CPU ownership. O(completed work + required tokens).
+    /// Does not call terminal `finish` or prove presentation retirement.
+    pub fn cpu_readmission(&mut self, memory: &Memory, required: &[Token]) -> Result<bool, Error> {
+        self.core.cpu_readmission(memory, required)
+    }
     pub fn allocation_usage(&self) -> crate::residency::AllocationUsage {
         self.core.driver.allocation_usage()
     }

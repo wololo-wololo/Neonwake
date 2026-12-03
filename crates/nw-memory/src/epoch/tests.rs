@@ -216,39 +216,52 @@ fn ownership_and_version_bookkeeping_scale_by_backing_not_alias() {
 
 #[test]
 fn abort_wakes_later_waiters_even_after_an_earlier_backing_is_poisoned() {
-    let m = Memory::with_backend(16, Backend::Host);
-    let first = m.allocate(8).unwrap();
-    let second = m.allocate(8).unwrap();
-    m.map(r(0, 8), first, 0, Protection::ReadWrite).unwrap();
-    let map = m.map(r(16, 8), second, 0, Protection::None).unwrap();
-    let table = Arc::new(m.snapshot_mappings(2).unwrap());
-    let e = m.begin_cpu_epoch(&table).unwrap();
-    let unrelated_owner = m.try_lease(map).unwrap();
-    assert_eq!(e.backing_count(), 1);
-    let a = m.0.space.lock().unwrap().backings[&first].clone();
-    let b = m.0.space.lock().unwrap().backings[&second].clone();
-    let (tx, rx) = mpsc::channel();
-    let waiter = m.clone();
-    let join = thread::spawn(move || {
-        tx.send(waiter.lease_read(map).err()).unwrap();
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while b.access.lock().unwrap().waiting_readers == 0 {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
+    for shutdown in [false, true] {
+        let m = Memory::with_backend(16, Backend::Host);
+        let first = m.allocate(8).unwrap();
+        let second = m.allocate(8).unwrap();
+        m.map(r(0, 8), first, 0, Protection::ReadWrite).unwrap();
+        let map = m.map(r(16, 8), second, 0, Protection::None).unwrap();
+        let table = Arc::new(m.snapshot_mappings(2).unwrap());
+        let e = m.begin_cpu_epoch(&table).unwrap();
+        let unrelated_owner = m.try_lease(map).unwrap();
+        assert_eq!(e.backing_count(), 1);
+        let e = if shutdown {
+            e.seal().unwrap();
+            None
+        } else {
+            Some(e)
+        };
+        drop(table);
+        let a = m.0.space.lock().unwrap().backings[&first].clone();
+        let b = m.0.space.lock().unwrap().backings[&second].clone();
+        let (tx, rx) = mpsc::channel();
+        let waiter = m.clone();
+        let join = thread::spawn(move || {
+            tx.send(waiter.lease_read(map).err()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.access.lock().unwrap().waiting_readers == 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = a.access.lock().unwrap();
+            panic!("poison fixture");
+        });
+        if shutdown {
+            assert_eq!(m.shutdown(), Err(Error::Poisoned));
+        } else {
+            drop(e);
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(Error::Shutdown)
+        );
+        join.join().unwrap();
+        drop(unrelated_owner);
+        assert_eq!(m.read_exact(GuestVa(16), &mut [0]), Err(Error::Shutdown));
     }
-    let _ = std::panic::catch_unwind(|| {
-        let _guard = a.access.lock().unwrap();
-        panic!("poison fixture");
-    });
-    drop(e);
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        Some(Error::Shutdown)
-    );
-    join.join().unwrap();
-    drop(unrelated_owner);
-    assert_eq!(m.read_exact(GuestVa(16), &mut [0]), Err(Error::Shutdown));
 }
 
 #[test]

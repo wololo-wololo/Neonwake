@@ -69,6 +69,7 @@ dependencies = [
  "nw-kernel",
  "nw-loader",
  "nw-memory",
+ "nw-vulkan",
 ]
 
 [[package]]

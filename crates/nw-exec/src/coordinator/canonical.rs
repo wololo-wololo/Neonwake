@@ -24,6 +24,10 @@ pub struct CheckedCanonicalPort {
 }
 
 impl CheckedCanonicalPort {
+    #[cfg(feature = "gpu")]
+    pub(super) fn memory(&self) -> &Memory {
+        &self.memory
+    }
     pub fn new(memory: Memory) -> Self {
         Self {
             memory,
@@ -184,7 +188,7 @@ impl MemoryPort for CheckedCanonicalPort {
         let epoch = self.access(identity)?.ok_or(Error::OutOfOrder)?;
         epoch.check(address, 16, true)?;
         let info = self.snapshot()?.mapping_at(address)?;
-        let offset = info.offset as u64 + address.0 - info.mapping.range().start().0;
+        let offset = info.offset as u64 + (address.0 - info.mapping.range().start().0);
         StackFrameClaim::new(info.backing, offset)
     }
 

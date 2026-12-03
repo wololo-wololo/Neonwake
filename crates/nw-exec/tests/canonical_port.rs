@@ -157,6 +157,29 @@ fn canonical_claims_cover_alias_offsets_and_memory_identity() {
 }
 
 #[test]
+fn high_guest_address_frame_claim_uses_relative_offset_before_addition() {
+    let m = Memory::with_backend(8192, Backend::Model);
+    let b = m.allocate(8192).unwrap();
+    map(&m, b, u64::MAX - 4096, 4096, 4096, Protection::ReadWrite);
+    map(&m, b, 0x1000, 0, 8192, Protection::ReadWrite);
+    let mut port = CheckedCanonicalPort::new(m);
+    let space = port
+        .prepare_address_space(AddressMode::CheckedTranslated)
+        .unwrap();
+    let epoch = port.begin_cpu_epoch(space).unwrap();
+    let frame = port
+        .claim_stack_frame(epoch, GuestVa(u64::MAX - 16))
+        .unwrap();
+    assert!(matches!(
+        port.claim_stack_frame(epoch, GuestVa(0x1000 + 8192 - 16)),
+        Err(Error::Stack)
+    ));
+    drop(frame);
+    port.claim_stack_frame(epoch, GuestVa(0x1000 + 8192 - 16))
+        .unwrap();
+}
+
+#[test]
 fn late_writer_is_sealed_and_busy_resume_keeps_authority() {
     for backend in [Backend::Model, Backend::Host] {
         let m = Memory::with_backend(4096, backend);

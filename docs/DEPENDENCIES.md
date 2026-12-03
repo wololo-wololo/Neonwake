@@ -1,5 +1,10 @@
 # Third-party Rust dependencies
 
+The optional `nw-exec/gpu` feature connects the canonical CPU coordinator to
+the existing `nw-vulkan` workspace scheduler. It adds no third-party package;
+CPU-only consumers need not enable it. CI compiles and tests this feature;
+actual GPU tests remain explicitly ignored until requested on hardware.
+
 Neonwake is GPL-2.0-only, which is not compatible with Apache-2.0. Where a crate is
 offered under "MIT OR Apache-2.0", Neonwake uses it under **MIT**. `Cargo.lock` pins
 the exact versions and checksums. Update this table whenever a dependency changes, and

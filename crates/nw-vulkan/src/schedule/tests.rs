@@ -2,6 +2,65 @@ use super::*;
 use nw_memory::{Backend, GuestVa, Protection};
 
 #[test]
+fn cpu_readmission_requires_fresh_health_publication_and_retirement() {
+    for failure in 0..4 {
+        let (memory, binding, _) = fixture(Backend::Model);
+        let mut core = Core::new(Fake::default(), memory.clone(), 2, 4096).unwrap();
+        let first = core
+            .submit(&[binding], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(false));
+        core.driver.done = 1;
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(true));
+        assert_eq!(core.driver.retired, 1);
+        let second = core
+            .submit(&[binding], &[Operation::Transform { words: 0 }])
+            .unwrap();
+        // Historical success cannot authorize readmission with newer work.
+        assert_eq!(core.status(first), Ok(Status::CpuVisible));
+        assert_eq!(core.cpu_readmission(&memory, &[first]), Ok(false));
+        core.driver.done = 2;
+        match failure {
+            0 => core.driver.query_error = true,
+            1 => core.driver.read_error = Some(Error::Publication),
+            2 => core.driver.retire_error = true,
+            _ => core.driver.read_error = Some(Error::NoHit),
+        }
+        assert!(core.cpu_readmission(&memory, &[first, second]).is_err());
+    }
+}
+
+#[test]
+fn cpu_readmission_rejects_foreign_memory_tokens_and_terminal_scheduler() {
+    let (memory, binding, _) = fixture(Backend::Model);
+    let mut core = Core::new(Fake::default(), memory.clone(), 2, 4096).unwrap();
+    assert_eq!(
+        core.cpu_readmission(&Memory::with_backend(64, Backend::Model), &[]),
+        Err(Error::Invalid)
+    );
+    let token = core
+        .submit(&[binding], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    core.driver.done = 1;
+    assert_eq!(core.cpu_readmission(&memory, &[token]), Ok(true));
+    assert_eq!(
+        core.cpu_readmission(
+            &memory,
+            &[Token {
+                epoch: token.epoch + 1,
+                value: token.value
+            }]
+        ),
+        Err(Error::StaleToken)
+    );
+    core.finish().unwrap();
+    assert_eq!(
+        core.cpu_readmission(&memory, &[token]),
+        Err(Error::Shutdown)
+    );
+}
+
+#[test]
 fn invalid_limits_are_rejected_before_device_discovery() {
     for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
         assert!(matches!(

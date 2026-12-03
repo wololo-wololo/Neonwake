@@ -11,6 +11,8 @@
 
 use crate::Error;
 mod canonical;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod transitions;
 pub use crate::stack_frame::StackFrameClaim;
 pub use canonical::CheckedCanonicalPort;
@@ -231,6 +233,8 @@ enum Phase {
     Sealed,
     Service,
     Editing,
+    #[cfg(feature = "gpu")]
+    Gpu,
     Failed(Error),
     Closed,
 }

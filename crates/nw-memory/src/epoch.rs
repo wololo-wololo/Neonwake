@@ -213,32 +213,15 @@ impl CpuEpoch {
         Ok(std::mem::take(&mut self.versions))
     }
 
-    // Admission closure must wake every waiter even if an earlier mutex is
-    // poisoned. Only closure flags/notifications are touched under poison; the
-    // affected memory remains unusable. Call without backing/view guards.
-    fn close_admission(&self) {
-        let mut space = self
-            .memory
-            .0
-            .space
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        space.closing = true;
-        self.memory.0.closing.store(true, Ordering::Release);
-        for b in space.backings.values() {
-            let _guard = b.access.lock();
-            b.wake_all();
-        }
-    }
     fn fail(&mut self) {
         self.failed = true;
-        self.close_admission();
+        self.memory.close_admission();
     }
 }
 impl Drop for CpuEpoch {
     fn drop(&mut self) {
         if !self.sealed {
-            self.close_admission();
+            self.memory.close_admission();
             for h in &self.held {
                 let _ = h.backing.release(!h.write, false);
             }
