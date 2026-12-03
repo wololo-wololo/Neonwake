@@ -27,15 +27,33 @@ thread_local! {
 }
 
 fn count() {
-    ALLOCATIONS.with(|c| c.set(c.get() + 1));
+    // GlobalAlloc must not unwind, including during TLS teardown. A missing
+    // counter then affects only instrumentation, not System's allocation.
+    let _ = ALLOCATIONS.try_with(increment);
+}
+
+fn increment(counter: &Cell<u64>) {
+    counter.set(counter.get().wrapping_add(1));
+}
+
+#[test]
+fn allocation_counter_wraps_without_unwinding() {
+    // Test a local cell so a failing regression cannot leave the global
+    // allocator's counter overflowing while the test runner reports it.
+    let counter = Cell::new(u64::MAX);
+    increment(&counter);
+    assert_eq!(counter.get(), 0);
 }
 
 fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-// SAFETY: every call forwards to `System` with the caller's arguments, so
-// `System`'s guarantees hold; the counter doesn't touch the memory.
+// SAFETY: all allocation/deallocation calls forward unchanged to System, so
+// pointers, layouts and ownership stay within that allocator. Instrumentation
+// uses const TLS without a destructor, handles unavailable TLS with try_with,
+// and updates only a Cell with wrapping arithmetic: it cannot unwind, allocate
+// recursively or touch the managed memory. No references to the Cell escape.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count();
