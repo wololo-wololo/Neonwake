@@ -37,6 +37,15 @@ the observed environment. Retail module/version behavior remains unverified.
 [Pinned FreeBSD copy order](https://github.com/freebsd/freebsd-src/blob/da6997b05390d57773aa1bd66993942438aa8258/sys/kern/kern_time.c#L231-L240)
 [Public PS5 payload observations](https://github.com/boykopovar/AnyPS5/issues/15725#issuecomment-6792175238)
 
+## Checked linker catalog
+
+The diagnostic linker accepts the registered POSIX clock as a complete
+standalone catalog family. Its signature, scope and both versions still
+match exactly. A module dependency requires explicit coverage. The authored
+linker test verifies a logical service address and retained token without
+starting the guest. The caller still supplies separately qualified provider
+keys, and catalog acceptance alone provides no target-title boot evidence.
+
 ## Cost and acceptance
 
 A call decodes two fixed-width arguments. A supported clock uses one clock

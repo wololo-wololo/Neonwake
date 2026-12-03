@@ -235,3 +235,89 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
         );
     }
 }
+
+#[test]
+fn singleton_posix_clock_catalog_retains_exact_token_and_requires_explicit_coverage() {
+    let service = Service::PosixClockGettime;
+    let key = ProviderKey {
+        module: b"module",
+        library: b"library",
+        nid: NIDS[0],
+        module_version: 0x102,
+        library_version: 7,
+    };
+    let coverage = [Coverage {
+        module: key.module,
+        version: key.module_version,
+    }];
+    let catalog = |key, coverage: &[Coverage]| {
+        Catalog::new(
+            Registry::new(&[service.provider(key)]).unwrap(),
+            &[(key, service)],
+            coverage,
+            1 << 20,
+        )
+        .unwrap()
+    };
+
+    let mut wrong_signature = service.provider(key);
+    wrong_signature.signature = Service::FileClose.signature();
+    assert!(matches!(
+        Catalog::new(
+            Registry::new(&[wrong_signature]).unwrap(),
+            &[(key, service)],
+            &coverage,
+            1 << 20
+        ),
+        Err(Error::Signature)
+    ));
+
+    let input = inputs();
+    assert_eq!(
+        checked(&input)
+            .link_diagnostic_with_services(Default::default(), NoTls, catalog(key, &[]), layout())
+            .unwrap_err()
+            .cause,
+        linked::Error::MissingDependency,
+    );
+    let wrong_version = ProviderKey {
+        library_version: 8,
+        ..key
+    };
+    assert_eq!(
+        checked(&input)
+            .link_diagnostic_with_services(
+                Default::default(),
+                NoTls,
+                catalog(wrong_version, &coverage),
+                layout(),
+            )
+            .unwrap_err()
+            .cause,
+        linked::Error::Services(Error::VersionMismatch),
+    );
+
+    let image = checked(&input)
+        .link_diagnostic_with_services(Default::default(), NoTls, catalog(key, &coverage), layout())
+        .unwrap();
+    let Resolution::Service { entry, .. } = image.bindings()[1] else {
+        panic!("expected the clock service binding");
+    };
+    let target = image.service_target(entry).unwrap();
+    let token = target.token();
+    assert_eq!(target.catalog().handler(token), Ok(service));
+    let provider = target.catalog().provider(token).unwrap();
+    assert_eq!(provider.key, key);
+    assert_eq!(provider.signature, service.signature());
+    assert_eq!(catalog(key, &coverage).handler(token), Err(Error::Stale));
+    assert!(image.memory().read_exact(entry, &mut [0]).is_err());
+    for reloc in image.plan().modules()[0].metadata().relocations() {
+        let mut bytes = [0; 8];
+        image
+            .memory()
+            .read_exact(GuestVa(reloc.target), &mut bytes)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), entry.0);
+    }
+    image.close().unwrap();
+}
