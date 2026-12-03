@@ -453,4 +453,88 @@ mod tests {
             assert_eq!(end as i64 + rel as i64, 13);
         }
     }
+
+    /// Every encoding form `translate` accepts, with the decoder's instruction
+    /// lengths. The alignment query is one audited unit of two instructions.
+    fn accepted() -> Vec<(Vec<u8>, Vec<u16>)> {
+        let mut forms: Vec<(Vec<u8>, Vec<u16>)> = vec![
+            (vec![0x90], vec![1]),
+            (vec![0x05, 1, 2, 3, 4], vec![5]),
+            (vec![0x48, 0x89, 0xe0, 0x83, 0xe0, 0x0f], vec![3, 3]),
+        ];
+        for opcode in [0xb8, 0xb9, 0xba, 0xbe, 0xbf] {
+            forms.push((vec![opcode, 1, 2, 3, 4], vec![5]));
+        }
+        for opcode in [0xb8, 0xb9] {
+            forms.push((vec![0x41, opcode, 1, 2, 3, 4], vec![6]));
+        }
+        for operand in [0xf8, 0xf0, 0xd0, 0xc7, 0xc6] {
+            forms.push((vec![0x48, 0x89, operand], vec![3]));
+        }
+        for operand in [0xf8, 0xf0, 0xd0, 0xc8] {
+            forms.push((vec![0x48, 0x01, operand], vec![3]));
+        }
+        for operand in [0xc0, 0xc8] {
+            forms.push((vec![0x4c, 0x01, operand], vec![3]));
+        }
+        for operand in [0xc0, 0xd0] {
+            forms.push((vec![0x48, 0x83, operand, 0x7f], vec![4]));
+        }
+        for offset in -64i32..=-8 {
+            let mut bytes = vec![0x64, 0x48, 0x8b, 0x04, 0x25];
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            forms.push((bytes, vec![9]));
+        }
+        for op in [0x89, 0x8b] {
+            for displacement in -128i8..=-8 {
+                forms.push((vec![0x48, op, 0x44, 0x24, displacement as u8], vec![5]));
+            }
+        }
+        for register in 0..8u8 {
+            let operand = 0xc0 | register << 3 | register;
+            forms.push((vec![0x66, 0x0f, 0xef, operand], vec![4]));
+            forms.push((vec![0x66, 0x45, 0x0f, 0xef, operand], vec![5]));
+        }
+        forms
+    }
+
+    #[test]
+    fn decoder_agrees_with_every_accepted_encoding() {
+        use crate::decode::{Flow, Traits, decode};
+        let address = GuestVa(0x10000);
+        let mut cases = accepted();
+        // The stack adjustments and import call need a balanced frame.
+        cases.push((
+            vec![
+                0x48, 0x83, 0xec, 8, 0xff, 0x15, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x83, 0xc4, 8,
+            ],
+            vec![4, 6, 4],
+        ));
+        for (bytes, lengths) in &mut cases {
+            bytes.push(0xc3);
+            lengths.push(1);
+        }
+        assert_eq!(cases.len(), 3 + 5 + 2 + 5 + 4 + 2 + 2 + 57 + 242 + 16 + 1);
+        for (bytes, lengths) in &cases {
+            let mut slots = Vec::new();
+            translate(bytes, address, |slot| {
+                slots.push(slot);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{bytes:02x?}: {e:?}"));
+            let decoded = decode(address, bytes).unwrap();
+            let got: Vec<u16> = decoded.iter().map(|d| d.length).collect();
+            assert_eq!(&got, lengths, "{bytes:02x?}");
+            assert_eq!(decoded.last().unwrap().flow, Flow::Return(0));
+            // The decoder resolves the same import slot the auditor pinned.
+            let rips: Vec<GuestVa> = decoded
+                .iter()
+                .filter(|d| d.flow == Flow::IndirectCall)
+                .filter_map(|d| d.rip)
+                .collect();
+            assert_eq!(rips, slots, "{bytes:02x?}");
+            let tls = bytes[0] == 0x64;
+            assert_eq!(decoded[0].traits.contains(Traits::SEGMENT), tls);
+        }
+    }
 }
