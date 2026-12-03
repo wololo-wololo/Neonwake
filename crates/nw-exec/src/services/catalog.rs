@@ -14,7 +14,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A separate, explicit declaration of diagnostic module coverage. No single
 /// service import implies this. ELF DT_NEEDED closure remains unsupported.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Coverage {
     pub module: &'static [u8],
     pub version: u16,
