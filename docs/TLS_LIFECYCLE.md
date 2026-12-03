@@ -1,12 +1,13 @@
-# Static TLS plan, thread pool and entry context (#66, slices 1-3)
+# Static TLS plan, thread pool, entry context and guest threads (#66, slices 1-3 and 6)
 
-Implementation contract, 2 December 2026. This covers the first three slices of
+Implementation contract, 2 December 2026. This covers slices 1-3 and 6 of
 [#66](https://github.com/wololo-wololo/Neonwake/issues/66): a pure static TLS
 layout planner, a bounded pool of per-thread TLS blocks and guest stacks on
-`nw-memory`, and the initial guest entry context checked against an authored ABI
-oracle. Initializer order, TLS relocations, template snapshots after relocation,
-dynamic TLS and coordinator integration are later slices. Nothing
-here runs guest code, and none of it changes the
+`nw-memory`, the initial guest entry context checked against an authored ABI
+oracle, and [guest threads](#guest-threads-nw_execthreadguestthread-slice-6)
+that run as coordinator participants on their own slot. Initializer order, TLS
+relocations, template snapshots after relocation and dynamic TLS are other
+slices. Only the guest-thread section runs guest code, and none of it changes the
 [fixture TLS block](EXECUTION_BOUNDARY.md#tls-instruction-refinement).
 
 ## Planner: `nw_exec::tls::StaticTlsPlan`
@@ -270,7 +271,7 @@ Failure injection wraps the memory service in the test only, through a private
 - Dropping a `ThreadPool` with a running thread, or after a failed release, leaves
   its regions to `Memory::shutdown`.
 - Initializer order is slice 4; coordinator integration and concurrent lifecycle
-  repetition are slice 6. Entry-context limits are in the entry section below.
+  repetition are slice 6 (see Guest threads). Entry-context limits are in the entry section below.
 - Linux was checked with Clippy only; the pool tests have not been run on Linux.
 
 ## Entry context: `ThreadPool::prepare_entry` (slice 3)
@@ -408,7 +409,7 @@ instead of `&mut` (caught by the `compile_fail` doctest).
   room; the guard gap below the stack catches deeper writes.
 - Outermost entries only, on an idle stack; nested callback entries are a later
   slice.
-- The context is not yet bound to a coordinator participant (slice 6).
+- A context is bound to a coordinator participant only through a guest thread (slice 6, below).
 
 **Decisions for this slice:**
 
@@ -455,6 +456,162 @@ failed a test. The balanced-stack rule was checked the same way: no stack
 check, a check against RSP instead of RSP + 8, and an unbalanced return
 reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
 
+## Guest threads: `nw_exec::thread::GuestThread` (slice 6)
+
+A guest thread is one pool slot (TLS block and guest stack) bound to one
+coordinator `Participant` and run on the native runtime (Windows x64 only,
+like `Runtime`). The module (`src/thread.rs`) is `#![forbid(unsafe_code)]`.
+
+```rust
+let thread = GuestThread::start(&coordinator, &pool, &request, tag)?; // pool: Arc<Mutex<ThreadPool>>
+let (id, tp, stack, entry) = (thread.id(), thread.tp(), thread.stack(), thread.entry());
+let exit: Exit = thread.run(&runtime); // on the thread's own host thread
+// exit.tag, exit.result: Result<u64, Error>, exit.value(): Option<u64>
+```
+
+- **`start`** admits a participant (`Coordinator::enter`), takes the pool's
+  lowest free slot and writes its whole TLS block (`ThreadPool::start`'s image,
+  explicit zero tail, self word, DTV) and then the entry frame
+  (`prepare_entry`: the sentinel for a call entry) in two checked writes
+  through `Participant::write`. Nothing runs yet. Every error (admission
+  `Busy`/`Limit`/`Cancelled`/`Closed`, `Tls(Exhausted)`, `Tls(Entry)`, a write
+  error) exits the participant and leaves the slot free.
+- **`run`** calls `Runtime::run_entry(&entry, participant)`: the entry's PC and
+  argument registers; every FS-relative load reads `tp + displacement` through
+  `Participant::read` (a checked access in the participant's epoch; no fixture
+  page is mapped and no host FS/GS is touched); every import is a coordinator
+  request whose frame copy is written at `[entry.rsp - 16, entry.rsp)` on the
+  slot's canonical stack, right under the entry's return target; the stack
+  claim is the slot's `entry.rsp`. On a clean native return the run reads
+  `[entry.rsp]` back through the participant and accepts it only if
+  `Entry::is_return(target, entry.rsp + 8)` is true, then returns RAX. The
+  participant exits, and only then is the slot returned to the pool, before
+  `run` returns.
+- **Every path releases.** `run` on success, error or cancellation; a thread
+  dropped without `run`, or unwound through by a panic, exits its participant
+  (so the session never sees `ParticipantLost`) and frees its slot in `Drop`.
+  A runtime panic inside guest code is already caught by the runtime (sticky
+  `ImportPanic`).
+- **Exit hook for #67.** `Exit { tag, result }` is returned after the slot is
+  free. `tag` is the creator's (the #67 thread handle); `Exit::value()` is
+  `Some(rax)` only for a clean return. The owner (the driver that holds #67's
+  `Waits`) calls `waits.exit(handle, value)` with it; the probe forwards exits
+  through an `mpsc` channel as that driver would. Services wiring (thread
+  create/join imports) lands with #67's dispatcher.
+- **Concurrency.** Up to 64 guest threads (the pool and participant limit),
+  each its own participant, slot and stack claim. The driver's
+  quiesce/seal/service/resume covers all of them; `Coordinator::cancel` stops
+  all (each `Exit` is `Err(Cancelled)`, nothing is readmitted, a later `start`
+  is `Cancelled`).
+
+`Entry` (`tls::Entry`, from `EntryContext::entry()`) is the context's plain
+register values (PC, RSP, arguments, tp, return target) for a runner that owns
+the thread itself; `EntryContext::is_return` now delegates to `Entry::is_return`.
+`ThreadPool::start_by` and `prepare_entry_by` (crate-internal) are `start` and
+`prepare_entry` with the single write done by a caller-supplied writer; the
+`Memory` versions call them, so every existing pool and entry test covers the
+shared code. `nw_exec::Error::Tls(tls::Error)` carries pool and entry errors.
+
+**Costs.** `start`: O(P) admission scan (P <= 64), O(1) slot pick (busy mask),
+O(S + K) block image copy plus one O(log M + S + K) checked write, O(n + b)
+frame encoding plus one checked write; the pool lock is held for the two
+writes. `run`: the per-import and poll costs of `run_participant` are
+unchanged (O(1) on the participant side plus the coordinator's phase
+transfer); a TLS load is O(1) plus one 8-byte port read instead of a
+`Memory` read; the return check is one 8-byte read. Exit: O(1) participant
+exit, O(1) `ThreadPool::exit`, and the stack claim's O(log R) removal from a
+set of at most R = 64 live runs (bounded, so O(1)). No guest memory is
+allocated or mapped per thread: the slot already exists.
+
+**Decisions:**
+
+1. **Decision: the native frame stays on the worker's host stack; the slot's
+   canonical guest stack holds the entry's return target and the import frame
+   copy** — because the #17 native runtime executes translated code with the
+   host RSP, and running it on a guest-memory stack needs that stack's guest
+   address to be its host address (ExactNative placement, #64), which the
+   CheckedTranslated model port does not provide. This is the smallest correct
+   step: the one-way copy now targets the thread's own canonical stack
+   (`entry.rsp - 16`, so `Request::rsp + 16` is the sentinel), not a
+   caller-chosen window, and the return target is read from it. The copy is
+   removed when #64 places stacks natively. Implemented: `Runtime::run_entry`;
+   probe `threads` checks `request.rsp == entry.rsp - 16`, the range, and the
+   sentinel at `rsp + 16` for every import.
+2. **Decision: block and frame are written through the participant** —
+   because a running session's epoch holds the port's leases on every
+   backing, so a plain `Memory` write would be `Busy`, and a write outside the
+   epoch would bypass sealing. Implemented: `GuestThread::start` with
+   `start_by`/`prepare_entry_by`.
+3. **Decision: FS loads of a guest thread read `tp + displacement` through
+   `Participant::read`** — because the thread pointer is a guest value and
+   guest access goes through the epoch; the fixture's per-run TLS page is not
+   used. The translator's admitted range (`-64..=-8`) is unchanged.
+   Implemented: `runtime::thread_tls`, through the new
+   `Safepoint::read`.
+4. **Decision: a clean return is accepted only if `Entry::is_return` accepts
+   `[entry.rsp]` with `entry.rsp + 8`; any other target is `Stack`** — because
+   the translation returns natively only at stack depth 0, so the native stack
+   is balanced, and the guest-visible return slot is the canonical one (a
+   service may write it). Implemented: `runtime::returned`.
+5. **Decision: the native runtime runs only call entries; a process entry is
+   `UnsupportedProfile`** — because a process entry has no return target and
+   must not return, while the native frame ends with a return. Implemented
+   at the start of `run_entry` (the participant exits first).
+6. **Decision (failure policy): a checked guest fault ends only its thread**
+   — because the coordinator's failure table treats a checked access error as
+   an operation error, not a session failure. The thread's `Exit` is
+   `Err(Memory(..))`, its participant exits, its slot is freed, and the other
+   threads and the session go on; the owner decides whether the contained
+   process ends (#66's initializer rule terminates it on failed startup). A
+   native fault ends the worker process (#17 fatal categories, tested by
+   `actual_native_faults_have_stable_categories_and_do_not_escape_worker`).
+   Cancellation ends every thread with `Cancelled`; a failed or closed
+   session ends them with `Closed`; neither is a guest exit value, so
+   `Exit::value()` is `None` and the owner must not call `Waits::exit` with an
+   invented value.
+7. **Decision: the exit hook is the returned `Exit`, delivered after
+   release** — because #67's `Waits` is owned by the driver (mutated in sealed
+   epochs), so a guest thread's host thread cannot call it directly; returning
+   the value after the slot is free means a joiner woken by it can start a
+   new thread in that slot at once.
+8. **Decision: `start` runs on the creator's thread and the participant is
+   running from then on** — because `enter` is the only admission and a
+   running participant must reach a safepoint before quiescence completes:
+   the creator must hand the thread to its host thread before the driver
+   quiesces (otherwise quiescence times out). Spawning from inside a service
+   (`Reply::Spawn`) is #67's.
+
+**Evidence** (Windows x64, `nw-exec-probe threads 100` under the process
+supervisor, test `guest_threads_are_participants_with_their_own_slots_repeat_100_times`;
+each round runs every case, on the Model backend):
+
+| Proof | Result |
+| --- | --- |
+| 1, 8 and 64 concurrent guest threads, each looping over 4 imports, then `mov rax, fs:[-8]` | Each returns its own `0x5eed.. | tag`, which the driver wrote at `tp - 8` before the last reply; `Exit::value()` equals it |
+| Every import of every thread | `rsp` = entry RSP - 16 inside its own stack; `[rsp + 16]` = sentinel; `[tp - 16]` = template; `[tp - 8]` = 0 at the first import (explicit zero tail); `[tp]` = tp |
+| Stacks of concurrent threads | Pairwise disjoint |
+| Cancel all: 64 threads served for 3 epochs, then `cancel` | All 64 `Err(Cancelled)`; no session failure; a later `start` is `Cancelled`; pool empty |
+| 8 threads, one loading `fs:[-64]` (below its block, in the guard gap) | That one `Err(Memory(..))`; the other seven return their values; no session failure |
+| One slot reused 1,000 times (round 1; 20 in later rounds) | Same `tp` every time; zero tail rewritten; every exit frees the slot; memory statistics back to baseline after close |
+| A started thread dropped; a second start on a full pool; a process entry | Slot freed, no `ParticipantLost` (the next quiesce succeeds); `Tls(Exhausted)`; `UnsupportedProfile` |
+
+Every space closes with no session failure, an empty pool and memory
+statistics equal to the baseline. The test passed 100 consecutive repetitions
+of the whole process (each 100 rounds, each under the 120 s process deadline)
+in debug and in release: MUTATION_AND_REPEAT_RESULTS
+
+**Limits:**
+
+- The native frame is still on the host stack (decision 1): guest code cannot
+  address its own stack through the canonical copy, and stack arguments past
+  the seventh are not visible.
+- TLS loads are 8-byte, `fs:[-64..=-8]` only (the #17 translator); `fs:0` and
+  stores are not admitted yet.
+- No callbacks into guest code, no `Reply::Spawn`; thread creation from a
+  guest import is #67's dispatcher.
+- Threads beyond the pool need #64's refreeze (see the pool decision).
+- Linux builds without the `thread` module (no native runtime).
+
 ## Decisions made, and why
 
 1. **TCB/DTV layout: `TlsLayout::FREEBSD_AMD64` (24-byte `struct tcb`, self
@@ -490,6 +647,12 @@ reported as `Ok(false)` instead of `UnbalancedReturn` each failed a test.
    `UnbalancedReturn`. Tested by
    `call_entry_with_block_in_rdi_matches_the_freebsd_amd64_start` and
    `only_the_sentinel_of_a_call_entry_is_a_return`.
+6. **Guest threads (slice 6, guest-thread section).** The native frame stays
+   on the host stack and the slot's canonical stack holds the return target
+   and import frame copy; block and frame written through the participant;
+   FS loads through `Participant::read`; returns checked with
+   `Entry::is_return` on `[entry.rsp]`; call entries only; a checked guest
+   fault ends only its thread; the exit hook is the returned `Exit`.
 
 Also decided in this slice: treat `p_align` 0 as
 1; `tcb_align` at least 16; one backing per thread block and one per stack; 16 KiB

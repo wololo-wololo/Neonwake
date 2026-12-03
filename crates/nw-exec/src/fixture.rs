@@ -334,6 +334,16 @@ pub fn write_data(address: u64) -> Vec<u8> {
 /// it loops until an import returns `u64::MAX`. With the fixture service
 /// (operation 1 adds 1 to the TLS word and returns it) and a TLS template of
 /// `u64::MAX - n` it makes exactly `n` imports.
+/// [`import_loop`], then `mov rax, fs:[-8]` before returning: a guest thread
+/// returns the word just below its thread pointer once an import returns
+/// `u64::MAX`.
+pub fn tls_import_loop(address: u64) -> Vec<u8> {
+    let mut code = import_loop(address);
+    let epilogue = code.split_off(code.len() - 5);
+    code.extend_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff]);
+    code.extend(epilogue);
+    code
+}
 pub fn import_loop(address: u64) -> Vec<u8> {
     let mut code = vec![0x48, 0x83, 0xec, 8];
     let target = code.len();

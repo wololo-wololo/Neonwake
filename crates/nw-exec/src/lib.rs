@@ -7,6 +7,8 @@ pub mod fixture;
 mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod runtime;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod thread;
 pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use runtime::Runtime;
@@ -49,10 +51,17 @@ pub enum Error {
     ParticipantLost,
     /// The session failed or was closed.
     Closed,
+    /// A guest thread's TLS block, slot or entry frame failed (#66).
+    Tls(tls::Error),
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
         Self::Memory(value)
+    }
+}
+impl From<tls::Error> for Error {
+    fn from(value: tls::Error) -> Self {
+        Self::Tls(value)
     }
 }
 impl Error {
@@ -78,6 +87,7 @@ impl Error {
             Self::QuiescenceTimeout => "quiescence-timeout",
             Self::ParticipantLost => "participant-lost",
             Self::Closed => "closed",
+            Self::Tls(error) => error.code(),
         }
     }
 }
