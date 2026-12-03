@@ -1,6 +1,8 @@
 //! Canonical guest memory. Metadata locks never cover bulk copies or host mapping.
 #![forbid(unsafe_code)]
+mod epoch;
 mod finalize;
+pub use epoch::{CpuEpoch, MAX_CPU_EPOCH_MAPPINGS};
 mod snapshot;
 mod storage;
 pub use finalize::{CleanupFailure, initial_storage_cost};

@@ -17,6 +17,9 @@ pub struct MappingSnapshot {
     entries: Vec<MappingInfo>,
 }
 impl MappingSnapshot {
+    pub(super) fn memory(&self) -> &Memory {
+        &self.memory
+    }
     pub fn version(&self) -> u64 {
         self.version
     }

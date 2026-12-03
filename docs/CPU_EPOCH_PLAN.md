@@ -19,7 +19,7 @@ Use the existing lock order: address metadata -> backing locks by identity -> vi
 - Rust Reference undefined behavior / std borrowing: mutable externally controlled storage must not escape as references and conflicting copies require ownership. This safe slice adds no unsafe code or foreign execution: https://doc.rust-lang.org/reference/behavior-considered-undefined.html .
 - Windows MapViewOfFile3: placeholder replacement has exact extents and page/offset restrictions. Checked aliases remain valid even if exact native placement is impossible; the native planner is separate: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3 .
 - Vulkan invalidate does not synchronize device work. CPU sealing cannot prove GPU completion and later admission must use existing completion/writeback authority: https://docs.vulkan.org/refpages/latest/refpages/source/vkInvalidateMappedMemoryRanges.html .
-- Existing public MEMORY_CONTRACT, GPU_SCHEDULING and EXECUTION_COORDINATOR specify retained code pins, snapshot/byte ownership separation and terminal failures. Private target-fit evidence remains outside this document; diagnostic limits are not target compatibility claims.
+- Existing public MEMORY_CONTRACT, GPU_SCHEDULING and Joao's unmerged EXECUTION_COORDINATOR (PR #85, dee81245) specify retained code pins, snapshot/byte ownership separation and terminal failures. Private target-fit evidence remains outside this document; diagnostic limits are not target compatibility claims.
 
 ## Algorithm and validation
 
@@ -30,3 +30,5 @@ Required authored tests on Model and Host: disjoint and overlapping alias window
 ## Later issue sequence
 
 #64: this ownership primitive -> real checked MemoryPort -> native representability/capability plus safe publication -> canonical stack/refreeze/GPU integration. Review Joao's unmerged consumer before integrating it; no implicit approval/merge. #65 researched alongside: exact scoped binding policy and relocation write transaction, then relocated TLS template capture. #66 reuse: reviewed TLS plan, entry and lifecycle from Joao, connected only after memory/binding/service prerequisites. Validate required console ABI privately; FreeBSD precedent alone is not target proof.
+
+Abort closes admission and wakes every waiter even when a backing mutex is poisoned; it scans all allocated backings, including unmapped ones, so abort is O(total allocated backings). Short metadata mutexes may contend; nonblocking admission means no waits on conflicting byte owners. Clean shutdown denies new copies but allows an existing checked epoch to seal and drain. A storage failure invalidates that epoch permanently, so a later seal cannot succeed. A stale same-instance snapshot cannot be created through the safe API because its table pin prevents remapping; test that pin and reject foreign/closed sessions instead.
