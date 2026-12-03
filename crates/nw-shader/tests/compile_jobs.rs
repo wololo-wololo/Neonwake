@@ -56,6 +56,49 @@ fn options(lowering: Lowering) -> TranslateOptions {
 }
 
 #[test]
+fn pending_jobs_distinguish_wave_lowerings() {
+    let (mem, mapping) = fixture(&program(7));
+    let cache = SharedModuleCache::new(0, 0);
+    let mut options = TranslateOptions::compute(64, 8);
+    options.strict_mode_writes = true;
+    let request = |wave| {
+        cache.request(
+            &mem,
+            mapping,
+            mapping.range(),
+            &options,
+            Lowering::Compute {
+                local_size: [64, 1, 1],
+                lds_bytes: 0,
+                wave,
+            },
+        )
+    };
+    let native_wave = WaveLowering::Native { subgroup: 64 };
+    let native_ticket = request(native_wave);
+    let paired_ticket = request(WaveLowering::Paired);
+    let stats = cache.statistics();
+    assert_eq!((stats.started, stats.joined), (2, 0));
+    let joined = request(WaveLowering::Paired);
+    let stats = cache.statistics();
+    assert_eq!((stats.started, stats.joined), (2, 1));
+
+    let native = native_ticket.wait().unwrap();
+    let paired = paired_ticket.wait().unwrap();
+    assert!(!Arc::ptr_eq(&native, &paired));
+    assert_ne!(native.module.words(), paired.module.words());
+    assert!(Arc::ptr_eq(&paired, &joined.wait().unwrap()));
+    assert_eq!(native.module.interface().wave_lowering, Some(native_wave));
+    assert_eq!(
+        paired.module.interface().wave_lowering,
+        Some(WaveLowering::Paired)
+    );
+    assert_eq!(native.module.interface().host_local_size, [64, 1, 1]);
+    assert_eq!(paired.module.interface().host_local_size, [32, 1, 1]);
+    assert_eq!(cache.jobs(), 0);
+}
+
+#[test]
 fn invalid_options_do_not_create_compile_jobs() {
     let (mem, mapping) = fixture(&program(7));
     let cache = SharedModuleCache::new(128, 0);

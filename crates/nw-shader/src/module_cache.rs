@@ -1020,6 +1020,7 @@ mod tests {
         let lowering = Lowering::Compute {
             local_size: [32, 1, 1],
             lds_bytes: 0,
+            wave: WaveLowering::Native { subgroup: 32 },
         };
         let end = crate::testing::asm::S_ENDPGM.to_le_bytes();
         memory.write_exact(range.start(), &[0; 4]).unwrap();
