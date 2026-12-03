@@ -257,8 +257,8 @@ fn vector_store_work_grows_with_admitted_instruction_count() {
             close(&s);
             let mut bytes = vec![0; count as usize * 16 + 1];
             s.memory.read_exact(GuestVa(at + 16), &mut bytes).unwrap();
-            for block in bytes[..count as usize * 16].chunks_exact(16) {
-                assert_eq!(block, value);
+            for block in bytes[..count as usize * 16].as_chunks::<16>().0 {
+                assert_eq!(block, &value);
             }
             assert_eq!(*bytes.last().unwrap(), 0);
         }
