@@ -51,28 +51,67 @@ pub const MAX_GRANULE: usize = 64 * 1024;
 #[cfg(test)]
 static LEAKED: AtomicU64 = AtomicU64::new(0);
 
-/// Align the header so its `dwFlags` field is 4-byte aligned for atomics:
-/// it is at byte 24 of the packed 48-byte record on x86-64.
+/// A device header, over-aligned so its `dwFlags` field can be viewed as an
+/// `AtomicU32` (`WAVEHDR` itself is `packed(1)`).
 #[repr(C, align(8))]
 struct Header(UnsafeCell<WAVEHDR>);
+// TYPE FACT (std `UnsafeCell` docs: same in-memory representation as its
+// inner type; Reference: a `repr(C)` struct's first field is at offset 0):
+// `dwFlags` sits at `Header` address + `offset_of!(WAVEHDR, dwFlags)`. Both
+// terms are multiples of `AtomicU32`'s alignment, checked at compile time
+// for every built target, so `Ring::flags` never forms a misaligned atomic.
+const _: () = assert!(
+    align_of::<Header>().is_multiple_of(align_of::<AtomicU32>())
+        && std::mem::offset_of!(WAVEHDR, dwFlags).is_multiple_of(align_of::<AtomicU32>())
+);
 
 /// The ring shared by the writer, the completion thread and the device.
+///
+/// Ring protocol (the module invariant the unsafe code below relies on).
+/// Buffer `k` (the k-th write since open) lives in slot `k % depth`.
+/// 1. Only `WaveOut::write`, through `&mut WaveOut`, writes a slot's bytes,
+///    clears its `WHDR_DONE` and hands its header to the device, and only
+///    while `queued - played < depth` (so buffer `k - depth`, the slot's
+///    previous occupant, has been counted played).
+/// 2. Only the completion thread advances `played`, and only past buffer
+///    `played` after observing `WHDR_DONE` in its slot while
+///    `played < queued`.
+/// 3. Rust code reads or writes `dwFlags` only through [`Ring::flags`].
+///    FFI dependency lemma (Win32 waveform-audio docs, WAVEHDR): the driver
+///    sets `WHDR_DONE` when it is finished with the buffer and does not
+///    touch the buffer or its header afterwards until the next
+///    `waveOutWrite`; on the x86-64 Windows targets this module is built
+///    for, that is one aligned 32-bit store, which our atomic loads may
+///    observe. Rust's memory model does not govern the driver's own threads.
 struct Ring {
+    // Safety invariant: `depth = headers.len()` is 1..=MAX_DEPTH; while the
+    // device is open every header is prepared with `lpData` pointing at
+    // byte `slot * granule` of `data` (provenance over all of `data`) and
+    // `dwBufferLength == granule`. Neither box is reallocated or moved out.
     headers: Box<[Header]>,
+    // Safety invariant: `data.len() == granule * depth`.
     data: Box<[UnsafeCell<u8>]>,
     granule: usize,
+    // Safety invariant: `played <= queued <= played + depth`.
     queued: AtomicU64,
     played: AtomicU64,
     stop: AtomicBool,
 }
-// SAFETY: `headers` and `data` are only accessed under the ring protocol:
-// the writer (one `&mut WaveOut`) touches slot `k % depth` only after slot
-// `k - depth` is counted as played, so neither the device nor the completion
-// thread uses it; the completion thread and the device share `dwFlags`
-// only through atomic access. Every other field is atomic.
+// SAFETY: `Sync` lets `&Ring` reach the writer and the completion thread.
+// Every field but `headers` and `data` is atomic or immutable (TYPE FACT).
+// The two `UnsafeCell` regions are accessed only under the ring protocol
+// (INVARIANT, above): a slot's bytes and non-flag header fields are written
+// only by the single `&mut WaveOut` writer while neither the device (clause
+// 1 and the FFI lemma) nor the completion thread (which reads only flags)
+// uses them, and `dwFlags` is accessed from Rust only atomically, except
+// for the API calls that hand the header to the device, which happen on
+// the writer's thread while the completion thread provably reads another
+// slot (see `WaveOut::write`). Hence no data race between Rust threads.
 unsafe impl Sync for Ring {}
-// SAFETY: as above; the raw pointers in the headers point into `data`,
-// which moves with the ring and is never reallocated.
+// SAFETY: `Ring` is `!Send` only because `WAVEHDR` holds raw pointers.
+// They point into the ring's own `data` (field invariant), whose heap
+// allocation does not move when the `Ring` value moves, so they stay valid
+// on whichever thread owns the ring.
 unsafe impl Send for Ring {}
 
 impl Ring {
@@ -81,13 +120,23 @@ impl Ring {
     fn byte(&self, start: usize) -> *mut u8 {
         UnsafeCell::raw_get(self.data.as_ptr().wrapping_add(start))
     }
+    /// Slot `slot`'s `dwFlags` as an atomic. Panics if `slot >= depth`.
     fn flags(&self, slot: usize) -> &AtomicU32 {
         let header = self.headers[slot].0.get();
-        // SAFETY: `Header` is 8-aligned and `dwFlags` is at offset 24 of
-        // the packed record, so the pointer is 4-aligned, valid for the
-        // ring's lifetime, and every concurrent access to it (ours and the
-        // device's, which writes it as an aligned DWORD) is atomic.
-        unsafe { AtomicU32::from_ptr(std::ptr::addr_of_mut!((*header).dwFlags)) }
+        // SAFETY:
+        // Operation: `AtomicU32::from_ptr` on `&raw mut (*header).dwFlags`
+        // (a place projection through a raw pointer; no reference to the
+        // packed field is created).
+        // Contract: the pointer is aligned for `AtomicU32`, valid for reads
+        // and writes for the returned lifetime, and not accessed
+        // non-atomically or with another size concurrently without
+        // synchronization during it.
+        // - Alignment: the compile-time assertion on `Header` (TYPE FACT).
+        // - Validity: `headers[slot]` was bounds-checked by indexing, and the
+        //   returned lifetime is that of `&self`, which keeps the boxed
+        //   header alive; `UnsafeCell` makes it writable through `&self`.
+        // - Access: ring protocol clause 3 and the FFI lemma (INVARIANT).
+        unsafe { AtomicU32::from_ptr(&raw mut (*header).dwFlags) }
     }
     /// Counts returned buffers in submission order. Returns whether any were.
     fn count(&self) -> bool {
@@ -111,6 +160,9 @@ impl Ring {
 }
 
 /// One open default-device stream.
+///
+/// Soundness does not depend on `Drop` running: a forgotten `WaveOut` leaks
+/// its `Arc<Ring>`, so every buffer the device may hold stays allocated.
 pub struct WaveOut {
     device: HWAVEOUT,
     event: HANDLE,
@@ -118,8 +170,13 @@ pub struct WaveOut {
     thread: Option<JoinHandle<()>>,
     failed: bool,
 }
-// SAFETY: the waveform handle and event may be used from any thread; the
-// ring is Send + Sync and the join handle is Send.
+// SAFETY: `WaveOut` is `!Send` only because `HWAVEOUT` and `HANDLE` are
+// raw pointers. DEPENDENCY LEMMA (Win32 docs): waveform-out handles and
+// event handles are process-wide and may be used from any thread (only
+// function callbacks restrict calls, and this module uses CALLBACK_EVENT).
+// The other fields are `Send`: `Arc<Ring>` (Ring is Send + Sync, above),
+// `JoinHandle` and `bool`. Moving the value moves no buffer the device
+// holds; those live in the ring's heap allocation.
 unsafe impl Send for WaveOut {}
 
 /// The waveform format record for `channels` of `encoding` at `rate`.
@@ -212,9 +269,21 @@ impl WaveOut {
         };
         for slot in 0..depth {
             let header = out.ring.headers[slot].0.get();
-            // SAFETY: no other thread exists yet and the device holds no
-            // buffer, so this is the only access; the data pointer stays
-            // valid until the header is unprepared in `Drop`.
+            // SAFETY:
+            // Operations: two field writes through `header`, then
+            // `waveOutPrepareHeader(device, header, size)`.
+            // - The writes: `header` comes from `UnsafeCell::get` on a live
+            //   boxed header (aligned, valid for writes). No other thread
+            //   exists yet and the device holds no buffer of this stream,
+            //   so the access is exclusive (LOCAL FACT).
+            // - `lpData`: `byte(slot * granule)` has provenance over all of
+            //   `data`, and `slot * granule + granule <= data.len()` because
+            //   `slot < depth` and `data.len() == granule * depth`. It stays
+            //   valid while the device may use it: the ring is freed only
+            //   after a successful `waveOutClose`, and is leaked otherwise.
+            // - `granule as u32` is lossless: `granule <= MAX_GRANULE`.
+            // - Prepare: `device` is open, `header` points to a WAVEHDR of
+            //   `size_of::<WAVEHDR>()` bytes (Win32 contract).
             let prepared = unsafe {
                 (*header).lpData = out.ring.byte(slot * granule);
                 (*header).dwBufferLength = granule as u32;
@@ -230,8 +299,9 @@ impl WaveOut {
             .name("nw-audio-out".into())
             .spawn(move || {
                 loop {
-                    // SAFETY: the event outlives this thread: `Drop` joins
-                    // it before closing the handle.
+                    // SAFETY: `WaitForSingleObject` needs an open handle.
+                    // `Drop` joins this thread before it closes the event,
+                    // and leaks the event when the device fails to close.
                     unsafe { WaitForSingleObject(event_bits as HANDLE, INFINITE) };
                     if ring.stop.load(Ordering::Acquire) {
                         return;
@@ -263,14 +333,36 @@ impl WaveOut {
         let flags = ring.flags(slot);
         flags.fetch_and(!WHDR_DONE, Ordering::AcqRel);
         let header = ring.headers[slot].0.get();
-        // SAFETY: the slot's previous buffer was counted as played (checked
-        // above), so the device and the completion thread no longer use its
-        // bytes; `&mut self` makes this the only writer, and the range lies
-        // inside `data`. The header stays prepared and pinned in the ring.
-        let written = unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.byte(start), bytes.len());
-            waveOutWrite(self.device, header, size_of::<WAVEHDR>() as u32)
-        };
+        // Facts for both blocks below (LOCAL FACT + INVARIANT): the check
+        // above read `played` (Acquire, synchronizing with the completion
+        // thread's Release store), so buffer `queued - depth`, this slot's
+        // previous occupant, was counted played: the driver set its
+        // `WHDR_DONE` and no longer uses its bytes or header (FFI lemma).
+        // The completion thread reads only slot `p % depth` for some
+        // `played_now <= p < queued` (it never sees `queued + 1` before the
+        // store below), and `queued - p < depth`, so it never reads this
+        // slot during this call. `&mut self` makes this the only writer.
+        //
+        // SAFETY: `copy_nonoverlapping(src, dst, n)` needs `src` valid for
+        // reads of `n` bytes, `dst` valid for writes of `n` bytes, both
+        // aligned for `u8` (always), and the regions not to overlap.
+        // - `src`: `bytes` is a live `&[u8]` of length `n` (TYPE FACT).
+        // - `dst`: `byte(start)` has provenance over all of `data`
+        //   (UnsafeCell, so writable through `&Ring`), and
+        //   `start + n = slot * granule + granule <= data.len()` because
+        //   `n == granule` (checked above) and `slot < depth`.
+        // - No overlap: `data` is private to the ring, so `bytes` (borrowed
+        //   from the caller) cannot point into it.
+        // - No race: nobody else uses this slot's bytes (facts above).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.byte(start), bytes.len()) };
+        // SAFETY: `waveOutWrite` needs an open device and a header of the
+        // given size that is prepared and not queued. The device is open
+        // (closed only in `Drop`); the header was prepared in `open` and is
+        // never unprepared before `Drop` (field invariant); its previous
+        // buffer was returned (facts above), so it is not queued. The API
+        // writes `dwFlags` on this thread while no other Rust thread
+        // accesses this slot's flags (facts above).
+        let written = unsafe { waveOutWrite(self.device, header, size_of::<WAVEHDR>() as u32) };
         if written != MMSYSERR_NOERROR {
             self.failed = true;
             return Err(AudioError::Lost);
@@ -278,7 +370,8 @@ impl WaveOut {
         ring.queued.store(queued + 1, Ordering::Release);
         // A completion that raced the store above is counted on the next
         // event, and `SetEvent` makes sure there is one.
-        // SAFETY: the event is open for the stream's lifetime.
+        // SAFETY: `SetEvent` needs an open event handle; it is closed only
+        // at the end of `Drop`.
         unsafe { SetEvent(self.event) };
         Ok(())
     }
@@ -358,12 +451,6 @@ mod tests {
             format(2, Encoding::S16, 0).err(),
             Some(AudioError::Unsupported)
         );
-    }
-
-    #[test]
-    fn header_flags_are_aligned() {
-        assert_eq!(std::mem::offset_of!(WAVEHDR, dwFlags), 24);
-        assert_eq!(align_of::<Header>(), 8);
     }
 
     #[test]
