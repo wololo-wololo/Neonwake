@@ -166,6 +166,45 @@ fn packet(
 #[cfg(test)]
 thread_local! { static OVERLAP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// Whether any nonempty `(backing, start, end)` interval of `reads` shares a
+/// byte with one of `writes` on the same backing. Sorts the S + T intervals by backing
+/// and start, then sweeps once, keeping the furthest end of each side seen so
+/// far on the current backing: a later interval overlaps an earlier one of
+/// the other side exactly when it starts before that end. O((S + T)
+/// log(S + T)) time and O(S + T) memory, instead of S x T pair checks.
+fn reads_overlap_writes(
+    reads: &[(nw_memory::BackingId, u64, u64)],
+    writes: &[(nw_memory::BackingId, u64, u64)],
+) -> bool {
+    let mut all: Vec<_> = reads
+        .iter()
+        .map(|&(id, start, end)| (id, start, end, false))
+        .chain(
+            writes
+                .iter()
+                .map(|&(id, start, end)| (id, start, end, true)),
+        )
+        .collect();
+    all.sort_unstable_by_key(|&(id, start, _, _)| (id, start));
+    let mut current = None;
+    // The furthest end of the reads and of the writes on `current`.
+    let mut ends = [0u64; 2];
+    for (id, start, end, write) in all {
+        #[cfg(test)]
+        OVERLAP_COMPARISONS.set(OVERLAP_COMPARISONS.get() + 1);
+        if current != Some(id) {
+            current = Some(id);
+            ends = [0; 2];
+        }
+        if start < ends[usize::from(!write)] {
+            return true;
+        }
+        let side = &mut ends[usize::from(write)];
+        *side = (*side).max(end);
+    }
+    false
+}
+
 fn transfer(
     fixture: &Fixture,
     c: &Canonical,
@@ -197,13 +236,7 @@ fn transfer(
     };
     let input = intervals(&sources)?;
     let output = intervals(&targets)?;
-    if input.iter().any(|&(id, start, end)| {
-        output.iter().any(|&(other, lo, hi)| {
-            #[cfg(test)]
-            OVERLAP_COMPARISONS.set(OVERLAP_COMPARISONS.get() + 1);
-            id == other && start < hi && lo < end
-        })
-    }) {
+    if reads_overlap_writes(&input, &output) {
         return Err(Reason::UnsupportedCapability.into());
     }
     let (mut si, mut ti, mut so, mut to) = (0, 0, 0, 0);
@@ -482,7 +515,8 @@ mod tests {
             let result = transfer(&f, &c, 0x10000, 0x20000, n * 4, &[]);
             if n <= 32 {
                 assert!(result.is_ok());
-                assert_eq!(OVERLAP_COMPARISONS.get(), n * n);
+                // One sweep step per interval, not one check per pair.
+                assert_eq!(OVERLAP_COMPARISONS.get(), 2 * n);
             } else {
                 assert!(matches!(
                     result,
@@ -498,6 +532,53 @@ mod tests {
         let f = Fixture::parse(text.as_bytes()).unwrap();
         let c = Canonical::new(&f).unwrap();
         assert!(transfer(&f, &c, u64::MAX - 31, 0x20000, 16, &[]).is_ok());
+    }
+
+    #[test]
+    fn overlap_sweep_matches_pairwise_check() {
+        // The pairwise check the sweep replaced, as the oracle.
+        type Interval = (nw_memory::BackingId, u64, u64);
+        fn pairwise(reads: &[Interval], writes: &[Interval]) -> bool {
+            reads.iter().any(|&(id, start, end)| {
+                writes
+                    .iter()
+                    .any(|&(other, lo, hi)| id == other && start < hi && lo < end)
+            })
+        }
+        let memory = nw_memory::Memory::with_backend(1 << 20, nw_memory::Backend::Model);
+        let ids = [memory.allocate(64).unwrap(), memory.allocate(64).unwrap()];
+        // Deterministic xorshift: small coordinates make ties, touching ends,
+        // containment and equal intervals common.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut hits, mut misses) = (0, 0);
+        for round in 0..20_000 {
+            let high = round % 5 == 0;
+            let base = if high { u64::MAX - 40 } else { 0 };
+            let counts = [next(6), next(6)];
+            let [reads, writes] = counts.map(|count| {
+                (0..count)
+                    .map(|_| {
+                        let id = ids[next(2) as usize];
+                        let start = base + next(24);
+                        (id, start, start + 1 + next(8))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let expected = pairwise(&reads, &writes);
+            assert_eq!(
+                reads_overlap_writes(&reads, &writes),
+                expected,
+                "{reads:?} {writes:?}"
+            );
+            if expected { hits += 1 } else { misses += 1 }
+        }
+        assert!(hits > 1000 && misses > 1000, "{hits} {misses}");
     }
 
     #[test]
