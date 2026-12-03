@@ -92,6 +92,17 @@ impl Setup {
         code: impl FnOnce(u64, u64, u64) -> Code,
     ) -> Self {
         let base = NEXT.fetch_add(0x1000000, Ordering::Relaxed);
+        Self::new_at(native, slots, imports, initial, base, code)
+    }
+
+    fn new_at(
+        native: bool,
+        slots: usize,
+        imports: usize,
+        initial: &[u8],
+        base: u64,
+        code: impl FnOnce(u64, u64, u64) -> Code,
+    ) -> Self {
         let data = base + PAGE;
         let alias = data + PAGE;
         let code = code(base, data, alias).0;
@@ -748,3 +759,6 @@ mod execution_report;
 
 #[path = "machine_services/static_tls.rs"]
 mod static_tls;
+
+#[path = "machine_services/process_exit.rs"]
+mod process_exit;

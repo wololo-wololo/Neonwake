@@ -41,6 +41,7 @@ fn family(service: Service) -> u8 {
         | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => 3,
         PosixClockGettime => 4,
         StaticTlsGetAddr => 5,
+        CxaExitRegister | CxaExitFinalize => 6,
     }
 }
 fn complete(f: u8) -> u32 {

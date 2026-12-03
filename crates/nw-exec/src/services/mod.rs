@@ -10,6 +10,7 @@ pub(crate) mod files;
 mod keys;
 mod marshal;
 mod preflight;
+mod process_exit;
 mod reads;
 mod session;
 mod signature;
@@ -28,6 +29,7 @@ pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
     Blocked, Bound, MAX_IMPORTS, PreflightError, Reason, STT_FUNC, STT_NOTYPE, preflight,
 };
+pub use process_exit::MAX_PROCESS_EXIT_CALLBACKS;
 pub use reads::{ReadLimits, ReadPath};
 pub use session::{
     GuestFailure, InitializedEntry, RunLimits, StartupError, StartupFailure,
