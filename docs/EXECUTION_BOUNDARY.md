@@ -130,7 +130,9 @@ u64, plus a seventh stack argument that only the runtime passes: the address of 
 run's poll cell, which holds the address of the stop flag that inserted polls read.
 Guest code cannot address that slot. An import call takes the six argument
 registers and the guest's one stack argument slot (`[rsp]` at the call, which the
-guest can fill through the red zone before `sub rsp, 8`), and returns RAX and RDX:
+guest can fill through the red zone before `sub rsp, 8`; imports are admitted only at
+that depth, 8, which a compile-time assertion ties to the stub's slot offset), and
+returns RAX and RDX:
 a fixture import sets RDX to 0, a participant import returns the driver's reply
 (see [native participant imports](EXECUTION_COORDINATOR.md#native-participant-imports)).
 Each translated import call loads its call-site number into R10D and calls the
