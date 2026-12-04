@@ -183,17 +183,28 @@ impl AttributeGate {
         attributes::Error::Limit,
         attributes::Error::Allocation,
     ];
+    /// The record code of a refusal. Exhaustive, so a new refusal kind does
+    /// not compile until it has a code; a compile-time check below ties it to
+    /// `REFUSALS`, so every refusal decodes from its own code.
+    const fn refusal_code(e: attributes::Error) -> u8 {
+        match e {
+            attributes::Error::UnsupportedTag => 2,
+            attributes::Error::ReservedBits => 3,
+            attributes::Error::UnsupportedFlags => 4,
+            attributes::Error::MissingLibrary => 5,
+            attributes::Error::DirectionConflict => 6,
+            attributes::Error::AmbiguousLibrary => 7,
+            attributes::Error::UnsupportedFamily => 8,
+            attributes::Error::Duplicate => 9,
+            attributes::Error::Limit => 10,
+            attributes::Error::Allocation => 11,
+        }
+    }
     fn code(self) -> u8 {
         match self {
             Self::NotEvaluated => 0,
             Self::Admitted => 1,
-            Self::Refused(e) => {
-                let index = Self::REFUSALS
-                    .iter()
-                    .position(|&candidate| candidate == e)
-                    .expect("all attributes::Error variants are in REFUSALS");
-                (index + 2) as u8
-            }
+            Self::Refused(e) => Self::refusal_code(e),
         }
     }
     fn from_code(code: u8) -> Option<Self> {
@@ -213,6 +224,15 @@ impl AttributeGate {
         }
     }
 }
+// Every table entry encodes to its own position, so `from_code` inverts
+// `code` for each refusal.
+const _: () = {
+    let mut i = 0;
+    while i < AttributeGate::REFUSALS.len() {
+        assert!(AttributeGate::refusal_code(AttributeGate::REFUSALS[i]) as usize == i + 2);
+        i += 1;
+    }
+};
 
 #[derive(Debug, Eq, PartialEq)]
 struct Record {
@@ -716,8 +736,11 @@ mod tests {
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");
         }
-        // Every gate code round-trips, and a refusal needs raw records.
-        for code in 0..12u8 {
+        // Every gate code round-trips, a code past the table decodes to
+        // nothing, and a refusal needs raw records.
+        let codes = AttributeGate::REFUSALS.len() as u8 + 2;
+        assert_eq!(AttributeGate::from_code(codes), None);
+        for code in 0..codes {
             let gate = AttributeGate::from_code(code).unwrap();
             assert_eq!(gate.code(), code);
             let mut record = record(true);
