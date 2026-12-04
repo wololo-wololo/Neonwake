@@ -127,11 +127,14 @@ pub(super) fn serve<P: MemoryPort>(
         };
         return coordinator.service(sealed, |access| deliver(access, &args, &record));
     }
-    // A negative handle is no open display's.
+    if service == Service::DisplayOpen {
+        return open(&mut gpu.provider, &args);
+    }
+    // Every other display service names a display first; a negative handle
+    // is no open display's.
     let display = int(&args, 0)? as u32;
     let p = &mut gpu.provider;
     let answer = match service {
-        Service::DisplayOpen => return open(p, &args),
         Service::DisplayClose => p.close_display(display).map(|()| 0),
         // The output status record's layout is not decoded, so no field is
         // written; the guest's answer for a refusal is its fallback mode.
@@ -189,10 +192,8 @@ fn attribute_record(formats: &Formats, raw: [i64; 7]) -> Option<[u8; ATTRIBUTE_L
     let [word, tiling, width, height, option, zero, zero2] = raw;
     let (width, height) = (width as u32, height as u32);
     let extent = 1..=MAX_EXTENT;
-    if formats.get(word as u64).is_none()
-        || tiling != 0
+    if accepted(formats, word as u64, tiling, option).is_none()
         || (zero, zero2) != (0, 0)
-        || !OPTIONS.contains(&option)
         || !extent.contains(&width)
         || !extent.contains(&height)
     {
@@ -207,6 +208,14 @@ fn attribute_record(formats: &Formats, raw: [i64; 7]) -> Option<[u8; ATTRIBUTE_L
     Some(record)
 }
 
+/// The provider format of a bound format word with a zero tiling and a
+/// known option: the checks the attribute record and registration share.
+fn accepted(formats: &Formats, word: u64, tiling: i64, option: i64) -> Option<PixelFormat> {
+    (tiling == 0 && OPTIONS.contains(&option))
+        .then(|| formats.get(word))
+        .flatten()
+}
+
 /// The provider attributes of an attribute record, or `None` unless the
 /// record is one [`attribute_record`] accepts. The row pitch is the width:
 /// the call names no pitch. Any other length is a marshalling bug.
@@ -216,12 +225,9 @@ fn attributes(formats: &Formats, record: &[u8]) -> Result<Option<Attributes>, Er
     let word = u64::from_le_bytes(word.try_into().map_err(|_| Error::Host)?);
     let words: &[[u8; 4]; 4] = words.as_chunks().0.try_into().map_err(|_| Error::Host)?;
     let [tiling, width, height, option] = words.map(u32::from_le_bytes);
-    let Some(format) = formats.get(word) else {
+    let Some(format) = accepted(formats, word, tiling.into(), option.into()) else {
         return Ok(None);
     };
-    if tiling != 0 || !OPTIONS.contains(&i64::from(option)) {
-        return Ok(None);
-    }
     Ok(Some(Attributes {
         width,
         height,

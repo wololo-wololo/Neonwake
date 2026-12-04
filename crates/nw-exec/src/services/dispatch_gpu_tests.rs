@@ -400,7 +400,9 @@ fn a_debug_registration_answers_zero_and_touches_nothing() {
 fn every_gpu_error_is_a_small_negative_answer_and_every_success_is_not() {
     // The title tests only the sign (or zero) of these answers. A negated
     // FreeBSD code is negative in the declared 32-bit width and in RAX, and
-    // never an SCE status (whose codes are below -0x7fff_ffff + 0xffff_ffff).
+    // small (-128..0), never an SCE status (0x80xx_xxxx as an i32, far
+    // below -128). The error table test pins which code each provider error
+    // gets.
     let errors = [
         Errno::EBADF,
         Errno::EINVAL,
@@ -599,6 +601,7 @@ fn invalid_and_stale_resources_are_guest_errors() {
             r.push(g.flip(bad as i64, 0, 0)?);
             r.push(g.call(DisplayFlipStatus, &[bad, STATUS_OUT])?);
             g.attribute(RGBA, 0)?;
+            let accepted = g.read(RECORD, ATTRIBUTE_LEN as usize);
             r.push(g.register(bad as i64, 0, &[FRAME])?);
             // Attributes: unbound word, tiling, option, extent, trailing
             // argument (EINVAL x5); null and read-only record (EFAULT x2).
@@ -610,16 +613,20 @@ fn invalid_and_stale_resources_are_guest_errors() {
             r.push(attr(g, [RECORD, RGBA, 0, 16, 8, 0, 0, 1])?);
             r.push(attr(g, [0, RGBA, 0, 16, 8, 0, 0, 0])?);
             r.push(attr(g, [ROM, RGBA, 0, 16, 8, 0, 0, 0])?);
-            // Registration arguments (EINVAL x7): set 1, count 0, past the
-            // last index from its start or from index 0 (more entries than
-            // could be copied), a negative start, a trailing argument, a
-            // record the attribute service did not fill.
+            // No refusal wrote the record.
+            assert_eq!(g.read(RECORD, ATTRIBUTE_LEN as usize), accepted);
+            // Registration arguments (EINVAL x8): set 1, a zero and a
+            // negative count, past the last index from its start or from
+            // index 0 (more entries than could be copied), a negative
+            // start, a trailing argument, a record the attribute service
+            // did not fill.
             g.attribute(RGBA, 0)?;
             let reg = |g: &mut Guest, args: [u64; 8]| g.call(DisplayRegisterBuffers, &args);
             g.register(d, 0, &[FRAME])?; // Writes the entry; registered.
             g.call(DisplayUnregisterBuffers, &[du, 0])?;
             r.push(reg(g, [du, 1, 0, ENTRIES, 1, RECORD, 0, 0])?);
             r.push(reg(g, [du, 0, 0, ENTRIES, 0, RECORD, 0, 0])?);
+            r.push(reg(g, [du, 0, 0, ENTRIES, u64::MAX, RECORD, 0, 0])?);
             r.push(reg(
                 g,
                 [du, 0, MAX_BUFFERS as u64, ENTRIES, 1, RECORD, 0, 0],
@@ -649,9 +656,11 @@ fn invalid_and_stale_resources_are_guest_errors() {
             r.push(g.flip(d, 2, 0)?);
             // A read-only status record (EFAULT).
             r.push(g.call(DisplayFlipStatus, &[du, ROM])?);
-            // Unregistering another set (EINVAL) keeps the buffers.
+            // Unregistering another set (EINVAL) keeps the buffers, which
+            // flip under any flip mode: the mode is not interpreted.
             r.push(g.call(DisplayUnregisterBuffers, &[du, 1])?);
             r.push(g.flip(d, 1, 0)?);
+            r.push(g.call(DisplaySubmitFlip, &[du, 1, u64::from(u32::MAX), 0])?);
             // A closed handle is stale (EBADF x2).
             r.push(g.call(DisplayClose, &[du])?);
             r.push(g.call(DisplayClose, &[du])?);
@@ -671,12 +680,12 @@ fn invalid_and_stale_resources_are_guest_errors() {
             &[ebadf; 6],
             &[einval; 5],
             &[efault; 2],
-            &[einval; 7],
+            &[einval; 8],
             &[efault; 4],
             &[efault, 0, err(Errno::EBUSY)],
             &[einval; 3],
             &[efault],
-            &[einval, 0],
+            &[einval, 0, 0],
             &[0, ebadf, ebadf],
             &[err(Errno::EAGAIN)],
         ]

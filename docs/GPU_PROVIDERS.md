@@ -17,7 +17,7 @@ decision ([Binding](#binding)).
 | `register_buffer(display, index, address, attributes)` | Checks the attributes: RGBA8 or BGRA8, 1–8192 pixels, pitch at least the width. Resolves the whole range to one mapping and takes a nonblocking read lease, released at once, so the range is readable now; no lease is held while registered. Records the mapping identity. Indices 0–15 (`MAX_BUFFERS`); an occupied index is `BufferInUse`. |
 | `unregister_buffer`, `attributes` | Checked against the display and index |
 | `submit(queue, commands, dwords)` | Decodes the commands from canonical memory and executes them in order (`Executor::execute`). Every earlier submission has published, so this is their fetch point. Returns the submission number and its report: dispatches, transfers and interrupting releases. |
-| `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. |
+| `completed(id)` | True for every submission number returned. A submission is complete before `submit` returns. A provider-side query: no guest service exposes it, since no decoded call site asks. |
 | `flip(display, index, argument)` | Accepted only for a registered buffer whose range still resolves to the mapping it was registered with: unmap or remap makes it `StaleBuffer`. A buffer a CPU writer's lease holds is `InvalidRange(Busy)`, not stale. Records the argument, the submission count before the flip and the buffer shown with its canonical backing version, which includes every earlier submission's writes. |
 | `blank(display, argument)` | A flip that shows no buffer, recorded like any other flip. |
 | `flip_status(display)` | Flip count and the last flip |
@@ -37,7 +37,10 @@ only complete in one module/library scope: the display family, led by
 words: each 64-bit guest format word the attribute service accepts and the
 provider format (`PixelFormat`) a buffer with it has. At most `MAX_FORMATS`
 (4) distinct non-zero words; the words belong to the private binding, so
-no console value is in the repository, and tests use authored words.
+no format word or import identity is in the repository, and tests use
+authored words. The call shapes themselves (argument values such as the
+user, bus types, option and queue words, and record offsets) are in the
+code, since the services implement them.
 
 | Service | Signature | Work |
 | --- | --- | --- |
@@ -58,7 +61,8 @@ low 32 bits; the System V ABI leaves the rest undefined.
 
 Records are little-endian and checked by the marshalling layer before the
 provider runs: a null, unmapped or (for output) read-only record is
-`EFAULT` for a display service. A record of any other length than declared
+`EFAULT` for a display service, answered before the handle is checked, as
+every marshalling fault is. A record of any other length than declared
 is a marshalling bug and stops the session (`Host`).
 
 - Attribute record, `ATTRIBUTE_LEN` (24) bytes, written by the attribute
@@ -141,8 +145,11 @@ detection, and the answer is pinned by the error table test.
   invented codes. Every error is then a small negative value in the
   declared 32-bit width and in RAX, and every success non-negative
   (enforced by
+  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`,
+  which pins each code, the answers asserted in
+  `invalid_and_stale_resources_are_guest_errors`, and
   `every_gpu_error_is_a_small_negative_answer_and_every_success_is_not`,
-  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`).
+  which pins the sign through each service's declared result width).
 - Decision: every refused submission stops the session instead of
   answering an error, because the guest ignores a submission's answer, so
   any error code would silently drop GPU work (enforced by
@@ -173,12 +180,20 @@ detection, and the answer is pinned by the error table test.
 - Decision: registration is all or none, because a partial set would leave
   buffers the guest does not know it holds (enforced by
   `invalid_and_stale_resources_are_guest_errors`).
+- Decision: a refused attribute call leaves the record unchanged, because
+  the guest passes the record on, and a half-written one would register
+  attributes it never asked for (enforced by
+  `invalid_and_stale_resources_are_guest_errors`).
 - Decision: a flip is accepted at once and nothing is ever pending, because
   no presentation queue is modelled; a status poll waiting for pending
   flips to drain ends at once (enforced by
   `the_display_sequence_renders_flips_and_shuts_down`,
-  `a_concurrent_status_reader_sees_whole_flips_in_order`). The flip mode is
-  a timing request and is not interpreted.
+  `a_concurrent_status_reader_sees_whole_flips_in_order`).
+- Decision: the flip mode is accepted whatever its value and not
+  interpreted, because it requests flip timing, which is not modelled, and
+  refusing a mode would refuse a flip that can be performed (enforced by
+  `invalid_and_stale_resources_are_guest_errors`, which flips under two
+  modes).
 - Decision: two families, display and submission, each named by its first
   member, because they are separate provider groups and a scope must supply
   a family whole (enforced by
@@ -279,10 +294,12 @@ validation and synchronization validation on, and no validation message.
   (twice: the second is `EINVAL`) and close. The status record is checked
   after each step.
 - `invalid_and_stale_resources_are_guest_errors`: every open refusal, bad
-  and closed handles on every display service, attribute and registration
-  refusals, null, unmapped and read-only records and entries, unmapped
-  and oversized buffers, all-or-none registration, double registration,
-  bad flip indices, another set, and display capacity.
+  and closed handles on every display service, attribute refusals (the
+  record stays unchanged) and registration refusals (zero, negative and
+  oversized counts among them), null, unmapped and read-only records and
+  entries, unmapped and oversized buffers, all-or-none registration,
+  double registration, bad flip indices, flips under two modes, another
+  set, and display capacity.
 - `a_refused_submission_record_or_queue_stops_the_session_before_anything_runs`:
   a bad compute queue, non-zero flags, a null or unmapped record and an
   unmapped command buffer each stop the session with nothing published.
