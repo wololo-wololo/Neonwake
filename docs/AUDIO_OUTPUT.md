@@ -2,8 +2,10 @@
 
 `nw_exec::services::audio_out` is the device-submission half of #137: a
 port table over a host audio device. It does not decode media and has no
-media provider. Three abstract services expose it (see Services below). Binding a console
-import to them is the private requirement matrix's decision.
+media provider. Two families of abstract services expose it: the
+port-style family (see Services below) and the context family (see
+Context library). Binding a console import to them is the private
+requirement matrix's decision.
 
 ## Contract
 
@@ -42,10 +44,11 @@ import to them is the private requirement matrix's decision.
 
 `Service::AudioOutOpen`, `AudioOutOutput`, `AudioOutClose`,
 `AudioOutSetVolume` and `AudioOutSetSpeakerMix` form one catalog family,
-shaped as the port-style library's declared calls. They run over the sink
-a driver installs with `Dispatcher::install_audio(sink, depth)`. Without
-a sink, a call to any of them stops the session (`UnsupportedProfile`),
-never a guest success.
+shaped as the port-style library's declared calls. They and the context
+family (led by `AudioCtxInitialize`, see Context library) run over the
+sink a driver installs with `Dispatcher::install_audio(sink, depth)`.
+Without a sink, a call to any of them stops the session
+(`UnsupportedProfile`), never a guest success.
 
 | Service | Arguments | Result |
 | --- | --- | --- |
@@ -101,6 +104,9 @@ first block makes a fallible B-byte allocation (the port keeps that copy
 buffer for later blocks); `progress` and `drain` are O(P) and `has_pending`
 is O(1). Retained memory is at most one granule per port
 (2 MiB at the caps) plus what the device buffers (`depth` granules).
+Every context-library call is O(1) (fixed-size records and one sequence
+stage), except port create (`open`, O(log P)) and push (`output` of a
+static 1 KiB silent granule, O(log P + B), with no fill or allocation).
 
 ## Decisions
 
@@ -181,38 +187,105 @@ matrix. Only the contract each decision needs is stated here.
 The declared context lifecycle is: initialization, a context parameter
 reset, a memory-size query, context creation in caller-supplied memory,
 context attributes, users, ports attached to a context, and per tick a
-push, an advance and port attribute updates.
+push, an advance and port attribute updates. The private call-site
+evidence records the argument values one caller passes; module
+`audio_context` admits exactly those and nothing else.
 
-- Decision: the whole library stays refused, initialization included,
-  because admitting initialization alone reaches no further: every path
-  past it needs the context calls, which stay refused, so the session
-  would stop one call later with nothing gained. It would also make this family's first library status answer (the "already
-  initialized" status) before the context calls' status convention is
-  established, and a success nothing uses is a blanket success (enforced
-  by `a_context_library_call_stops_the_session_before_any_port`).
-- Decision: once admitted, the context port runs on this port model (one
-  `Ports` table, device-driven completion): a push submits one granule
-  through `Ports::output` and blocks at `depth` exactly as an output does.
-  There is no second ring or table, because two would let the same device
-  be driven by two completion rules.
-- Decode still needed before any of it is admitted:
-  1. the context parameter record: its size, which fields the reset
-     writes, and which a caller then sets (grain, channel layout, queue
-     depth);
-  2. the memory-size query: the size and alignment it answers for those
-     parameters, and that the guest memory stays owned by the context
-     until destroy;
-  3. the context attribute ids and their value records;
-  4. user creation's argument and the user handle's width;
-  5. the port parameter record: its size, its type and format fields and
-     where the user handle sits;
-  6. the port attribute ids and value records used per tick, and the port
-     state record;
-  7. push: whether it blocks until one grain of room exists (the
-     `Ports::output` depth rule) or until a grain has played, and the
-     grain size; and what advance does without a push;
-  8. the status values each call answers, the "already initialized" one
-     included.
+| Service | Arguments | Admitted | Answer |
+| --- | --- | --- | --- |
+| `AudioCtxInitialize` | none | first context call, once | 0 |
+| `AudioCtxResetParam` | record (24 bytes, writable) | after initialize | 0; writes nothing |
+| `AudioCtxQueryMemory` | record, size out (u64) | after initialize; the recorded record | 0; size `MEMORY` |
+| `AudioCtxCreate` | record, memory, size, context out (u32) | after initialize; the recorded record; size `MEMORY`; memory writable | 0; context handle |
+| `AudioCtxSetAttributes` | context, records (2 x 24 bytes), count | after create; count 2; the recorded ids, value sizes and value bytes | 0; nothing applied |
+| `AudioCtxUserCreate` | kind, user out (u32) | after the attributes; the recorded kind | 0; user handle |
+| `AudioCtxPortCreate` | context, record (64 bytes), port out (u32) | after the user; the recorded record naming the user handle | 0; port handle, port opened |
+| `AudioCtxPortGetState` | port, record address | after the port | EOPNOTSUPP |
+| `AudioCtxAdvance` | context | after the port | 0 |
+| `AudioCtxPush` | context, 1 | after the port | 0, once a granule is queued |
+
+Anything else stops the session (`UnsupportedProfile`): another value,
+another order, a call repeated where the sequence admits it once, a
+handle of the wrong kind, and a guest fault on any record or output. A
+host device that cannot open or keep the port stops it as
+`UnsupportedHost`. So every guest-visible answer of the family is 0,
+except the port-state answer below.
+
+- Decision: admit the sequence with exactly the recorded values and
+  refuse every other one, because each recorded value is all the
+  evidence shows; a neighbouring value's meaning is unknown, and a guess
+  there could silently drop audio a target relies on (enforced by
+  `any_other_value_or_order_stops_the_session`, which flips every
+  admitted record byte and every argument, and by
+  `records_admit_exactly_the_recorded_values` and
+  `attributes_admit_exactly_the_recorded_records`).
+- Decision: the only answers are 0 or a session stop, because no status
+  value of this library is established; a negated errno, as the
+  port-style family answers, would be a status the caller was never seen
+  to read. A guest fault and a device failure under a push therefore stop
+  the session too (enforced by `any_other_value_or_order_stops_the_session`
+  and `a_lost_device_under_a_push_stops_the_session`).
+- Decision: the reset writes nothing, because its defaults are not
+  decoded; the recorded caller sets every byte the later calls read right
+  after it (enforced by `sequence` in the dispatch tests, which checks the
+  record is unchanged).
+- Decision: the query answers `MEMORY` (4 KiB) and create requires that
+  size and a writable range of it, because the size is the host's
+  choice: nothing is stored there, the host keeps the context's state.
+- Decision: handles are opaque, non-zero and 32 bits in guest memory, a
+  distinct constant per kind (context, user, port), and a handle argument
+  is checked in its 32 bits. A 4-byte write cannot overwrite a neighbour
+  the evidence does not show the guest giving us, and a handle of one
+  kind passed as another stops the session (enforced by the `*Context`
+  and `StatePort` cases of `any_other_value_or_order_stops_the_session`).
+- Decision: the parameter words are pinned as rate 48 kHz (the port
+  record's third word), 2 channels (its fourth) and a grain of 256
+  frames (the context record's fifth word), inferred from the observed
+  values, not decoded. The other recorded words are compared but carry
+  no meaning here. The padding after each attribute id and the 4 bytes
+  after the port record's 32-bit user handle are not values and are not
+  read (enforced by `padding_is_not_read`).
+- Decision: the context port is one port of the shared `Ports` table
+  (no second ring or table), opened at port create in S16 stereo,
+  256 frames, 48 kHz, so a push submits one granule through
+  `Ports::output` and blocks at `depth` exactly as an output does, and
+  completes only from the device's played count (enforced by
+  `the_recorded_context_sequence_reaches_the_tick_and_pushes_silence`,
+  depth 2 with 6 pushes against a device thread, and
+  `without_device_progress_a_push_stays_blocked`). Port-style calls
+  cannot reach it: its table handle is EBADF to them (enforced by
+  `port_style_calls_cannot_reach_the_context_port`).
+- Decision: a push plays one granule of silence, because the buffers
+  that carry the mix are set by the port attribute call, whose records
+  are not decoded. The sample encoding is not decoded either; silence is
+  all-zero in both admitted encodings, and S16 is the one every host
+  device plays. Silence keeps the device pacing real while no guest
+  audio is heard.
+- Decision: advance is a no-op answering 0, because each push already
+  submits its own granule, so there is nothing left for advance to move
+  (enforced by the happy-path test; a wrong context stops,
+  `AdvanceContext`).
+- Decision: port state answers EOPNOTSUPP (non-zero) without touching
+  the record, because its layout is not decoded, so 0 with a filled
+  record would be invented, and the recorded caller skips the port on
+  any non-zero answer; refusing it would stop a session the caller
+  tolerates (enforced by the happy-path test).
+- Decision: the port attribute call stays refused (its import stays a
+  diagnostic trap), because its entries carry the mix buffers and their
+  layout is not decoded: a success would drop the title's audio without
+  saying so (enforced by `the_port_attribute_call_stays_refused`). The
+  recorded tick calls it before advance and push, so the target's tick
+  stops the session there. Admitting it needs:
+  1. the argument list and the entry count;
+  2. each entry's layout (id, value address, any size or count field);
+  3. what each id selects, and the buffer format and length it names
+     (channels, encoding, frames), so a push can copy that buffer
+     instead of silence.
+- Still not decoded, and not needed by the admitted sequence: whether a
+  push blocks for one grain or until there is room (the `Ports` depth
+  rule is used), the meaning of each attribute id and parameter word, the
+  library's status values (the "already initialized" one included), and
+  destroy calls (they stay refused).
 
 ## Media decode contract (next PR)
 
@@ -252,8 +325,9 @@ refused until a call site places them before the first frame.
 - No host device exists yet; tests use an authored manual device. A host
   `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
 - The library status values of the port-style calls, the channel order of
-  8-channel output and the whole context library (see its decode list
-  above) are not established. They need private target evidence and stay
-  open in #137.
+  8-channel output, and the context library's port attribute call (see
+  its decode list above, which also decides what a push plays instead of
+  silence) are not established. They need private target evidence and
+  stay open in #137.
 - Media decode (compressed audio and video) has no provider and its imports
   stay unsupported. Its contract is above; it keeps #137 open.

@@ -55,6 +55,16 @@ const fn family(service: Service) -> Service {
         | AudioOutClose
         | AudioOutSetVolume
         | AudioOutSetSpeakerMix => AudioOutOpen,
+        AudioCtxInitialize
+        | AudioCtxResetParam
+        | AudioCtxQueryMemory
+        | AudioCtxCreate
+        | AudioCtxSetAttributes
+        | AudioCtxUserCreate
+        | AudioCtxPortCreate
+        | AudioCtxPortGetState
+        | AudioCtxAdvance
+        | AudioCtxPush => AudioCtxInitialize,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

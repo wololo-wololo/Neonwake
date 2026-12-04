@@ -3,7 +3,7 @@
 //! are synthetic; no host audio device or target data is used. Every test
 //! runs over both guest memory backends.
 use super::*;
-use crate::services::audio_out::{DeviceError, Stream, Wake};
+use crate::services::audio_out::{DeviceError, Sample, Stream, Wake};
 use std::sync::Mutex;
 
 const OPEN: ImportId = ImportId(0);
@@ -11,9 +11,43 @@ const OUTPUT: ImportId = ImportId(1);
 const CLOSE: ImportId = ImportId(2);
 const VOLUME: ImportId = ImportId(3);
 const MIX: ImportId = ImportId(4);
-/// A context-library call: bound to a diagnostic trap, as every import of
-/// that library is until its records are decoded.
-const CONTEXT: ImportId = ImportId(5);
+/// The context library's admitted calls, in `CONTEXT_SERVICES` order.
+const INIT: ImportId = ImportId(5);
+const RESET: ImportId = ImportId(6);
+const QUERY: ImportId = ImportId(7);
+const CREATE: ImportId = ImportId(8);
+const ATTRS: ImportId = ImportId(9);
+const USER_NEW: ImportId = ImportId(10);
+const PORT_NEW: ImportId = ImportId(11);
+const STATE: ImportId = ImportId(12);
+const ADVANCE: ImportId = ImportId(13);
+const PUSH: ImportId = ImportId(14);
+/// The context library's per-tick port attribute call: bound to a
+/// diagnostic trap, as it stays until its records are decoded.
+const PORT_ATTRS: ImportId = ImportId(15);
+const CONTEXT_SERVICES: [Service; 10] = [
+    Service::AudioCtxInitialize,
+    Service::AudioCtxResetParam,
+    Service::AudioCtxQueryMemory,
+    Service::AudioCtxCreate,
+    Service::AudioCtxSetAttributes,
+    Service::AudioCtxUserCreate,
+    Service::AudioCtxPortCreate,
+    Service::AudioCtxPortGetState,
+    Service::AudioCtxAdvance,
+    Service::AudioCtxPush,
+];
+/// Guest addresses of the context sequence's records and outputs.
+const PARAM: u64 = BUF;
+const SIZE: u64 = BUF + 0x40;
+const CTX: u64 = BUF + 0x48;
+const USR: u64 = BUF + 0x50;
+const PRT: u64 = BUF + 0x58;
+const ATTR_RECORDS: u64 = BUF + 0x100;
+const ATTR_VALUE: u64 = BUF + 0x180;
+const PORT_PARAM: u64 = BUF + 0x200;
+const STATE_RECORD: u64 = BUF + 0x300;
+const MEMORY: u64 = BUF + 0x1000;
 const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
 /// Stereo S16, 256 frames: 1 KiB per granule.
 const GRANULE: usize = 256 * 2 * 2;
@@ -27,6 +61,8 @@ const UNITY: u64 = 0x8000;
 
 #[derive(Default)]
 struct Device {
+    /// The format of the last stream opened.
+    format: Option<Format>,
     granules: Vec<Vec<u8>>,
     played: u64,
     lost: bool,
@@ -39,8 +75,11 @@ type Shared = Arc<Mutex<Device>>;
 struct TestSink(Shared);
 struct TestStream(Shared);
 impl Sink for TestSink {
-    fn open(&mut self, _: Format, _: u32, wake: Wake) -> Result<Box<dyn Stream>, DeviceError> {
-        self.0.lock().unwrap().wake = Some(wake);
+    fn open(&mut self, format: Format, _: u32, wake: Wake) -> Result<Box<dyn Stream>, DeviceError> {
+        let mut d = self.0.lock().unwrap();
+        d.wake = Some(wake);
+        d.format = Some(format);
+        drop(d);
         Ok(Box::new(TestStream(Arc::clone(&self.0))))
     }
 }
@@ -78,19 +117,33 @@ fn play(device: &Shared) -> bool {
     true
 }
 
-/// A driver over `backend` memory whose imports are the five audio
-/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX) and one CONTEXT trap, with
-/// `device` installed at `depth` (or no sink at all).
+/// A driver over `backend` memory whose imports are the five port-style
+/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX), the ten admitted context
+/// services (INIT to PUSH) and the PORT_ATTRS trap, with `device` installed
+/// at `depth` (or no sink at all).
 fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver {
+    const CONTEXT_NIDS: [&[u8]; 10] = [
+        b"nid-cinit--",
+        b"nid-creset-",
+        b"nid-cquery-",
+        b"nid-cnew---",
+        b"nid-cattrs-",
+        b"nid-cuser--",
+        b"nid-cport--",
+        b"nid-cstate-",
+        b"nid-cadv---",
+        b"nid-cpush--",
+    ];
     let mut d = Driver::on(false, ReadLimits::DEFAULT, Limits::DEFAULT, 0, backend);
-    let catalog = [
+    let mut catalog = vec![
         (key(b"nid-aopen--"), Service::AudioOutOpen),
         (key(b"nid-aout---"), Service::AudioOutOutput),
         (key(b"nid-aclose-"), Service::AudioOutClose),
         (key(b"nid-avol---"), Service::AudioOutSetVolume),
         (key(b"nid-amix---"), Service::AudioOutSetSpeakerMix),
     ];
-    let context = key(b"nid-actx---");
+    catalog.extend(CONTEXT_NIDS.map(key).into_iter().zip(CONTEXT_SERVICES));
+    let context = key(b"nid-cpattr-");
     let mut providers: Vec<_> = catalog.iter().map(|&(k, s)| s.provider(k)).collect();
     providers.push(Provider {
         key: context,
@@ -170,10 +223,10 @@ fn install_is_checked_once() {
 #[test]
 fn a_call_without_an_installed_sink_stops_the_session() {
     for backend in BACKENDS {
-        for args in [MAIN_STEREO_S16, SPEAKER] {
+        for (import, args) in [(OPEN, MAIN_STEREO_S16), (OPEN, SPEAKER), (INIT, [0; 6])] {
             let mut d = audio_driver(None, 0, backend);
             let guest = d.guests(1).pop().unwrap();
-            let worker = d.spawn(guest, move |g| g.raw(OPEN, &args));
+            let worker = d.spawn(guest, move |g| g.raw(import, &args));
             assert_eq!(d.run(1), Err(Error::UnsupportedProfile));
             assert_eq!(worker.join().unwrap(), Err(Error::Closed));
         }
@@ -292,15 +345,341 @@ fn a_level_setter_on_an_open_port_stops_the_session() {
     }
 }
 
-/// The context library stays refused, initialization included: its first
-/// call stops the session and touches no port.
+fn put(g: &mut Guest, at: u64, bytes: &[u8]) {
+    g.participant.write(GuestVa(at), bytes).unwrap();
+}
+fn half(g: &mut Guest, at: u64) -> u32 {
+    u32::from_le_bytes(g.read(at, 4).try_into().unwrap())
+}
+/// 32-bit little-endian words as bytes.
+fn le(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// One deviation from the recorded context sequence, each of which must
+/// stop the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bad {
+    None,
+    SkipInit,
+    InitTwice,
+    /// Flips one byte of the context parameter record.
+    Param(usize),
+    /// A parameter record in unmapped memory.
+    ParamFault,
+    NullSizeOut,
+    Size,
+    CreateTwice,
+    AttrContext,
+    AttrCount,
+    /// Flips one byte of the attribute records.
+    Attr(usize),
+    AttrValue,
+    UserKind,
+    PortContext,
+    /// Flips one byte of the port parameter record.
+    Port(usize),
+    StatePort,
+    AdvanceContext,
+    PushContext,
+    PushArg,
+}
+
+/// The answers of a completed sequence: the queried size, the context,
+/// user and port handles, then each port-state, advance and push answer.
+type Answers = Vec<i64>;
+
+/// Runs the recorded context sequence (with `bad` applied), then `ticks`
+/// ticks of port state, advance and push. Handles are taken from the
+/// outputs and passed back as the recorded caller does.
+fn sequence(g: &mut Guest, bad: Bad, ticks: usize) -> Result<Answers, Error> {
+    let ok = |answer: i64| {
+        assert_eq!(answer, 0, "an admitted context call answers 0");
+        Ok::<_, Error>(())
+    };
+    if bad != Bad::SkipInit {
+        ok(g.raw(INIT, &[])?)?;
+    }
+    if bad == Bad::InitTwice {
+        g.raw(INIT, &[])?;
+    }
+    // The reset writes nothing; the caller then sets the record itself.
+    put(g, PARAM, &[0xa5; 0x18]);
+    ok(g.raw(RESET, &[PARAM])?)?;
+    assert_eq!(g.read(PARAM, 0x18), [0xa5; 0x18]);
+    let mut param = le(&[3, 36, 0, 2, 256, 1]);
+    if let Bad::Param(i) = bad {
+        param[i] ^= 1;
+    }
+    put(g, PARAM, &param);
+    let at = if bad == Bad::ParamFault { HOLE } else { PARAM };
+    let size_out = if bad == Bad::NullSizeOut { 0 } else { SIZE };
+    ok(g.raw(QUERY, &[at, size_out])?)?;
+    let size = g.word(SIZE);
+    assert!(size > 0 && size <= 0x10_0000, "a size the guest can map");
+    let size_arg = if bad == Bad::Size { size + 1 } else { size };
+    ok(g.raw(CREATE, &[PARAM, MEMORY, size_arg, CTX])?)?;
+    if bad == Bad::CreateTwice {
+        g.raw(CREATE, &[PARAM, MEMORY, size, CTX])?;
+    }
+    let ctx = u64::from(half(g, CTX));
+    let mut records = Vec::new();
+    for id in [2u32, 1] {
+        records.extend(id.to_le_bytes());
+        records.extend([0xcc; 4]);
+        records.extend(ATTR_VALUE.to_le_bytes());
+        records.extend(1u64.to_le_bytes());
+    }
+    if let Bad::Attr(i) = bad {
+        records[i] ^= 1;
+    }
+    put(g, ATTR_RECORDS, &records);
+    put(g, ATTR_VALUE, &[if bad == Bad::AttrValue { 2 } else { 1 }]);
+    let attr_ctx = if bad == Bad::AttrContext {
+        ctx + 1
+    } else {
+        ctx
+    };
+    let count = if bad == Bad::AttrCount { 1 } else { 2 };
+    ok(g.raw(ATTRS, &[attr_ctx, ATTR_RECORDS, count])?)?;
+    let kind = if bad == Bad::UserKind { 0xfe } else { 0xff };
+    ok(g.raw(USER_NEW, &[kind, USR])?)?;
+    let user = half(g, USR);
+    let mut port_param = le(&[0, 0x800, 48_000, 2, user]);
+    port_param.resize(0x40, 0);
+    if let Bad::Port(i) = bad {
+        port_param[i] ^= 1;
+    }
+    put(g, PORT_PARAM, &port_param);
+    let port_ctx = if bad == Bad::PortContext {
+        ctx + 1
+    } else {
+        ctx
+    };
+    ok(g.raw(PORT_NEW, &[port_ctx, PORT_PARAM, PRT])?)?;
+    let port = u64::from(half(g, PRT));
+    let mut r = vec![size as i64, ctx as i64, i64::from(user), port as i64];
+    for _ in 0..ticks {
+        let state_port = if bad == Bad::StatePort { ctx } else { port };
+        r.push(g.raw(STATE, &[state_port, STATE_RECORD])?);
+        let advance = if bad == Bad::AdvanceContext {
+            port
+        } else {
+            ctx
+        };
+        r.push(g.raw(ADVANCE, &[advance])?);
+        let push_ctx = if bad == Bad::PushContext { port } else { ctx };
+        let arg = if bad == Bad::PushArg { 2 } else { 1 };
+        r.push(g.raw(PUSH, &[push_ctx, arg])?);
+    }
+    Ok(r)
+}
+
+/// A device thread that plays every queued granule until stopped.
+fn player(device: &Shared) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let player = Arc::clone(device);
+    let stop = Arc::new(AtomicBool::new(false));
+    let halt = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !halt.load(Ordering::SeqCst) {
+            if !play(&player) {
+                thread::yield_now();
+            }
+        }
+    });
+    (stop, handle)
+}
+
+/// The recorded sequence is admitted, and each tick's push plays one
+/// granule of silence on the shared port table: stereo S16, 256 frames at
+/// 48 kHz, paced by the device (depth 2, so later pushes block until it
+/// plays). The port state is the tolerated non-zero answer.
 #[test]
-fn a_context_library_call_stops_the_session_before_any_port() {
+fn the_recorded_context_sequence_reaches_the_tick_and_pushes_silence() {
+    const TICKS: usize = 6;
     for backend in BACKENDS {
         let device = Shared::default();
-        let error = stopped(&device, |g| g.raw(CONTEXT, &[]), backend);
+        let mut d = audio_driver(Some(&device), 2, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, |g| sequence(g, Bad::None, TICKS));
+        let (stop, device_thread) = player(&device);
+        let result = d.run(1);
+        stop.store(true, Ordering::SeqCst);
+        device_thread.join().unwrap();
+        result.unwrap();
+        let r = worker.join().unwrap().unwrap();
+        let handles = &r[1..4];
+        assert!(handles.iter().all(|&h| h > 0 && h <= i64::from(u32::MAX)));
+        assert!(handles[0] != handles[1] && handles[1] != handles[2] && handles[0] != handles[2]);
+        for tick in r[4..].chunks(3) {
+            assert_eq!(tick, [err(Errno::EOPNOTSUPP), 0, 0]);
+        }
+        let dev = device.lock().unwrap();
+        let format = dev.format.unwrap();
+        assert_eq!(
+            (
+                format.channels(),
+                format.sample(),
+                format.granule(),
+                format.rate()
+            ),
+            (2, Sample::S16, 256, 48_000)
+        );
+        assert_eq!(dev.granules.len(), TICKS);
+        assert!(dev.granules.iter().all(|g| *g == vec![0; 256 * 2 * 2]));
+    }
+}
+
+/// Every value or order other than the recorded one stops the session as
+/// unsupported. A deviation before the port opens leaves no stream.
+#[test]
+fn any_other_value_or_order_stops_the_session() {
+    let mut cases = vec![
+        Bad::SkipInit,
+        Bad::InitTwice,
+        Bad::ParamFault,
+        Bad::NullSizeOut,
+        Bad::Size,
+        Bad::CreateTwice,
+        Bad::AttrContext,
+        Bad::AttrCount,
+        Bad::AttrValue,
+        Bad::UserKind,
+        Bad::PortContext,
+        Bad::StatePort,
+        Bad::AdvanceContext,
+        Bad::PushContext,
+        Bad::PushArg,
+    ];
+    cases.extend((0..0x18).map(Bad::Param));
+    // Every record byte but the padding after each id.
+    cases.extend(
+        (0..0x30)
+            .filter(|i| !(4..8).contains(&(i % 0x18)))
+            .map(Bad::Attr),
+    );
+    // Every port record byte but the 4 after the 32-bit user handle.
+    cases.extend(
+        (0..0x40)
+            .filter(|i| !(0x14..0x18).contains(i))
+            .map(Bad::Port),
+    );
+    for backend in BACKENDS {
+        for &bad in &cases {
+            let device = Shared::default();
+            let error = stopped(&device, move |g| sequence(g, bad, 1).map(|_| 0), backend);
+            assert_eq!(error, Error::UnsupportedProfile, "{bad:?}");
+            let opened = device.lock().unwrap().wake.is_some();
+            let late = matches!(
+                bad,
+                Bad::StatePort | Bad::AdvanceContext | Bad::PushContext | Bad::PushArg
+            );
+            assert_eq!(opened, late, "{bad:?}");
+        }
+    }
+}
+
+/// The padding after an attribute id and the 4 bytes after the port
+/// record's 32-bit user handle are not values, so they are not read.
+#[test]
+fn padding_is_not_read() {
+    for backend in BACKENDS {
+        for bad in [Bad::Attr(5), Bad::Attr(0x18 + 7), Bad::Port(0x15)] {
+            let device = Shared::default();
+            device.lock().unwrap().eager = true;
+            let mut d = audio_driver(Some(&device), 1, backend);
+            let r = d.solo(move |g| sequence(g, bad, 1));
+            assert_eq!(r.unwrap()[4..], [err(Errno::EOPNOTSUPP), 0, 0], "{bad:?}");
+        }
+    }
+}
+
+/// The per-tick port attribute call stays refused: after the admitted
+/// sequence, the title's tick stops the session there.
+#[test]
+fn the_port_attribute_call_stays_refused() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let error = stopped(
+            &device,
+            |g| {
+                sequence(g, Bad::None, 0)?;
+                g.raw(PORT_ATTRS, &[3, STATE_RECORD])
+            },
+            backend,
+        );
         assert_eq!(error, Error::MissingImport);
-        assert!(device.lock().unwrap().wake.is_none());
+    }
+}
+
+/// A push completes only from device progress: with the port at its depth
+/// and no progress, it stays blocked however long the driver runs.
+#[test]
+fn without_device_progress_a_push_stays_blocked() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let _worker = d.spawn(guest, |g| sequence(g, Bad::None, 2));
+        d.run_while(|d| !blocked(d)).unwrap();
+        let until = Instant::now() + Duration::from_millis(50);
+        d.run_while(|_| Instant::now() < until).unwrap();
+        assert!(blocked(&mut d));
+        assert!(!d.dispatcher.has_ready());
+        assert_eq!(device.lock().unwrap().granules.len(), 1);
+        assert_eq!(d.cancel(), 1);
+    }
+}
+
+/// A device failure under a blocked push stops the session instead of
+/// answering a status the context library has not established.
+#[test]
+fn a_lost_device_under_a_push_stops_the_session() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, |g| sequence(g, Bad::None, 2));
+        d.run_while(|d| !blocked(d)).unwrap();
+        let wake = {
+            let mut dev = device.lock().unwrap();
+            dev.lost = true;
+            dev.wake.clone().unwrap()
+        };
+        wake();
+        assert_eq!(d.run(1), Err(Error::UnsupportedHost));
+        assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+    }
+}
+
+/// Port-style calls cannot reach the context port: its table handle is
+/// EBADF to them (not a session stop, as a setter on an open port is),
+/// and the context port keeps playing afterwards.
+#[test]
+fn port_style_calls_cannot_reach_the_context_port() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        device.lock().unwrap().eager = true;
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let r = d.solo(|g| {
+            let ctx = sequence(g, Bad::None, 0)?[1] as u64;
+            g.fill(BUF + 0x2000, GRANULE, 9);
+            // The first port opened in a fresh table is handle 1.
+            let classic = [
+                g.raw(OUTPUT, &[1, BUF + 0x2000])?,
+                g.raw(OUTPUT, &[1, 0])?,
+                g.raw(VOLUME, &[1, 1, DATA])?,
+                g.raw(MIX, &[1, UNITY])?,
+                g.raw(CLOSE, &[1])?,
+            ];
+            let push = g.raw(PUSH, &[ctx, 1])?;
+            Ok::<_, Error>((classic, push))
+        });
+        let (classic, push) = r.unwrap();
+        assert_eq!(classic, [err(Errno::EBADF); 5]);
+        assert_eq!(push, 0);
+        let dev = device.lock().unwrap();
+        assert_eq!(dev.granules, [vec![0; GRANULE]], "only the push played");
     }
 }
 

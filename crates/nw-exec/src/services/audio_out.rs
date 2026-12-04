@@ -12,6 +12,7 @@
 //! The format subset is the repository's own admitted subset (see
 //! docs/AUDIO_OUTPUT.md); binding a console import to these services is the
 //! private requirement matrix's decision.
+use super::audio_context::Context;
 use super::errno::Errno;
 use crate::Error;
 use crate::coordinator::{
@@ -389,16 +390,27 @@ impl<T> Pending<T> {
     }
 }
 
-/// The dispatcher's audio state: the port table over its blocked callers'
-/// tokens, the device wake flag, and answers waiting for a sealed epoch.
+/// A blocked audio caller: its token, and whether it is a context push,
+/// whose only answers are 0 or a session stop (no status of that library
+/// is established).
+pub(super) struct Waiter {
+    pub(super) token: WaitToken,
+    pub(super) push: bool,
+}
+
+/// The dispatcher's audio state: the port table over its blocked callers,
+/// the context library's sequence, the device wake flag, and answers
+/// waiting for a sealed epoch.
 pub(super) struct Audio {
-    ports: Ports<WaitToken>,
+    ports: Ports<Waiter>,
+    /// The context library's objects; its port is in `ports`.
+    pub(super) context: Context,
     /// Set by a device stream when its played count grew.
     woken: Arc<AtomicBool>,
     /// Blocked callers ready to be answered (a device result, or ECANCELED
     /// after a close). Each entry is a distinct blocked participant, so it
     /// never holds more than MAX_PARTICIPANTS and never grows past `new`.
-    ready: Vec<(WaitToken, Result<(), Errno>)>,
+    ready: Vec<(Waiter, Result<(), Errno>)>,
     /// One granule copied from the guest, reused by every output.
     pub(super) scratch: Vec<u8>,
 }
@@ -417,22 +429,28 @@ impl Audio {
         ready.try_reserve_exact(MAX_PARTICIPANTS).ok()?;
         Some(Self {
             ports: Ports::new(sink, depth, wake)?,
+            context: Context::default(),
             woken,
             ready,
             scratch,
         })
     }
-    pub(super) fn ports(&mut self) -> &mut Ports<WaitToken> {
+    pub(super) fn ports(&mut self) -> &mut Ports<Waiter> {
         &mut self.ports
     }
     /// The ports and the last granule copied into the scratch buffer.
-    pub(super) fn split(&mut self) -> (&mut Ports<WaitToken>, &[u8]) {
+    pub(super) fn split(&mut self) -> (&mut Ports<Waiter>, &[u8]) {
         (&mut self.ports, &self.scratch)
+    }
+    /// A port-style call's `handle`, or 0 (names no port, so EBADF) if it
+    /// is the context port's, which only context calls reach. O(1).
+    pub(super) fn classic(&self, handle: u64) -> u64 {
+        self.context.classic(handle)
     }
     /// Closes a port; its blocked caller is answered ECANCELED later.
     pub(super) fn close(&mut self, handle: u64) -> Result<u64, Errno> {
-        if let Some(token) = self.ports.close(handle)? {
-            self.ready.push((token, Err(Errno::ECANCELED)));
+        if let Some(waiter) = self.ports.close(handle)? {
+            self.ready.push((waiter, Err(Errno::ECANCELED)));
         }
         Ok(0)
     }
@@ -445,12 +463,15 @@ impl Audio {
     }
     /// Every blocked or answerable token, for session cancellation.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = WaitToken> + '_ {
-        let blocked = self.ports.drain();
-        self.ready.drain(..).map(|(token, _)| token).chain(blocked)
+        let blocked = self.ports.drain().into_iter().map(|w| w.token);
+        self.ready.drain(..).map(|(w, _)| w.token).chain(blocked)
     }
     /// In a sealed epoch: collects device progress if a stream woke, then
     /// answers every ready caller not blocked in this epoch (those wait for
-    /// the next one) with `reply`. O(P + R).
+    /// the next one) with `reply`. Port-style outputs and context pushes
+    /// share it: both answer a 32-bit status. A failed push is not answered
+    /// but stops the session (`UnsupportedHost`), its token kept for
+    /// `drain`. O(P + R).
     pub(super) fn complete<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
@@ -468,15 +489,19 @@ impl Audio {
         let mut done = 0;
         let mut i = 0;
         while i < self.ready.len() {
-            let token = &self.ready[i].0;
+            let (waiter, result) = &self.ready[i];
+            let token = &waiter.token;
             if token.belongs_to(coordinator) && fresh & 1 << token.participant().index() != 0 {
                 i += 1;
                 continue;
             }
-            let (token, result) = self.ready.swap_remove(i);
+            if waiter.push && result.is_err() {
+                return Err((done, Error::UnsupportedHost));
+            }
+            let (waiter, result) = self.ready.swap_remove(i);
             let rax = result.map(|()| 0).unwrap_or_else(Errno::ret);
             coordinator
-                .complete(sealed, token, reply(rax))
+                .complete(sealed, waiter.token, reply(rax))
                 .map_err(|(_, error)| (done, error))?;
             done += 1;
         }
