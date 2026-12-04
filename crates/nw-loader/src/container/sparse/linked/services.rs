@@ -5,6 +5,30 @@ use nw_memory::{ByteRange, GuestVa};
 
 pub const MAX_ENTRIES: usize = 4096;
 pub const ENTRY_STRIDE: u64 = 16;
+/// Most object declarations one resolver may supply (docs/RUNTIME_DATA_IMPORTS.md).
+pub const MAX_OBJECTS: usize = 64;
+/// Most declared object bytes, including alignment padding, before page rounding.
+pub const MAX_OBJECT_BYTES: u64 = 64 << 10;
+/// Largest accepted object alignment.
+pub const MAX_OBJECT_ALIGN: u64 = 4096;
+/// One owned storage declaration in a resolver's object region. The loader lays
+/// declarations out in index order and gives them no meaning: the resolver owns
+/// the semantics and provenance of every initial byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectDecl<'a> {
+    pub size: u64,
+    pub align: u64,
+    pub init: ObjectInit<'a>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectInit<'a> {
+    /// Exactly `size` initial bytes.
+    Bytes(&'a [u8]),
+    /// One little-endian guest pointer (`size` 8, alignment at least 8) to byte
+    /// `offset` (below that declaration's size) of declaration `target` in the
+    /// same region. Never a host address.
+    Pointer { target: usize, offset: u64 },
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Limit,
@@ -50,6 +74,24 @@ pub trait Resolver {
         report: &LinkageReport<'_>,
         dependency: usize,
     ) -> bool;
+    /// Object declarations in region order; none by default.
+    fn object_count(&self) -> usize {
+        0
+    }
+    /// Declaration `index`, or `None` outside `0..object_count()`.
+    fn object(&self, _index: usize) -> Option<ObjectDecl<'_>> {
+        None
+    }
+    /// The exported declaration for an exact identity of kind `OBJECT`. A
+    /// resolver without objects exports none.
+    fn find_object(&self, _identity: Identity<'_>) -> Result<Option<Self::Token>, Error> {
+        Ok(None)
+    }
+    /// The declaration index of a token issued by `find_object` of this exact
+    /// resolver. Tokens of another resolver or of a service refuse.
+    fn object_index(&self, _token: Self::Token) -> Result<usize, Error> {
+        Err(Error::Identity)
+    }
 }
 pub struct NoServices;
 impl Resolver for NoServices {
@@ -90,6 +132,9 @@ pub struct Summary {
     /// Weak function references a single supplied scope proves absent; they
     /// resolve to zero and are not counted as unresolved.
     pub absent_weak_symbols: usize,
+    /// Strong `OBJECT` requirements without a guest candidate that the strict
+    /// policy binds to a resolver object declaration.
+    pub object_symbols: usize,
 }
 /// One pass over dependencies and symbols: O(D·s + S·f) for D dependency
 /// records with `supplies` cost s and S symbols with `find` cost f. No
@@ -120,6 +165,11 @@ pub fn summarize<R: Resolver>(
             summary.absent_weak_symbols += 1;
             continue;
         }
+        // Mirrors BindingPlan::bind_objects: strong missing objects only.
+        if object_candidate(req).is_some_and(|i| matches!(resolver.find_object(i), Ok(Some(_)))) {
+            summary.object_symbols += 1;
+            continue;
+        }
         let bound = (req.outcome == Outcome::MissingProvider || weak)
             && matches!(req.source.kind, 0 | 2)
             && req
@@ -135,11 +185,30 @@ pub fn summarize<R: Resolver>(
     }
     summary
 }
+/// The exact identity of a strong, undefined `OBJECT` requirement that no
+/// supplied guest provides, or `None`. Weak object references stay refused.
+pub(in crate::container) fn object_candidate<'a>(
+    req: &crate::container::linkage::SymbolRequirement<'a>,
+) -> Option<Identity<'a>> {
+    (req.definition == Definition::Undefined
+        && req.outcome == Outcome::MissingProvider
+        && req.source.kind == 1)
+        .then_some(req.identity)
+        .flatten()
+        .filter(|i| i.family == NamespaceFamily::Newer)
+}
+/// A validated object region: its page-rounded guest range and each
+/// declaration's offset from the region start.
+pub(super) struct Region {
+    pub range: ByteRange,
+    pub offsets: Vec<u64>,
+}
 /// Explicit future stack/TLS/other reservations. These are retained layout
 /// declarations, not allocated backing. Later runtime placement must honor them.
 pub struct Layout {
     base: GuestVa,
     reserved: Vec<ByteRange>,
+    objects: Option<GuestVa>,
 }
 impl Layout {
     pub fn new(base: GuestVa, reserved: &[ByteRange]) -> Result<Self, Error> {
@@ -158,7 +227,21 @@ impl Layout {
         Ok(Self {
             base,
             reserved: owned,
+            objects: None,
         })
+    }
+    /// Select the explicit base of the resolver object region. It must be
+    /// nonzero and `LAYOUT_PAGE` aligned; overlap is checked when linking,
+    /// against module pages, reserved regions and the service entries.
+    pub fn with_objects(mut self, base: GuestVa) -> Result<Self, Error> {
+        if base.0 == 0 || !base.0.is_multiple_of(super::super::LAYOUT_PAGE) {
+            return Err(Error::Layout);
+        }
+        self.objects = Some(base);
+        Ok(self)
+    }
+    pub fn object_base(&self) -> Option<GuestVa> {
+        self.objects
     }
     pub fn reserved_regions(&self) -> &[ByteRange] {
         &self.reserved
@@ -197,11 +280,77 @@ impl Layout {
         }
         Ok(Some(range))
     }
+    /// Validate and lay out every resolver object declaration in index order.
+    /// `Ok(None)` when the resolver declares none or no object base was
+    /// selected; binding an object then refuses with `Layout`. O(J) for J
+    /// declarations, with the count and byte caps checked before allocation.
+    pub(super) fn objects<R: Resolver>(
+        &self,
+        resolver: &R,
+        plan: &SparseProcessPlan<'_>,
+        services: Option<ByteRange>,
+    ) -> Result<Option<Region>, Error> {
+        let count = resolver.object_count();
+        if count > MAX_OBJECTS {
+            return Err(Error::Limit);
+        }
+        let Some(base) = self.objects.filter(|_| count > 0) else {
+            return Ok(None);
+        };
+        let mut offsets = reserve(count).map_err(|_| Error::Allocation)?;
+        let mut used = 0u64;
+        for index in 0..count {
+            let d = resolver.object(index).ok_or(Error::Identity)?;
+            if d.size == 0 || !d.align.is_power_of_two() || d.align > MAX_OBJECT_ALIGN {
+                return Err(Error::Layout);
+            }
+            match d.init {
+                ObjectInit::Bytes(bytes) if bytes.len() as u64 == d.size => {}
+                ObjectInit::Pointer { target, offset }
+                    if d.size == 8
+                        && d.align >= 8
+                        && target != index
+                        && target < count
+                        && resolver.object(target).is_some_and(|t| offset < t.size) => {}
+                _ => return Err(Error::Layout),
+            }
+            let offset = used
+                .checked_next_multiple_of(d.align)
+                .filter(|o| *o <= MAX_OBJECT_BYTES)
+                .ok_or(Error::Limit)?;
+            used = offset
+                .checked_add(d.size)
+                .filter(|end| *end <= MAX_OBJECT_BYTES)
+                .ok_or(Error::Limit)?;
+            offsets.push(offset);
+        }
+        let len = used.next_multiple_of(super::super::LAYOUT_PAGE);
+        let range = ByteRange::new(base, len).map_err(|_| Error::Layout)?;
+        let end = range.start().0 + range.len();
+        if end > 1 << 47 {
+            return Err(Error::Layout);
+        }
+        let overlaps = |start: u64, stop: u64| base.0 < stop && start < end;
+        if self
+            .reserved
+            .iter()
+            .chain(&services)
+            .any(|r| overlaps(r.start().0, r.start().0 + r.len()))
+            || plan
+                .modules
+                .iter()
+                .any(|m| m.layout.pages.iter().any(|r| overlaps(r.start, r.end)))
+        {
+            return Err(Error::Layout);
+        }
+        Ok(Some(Region { range, offsets }))
+    }
 }
 pub(super) fn unused_layout() -> Layout {
     Layout {
         base: GuestVa(16),
         reserved: Vec::new(),
+        objects: None,
     }
 }
 /// Borrowed token and its exact issuing catalog. Token alone carries no callable

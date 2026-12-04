@@ -97,6 +97,13 @@ pub enum Resolution {
         slot: usize,
         entry: nw_memory::GuestVa,
     },
+    /// A strong `OBJECT` import bound to declaration `slot` of the resolver's
+    /// object region: owned canonical guest storage of `size` bytes at `address`.
+    Object {
+        slot: usize,
+        address: nw_memory::GuestVa,
+        size: u64,
+    },
     /// A weak function reference whose exact module/library scope is exported by
     /// exactly one supplied module that has no such definition (gABI: value 0).
     /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
@@ -275,6 +282,49 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             *binding = Resolution::Service {
                 slot,
                 entry: nw_memory::GuestVa(range.start().0 + slot as u64 * ENTRY_STRIDE),
+            };
+        }
+        Ok(())
+    }
+    /// Bind every strong missing `OBJECT` import whose exact identity the
+    /// resolver exports to that declaration's address in `region` (all
+    /// importers of one identity receive one address). An importer that
+    /// declares a nonzero size different from the declaration refuses with
+    /// `Signature`; a bound object without a region refuses with `Layout`.
+    /// `tokens` records one token per declaration. O(S) `find_object` calls.
+    pub(in crate::container) fn bind_objects<R: super::sparse::linked::services::Resolver>(
+        &mut self,
+        resolver: &R,
+        region: Option<(nw_memory::GuestVa, &[u64])>,
+        tokens: &mut [Option<R::Token>],
+    ) -> Result<(), super::sparse::linked::services::Error> {
+        use super::sparse::linked::services::{Error, object_candidate};
+        for (binding, req) in self.resolutions.iter_mut().zip(self.report.symbols()) {
+            if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) {
+                continue;
+            }
+            let Some(identity) = object_candidate(req) else {
+                continue;
+            };
+            let Some(token) = resolver.find_object(identity)? else {
+                continue;
+            };
+            let slot = resolver.object_index(token)?;
+            let size = resolver.object(slot).ok_or(Error::Identity)?.size;
+            if req.source.size != 0 && req.source.size != size {
+                return Err(Error::Signature);
+            }
+            let (base, offsets) = region.ok_or(Error::Layout)?;
+            let offset = *offsets.get(slot).ok_or(Error::Identity)?;
+            let stored = tokens.get_mut(slot).ok_or(Error::Identity)?;
+            if stored.is_some_and(|previous| previous != token) {
+                return Err(Error::Identity);
+            }
+            *stored = Some(token);
+            *binding = Resolution::Object {
+                slot,
+                address: nw_memory::GuestVa(base.0 + offset),
+                size,
             };
         }
         Ok(())

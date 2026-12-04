@@ -18,6 +18,9 @@ pub enum Error {
     /// A proven-absent weak symbol used by a TLS or non-64-bit/GOT/PLT
     /// relocation kind, or with a nonzero addend.
     AbsentWeakUse,
+    /// A resolver object used by a relocation other than 64-bit or GLOB_DAT,
+    /// or by a 64-bit relocation whose addend is outside the object.
+    ObjectUse,
 }
 pub struct Patch {
     pub(in crate::container) address: GuestVa,
@@ -146,6 +149,14 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                             return Err(Error::AbsentWeakUse);
                         }
                         Some(Value::Absolute(0))
+                    } else if let Resolution::Object { address, size, .. } = *resolution {
+                        // GLOB_DAT is S; a 64-bit address may point inside
+                        // the object (0 <= A < size), never past or before it.
+                        let inside = u64::try_from(record.addend).is_ok_and(|a| a < size);
+                        if !(record.kind == 6 || record.kind == 1 && inside) {
+                            return Err(Error::ObjectUse);
+                        }
+                        Some(Value::Address(address.0))
                     } else if let Resolution::Service { entry, .. } = resolution {
                         if matches!(record.kind, 1 | 7) && record.addend != 0 {
                             return Err(Error::ServiceAddend);
