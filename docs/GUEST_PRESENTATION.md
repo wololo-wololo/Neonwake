@@ -37,6 +37,12 @@ observer. The model itself never waits.
   `Rgba8Srgb` is packed A8B8G8R8), the tiling, the width, the height and the pitch
   in pixels. Each buffer is `pitch * height * 4` bytes and must lie inside one
   live mapping. Its canonical backing and offset are recorded at registration.
+  Each capture resolves the address again and checks that one mapping covering
+  the buffer still names that backing and offset, so edits of other pages do
+  not affect it. If the address is unmapped or names other bytes, the flip is
+  refused or skipped. So is a buffer that now spans several mappings, for
+  example after a protection change inside it, with `Memory(OutOfBounds)`,
+  although its canonical bytes are unchanged.
 - **Refusals at registration.** Tiled layouts, a pitch below the width, extents
   above 8192, buffers over 64 MiB, occupied slots and a full group table are
   refused. So are buffers that share canonical bytes with another registered
@@ -99,9 +105,9 @@ Khronos validation layer, as tests and diagnostics need, and
 `WindowScreen::with_validation` takes `Validation::Enabled` or
 `Validation::Disabled`, so a host without the layer can present.
 `WindowScreen::validation` reports the choice the instance was created with;
-without validation no message can be reported. It presents with FIFO and UNORM swapchain images in the sRGB
-color space. The guest's sRGB-encoded bytes are copied unchanged, so they reach
-the display as encoded.
+without validation no message can be reported. It presents with FIFO and UNORM
+swapchain images in the sRGB color space. The guest's sRGB-encoded bytes are
+copied unchanged, so they reach the display as encoded.
 
 - **Slots.** Two frames can be in flight. Each slot has a reusable staging
   buffer, a staging image that exists only for scaled frames, an acquire
@@ -151,7 +157,7 @@ standard timeout.
 | --- | --- |
 | Register buffers or change attributes | `register_buffers` or `change_attributes`, after #141 maps the guest format code to `PixelFormat`; unknown codes, tiling and compression metadata are refused there. `Memory(Busy)` means retry after a scheduler poll |
 | CPU flip | `submit_flip` with `FlipSource::Current`. #141 maps `QueueFull`, `InvalidIndex` and `Memory(Busy)` to guest errors or retries |
-| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token |
+| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token. A flip queued after its submission was cancelled is refused with `ProducerCancelled`; one queued before is skipped |
 | Scheduler progress | Any scheduler poll, then `Display::pump` |
 | Flip status and events | `status()` and `take_events()`; `Outcome::Skipped` reports a flip that showed nothing |
 | Wait until safe to render | Wait while `in_use(slot)` |
@@ -207,10 +213,11 @@ representation, are performance work (#13/#15).
 ## Validation
 
 Measured at the #144 work branch's revision `11f36809`, before #175 merged it
-into main; main was not measured as a whole afterwards. The later fixes in
-[AUDIT_175_FIXES.md](AUDIT_175_FIXES.md) record their own runs. Windows 11,
-RTX 5090, driver 617.42, Vulkan SDK
-1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`).
+into main; main was not measured as a whole afterwards. The later audit
+fixes were validated separately; the Validation section of
+[AUDIT_175_FIXES.md](AUDIT_175_FIXES.md) summarizes those runs. Windows 11,
+RTX 5090, driver 617.42, Vulkan SDK 1.4.363.1, implicit layers disabled
+(`VK_LOADER_LAYERS_DISABLE=~implicit~`).
 Khronos validation and synchronization validation are on, and every hardware
 test asserts zero messages.
 

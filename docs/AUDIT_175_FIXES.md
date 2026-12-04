@@ -87,6 +87,14 @@ flip refuses or skips as before. The memory provider keeps creating fresh
 mappings for split pieces; giving them the old handle would need a mapping
 identity that does not include its range.
 
+**Limit.** The capture needs one mapping that covers the whole buffer. A
+buffer split across several mappings, for example by a protection change of a
+page inside it, is refused with `Memory(OutOfBounds)` for a `Current` flip,
+and an `After` flip is skipped unless one published write covers the buffer,
+although the canonical bytes are unchanged. This is the same class of failure
+as before (`StaleMapping`), not a regression. Accepting it would need each
+covering mapping's backing and offsets to be checked as contiguous.
+
 **Cost.** One more O(log M) resolve per capture, for M mappings.
 
 ### S6: the window screen always required the validation layer
