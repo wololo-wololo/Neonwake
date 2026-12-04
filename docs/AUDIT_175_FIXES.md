@@ -147,12 +147,17 @@ failure.
   `Refusal::Busy`.
 - If `Busy` still arrives partway through, from a table pin or a race, and every
   alias is restored, the result is the same refusal. Memory matches the areas
-  again. If a restore fails, the error stays terminal, as before.
-- `edit_service` sees a clean outcome and refreezes normally. The coordinator
-  stays healthy, and the memory service returns `Error::Busy`, which already
-  means "admission is closed for now; a later deliberate attempt may succeed".
-- The session driver has no retry path, so it still stops the session, but
-  cleanly, with `Busy`, and no longer as a coordinator failure.
+  again: no canonical change, though the restored aliases carry new mapping
+  handles. If a restore fails, the error stays terminal, as before.
+- `edit_service` sees a clean outcome and refreezes normally, and the memory
+  service returns `Error::Busy`, which already means "admission is closed for
+  now; a later deliberate attempt may succeed".
+- The session driver has no retry path, so it still aborts, and the coordinator
+  ends failed with `Busy`. The change is a typed stop without side effects in
+  place of a failed edit; it does not let play continue.
+- `DirectRelease` is not affected in practice: it frees only memory with no
+  mapping, and leases, imports and publications all need a mapping. Only a
+  mapping outside the engine can stop it, as `BackingInUse`.
 
 **Open limit.** Concurrent CPU topology edits while the GPU holds a frozen table
 or a pending publication are not supported. The console allows them: the GPU

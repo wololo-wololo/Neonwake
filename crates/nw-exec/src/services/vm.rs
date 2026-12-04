@@ -66,9 +66,11 @@ pub enum Refusal {
     Limit,
     /// Another owner holds canonical memory the change needs: a lease or a
     /// pending publication of a backing it touches, or a pinned mapping table
-    /// (docs/MEMORY_CONTRACT.md: edits never wait for them). Nothing changed.
-    /// Owners inside the coordinator never cause it, because GPU work ends
-    /// before services run (docs/AUDIT_175_FIXES.md).
+    /// (docs/MEMORY_CONTRACT.md: edits never wait for them). No canonical
+    /// change: the areas, bytes and backings are as before, though aliases
+    /// restored after a step may carry new mapping handles. Owners inside
+    /// the coordinator never cause it, because GPU work ends before services
+    /// run (docs/AUDIT_175_FIXES.md).
     Busy,
 }
 pub type Refused<T> = Result<T, Refusal>;

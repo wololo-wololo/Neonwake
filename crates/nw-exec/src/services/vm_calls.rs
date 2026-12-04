@@ -199,7 +199,8 @@ impl Service {
 /// the change and written after it. `Err` ends the session: a host failure,
 /// a guest pointer fault, a refusal of behaviour outside the subset
 /// (`UnsupportedProfile`, `Limit`), or `Busy` when another owner holds
-/// memory the change needs (nothing changed, the coordinator stays live).
+/// memory the change needs (no canonical change; the session driver then
+/// ends the coordinator with `Busy`).
 /// O(log N + k) planning for N areas and k touched, plus the edit's
 /// O(M log M) refreeze for M mappings.
 pub(super) fn serve<P: MemoryPort + 'static>(
@@ -245,11 +246,12 @@ pub(super) fn serve<P: MemoryPort + 'static>(
                 let _ = vm.abandon(change);
                 return Err(error);
             }
-            // A refusal from `apply` changed nothing and freed its backing,
-            // so the edit still ends cleanly and the coordinator stays live.
-            // `Busy` (another owner holds the memory) cannot be answered to
-            // the guest and no caller retries a call, so it still stops the
-            // session, but as `Error::Busy`, not as a failed edit.
+            // A refusal from `apply` made no canonical change and freed its
+            // backing, so the edit itself ends cleanly and refreezes. `Busy`
+            // (another owner holds the memory) cannot be answered to the
+            // guest and no caller retries a call, so the session driver
+            // still stops and the coordinator ends failed with `Busy`, a
+            // typed stop rather than a failed edit.
             let applied = if vm.needs_edit(&change) {
                 let mut pending = Some(change);
                 let edited = coordinator.edit_service(sealed, |memory| {
