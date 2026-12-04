@@ -669,6 +669,61 @@ fn only_main_supplies_process_parameters_and_each_kind_appears_once() {
     );
 }
 
+/// A main process descriptor whose address lands inside a companion's
+/// initialized view (exactly on the companion's own module envelope) is
+/// refused: the envelope must lie in a view of the declaring module.
+#[test]
+fn a_process_descriptor_pointing_into_another_module_is_refused() {
+    let main = Fixture::new(extras(Vec::new()));
+    let mut companion = Spec::provider();
+    companion.symbols.clear();
+    companion.names[0].3 = b"companion".to_vec();
+    let module = Extras {
+        envelope: Some(Envelope {
+            kind: 0x6100_0002,
+            head: head(),
+            fields: 0,
+            extra: 0,
+            repeat: 0,
+        }),
+        ..Extras::default()
+    };
+    let mut inputs = vec![
+        main.inputs[0].clone(),
+        bytes_with(&companion, Role::Shared, &[], &module),
+    ];
+    let target = plan_with(&inputs, BIAS, 1 << 20).modules()[1]
+        .layout()
+        .descriptors()
+        .iter()
+        .find(|d| d.kind == 0x6100_0002)
+        .and_then(|d| d.memory.clone())
+        .unwrap()
+        .start;
+    // The main module's process descriptor (fifth program header); its
+    // address field is redirected to the companion envelope.
+    let at = 160 + 64 + 4 * 56;
+    assert_eq!(
+        u32::from_le_bytes(inputs[0][at..at + 4].try_into().unwrap()),
+        0x6100_0001
+    );
+    put64(&mut inputs[0], at + 16, target - BIAS);
+    let image = plan_with(&inputs, BIAS, 1 << 20)
+        .link_diagnostic_with_services(
+            Default::default(),
+            tls(),
+            catalog(),
+            Layout::new(GuestVa(SERVICE_BASE), &[reservation()]).unwrap(),
+        )
+        .unwrap();
+    let refused = refusal(StartupOwner::admit(image, Profile::new(pool(POOL))));
+    assert_eq!(
+        refused.cause,
+        AdmitError::Parameters(ParameterError::Extent)
+    );
+    assert_eq!(refused.cleanup, None);
+}
+
 fn image_view(image: &LinkedImage<'_>, address: u64) -> nw_memory::Mapping {
     image
         .segments()

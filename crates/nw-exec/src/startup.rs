@@ -759,8 +759,9 @@ impl<'a> StartupOwner<'a> {
         let pool = match ThreadPool::new(image.memory(), plan, &ordered, profile.pool) {
             Ok(pool) => pool,
             Err(mut e) => {
-                // One retry without waiting; a failure stays a typed cleanup
-                // failure and the remaining regions are left to storage close.
+                // One explicit retry without waiting (the error's drop may
+                // retry again); a failure stays a typed cleanup failure and
+                // the remaining regions are left to storage close.
                 let cleanup = e.retry_cleanup().err();
                 return Err(PoolRefusal {
                     cause: Error::Pool(e.error()),
