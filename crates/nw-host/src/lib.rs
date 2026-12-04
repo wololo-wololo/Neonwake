@@ -18,6 +18,8 @@ mod platform;
 mod tests;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod worker;
+#[cfg(windows)]
+pub mod xinput;
 
 fn failure(point: &str) -> io::Result<()> {
     #[cfg(feature = "fault-injection")]

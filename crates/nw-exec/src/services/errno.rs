@@ -19,6 +19,9 @@ impl Errno {
     /// No such process: a thread handle that names no live or joinable
     /// thread.
     pub const ESRCH: Self = Self(3);
+    /// Device not configured: a user or input call before its service was
+    /// initialized.
+    pub const ENXIO: Self = Self(6);
     /// Bad file descriptor: unknown, closed or negative.
     pub const EBADF: Self = Self(9);
     /// Resource deadlock avoided: relocking an owned error-checking mutex,
@@ -34,6 +37,9 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     /// File exists: `O_CREAT | O_EXCL` on an existing file.
     pub const EEXIST: Self = Self(17);
+    /// Operation not supported by device: input initialization without a
+    /// host input source.
+    pub const ENODEV: Self = Self(19);
     /// Not a directory: `O_DIRECTORY` on a regular file.
     pub const ENOTDIR: Self = Self(20);
     /// Invalid argument: bad flags, whence, offsets, lengths or sync handles.
@@ -45,6 +51,9 @@ impl Errno {
     /// Resource temporarily unavailable: an object, waiter, key, thread
     /// slot or participant cap.
     pub const EAGAIN: Self = Self(35);
+    /// Operation already in progress: a repeated user or input
+    /// initialization.
+    pub const EALREADY: Self = Self(37);
     /// Operation not supported: a request outside the implemented subset.
     pub const EOPNOTSUPP: Self = Self(45);
     /// Operation timed out: a sync wait reached its deadline.
