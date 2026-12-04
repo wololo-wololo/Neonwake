@@ -139,3 +139,101 @@ Memory operands use the same checked path as above: one whole 16-byte read or
 commit when the span is readonly, unmapped, crosses mappings or leaves the
 canonical profile. Each operation is O(1) time on fixed 16-byte operands with no
 heap allocation and no new register storage.
+
+## Scalar quadword load into XMM
+
+The next measured startup stop requires VEX.128.66.0F.W1 6E (`VMOVQ xmm,
+r64/m64`). It reuses the scalar move path: exactly eight source bytes become the
+low quadword and every remaining logical YMM byte is zero. GPRs, flags and other
+vectors are unchanged. Faults commit neither RIP nor destination state. The
+other VMOVQ encodings remain separately gated as described above.
+
+Reference: [Intel SDM Vol. 2B revision 088, MOVD/MOVQ](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf),
+pages 4-56 through 4-59. Authored tests cover all 256 GPR/XMM pairs, both canonical
+backends, exact-width reads at mapping boundaries, unaligned/cross-page access,
+whole-span faults and reserved encodings. Execution remains O(1), with eight
+source bytes, fixed 32-byte destination storage and no new allocation.
+
+The following stop requires VEX VPBROADCASTQ. Its exact 128/256-bit codes read
+one low quadword from XMM or m64 and repeat it into two/four destination lanes.
+The 128-bit form clears the upper YMM half; sources and flags stay unchanged.
+Alias pairs read the old source. The same eight-byte whole-span memory checks
+apply. O(1) work and fixed 32-byte storage; no new allocation. All register pairs,
+widths, exact-boundary loads, faults and reserved encodings are tested on both
+backends. Reference: Intel's public [VPBROADCAST instruction contract](https://www.intel.com/content/dam/develop/external/us/en/documents/319433-024-697869.pdf),
+including VEX.W=0 and reserved vvvv, distinct from EVEX.
+
+The subsequent VEX.256 VPERMQ immediate form selects each of four quadwords
+using successive two-bit fields of imm8. It stages the entire old 32-byte source,
+including for aliases, then replaces the destination without changing flags.
+A memory source is one checked whole 32-byte read. All selectors, every register
+pair, aliases, unaligned/boundary reads and faults are tested. Cost is fixed four
+lane copies with no allocation. Reference: Intel SDM VPERMQ instruction entry;
+only VEX.256.66.0F3A.W1 00 /r ib is admitted, not EVEX or variable selectors.
+
+The later VMOVQ memory-load stop adds VEX.128.F3.0F 7E (XMM from XMM/m64)
+and VEX.128.66.0F D6 (XMM/m64 from XMM). Both transfer only the low eight bytes;
+vector destinations clear bits above 63 and memory destinations write exactly
+eight bytes. They reuse the existing low-quadword transfer helper. Every register
+pair and alias, exact-width memory boundaries, neighbor preservation and faults
+are covered on both canonical backends. Reference: Intel SDM Vol. 2B revision
+088, MOVQ entry, distinct from the MOVD/MOVQ scalar-register entry.
+
+The scalar startup machine also admits unsigned `DIV r/m8`, `r/m16`, `r/m32`,
+and `r/m64`. It divides the full implicit double-width dividend, snapshots
+aliased divisors, preserves undefined flags deterministically, and stops with
+`guest-divide-error` on zero or quotient overflow without committing registers
+or RIP. Memory faults also leave registers unchanged. Cost is O(1), with one
+bounded read and no allocation. Contract: [Intel DIV](https://intel.github.io/SDM/instruction/DIV.html).
+
+VEX.128/256 `VMOVNTDQ` stores use the aligned canonical write path: exactly 16
+or 32 bytes, with matching address alignment and no vector/flag changes. The
+non-temporal cache hint does not change canonical bytes. `SFENCE` has no deferred
+stores to drain: each canonical write makes bytes visible to admitted CPU participants before the
+next instruction, satisfying store-before-store ordering. Backing versions publish
+at CPU epoch seal, and GPU ownership stays excluded until that transfer. No host instruction
+or write-combining buffer is used. [Intel MOVNTDQ contract](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf).
+
+BMI2 `SHLX`, `SHRX` and `SARX` admit their exact VEX 32/64-bit register/memory
+forms. Count masks are 31/63, operands are read before any destination write,
+32-bit results zero-extend, and all flags are preserved. Memory faults leave
+registers unchanged. These fixed-width operations allocate nothing and cost O(1).
+Contract: Intel SDM Vol. 2B, SARX/SHLX/SHRX.
+
+Register-base `BT` supports 16/32/64-bit register or immediate offsets modulo
+the register width, updates CF only and preserves undefined flags deterministically.
+Memory bit-string addressing remains refused. Contract: [Intel BT](https://intel.github.io/SDM/instruction/BT.html).
+
+VEX.128/256 `VPCMPEQB` compares each byte of the old source operands and writes
+FF or 00; the 128-bit result clears its upper modeled half. `VPTEST` reads both
+whole operands before changing flags, computes ZF from AND and CF from AND-NOT,
+clears OF/SF/AF/PF and leaves all vector registers untouched. Faults commit neither
+flags nor registers. Work is bounded by 32 bytes, with no allocation. See Intel
+SDM PCMPEQB and PTEST instruction entries.
+
+`VPCMPISTRI` admits unsigned-byte equal-any and equal-each with implicit null
+termination, all four polarity choices, lowest/highest index and ignored imm8[7].
+It reads both complete 16-byte inputs before writing zero-extended ECX and its
+six arithmetic flags. Word/signed-element/range/ordered modes refuse explicitly.
+Cost is at most 16×16 byte comparisons, with no allocation. Intel SDM Vol. 2B
+section 4.1 defines invalid-element aggregation and polarity; the PCMPISTRI
+entry defines ECX and flags.
+
+VEX.128/256 `VPADDD` adds independent wrapping 32-bit lanes. `VPSHUFD` applies
+its four immediate selectors independently within each 128-bit lane, including
+source/destination aliases. Both clear the upper half on a 128-bit result and
+preserve flags. `VMOVD r32/m32,xmm` transfers only the low four bytes; GPR outputs
+zero-extend and memory outputs preserve neighboring bytes. Work is bounded by
+32 bytes with no allocation (Intel SDM PADDD, PSHUFD and MOVD entries).
+
+`LOCK INC/DEC` memory forms use the coordinator's indivisible atomic-add path
+for 1/2/4/8-byte operands, preserving CF and deriving the other arithmetic flags
+from the returned old value. As with the existing atomic profile, misaligned
+operands refuse. Register destinations with LOCK refuse. Work and storage are
+constant; concurrent authored participants verify alias visibility and no lost
+increments. Contract: Intel INC/DEC and LOCK instruction entries.
+
+`CBW/CWDE/CDQE` sign-extend the implicit accumulator to the next width;
+`CWD/CDQ/CQO` fill the corresponding high dividend register from its sign.
+They preserve flags and obey partial 16-bit writes and 32-bit zero extension.
+They perform constant work with no memory access (Intel accumulator-conversion entries).

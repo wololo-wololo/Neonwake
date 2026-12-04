@@ -146,3 +146,57 @@ fn vector_aligned_moves_reject_misalignment_before_any_change() {
         }
     }
 }
+
+#[test]
+fn vector_non_temporal_stores_are_exact_aligned_and_visible_before_sfence() {
+    for native in [false, true] {
+        for width in [16, 32] {
+            for source in 0..16u8 {
+                let code = [
+                    0xc4,
+                    if source < 8 { 0xe1 } else { 0x61 },
+                    if width == 16 { 0x79 } else { 0x7d },
+                    0xe7,
+                    ((source & 7) << 3) | 7,
+                    0x0f,
+                    0xae,
+                    0xf8,
+                ];
+                let s = setup(&code, native, &[]);
+                let mut p = s.c.enter().unwrap();
+                let at = s.base + 0x10100;
+                p.write(GuestVa(at - 1), &[0xa5; 34]).unwrap();
+                let mut r = Registers {
+                    rip: s.base,
+                    flags: 0xcd7,
+                    ..Default::default()
+                };
+                r.gpr[7] = at;
+                r.ymm[source as usize] =
+                    std::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(1));
+                let before = r;
+                s.machine.step(&mut p, &mut r).unwrap();
+                let mut bytes = [0; 34];
+                let mut observer = s.c.enter().unwrap();
+                observer.read(GuestVa(at - 1), &mut bytes).unwrap();
+                observer.exit();
+                assert_eq!(&bytes[1..width + 1], &before.ymm[source as usize][..width]);
+                assert_eq!(bytes[0], 0xa5);
+                assert!(bytes[width + 1..].iter().all(|b| *b == 0xa5));
+                s.machine.step(&mut p, &mut r).unwrap();
+                let mut expected = before;
+                expected.rip += code.len() as u64;
+                assert_eq!(r, expected);
+                for address in [at + 1, s.base + 0x40000] {
+                    r = before;
+                    r.gpr[7] = address;
+                    let unchanged = r;
+                    assert!(s.machine.step(&mut p, &mut r).is_err());
+                    assert_eq!(r, unchanged);
+                }
+                p.exit();
+                close(&s);
+            }
+        }
+    }
+}

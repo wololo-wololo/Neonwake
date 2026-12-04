@@ -96,6 +96,11 @@ pub(super) fn execute<P: MemoryPort>(
     let width = a.width();
     let mut event = Event::Continue;
     match i.op {
+        // Every canonical write makes bytes visible to admitted CPU participants
+        // before the next instruction. There is no deferred NT-store queue.
+        // Backing versions publish at epoch seal; GPU ownership stays excluded
+        // until that transfer. SFENCE needs no additional version publication.
+        Op::StoreFence => {}
         Op::Mov => {
             let value = read(b, p, r)?;
             write(a, p, &mut next, value)?;
@@ -108,6 +113,71 @@ pub(super) fn execute<P: MemoryPort>(
                 value
             };
             write(a, p, &mut next, value)?;
+        }
+        Op::Shlx | Op::Shrx | Op::Sarx => {
+            let source = read(b, p, r)?;
+            let count = read(i.operands[2], p, r)? & if width == 8 { 63 } else { 31 };
+            let result = match i.op {
+                Op::Shlx => source << count,
+                Op::Shrx => source >> count,
+                _ => (signed(source, width) >> count) as u64,
+            };
+            write(a, p, &mut next, result)?;
+        }
+        Op::Div => {
+            // Read the divisor before writing implicit destinations (including
+            // AL/AH/AX/RAX and DX/RDX aliases). Use u128 for the full dividend.
+            let divisor = u128::from(read(a, p, r)?);
+            let low_mask = mask(width);
+            let dividend = if width == 1 {
+                u128::from(r.gpr[0] & 0xffff)
+            } else {
+                (u128::from(r.gpr[2] & low_mask) << (width * 8)) | u128::from(r.gpr[0] & low_mask)
+            };
+            let quotient = dividend.checked_div(divisor).ok_or(Error::DivideError)?;
+            if quotient > u128::from(low_mask) {
+                return Err(Error::DivideError);
+            }
+            let remainder = (dividend % divisor) as u64;
+            let reg = |index, shift| Reg {
+                index,
+                width,
+                shift,
+            };
+            reg(0, 0).set(&mut next.gpr, quotient as u64);
+            if width == 1 {
+                reg(0, 8).set(&mut next.gpr, remainder);
+            } else {
+                reg(2, 0).set(&mut next.gpr, remainder);
+            }
+            // All arithmetic flags are undefined; preserve them deterministically.
+        }
+        Op::SignAccumulator(from) => {
+            let value = signed(r.gpr[0], from) as u64;
+            Reg {
+                index: 0,
+                width: from * 2,
+                shift: 0,
+            }
+            .set(&mut next.gpr, value);
+        }
+        Op::SignHigh(width) => {
+            let value = if signed(r.gpr[0], width) < 0 {
+                u64::MAX
+            } else {
+                0
+            };
+            Reg {
+                index: 2,
+                width,
+                shift: 0,
+            }
+            .set(&mut next.gpr, value);
+        }
+        Op::BitTest => {
+            let value = read(a, p, r)?;
+            let bit = read(b, p, r)? & (width as u64 * 8 - 1);
+            next.flags = (r.flags & !CF) | ((value >> bit) & 1);
         }
         Op::LeadingZeros => {
             let value = read(b, p, r)?;
@@ -253,6 +323,16 @@ pub(super) fn execute<P: MemoryPort>(
             )?;
             let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
             next.flags = flags;
+        }
+        Op::Inc | Op::Dec if i.locked => {
+            let decrement = matches!(i.op, Op::Dec);
+            let old = p.atomic(
+                access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
+                width,
+                AtomicOp::Add(if decrement { mask(width) } else { 1 }),
+            )?;
+            let (_, flags) = arithmetic(r.flags, old, 1, false, width, decrement);
+            next.flags = (flags & !CF) | (r.flags & CF);
         }
         Op::Nop => {}
         _ => {

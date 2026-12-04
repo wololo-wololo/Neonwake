@@ -236,7 +236,13 @@ fn qword_extract_stores_exactly_eight_bytes_at_unaligned_addresses() {
 #[test]
 fn qword_faults_leave_registers_and_memory_unchanged() {
     // (code, operand bytes, stores)
-    let forms: [(&[u8], u64, bool); 3] = [
+    let forms: [(&[u8], u64, bool); 9] = [
+        (&[0xc5, 0xfa, 0x7e, 0x07], 8, false), // vector VMOVQ memory load
+        (&[0xc5, 0xf9, 0xd6, 0x07], 8, true),  // vector VMOVQ memory store
+        (&[0xc4, 0xe3, 0xfd, 0x00, 0x07, 0x1b], 32, false), // vpermq ymm0,[rdi],reverse
+        (&[0xc4, 0xe2, 0x79, 0x59, 0x07], 8, false), // vpbroadcastq xmm0,[rdi]
+        (&[0xc4, 0xe2, 0x7d, 0x59, 0x07], 8, false), // vpbroadcastq ymm0,[rdi]
+        (&[0xc4, 0xe1, 0xf9, 0x6e, 0x07], 8, false), // vmovq xmm0,[rdi]
         (&[0xc5, 0xf1, 0xd4, 0x07], 16, false), // vpaddq xmm0,xmm1,[rdi]
         (&[0xc4, 0xe1, 0xf9, 0x7e, 0x07], 8, true), // vmovq [rdi],xmm0
         (&[0xc4, 0xe3, 0xf9, 0x16, 0x07, 0xff], 8, true), // vpextrq [rdi],xmm0,0xff
@@ -289,14 +295,14 @@ fn qword_unrelated_encodings_are_refused() {
             &[0x66, 0x48, 0x0f, 0x7e, 0xc0],             // legacy MOVQ r64,xmm
             &[0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc0, 0x01], // legacy PEXTRQ
             &[0xc5, 0xf5, 0xd4, 0xc2],                   // VEX.256 VPADDQ
+            &[0xc4, 0xe1, 0xfd, 0x6e, 0xc0],             // scalar load VEX.L=1
+            &[0xc4, 0xe1, 0xf1, 0x6e, 0xc0],             // scalar load reserved vvvv
+            &[0xf0, 0xc4, 0xe1, 0xf9, 0x6e, 0x07],       // LOCK scalar load
             &[0xc4, 0xe1, 0xfd, 0x7e, 0xc0],             // VMOVQ VEX.L=1
             &[0xc4, 0xe3, 0xfd, 0x16, 0xc0, 0x01],       // VPEXTRQ VEX.L=1
             &[0xc4, 0xe1, 0xf1, 0x7e, 0xc0],             // VMOVQ vvvv != 1111b
             &[0xc4, 0xe3, 0xf1, 0x16, 0xc0, 0x01],       // VPEXTRQ vvvv != 1111b
-            &[0xc4, 0xe1, 0x79, 0x7e, 0xc0],             // W0: VMOVD r32,xmm
             &[0xc4, 0xe3, 0x79, 0x16, 0xc0, 0x01],       // W0: VPEXTRD
-            &[0xc5, 0xfa, 0x7e, 0xc0],                   // VMOVQ xmm,xmm/m64
-            &[0xc5, 0xf9, 0xd6, 0xc0],                   // VMOVQ xmm/m64,xmm
             &[0x62, 0xf1, 0xf5, 0x08, 0xd4, 0xc2],       // EVEX.128 VPADDQ
             &[0x62, 0xf1, 0xfd, 0x08, 0x7e, 0xc0],       // EVEX.128 VMOVQ
             &[0x62, 0xf3, 0xfd, 0x08, 0x16, 0xc0, 0x01], // EVEX.128 VPEXTRQ
@@ -317,5 +323,314 @@ fn qword_unrelated_encodings_are_refused() {
             p.exit();
             close(&s);
         }
+    }
+}
+
+#[test]
+fn qword_load_from_every_gpr_clears_all_upper_vector_bytes_and_keeps_flags() {
+    for native in [false, true] {
+        let mut code = Vec::new();
+        for xmm in 0..16 {
+            for gpr in 0..16 {
+                let mut instruction = extract(gpr, xmm, None);
+                instruction[3] = 0x6e; // VEX.128.66.0F.W1: xmm <- r64/m64.
+                code.extend(instruction);
+            }
+        }
+        let s = setup(&code, native, &[]);
+        let mut p = s.c.enter().unwrap();
+        for xmm in 0..16 {
+            for gpr in 0..16 {
+                let mut r = registers(&s);
+                r.rip += ((xmm * 16 + gpr) * 5) as u64;
+                r.gpr = std::array::from_fn(|i| 0xfedc_ba98_7654_0000 | i as u64);
+                let mut expected = r;
+                expected.ymm[xmm] = [0; 32];
+                expected.ymm[xmm][..8].copy_from_slice(&r.gpr[gpr].to_le_bytes());
+                expected.rip += 5;
+                s.machine.step(&mut p, &mut r).unwrap();
+                assert_eq!(r, expected, "xmm={xmm} gpr={gpr}");
+            }
+        }
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn qword_load_reads_exactly_eight_bytes_even_at_the_mapping_end() {
+    for native in [false, true] {
+        let s = setup(&[0xc4, 0xe1, 0xf9, 0x6e, 0x07], native, &[]);
+        let mut p = s.c.enter().unwrap();
+        for at in [s.base + 0x10001, s.base + 0x10ffd, s.stack - 8] {
+            let input = 0xfedc_ba98_7654_3210u64.to_le_bytes();
+            p.write(GuestVa(at), &input).unwrap();
+            let mut r = registers(&s);
+            r.gpr[7] = at;
+            let mut expected = r;
+            expected.ymm[0] = [0; 32];
+            expected.ymm[0][..8].copy_from_slice(&input);
+            expected.rip += 5;
+            s.machine.step(&mut p, &mut r).unwrap();
+            assert_eq!(r, expected);
+            let mut after = [0; 8];
+            p.read(GuestVa(at), &mut after).unwrap();
+            assert_eq!(after, input);
+        }
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn qword_broadcast_register_pairs_repeat_only_low_lane_and_clear_upper_bytes() {
+    for native in [false, true] {
+        for width in [16, 32] {
+            let code: Vec<_> = (0..=255u8)
+                .flat_map(|n| {
+                    let (dst, src) = (n >> 4, n & 15);
+                    [
+                        0xc4,
+                        (if dst < 8 { 0x80 } else { 0 })
+                            | 0x40
+                            | (if src < 8 { 0x20 } else { 0 })
+                            | 2,
+                        if width == 16 { 0x79 } else { 0x7d },
+                        0x59,
+                        0xc0 | ((dst & 7) << 3) | (src & 7),
+                    ]
+                })
+                .collect();
+            let s = setup(&code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            for n in 0..256 {
+                let (dst, src) = (n >> 4, n & 15);
+                let mut r = registers(&s);
+                r.rip += n as u64 * 5;
+                let mut expected = r;
+                expected.ymm[dst] = [0; 32];
+                for i in 0..width {
+                    expected.ymm[dst][i] = r.ymm[src][i % 8];
+                }
+                expected.rip += 5;
+                s.machine.step(&mut p, &mut r).unwrap();
+                assert_eq!(r, expected);
+            }
+            p.exit();
+            close(&s);
+        }
+    }
+}
+
+#[test]
+fn qword_broadcast_reads_one_unaligned_or_boundary_quadword() {
+    for native in [false, true] {
+        for width in [16, 32] {
+            let s = setup(
+                &[
+                    0xc4,
+                    0xe2,
+                    if width == 16 { 0x79 } else { 0x7d },
+                    0x59,
+                    0x07,
+                ],
+                native,
+                &[],
+            );
+            let mut p = s.c.enter().unwrap();
+            for at in [s.base + 0x10001, s.base + 0x10ffd, s.stack - 8] {
+                let input = 0x8877_6655_4433_2211u64.to_le_bytes();
+                p.write(GuestVa(at), &input).unwrap();
+                let mut r = registers(&s);
+                r.gpr[7] = at;
+                let mut expected = r;
+                expected.ymm[0] = [0; 32];
+                for i in 0..width {
+                    expected.ymm[0][i] = input[i % 8];
+                }
+                expected.rip += 5;
+                s.machine.step(&mut p, &mut r).unwrap();
+                assert_eq!(r, expected);
+            }
+            p.exit();
+            close(&s);
+        }
+    }
+}
+
+#[test]
+fn qword_broadcast_reserved_encodings_are_refused() {
+    for native in [false, true] {
+        for code in [
+            &[0xc4, 0xe2, 0x71, 0x59, 0xc0][..],   // reserved vvvv
+            &[0xc4, 0xe2, 0xf9, 0x59, 0xc0],       // W1
+            &[0xf0, 0xc4, 0xe2, 0x79, 0x59, 0x07], // LOCK
+            &[0x62, 0xf2, 0xfd, 0x08, 0x59, 0xc0], // EVEX
+        ] {
+            let s = setup(code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            let mut r = registers(&s);
+            let before = r;
+            assert_eq!(
+                s.machine.step(&mut p, &mut r),
+                Err(Error::UnsupportedInstruction)
+            );
+            assert_eq!(r, before);
+            p.exit();
+            close(&s);
+        }
+    }
+}
+
+fn permute(dst: u8, src: u8, select: u8) -> [u8; 6] {
+    [
+        0xc4,
+        (if dst < 8 { 0x80 } else { 0 }) | 0x40 | (if src < 8 { 0x20 } else { 0 }) | 3,
+        0xfd,
+        0,
+        0xc0 | ((dst & 7) << 3) | (src & 7),
+        select,
+    ]
+}
+
+#[test]
+fn qword_permute_all_selectors_and_register_pairs_use_the_old_full_source() {
+    for native in [false, true] {
+        // Every imm8 on distinct/aliased high and low registers; every pair
+        // separately covers extended ModRM encodings with asymmetric selectors.
+        let cases: Vec<_> = (0..=255u8)
+            .flat_map(|imm| [(0, 1, imm), (11, 11, imm), (15, 0, imm)])
+            .chain((0..=255u8).map(|pair| (pair >> 4, pair & 15, 0x1b)))
+            .collect();
+        let code: Vec<_> = cases
+            .iter()
+            .flat_map(|&(dst, src, imm)| permute(dst, src, imm))
+            .collect();
+        let s = setup(&code, native, &[]);
+        let mut p = s.c.enter().unwrap();
+        for (i, &(dst, src, imm)) in cases.iter().enumerate() {
+            let mut r = registers(&s);
+            r.rip += i as u64 * 6;
+            let mut expected = r;
+            for lane in 0..4 {
+                let selected = ((imm >> (2 * lane)) & 3) as usize;
+                expected.ymm[dst as usize][lane * 8..lane * 8 + 8]
+                    .copy_from_slice(&r.ymm[src as usize][selected * 8..selected * 8 + 8]);
+            }
+            expected.rip += 6;
+            s.machine.step(&mut p, &mut r).unwrap();
+            assert_eq!(r, expected);
+        }
+        p.exit();
+        close(&s);
+    }
+}
+
+#[test]
+fn qword_permute_memory_reads_exact_full_width_and_rejects_reserved_forms() {
+    for native in [false, true] {
+        let s = setup(&[0xc4, 0xe3, 0xfd, 0, 0x07, 0x1b], native, &[]);
+        let mut p = s.c.enter().unwrap();
+        for at in [s.base + 0x10001, s.base + 0x10ff1, s.stack - 32] {
+            let input: [u8; 32] = std::array::from_fn(|i| i as u8);
+            p.write(GuestVa(at), &input).unwrap();
+            let mut r = registers(&s);
+            r.gpr[7] = at;
+            let mut expected = r;
+            for lane in 0..4 {
+                expected.ymm[0][lane * 8..lane * 8 + 8]
+                    .copy_from_slice(&input[(3 - lane) * 8..(4 - lane) * 8]);
+            }
+            expected.rip += 6;
+            s.machine.step(&mut p, &mut r).unwrap();
+            assert_eq!(r, expected);
+        }
+        p.exit();
+        close(&s);
+        for code in [
+            &[0xc4, 0xe3, 0xf9, 0, 0xc0, 0][..],   // VEX.L=0
+            &[0xc4, 0xe3, 0xf5, 0, 0xc0, 0],       // reserved vvvv
+            &[0xf0, 0xc4, 0xe3, 0xfd, 0, 0x07, 0], // LOCK
+            &[0xc4, 0xe3, 0xfd, 0, 0xc0],          // missing immediate
+        ] {
+            let s = setup(code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            let mut r = registers(&s);
+            let before = r;
+            assert_eq!(
+                s.machine.step(&mut p, &mut r),
+                Err(Error::UnsupportedInstruction)
+            );
+            assert_eq!(r, before);
+            p.exit();
+            close(&s);
+        }
+    }
+}
+
+#[test]
+fn qword_vector_moves_preserve_source_and_zero_high_lanes_for_all_pairs() {
+    for native in [false, true] {
+        for (opcode, prefix) in [(0x7e, 0x7a), (0xd6, 0x79)] {
+            let code: Vec<_> = (0..=255u8)
+                .flat_map(|n| {
+                    let (reg, rm) = (n >> 4, n & 15);
+                    [
+                        0xc4,
+                        (if reg < 8 { 0x80 } else { 0 })
+                            | 0x40
+                            | (if rm < 8 { 0x20 } else { 0 })
+                            | 1,
+                        prefix,
+                        opcode,
+                        0xc0 | ((reg & 7) << 3) | (rm & 7),
+                    ]
+                })
+                .collect();
+            let s = setup(&code, native, &[]);
+            let mut p = s.c.enter().unwrap();
+            for n in 0..256 {
+                let (reg, rm) = (n >> 4, n & 15);
+                let (dst, src) = if opcode == 0x7e { (reg, rm) } else { (rm, reg) };
+                let mut r = registers(&s);
+                r.rip += n as u64 * 5;
+                let mut expected = r;
+                expected.ymm[dst] = [0; 32];
+                expected.ymm[dst][..8].copy_from_slice(&r.ymm[src][..8]);
+                expected.rip += 5;
+                s.machine.step(&mut p, &mut r).unwrap();
+                assert_eq!(r, expected);
+            }
+            p.exit();
+            close(&s);
+        }
+        let s = setup(
+            &[0xc5, 0xfa, 0x7e, 0x07, 0xc5, 0xf9, 0xd6, 0x06],
+            native,
+            &[],
+        );
+        let mut p = s.c.enter().unwrap();
+        let at = s.stack - 8;
+        let input = 0x8877_6655_4433_2211u64.to_le_bytes();
+        p.write(GuestVa(at), &input).unwrap();
+        let out = s.base + 0x10001;
+        p.write(GuestVa(out - 1), &[0xa5; 10]).unwrap();
+        let mut r = registers(&s);
+        r.gpr[7] = at;
+        r.gpr[6] = out;
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(&r.ymm[0][..8], &input);
+        assert_eq!(&r.ymm[0][8..], &[0; 24]);
+        let before = r;
+        s.machine.step(&mut p, &mut r).unwrap();
+        assert_eq!(r.ymm, before.ymm);
+        assert_eq!(r.flags, before.flags);
+        let mut got = [0; 10];
+        p.read(GuestVa(out - 1), &mut got).unwrap();
+        assert_eq!(got[0], 0xa5);
+        assert_eq!(got[9], 0xa5);
+        assert_eq!(&got[1..9], &input);
+        p.exit();
+        close(&s);
     }
 }

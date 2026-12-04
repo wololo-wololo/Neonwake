@@ -11,14 +11,24 @@ use std::{
 };
 static NEXT: AtomicU64 = AtomicU64::new(0x0000_0060_0000_0000);
 
+#[path = "machine/atomic_count.rs"]
+mod atomic_count;
 #[path = "machine/atomic_pair.rs"]
 mod atomic_pair;
 #[path = "machine/bit_count.rs"]
 mod bit_count;
+#[path = "machine/division.rs"]
+mod division;
 #[path = "machine/report.rs"]
 mod report;
+#[path = "machine/variable_shift.rs"]
+mod variable_shift;
 #[path = "machine/vector.rs"]
 mod vector;
+#[path = "machine/vector_compare.rs"]
+mod vector_compare;
+#[path = "machine/vector_dword.rs"]
+mod vector_dword;
 #[path = "machine/vector_fill.rs"]
 mod vector_fill;
 #[path = "machine/vector_qword.rs"]
