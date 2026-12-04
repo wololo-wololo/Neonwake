@@ -266,14 +266,16 @@ impl<'a> SparseProcessPlan<'a> {
             report.usage().workspace_peak,
             limits.workspace,
         )?;
-        services.check_guests(&report).map_err(Error::Services)?;
-        if report.dependencies().iter().any(|d| {
+        let guests = services.check_guests(&report).map_err(Error::Services)?;
+        if report.dependencies().iter().enumerate().any(|(i, d)| {
             d.outcome != linkage::Outcome::ExactCandidate
                 && !(d.outcome == linkage::Outcome::MissingProvider
-                    && services.supplies(&report.declarations()[d.declaration_index]))
+                    && services.supplies(&guests, &report, i))
         }) {
             return Err(Error::MissingDependency.into());
         }
+        // Per-report coverage facts are only for this gate.
+        drop(guests);
         if self
             .modules
             .iter()

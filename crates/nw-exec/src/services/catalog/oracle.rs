@@ -64,6 +64,8 @@ fn catalog() -> Catalog {
             module: b"module",
             version: 0x102,
         }],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap()
@@ -127,7 +129,14 @@ fn service_addends_never_redirect_entry_slots_and_glob_dat_ignores_them() {
 fn family_completion_is_scoped_and_elf_needed_is_not_module_coverage() {
     let (providers, pairs) = declarations(true);
     assert!(matches!(
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20),
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            &pairs,
+            &[],
+            &[],
+            &[],
+            1 << 20
+        ),
         Err(Error::Ownership)
     ));
     let mut spec = Spec::importer();
@@ -210,6 +219,8 @@ fn catalog_and_preparation_charge_exact_owned_metadata() {
                 module: b"module",
                 version: 0x102,
             }],
+            &[],
+            &[],
             budget,
         );
         assert_eq!(result.is_ok(), accepted);
@@ -263,6 +274,8 @@ fn a_foreign_token_cannot_acquire_a_different_handler_at_the_same_slot() {
             module: b"module",
             version: 0x102,
         }],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap();

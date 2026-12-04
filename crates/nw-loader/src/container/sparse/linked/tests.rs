@@ -349,3 +349,86 @@ fn headroom_preserves_relocated_bytes_relro_identity_and_policy_gates() {
     }
     assert_eq!(inputs, original);
 }
+#[test]
+fn resolver_sees_each_missing_dependency_index_and_refuses_before_storage() {
+    use crate::container::linkage::{Identity, LinkageReport, Outcome};
+    use std::{cell::RefCell, rc::Rc};
+    struct Probe {
+        refuse: bool,
+        supply: bool,
+        asked: Rc<RefCell<Vec<usize>>>,
+    }
+    impl services::Resolver for Probe {
+        type Token = ();
+        type Guests<'r> = u32;
+        fn slots(&self) -> usize {
+            0
+        }
+        fn workspace_bound(&self) -> usize {
+            0
+        }
+        fn find(&self, _: Identity<'_>) -> Result<Option<()>, services::Error> {
+            Ok(None)
+        }
+        fn index(&self, _: ()) -> Result<usize, services::Error> {
+            Err(services::Error::Identity)
+        }
+        fn check_guests<'r>(&'r self, _: &'r LinkageReport<'r>) -> Result<u32, services::Error> {
+            if self.refuse {
+                Err(services::Error::Conflict)
+            } else {
+                Ok(7)
+            }
+        }
+        fn supplies(&self, guests: &u32, report: &LinkageReport<'_>, dependency: usize) -> bool {
+            assert_eq!(*guests, 7, "the gate passes this report's own facts");
+            assert_eq!(
+                report.dependencies()[dependency].outcome,
+                Outcome::MissingProvider
+            );
+            self.asked.borrow_mut().push(dependency);
+            self.supply
+        }
+    }
+    let mut spec = Spec::importer();
+    spec.attrs.clear();
+    spec.symbols.clear();
+    spec.relocs.clear();
+    spec.names.push((1, 0, 0, b"lib.so".to_vec()));
+    let inputs = vec![bytes(&spec, Role::Main)];
+    for (refuse, supply, expected, asked) in [
+        (
+            true,
+            true,
+            Some(Error::Services(services::Error::Conflict)),
+            vec![],
+        ),
+        (false, false, Some(Error::MissingDependency), vec![0]),
+        (false, true, None, vec![0, 1]),
+    ] {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut calls = 0;
+        let result = process(&inputs, Backend::Model).link_adapters_with(
+            Limits::default(),
+            tls::NoTls,
+            Probe {
+                refuse,
+                supply,
+                asked: seen.clone(),
+            },
+            services::unused_layout(),
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        match expected {
+            Some(cause) => {
+                assert_eq!(result.unwrap_err().cause, cause);
+                assert_eq!(calls, 0, "refusal precedes guest storage");
+            }
+            None => result.unwrap().close().unwrap(),
+        }
+        assert_eq!(*seen.borrow(), asked);
+    }
+}

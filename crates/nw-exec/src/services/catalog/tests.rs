@@ -45,6 +45,8 @@ fn catalog() -> Catalog {
             module: b"module",
             version: 0x102,
         }],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap()
@@ -152,7 +154,14 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
     for status in [Status::DiagnosticTrap, Status::Unsupported] {
         providers[0].status = status;
         assert!(matches!(
-            Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20),
+            Catalog::new(
+                Registry::new(&providers).unwrap(),
+                &pairs,
+                &[],
+                &[],
+                &[],
+                1 << 20
+            ),
             Err(Error::Unsupported)
         ));
     }
@@ -161,6 +170,8 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
         Catalog::new(
             Registry::new(&providers).unwrap(),
             &pairs[1..],
+            &[],
+            &[],
             &[],
             1 << 20
         ),
@@ -171,18 +182,34 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
             Registry::new(&providers[..6]).unwrap(),
             &pairs[..6],
             &[],
+            &[],
+            &[],
             1 << 20
         ),
         Err(Error::Ownership)
     ));
     providers[0].signature = Service::FileClose.signature();
     assert!(matches!(
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20),
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            &pairs,
+            &[],
+            &[],
+            &[],
+            1 << 20
+        ),
         Err(Error::Signature)
     ));
     let (providers, pairs) = declarations();
-    let no_manifest =
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20).unwrap();
+    let no_manifest = Catalog::new(
+        Registry::new(&providers).unwrap(),
+        &pairs,
+        &[],
+        &[],
+        &[],
+        1 << 20,
+    )
+    .unwrap();
     assert_eq!(
         checked(&inputs())
             .link_diagnostic_with_services(Default::default(), NoTls, no_manifest, layout())
@@ -263,6 +290,8 @@ fn singleton_service_contract(service: Service) {
             Registry::new(&[service.provider(key)]).unwrap(),
             &[(key, service)],
             coverage,
+            &[],
+            &[],
             1 << 20,
         )
         .unwrap()
@@ -275,6 +304,8 @@ fn singleton_service_contract(service: Service) {
             Registry::new(&[wrong_signature]).unwrap(),
             &[(key, service)],
             &coverage,
+            &[],
+            &[],
             1 << 20
         ),
         Err(Error::Signature)
@@ -355,7 +386,14 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
             .iter()
             .map(|&(key, service)| service.provider(key))
             .collect();
-        Catalog::new(Registry::new(&providers).unwrap(), spec, &coverage, 1 << 20)
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            spec,
+            &coverage,
+            &[],
+            &[],
+            1 << 20,
+        )
     };
     assert!(build(&pair).is_ok());
     assert!(matches!(build(&pair[..1]), Err(Error::Ownership)));
@@ -372,7 +410,14 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
         finalize_service.provider(finalize),
     ];
     assert!(matches!(
-        Catalog::new(Registry::new(&wrong).unwrap(), &pair, &coverage, 1 << 20),
+        Catalog::new(
+            Registry::new(&wrong).unwrap(),
+            &pair,
+            &coverage,
+            &[],
+            &[],
+            1 << 20
+        ),
         Err(Error::Signature)
     ));
 }
@@ -468,7 +513,14 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
             })
             .collect();
         let providers: Vec<_> = pairs.iter().map(|(k, s)| s.provider(*k)).collect();
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20)
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            &pairs,
+            &[],
+            &[],
+            &[],
+            1 << 20,
+        )
     };
     // Each family alone and complete admits; dropping any one member, or
     // splitting it across library versions, refuses with Ownership.

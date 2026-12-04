@@ -1,6 +1,6 @@
 //! Non-executing service entry identities. No host code pointer or memory access.
 use super::{SparseProcessPlan, reserve};
-use crate::container::linkage::{Declaration, Identity, LinkageReport};
+use crate::container::linkage::{Definition, Identity, LinkageReport, NamespaceFamily, Outcome};
 use nw_memory::{ByteRange, GuestVa};
 
 pub const MAX_ENTRIES: usize = 4096;
@@ -23,18 +23,38 @@ pub enum Error {
 /// capability, and the diagnostic image retains an unverified extension gate.
 pub trait Resolver {
     type Token: Copy + Eq;
+    /// Per-report facts computed once by `check_guests` and consulted by every
+    /// later `supplies` call for the same report. They borrow the resolver and
+    /// the report, so they cannot outlive either, and are never retained in an
+    /// image. Implementations must refuse facts issued for another report or by
+    /// another resolver.
+    type Guests<'r>
+    where
+        Self: 'r;
     fn slots(&self) -> usize;
     fn workspace_bound(&self) -> usize;
     fn find(&self, identity: Identity<'_>) -> Result<Option<Self::Token>, Error>;
     fn index(&self, token: Self::Token) -> Result<usize, Error>;
-    fn supplies(&self, declaration: &Declaration<'_>) -> bool;
     /// Validate the complete supplied guest set against the catalog's ownership
-    /// policy. This is separate from looking up a missing symbol.
-    fn check_guests(&self, report: &LinkageReport<'_>) -> Result<(), Error>;
+    /// policy: symbols, dependency declarations and provided module or SONAME
+    /// names that both the guest set and the catalog claim refuse with `Conflict`. Runs before any storage exists.
+    /// This is separate from looking up a missing symbol.
+    fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>)
+    -> Result<Self::Guests<'r>, Error>;
+    /// Whether `report.dependencies()[dependency]` is supplied. Implementations
+    /// must answer `false` for every outcome other than `MissingProvider` and
+    /// for an index outside the report; `guests` is this report's own result.
+    fn supplies(
+        &self,
+        guests: &Self::Guests<'_>,
+        report: &LinkageReport<'_>,
+        dependency: usize,
+    ) -> bool;
 }
 pub struct NoServices;
 impl Resolver for NoServices {
     type Token = ();
+    type Guests<'r> = ();
     fn slots(&self) -> usize {
         0
     }
@@ -47,12 +67,62 @@ impl Resolver for NoServices {
     fn index(&self, _: ()) -> Result<usize, Error> {
         Err(Error::Identity)
     }
-    fn supplies(&self, _: &Declaration<'_>) -> bool {
-        false
-    }
     fn check_guests(&self, _: &LinkageReport<'_>) -> Result<(), Error> {
         Ok(())
     }
+    fn supplies(&self, _: &(), _: &LinkageReport<'_>, _: usize) -> bool {
+        false
+    }
+}
+/// Aggregate coverage after guest and resolver lookup, using exactly the link
+/// gate's dependency rule and the strict binding's service rule. Counts only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Summary {
+    /// `MissingProvider` dependency records the resolver does not supply.
+    pub uncovered_dependencies: usize,
+    /// Undefined, non-null symbol requirements without an exact guest candidate
+    /// and without a resolver provider (including weak and unsupported rows).
+    pub unresolved_symbols: usize,
+    /// Undefined symbol requirements the strict policy binds to the resolver.
+    pub resolver_symbols: usize,
+}
+/// One pass over dependencies and symbols: O(D·s + S·f) for D dependency
+/// records with `supplies` cost s and S symbols with `find` cost f. No
+/// allocation; a `find` error counts the row as unresolved rather than failing.
+pub fn summarize<R: Resolver>(
+    report: &LinkageReport<'_>,
+    resolver: &R,
+    guests: &R::Guests<'_>,
+) -> Summary {
+    let mut summary = Summary::default();
+    for (i, d) in report.dependencies().iter().enumerate() {
+        if d.outcome == Outcome::MissingProvider && !resolver.supplies(guests, report, i) {
+            summary.uncovered_dependencies += 1;
+        }
+    }
+    for req in report.symbols() {
+        if req.definition != Definition::Undefined
+            || matches!(req.outcome, Outcome::NullSymbol | Outcome::ExactCandidate)
+        {
+            continue;
+        }
+        // Mirrors BindingPlan::bind_services: only missing providers of the newer
+        // identity family with a function or object kind can bind. A weak import
+        // without a candidate is `UnresolvedWeakPolicy`, never `MissingProvider`,
+        // so no separate weak filter is needed here.
+        let bound = req.outcome == Outcome::MissingProvider
+            && matches!(req.source.kind, 0 | 2)
+            && req
+                .identity
+                .filter(|i| i.family == NamespaceFamily::Newer)
+                .is_some_and(|i| matches!(resolver.find(i), Ok(Some(_))));
+        if bound {
+            summary.resolver_symbols += 1;
+        } else {
+            summary.unresolved_symbols += 1;
+        }
+    }
+    summary
 }
 /// Explicit future stack/TLS/other reservations. These are retained layout
 /// declarations, not allocated backing. Later runtime placement must honor them.

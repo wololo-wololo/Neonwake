@@ -10,6 +10,7 @@ mod errno;
 pub(crate) mod files;
 pub mod input;
 mod keys;
+pub mod manifest;
 mod marshal;
 pub mod modules;
 mod preflight;

@@ -23,6 +23,8 @@ fn catalog() -> Catalog {
         Registry::new(&providers).unwrap(),
         &pairs,
         &[cover(b"alpha"), cover(b"beta")],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap()
@@ -245,7 +247,7 @@ fn growth_at_three_sizes() {
         let providers: Vec<_> = pairs.iter().map(|(k, s)| s.provider(*k)).collect();
         let coverage: Vec<_> = names.iter().map(|&m| cover(m)).collect();
         let registry = Registry::new(&providers).unwrap();
-        let c = Catalog::new(registry, &pairs, &coverage, 1 << 24).unwrap();
+        let c = Catalog::new(registry, &pairs, &coverage, &[], &[], 1 << 24).unwrap();
         // Identifiers in reverse order of their modules, spaced by two.
         let entries: Vec<_> = names
             .iter()

@@ -291,6 +291,67 @@ impl Service {
         })
     }
 
+    /// The stable repository name a provider manifest selects this service by.
+    /// It is the variant name, never a console identity. O(1).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FileOpen => "FileOpen",
+            Self::FileClose => "FileClose",
+            Self::FileRead => "FileRead",
+            Self::FilePread => "FilePread",
+            Self::FileSeek => "FileSeek",
+            Self::FileStat => "FileStat",
+            Self::PathStat => "PathStat",
+            Self::EventCreate => "EventCreate",
+            Self::EventSignal => "EventSignal",
+            Self::EventWait => "EventWait",
+            Self::EventClose => "EventClose",
+            Self::MutexCreate => "MutexCreate",
+            Self::MutexLock => "MutexLock",
+            Self::MutexTrylock => "MutexTrylock",
+            Self::MutexUnlock => "MutexUnlock",
+            Self::MutexClose => "MutexClose",
+            Self::ThreadCreate => "ThreadCreate",
+            Self::ThreadExit => "ThreadExit",
+            Self::ThreadJoin => "ThreadJoin",
+            Self::ThreadDetach => "ThreadDetach",
+            Self::ThreadSelf => "ThreadSelf",
+            Self::KeyCreate => "KeyCreate",
+            Self::KeyDelete => "KeyDelete",
+            Self::KeySetValue => "KeySetValue",
+            Self::KeyGetValue => "KeyGetValue",
+            Self::ErrnoLocation => "ErrnoLocation",
+            Self::PosixClockGettime => "PosixClockGettime",
+            Self::StaticTlsGetAddr => "StaticTlsGetAddr",
+            Self::CxaExitRegister => "CxaExitRegister",
+            Self::CxaExitFinalize => "CxaExitFinalize",
+            Self::PosixOpen => "PosixOpen",
+            Self::PosixClose => "PosixClose",
+            Self::PosixRead => "PosixRead",
+            Self::PosixPread => "PosixPread",
+            Self::PosixLseek => "PosixLseek",
+            Self::ThreadExitHookSet => "ThreadExitHookSet",
+            Self::SystemModuleLoad => "SystemModuleLoad",
+            Self::SystemModuleUnload => "SystemModuleUnload",
+            Self::ImageLoadStart => "ImageLoadStart",
+            Self::ImageStopUnload => "ImageStopUnload",
+            Self::UserInitialize => "UserInitialize",
+            Self::UserInitial => "UserInitial",
+            Self::UserList => "UserList",
+            Self::InputInitialize => "InputInitialize",
+            Self::InputOpen => "InputOpen",
+            Self::InputClose => "InputClose",
+            Self::InputRead => "InputRead",
+            Self::AudioOutOpen => "AudioOutOpen",
+            Self::AudioOutOutput => "AudioOutOutput",
+            Self::AudioOutClose => "AudioOutClose",
+        }
+    }
+    /// The service with exactly this stable name. O(|ALL|) bounded comparisons.
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name().as_bytes() == name)
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     fn path_arg(self, i: usize) -> bool {

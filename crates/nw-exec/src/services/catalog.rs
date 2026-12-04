@@ -12,10 +12,27 @@ use nw_loader::container::{
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// A separate, explicit declaration of diagnostic module coverage. No single
-/// service import implies this. ELF DT_NEEDED closure remains unsupported.
-#[derive(Clone, Copy, Debug)]
+/// A separate, explicit declaration of diagnostic console module coverage. No
+/// single service import implies this, and it never covers an ELF `DT_NEEDED`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Coverage {
+    pub module: &'static [u8],
+    pub version: u16,
+}
+/// Explicit ELF `DT_NEEDED` coverage: one exact SONAME byte string standing for
+/// the listed console module coverages. The association is checked for
+/// consistency (every listed coverage is declared); it is never inferred from
+/// names, suffixes, filenames or symbols, and it never covers a module import.
+#[derive(Clone, Copy, Debug)]
+pub struct ElfCoverage<'a> {
+    pub soname: &'static [u8],
+    pub modules: &'a [Coverage],
+}
+/// One exact `DT_NEEDED` string satisfied by the supplied guest module that
+/// exports `module`/`version` and declares no `DT_SONAME`. See `supplies`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestNeeded {
+    pub soname: &'static [u8],
     pub module: &'static [u8],
     pub version: u16,
 }
@@ -28,9 +45,53 @@ pub struct Catalog {
     registry: Registry,
     handlers: Box<[Option<Service>]>,
     coverage: Vec<Coverage>,
+    /// Sorted, unique ELF coverage SONAMEs.
+    elf: Vec<&'static [u8]>,
+    /// Sorted by unique SONAME; the index names an entry of `guest_modules`.
+    guest_needed: Vec<(&'static [u8], usize)>,
+    /// Sorted, unique module identities that `guest_needed` refers to.
+    guest_modules: Vec<(&'static [u8], u16)>,
     generation: u64,
     workspace: usize,
 }
+/// Per-report guest facts for `GuestNeeded` entries, one per distinct module
+/// identity. They borrow the exact report and catalog that produced them, so
+/// they cannot outlive either; `supplies` also refuses them for any other live
+/// report (pointer identity) or any other catalog (generation).
+///
+/// ```compile_fail,E0597
+/// use nw_exec::services::catalog::Catalog;
+/// use nw_loader::container::{
+///     linkage::LinkageReport,
+///     sparse::{Role, linked::services::Resolver},
+///     test_fixtures::{Spec, bytes, checked},
+/// };
+/// fn stale(catalog: &Catalog) {
+///     let inputs = vec![bytes(&Spec::importer(), Role::Main)];
+///     let facts = {
+///         let plan = checked(&inputs);
+///         let report = LinkageReport::new(&plan, Default::default()).unwrap();
+///         catalog.check_guests(&report).unwrap()
+///     };
+///     drop(facts);
+/// }
+/// ```
+pub struct GuestFacts<'r> {
+    report: &'r LinkageReport<'r>,
+    generation: u64,
+    identities: Vec<Identified>,
+}
+#[derive(Clone, Copy, Default)]
+struct Identified {
+    /// The unique supplied exporter that exact module imports resolve to.
+    exporter: usize,
+    /// Importer modules whose own module import of this identity resolves
+    /// exactly (one candidate) to that exporter. Cleared when it has a SONAME.
+    importers: u64,
+}
+/// Bits available for importer module indexes; the sparse plan admits at most
+/// 64 modules, and a larger index refuses instead of aliasing.
+const MODULE_BITS: usize = 64;
 /// The set of services one scope supplies: one bit per [`Service`]
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
@@ -127,23 +188,52 @@ fn key(identity: Identity<'_>) -> ProviderKey<'_> {
     }
 }
 impl Catalog {
-    /// O(P log P + C log P), bounded exact comparisons. Owns the issuing Registry;
-    /// never accepts a naked ProviderId or registry preflight Bound from elsewhere.
-    /// All handlers are implemented, signature-exact, and grouped into complete
-    /// declared abstract families in one exact module/library/version scope.
+    /// O(P log P + C log P + E log E + A log(A + C) + G log(G + C + E)) bounded
+    /// exact comparisons for P providers, C module coverages, E ELF coverages
+    /// with A associations in total, and G guest-needed entries. Every count is
+    /// checked against MAX_PROVIDERS and the workspace charge before allocation.
+    /// Owns the issuing Registry; never accepts a naked ProviderId or registry
+    /// preflight Bound from elsewhere. All handlers are implemented,
+    /// signature-exact, and grouped into complete declared abstract families in
+    /// one exact module/library/version scope. Refusals: `Identity` for empty,
+    /// overlong, undeclared or duplicate names and associations; `Conflict` for a
+    /// guest-needed entry whose SONAME is ELF-covered or whose module identity is
+    /// catalog-covered (both claim the same dependency).
     pub fn new(
         registry: Registry,
         catalog: &[(ProviderKey<'static>, Service)],
         coverage: &[Coverage],
+        elf: &[ElfCoverage<'_>],
+        guest_needed: &[GuestNeeded],
         workspace: usize,
     ) -> Result<Self, Error> {
         let count = registry.len();
-        if catalog.len() > super::MAX_PROVIDERS || coverage.len() > super::MAX_PROVIDERS {
+        let limit = super::MAX_PROVIDERS;
+        if catalog.len() > limit
+            || coverage.len() > limit
+            || elf.len() > limit
+            || guest_needed.len() > limit
+        {
             return Err(Error::Limit);
+        }
+        // At most MAX_PROVIDERS entries each bounded by MAX_PROVIDERS, so the
+        // early exit keeps this pass O(E) and the sum cannot overflow.
+        let mut associations = 0usize;
+        for e in elf {
+            associations += e.modules.len();
+            if associations > limit {
+                return Err(Error::Limit);
+            }
         }
         let charge = count
             * (size_of::<Provider>() + size_of::<Option<Service>>() + size_of::<usize>())
-            + std::mem::size_of_val(coverage);
+            + std::mem::size_of_val(coverage)
+            + elf.len() * size_of::<&[u8]>()
+            + associations * size_of::<(usize, Coverage)>()
+            + guest_needed.len()
+                * (size_of::<(&[u8], usize)>()
+                    + size_of::<(&[u8], u16)>()
+                    + size_of::<Identified>());
         if charge > workspace {
             return Err(Error::Limit);
         }
@@ -162,10 +252,7 @@ impl Catalog {
         if handlers.iter().any(Option::is_none) {
             return Err(Error::Unhandled);
         }
-        let mut order = Vec::new();
-        order
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Allocation)?;
+        let mut order = reserve(count)?;
         order.extend(0..count);
         let group = |i: usize| {
             let k = registry.providers[i].key;
@@ -196,12 +283,9 @@ impl Catalog {
             let k = registry.providers[*i].key;
             (k.module, k.module_version)
         });
-        let mut supplied = Vec::new();
-        supplied
-            .try_reserve_exact(coverage.len())
-            .map_err(|_| Error::Allocation)?;
+        let mut supplied = reserve(coverage.len())?;
         for c in coverage {
-            if !(1..=super::MAX_NAME).contains(&c.module.len())
+            if !named(c.module)
                 || order
                     .binary_search_by_key(&(c.module, c.version), |i| {
                         let k = registry.providers[*i].key;
@@ -213,11 +297,60 @@ impl Catalog {
             }
             supplied.push(*c);
         }
+        drop(order);
         supplied.sort_unstable_by_key(|c| (c.module, c.version));
         if supplied
             .windows(2)
             .any(|p| (p[0].module, p[0].version) == (p[1].module, p[1].version))
         {
+            return Err(Error::Identity);
+        }
+        let covered = |module: &[u8], version: u16| {
+            supplied
+                .binary_search_by_key(&(module, version), |c| (c.module, c.version))
+                .is_ok()
+        };
+        let mut sonames = reserve(elf.len())?;
+        let mut pairs = reserve(associations)?;
+        for (i, e) in elf.iter().enumerate() {
+            if !named(e.soname) || e.modules.is_empty() {
+                return Err(Error::Identity);
+            }
+            for c in e.modules {
+                if !covered(c.module, c.version) {
+                    return Err(Error::Identity);
+                }
+                pairs.push((i, *c));
+            }
+            sonames.push(e.soname);
+        }
+        pairs.sort_unstable_by_key(|(i, c)| (*i, c.module, c.version));
+        sonames.sort_unstable();
+        if pairs.windows(2).any(|p| p[0] == p[1]) || sonames.windows(2).any(|p| p[0] == p[1]) {
+            return Err(Error::Identity);
+        }
+        drop(pairs);
+        let mut needed = reserve(guest_needed.len())?;
+        let mut modules = reserve(guest_needed.len())?;
+        for g in guest_needed {
+            if !named(g.soname) || !named(g.module) {
+                return Err(Error::Identity);
+            }
+            if sonames.binary_search(&g.soname).is_ok() || covered(g.module, g.version) {
+                return Err(Error::Conflict);
+            }
+            modules.push((g.module, g.version));
+        }
+        modules.sort_unstable();
+        modules.dedup();
+        for g in guest_needed {
+            let identity = modules
+                .binary_search(&(g.module, g.version))
+                .map_err(|_| Error::Identity)?;
+            needed.push((g.soname, identity));
+        }
+        needed.sort_unstable();
+        if needed.windows(2).any(|p| p[0].0 == p[1].0) {
             return Err(Error::Identity);
         }
         let generation = NEXT_GENERATION
@@ -227,9 +360,38 @@ impl Catalog {
             registry,
             handlers,
             coverage: supplied,
+            elf: sonames,
+            guest_needed: needed,
+            guest_modules: modules,
             generation,
             workspace: charge,
         })
+    }
+    /// Whether the catalog itself claims this dependency declaration, through
+    /// module coverage, ELF coverage or a guest-needed association. O(log N).
+    fn claims(&self, d: &Declaration<'_>) -> bool {
+        match (d.family, d.kind) {
+            (NamespaceFamily::Newer, DeclarationKind::ModuleImport) => self
+                .coverage
+                .binary_search_by_key(&(d.name, d.version), |c| (c.module, c.version))
+                .is_ok(),
+            (NamespaceFamily::Elf, DeclarationKind::Needed) => {
+                self.elf.binary_search(&d.name).is_ok() || self.guest_needed(d.name).is_some()
+            }
+            _ => false,
+        }
+    }
+    fn guest_needed(&self, soname: &[u8]) -> Option<usize> {
+        self.guest_needed
+            .binary_search_by_key(&soname, |(s, _)| s)
+            .ok()
+            .map(|i| self.guest_needed[i].1)
+    }
+    fn guest_module(&self, d: &Declaration<'_>) -> Option<usize> {
+        if d.family != NamespaceFamily::Newer {
+            return None;
+        }
+        self.guest_modules.binary_search(&(d.name, d.version)).ok()
     }
     pub fn handler(&self, token: Token) -> Result<Service, Error> {
         let slot = self.index(token)?;
@@ -252,6 +414,7 @@ impl Catalog {
 }
 impl Resolver for Catalog {
     type Token = Token;
+    type Guests<'r> = GuestFacts<'r>;
     fn slots(&self) -> usize {
         self.registry.len()
     }
@@ -277,12 +440,14 @@ impl Resolver for Catalog {
         }
         Ok(token.slot as usize)
     }
-    fn supplies(&self, declaration: &Declaration<'_>) -> bool {
-        declaration.family == NamespaceFamily::Newer
-            && declaration.kind == DeclarationKind::ModuleImport
-            && self.covers(declaration.name, declaration.version)
-    }
-    fn check_guests(&self, report: &LinkageReport<'_>) -> Result<(), Error> {
+    /// O(S log P + N log(C + E + G)) for S symbols and N declaration records
+    /// (N >= D dependency records, N <= 16,384), plus one fallible allocation
+    /// of one fact per distinct guest-needed identity (charged in
+    /// `workspace_bound`). Refuses mixed guest/catalog claims before any storage
+    /// is created: of a symbol, of a dependency declaration, and of a name the
+    /// supplied guests provide (a newer module export with an exact module
+    /// coverage identity, or a SONAME that ELF or guest-needed coverage names).
+    fn check_guests<'r>(&'r self, report: &'r LinkageReport<'r>) -> Result<GuestFacts<'r>, Error> {
         for req in report.symbols() {
             if (req.definition != Definition::Undefined || req.outcome == Outcome::ExactCandidate)
                 && let Some(identity) = req.identity
@@ -291,10 +456,138 @@ impl Resolver for Catalog {
                 return Err(Error::Conflict);
             }
         }
-        Ok(())
+        let declarations = report.declarations();
+        for d in report.dependencies() {
+            // Exact, ambiguous and other-version outcomes mean a supplied guest
+            // declares the same name; a catalog claim beside it is a conflict.
+            // The provided-name pass below would also refuse every exact or
+            // ambiguous case (each implies a matching export or SONAME); this
+            // declaration rule is the contract and alone catches other versions.
+            if matches!(
+                d.outcome,
+                Outcome::ExactCandidate | Outcome::AmbiguousCandidates | Outcome::VersionMismatch
+            ) && declarations
+                .get(d.declaration_index)
+                .is_some_and(|d| self.claims(d))
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        // A supplied module that provides a name the catalog also claims is a
+        // conflict even when nothing imports it: coverage must never stand in
+        // for a guest-provided module, as Catalog::new refuses for guest-needed.
+        let mut sonames = 0u64;
+        for d in declarations {
+            if d.module_index >= MODULE_BITS {
+                return Err(Error::Limit);
+            }
+            let provided = match (d.family, d.kind) {
+                (NamespaceFamily::Newer, DeclarationKind::ModuleExport) => self
+                    .coverage
+                    .binary_search_by_key(&(d.name, d.version), |c| (c.module, c.version))
+                    .is_ok(),
+                (NamespaceFamily::Elf, DeclarationKind::Soname) => {
+                    sonames |= 1 << d.module_index;
+                    self.elf.binary_search(&d.name).is_ok() || self.guest_needed(d.name).is_some()
+                }
+                _ => false,
+            };
+            if provided {
+                return Err(Error::Conflict);
+            }
+        }
+        let mut identities = reserve(self.guest_modules.len())?;
+        identities.resize(self.guest_modules.len(), Identified::default());
+        if !identities.is_empty() {
+            // An exact outcome has exactly one candidate in the whole supplied
+            // set, so every exact import of one identity names one exporter.
+            for (i, dep) in report.dependencies().iter().enumerate() {
+                let Some(d) = declarations.get(dep.declaration_index) else {
+                    continue;
+                };
+                if dep.outcome != Outcome::ExactCandidate || d.kind != DeclarationKind::ModuleImport
+                {
+                    continue;
+                }
+                let Some(fact) = self.guest_module(d).map(|i| &mut identities[i]) else {
+                    continue;
+                };
+                let Some(exporter) = report
+                    .dependency_candidates(i)
+                    .and_then(|mut c| c.next().map(|c| c.module_index))
+                else {
+                    continue;
+                };
+                fact.exporter = exporter;
+                fact.importers |= 1 << d.module_index;
+            }
+            for fact in &mut identities {
+                if sonames & (1 << fact.exporter) != 0 {
+                    fact.importers = 0;
+                }
+            }
+        }
+        Ok(GuestFacts {
+            report,
+            generation: self.generation,
+            identities,
+        })
+    }
+    /// O(log C), O(log E) or O(log G). Module coverage admits only a newer
+    /// `ModuleImport` of an exact module/version; ELF coverage admits only a
+    /// `Needed` of an exact SONAME. A guest-needed entry admits a `Needed` only
+    /// when, in this report, exactly one supplied module exports its identity,
+    /// that module declares no SONAME, and the declaring importer's own module
+    /// import of that identity resolves exactly to it. Never a filename record.
+    fn supplies(
+        &self,
+        guests: &GuestFacts<'_>,
+        report: &LinkageReport<'_>,
+        dependency: usize,
+    ) -> bool {
+        let Some(d) = report
+            .dependencies()
+            .get(dependency)
+            .filter(|d| d.outcome == Outcome::MissingProvider)
+            .and_then(|d| report.declarations().get(d.declaration_index))
+        else {
+            return false;
+        };
+        match (d.family, d.kind) {
+            (NamespaceFamily::Newer, DeclarationKind::ModuleImport) => self.claims(d),
+            (NamespaceFamily::Elf, DeclarationKind::Needed) => {
+                self.elf.binary_search(&d.name).is_ok()
+                    || (guests.generation == self.generation
+                        && same_report(guests.report, report)
+                        && d.module_index < MODULE_BITS
+                        && self
+                            .guest_needed(d.name)
+                            .and_then(|i| guests.identities.get(i))
+                            .is_some_and(|f| f.importers & (1 << d.module_index) != 0))
+            }
+            _ => false,
+        }
     }
 }
+fn named(name: &[u8]) -> bool {
+    (1..=super::MAX_NAME).contains(&name.len())
+}
+fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
+    Ok(v)
+}
+/// Whether two borrowed reports are the same live report. Facts borrow their
+/// report, so it cannot be dropped and its address reused while they exist.
+fn same_report(a: &LinkageReport<'_>, b: &LinkageReport<'_>) -> bool {
+    std::ptr::eq(
+        std::ptr::from_ref(a).cast::<()>(),
+        std::ptr::from_ref(b).cast::<()>(),
+    )
+}
 
+#[cfg(test)]
+mod coverage;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]
