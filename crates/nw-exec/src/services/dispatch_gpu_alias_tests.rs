@@ -67,7 +67,6 @@ fn nop_builders_refuse_self_aliased_output_and_allow_adjacent_backing_ranges() {
                     BASE
                 };
                 assert_eq!(after, object(BASE, cursor, BASE + 2 * CHUNK, 0));
-                session.finish();
             }
         }
     }
