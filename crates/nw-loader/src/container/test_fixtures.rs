@@ -236,6 +236,9 @@ pub struct Extras {
     pub envelope: Option<Envelope>,
     /// RELRO extends from the data LOAD start through the envelope end.
     pub seal_envelope: bool,
+    /// Zero-filled memory bytes after the code and data LOADs' file bytes.
+    pub code_tail: u64,
+    pub data_tail: u64,
 }
 /// As `bytes_with_addends`, with authored code, flags and a parameter envelope.
 pub fn bytes_with(spec: &Spec, role: Role, addends: &[i64], extras: &Extras) -> Vec<u8> {
@@ -322,10 +325,16 @@ pub fn bytes_with(spec: &Spec, role: Role, addends: &[i64], extras: &Extras) -> 
             0x4000,
             0x8000,
             code,
-            code as u64,
+            code as u64 + extras.code_tail,
             extras.code_flags.unwrap_or(5),
         ),
-        load(0x8000, 0x18000, payload.len(), payload.len() as u64, 6),
+        load(
+            0x8000,
+            0x18000,
+            payload.len(),
+            payload.len() as u64 + extras.data_tail,
+            6,
+        ),
         P {
             kind: 2,
             flags: 4,

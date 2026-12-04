@@ -135,6 +135,9 @@ fn extras(code: Vec<u8>) -> Extras {
             repeat: 0,
         }),
         seal_envelope: true,
+        // A zero-filled code tail, which is never admitted code.
+        code_tail: 64,
+        data_tail: 0,
     }
 }
 
@@ -517,6 +520,59 @@ fn parameter_envelopes_refuse_relocated_prefixes_straddles_and_bad_extents() {
             "{word}"
         );
     }
+    // Unsealed, the data view holds the larger word, so only the declared
+    // memory size refuses it.
+    let mut unsealed = extras(Vec::new());
+    unsealed.seal_envelope = false;
+    let fixture = Fixture::new(unsealed.clone());
+    let mut inputs = fixture.inputs.clone();
+    data_write(&mut inputs[0], envelope, size + 8);
+    let changed = Fixture {
+        inputs,
+        targets: fixture.targets.clone(),
+    };
+    assert_eq!(
+        refusal(StartupOwner::admit(
+            changed.image(),
+            Profile::new(pool(POOL))
+        ))
+        .cause,
+        AdmitError::Parameters(ParameterError::Extent)
+    );
+    // An envelope reaching into the data LOAD's zero-filled tail is refused
+    // even though the view and the declared memory size hold it.
+    unsealed.data_tail = 4096;
+    unsealed.envelope.as_mut().unwrap().extra = 4096;
+    let fixture = Fixture::new(unsealed);
+    let plan = plan_with(&fixture.inputs, BIAS, 0);
+    let data = plan.modules()[0]
+        .layout()
+        .segments()
+        .iter()
+        .find(|s| s.declared_flags() == 6)
+        .unwrap();
+    let file = data.file_range();
+    let initialized_end = data.range().start().0 + (file.end - file.start);
+    assert!(data.range().len() > file.end - file.start);
+    let mut inputs = fixture.inputs.clone();
+    data_write(
+        &mut inputs[0],
+        envelope,
+        initialized_end + 8 - fixture.envelope(),
+    );
+    drop(plan);
+    let changed = Fixture {
+        inputs,
+        targets: fixture.targets.clone(),
+    };
+    assert_eq!(
+        refusal(StartupOwner::admit(
+            changed.image(),
+            Profile::new(pool(POOL))
+        ))
+        .cause,
+        AdmitError::Parameters(ParameterError::Extent)
+    );
     // Declared memory beyond the envelope admits the envelope size.
     let mut extra = extras(Vec::new());
     extra.envelope.as_mut().unwrap().extra = 64;
