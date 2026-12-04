@@ -85,6 +85,11 @@ pub struct Summary {
     pub unresolved_symbols: usize,
     /// Undefined symbol requirements the strict policy binds to the resolver.
     pub resolver_symbols: usize,
+    /// Of `resolver_symbols`, weak references without a guest candidate.
+    pub weak_resolver_symbols: usize,
+    /// Weak function references a single supplied scope proves absent; they
+    /// resolve to zero and are not counted as unresolved.
+    pub absent_weak_symbols: usize,
 }
 /// One pass over dependencies and symbols: O(D·s + S·f) for D dependency
 /// records with `supplies` cost s and S symbols with `find` cost f. No
@@ -106,11 +111,16 @@ pub fn summarize<R: Resolver>(
         {
             continue;
         }
-        // Mirrors BindingPlan::bind_services: only missing providers of the newer
-        // identity family with a function or object kind can bind. A weak import
-        // without a candidate is `UnresolvedWeakPolicy`, never `MissingProvider`,
-        // so no separate weak filter is needed here.
-        let bound = req.outcome == Outcome::MissingProvider
+        // Mirrors BindingPlan::strict_diagnostic and bind_services: a weak
+        // function reference with a proven-absent scope resolves to zero; missing
+        // providers and other weak references of the newer identity family with
+        // a NOTYPE or function kind can bind to the resolver.
+        let weak = req.outcome == Outcome::UnresolvedWeakPolicy;
+        if weak && req.absence_scope.is_some() && req.source.kind == 2 {
+            summary.absent_weak_symbols += 1;
+            continue;
+        }
+        let bound = (req.outcome == Outcome::MissingProvider || weak)
             && matches!(req.source.kind, 0 | 2)
             && req
                 .identity
@@ -118,6 +128,7 @@ pub fn summarize<R: Resolver>(
                 .is_some_and(|i| matches!(resolver.find(i), Ok(Some(_))));
         if bound {
             summary.resolver_symbols += 1;
+            summary.weak_resolver_symbols += usize::from(weak);
         } else {
             summary.unresolved_symbols += 1;
         }

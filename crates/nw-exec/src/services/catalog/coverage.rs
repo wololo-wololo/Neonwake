@@ -785,3 +785,70 @@ fn summary_counts_mirror_the_gate_and_service_binding() {
     assert_eq!(none.resolver_symbols, 0);
     assert_eq!(none.unresolved_symbols, 3);
 }
+
+#[test]
+fn catalog_binds_implemented_weak_references_and_never_proves_absence() {
+    // #129: a weak import without a guest candidate binds to an implemented
+    // service; a catalog that lacks the identity leaves it refused, never zero.
+    for (nid, bound) in [(b"ABCDEFGHIJK#B#C", true), (b"ZZZZZZZZZZZ#B#C", false)] {
+        let mut import = Spec::importer();
+        import.attrs.clear();
+        import.symbols[0].binding = 2;
+        import.symbols[0].name = nid.to_vec();
+        let inputs = modules(&[import]);
+        let plan = checked(&inputs);
+        let report = LinkageReport::new(&plan, Default::default()).unwrap();
+        assert_eq!(report.symbols()[1].absence_scope, None);
+        let catalog = build(&[MODULE], &[], &[]).unwrap();
+        let facts = catalog.check_guests(&report).unwrap();
+        let summary = summarize(&report, &catalog, &facts);
+        assert_eq!(summary.resolver_symbols, usize::from(bound));
+        assert_eq!(summary.weak_resolver_symbols, usize::from(bound));
+        assert_eq!(summary.unresolved_symbols, usize::from(!bound));
+        assert_eq!(summary.absent_weak_symbols, 0);
+        let catalog = build(&[MODULE], &[], &[]).unwrap();
+        let result = checked(&inputs).link_diagnostic_with_services(
+            Default::default(),
+            tls::NoTls,
+            catalog,
+            Layout::new(GuestVa(0x6000_0000), &[]).unwrap(),
+        );
+        if bound {
+            let image = result.unwrap();
+            assert!(matches!(
+                image.bindings()[1],
+                nw_loader::container::binding::Resolution::Service { .. }
+            ));
+            image.close().unwrap();
+        } else {
+            assert_eq!(
+                result.err().unwrap().cause,
+                linked::Error::Patches(nw_loader::container::patches::Error::UnresolvedSymbol)
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_implementing_a_guest_proven_absent_weak_identity_conflicts() {
+    // #129: the supplied guest exports the exact module/library scope without
+    // the weak function, while the catalog implements that identity.
+    let mut import = Spec::importer();
+    import.attrs.clear();
+    import.symbols[0].binding = 2;
+    let mut guest = Spec::provider();
+    guest.symbols[0].name = b"ZZZZZZZZZZZ#B#C".to_vec();
+    let inputs = modules(&[import, guest]);
+    let plan = checked(&inputs);
+    let report = LinkageReport::new(&plan, Default::default()).unwrap();
+    assert_eq!(report.symbols()[1].absence_scope, Some(1));
+    let catalog = build(&[], &[], &[]).unwrap();
+    assert!(matches!(
+        catalog.check_guests(&report),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        link(&inputs, build(&[], &[], &[]).unwrap()),
+        Err(linked::Error::Services(Error::Conflict))
+    );
+}

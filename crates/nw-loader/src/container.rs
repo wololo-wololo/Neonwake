@@ -4,6 +4,7 @@
 use super::{u16_at, u32_at, u64_at};
 use std::{fmt, ops::Range};
 
+pub mod attributes;
 pub mod binding;
 pub mod dynamic;
 pub mod linkage;

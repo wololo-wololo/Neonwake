@@ -5,6 +5,8 @@ use nw_exec::services::{
 };
 use nw_host::worker::{ExitObservation, Limits, OutputState, Stop, run_worker};
 use nw_loader::container::{
+    attributes::{self, AttributePlan},
+    binding::BindingPlan,
     linkage::{self, LinkageReport, Outcome},
     sparse::{
         self, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
@@ -26,8 +28,8 @@ use std::{
 
 const MAX_MODULES: usize = 16;
 const MAX_INPUT: u64 = 512 << 20;
-const RECORD_BYTES: usize = 80;
-const VERSION: &[u8; 8] = b"NWSTART2";
+const RECORD_BYTES: usize = 112;
+const VERSION: &[u8; 8] = b"NWSTART3";
 const PROVIDERS: &str = "--providers";
 /// Explicit diagnostic service-entry base inside the first 4 GiB slot, which
 /// holds no module (input biases start at 4 GiB). The loader still refuses any
@@ -146,7 +148,7 @@ impl Reason {
             Self::Tls => ("link", "tls-refused"),
             Self::Services => ("link", "services-refused"),
             Self::MissingDependency => ("link", "missing-dependency"),
-            Self::Attributes => ("link", "uninterpreted-attributes"),
+            Self::Attributes => ("link", "attributes-refused"),
             Self::LinkLimit => ("link", "link-limit"),
             Self::LinkAllocation => ("link", "link-allocation"),
             Self::CloseFailed => ("cleanup", "cleanup-failed"),
@@ -161,18 +163,77 @@ impl Reason {
     }
 }
 
+/// Attribute classification, evaluated independently of the dependency gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttributeGate {
+    NotEvaluated,
+    Admitted,
+    Refused(attributes::Error),
+}
+impl AttributeGate {
+    const REFUSALS: [attributes::Error; 10] = [
+        attributes::Error::UnsupportedTag,
+        attributes::Error::ReservedBits,
+        attributes::Error::UnsupportedFlags,
+        attributes::Error::MissingLibrary,
+        attributes::Error::DirectionConflict,
+        attributes::Error::AmbiguousLibrary,
+        attributes::Error::UnsupportedFamily,
+        attributes::Error::Duplicate,
+        attributes::Error::Limit,
+        attributes::Error::Allocation,
+    ];
+    fn code(self) -> u8 {
+        match self {
+            Self::NotEvaluated => 0,
+            Self::Admitted => 1,
+            Self::Refused(e) => match e {
+                attributes::Error::UnsupportedTag => 2,
+                attributes::Error::ReservedBits => 3,
+                attributes::Error::UnsupportedFlags => 4,
+                attributes::Error::MissingLibrary => 5,
+                attributes::Error::DirectionConflict => 6,
+                attributes::Error::AmbiguousLibrary => 7,
+                attributes::Error::UnsupportedFamily => 8,
+                attributes::Error::Duplicate => 9,
+                attributes::Error::Limit => 10,
+                attributes::Error::Allocation => 11,
+            },
+        }
+    }
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::NotEvaluated),
+            1 => Some(Self::Admitted),
+            n => Self::REFUSALS
+                .get(usize::from(n) - 2)
+                .map(|&e| Self::Refused(e)),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not-evaluated",
+            Self::Admitted => "admitted",
+            Self::Refused(e) => e.code(),
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct Record {
     reason: Reason,
     cleanup_failed: bool,
     /// Whether a provider manifest was supplied.
     providers: bool,
+    attribute_gate: AttributeGate,
     // Supplied modules, input bytes, missing dependency records, raw attributes,
     // unresolved weak symbol records, dependency records still missing after
     // coverage, unresolved undefined symbol requirements after guest and catalog
-    // lookup, catalog-bound symbol requirements. No names, addresses, hashes,
-    // identities or file paths.
-    counts: [u64; 8],
+    // lookup, catalog-bound symbol requirements, admitted attribute records,
+    // weak rows bound (weak definitions, weak-involved exact candidates and
+    // catalog-bound weak references), proven-absent weak references, weak rows
+    // still refused. No names, addresses, hashes, identities or file paths.
+    counts: [u64; 12],
 }
 impl Record {
     fn encode(&self) -> [u8; RECORD_BYTES] {
@@ -181,6 +242,7 @@ impl Record {
         bytes[8] = self.reason as u8;
         bytes[9] = u8::from(self.cleanup_failed);
         bytes[10] = u8::from(self.providers);
+        bytes[11] = self.attribute_gate.code();
         for (out, value) in bytes[16..]
             .as_chunks_mut::<8>()
             .0
@@ -196,13 +258,14 @@ impl Record {
             || &bytes[..8] != VERSION
             || bytes[9] > 1
             || bytes[10] > 1
-            || bytes[11..16] != [0; 5]
+            || bytes[12..16] != [0; 4]
         {
             return None;
         }
         let reason = *Reason::ALL.get(usize::from(bytes[8]))?;
         let providers = bytes[10] != 0;
-        let mut counts = [0; 8];
+        let attribute_gate = AttributeGate::from_code(bytes[11])?;
+        let mut counts = [0; 12];
         for (value, input) in counts.iter_mut().zip(bytes[16..].as_chunks::<8>().0) {
             *value = u64::from_le_bytes(*input);
         }
@@ -213,12 +276,22 @@ impl Record {
             || counts[2] > linkage::MAX_DECLARATIONS as u64
             || counts[3] > MAX_INPUT
             || counts[4] > max_symbols
-            // Weak-policy rows are also unresolved symbol requirements.
-            || counts[4] > counts[6]
             || counts[5] > counts[2]
             || counts[6] > max_symbols
             || counts[7] > max_symbols - counts[6]
+            || counts[10] > max_symbols - counts[6] - counts[7]
+            // Weak-policy rows are unresolved, catalog-bound or proven absent.
+            || counts[4] > counts[6] + counts[7] + counts[10]
+            || counts[10] > counts[4]
             || (!providers && (counts[5] != counts[2] || counts[7] != 0))
+            || counts[8] > counts[3]
+            || match attribute_gate {
+                AttributeGate::Admitted => counts[8] != counts[3],
+                AttributeGate::Refused(_) => counts[3] == 0 || counts[8] != 0,
+                AttributeGate::NotEvaluated => counts[8] != 0,
+            }
+            || counts[9] > max_symbols
+            || counts[11] > max_symbols - counts[9]
         {
             return None;
         }
@@ -226,6 +299,7 @@ impl Record {
             reason,
             cleanup_failed: bytes[9] != 0,
             providers,
+            attribute_gate,
             counts,
         })
     }
@@ -320,10 +394,15 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         uncovered,
         unresolved,
         bound,
+        admitted,
+        weak_bound,
+        weak_absent,
+        weak_blocked,
     ] = record.counts;
+    let attribute_gate = record.attribute_gate.label();
     let providers = if record.providers { "manifest" } else { "none" };
     println!(
-        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
+        r#"{{"startup":"untested","phase":"{phase}","reason":"{reason}","execution":"not-attempted","guest_instructions":0,"providers":"{providers}","modules":{modules},"input_bytes":{bytes},"missing_dependency_records":{missing},"raw_attribute_records":{attributes},"unresolved_weak_records":{weak},"uncovered_dependency_records":{uncovered},"unresolved_symbol_requirements":{unresolved},"catalog_bound_symbol_requirements":{bound},"attribute_gate":"{attribute_gate}","admitted_attribute_records":{admitted},"weak_bound_records":{weak_bound},"weak_absent_records":{weak_absent},"weak_blocked_records":{weak_blocked},"cleanup_failed":{},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":60000}}"#,
         record.cleanup_failed,
     );
     ExitCode::from(3)
@@ -338,7 +417,8 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
         reason: Reason::ExecutionPolicy,
         cleanup_failed: false,
         providers: manifest.is_some(),
-        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0],
+        attribute_gate: AttributeGate::NotEvaluated,
+        counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
     if let Err(reason) = attempt(manifest, paths, &mut record) {
         record.reason = reason;
@@ -399,7 +479,7 @@ fn finish<A, R: Resolver>(
             linked::Error::Tls(_) => Reason::Tls,
             linked::Error::Services(_) => Reason::Services,
             linked::Error::MissingDependency => Reason::MissingDependency,
-            linked::Error::UninterpretedAttributes => Reason::Attributes,
+            linked::Error::Attributes(_) => Reason::Attributes,
             linked::Error::Limit => Reason::LinkLimit,
             linked::Error::Allocation => Reason::LinkAllocation,
         }
@@ -500,13 +580,33 @@ fn attempt(
         // The same dependency and service rules as the link below. A catalog
         // that refuses this guest set applies no coverage to the counts.
         let facts = catalog.as_ref().map(|c| (c, c.check_guests(&report)));
-        record_summary(
-            record,
-            match &facts {
-                Some((catalog, Ok(facts))) => summarize(&report, *catalog, facts),
-                _ => summarize(&report, &NoServices, &()),
-            },
-        );
+        let summary = match &facts {
+            Some((catalog, Ok(facts))) => summarize(&report, *catalog, facts),
+            _ => summarize(&report, &NoServices, &()),
+        };
+        record_summary(record, summary);
+        // From the summary, so it stays consistent with the unresolved count.
+        record.counts[10] = summary.absent_weak_symbols as u64;
+        // Attribute and weak gates use the link's own classifiers but do not
+        // depend on dependency coverage, so they are reported even when an
+        // earlier gate refuses the link below.
+        match AttributePlan::check(&report) {
+            Ok(plan) => {
+                record.attribute_gate = AttributeGate::Admitted;
+                record.counts[8] = plan.admitted().len() as u64;
+            }
+            Err(refusal) => record.attribute_gate = AttributeGate::Refused(refusal.error),
+        }
+        if let Ok(bindings) = BindingPlan::strict_diagnostic(&report) {
+            let weak = bindings.weak_summary();
+            let catalog = summary.weak_resolver_symbols;
+            record.counts[9] = (weak.definitions + weak.candidates + catalog) as u64;
+            // Catalog-bound weak rows are a subset of the strictly blocked ones.
+            record.counts[11] = weak
+                .blocked
+                .checked_sub(catalog)
+                .ok_or(Reason::PreflightInvariant)? as u64;
+        }
     }
     match catalog {
         None => finish(plan.link_diagnostic(Default::default()), record),
@@ -529,10 +629,11 @@ mod tests {
             reason: Reason::MissingDependency,
             cleanup_failed: false,
             providers,
+            attribute_gate: AttributeGate::Admitted,
             counts: if providers {
-                [3, 1024, 2, 1, 0, 1, 5, 4]
+                [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2]
             } else {
-                [3, 1024, 2, 1, 0, 2, 5, 0]
+                [3, 1024, 2, 1, 0, 2, 5, 0, 1, 3, 0, 2]
             },
         }
     }
@@ -554,7 +655,12 @@ mod tests {
             (8, 255),
             (9, 2),
             (10, 2),
-            (11, 1),
+            // Unknown attribute gate code; not-evaluated or refused with
+            // admitted records; reserved byte.
+            (11, 12),
+            (11, 0),
+            (11, 2),
+            (12, 1),
             (15, 1),
             (16, 0),
             (16, 17),
@@ -564,8 +670,17 @@ mod tests {
             // Unresolved and catalog-bound symbols exceed the symbol limit.
             (66, 4),
             (74, 4),
-            // More unresolved weak rows than unresolved symbol requirements.
-            (48, 6),
+            // More unresolved weak rows than unresolved, bound and absent rows.
+            (48, 10),
+            // More, or (while admitted) fewer, admitted records than raw ones.
+            (80, 2),
+            (80, 0),
+            // Weak counts beyond the symbol limit.
+            (90, 4),
+            (98, 4),
+            // More proven-absent rows than preflight weak rows.
+            (96, 1),
+            (106, 4),
         ] {
             let mut bad = good;
             bad[index] = value;
@@ -577,10 +692,11 @@ mod tests {
             reason: Reason::MissingDependency,
             cleanup_failed: false,
             providers: true,
-            counts: [3, 1024, 2, 1, weak, 1, weak, 0],
+            attribute_gate: AttributeGate::Admitted,
+            counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0],
         };
         let over = Record {
-            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0],
+            counts: [3, 1024, 2, 1, weak + 1, 1, weak + 1, 0, 1, weak, 0, 0],
             ..at_limit
         }
         .encode();
@@ -593,9 +709,30 @@ mod tests {
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");
         }
-        assert!(Record::decode(&good[..79]).is_none());
+        // Every gate code round-trips, and a refusal needs raw records.
+        for code in 0..12u8 {
+            let gate = AttributeGate::from_code(code).unwrap();
+            assert_eq!(gate.code(), code);
+            let mut record = record(true);
+            record.attribute_gate = gate;
+            if gate != AttributeGate::Admitted {
+                record.counts[8] = 0;
+            }
+            assert_eq!(Record::decode(&record.encode()), Some(record));
+        }
+        let mut refused = record(true);
+        refused.attribute_gate = AttributeGate::Refused(attributes::Error::Duplicate);
+        refused.counts[3] = 0;
+        refused.counts[8] = 0;
+        assert!(Record::decode(&refused.encode()).is_none());
+        assert!(Record::decode(&good[..RECORD_BYTES - 1]).is_none());
         assert!(Record::decode(&[good.as_slice(), b"extra"].concat()).is_none());
-        // The previous 56-byte version is refused rather than misread.
+        // The previous 80-byte version is refused rather than misread.
+        let mut previous = [0; 80];
+        previous[..8].copy_from_slice(b"NWSTART2");
+        previous[16] = 1;
+        assert!(Record::decode(&previous).is_none());
+        // The first 56-byte version is refused rather than misread.
         let mut old = [0; 56];
         old[..8].copy_from_slice(b"NWSTART1");
         old[16] = 1;

@@ -69,6 +69,15 @@ pub struct Identity<'a> {
     library_rank: u32,
 }
 impl Identity<'_> {
+    /// Supplied-set module/library name ranks and versions of this identity.
+    pub(super) fn scope(&self) -> (u32, u16, u32, u16) {
+        (
+            self.module_rank,
+            self.module_version,
+            self.library_rank,
+            self.library_version,
+        )
+    }
     // All shortened keys are prefixes of the full sort key.
     pub(super) fn compare(self, b: Self, mode: Match, w: &mut Work) -> Result<Ordering, Error> {
         let family = self.family.cmp(&b.family);
