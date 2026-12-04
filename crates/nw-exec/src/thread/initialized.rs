@@ -101,6 +101,7 @@ impl<P: MemoryPort> GuestThread<P> {
                     rsp: GuestVa(rsp),
                     args: constructor_args,
                     tp: self.block.tp(),
+                    tcb: self.block.tcb(),
                     return_to: Some(RETURN_SENTINEL),
                 };
                 let outcome = machine

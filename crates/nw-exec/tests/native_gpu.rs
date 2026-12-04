@@ -2,7 +2,7 @@
 use nw_exec::{
     coordinator::{AddressMode, CheckedCanonicalPort, Coordinator},
     machine::Machine,
-    tls::{Entry, RETURN_SENTINEL},
+    tls::{Entry, RETURN_SENTINEL, TcbGuard},
 };
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 use nw_vulkan::schedule::{Binding, Operation, Scheduler};
@@ -77,6 +77,7 @@ fn guest_pointer_store_gpu_publication_and_guest_pointer_load_are_canonical() {
                 rsp: GuestVa(rsp),
                 args: [0; 6],
                 tp: GuestVa(0),
+                tcb: TcbGuard::NONE,
                 return_to: Some(RETURN_SENTINEL),
             };
             for index in 0..words {

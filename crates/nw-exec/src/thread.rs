@@ -134,7 +134,7 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         tag: u64,
     ) -> Result<Self, Error> {
         let mut slots = lock(pool);
-        coordinator.check_memory(slots.memory())?;
+        coordinator.bind_pool(slots.memory(), slots.tcb())?;
         let mut participant = coordinator.enter()?;
         let built = slots.start_entry_by(request, |at, bytes| participant.write(at, bytes));
         drop(slots);
@@ -160,10 +160,10 @@ impl<P: MemoryPort + 'static> GuestThread<P> {
         tag: u64,
     ) -> Result<Self, Error> {
         let mut slots = lock(pool);
-        coordinator.check_memory(slots.memory())?;
+        coordinator.bind_pool(slots.memory(), slots.tcb())?;
         let participant = coordinator.reserve(sealed)?;
         let built = coordinator.service(sealed, |access| {
-            slots.start_entry_by(request, |at, bytes| access.write(at, bytes))
+            slots.start_entry_by(request, |at, bytes| access.write_block(at, bytes))
         });
         drop(slots);
         Self::finish(pool, tag, participant, built)

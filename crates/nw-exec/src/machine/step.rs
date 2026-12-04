@@ -3,7 +3,7 @@ use super::{
     ir::{Op, Operand, Reg, mask},
     *,
 };
-use crate::coordinator::AtomicOp;
+use crate::{coordinator::AtomicOp, tls::TcbGuard};
 
 fn read<P: MemoryPort>(
     operand: Operand,
@@ -14,12 +14,17 @@ fn read<P: MemoryPort>(
         Operand::Vector(_) => Err(Error::UnsupportedInstruction),
         Operand::Reg(reg) => Ok(reg.get(&r.gpr)),
         Operand::Imm(value) => Ok(value),
-        Operand::Memory { width, .. } => load(p, operand.address(&r.gpr, r.fs, r.gs)?, width),
+        Operand::Memory { width, .. } => load(p, r, operand.address(&r.gpr, r.fs, r.gs)?, width),
     }
 }
-fn load<P: MemoryPort>(p: &mut Participant<P>, address: u64, width: usize) -> Result<u64, Error> {
+fn load<P: MemoryPort>(
+    p: &mut Participant<P>,
+    r: &Registers,
+    address: u64,
+    width: usize,
+) -> Result<u64, Error> {
     let mut bytes = [0; 8];
-    p.read(guest_range(address, width)?, &mut bytes[..width])?;
+    p.read(access(r.tcb, address, width, false)?, &mut bytes[..width])?;
     Ok(u64::from_le_bytes(bytes))
 }
 fn write<P: MemoryPort>(
@@ -34,7 +39,7 @@ fn write<P: MemoryPort>(
             Ok(())
         }
         Operand::Memory { width, .. } => p.write(
-            guest_range(operand.address(&r.gpr, r.fs, r.gs)?, width)?,
+            access(r.tcb, operand.address(&r.gpr, r.fs, r.gs)?, width, true)?,
             &value.to_le_bytes()[..width],
         ),
         _ => Err(Error::UnsupportedInstruction),
@@ -55,6 +60,7 @@ struct ScalarState {
     flags: u64,
     fs: u64,
     gs: u64,
+    tcb: TcbGuard,
 }
 
 fn commit_scalar(r: &mut Registers, next: &ScalarState) {
@@ -81,6 +87,7 @@ pub(super) fn execute<P: MemoryPort>(
         flags: r.flags,
         fs: r.fs,
         gs: r.gs,
+        tcb: r.tcb,
     };
     let a = i.operands.first().copied().unwrap_or(Operand::Imm(0));
     let b = i.operands.get(1).copied().unwrap_or(Operand::Imm(0));
@@ -107,17 +114,17 @@ pub(super) fn execute<P: MemoryPort>(
         Op::Push => {
             let value = read(a, p, r)?; // PUSH RSP/memory uses old RSP.
             let at = r.gpr[4].checked_sub(8).ok_or(Error::Stack)?;
-            p.write(guest_range(at, 8)?, &value.to_le_bytes())?;
+            p.write(access(r.tcb, at, 8, true)?, &value.to_le_bytes())?;
             next.gpr[4] = at;
         }
         Op::Pop => {
-            let value = load(p, r.gpr[4], 8)?;
+            let value = load(p, r, r.gpr[4], 8)?;
             next.gpr[4] = r.gpr[4].checked_add(8).ok_or(Error::Stack)?;
             // POP [RSP] uses incremented RSP; POP RSP overwrites it.
             write(a, p, &mut next, value)?;
         }
         Op::Leave => {
-            let value = load(p, r.gpr[5], 8)?;
+            let value = load(p, r, r.gpr[5], 8)?;
             next.gpr[4] = r.gpr[5].checked_add(8).ok_or(Error::Stack)?;
             next.gpr[5] = value;
         }
@@ -131,7 +138,7 @@ pub(super) fn execute<P: MemoryPort>(
                 m.target(target)?;
                 if matches!(i.op, Op::Call) {
                     let at = r.gpr[4].checked_sub(8).ok_or(Error::Stack)?;
-                    p.write(guest_range(at, 8)?, &i.next.to_le_bytes())?;
+                    p.write(access(r.tcb, at, 8, true)?, &i.next.to_le_bytes())?;
                     next.gpr[4] = at;
                 }
                 next.rip = target;
@@ -141,7 +148,7 @@ pub(super) fn execute<P: MemoryPort>(
             }
         }
         Op::Ret(extra) => {
-            let target = load(p, r.gpr[4], 8)?;
+            let target = load(p, r, r.gpr[4], 8)?;
             if target != crate::tls::RETURN_SENTINEL.0 {
                 m.target(target)?;
             }
@@ -175,7 +182,7 @@ pub(super) fn execute<P: MemoryPort>(
                 };
                 // Conservative indivisibility also for the unlocked forms.
                 p.atomic(
-                    guest_range(a.address(&r.gpr, r.fs, r.gs)?, width)?,
+                    access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
                     width,
                     op,
                 )?
@@ -221,7 +228,7 @@ pub(super) fn execute<P: MemoryPort>(
             let (result, flags) = match i.op {
                 Op::Add if i.locked => {
                     let old = p.atomic(
-                        guest_range(a.address(&r.gpr, r.fs, r.gs)?, width)?,
+                        access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
                         width,
                         AtomicOp::Add(value),
                     )?;
