@@ -307,6 +307,14 @@ fn the_internal_worker_refuses_to_run_without_the_bounded_job() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+/// The owner's pool and storage closed without error, on every outcome.
+fn assert_torn_down(text: &str) {
+    assert!(
+        text.contains(r#""pool_cleanup_failed":false,"storage_cleanup_failed":false"#),
+        "{text}"
+    );
+}
+
 /// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; ret`: one load through the
 /// object's GLOB_DAT slot.
 fn load(slot: u64) -> Vec<u8> {
@@ -322,6 +330,7 @@ fn a_manifest_object_is_bound_and_readable_during_the_run() {
     // Unsupplied, the object is a never-mapped deferred entry: the load faults.
     let text = report(&["--deferred-stops".as_ref(), input.0.as_os_str()]);
     assert!(text.contains(r#""class":"guest-memory-fault""#), "{text}");
+    assert_torn_down(&text);
     // Supplied by the catalog, it lives in the object region and the entry returns.
     let manifest = Temp::new(b"object StackGuard module 0x102 library 0x7 BCDEFGHIJKL\n");
     let text = report(&[
@@ -334,6 +343,7 @@ fn a_manifest_object_is_bound_and_readable_during_the_run() {
         text.contains(r#""stage":"run","class":"entry-returned""#),
         "{text}"
     );
+    assert_torn_down(&text);
 }
 
 /// `mov rcx,slot; mov rax,[rcx]; mov rax,[rax]; test rax,rax; jnz ret; ud2;
@@ -362,6 +372,7 @@ fn the_bound_stack_guard_is_initialized_before_guest_code_reads_it() {
         text.contains(r#""stage":"run","class":"entry-returned""#),
         "{text}"
     );
+    assert_torn_down(&text);
 }
 
 #[test]
@@ -383,4 +394,5 @@ fn a_process_name_object_without_a_program_name_is_refused_before_execution() {
     ] {
         assert!(text.contains(field), "{field} in {text}");
     }
+    assert_torn_down(&text);
 }
