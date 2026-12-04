@@ -31,24 +31,80 @@ pub struct Catalog {
     generation: u64,
     workspace: usize,
 }
-fn family(service: Service) -> u8 {
+/// The set of services one scope supplies: one bit per [`Service`]
+/// discriminant. Services past `Mask::BITS` do not build (see `fits`);
+/// widening this type is then the whole change.
+type Mask = u64;
+/// The abstract family of `service`, named by its leader: one of its own
+/// members, by convention the first declared. A new family is one new arm
+/// naming its own leader, so there is no family number to pick and two
+/// branches adding families cannot collide (`fits` checks the leader).
+const fn family(service: Service) -> Service {
     use Service::*;
     match service {
-        FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => 0,
-        EventCreate | EventSignal | EventWait | EventClose => 1,
-        MutexCreate | MutexLock | MutexTrylock | MutexUnlock | MutexClose => 2,
+        FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
+        EventCreate | EventSignal | EventWait | EventClose => EventCreate,
+        MutexCreate | MutexLock | MutexTrylock | MutexUnlock | MutexClose => MutexCreate,
         ThreadCreate | ThreadExit | ThreadJoin | ThreadDetach | ThreadSelf | KeyCreate
-        | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => 3,
-        PosixClockGettime => 4,
-        StaticTlsGetAddr => 5,
-        CxaExitRegister | CxaExitFinalize => 6,
+        | KeyDelete | KeySetValue | KeyGetValue | ErrnoLocation => ThreadCreate,
+        PosixClockGettime => PosixClockGettime,
+        StaticTlsGetAddr => StaticTlsGetAddr,
+        CxaExitRegister | CxaExitFinalize => CxaExitRegister,
     }
 }
-fn complete(f: u8) -> u32 {
-    Service::ALL
-        .iter()
-        .filter(|s| family(**s) == f)
-        .fold(0, |bits, s| bits | (1 << *s as u32))
+/// Whether every service fits the mask, `Service::ALL` is dense in
+/// declaration order (so the largest discriminant is `ALL.len() - 1`), and
+/// every family's leader is a member of that same family.
+const fn fits(all: &[Service], bits: u32) -> bool {
+    let mut i = 0;
+    while i < all.len() {
+        let leader = family(all[i]);
+        if all[i] as usize != i || family(leader) as usize != leader as usize {
+            return false;
+        }
+        i += 1;
+    }
+    all.len() <= bits as usize
+}
+// Adding a service past `Mask::BITS`, or naming a family by a service
+// outside it, fails the build.
+const _: () = assert!(
+    fits(&Service::ALL, Mask::BITS),
+    "Service::ALL must be dense and fit the catalog family Mask (widen Mask), \
+     and each family must be named by one of its own members"
+);
+/// The bit of the service at `index`, or `None` unless `index` is in
+/// `Service::ALL`. `fits` makes `ALL` dense, so a variant left out of it has
+/// an index `>= ALL.len()`: refusing it here keeps both the shift below
+/// `Mask::BITS` (no wrap onto another service's bit) and its family's index
+/// inside `COMPLETE` (no out-of-bounds panic in `complete`).
+const fn bit_at(index: usize) -> Option<Mask> {
+    if index < Service::ALL.len() {
+        Some(1 << index)
+    } else {
+        None
+    }
+}
+const fn bit(service: Service) -> Option<Mask> {
+    bit_at(service as usize)
+}
+/// The exact service set of each family, indexed by its leader's
+/// discriminant (other entries stay empty), built once at compile time.
+const COMPLETE: [Mask; Service::ALL.len()] = {
+    let mut complete = [0; Service::ALL.len()];
+    let mut i = 0;
+    while i < Service::ALL.len() {
+        let s = Service::ALL[i];
+        complete[family(s) as usize] |= bit(s).expect("fits");
+        i += 1;
+    }
+    complete
+};
+/// The members of the family led by `f`. O(1). In bounds for every `f` that
+/// is the family of a service `bit` accepted: that service is in `ALL`, and
+/// the `COMPLETE` build fails to compile if its leader is not.
+fn complete(f: Service) -> Mask {
+    COMPLETE[f as usize]
 }
 fn key(identity: Identity<'_>) -> ProviderKey<'_> {
     ProviderKey {
@@ -115,9 +171,9 @@ impl Catalog {
         while start < order.len() {
             let g = group(order[start]);
             let mut end = start;
-            let mut bits = 0;
+            let mut bits: Mask = 0;
             while end < order.len() && group(order[end]) == g {
-                bits |= 1 << handlers[order[end]].expect("checked handler") as u32;
+                bits |= bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?;
                 end += 1;
             }
             if bits != complete(g.0) {
