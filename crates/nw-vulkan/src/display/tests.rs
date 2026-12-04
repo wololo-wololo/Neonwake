@@ -676,13 +676,14 @@ fn buffers_follow_their_canonical_bytes_across_unrelated_topology_edits() {
         Err(Error::Stale)
     );
     f.memory.unmap(moved).unwrap();
-    let other_backing = f.memory.allocate(BUFFER as usize).unwrap();
+    // Another backing at the same offset.
+    let other_backing = f.memory.allocate(2 * BUFFER as usize).unwrap();
     let foreign = f
         .memory
         .map(
             ByteRange::new(GuestVa(BASE + BUFFER), BUFFER).unwrap(),
             other_backing,
-            0,
+            BUFFER,
             Protection::Read,
         )
         .unwrap();
