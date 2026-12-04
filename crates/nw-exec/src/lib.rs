@@ -102,6 +102,10 @@ pub enum Error {
     /// unqualified identifier, an unbalanced release, or runtime image
     /// lifecycle (docs/MODULE_LIFECYCLE.md). It is the run's first stop.
     ModuleLifecycle(services::modules::Refusal),
+    /// A guest called the C++ pure-virtual handler (`PureVirtualCall`),
+    /// which never returns: the program is terminated (#139). It is the
+    /// run's first stop.
+    PureVirtualCall,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -153,6 +157,7 @@ impl Error {
             Self::CallbackDepth => "callback-depth",
             Self::ExitInDestructor => "exit-in-destructor",
             Self::ModuleLifecycle(refusal) => refusal.reason.code(),
+            Self::PureVirtualCall => "pure-virtual-call",
         }
     }
 }

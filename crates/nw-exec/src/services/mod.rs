@@ -19,6 +19,7 @@ mod process_exit;
 mod reads;
 mod session;
 mod signature;
+pub mod support;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
