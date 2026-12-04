@@ -22,8 +22,15 @@ use super::marshal::checked;
 use super::{Signature, decode};
 use crate::Error;
 use crate::coordinator::{MemoryPort, Request, ServiceAccess};
-use nw_gpu::builder::{FLIP_DWORDS, Flip, event};
+use nw_gpu::builder::{EVENT_DWORDS, FLIP_DWORDS, Flip, event};
 use nw_memory::GuestVa;
+
+/// Dwords of the longest packet a builder appends.
+const MAX_DWORDS: usize = if FLIP_DWORDS > EVENT_DWORDS {
+    FLIP_DWORDS
+} else {
+    EVENT_DWORDS
+};
 
 /// Serves one builder call: `GpuCommandFlip`, `GpuCommandWaitSafe` or
 /// `GpuCommandEvent`. O(1): at most one record read and two writes, each
@@ -35,7 +42,7 @@ pub(super) fn serve<P: MemoryPort>(
     request: &Request,
 ) -> Result<Result<u64, Errno>, Error> {
     let args = decode(access, signature, request)?.map_err(|_| Error::UnsupportedProfile)?;
-    let mut packet = [0; FLIP_DWORDS];
+    let mut packet = [0; MAX_DWORDS];
     let packet = match service {
         Service::GpuCommandFlip => {
             packet = Flip {
@@ -73,11 +80,9 @@ fn append<P: MemoryPort>(
     record: GuestVa,
     packet: &[u32],
 ) -> Result<Result<u64, Errno>, Error> {
-    let mut words = [0; COMMAND_BUFFER_LEN as usize];
-    access.read(record, &mut words)?;
-    let (cursor, end) = words.split_at(8);
-    let cursor = u64::from_le_bytes(cursor.try_into().map_err(|_| Error::Host)?);
-    let end = u64::from_le_bytes(end.try_into().map_err(|_| Error::Host)?);
+    let mut fields = [[0; 8]; COMMAND_BUFFER_LEN as usize / 8];
+    access.read(record, fields.as_flattened_mut())?;
+    let [cursor, end] = fields.map(u64::from_le_bytes);
     let len = packet.len() * 4;
     let next = cursor
         .checked_add(len as u64)
@@ -92,7 +97,7 @@ fn append<P: MemoryPort>(
     if checked(access.check(GuestVa(cursor), len, true))?.is_err() {
         return Err(Error::UnsupportedProfile);
     }
-    let mut bytes = [0; FLIP_DWORDS * 4];
+    let mut bytes = [0; MAX_DWORDS * 4];
     for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(packet) {
         *chunk = word.to_le_bytes();
     }

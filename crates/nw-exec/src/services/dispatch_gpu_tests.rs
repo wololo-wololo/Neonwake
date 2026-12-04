@@ -985,6 +985,35 @@ fn builders_append_their_packets_and_advance_the_cursor() {
     assert!(around.0.iter().chain(&around.1).all(|&b| b == 0));
 }
 
+/// The boundaries are inclusive: a packet may end exactly at the buffer's
+/// end, and may end just before or start just after its own record.
+#[test]
+fn builders_fill_up_to_the_end_and_around_their_record() {
+    let m = memory();
+    let mut s = Session::new(&m);
+    let worker = s.spawn(|g| {
+        let event = |g: &mut Guest| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]);
+        let mut cursors = Vec::new();
+        g.begin(COMMANDS, COMMANDS + 28);
+        g.set_flip(1, 0, 8, 0)?;
+        cursors.push(g.cursor());
+        g.begin(CB - 8, CB + 0x100);
+        event(g)?;
+        cursors.push(g.cursor());
+        g.begin(CB + 16, CB + 0x100);
+        event(g)?;
+        cursors.push(g.cursor());
+        let packets = (g.read(COMMANDS, 28), g.read(CB - 8, 8), g.read(CB + 16, 8));
+        Ok::<_, Error>((cursors, packets))
+    });
+    s.run(|| worker.is_finished()).unwrap();
+    let (cursors, packets) = worker.join().unwrap().unwrap();
+    assert_eq!(cursors, [COMMANDS + 28, CB, CB + 24]);
+    assert_eq!(packets.0, words(&flip_words(1, 0, 8, 0)));
+    assert_eq!(packets.1, words(&[EVENT_HEADER, 0x2e]));
+    assert_eq!(packets.2, packets.1);
+}
+
 /// A builder that cannot append exactly what was asked stops the session
 /// with nothing written: the title reads no builder answer, so an error
 /// would drop the command from the submission.
@@ -994,7 +1023,7 @@ fn builder_refusals_stop_the_session_with_nothing_written() {
     let flip: fn(&mut Guest) -> Result<i64, Error> = |g| g.set_flip(1, 0, 8, 0);
     let event: fn(&mut Guest) -> Result<i64, Error> =
         |g| g.call(Service::GpuCommandEvent, &[CB, 0x2e, 0]);
-    let cases: [Case; 13] = [
+    let cases: [Case; 14] = [
         // A flip one dword short of room, a misaligned cursor, a cursor
         // past the end, one whose packet would wrap the address space.
         (Some((COMMANDS, COMMANDS + 24)), flip),
@@ -1014,8 +1043,11 @@ fn builder_refusals_stop_the_session_with_nothing_written() {
         (Some((COMMANDS, COMMANDS + 0x100)), |g| {
             g.call(Service::GpuCommandEvent, &[CB, 0x2e, 1])
         }),
-        // A null or read-only record, for any builder.
+        // A null, unmapped or read-only record, for any builder.
         (None, |g| g.call(Service::GpuCommandFlip, &[0, 1, 0, 8, 0])),
+        (None, |g| {
+            g.call(Service::GpuCommandFlip, &[HOLE, 1, 0, 8, 0])
+        }),
         (None, |g| g.call(Service::GpuCommandWaitSafe, &[0, 1, 0])),
         (None, |g| g.call(Service::GpuCommandEvent, &[ROM, 0x2e, 0])),
     ];

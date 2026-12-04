@@ -302,7 +302,9 @@ non-zero last event argument.
   performed by the executor in command order, because the per-frame present
   writes its flip into the draw command buffer rather than calling the flip
   service, and a NOP is skipped by any reader that does not know it, so the
-  packet cannot be mistaken for hardware work (enforced by
+  packet cannot be mistaken for hardware work. Residual risk: a guest NOP
+  whose first payload dword happens to be the signature is now a flip (or
+  malformed) instead of being skipped (enforced by
   `a_flip_decodes_in_command_order_between_other_commands`,
   `a_flip_is_graphics_only_and_never_shortened_or_padded`,
   `a_flip_in_the_commands_shows_the_work_before_it_and_not_after`,
@@ -321,16 +323,30 @@ non-zero last event argument.
   `builder_refusals_stop_the_session_with_nothing_written`). Residual risk:
   the builders' return convention is not decoded; they answer 0.
 - Decision: a flip the display refuses (closed display, unregistered or
-  stale buffer, a negative index other than -1) stops the session after
+  stale buffer, a negative index other than -1, or a buffer a CPU writer
+  holds, which a direct flip answers as busy) stops the session after
   every earlier command published, because the submission has no answer to
-  carry it; a host memory failure stays one (enforced by
+  carry it, even a transient one; a host memory failure stays one (enforced by
   `a_refused_in_stream_flip_stops_the_submission_at_the_flip`,
   `a_built_flip_the_display_refuses_stops_the_session_after_earlier_commands`
   and `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`).
 - Decision: a flip in a submission counts that submission (`Flip::after`),
   because its earlier commands published before it and its later ones run
-  after it (enforced by
-  `a_flip_in_the_commands_shows_the_work_before_it_and_not_after`).
+  after it. A refused submission issues no number, so a flip it performed
+  before the refusal counts the next submission's number; counting the
+  refused submission instead would report it complete (enforced by
+  `a_flip_in_the_commands_shows_the_work_before_it_and_not_after` and
+  `a_refused_in_stream_flip_stops_the_submission_at_the_flip`).
+- Decision: an in-stream flip's mode is carried, not interpreted, as for
+  the direct flip service, because flips are accepted at once and no host
+  presentation or vblank timing exists to apply it to (enforced by
+  `builders_append_their_packets_and_advance_the_cursor`, which pins the
+  mode written, and `built_flips_present_each_frame_in_command_order`, whose
+  flips are accepted at once whatever their mode).
+- Decision: `nw-gpu` is a regular `nw-exec` dependency, no longer behind
+  the `gpu` feature, because the builders encode its packets and must run
+  without a device; it has no Vulkan dependency (enforced by the builder
+  tests, which run without the feature).
 - Decision: "wait until safe for rendering" is a documented no-op that
   appends nothing, because a flip is accepted at once, nothing is ever
   pending, and nothing reads a buffer after its flip: the flip records the
@@ -394,7 +410,8 @@ Displays and buffers are fixed arrays, so nothing grows per frame.
 - `a_refused_in_stream_flip_stops_the_submission_at_the_flip`: a closed
   display, an unregistered index and an index below -1 stop the submission
   at the flip with the write before it published and the one after it not;
-  a flip on the compute queue is refused when decoded.
+  a flip performed before a refused flip stays and counts the next
+  submission's number; a flip on the compute queue is refused when decoded.
 
 `crates/nw-vulkan/tests/submission.rs` adds
 `a_flip_without_a_display_is_refused_after_the_work_before_it`.
@@ -449,7 +466,9 @@ validation and synchronization validation on, and no validation message.
   pins every appended word, the cursor and that nothing else is written
   (wait-until-safe appends nothing; the upper bits of 32-bit arguments are
   dropped), and `builder_refusals_stop_the_session_with_nothing_written`
-  covers 13 refusals.
+  covers 14 refusals. `builders_fill_up_to_the_end_and_around_their_record`
+  pins the inclusive bounds: a packet ending exactly at the end, just
+  before its record or starting just after it is accepted.
 
 `crates/nw-exec/src/services/gpu_tests.rs` pins the records, the compute
 queue words, the format table and the error table without a device.

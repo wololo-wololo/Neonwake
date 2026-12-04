@@ -100,4 +100,6 @@ fn a_flip_is_not_shader_work_so_later_buffers_still_fetch() {
     .unwrap();
     assert_eq!(ops.len(), 2);
     assert_eq!(ops[0], Op::Flip(FLIP));
+    let target = ByteRange::new(GuestVa(TARGET), 4).unwrap();
+    assert!(matches!(&ops[1], Op::WriteData { dst, .. } if *dst == target));
 }

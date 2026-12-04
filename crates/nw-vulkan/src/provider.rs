@@ -228,7 +228,9 @@ impl Provider {
     /// so this is the commands' fetch point. A flip the commands carry is
     /// [`Provider::show`] at its place in that order; its refusal is
     /// [`submission::Error::Flip`]. Returns the submission number and what
-    /// it did; on failure nothing after the refused command ran.
+    /// it did; on failure nothing after the refused command ran, and the
+    /// number is not issued: the next submission takes it, so a flip the
+    /// refused submission performed counts that next submission too.
     pub fn submit(
         &mut self,
         queue: Queue,

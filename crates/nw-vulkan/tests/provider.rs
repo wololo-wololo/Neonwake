@@ -338,13 +338,24 @@ fn an_in_stream_flip_records_the_version_between_the_writes_around_it() {
         p.register_buffer(display, 0, GuestVa(FRAME), ATTRIBUTES)
             .unwrap();
         let before = version(&m);
+        // No release before the flip: only the flip's own flush publishes
+        // the dispatch before it.
+        let v = |base| buffer_descriptor(base, 4, PIXELS, 0x1101_6FAC);
         let words = [
-            commands(10, 1),
+            compute_program(CODE, [64, 1, 1], 0, rsrc2(9, [true, false, false], 1, 0)),
+            user_data(&[&v(SOURCE)[..], &v(FRAME)[..], &[10]].concat()),
+            dispatch([2, 1, 1], false),
             flip(display, 0, 7),
             write_data(FRAME, &[0xDEAD]),
         ]
         .concat();
-        let (id, _) = draw(&mut p, &m, &words).unwrap();
+        let (id, report) = draw(&mut p, &m, &words).unwrap();
+        assert_eq!(report.flips, [6]);
+        assert_eq!(
+            report.tokens.len(),
+            2,
+            "one batch before the flip, one after"
+        );
         let flip = p.flip_status(display).unwrap().1.unwrap();
         assert_eq!((flip.argument, flip.after), (7, id));
         let shown = flip.shown.unwrap();
@@ -388,6 +399,19 @@ fn a_refused_in_stream_flip_stops_the_submission_at_the_flip() {
             assert_eq!(read(&m, FLAG, 1), [n]);
         }
         assert_eq!(p.flip_status(display).unwrap(), (0, None));
+        // A flip before the refused command stays performed and counts the
+        // number the refused submission did not take, which the next
+        // submission does.
+        let words = [flip(display, 0, 5), flip(display + 1, 0, 6)].concat();
+        assert!(matches!(
+            draw(&mut p, &m, &words),
+            Err(Error::Execute(submission::Error::Flip { command: 1, .. }))
+        ));
+        let (count, last) = p.flip_status(display).unwrap();
+        let last = last.unwrap();
+        assert_eq!((count, last.argument), (1, 5));
+        let (next, _) = draw(&mut p, &m, &write_data(FLAG, &[0])).unwrap();
+        assert_eq!(last.after, next);
         m.write_exact(GuestVa(COMMANDS), &bytes(&flip(display, 0, 0)))
             .unwrap();
         match p.submit(Queue::Compute, GuestVa(COMMANDS), 7) {

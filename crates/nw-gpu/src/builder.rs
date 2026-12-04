@@ -17,7 +17,6 @@
 //!   event index 0, in AMD's public packet layout.
 
 use crate::pm4::op;
-use crate::type3_header;
 
 /// The first payload dword of a flip packet ("NWFL").
 pub const FLIP_SIGNATURE: u32 = u32::from_be_bytes(*b"NWFL");
@@ -79,16 +78,20 @@ const fn nop_header() -> u32 {
     crate::pm4::make_unchecked(FLIP_DWORDS as u32, op::NOP, 0)
 }
 
-/// The `EVENT_WRITE` packet of `event`, or `None` unless it is one of
-/// [`EVENTS`]. O(1).
-pub fn event(event: u32) -> Option<[u32; 2]> {
-    let header = type3_header(2, op::EVENT_WRITE, 0, false, false).ok()?;
+/// Dwords of an event packet, header included.
+pub const EVENT_DWORDS: usize = 2;
+
+/// The `EVENT_WRITE` packet of `event` (index 0), or `None` unless it is
+/// one of [`EVENTS`]. O(1).
+pub fn event(event: u32) -> Option<[u32; EVENT_DWORDS]> {
+    let header = crate::pm4::make_unchecked(EVENT_DWORDS as u32, op::EVENT_WRITE, 0);
     EVENTS.contains(&event).then_some([header, event])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::type3_header;
 
     #[test]
     fn a_flip_round_trips_through_its_packet() {
