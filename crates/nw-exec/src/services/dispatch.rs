@@ -126,15 +126,24 @@ pub enum Service {
     /// `(...) -> 0`: a debug registration, which no output follows.
     GpuDebugRegister,
     /// `(command buffer, display, buffer index or -1 for blank, flip mode,
-    /// argument) -> 0`: appends a flip to the draw command buffer, performed
-    /// when the submission reaches it (docs/GPU_PROVIDERS.md).
+    /// argument) -> packet`: appends a flip to the draw command buffer,
+    /// performed when the submission reaches it. Every builder answers the
+    /// address it wrote at (docs/GPU_PROVIDERS.md).
     GpuCommandFlip,
-    /// `(command buffer, display, buffer index) -> 0`: appends nothing, since
-    /// no flipped buffer is ever still being shown.
+    /// `(command buffer, display, buffer index) -> packet`: appends nothing,
+    /// since no flipped buffer is ever still being shown.
     GpuCommandWaitSafe,
-    /// `(command buffer, event, 0) -> 0`: appends an addressless cache
-    /// flush event of the modelled set.
+    /// `(command buffer, event, 0) -> packet`: appends an addressless event
+    /// of the modelled set.
     GpuCommandEvent,
+    /// `(command buffer, dwords) -> packet`: appends NOPs filling exactly
+    /// `dwords` dwords (none for 0).
+    GpuCommandNop,
+    /// `(command buffer) -> packet`: appends a prefetch parser stall.
+    GpuCommandStall,
+    /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
+    /// dwords at `address`, with no command buffer.
+    GpuCommandSetNop,
 }
 
 /// Bytes of the display buffer attribute record.
@@ -145,8 +154,8 @@ pub const BUFFER_ENTRY_LEN: u32 = 0x20;
 pub const FLIP_STATUS_LEN: u32 = 0x40;
 /// Bytes of a submission record.
 pub const SUBMISSION_LEN: u32 = 16;
-/// Bytes of a command-buffer record: the cursor and the end address.
-pub const COMMAND_BUFFER_LEN: u32 = 16;
+/// Bytes of the guest's command-buffer object (`services::commands`).
+pub const COMMAND_BUFFER_LEN: u32 = 0x38;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -195,7 +204,7 @@ const SUBMISSION: Arg = Arg::In {
     len: Len::Fixed(SUBMISSION_LEN),
     null: Null::Rejected,
 };
-/// A command-buffer record, read and advanced by the builder services
+/// A guest command-buffer object, read and advanced by the builder services
 /// through service access; checked writable, never staged.
 const COMMAND_BUFFER: Arg = Arg::Buffer {
     len: Len::Fixed(COMMAND_BUFFER_LEN),
@@ -222,7 +231,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 47] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -267,6 +276,9 @@ impl Service {
         Self::GpuCommandFlip,
         Self::GpuCommandWaitSafe,
         Self::GpuCommandEvent,
+        Self::GpuCommandNop,
+        Self::GpuCommandStall,
+        Self::GpuCommandSetNop,
     ];
 
     /// Whether this is a GPU submission or display service, run over the
@@ -292,7 +304,12 @@ impl Service {
     pub const fn is_command(self) -> bool {
         matches!(
             self,
-            Self::GpuCommandFlip | Self::GpuCommandWaitSafe | Self::GpuCommandEvent
+            Self::GpuCommandFlip
+                | Self::GpuCommandWaitSafe
+                | Self::GpuCommandEvent
+                | Self::GpuCommandNop
+                | Self::GpuCommandStall
+                | Self::GpuCommandSetNop
         )
     }
 
@@ -390,9 +407,14 @@ impl Service {
             Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
             // No argument is read: the registration has no effect.
             Self::GpuDebugRegister => signature(&[], STATUS),
-            Self::GpuCommandFlip => signature(&[COMMAND_BUFFER, I32, I32, I32, I64], STATUS),
-            Self::GpuCommandWaitSafe => signature(&[COMMAND_BUFFER, I32, I32], STATUS),
-            Self::GpuCommandEvent => signature(&[COMMAND_BUFFER, U32, U32], STATUS),
+            // A builder answers a guest address, never an error.
+            Self::GpuCommandFlip => signature(&[COMMAND_BUFFER, I32, I32, I32, I64], WORD),
+            Self::GpuCommandWaitSafe => signature(&[COMMAND_BUFFER, I32, I32], WORD),
+            Self::GpuCommandEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandNop => signature(&[COMMAND_BUFFER, U32], WORD),
+            Self::GpuCommandStall => signature(&[COMMAND_BUFFER], WORD),
+            // The address is checked by the service, for the NOPs' length.
+            Self::GpuCommandSetNop => signature(&[U64, U32], WORD),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -1257,7 +1279,10 @@ impl Dispatcher {
             // `serve` runs these through `super::commands`.
             | Service::GpuCommandFlip
             | Service::GpuCommandWaitSafe
-            | Service::GpuCommandEvent => Err(Error::Host),
+            | Service::GpuCommandEvent
+            | Service::GpuCommandNop
+            | Service::GpuCommandStall
+            | Service::GpuCommandSetNop => Err(Error::Host),
             // A debug registration has no effect and reads no argument; the
             // title checks none of its answers (docs/GPU_PROVIDERS.md).
             Service::GpuDebugRegister => Ok(Ok(0)),

@@ -2,14 +2,19 @@
 //! graphics queue, refused elsewhere or when malformed, and not shader work.
 
 use nw_gpu::authoring::{packet, write_data};
-use nw_gpu::builder::{FLIP_SIGNATURE, Flip};
+use nw_gpu::builder::{
+    CS_PARTIAL_FLUSH, EVENTS, FLIP_DWORDS, FLIP_SIGNATURE, Flip, MAX_NOP_DWORDS, NOP_FIRST, STALL,
+    event, nops,
+};
 use nw_gpu::decode::{Op, Queue, Reason, decode};
 use nw_gpu::pm4::op;
 use nw_memory::{ByteRange, GuestVa, Memory, Protection};
 
 const BUFFER: u64 = 0x10000;
 const CALLED: u64 = 0x10800;
-const TARGET: u64 = 0x20000;
+const TARGET: u64 = 0x40000;
+/// Room for the longest padding test: one maximal NOP and more.
+const BUFFER_BYTES: u64 = 0x20000;
 
 const FLIP: Flip = Flip {
     display: 1,
@@ -19,11 +24,11 @@ const FLIP: Flip = Flip {
 };
 
 fn memory() -> Memory {
-    let m = Memory::new(1 << 16);
-    for base in [BUFFER, TARGET] {
-        let b = m.allocate(4096).unwrap();
+    let m = Memory::new(1 << 20);
+    for (base, len) in [(BUFFER, BUFFER_BYTES), (TARGET, 4096)] {
+        let b = m.allocate(len as usize).unwrap();
         m.map(
-            ByteRange::new(GuestVa(base), 4096).unwrap(),
+            ByteRange::new(GuestVa(base), len).unwrap(),
             b,
             0,
             Protection::ReadWrite,
@@ -102,4 +107,60 @@ fn a_flip_is_not_shader_work_so_later_buffers_still_fetch() {
     assert_eq!(ops[0], Op::Flip(FLIP));
     let target = ByteRange::new(GuestVa(TARGET), 4).unwrap();
     assert!(matches!(&ops[1], Op::WriteData { dst, .. } if *dst == target));
+}
+
+/// Every packet the builders write decodes as the command it stands for:
+/// each event in place, the stall and the padding skipped, on the queues
+/// the hardware takes them on.
+#[test]
+fn every_builder_packet_decodes_as_its_command() {
+    let m = memory();
+    let events: Vec<u32> = EVENTS
+        .iter()
+        .flat_map(|&(e, _)| event(e).unwrap())
+        .collect();
+    let ops = run(&m, Queue::Graphics, &[events, STALL.to_vec()].concat()).unwrap();
+    let decoded: Vec<_> = EVENTS
+        .iter()
+        .map(|&(event, _)| Op::Event { event })
+        .collect();
+    assert_eq!(ops, decoded);
+    // Only the compute partial flush runs on compute; the stall needs the
+    // graphics prefetch parser.
+    assert_eq!(
+        run(&m, Queue::Compute, &event(CS_PARTIAL_FLUSH).unwrap()).unwrap(),
+        [Op::Event {
+            event: CS_PARTIAL_FLUSH
+        }]
+    );
+    assert_eq!(
+        run(&m, Queue::Compute, &STALL),
+        Err(Reason::WrongQueue {
+            opcode: op::PFP_SYNC_ME
+        })
+    );
+    // Padding of any length is skipped and ends exactly where it should:
+    // a write after it still decodes. A stale flip under the padding is
+    // not revived, because its first payload dword is written.
+    for dwords in [1u32, 2, 7, 8, 300, MAX_NOP_DWORDS + 1] {
+        let mut words = vec![0; dwords as usize];
+        for chunk in words.chunks_mut(FLIP_DWORDS) {
+            let n = chunk.len();
+            chunk.copy_from_slice(&FLIP.encode()[..n]);
+        }
+        for (at, header) in nops(dwords) {
+            words[at as usize] = header;
+            if let Some(first) = words.get_mut(at as usize + 1)
+                && nw_gpu::pm4::packet_size(header) > 1
+            {
+                *first = NOP_FIRST;
+            }
+        }
+        words.extend(write_data(TARGET, &[dwords]));
+        for queue in [Queue::Graphics, Queue::Compute] {
+            let ops = run(&m, queue, &words).unwrap();
+            assert_eq!(ops.len(), 1, "{dwords} {queue:?}");
+            assert!(matches!(ops[0], Op::WriteData { .. }), "{dwords}");
+        }
+    }
 }

@@ -171,7 +171,9 @@ checked against a naive model on 12,800 random operations.
 `crates/nw-gpu/tests/flip.rs` decodes the builder's flip between other
 commands (an unsigned NOP of the same length stays skipped), refuses it on the
 compute queue and at any other length, and fetches a called buffer after it,
-since a flip is not shader work. `tests/event_modes.rs` pins the accepted
+since a flip is not shader work, and decodes every builder packet (each
+event, the stall, and padding of 1 to 0x4001 dwords over a stale flip on both
+queues) as its command. `tests/event_modes.rs` pins the accepted
 event set over both queues, all 64 event types and all 16 indices.
 
 On the author's pre-review revision, 40 deliberate mistakes were made in the decoder, one at a time, and a test
