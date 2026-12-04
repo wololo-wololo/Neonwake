@@ -110,6 +110,7 @@ pub(super) fn plan<'a>(
         memory_capacity: cost.logical_bytes,
         object_bytes: 0,
         logical_limit: limits.logical,
+        runtime_headroom: 0,
         inspection: budget.usage,
         _workspace: workspace,
     })

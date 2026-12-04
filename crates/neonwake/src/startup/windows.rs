@@ -871,7 +871,7 @@ fn plan_inputs(buffers: &[Vec<u8>], headroom: usize) -> Result<SparseProcessPlan
     if headroom == 0 {
         return Ok(plan);
     }
-    plan.with_memory_headroom(headroom).map_err(plan_reason)
+    plan.with_runtime_headroom(headroom).map_err(plan_reason)
 }
 
 fn plan_reason(error: sparse::Error) -> Reason {

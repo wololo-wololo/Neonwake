@@ -597,7 +597,11 @@ impl<'a> SparseProcessPlan<'a> {
             self.memory_capacity = self
                 .memory_capacity
                 .checked_add(len)
-                .filter(|total| *total <= self.logical_limit)
+                .filter(|total| {
+                    total
+                        .checked_sub(self.runtime_headroom)
+                        .is_some_and(|image| image <= self.logical_limit)
+                })
                 .ok_or(Error::Limit)?;
             self.object_bytes = len;
             usage.object_bytes = len;

@@ -94,8 +94,15 @@ Only the raw prefix (`raw_magic`, `raw_revision`, `raw_sdk_version`) and the
 relocated-field list are typed. Every other byte stays opaque.
 `StartupOwner::read_parameter` reads live canonical bytes, bounds-checked to
 the envelope, and refuses a range issued by another owner (`StaleCapability`).
-A process-parameter getter would return `range().start()`; qualifying that
-getter belongs to the CRT provider work, not to this contract.
+The `ProcessParameters` service returns `range().start()` from that same
+admitted main envelope. Each call checks canonical-memory identity, mapping
+generation and readability in the sealed service epoch. An absent envelope
+refuses with `UnsupportedProfile`; it does not fabricate a block. This is a
+constant-space view of loader-owned storage, with no copied parameter bytes.
+The no-argument pointer result follows the public
+[process getter implementation](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/kernel/process.cpp).
+The authored launcher regression loads the SDK word through the returned guest
+pointer and separately verifies that an absent envelope refuses.
 
 ## Session
 
@@ -157,3 +164,86 @@ indexes code bytes, so admission does not grow with code size.
 - Parameter semantics (magic, revision, SDK compatibility, pointed-to data) are
   not validated. Data-object import storage (#130) and caller TCB/ABI evidence
   (#140) are separate owners.
+
+
+## Application heap registration
+
+`ApplicationHeapSet(table)` retains the guest address of the live ten-pointer
+allocator table, replacing the prior registration; null clears it. The entire
+80-byte table must be readable before registration changes. No host pointer is
+created, no table copy is made, and registration itself invokes no callback.
+The signature is void, following the public
+[registration implementation](https://github.com/shadps4-emu/shadPS4/blob/v.0.10.0/src/core/libraries/kernel/memory.cpp)
+and [table declaration](https://github.com/shadps4-emu/shadPS4/blob/v.0.10.0/src/core/linker.h).
+The retained address is exposed for inspection. Current fixed-pool startup and
+static TLS need no application-heap allocation; dynamic TLS and module loading
+remain unsupported. A future consumer must read the live slots through checked
+access and invoke them through guest callback execution, never call a host
+function pointer or silently substitute another allocator. Registration costs
+O(log M) validation for M mappings and O(1) retained storage.
+
+
+## Disabled sanitizer profile
+
+`SanitizerNewReplacements` and `SanitizerMallocReplacements` take no arguments
+and return a null guest pointer. This startup profile has no sanitizer runtime
+or replacement allocator installed; the guest retains its own allocator.
+No success status or replacement object is fabricated. These are separate
+single-service families, enabled only by exact private manifest bindings.
+The current [AnyPS5 implementation](https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libkernel/System/src/Sanitizer.cpp)
+and its [measurement notes](https://github.com/boykopovar/AnyPS5/blob/main/docs/dev/debt/libkernel.md)
+report null for a sanitizer-disabled payload process. That is a diagnostic
+profile reference, not proof for every title process or active sanitizer.
+The launcher regression branches on the actual returned guest pointer and
+traps on a non-null result. Each query is O(1), with no allocation or guest copy.
+
+
+## Heap-trace state
+
+`HeapTraceInfo(record)` writes the 32-byte record's `getSegmentInfo` word at
+byte 12 as zero and returns mask/table pointers at bytes 16 and 24, preserving
+its size and flags. The [public record and provider](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/libc_internal/libc_internal_memory.cpp)
+define a writable zero-initialized 64-bit mask and 64 64-bit state slots.
+This is shared process state, not per-call scratch storage; guest writes persist.
+No host tracing callback is advertised.
+
+Before coordinator creation, the launcher prepares one 16 KiB page in an exact
+link-time reservation outside the pool and module slots. StartupOwner charges
+this against remaining headroom; the private image closes its backing and
+mapping along with all other process storage. A failed map releases its newly
+allocated backing. Repeated preparation and preparation after coordinator
+creation refuse. The handler checks canonical identity, mapping generation and
+all 520 bytes' writability, then checks the complete output before copying it.
+Without prepared storage the service refuses. Preparation is bounded by mapping
+validation; each call costs O(log M) validation and a fixed 20-byte output copy.
+The authored CLI test writes through both returned pointers, verifies the last
+state-table entry across a second call, and requires clean process cleanup.
+
+
+`HardwareEnhancedAvailable() -> int` reports zero for this base diagnostic
+hardware profile: enhanced hardware is not offered. This follows the no-argument
+query in the public [process implementation](https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libkernel/System/src/Process.cpp).
+It describes guest capability, not the host GPU model. The same guest-branch
+regression checks its zero result. No enhanced-mode activation service is bound.
+
+## Launcher memory services
+
+The diagnostic launcher installs the existing canonical `Vm` before running
+initializers. Its explicit arena is the 64–128 GiB guest window; link-time
+reservation and `Vm::new` both reject overlapping images. A module whose
+4 GiB placement slot overlaps this window is refused, never moved silently.
+The diagnostic direct budget is 1,536 MiB and flexible budget is 64 MiB. Plan
+headroom includes both the direct budget and the flexible backing-retention
+factor, plus 64 MiB for stacks, TLS and runtime data. Virtual reservation itself
+commits no backing. These are bounded launcher choices, not retail capacity
+claims. The image owner closes all canonical storage after dispatcher shutdown.
+An authored CLI fixture reserves a page, replaces it with flexible storage,
+reads/writes it through guest instructions and unmaps it before returning.
+
+Runtime headroom uses the explicit `with_runtime_headroom` profile (maximum
+2 GiB), while the original 512 MiB input-image logical limit and any lowered
+caller limit still apply to LOADs and resolver objects. The old
+`with_memory_headroom` API retains its combined image/headroom ceiling.
+The launcher requests 1,728 MiB runtime capacity and keeps its 4 GiB worker
+commit limit. Capacity selection creates no backing; allocation remains checked
+by canonical Memory and VM's separate direct/flexible budgets.

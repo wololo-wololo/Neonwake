@@ -81,6 +81,24 @@ pub enum Service {
     MutexUnlock,
     /// `(handle) -> 0`.
     MutexClose,
+    /// `(attribute slot out) -> kernel status`, creating default pthread attributes.
+    KernelMutexAttrInit,
+    /// `(attribute slot in/out) -> kernel status`, invalidating the handle.
+    KernelMutexAttrDestroy,
+    /// `(attribute slot, type: int) -> kernel status`.
+    KernelMutexAttrSetType,
+    /// `(attribute slot, type out) -> kernel status`.
+    KernelMutexAttrGetType,
+    /// `(mutex slot out, attributes slot or null, name or null) -> kernel status`.
+    KernelMutexInit,
+    /// `(mutex slot in/out) -> kernel status`.
+    KernelMutexDestroy,
+    /// `(mutex slot) -> kernel status`, blocking until acquired.
+    KernelMutexLock,
+    /// `(mutex slot) -> kernel status`, refusing a busy mutex.
+    KernelMutexTrylock,
+    /// `(mutex slot) -> kernel status`, releasing one recursion level.
+    KernelMutexUnlock,
     /// `(entry, arg, attributes or null) -> thread handle`, answered in the
     /// creator's sealed epoch once the driver started the thread.
     ThreadCreate,
@@ -377,6 +395,24 @@ pub enum Service {
     /// `(compute command buffer, cache actions, base, size, poll interval)
     /// -> packet`: appends an `ACQUIRE_MEM` over the requested range.
     GpuCommandComputeAcquire,
+    /// `() -> guest pointer` to the admitted main process-parameter envelope.
+    ProcessParameters,
+    /// `(table or null) -> void`, retaining ten guest allocator callback slots.
+    ApplicationHeapSet,
+    /// `() -> null`: no sanitizer allocator replacement is installed.
+    SanitizerNewReplacements,
+    /// `() -> null`: no sanitizer malloc replacement is installed.
+    SanitizerMallocReplacements,
+    /// `(record out) -> void`, returning persistent heap-trace state pointers.
+    HeapTraceInfo,
+    /// `(mutex slot) -> positive errno or zero`.
+    PosixMutexLock,
+    /// `(mutex slot) -> positive errno or zero`.
+    PosixMutexUnlock,
+    /// `() -> 0`: the diagnostic hardware profile has no enhanced mode.
+    HardwareEnhancedAvailable,
+    /// Broadcast on a checked condition variable with no admitted waiters.
+    PosixCondBroadcast,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
@@ -599,7 +635,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 126] = [
+    pub const ALL: [Self; 144] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -616,6 +652,15 @@ impl Service {
         Self::MutexTrylock,
         Self::MutexUnlock,
         Self::MutexClose,
+        Self::KernelMutexAttrInit,
+        Self::KernelMutexAttrDestroy,
+        Self::KernelMutexAttrSetType,
+        Self::KernelMutexAttrGetType,
+        Self::KernelMutexInit,
+        Self::KernelMutexDestroy,
+        Self::KernelMutexLock,
+        Self::KernelMutexTrylock,
+        Self::KernelMutexUnlock,
         Self::ThreadCreate,
         Self::ThreadExit,
         Self::ThreadJoin,
@@ -726,6 +771,15 @@ impl Service {
         Self::GpuCommandSetNop,
         Self::GpuCommandComputeEvent,
         Self::GpuCommandComputeAcquire,
+        Self::ProcessParameters,
+        Self::ApplicationHeapSet,
+        Self::SanitizerNewReplacements,
+        Self::SanitizerMallocReplacements,
+        Self::HeapTraceInfo,
+        Self::PosixMutexLock,
+        Self::PosixMutexUnlock,
+        Self::HardwareEnhancedAvailable,
+        Self::PosixCondBroadcast,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
@@ -842,10 +896,41 @@ impl Service {
         })
     }
 
+    fn posix_pthread(self) -> bool {
+        matches!(
+            self,
+            Self::PosixMutexLock | Self::PosixMutexUnlock | Self::PosixCondBroadcast
+        )
+    }
+
+    pub(super) fn kernel_pthread(self) -> bool {
+        matches!(
+            self,
+            Self::KernelMutexAttrInit
+                | Self::KernelMutexAttrDestroy
+                | Self::KernelMutexAttrSetType
+                | Self::KernelMutexAttrGetType
+                | Self::KernelMutexInit
+                | Self::KernelMutexDestroy
+                | Self::KernelMutexLock
+                | Self::KernelMutexTrylock
+                | Self::KernelMutexUnlock
+        )
+    }
+
     /// The stable repository name a provider manifest selects this service by.
     /// It is the variant name, never a console identity. O(1).
     pub fn name(self) -> &'static str {
         match self {
+            Self::SanitizerNewReplacements => "SanitizerNewReplacements",
+            Self::SanitizerMallocReplacements => "SanitizerMallocReplacements",
+            Self::PosixMutexLock => "PosixMutexLock",
+            Self::PosixMutexUnlock => "PosixMutexUnlock",
+            Self::HardwareEnhancedAvailable => "HardwareEnhancedAvailable",
+            Self::PosixCondBroadcast => "PosixCondBroadcast",
+            Self::HeapTraceInfo => "HeapTraceInfo",
+            Self::ApplicationHeapSet => "ApplicationHeapSet",
+            Self::ProcessParameters => "ProcessParameters",
             Self::FileOpen => "FileOpen",
             Self::FileClose => "FileClose",
             Self::FileRead => "FileRead",
@@ -862,6 +947,15 @@ impl Service {
             Self::MutexTrylock => "MutexTrylock",
             Self::MutexUnlock => "MutexUnlock",
             Self::MutexClose => "MutexClose",
+            Self::KernelMutexAttrInit => "KernelMutexAttrInit",
+            Self::KernelMutexAttrDestroy => "KernelMutexAttrDestroy",
+            Self::KernelMutexAttrSetType => "KernelMutexAttrSetType",
+            Self::KernelMutexAttrGetType => "KernelMutexAttrGetType",
+            Self::KernelMutexInit => "KernelMutexInit",
+            Self::KernelMutexDestroy => "KernelMutexDestroy",
+            Self::KernelMutexLock => "KernelMutexLock",
+            Self::KernelMutexTrylock => "KernelMutexTrylock",
+            Self::KernelMutexUnlock => "KernelMutexUnlock",
             Self::ThreadCreate => "ThreadCreate",
             Self::ThreadExit => "ThreadExit",
             Self::ThreadJoin => "ThreadJoin",
@@ -1117,6 +1211,10 @@ impl Service {
     /// The declared System V signature. O(1).
     pub fn signature(self) -> Signature {
         match self {
+            Self::ApplicationHeapSet | Self::HeapTraceInfo => signature(&[U64], Ret::Void),
+            Self::ProcessParameters
+            | Self::SanitizerNewReplacements
+            | Self::SanitizerMallocReplacements => signature(&[], WORD),
             Self::FileOpen => signature(&[PATH, U32], STATUS),
             // C `int` flags; a mode in the variadic third register is never
             // consumed, since creation is EROFS on the read-only mounts.
@@ -1135,6 +1233,28 @@ impl Service {
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
             Self::MutexCreate => signature(&[HANDLE_OUT], STATUS),
+            Self::HardwareEnhancedAvailable => signature(&[], STATUS),
+            Self::PosixMutexLock | Self::PosixMutexUnlock | Self::PosixCondBroadcast => {
+                signature(&[U64], STATUS)
+            }
+            Self::KernelMutexAttrInit | Self::KernelMutexAttrDestroy => signature(&[U64], STATUS),
+            Self::KernelMutexAttrSetType => signature(&[U64, I32], STATUS),
+            Self::KernelMutexAttrGetType => signature(&[U64, U64], STATUS),
+            Self::KernelMutexInit => signature(
+                &[
+                    U64,
+                    U64,
+                    Arg::Str {
+                        max: 256,
+                        null: Null::Allowed,
+                    },
+                ],
+                STATUS,
+            ),
+            Self::KernelMutexDestroy
+            | Self::KernelMutexLock
+            | Self::KernelMutexTrylock
+            | Self::KernelMutexUnlock => signature(&[U64], STATUS),
             Self::EventWait | Self::MutexLock => signature(&[U64, U64], STATUS),
             Self::EventSignal
             | Self::EventClose
@@ -1460,6 +1580,10 @@ pub struct Dispatcher {
     vm: Option<Vm>,
     /// Offline network registrations and requests (#138): fixed tables.
     network: Network,
+    heap_trace: Option<(nw_memory::Memory, nw_memory::Mapping)>,
+    application_heap: Option<GuestVa>,
+    pthreads: super::pthread::Pthreads,
+    process_parameters: Option<(nw_memory::Memory, nw_memory::Mapping, nw_memory::ByteRange)>,
     /// The root entry's argument block (argc; argv at +8), the only source
     /// the argument getters answer from. `None` without one: a getter call
     /// then stops the session rather than invent arguments.
@@ -1630,6 +1754,10 @@ impl Dispatcher {
             audio: None,
             vm: None,
             network: Network::new(),
+            heap_trace: None,
+            application_heap: None,
+            pthreads: super::pthread::Pthreads::new(),
+            process_parameters: None,
             arguments: None,
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -1699,6 +1827,33 @@ impl Dispatcher {
         self.vm = Some(vm);
         self
     }
+    /// Binds the admitted envelope to its owning canonical storage. Only the
+    /// startup owner supplies this capability; calls validate its mapping again.
+    pub(crate) fn with_process_parameters(
+        mut self,
+        memory: nw_memory::Memory,
+        parameter: Option<&crate::startup::ParameterRange>,
+    ) -> Self {
+        self.process_parameters = parameter.map(|p| (memory, p.mapping(), p.range()));
+        self
+    }
+
+    pub(crate) fn with_heap_trace(
+        mut self,
+        memory: nw_memory::Memory,
+        mapping: Option<nw_memory::Mapping>,
+    ) -> Self {
+        self.heap_trace = mapping.map(|mapping| (memory, mapping));
+        self
+    }
+
+    /// The registered guest allocator table, for inspection. Entries are live
+    /// guest pointers, never callable host pointers. The fixed startup pool
+    /// requires no application-heap allocation; dynamic TLS is unsupported.
+    pub fn application_heap_api(&self) -> Option<GuestVa> {
+        self.application_heap
+    }
+
     /// The memory services' state, for inspection.
     pub fn memory_services(&self) -> Option<&Vm> {
         self.vm.as_ref()
@@ -2318,6 +2473,8 @@ impl Dispatcher {
                 service,
                 Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
             ),
+            None if service.posix_pthread() => (service, Convention::Positive),
+            None if service.kernel_pthread() => (service, Convention::Status),
             None => (service, Convention::Negated),
         };
         let answer = match service {
@@ -2354,6 +2511,31 @@ impl Dispatcher {
                 let module = u64::from_le_bytes(words[0]);
                 let offset = u64::from_le_bytes(words[1]);
                 Ok(self.sync.threads.tls_address(participant, module, offset)?)
+            }
+            Service::PosixMutexLock | Service::KernelMutexLock | Service::KernelMutexTrylock => {
+                let raw = coordinator.service(sealed, |access| {
+                    self.pthreads
+                        .mutex_handle(access, &mut self.sync, request.args[0])
+                })?;
+                match raw {
+                    Err(errno) => Err(errno),
+                    Ok(raw) => {
+                        let timeout =
+                            matches!(service, Service::KernelMutexLock | Service::PosixMutexLock)
+                                .then_some(sync::INFINITE);
+                        match self.sync.wait(
+                            participant,
+                            Kind::Mutex,
+                            raw,
+                            timeout,
+                            service as u64,
+                            || coordinator.block(sealed, participant),
+                        )? {
+                            Step::Blocked => return Ok(()),
+                            Step::Answer(answer) => answer,
+                        }
+                    }
+                }
             }
             Service::EventWait | Service::MutexLock | Service::MutexTrylock => {
                 match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
@@ -2717,6 +2899,46 @@ impl Dispatcher {
         };
         let path = || args.input(0).ok_or(Error::Host);
         match service {
+            // This profile has no sanitizer runtime and no installed replacement
+            // allocator. A null table leaves the guest's own allocator selected.
+            Service::SanitizerNewReplacements | Service::SanitizerMallocReplacements => Ok(Ok(0)),
+            Service::HardwareEnhancedAvailable => Ok(Ok(0)),
+            Service::PosixCondBroadcast => self.pthreads.cond_broadcast(access, int(&args, 0)? as u64),
+            Service::HeapTraceInfo => {
+                let (memory, mapping) = self.heap_trace.as_ref().ok_or(Error::UnsupportedProfile)?;
+                access.check_memory(memory)?;
+                memory.protection(*mapping).map_err(|error| match error {
+                    nw_memory::Error::StaleMapping => Error::StaleCapability,
+                    error => error.into(),
+                })?;
+                let base = mapping.range().start();
+                access.check(base, 8 + 64 * 8, true)?;
+                let out = (int(&args, 0)? as u64).checked_add(12).ok_or(Error::Range)?;
+                let mut record = [0; 20];
+                record[4..12].copy_from_slice(&base.0.to_le_bytes());
+                record[12..20].copy_from_slice(&(base.0 + 8).to_le_bytes());
+                access.check(GuestVa(out), record.len(), true)?;
+                access.write(GuestVa(out), &record)?;
+                Ok(Ok(0))
+            },
+            Service::ApplicationHeapSet => {
+                let table = int(&args, 0)? as u64;
+                if table != 0 {
+                    access.check(GuestVa(table), 10 * 8, false)?;
+                }
+                self.application_heap = (table != 0).then_some(GuestVa(table));
+                Ok(Ok(0))
+            },
+            Service::ProcessParameters => {
+                let (memory, mapping, range) = self.process_parameters.as_ref().ok_or(Error::UnsupportedProfile)?;
+                access.check_memory(memory)?;
+                memory.protection(*mapping).map_err(|error| match error {
+                    nw_memory::Error::StaleMapping => Error::StaleCapability,
+                    error => error.into(),
+                })?;
+                access.check(range.start(), range.len() as usize, false)?;
+                Ok(Ok(range.start().0))
+            }
             Service::FileOpen => self.files.open(path()?, int(&args, 1)? as u32),
             Service::FileClose => self.files.close(int(&args, 0)?),
             Service::FileStat => match self.files.fstat(int(&args, 0)?) {
@@ -2733,6 +2955,10 @@ impl Dispatcher {
                     .event(int(&args, 1)? as u64, int(&args, 2)? != 0)?;
                 self.created(access, &args, created)
             }
+            Service::KernelMutexAttrInit | Service::KernelMutexAttrDestroy | Service::KernelMutexAttrSetType | Service::KernelMutexAttrGetType => self.pthreads.attribute(access, service, int(&args, 0)? as u64, if matches!(service, Service::KernelMutexAttrSetType | Service::KernelMutexAttrGetType) { int(&args, 1)? as u64 } else { 0 }),
+            Service::KernelMutexInit => self.pthreads.mutex_init(access, &mut self.sync, int(&args, 0)? as u64, int(&args, 1)? as u64),
+            Service::KernelMutexDestroy => self.pthreads.mutex_destroy(access, &mut self.sync, int(&args, 0)? as u64),
+            Service::KernelMutexUnlock | Service::PosixMutexUnlock => self.pthreads.mutex_unlock(access, &mut self.sync, participant, int(&args, 0)? as u64),
             Service::MutexCreate => {
                 let created = self.sync.mutex()?;
                 self.created(access, &args, created)
@@ -2792,6 +3018,9 @@ impl Dispatcher {
             Service::EventWait
             | Service::MutexLock
             | Service::MutexTrylock
+            | Service::PosixMutexLock
+            | Service::KernelMutexLock
+            | Service::KernelMutexTrylock
             | Service::FileRead
             | Service::FileSeek
             | Service::FilePread
@@ -3136,6 +3365,10 @@ impl Dispatcher {
                 // The waiting thread is alive: it is blocked here.
                 Err(errno) if service.posix() => {
                     errno::posix(access, threads.errno_of(completion.thread)?, errno)?
+                }
+                Err(errno) if service.posix_pthread() => errno.0 as u64,
+                Err(errno) if service.kernel_pthread() => {
+                    errno.status().ok_or(Error::UnsupportedProfile)?
                 }
                 Err(errno) => errno.ret(),
             };
