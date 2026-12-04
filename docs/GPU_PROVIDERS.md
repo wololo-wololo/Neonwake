@@ -3,7 +3,9 @@
 `nw_vulkan::provider::Provider` holds the backend handlers the GPU
 submission and display providers call. They run on the
 [ordered executor](GPU_SCHEDULING.md#ordered-guest-submissions-142). The
-handlers perform the work; the guest binding to them is not qualified yet.
+handlers perform the work. Eight abstract guest services marshal guest
+arguments and records into them ([Guest services](#guest-services)); no
+console import is bound to those services yet.
 
 ## What is implemented
 
@@ -21,21 +23,123 @@ Errors are typed (`provider::Error`), with no guest return codes yet.
 Malformed commands fail with the decoder's reason. Execution refusals carry
 the refused command's index.
 
-## Not qualified, and so not bound
+## Guest services
 
-No guest import is bound to these handlers, and `enum Service` has no
-variants for them. #141 requires, for each import:
+`nw_exec::services::Service` has eight GPU services, which call the
+provider that `Dispatcher::install_gpu` installs (`gpu` feature). They form
+two catalog families, each admitted only complete in one module/library
+scope: the display family, led by `DisplayOpen`, and the submission family,
+led by `GpuSubmit`. Their signatures and records are the repository's own;
+they are not a console ABI claim (see [Binding](#binding)).
 
-- the exact signature and the record layouts it reads or writes;
-- buffer and command ownership;
-- queue and display identity;
-- the return and error convention.
+| Service | Signature | Provider call |
+| --- | --- | --- |
+| `DisplayOpen` | `() -> display` (`int`) | `open_display` |
+| `DisplayClose` | `(u32 display) -> 0` | `close_display` |
+| `DisplayRegisterBuffer` | `(u32 display, u32 index, u64 address, record) -> 0` | `register_buffer` |
+| `DisplayUnregisterBuffer` | `(u32 display, u32 index) -> 0` | `unregister_buffer` |
+| `DisplayFlip` | `(u32 display, u32 index, u64 argument) -> 0` | `flip` |
+| `DisplayFlipStatus` | `(u32 display, record out) -> 0` | `flip_status` |
+| `GpuSubmit` | `(u32 queue, u64 commands, u32 dwords) -> submission` (`i64`) | `submit` |
+| `GpuCompleted` | `(u64 submission) -> 1 or 0` | `completed` |
 
-None of these has been qualified from target evidence. Public declaration
-leads name the families but don't establish any of them. Binding an import
-needs that evidence, and then a marshalling layer from its guest records
-and return codes to these handlers. Until then the imports stay unresolved,
-and a call to one is a first-stop refusal.
+Records are little-endian and checked by the marshalling layer before the
+provider runs: a null, unmapped or (for output) read-only record is
+`EFAULT`.
+
+- Attribute record, `ATTRIBUTES_LEN` (16) bytes, read: width, height and
+  pitch in pixels, then the format (0 RGBA8, 1 BGRA8), each a `u32`. Any
+  other format is `EINVAL`; limits are the provider's.
+- Flip status record, `FLIP_STATUS_LEN` (24) bytes, written whole: flips
+  accepted (`u64`), the last flip's argument (`u64`) and index (`u32`,
+  `u32::MAX` before the first flip), then a zero `u32`.
+
+The queue is 0 (graphics) or 1 (compute); any other value is `EINVAL` and
+submits nothing. The commands are not a marshalled buffer: the provider
+decodes them from canonical memory at their fetch point.
+
+A call decodes its arguments through checked service access, then runs the
+provider while the epoch is sealed, so no guest thread runs beside it. Each
+call first checks that the provider's memory is the session's canonical
+memory (`Coordinator::check_memory`). An accepted submission has published
+all of its work when it is answered, so the guest reads its results on
+return; every failed submission stops the session, so the guest never
+resumes beside GPU writes.
+
+Answers:
+
+| Provider result | Answer |
+| --- | --- |
+| Invalid display handle (never opened, closed) | `EBADF` |
+| Invalid index or empty slot, bad attributes | `EINVAL` |
+| Occupied index; buffer under a CPU writer's lease | `EBUSY` |
+| Buffer unmapped or remapped since registration | `ESTALE` |
+| Unmapped, empty or overflowing buffer range | `EFAULT` |
+| Display capacity | `EAGAIN` |
+| Decode refusal, or a command the executor does not run (draws, unsatisfied waits, unmodelled launches, GPU-detected guest faults) | the session stops: `UnsupportedProfile` |
+| Scheduler failure or timeout | the session stops: `Host` |
+| Memory failure other than the above | the session stops: `Memory` |
+| No provider installed (or no `gpu` feature) | the session stops: `UnsupportedProfile` |
+| Provider over another address space | the session stops: `StaleCapability` |
+
+Within one canonical session the address space is frozen, so a stale buffer
+arises only from a remap inside a sealed epoch; the provider tests cover its
+detection, and the answer is pinned by the error table test.
+
+### Decisions
+
+- Decision: the eight services have the repository's own signatures and
+  records, because no call site of the target's GPU or display imports was
+  decoded (see [Binding](#binding)), so no console signature is proven
+  (enforced by the catalog's exact-signature gate,
+  `provider_status_signature_handlers_family_and_manifest_are_separate_gates`).
+- Decision: two families, display and submission, each named by its first
+  member, because they are separate provider groups and a scope must supply
+  a family whole (enforced by
+  `gpu_services_form_a_display_and_a_submission_family`,
+  `every_family_is_admitted_only_complete_in_one_scope`).
+- Decision: errors are negated FreeBSD codes, not an SCE status, because no
+  decoded call site shows a status test, and the kernel status convention of
+  #171 is the kernel error facility, not a display or GPU one: using it here
+  would invent codes (enforced by
+  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`,
+  `invalid_and_stale_resources_are_guest_errors`).
+- Decision: a command the decoder or executor refuses stops the session,
+  because GPU work has no error return to answer, and the commands before it
+  already published in order (enforced by
+  `a_draw_the_executor_refuses_stops_the_session_after_earlier_commands`,
+  `malformed_commands_stop_the_session_before_anything_runs`).
+- Decision: every call checks the provider's memory identity, O(1), because
+  the provider binds and publishes its own memory handle and another
+  address space would run over the wrong bytes (enforced by
+  `a_provider_over_another_address_space_is_refused`).
+- Decision: a stale buffer is `ESTALE` and a busy one `EBUSY`, because
+  re-registration fixes the first and waiting fixes the second; a bad range
+  is `EFAULT` like any bad guest pointer (enforced by
+  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`).
+- Decision: the flip status record carries no backing version, because it
+  is host state with no guest meaning (enforced by
+  `the_flip_status_record_holds_the_count_and_the_last_flip`).
+- Decision: a missing provider stops the session rather than answering an
+  error, because no fallback can perform the work (enforced by
+  `install_is_checked_once_and_a_call_without_a_provider_stops_the_session`,
+  `a_second_provider_is_not_installed`).
+- Decision: no service for the two debug registrations, tessellation ring
+  setup, vblank waits, flip events, flip rate or buffer attribute changes,
+  because their signatures and record layouts are not qualified, and a no-op
+  would skip any output the guest relies on (enforced by
+  `gpu_services_form_a_display_and_a_submission_family`, which pins both
+  families' members).
+
+### Binding
+
+No console import is bound to these services. Binding one needs its exact
+signature, record layouts, ownership and return convention from its call
+sites, and none was decoded: finding the call sites of an import needs a
+search of the image's relative calls to its stub, which is outside the
+static reads used so far. Until a binding is qualified, the imports stay
+unresolved and a call to one is a first-stop refusal. Binding them is the
+private requirement matrix's decision.
 
 Also not done:
 
@@ -52,6 +156,7 @@ Also not done:
 | Opening a display | O(4) |
 | Registration and flip | O(log M) for M mappings, plus one nonblocking read lease |
 | Submission | The decoder's and executor's documented costs |
+| A guest service call | O(1) dispatch and identity check, plus marshalling and the call above |
 
 Displays and buffers are fixed arrays, so nothing grows per frame.
 
@@ -69,3 +174,31 @@ Displays and buffers are fixed arrays, so nothing grows per frame.
   registration, malformed commands, a buffer that was unmapped and then
   remapped (both stale), re-registration, a closed display, and display
   capacity.
+
+`crates/nw-exec/src/services/dispatch_gpu_tests.rs` runs the guest
+services end to end: guest threads call through a canonical coordinator
+into the dispatcher and the provider, on every supported device, with
+validation and synchronization validation on, and no validation message.
+
+- `submitted_commands_render_registered_buffers_that_flip_in_order`: a guest
+  opens a display, registers a buffer from its attribute record, submits a
+  copy and fill on each queue, reads the frame on return, flips it and reads
+  the status record after each step.
+- `invalid_and_stale_resources_are_guest_errors`: bad and closed handles, bad
+  and unregistered indices, unknown formats, short pitches, null, unmapped
+  and read-only records, unmapped and oversized ranges, double registration,
+  an unknown queue (nothing submitted) and display capacity.
+- `a_draw_the_executor_refuses_stops_the_session_after_earlier_commands`,
+  `malformed_commands_stop_the_session_before_anything_runs`: the session
+  stops; a write before the draw is published, and nothing of a submission
+  that fails to decode is.
+- `a_provider_over_another_address_space_is_refused`,
+  `a_second_provider_is_not_installed`,
+  `install_is_checked_once_and_a_call_without_a_provider_stops_the_session`
+  (no device needed).
+- `a_concurrent_status_reader_sees_whole_flips_in_order` (threaded): one
+  guest renders and flips while another polls the status record; every
+  record is one whole flip and counts only grow.
+
+`crates/nw-exec/src/services/gpu_tests.rs` pins the records and the error
+table without a device.

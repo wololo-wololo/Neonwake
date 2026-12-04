@@ -94,7 +94,34 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// `() -> display handle`, over the installed GPU provider
+    /// (docs/GPU_PROVIDERS.md).
+    DisplayOpen,
+    /// `(display) -> 0`; the display's registrations are dropped.
+    DisplayClose,
+    /// `(display, index, address, attribute record) -> 0`. The record is
+    /// [`ATTRIBUTES_LEN`] bytes: width, height, pitch in pixels and format
+    /// (0 RGBA8, 1 BGRA8), each a little-endian `u32`.
+    DisplayRegisterBuffer,
+    /// `(display, index) -> 0`.
+    DisplayUnregisterBuffer,
+    /// `(display, index, argument) -> 0`, after every earlier submission.
+    DisplayFlip,
+    /// `(display, status record) -> 0`, writing the [`FLIP_STATUS_LEN`]-byte
+    /// record: flips accepted (`u64`), the last flip's argument (`u64`) and
+    /// index (`u32`, `u32::MAX` before the first), then a zero `u32`.
+    DisplayFlipStatus,
+    /// `(queue (0 graphics, 1 compute), commands address, dwords) ->
+    /// submission number`; the submission is complete when it returns.
+    GpuSubmit,
+    /// `(submission number) -> 1` once that submission is complete, else 0.
+    GpuCompleted,
 }
+
+/// Bytes of the display buffer attribute record.
+pub const ATTRIBUTES_LEN: u32 = 16;
+/// Bytes of the display flip status record.
+pub const FLIP_STATUS_LEN: u32 = 24;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -158,7 +185,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 38] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,6 +216,14 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::DisplayOpen,
+        Self::DisplayClose,
+        Self::DisplayRegisterBuffer,
+        Self::DisplayUnregisterBuffer,
+        Self::DisplayFlip,
+        Self::DisplayFlipStatus,
+        Self::GpuSubmit,
+        Self::GpuCompleted,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -228,6 +263,36 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            Self::DisplayOpen => signature(&[], STATUS),
+            Self::DisplayClose => signature(&[U32], STATUS),
+            Self::DisplayRegisterBuffer => signature(
+                &[
+                    U32,
+                    U32,
+                    U64,
+                    Arg::In {
+                        len: Len::Fixed(ATTRIBUTES_LEN),
+                        null: Null::Rejected,
+                    },
+                ],
+                STATUS,
+            ),
+            Self::DisplayUnregisterBuffer => signature(&[U32, U32], STATUS),
+            Self::DisplayFlip => signature(&[U32, U32, U64], STATUS),
+            Self::DisplayFlipStatus => signature(
+                &[
+                    U32,
+                    Arg::Out {
+                        len: Len::Fixed(FLIP_STATUS_LEN),
+                        null: Null::Rejected,
+                    },
+                ],
+                STATUS,
+            ),
+            // The commands are decoded from canonical memory by the
+            // provider, so their address is a number, not a marshalled buffer.
+            Self::GpuSubmit => signature(&[U32, U64, U32], SIZE),
+            Self::GpuCompleted => signature(&[U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -301,6 +366,9 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// The GPU submission and display provider, once installed.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<nw_vulkan::provider::Provider>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -332,7 +400,7 @@ pub(super) fn catalog_handlers(
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
-fn int(args: &Args, i: usize) -> Result<i64, Error> {
+pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
     match args.value(i) {
         Some(Value::Unsigned(v)) => Ok(v as i64),
         Some(Value::Signed(v)) => Ok(v),
@@ -406,7 +474,51 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
+    }
+
+    /// Installs the GPU provider the GPU submission and display services
+    /// run on. Without one, such a call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. Each call checks
+    /// that the provider's canonical memory is the session's. A second
+    /// install replaces nothing and is `Duplicate(0)`.
+    #[cfg(feature = "gpu")]
+    pub fn install_gpu(
+        &mut self,
+        provider: nw_vulkan::provider::Provider,
+    ) -> Result<(), DispatchError> {
+        if self.gpu.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.gpu = Some(Box::new(provider));
+        Ok(())
+    }
+
+    /// Runs a GPU submission or display service over the installed
+    /// provider (`super::gpu`).
+    #[cfg(feature = "gpu")]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        service: Service,
+        request: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        let provider = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
+        super::gpu::serve(provider, coordinator, sealed, service, request)
+    }
+    /// Without the `gpu` feature no provider can be installed.
+    #[cfg(not(feature = "gpu"))]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        _: &Coordinator<P>,
+        _: &mut Sealed,
+        _: Service,
+        _: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        Err(Error::UnsupportedProfile)
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -938,6 +1050,14 @@ impl Dispatcher {
                     }
                 }
             }
+            Service::DisplayOpen
+            | Service::DisplayClose
+            | Service::DisplayRegisterBuffer
+            | Service::DisplayUnregisterBuffer
+            | Service::DisplayFlip
+            | Service::DisplayFlipStatus
+            | Service::GpuSubmit
+            | Service::GpuCompleted => self.gpu(coordinator, sealed, service, &request)?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -1021,7 +1141,16 @@ impl Dispatcher {
             | Service::ThreadExit
             | Service::ThreadJoin
             | Service::KeySetValue
-            | Service::StaticTlsGetAddr => Err(Error::Host),
+            | Service::StaticTlsGetAddr
+            // `serve` runs these over the GPU provider.
+            | Service::DisplayOpen
+            | Service::DisplayClose
+            | Service::DisplayRegisterBuffer
+            | Service::DisplayUnregisterBuffer
+            | Service::DisplayFlip
+            | Service::DisplayFlipStatus
+            | Service::GpuSubmit
+            | Service::GpuCompleted => Err(Error::Host),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }
@@ -1142,7 +1271,7 @@ fn joined<P: MemoryPort>(
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.
-fn deliver<P: MemoryPort>(
+pub(super) fn deliver<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     args: &Args,
     bytes: &[u8],
@@ -1153,6 +1282,9 @@ fn deliver<P: MemoryPort>(
         .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
+#[cfg(all(test, feature = "gpu"))]
+#[path = "dispatch_gpu_tests.rs"]
+mod gpu_tests;
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 mod tests;

@@ -66,10 +66,12 @@ name = "nw-exec"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "nw-gpu",
  "nw-host",
  "nw-kernel",
  "nw-loader",
  "nw-memory",
+ "nw-shader",
  "nw-vulkan",
 ]
 
