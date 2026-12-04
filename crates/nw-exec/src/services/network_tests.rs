@@ -678,6 +678,33 @@ fn authorization_requests_never_produce_a_code_or_token() {
     assert_eq!(d.dispatcher.network_live(), (0, 0, AUTH_REQUESTS - 1));
 }
 
+/// Only the code output is checked: a null issuer pointer on an unused
+/// request still consumes it and defers the signed-out result, while a null
+/// code output refuses without consuming the request.
+#[test]
+fn a_null_issuer_is_not_checked_but_a_null_code_is() {
+    let mut d = Driver::new();
+    let (results, polled) = d.solo(|g| {
+        let c = g.create_param(auth::REQUEST_PARAM_SIZE);
+        let id = g.call(Service::NpAuthRequestCreate, &[c]).unwrap() as u64;
+        let p = g.param(auth::CODE_PARAM_SIZE, 1, &[ROM, ROM]);
+        g.fill(OUT, 16);
+        let r = [
+            g.call(Service::NpAuthCodeGet, &[id, p, 0, OUT]),
+            g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
+            g.call(Service::NpAuthCodeGet, &[id, p, OUT, 0]),
+            g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
+        ];
+        (r, (g.bytes(OUT, 8), g.word32(OUT + 8)))
+    });
+    assert_eq!(
+        results.map(Result::unwrap),
+        [code(auth::INVALID_ARGUMENT), code(auth::INVALID_ID), 0, 0]
+    );
+    assert_eq!(polled, (vec![FILL; 8], np::SIGNED_OUT));
+    assert_eq!(d.dispatcher.network_live(), (0, 0, 1));
+}
+
 /// Timeout coverage: no network call ever blocks or waits for time. Each
 /// call is answered in the epoch it arrives in, a request never polls as
 /// running, and the outcome does not change when guest time passes.
