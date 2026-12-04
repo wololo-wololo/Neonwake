@@ -138,6 +138,7 @@ fn extras(code: Vec<u8>) -> Extras {
         // A zero-filled code tail, which is never admitted code.
         code_tail: 64,
         data_tail: 0,
+        code_relro: None,
     }
 }
 
@@ -1044,4 +1045,150 @@ fn the_pre_link_preview_projects_the_same_rules_as_admission() {
         (preview.gate, preview.process_parameter_bytes),
         (PreviewGate::WithinProfile, 0)
     );
+}
+
+#[test]
+fn a_relro_split_executable_load_is_refused_by_admission_and_the_preview() {
+    // An instruction crossing a split would fail at run time, because the
+    // Machine decodes within one code range.
+    let mut split = extras(Vec::new());
+    split.code_relro = Some((0x8008, 0x8010));
+    let fixture = Fixture::new(split);
+    assert_eq!(
+        preview_of(&fixture, CodeLimits::DEFAULT).gate,
+        PreviewGate::SplitCode
+    );
+    assert_eq!(
+        refusal(StartupOwner::admit(
+            fixture.image(),
+            Profile::new(pool(POOL))
+        ))
+        .cause,
+        AdmitError::SplitCode
+    );
+    // A RELRO interval covering the whole code LOAD leaves one view.
+    let code_len = code(0).len() as u64;
+    let mut whole = extras(Vec::new());
+    whole.code_relro = Some((0x8000, 0x8000 + code_len + 64));
+    let fixture = Fixture::new(whole);
+    assert_eq!(
+        preview_of(&fixture, CodeLimits::DEFAULT).gate,
+        PreviewGate::WithinProfile
+    );
+    let mut owner = fixture.owner();
+    assert_eq!(owner.accounting().code_ranges, 1);
+    let kernel = Kernel::new(false);
+    let dispatcher = dispatcher(&mut owner, &kernel);
+    let entry_request = entry(owner.entry());
+    assert_eq!(
+        owner.run(dispatcher, &entry_request, RUN).unwrap().value,
+        (-9i64) as u64
+    );
+    owner.close().unwrap();
+}
+
+#[test]
+fn pool_capacity_is_the_live_remainder_of_the_image_headroom() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let page = LAYOUT_PAGE as usize;
+    // Four pages of headroom, one already taken by another owner.
+    let image = fixture.link(4 * page, &[reservation()]);
+    image.memory().allocate(page).unwrap();
+    assert_eq!(
+        refusal(StartupOwner::admit(image, Profile::new(pool(POOL)))),
+        AdmissionError {
+            cause: AdmitError::Capacity,
+            cleanup: None
+        }
+    );
+    // Eight pages, two taken: the pool's four leave two.
+    let image = fixture.link(8 * page, &[reservation()]);
+    image.memory().allocate(2 * page).unwrap();
+    let owner = StartupOwner::admit(image, Profile::new(pool(POOL))).unwrap();
+    assert_eq!(owner.accounting().headroom_bytes, 2 * page);
+    owner.close().unwrap();
+}
+
+#[test]
+fn a_dispatcher_not_built_by_the_owner_is_stale_even_on_its_coordinator() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let mut owner = fixture.owner();
+    let kernel = Kernel::new(false);
+    let own = dispatcher(&mut owner, &kernel);
+    // Bound to the owner's own coordinator, but with a reconstructed (here
+    // empty) import table.
+    let foreign = nw_exec::services::Dispatcher::new(
+        &Registry::new(&[]).unwrap(),
+        &[],
+        &[],
+        kernel.services(),
+        GuestClock::new(kernel.services(), NonZeroU64::new(1_000_000_000).unwrap()),
+        Limits::DEFAULT,
+        nw_exec::services::ReadPath {
+            limits: ReadLimits {
+                sync_max: 0,
+                slice: 4096,
+                workers: 1,
+                buffers: 2,
+            },
+            notifier: owner.coordinator().unwrap().notifier(),
+        },
+    )
+    .unwrap();
+    let entry_request = entry(owner.entry());
+    assert_eq!(
+        execution(owner.run(foreign, &entry_request, RUN).unwrap_err()),
+        Error::StaleCapability
+    );
+    // The refusal consumed nothing: the owner's dispatcher still runs once.
+    assert_eq!(
+        owner.run(own, &entry_request, RUN).unwrap().value,
+        (-9i64) as u64
+    );
+    owner.close().unwrap();
+}
+
+#[test]
+fn owner_workspace_is_charged_exactly_and_bounds_admission() {
+    use nw_exec::{coordinator::ImportId, startup::ParameterRange};
+    use std::mem::size_of;
+    let fixture = Fixture::new(extras(Vec::new()));
+    let owner = fixture.owner();
+    let a = owner.accounting();
+    // Code ranges (twice: views and Machine input), one bound import, one
+    // envelope with two fields, the pool's block image and one template.
+    let expected = 2 * size_of::<ByteRange>()
+        + size_of::<(GuestVa, ImportId)>()
+        + size_of::<Service>()
+        + size_of::<ParameterRange>()
+        + 2 * size_of::<RelocatedField>()
+        + (a.tls_bytes / 2) as usize
+        + size_of::<&[u8]>();
+    assert_eq!(a.workspace_bytes, expected);
+    owner.close().unwrap();
+    let with = |workspace| {
+        let mut profile = Profile::new(pool(POOL));
+        profile.workspace = workspace;
+        StartupOwner::admit(fixture.image(), profile)
+    };
+    assert_eq!(refusal(with(expected - 1)).cause, AdmitError::Workspace);
+    with(expected).unwrap().close().unwrap();
+}
+
+#[test]
+fn a_pool_reservation_over_module_pages_is_refused() {
+    let fixture = Fixture::new(extras(Vec::new()));
+    let over = ByteRange::new(GuestVa(BIAS), RESERVED).unwrap();
+    match plan_with(&fixture.inputs, BIAS, 1 << 20).link_diagnostic_with_services(
+        Default::default(),
+        tls(),
+        catalog(),
+        Layout::new(GuestVa(SERVICE_BASE), &[over]).unwrap(),
+    ) {
+        Ok(image) => assert_eq!(
+            refusal(StartupOwner::admit(image, Profile::new(pool(BIAS)))).cause,
+            AdmitError::Placement
+        ),
+        Err(e) => panic!("link refused the reservation: {:?}", e.cause),
+    }
 }

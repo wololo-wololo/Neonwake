@@ -25,7 +25,7 @@ use nw_loader::container::{
     dynamic::Relocation,
     parameters::{self, Kind, MAX_PARAMETER_BYTES, PREFIX_BYTES, Parameters},
     sparse::{
-        Role, Segment, SparseProcessPlan,
+        Role, Segment, SparseModulePlan, SparseProcessPlan,
         linked::{DiagnosticLinkedImage, services::ENTRY_STRIDE},
     },
 };
@@ -51,6 +51,8 @@ pub const DEFAULT_WORKSPACE: usize = 4 << 20;
 const EXECUTE: u32 = 1;
 const PROCESS_PARAMETERS: u32 = 0x6100_0001;
 const MODULE_PARAMETERS: u32 = 0x6100_0002;
+/// ELF `PT_GNU_RELRO`.
+const RELRO: u32 = 0x6474_e552;
 
 /// Explicit executable admission bounds. Callers may lower the defaults, never
 /// raise them. `bytes` bounds admitted canonical storage; admission work is
@@ -134,6 +136,8 @@ pub enum Error {
     NoCode,
     /// An executable view's actual protection is not read-only.
     Permission,
+    /// A RELRO interval splits an executable LOAD into several views.
+    SplitCode,
     /// Code ranges or bytes above [`CodeLimits`], or Machine admission refused.
     Code(crate::Error),
     /// No main entry, or the entry is not in admitted code.
@@ -321,6 +325,42 @@ struct Code {
     bytes: u64,
 }
 
+/// An admitted pool and its accounted bytes.
+struct Pool {
+    pool: ThreadPool,
+    stack_bytes: u64,
+    tls_bytes: u64,
+    /// Capacity left in the image's `Memory` after the pool.
+    headroom_bytes: usize,
+}
+
+/// A pool refusal with whatever must still be released: a built pool, or a
+/// failed construction's own cleanup failure.
+struct PoolRefusal {
+    cause: Error,
+    /// Boxed: a pool is large and refusals are rare.
+    pool: Option<Box<ThreadPool>>,
+    cleanup: Option<tls::Error>,
+}
+impl PoolRefusal {
+    fn with(cause: Error, pool: ThreadPool) -> Self {
+        Self {
+            cause,
+            pool: Some(Box::new(pool)),
+            cleanup: None,
+        }
+    }
+}
+impl From<Error> for PoolRefusal {
+    fn from(cause: Error) -> Self {
+        Self {
+            cause,
+            pool: None,
+            cleanup: None,
+        }
+    }
+}
+
 /// One final view with the LOAD facts admission needs.
 struct View {
     module: usize,
@@ -330,6 +370,8 @@ struct View {
     backing_offset: usize,
     /// End of the view's LOAD initialized prefix.
     initialized_end: u64,
+    /// Whether this view is its whole LOAD (no RELRO split).
+    whole: bool,
 }
 impl View {
     fn code(&self) -> Option<ByteRange> {
@@ -376,6 +418,7 @@ fn views<'i>(image: &'i LinkedImage<'_>) -> impl Iterator<Item = Result<View, Er
             backing: view.backing,
             backing_offset: view.backing_offset,
             initialized_end: s.range().start().0 + (file.end - file.start),
+            whole: view.backing_offset == 0 && view.mapping.range().len() == s.range().len(),
         })
     })
 }
@@ -414,17 +457,25 @@ impl<'a> StartupOwner<'a> {
             Ok(parts) => parts,
             Err(cause) => return Err(Self::abandon(cause, None, None, image)),
         };
-        let pool = match Self::admit_pool(&image, plan, profile, &mut workspace) {
+        let Pool {
+            pool,
+            stack_bytes,
+            tls_bytes,
+            headroom_bytes,
+        } = match Self::admit_pool(&image, plan, profile, &mut workspace) {
             Ok(pool) => pool,
-            Err(cause) => return Err(Self::abandon(cause, Some(machine), None, image)),
+            Err(refusal) => {
+                drop(machine);
+                let pool = refusal.pool.map(|pool| Arc::new(Mutex::new(*pool)));
+                let mut error = Self::abandon(refusal.cause, None, pool, image);
+                if let Some(failure) = refusal.cleanup {
+                    let cleanup = error.cleanup.get_or_insert_default();
+                    cleanup.pool = cleanup.pool.or(Some(failure));
+                }
+                return Err(error);
+            }
         };
-        let (stack_bytes, tls_bytes) = pool.1;
-        let pool = Arc::new(Mutex::new(pool.0));
-        // The pool was admitted within the headroom, so this cannot underflow.
-        let headroom_bytes = image
-            .plan()
-            .memory_headroom()
-            .saturating_sub(usize::try_from(stack_bytes + tls_bytes).unwrap_or(usize::MAX));
+        let pool = Arc::new(Mutex::new(pool));
         Ok(Self {
             machine,
             coordinator: None,
@@ -461,6 +512,12 @@ impl<'a> StartupOwner<'a> {
         let (mut count, mut bytes) = (0usize, 0u64);
         for view in views(image) {
             let view = view?;
+            // Each executable LOAD must be one code range: the Machine decodes
+            // within one range, so an instruction crossing a RELRO split
+            // would fail at run time.
+            if view.flags & EXECUTE != 0 && !view.whole {
+                return Err(Error::SplitCode);
+            }
             if let Some(range) = view.code() {
                 // Final permissions come from the live mapping table.
                 if memory.protection(view.mapping).map_err(Error::Memory)? != Protection::Read {
@@ -646,7 +703,7 @@ impl<'a> StartupOwner<'a> {
         plan: tls::StaticTlsPlan,
         profile: Profile,
         workspace: &mut usize,
-    ) -> Result<(ThreadPool, (u64, u64)), Error> {
+    ) -> Result<Pool, PoolRefusal> {
         let footprint = tls::footprint(&plan, profile.pool).map_err(Error::Pool)?;
         let window = footprint.window;
         let (start, end) = (window.start().0, window.start().0 + window.len());
@@ -662,14 +719,18 @@ impl<'a> StartupOwner<'a> {
             .flat_map(|m| m.layout().pages())
             .any(|p| p.start < end && start < p.end);
         if !reserved || overlaps {
-            return Err(Error::Placement);
+            return Err(Error::Placement.into());
         }
         let pool_bytes = footprint
             .stack_bytes
             .checked_add(footprint.tls_bytes)
             .ok_or(Error::Capacity)?;
-        if pool_bytes > image.plan().memory_headroom() as u64 {
-            return Err(Error::Capacity);
+        // The live remainder of the image's capacity, so storage another
+        // owner already took from the headroom is not counted twice.
+        let capacity = image.plan().cost().logical_bytes + image.plan().memory_headroom();
+        let before = image.memory().stats().map_err(Error::Memory)?.logical_bytes;
+        if pool_bytes > capacity.saturating_sub(before) as u64 {
+            return Err(Error::Capacity.into());
         }
         // The pool's shared block image plus the ordered template list.
         charge(
@@ -684,24 +745,43 @@ impl<'a> StartupOwner<'a> {
         for template in image.tls_templates() {
             let slot = adapter
                 .module_id(template.module_index())
-                .and_then(|id: TlsModuleId| ordered.get_mut(usize::from(id.index()) - 1))
+                .and_then(|id: TlsModuleId| usize::from(id.index()).checked_sub(1))
+                .and_then(|index| ordered.get_mut(index))
                 .ok_or(Error::Tls)?;
             if slot.replace(template.bytes()).is_some() {
-                return Err(Error::Tls);
+                return Err(Error::Tls.into());
             }
         }
         let ordered: Vec<&[u8]> = ordered
             .into_iter()
             .collect::<Option<_>>()
             .ok_or(Error::Tls)?;
-        let before = image.memory().stats().map_err(Error::Memory)?.logical_bytes;
-        let pool = ThreadPool::new(image.memory(), plan, &ordered, profile.pool)
-            .map_err(|e| Error::Pool(e.error()))?;
-        let after = image.memory().stats().map_err(Error::Memory)?.logical_bytes;
+        let pool = match ThreadPool::new(image.memory(), plan, &ordered, profile.pool) {
+            Ok(pool) => pool,
+            Err(mut e) => {
+                // One retry without waiting; a failure stays a typed cleanup
+                // failure and the remaining regions are left to storage close.
+                let cleanup = e.retry_cleanup().err();
+                return Err(PoolRefusal {
+                    cause: Error::Pool(e.error()),
+                    pool: None,
+                    cleanup,
+                });
+            }
+        };
+        let after = match image.memory().stats() {
+            Ok(stats) => stats.logical_bytes,
+            Err(e) => return Err(PoolRefusal::with(Error::Memory(e), pool)),
+        };
         if after as u64 != before as u64 + pool_bytes {
-            return Err(Error::Accounting);
+            return Err(PoolRefusal::with(Error::Accounting, pool));
         }
-        Ok((pool, (footprint.stack_bytes, footprint.tls_bytes)))
+        Ok(Pool {
+            pool,
+            stack_bytes: footprint.stack_bytes,
+            tls_bytes: footprint.tls_bytes,
+            headroom_bytes: capacity.saturating_sub(after),
+        })
     }
 
     /// Ordered release after a refusal: leases, then the pool, then storage.
@@ -838,6 +918,7 @@ impl<'a> StartupOwner<'a> {
             unreachable!("started above")
         };
         Dispatcher::linked(
+            self.generation,
             &self.services,
             files,
             clock,
@@ -862,6 +943,11 @@ impl<'a> StartupOwner<'a> {
             return Err(crate::Error::UnsupportedProfile);
         }
         let coordinator = self.coordinator.as_ref().ok_or(crate::Error::OutOfOrder)?;
+        // Built by this owner (its import table is this owner's service list)
+        // and bound to this owner's coordinator.
+        if dispatcher.startup_owner() != self.generation {
+            return Err(crate::Error::StaleCapability);
+        }
         dispatcher.check_start(coordinator)?;
         self.started = true;
         Ok(())
@@ -978,6 +1064,8 @@ pub enum PreviewGate {
     WithinProfile,
     /// Executable LOADs or bytes above [`CodeLimits`].
     CodeLimit,
+    /// A RELRO interval would split an executable LOAD (admission `SplitCode`).
+    SplitCode,
     Parameters(ParameterError),
 }
 
@@ -986,8 +1074,9 @@ pub enum PreviewGate {
 /// values, catalog tokens, pool placement and capacity need a linked image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Preview {
-    /// Executable LOADs with initialized bytes (one final view each: RELRO
-    /// splits only writable LOADs, and planning refuses writable code).
+    /// Executable LOADs with initialized bytes. Admission requires one final
+    /// view per executable LOAD, so this equals its code range count unless
+    /// the gate is `SplitCode`.
     pub code_ranges: usize,
     pub code_bytes: u64,
     /// The main module's process envelope size; 0 if absent or refused.
@@ -1021,12 +1110,31 @@ pub fn preview(
         let file = s.file_range();
         (file.end - file.start).min(s.range().len())
     };
-    for segment in plan.modules().iter().flat_map(|m| m.layout().segments()) {
-        let bytes = initialized(segment);
-        if segment.declared_flags() & EXECUTE != 0 && bytes != 0 {
-            out.code_ranges += 1;
-            out.code_bytes = out.code_bytes.saturating_add(bytes);
+    let mut split = false;
+    for module in plan.modules() {
+        let relro = relro_intervals(module.layout());
+        for segment in module.layout().segments() {
+            if segment.declared_flags() & EXECUTE == 0 {
+                continue;
+            }
+            let (start, end) = (
+                segment.range().start().0,
+                segment.range().start().0 + segment.range().len(),
+            );
+            // The linker splits a LOAD at every merged RELRO boundary inside it.
+            split |= relro
+                .iter()
+                .any(|r| r.start < end && start < r.end && (start < r.start || r.end < end));
+            let bytes = initialized(segment);
+            if bytes != 0 {
+                out.code_ranges += 1;
+                out.code_bytes = out.code_bytes.saturating_add(bytes);
+            }
         }
+    }
+    if split {
+        out.gate = PreviewGate::SplitCode;
+        return out;
     }
     if out.code_ranges > limits.ranges || out.code_bytes > limits.bytes {
         out.gate = PreviewGate::CodeLimit;
@@ -1083,6 +1191,27 @@ pub fn preview(
     out.process_parameter_bytes = bytes;
     out.relocated_parameter_fields = fields;
     out
+}
+
+/// A module's RELRO descriptor ranges, sorted and merged as the linker merges
+/// them before partitioning LOADs. O(D log D) for D descriptors.
+fn relro_intervals(layout: &SparseModulePlan<'_>) -> Vec<std::ops::Range<u64>> {
+    let mut intervals: Vec<_> = layout
+        .descriptors()
+        .iter()
+        .filter(|d| d.kind == RELRO)
+        .filter_map(|d| d.memory.clone())
+        .filter(|r| r.start < r.end)
+        .collect();
+    intervals.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(intervals.len());
+    for r in intervals {
+        match merged.last_mut() {
+            Some(last) if last.end >= r.start => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 
 /// Closes the pool if this is its last owner, then the image. A pool still

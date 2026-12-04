@@ -239,6 +239,9 @@ pub struct Extras {
     /// Zero-filled memory bytes after the code and data LOADs' file bytes.
     pub code_tail: u64,
     pub data_tail: u64,
+    /// An extra RELRO descriptor over `[start, end)` of the code LOAD's
+    /// addresses (code VA 0x8000).
+    pub code_relro: Option<(u64, u64)>,
 }
 /// As `bytes_with_addends`, with authored code, flags and a parameter envelope.
 pub fn bytes_with(spec: &Spec, role: Role, addends: &[i64], extras: &Extras) -> Vec<u8> {
@@ -370,6 +373,17 @@ pub fn bytes_with(spec: &Spec, role: Role, addends: &[i64], extras: &Extras) -> 
                 align: 1,
             });
         }
+    }
+    if let Some((start, end)) = extras.code_relro {
+        p.push(P {
+            kind: 0x6474_e552,
+            flags: 4,
+            file: 0x4000 + (start - 0x8000),
+            va: start,
+            size: (end - start) as usize,
+            mem: end - start,
+            align: 1,
+        });
     }
     if spec.tls {
         p.push(P {

@@ -248,6 +248,7 @@ impl PreviewCode {
                 ParameterError::CompanionProcess => 7,
                 ParameterError::Duplicate => 8,
             },
+            Self::Evaluated(PreviewGate::SplitCode) => 9,
         }
     }
     fn from_code(code: u8) -> Option<Self> {
@@ -255,6 +256,7 @@ impl PreviewCode {
             0 => Self::NotEvaluated,
             1 => Self::Evaluated(PreviewGate::WithinProfile),
             2 => Self::Evaluated(PreviewGate::CodeLimit),
+            9 => Self::Evaluated(PreviewGate::SplitCode),
             n => Self::Evaluated(PreviewGate::Parameters(
                 *Self::PARAMETERS.get(usize::from(n).checked_sub(3)?)?,
             )),
@@ -265,6 +267,7 @@ impl PreviewCode {
             Self::NotEvaluated => "not-evaluated",
             Self::Evaluated(PreviewGate::WithinProfile) => "within-profile",
             Self::Evaluated(PreviewGate::CodeLimit) => "code-limit",
+            Self::Evaluated(PreviewGate::SplitCode) => "split-code",
             Self::Evaluated(PreviewGate::Parameters(e)) => match e {
                 ParameterError::Extent => "parameter-extent",
                 ParameterError::Unreadable => "parameter-unreadable",
@@ -390,6 +393,7 @@ fn preview_consistent(preview: PreviewCode, counts: &[u64; 16]) -> bool {
                     PreviewGate::WithinProfile => within && parameters,
                     PreviewGate::CodeLimit => !within && parameter_bytes == 0 && fields == 0,
                     PreviewGate::Parameters(_) => within && parameter_bytes == 0 && fields == 0,
+                    PreviewGate::SplitCode => parameter_bytes == 0 && fields == 0,
                 }
         }
     }
@@ -805,7 +809,7 @@ mod tests {
             (11, 0),
             (11, 2),
             // Unknown preview code; reserved bytes.
-            (12, 9),
+            (12, 10),
             (13, 1),
             (15, 1),
             (16, 0),
@@ -902,7 +906,7 @@ mod tests {
         refused.counts[8] = 0;
         assert!(Record::decode(&refused.encode()).is_none());
         // Every preview code round-trips with counts consistent with it.
-        for code in 0..9u8 {
+        for code in 0..10u8 {
             let preview = PreviewCode::from_code(code).unwrap();
             assert_eq!(preview.code(), code);
             let mut record = record(true);
@@ -913,7 +917,9 @@ mod tests {
                 PreviewCode::Evaluated(PreviewGate::CodeLimit) => {
                     record.counts[12..].copy_from_slice(&[1, CodeLimits::DEFAULT.bytes + 1, 0, 0])
                 }
-                PreviewCode::Evaluated(PreviewGate::Parameters(_)) => record.counts[14..].fill(0),
+                PreviewCode::Evaluated(PreviewGate::Parameters(_) | PreviewGate::SplitCode) => {
+                    record.counts[14..].fill(0)
+                }
             }
             assert_eq!(Record::decode(&record.encode()), Some(record));
         }
