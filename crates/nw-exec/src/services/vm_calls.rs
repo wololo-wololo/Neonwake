@@ -199,8 +199,9 @@ impl Service {
 /// the change and written after it. `Err` ends the session: a host failure,
 /// a guest pointer fault, a refusal of behaviour outside the subset
 /// (`UnsupportedProfile`, `Limit`), or `Busy` when another owner holds
-/// memory the change needs (nothing changed, the coordinator stays live). O(log N + k) planning for N areas and k
-/// touched, plus the edit's O(M log M) refreeze for M mappings.
+/// memory the change needs (nothing changed, the coordinator stays live).
+/// O(log N + k) planning for N areas and k touched, plus the edit's
+/// O(M log M) refreeze for M mappings.
 pub(super) fn serve<P: MemoryPort + 'static>(
     vm: &mut Vm,
     coordinator: &Coordinator<P>,
