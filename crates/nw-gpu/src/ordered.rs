@@ -46,6 +46,8 @@ pub const LDS_BLOCK_BYTES: u32 = 512;
 pub enum LaunchError {
     /// The command is not a dispatch.
     NotADispatch,
+    /// The command is not a draw ([`crate::graphics`]).
+    NotADraw,
     /// A register the launch needs was not written before the dispatch.
     MissingState { what: &'static str },
     /// A launch field whose effect is not modelled is set.

@@ -43,6 +43,10 @@ pub enum Error {
     /// A guest indirect dispatch asked for more groups than the host runs
     /// on an axis. Its batch is cancelled unpublished.
     GuestGroups,
+    /// A guest draw wrote a color its target's format holds only through a
+    /// conversion the host does not model exactly (`resolve.comp`). Its
+    /// batch is cancelled unpublished.
+    GuestColor,
 }
 impl Error {
     /// Whether this is a walk's own result rather than a failure of the run:
@@ -57,6 +61,7 @@ impl Error {
                 | Self::TraversalDepth
                 | Self::GuestStatus(_)
                 | Self::GuestGroups
+                | Self::GuestColor
         )
     }
 }
@@ -129,6 +134,11 @@ pub enum Operation {
         target: usize,
         data: usize,
     },
+    /// A translated guest draw: `draw` indexes the submission's
+    /// [`GuestDraw`]s. Only admitted by `submit_guest`.
+    GuestDraw {
+        draw: usize,
+    },
 }
 
 /// One guest program launch. Its module stays retained by the batch until
@@ -141,6 +151,42 @@ pub struct GuestLaunch {
     /// The binding of each of the module's buffers, in order.
     pub buffers: Vec<usize>,
     pub groups: GuestGroups,
+}
+
+/// One stage of a guest draw: its module, control words and the binding of
+/// each of its buffers, in order. Every binding must be writable.
+#[derive(Clone, Debug)]
+pub struct GuestStage {
+    pub module: std::sync::Arc<nw_shader::module_cache::Lowered>,
+    pub control: Vec<u32>,
+    pub buffers: Vec<usize>,
+}
+
+/// One guest draw of triangle lists into a linear 8-bit RGBA or BGRA
+/// target, `width` by `height` pixels with a pitch of `width`, bound
+/// writable as `target`. Every pixel the draw covers inside `scissor` is
+/// written; the others keep their bytes. Its modules stay retained by the
+/// batch until the batch retires.
+#[derive(Clone, Debug)]
+pub struct GuestDraw {
+    pub vertex: GuestStage,
+    pub pixel: GuestStage,
+    pub target: usize,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: bool,
+    /// Vulkan's x, y, width and height (which may be negative).
+    pub viewport: [f32; 4],
+    /// x, y, width and height, inside the target.
+    pub scissor: [u32; 4],
+    pub cull_front: bool,
+    pub cull_back: bool,
+    pub front_clockwise: bool,
+    pub vertices: u32,
+    pub instances: u32,
+    /// The index binding and whether its indices are 32-bit (else 16-bit):
+    /// exactly `vertices` of them.
+    pub indices: Option<(usize, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +202,7 @@ pub enum GuestGroups {
 pub(crate) struct Guest {
     pub launches: Vec<GuestLaunch>,
     pub writes: Vec<Vec<u32>>,
+    pub draws: Vec<GuestDraw>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +222,9 @@ pub enum Access {
     IndirectRead,
     ImageCopyWrite,
     UpdateWrite,
+    /// Storage reads and writes by vertex and fragment shaders.
+    GraphicsReadWrite,
+    IndexRead,
 }
 impl Access {
     fn writes(self) -> bool {
@@ -185,6 +235,7 @@ impl Access {
                 | Self::ComputeReadWrite
                 | Self::ImageCopyWrite
                 | Self::UpdateWrite
+                | Self::GraphicsReadWrite
         )
     }
 }
@@ -311,6 +362,25 @@ fn accesses(op: Operation, guest: &Guest) -> Vec<(usize, Access)> {
             None => Vec::new(),
         },
         Operation::Write { target, .. } => vec![(target, Access::UpdateWrite)],
+        Operation::GuestDraw { draw } => match guest.draws.get(draw) {
+            Some(d) => {
+                let mut a: Vec<_> = d
+                    .vertex
+                    .buffers
+                    .iter()
+                    .chain(&d.pixel.buffers)
+                    .map(|&b| (b, Access::GraphicsReadWrite))
+                    .collect();
+                // `resolve.comp` writes the target.
+                a.push((d.target, Access::ComputeReadWrite));
+                if let Some((i, _)) = d.indices {
+                    a.push((i, Access::IndexRead));
+                }
+                a
+            }
+            // `validate_operations` rejects it.
+            None => Vec::new(),
+        },
         Operation::Walk { output, .. } => vec![(output, Access::ComputeReadWrite)],
         Operation::Fill { target, .. } => vec![(target, Access::FillWrite)],
         Operation::Word { words, .. } => vec![(words, Access::ComputeReadWrite)],
@@ -606,6 +676,70 @@ fn validate_operations(plan: &Plan) -> Result<(), Error> {
                     return Err(Error::Invalid);
                 }
             }
+            Operation::GuestDraw { draw } => {
+                let d = plan.guest.draws.get(draw).ok_or(Error::Invalid)?;
+                validate_draw(d, slice)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A draw's stages, target, scissor, viewport and indices are consistent
+/// with its bindings. The device's own limits are checked when it records.
+fn validate_draw(
+    d: &GuestDraw,
+    slice: impl Fn(usize) -> Result<Slice, Error>,
+) -> Result<(), Error> {
+    use nw_shader::ssa::Stage;
+    use nw_shader::wave::WaveLowering;
+    let stages = [
+        (&d.vertex, Stage::Vertex, WaveLowering::LaneWave),
+        (&d.pixel, Stage::Pixel, WaveLowering::QuadWave),
+    ];
+    let (v, p) = (
+        d.vertex.module.module.interface(),
+        d.pixel.module.module.interface(),
+    );
+    // The pipeline's one color attachment, and only attributes the vertex
+    // module exports.
+    if p.targets != 1 || p.params & !v.params != 0 {
+        return Err(Error::Invalid);
+    }
+    for (stage, expected, lowering) in stages {
+        let interface = stage.module.module.interface();
+        if interface.stage != expected
+            || interface.wave_lowering != Some(lowering)
+            || stage.buffers.len() != interface.buffers as usize
+            || stage.control.len() != interface.control_words() as usize
+        {
+            return Err(Error::Invalid);
+        }
+        for &b in &stage.buffers {
+            // A guest program may write any buffer it binds.
+            if !slice(b)?.write {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    let target = slice(d.target)?;
+    let pixels = u64::from(d.width) * u64::from(d.height);
+    let [x, y, w, h] = d.scissor.map(u64::from);
+    if !target.write
+        || pixels == 0
+        || target.len as u64 != pixels * 4
+        || x + w > u64::from(d.width)
+        || y + h > u64::from(d.height)
+        || !d.viewport.iter().all(|v| v.is_finite())
+        || d.viewport[2] <= 0.0
+        || d.viewport[3] == 0.0
+    {
+        return Err(Error::Invalid);
+    }
+    if let Some((i, wide)) = d.indices {
+        let size = if wide { 4 } else { 2 };
+        if slice(i)?.len as u64 != u64::from(d.vertices) * size {
+            return Err(Error::Invalid);
         }
     }
     Ok(())
@@ -789,6 +923,13 @@ impl<D: Driver> Core<D> {
                         } else {
                             0
                         }
+                }),
+                // The control buffers, the color and depth images, their
+                // copies and the resolve status.
+                Operation::GuestDraw { draw } => plan.guest.draws.get(*draw).map_or(0, |d| {
+                    (d.vertex.control.len() + d.pixel.control.len()) * 4
+                        + d.width as usize * d.height as usize * (16 + 2) * 2
+                        + 8
                 }),
                 Operation::Walk { .. } => {
                     // Atlas, table words/encoding/device copy, and guard/device/
@@ -1053,19 +1194,25 @@ impl Scheduler {
     ) -> Result<Token, Error> {
         self.core.submit(bindings, operations)
     }
-    /// [`Self::submit`] with guest launches and write lists, which
-    /// [`Operation::Guest`] and [`Operation::Write`] index. Every binding a
-    /// launch names must be writable: a guest program may write any buffer
-    /// it binds, and its outputs are published only if its status is zero.
+    /// [`Self::submit`] with guest launches, write lists and draws, which
+    /// [`Operation::Guest`], [`Operation::Write`] and
+    /// [`Operation::GuestDraw`] index. Every binding a launch or draw stage
+    /// names must be writable: a guest program may write any buffer it
+    /// binds, and its outputs are published only if its statuses are zero.
     pub fn submit_guest(
         &mut self,
         bindings: &[Binding],
         operations: &[Operation],
         launches: Vec<GuestLaunch>,
         writes: Vec<Vec<u32>>,
+        draws: Vec<GuestDraw>,
     ) -> Result<Token, Error> {
-        self.core
-            .submit_planned(bindings, operations, None, Guest { launches, writes })
+        let guest = Guest {
+            launches,
+            writes,
+            draws,
+        };
+        self.core.submit_planned(bindings, operations, None, guest)
     }
     /// The canonical memory this scheduler binds and publishes.
     pub fn memory(&self) -> &Memory {

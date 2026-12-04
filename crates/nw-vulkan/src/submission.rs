@@ -9,23 +9,27 @@
 //! from each operation's accesses, and batches publish in order before the
 //! next is admitted. A builder flip ([`nw_gpu::builder`]) runs once every
 //! earlier command has published, through the caller's display (see
-//! [`Executor::execute_presenting`]). Anything this slice does not execute
-//! is refused with the command's index: draws, waits that are not already
-//! satisfied, descriptors produced by GPU work that has not run, images,
-//! samplers and device-address accesses.
+//! [`Executor::execute_presenting`]). A draw runs in the modelled shape of
+//! [`nw_gpu::graphics`] (`docs/GPU_SCHEDULING.md`, Guest draws). Anything
+//! this slice does not execute is refused with the command's index: other
+//! draws, waits that are not already satisfied, descriptors produced by GPU
+//! work that has not run, images, samplers and device-address accesses.
 
 use crate::schedule::{
-    Binding, Error as ScheduleError, GuestGroups, GuestLaunch, MAX_BINDINGS, MAX_BYTES,
-    MAX_OPERATIONS, Operation, Scheduler, Status, Token,
+    Binding, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestStage, MAX_BINDINGS,
+    MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token,
 };
 use nw_gpu::builder::Flip;
-use nw_gpu::decode::{Compare, Decoded, Groups, Op};
+use nw_gpu::decode::{Compare, Decoded, Draw, Groups, IndexType, Op};
+use nw_gpu::graphics::GraphicsLaunch;
 use nw_gpu::ordered::{ComputeLaunch, LaunchError, Ordered};
 use nw_memory::{ByteRange, GuestVa, Memory};
 use nw_shader::module_cache::{self, Lowering, ModuleCache};
 use nw_shader::ssa::Stage;
 use nw_shader::ssa::SystemValue;
-use nw_shader::translate::{FloatMode, InitialExec, InputValue, TranslateOptions};
+use nw_shader::translate::{
+    FloatMode, InitialExec, InputValue, PassthroughLaunch, TranslateOptions,
+};
 use nw_shader::wave::{self, DeviceWaves};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -86,6 +90,8 @@ pub struct Report {
     /// next was admitted.
     pub tokens: Vec<Token>,
     pub dispatches: usize,
+    /// Draws executed, including those with no vertices or instances.
+    pub draws: usize,
     /// Commands executed as buffer writes, copies or fills.
     pub transfers: usize,
     /// Command indices of interrupting releases, each reported only after
@@ -118,6 +124,7 @@ struct Batch {
     operations: Vec<Operation>,
     launches: Vec<GuestLaunch>,
     writes: Vec<Vec<u32>>,
+    draws: Vec<GuestDraw>,
     interrupts: Vec<usize>,
 }
 
@@ -198,6 +205,64 @@ fn buffer_range(v: &[u32]) -> Option<ByteRange> {
     let stride = u64::from(v[1] >> 16 & 0x3FFF);
     let bytes = u64::from(v[2]) * stride.max(1);
     ByteRange::new(GuestVa(base), bytes.next_multiple_of(4)).ok()
+}
+
+/// A program's guest buffers and the flattened table words it reads.
+struct Resources {
+    buffers: Vec<ByteRange>,
+    table: Vec<u32>,
+}
+
+impl Resources {
+    /// The control words of `lowered` with these resources bound at their
+    /// guest bases.
+    fn control(
+        &self,
+        command: usize,
+        lowered: &module_cache::Lowered,
+        user_data: &[u32],
+    ) -> Result<Vec<u32>, Error> {
+        let bases: Vec<u64> = self.buffers.iter().map(|r| r.start().0).collect();
+        crate::guest::control(lowered.module.interface(), user_data, &self.table, &bases).map_err(
+            |_| Error::Resources {
+                command,
+                what: "control words",
+            },
+        )
+    }
+}
+
+/// Translation options for a draw's pixel program: user data from s0, the
+/// primitive mask after it (which only `M0` for interpolation reads, and
+/// interpolation does not use), and the enabled launch VGPRs from v0.
+fn pixel_options(launch: &GraphicsLaunch) -> TranslateOptions {
+    let p = &launch.pixel;
+    let wave_size = if p.wave32 { 32 } else { 64 };
+    let mut options =
+        TranslateOptions::with_user_data(wave_size, Stage::Pixel, u32::from(p.user_sgprs));
+    options.sgprs.push((
+        p.user_sgprs,
+        InputValue::System(SystemValue::Unprovided(u16::from(p.user_sgprs))),
+    ));
+    let inputs = launch.inputs;
+    let values = [
+        (inputs.perspective, SystemValue::Barycentric(0)),
+        (inputs.perspective, SystemValue::Barycentric(1)),
+        (inputs.linear, SystemValue::Barycentric(2)),
+        (inputs.linear, SystemValue::Barycentric(3)),
+        (inputs.x, SystemValue::FragCoord(0)),
+        (inputs.y, SystemValue::FragCoord(1)),
+    ];
+    options.vgprs = values
+        .into_iter()
+        .filter(|&(enabled, _)| enabled)
+        .zip(0u16..)
+        .map(|((_, value), vgpr)| (vgpr, InputValue::System(value)))
+        .collect();
+    options.shared_vgpr_blocks = Some(p.shared_vgprs);
+    options.float_mode = FloatMode::from_rsrc1(p.rsrc1, FloatMode::fp16_overflow_bit(Stage::Pixel));
+    options.strict_mode_writes = true;
+    options
 }
 
 /// Translation options for a launch: user data from s0, then the enabled
@@ -401,10 +466,8 @@ impl Executor {
                 report.dispatches += 1;
             }
             Op::Draw(_) => {
-                return Err(Error::Unsupported {
-                    command,
-                    what: "draw",
-                });
+                self.draw(scheduler, batch, ordered, command, report)?;
+                report.draws += 1;
             }
             Op::Flip(flip) => {
                 // The flip shows what every earlier command wrote, so they
@@ -493,33 +556,256 @@ impl Executor {
             .ok_or(Error::Wave { command })?;
         let lowering = wave::select(Stage::Compute, wave_size, threads, &self.waves)
             .map_err(|_| Error::Wave { command })?;
+        let lowered = self.module(
+            scheduler,
+            batch,
+            command,
+            launch.shader,
+            &options(&launch, wave_size, threads),
+            Lowering::Compute {
+                local_size: launch.threads,
+                lds_bytes: launch.lds_bytes,
+                wave: lowering,
+            },
+            report,
+        )?;
+        let resources = self.resources(
+            scheduler,
+            batch,
+            command,
+            &lowered,
+            launch.user_data(),
+            report,
+        )?;
+        let buffers = resources.buffers.len();
+        let mut ranges: Vec<_> = resources.buffers.iter().map(|&r| (r, true)).collect();
+        if let Groups::Indirect(args) = launch.groups {
+            ranges.push((args, false));
+        } else if let Groups::Direct(groups) = launch.groups
+            && groups.iter().any(|&g| g > MAX_GROUPS)
+        {
+            return Err(Error::Unsupported {
+                command,
+                what: "group count",
+            });
+        }
+        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let control = resources.control(command, &lowered, launch.user_data())?;
+        let groups = match launch.groups {
+            Groups::Direct(g) => GuestGroups::Direct(g),
+            Groups::Indirect(_) => GuestGroups::Indirect(indices[buffers]),
+        };
+        batch.operations.push(Operation::Guest {
+            launch: batch.launches.len(),
+        });
+        batch.launches.push(GuestLaunch {
+            module: lowered,
+            control,
+            buffers: indices[..buffers].to_vec(),
+            groups,
+        });
+        Ok(())
+    }
+
+    /// Queues the draw at `command`: both programs translated, their
+    /// resources materialized and the draw into the guest's color target
+    /// added in command order. A draw with no vertices or instances does
+    /// nothing; everything outside the modelled shape is refused.
+    fn draw(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        ordered: &Ordered<'_>,
+        command: usize,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let launch = ordered
+            .graphics_launch(command)
+            .map_err(|error| Error::Launch { command, error })?;
+        let unsupported = |what| Error::Unsupported { command, what };
+        let (vertices, instances, indices) = match launch.draw {
+            Draw::Auto {
+                vertices,
+                instances,
+            } => (vertices, instances, None),
+            Draw::Indexed {
+                indices,
+                count,
+                index,
+                instances,
+            } => (
+                count,
+                instances,
+                indices.map(|r| (r, index == IndexType::U32)),
+            ),
+            Draw::Indirect { .. } | Draw::IndexedIndirect { .. } => {
+                return Err(unsupported("indirect draw"));
+            }
+        };
+        if vertices == 0 || instances == 0 {
+            return Ok(());
+        }
+        // Whether the guest runs the vertex program for the vertices of an
+        // incomplete triangle is not modelled.
+        if !vertices.is_multiple_of(3) {
+            return Err(unsupported("incomplete triangle"));
+        }
+        let wave = |wave32| if wave32 { 32 } else { 64 };
+        let v = &launch.vertex;
+        let mut vertex = TranslateOptions::ngg_passthrough(PassthroughLaunch {
+            wave_size: wave(v.wave32),
+            user_sgprs: u32::from(v.user_sgprs),
+            es_vgpr_comp_cnt: if launch.instance_index { 3 } else { 0 },
+        })
+        .ok_or(unsupported("vertex user data"))?;
+        vertex.shared_vgpr_blocks = Some(v.shared_vgprs);
+        vertex.float_mode =
+            FloatMode::from_rsrc1(v.rsrc1, FloatMode::fp16_overflow_bit(Stage::Vertex));
+        vertex.strict_mode_writes = true;
+        let vertex = self.module(
+            scheduler,
+            batch,
+            command,
+            v.shader,
+            &vertex,
+            Lowering::Vertex,
+            report,
+        )?;
+        let p = &launch.pixel;
+        let pixel = self.module(
+            scheduler,
+            batch,
+            command,
+            p.shader,
+            &pixel_options(&launch),
+            Lowering::Pixel,
+            report,
+        )?;
+        let (vi, pi) = (vertex.module.interface(), pixel.module.interface());
+        let attributes = (1u64 << launch.interpolants) - 1;
+        let exports = (1u64 << launch.exports) - 1;
+        if pi.targets != 1 {
+            return Err(unsupported("pixel exports other than color target 0"));
+        }
+        if u64::from(pi.params) & !attributes != 0 || pi.params & !vi.params != 0 {
+            return Err(unsupported(
+                "pixel attribute the vertex program does not export",
+            ));
+        }
+        if u64::from(vi.params) & !exports != 0 {
+            return Err(unsupported("vertex param beyond SPI_VS_OUT_CONFIG"));
+        }
+        let vr = self.resources(scheduler, batch, command, &vertex, v.user_data(), report)?;
+        let pr = self.resources(scheduler, batch, command, &pixel, p.user_data(), report)?;
+        let memory_error = |error| Error::Memory { command, error };
+        let target =
+            ByteRange::new(launch.target.base, launch.target.bytes()).map_err(memory_error)?;
+        let mut ranges: Vec<_> = vr
+            .buffers
+            .iter()
+            .chain(&pr.buffers)
+            .map(|&r| (r, true))
+            .collect();
+        ranges.push((target, true));
+        if let Some((range, _)) = indices {
+            ranges.push((range, false));
+        }
+        let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let (stages, rest) = bound.split_at(vr.buffers.len() + pr.buffers.len());
+        let (vertex_buffers, pixel_buffers) = stages.split_at(vr.buffers.len());
+        if stages.contains(&rest[0]) {
+            // The host renders and resolves the target separately from the
+            // programs' own accesses to it.
+            return Err(Error::Resources {
+                command,
+                what: "color target bound as a program buffer",
+            });
+        }
+        let vertex = GuestStage {
+            control: vr.control(command, &vertex, v.user_data())?,
+            module: vertex,
+            buffers: vertex_buffers.to_vec(),
+        };
+        let pixel = GuestStage {
+            control: pr.control(command, &pixel, p.user_data())?,
+            module: pixel,
+            buffers: pixel_buffers.to_vec(),
+        };
+        let viewport = launch.viewport;
+        let s = launch.scissor;
+        let scissor = if s.is_empty() {
+            [0; 4]
+        } else {
+            [s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0]
+        };
+        batch.operations.push(Operation::GuestDraw {
+            draw: batch.draws.len(),
+        });
+        batch.draws.push(GuestDraw {
+            vertex,
+            pixel,
+            target: rest[0],
+            width: launch.target.width,
+            height: launch.target.height,
+            bgra: launch.target.bgra,
+            viewport: [viewport.x, viewport.y, viewport.width, viewport.height],
+            scissor,
+            cull_front: launch.cull_front,
+            cull_back: launch.cull_back,
+            front_clockwise: launch.front_clockwise,
+            vertices,
+            instances,
+            indices: indices.map(|(_, wide)| (rest[1], wide)),
+        });
+        Ok(())
+    }
+
+    /// The program at `shader`, translated with `options` and lowered with
+    /// `lowering` through the module cache. Its code is read from canonical
+    /// memory once every earlier command of the batch that writes it has
+    /// published.
+    #[allow(clippy::too_many_arguments)]
+    fn module(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        shader: GuestVa,
+        options: &TranslateOptions,
+        lowering: Lowering,
+        report: &mut Report,
+    ) -> Result<std::sync::Arc<module_cache::Lowered>, Error> {
         let memory_error = |error| Error::Memory { command, error };
         let code = scheduler
             .memory()
-            .resolve(ByteRange::new(launch.shader, 4).map_err(memory_error)?)
+            .resolve(ByteRange::new(shader, 4).map_err(memory_error)?)
             .map_err(memory_error)?;
         let end = code.range().start().0 + code.range().len();
-        let len = (end - launch.shader.0).min(MAX_PROGRAM_BYTES) & !3;
-        let code_range = ByteRange::new(launch.shader, len).map_err(memory_error)?;
+        let len = (end - shader.0).min(MAX_PROGRAM_BYTES) & !3;
+        let code_range = ByteRange::new(shader, len).map_err(memory_error)?;
         // Code an earlier command of this batch writes is read after that
         // command publishes.
-        if batch.outputs_overlap(launch.shader.0, launch.shader.0 + len) {
+        if batch.outputs_overlap(shader.0, shader.0 + len) {
             self.flush(scheduler, batch, command, report)?;
         }
-        let lowered = self
-            .cache
-            .module(
-                scheduler.memory(),
-                code,
-                code_range,
-                &options(&launch, wave_size, threads),
-                Lowering::Compute {
-                    local_size: launch.threads,
-                    lds_bytes: launch.lds_bytes,
-                    wave: lowering,
-                },
-            )
-            .map_err(|error| Error::Module { command, error })?;
+        self.cache
+            .module(scheduler.memory(), code, code_range, options, lowering)
+            .map_err(|error| Error::Module { command, error })
+    }
+
+    /// The guest resources `lowered` reads with `user_data`, materialized
+    /// from canonical memory once every earlier command of the batch that
+    /// writes a descriptor word has published. Refuses resources this slice
+    /// does not bind.
+    fn resources(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        lowered: &module_cache::Lowered,
+        user_data: &[u32],
+        report: &mut Report,
+    ) -> Result<Resources, Error> {
         let resources = loop {
             let reads = Mutex::new(Vec::new());
             let memory = scheduler.memory();
@@ -530,11 +816,12 @@ impl Executor {
                 Some(u32::from_le_bytes(word))
             };
             let (resources, _) =
-                nw_shader::memory::materialize_with(&lowered.plan, launch.user_data(), &read)
-                    .map_err(|_| Error::Resources {
+                nw_shader::memory::materialize_with(&lowered.plan, user_data, &read).map_err(
+                    |_| Error::Resources {
                         command,
                         what: "descriptors",
-                    })?;
+                    },
+                )?;
             // A poisoned list would hide which words were read, and so a
             // hazard: refuse rather than assume none.
             let reads = reads.into_inner().map_err(|_| Error::Resources {
@@ -561,51 +848,18 @@ impl Executor {
         if !resources.deferred_table_reads.is_empty() || !resources.bindless_tables.is_empty() {
             return Err(unsupported("deferred or bindless tables"));
         }
-        let interface = lowered.module.interface();
-        if resources.buffers.len() != interface.buffers as usize {
+        if resources.buffers.len() != lowered.module.interface().buffers as usize {
             return Err(unsupported("candidate buffers"));
         }
-        let mut ranges = Vec::with_capacity(resources.buffers.len() + 1);
-        for v in &resources.buffers {
-            let range = buffer_range(v.as_slice()).ok_or(unsupported("empty buffer"))?;
-            ranges.push((range, true));
-        }
-        if let Groups::Indirect(args) = launch.groups {
-            ranges.push((args, false));
-        } else if let Groups::Direct(groups) = launch.groups
-            && groups.iter().any(|&g| g > MAX_GROUPS)
-        {
-            return Err(Error::Unsupported {
-                command,
-                what: "group count",
-            });
-        }
-        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
-        let bases: Vec<u64> = ranges[..resources.buffers.len()]
+        let buffers = resources
+            .buffers
             .iter()
-            .map(|(r, _)| r.start().0)
-            .collect();
-        let control = crate::guest::control(
-            interface,
-            launch.user_data(),
-            &resources.flattened_resource_table,
-            &bases,
-        )
-        .map_err(|_| unsupported("control words"))?;
-        let groups = match launch.groups {
-            Groups::Direct(g) => GuestGroups::Direct(g),
-            Groups::Indirect(_) => GuestGroups::Indirect(indices[resources.buffers.len()]),
-        };
-        batch.operations.push(Operation::Guest {
-            launch: batch.launches.len(),
-        });
-        batch.launches.push(GuestLaunch {
-            module: lowered,
-            control,
-            buffers: indices[..resources.buffers.len()].to_vec(),
-            groups,
-        });
-        Ok(())
+            .map(|v| buffer_range(v.as_slice()).ok_or(unsupported("empty buffer")))
+            .collect::<Result<_, _>>()?;
+        Ok(Resources {
+            buffers,
+            table: resources.flattened_resource_table,
+        })
     }
 
     /// Admits the batch and waits until it is published. A batch whose
@@ -629,6 +883,7 @@ impl Executor {
                 &taken.operations,
                 taken.launches,
                 taken.writes,
+                taken.draws,
             )
             .map_err(|error| Error::Schedule { command, error })?;
         self.settle(scheduler, command, Some(token))?;

@@ -746,22 +746,56 @@ pub(crate) fn target(
     format: vk::Format,
 ) -> Result<(vk::Image, vk::ImageView), Error> {
     debug_assert!(matches!(format, FORMAT | vk::Format::R32G32B32A32_UINT));
+    let extent = vk::Extent2D {
+        width: EXTENT,
+        height: EXTENT,
+    };
+    // SAFETY: Vulkan requires both formats to support color attachments and
+    // transfer sources with optimal tiling, and 64x64 is within every
+    // device's image and framebuffer limits.
+    unsafe {
+        image(
+            gpu,
+            format,
+            extent,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )
+    }
+}
+
+/// Creates a 2D image of `format`, `extent` and `usage`, and a view of its
+/// `aspect`.
+///
+/// # Safety
+///
+/// The caller must ensure that `format` supports `usage` with optimal tiling
+/// on `gpu`'s device, that `aspect` is the format's whole aspect, and that
+/// `extent` is nonzero and within `maxImageDimension2D`.
+///
+/// # Safety-usable invariant
+///
+/// The image is a new single-sampled image with one mip level and layer,
+/// bound memory and the `UNDEFINED` layout. Both handles are live until `gpu`
+/// is dropped.
+pub(crate) unsafe fn image(
+    gpu: &mut Gpu,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::ImageView), Error> {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
-        .extent(vk::Extent3D {
-            width: EXTENT,
-            height: EXTENT,
-            depth: 1,
-        })
+        .extent(extent.into())
         .mip_levels(1)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        .usage(usage);
     // SAFETY: `vkCreateImage` needs a live device and a supported format, usage
-    // and size. Vulkan requires both formats to support these uses with
-    // optimal tiling, and 64x64 is always within limits. The defaults are exclusive
+    // and size, which the precondition gives. The defaults are exclusive
     // sharing and the `UNDEFINED` layout.
     let image = unsafe { gpu.device().create_image(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child, which `image` is.
@@ -779,9 +813,10 @@ pub(crate) fn target(
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
-        .subresource_range(color_range());
+        .subresource_range(range(aspect));
     // SAFETY: `vkCreateImageView` needs a live, bound image with a compatible
-    // usage, type, format and range. All of them match the image created above.
+    // usage, type, format and range. All of them match the image created
+    // above, and the precondition makes `aspect` the format's aspect.
     let view = unsafe { gpu.device().create_image_view(&info, None) }?;
     // SAFETY: `Gpu::own` needs a new, unowned child whose parents are owned.
     // `view` is new, and `gpu` owns its image.
@@ -822,8 +857,13 @@ pub(crate) fn copy_region(extent: vk::Extent2D) -> vk::BufferImageCopy {
 }
 
 pub(crate) fn color_range() -> vk::ImageSubresourceRange {
+    range(vk::ImageAspectFlags::COLOR)
+}
+
+/// The only mip level and layer of an image's `aspect`.
+pub(crate) fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .aspect_mask(aspect)
         .level_count(1)
         .layer_count(1)
 }

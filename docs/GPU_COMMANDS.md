@@ -156,6 +156,46 @@ size and launch inputs between them and checks each launch. Seven
 deliberate mutations (lookup boundary, unstable sort, clear direction, axis
 order, LDS granularity, clear scope, a dropped refusal) were each caught.
 
+### Guest draws
+
+`Ordered::graphics_launch(command)` gathers one draw's launch the same way
+(`src/graphics.rs`, offsets from Mesa's gfx10.3 register database): the
+passthrough NGG vertex program (`SPI_SHADER_PGM_*_ES`, `RSRC1/2_GS`,
+`USER_DATA_GS`), the pixel program (`*_PS`), their wave sizes, the pixel
+launch VGPRs, the interpolant and export counts, the linear color target,
+the viewport and the intersection of every enabled scissor with the target,
+and the cull state. The modelled shape is:
+
+- `VGT_SHADER_STAGES_EN`: ES as the primitive shader, `PRIMGEN_EN` and
+  `PRIMGEN_PASSTHRU_EN`, no LS, HS, GS, VS, fast launch or `NO_MSG`;
+- no scratch, trap, exception or LDS in either stage;
+- `SPI_PS_INPUT_ENA` equal to `SPI_PS_INPUT_ADDR`, among the perspective and
+  linear centers and the x and y position, with at least one barycentric;
+  `SPI_BARYC_CNTL` 0; each `SPI_PS_INPUT_CNTL_k` reading param k plainly;
+  `NUM_INTERP` within the exported params;
+- 32-bit ABGR color export to target 0 only, position export 4, no Z;
+- one target: `CB_COLOR0` linear, `COLOR_8_8_8_8` UNORM in RGBA or BGRA
+  order, pitch equal to its width (a multiple of 64), one sample, no
+  compression; `CB_TARGET_MASK` and `CB_SHADER_MASK` 0xF; ROP copy; no
+  blending, depth, stencil, alpha-to-mask, MSAA, conservative raster or VRS;
+- the viewport transform on every axis with D3D clip space and linear
+  attribute clipping, pixel centers at .5, and every enabled scissor inside
+  the viewport (the guest's guard band would otherwise show);
+- triangle lists with `GE_MIN/MAX_VTX_INDX` 0 and ~0, no index offset or
+  primitive restart, and 16- or 32-bit indices.
+
+Every register read must have been written (a `ClearState` unwrites the
+context registers, whose defaults are not guessed), and every other field
+of a read register is refused by name (`Unsupported { field }`).
+`src/graphics/tests.rs` checks the modelled launch, each refusal's name,
+that later writes and cleared state do not reach a draw, that bits which
+only shape waves leave the launch unchanged, and the scissor intersection.
+
+Not modelled yet: indirect draws, 8-bit indices, other primitive types,
+non-passthrough NGG (#88), depth and stencil targets, blending, MSAA, tiled
+or compressed targets, other formats, more than one target, and the edge
+rule and subpixel precision beyond the host's own (coverage is the host's).
+
 `nw_gpu::authoring` builds the packets of these fixtures. It is shared with
 the Vulkan executor's tests and holds only self-authored encodings of the
 subset above.

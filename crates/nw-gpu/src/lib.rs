@@ -8,6 +8,7 @@
 pub mod authoring;
 pub mod builder;
 pub mod decode;
+pub mod graphics;
 pub mod ordered;
 pub mod pm4;
 pub mod waves;
