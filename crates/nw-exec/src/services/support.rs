@@ -14,8 +14,10 @@
 //! forward in page-bounded chunks, and a chunk that cannot be read whole is
 //! retried byte by byte, so no byte past the one a native scan would stop at
 //! decides the outcome. Every provider that writes first finishes all of its
-//! reads, then checks its whole destination, then writes, so a fault never
-//! leaves a partial result. Inputs the standard leaves undefined and whose
+//! reads, then checks its whole destination, then writes, so an inaccessible
+//! pointer never leaves a partial result. A failure after the first write
+//! (for example contention the check cannot exclude) ends the session as a
+//! host failure instead. Inputs the standard leaves undefined and whose
 //! console behaviour is not verified (an unsupported `strtoul` base) stop the
 //! session with [`Error::UnsupportedProfile`] instead of a guessed answer.
 use super::{Args, Service, dispatch::int};
@@ -64,7 +66,8 @@ impl Reader {
     }
     /// The next byte. A chunk ends at the page boundary; one that cannot be
     /// read whole is read one byte at a time, so the error is the first
-    /// inaccessible byte's own. O(1) amortized, one guest read per chunk.
+    /// inaccessible byte's own. O(1) amortized: one guest read per chunk, or
+    /// two accesses per byte on the fallback path.
     fn byte<P: MemoryPort>(&mut self, access: &mut ServiceAccess<'_, P>) -> Result<u8, Error> {
         if self.pos == self.len {
             let at = self.next;
@@ -184,7 +187,8 @@ fn compare<P: MemoryPort>(
 /// `strstr`: the address of the first occurrence of the needle in the
 /// haystack, the haystack for an empty needle, or 0. Knuth-Morris-Pratt over
 /// the streamed haystack: O(h + m) time and O(m) memory for a haystack of h
-/// bytes and a needle of m <= MAX_NEEDLE bytes, so no input is quadratic.
+/// bytes and a needle of m <= MAX_NEEDLE bytes (the pattern plus one `usize`
+/// per byte, at most 576 KiB), so no input is quadratic.
 fn find<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     haystack: u64,
@@ -390,6 +394,10 @@ pub(super) fn crt<P: MemoryPort>(
         }
         StrAppendBounded => {
             let (dst, src, n) = (arg(0)?, arg(1)?, arg(2)?);
+            // FreeBSD's strncat touches nothing when n is 0.
+            if n == 0 {
+                return Ok(dst);
+            }
             let end = offset(dst, length(access, dst, u64::MAX)?)?;
             let len = length(access, src, n)?;
             check(access, end, offset(len, 1)?, true)?;
@@ -584,6 +592,8 @@ fn now(clock: &GuestClock) -> Result<u64, Error> {
         ClockError::NotStarted => Error::UnsupportedProfile,
         _ => Error::Host,
     })?;
+    // A u64 of nanoseconds ends in year 2554, so the year-9999 bound is
+    // defensive: no wall time reaches it.
     (ns / 1000)
         .checked_add(rtc::UNIX_EPOCH_TICK)
         .filter(|&t| t <= rtc::MAX_TICK)

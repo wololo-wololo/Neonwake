@@ -37,6 +37,12 @@ const C: u64 = DATA + 0x5000;
 const ROM: u64 = 0x60000;
 /// Never mapped.
 const HOLE: u64 = 0x70000;
+/// A read-write mapping shorter than a page, followed by unmapped bytes in
+/// the same page.
+const SUB: u64 = 0x80000;
+const SUB_LEN: u64 = 16;
+/// The copy and fill chunk of `support.rs`.
+const CHUNK: u64 = 64 << 10;
 const LONG: Duration = Duration::from_secs(20);
 const MODULE: &[u8] = b"support-module";
 const LIBRARY: &[u8] = b"support-library";
@@ -78,6 +84,7 @@ fn memory() -> Memory {
     for (start, len, protection) in [
         (DATA, DATA_LEN, Protection::ReadWrite),
         (ROM, 4096, Protection::Read),
+        (SUB, SUB_LEN, Protection::ReadWrite),
     ] {
         let backing = memory.allocate(len as usize).unwrap();
         let range = ByteRange::new(GuestVa(start), len).unwrap();
@@ -398,6 +405,84 @@ fn copy_and_fill_fault_before_writing_anything() {
     }
 }
 
+#[test]
+fn copy_and_fill_check_whole_ranges_beyond_the_first_chunk() {
+    // A fault past the first chunk: without the whole-range checks the first
+    // chunk would land and the late fault would end the session as Host.
+    let near_end = END - CHUNK - 16;
+    let len = CHUNK + 32;
+    for (service, args, guarded) in [
+        // Destination runs off the mapped region after one chunk.
+        (Service::MemCopy, vec![near_end, A, len], near_end),
+        (Service::MemFill, vec![near_end, 0, len], near_end),
+        // Source runs off the mapped region after one chunk.
+        (Service::MemCopy, vec![A, near_end, len], A),
+    ] {
+        let (error, d) = stops_in(Driver::new(), service, args, move |g| {
+            g.fill(A, len as usize);
+            g.fill(near_end, (END - near_end) as usize);
+        });
+        assert!(matches!(error, Error::Memory(_)), "{service:?}: {error:?}");
+        let span = if guarded == A { len } else { END - near_end };
+        assert!(
+            d.peek(guarded, span as usize).iter().all(|&b| b == FILL),
+            "{service:?} wrote before faulting"
+        );
+    }
+}
+
+#[test]
+fn overlapping_copies_larger_than_a_chunk_copy_as_memmove() {
+    let n = CHUNK + 0x1000;
+    let pattern: Vec<u8> = (0..n + 64).map(|i| (i * 13 % 251) as u8).collect();
+    for (dst, src) in [
+        (DATA + 0x1010, DATA + 0x1000),
+        (DATA + 0x1000, DATA + 0x1010),
+    ] {
+        let mut d = Driver::new();
+        let source = pattern.clone();
+        let (result, got) = d.solo(move |g| {
+            g.put(DATA + 0x1000, &source);
+            let r = g.call(Service::MemCopy, &[dst, src, n]);
+            (r, g.bytes(DATA + 0x1000, source.len()))
+        });
+        let mut expected = pattern.clone();
+        let (s, t) = (
+            (src - DATA - 0x1000) as usize,
+            (dst - DATA - 0x1000) as usize,
+        );
+        expected.copy_within(s..s + n as usize, t);
+        assert_eq!(result, Ok(dst as i64));
+        assert!(got == expected, "dst {dst:#x} src {src:#x}");
+    }
+}
+
+#[test]
+fn scans_end_at_the_last_byte_of_a_sub_page_mapping() {
+    // The page holding SUB is only partly mapped, so a read to the page end
+    // fails; the scan must still succeed up to the last mapped byte.
+    let mut d = Driver::new();
+    let results = d.solo(|g| {
+        let mut text = vec![b'y'; SUB_LEN as usize - 1];
+        text.push(0);
+        g.put(SUB, &text);
+        g.put(A, &cstr(b"yy"));
+        g.put(B, &cstr(&[b'y'; 15]));
+        vec![
+            g.call(Service::StrLength, &[SUB]),
+            g.call(Service::StrCompare, &[SUB, B]),
+            g.call(Service::StrFind, &[SUB, A]),
+            g.call(Service::StrToUnsignedLong, &[SUB + SUB_LEN - 1, 0, 10]),
+        ]
+    });
+    assert_eq!(results, [Ok(15), Ok(0), Ok(SUB as i64), Ok(0)]);
+    // One byte further faults, like a native scan.
+    let error = stops(Service::StrLength, vec![SUB], |g| {
+        g.put(SUB, &[b'z'; SUB_LEN as usize])
+    });
+    assert!(matches!(error, Error::Memory(_)), "{error:?}");
+}
+
 // ------------------------------------------------------------------- strings
 
 #[test]
@@ -495,6 +580,9 @@ fn bounded_copy_pads_or_truncates_and_append_terminates() {
         g.put(C, &cstr(b"xy"));
         r.push(g.call(Service::StrAppendBounded, &[C, A, 1]));
         let limited = g.bytes(C, 5);
+        // n == 0 touches neither string, as FreeBSD's strncat: even a
+        // read-only destination and an unmapped source are not accessed.
+        r.push(g.call(Service::StrAppendBounded, &[ROM, HOLE, 0]));
         (r, padded, truncated, appended, limited)
     });
     assert_eq!(
@@ -504,7 +592,8 @@ fn bounded_copy_pads_or_truncates_and_append_terminates() {
             Ok(B as i64),
             Ok(0),
             Ok(C as i64),
-            Ok(C as i64)
+            Ok(C as i64),
+            Ok(ROM as i64)
         ]
     );
     assert_eq!(padded, [b'a', b'b', b'c', 0, 0, 0, 0, 0, FILL]);

@@ -20,9 +20,9 @@ service. Whether the title's calls take the qualified paths is L2/L4 evidence.
   cannot be accessed ends the session with the memory error, as a native fault
   would. It is never answered with a code.
 - A provider that writes finishes all of its reads, then checks its whole
-  destination, then writes. A fault therefore never leaves a partial result.
-  The one exception is a fault on the final write itself, which the sealed
-  epoch already ends as a host failure.
+  destination, then writes, so an inaccessible pointer never leaves a partial
+  result. Any failure after the first write (for example contention that the
+  check cannot exclude) ends the session as a host failure.
 - Scans read forward in page-bounded chunks. A chunk that cannot be read whole
   is reread byte by byte, so no byte past the one a native scan stops at
   decides the outcome.
@@ -70,7 +70,8 @@ The string primitives follow ISO C11 7.24 and 7.22.1.4.
 - `StrCopyBounded` reads the source up to `n` bytes, checks all `n` destination
   bytes, then copies and pads. `StrAppendBounded` finds the destination's end,
   reads at most `n` source bytes, checks the appended bytes and the terminator,
-  then writes them.
+  then writes them. With `n` = 0 it touches neither string, as FreeBSD's
+  `strncat` does.
 - `StrFind` is Knuth-Morris-Pratt over the streamed haystack. An empty needle
   returns the haystack. A needle longer than `MAX_NEEDLE` (64 KiB) stops the
   session instead of growing host memory with guest input.
@@ -108,8 +109,11 @@ host failure. No production entropy source is wired into a startup path yet.
   representable tick is the end of year 9999.
 - The date record is 16 bytes: six little-endian `u16` fields (year, month,
   day, hour, minute, second) and a `u32` microsecond field at offset 12.
-- The current time is the session's explicit `GuestClock` wall domain. A wall
-  clock that was never set stops the session; the host clock is never read.
+- The current time is the session's explicit `GuestClock` wall domain (an
+  explicit offset on the session's monotonic clock). A wall clock that was
+  never set stops the session; the host wall clock and time zone are never
+  read. Ticks past year 9999 would stop the session too, but a 64-bit
+  nanosecond wall time cannot reach them.
 - `RtcCurrentClock` adds the explicit offset in minutes. Local-time and
   daylight-saving rules are not applied, because time-zone conversion belongs
   to the kernel clock scope.
@@ -155,9 +159,10 @@ For a call over n guest bytes (h haystack and m needle bytes for `StrFind`):
 - `MemCopy`, `MemFill`, `StrCopyBounded`: O(n) time, O(min(n, 64 KiB)) host
   memory, one guest read and write per chunk.
 - `StrLength`, `StrCompare(Bounded)`, `StrAppendBounded`,
-  `StrToUnsignedLong`: O(n) time, one 4 KiB buffer, one guest read per page.
-- `StrFind`: O(h + m) time and O(m) memory with m <= 64 KiB; no input is
-  quadratic.
+  `StrToUnsignedLong`: O(n) time, one 4 KiB buffer, one guest read per page
+  (two accesses per byte where a page is only partly accessible).
+- `StrFind`: O(h + m) time and O(m) memory with m <= 64 KiB: the pattern
+  plus one `usize` per byte, at most 576 KiB. No input is quadratic.
 - `RandomBytes` and the clock services: O(1). The date conversion is a binary
   search over at most 10,000 years, O(log 10,000). At most one 16-byte guest
   read and one guest write of at most 64 bytes.
@@ -168,7 +173,7 @@ For a call over n guest bytes (h haystack and m needle bytes for `StrFind`):
 
 The guest controls n, as with a native call. The host cost per byte is a
 bounded constant, and the only host allocation that grows with guest input is
-capped (64 KiB copy chunk, 64 KiB needle table).
+capped (64 KiB copy chunk, 576 KiB for the needle and its table).
 
 ## Validation
 
@@ -177,9 +182,12 @@ over the model-port coordinator:
 
 - exact bytes written by every copy, fill and string service, against
   independent oracles (slice search, a separate `strtoul`, generated inputs);
-- a fault on any source or destination writes nothing, and errno stays
-  untouched when the end pointer faults;
-- scans that end at the last mapped byte succeed;
+- a fault on any source or destination writes nothing, including faults past
+  the first 64 KiB chunk, and errno stays untouched when the end pointer
+  faults;
+- overlapping copies larger than a chunk match `memmove` in both directions;
+- scans that end at the last mapped byte succeed, also in a mapping shorter
+  than a page;
 - the needle cap, unsupported bases and every refused random and clock path
   stop the session;
 - 20,000 generated ticks against an independent civil-date formula, field
