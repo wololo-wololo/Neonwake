@@ -1,5 +1,6 @@
 //! Non-executing service entry identities. No host code pointer or memory access.
 use super::{SparseProcessPlan, reserve};
+use crate::container::binding::{DEFERRED_STRIDE, MAX_DEFERRED};
 use crate::container::linkage::{Definition, Identity, LinkageReport, NamespaceFamily, Outcome};
 use nw_memory::{ByteRange, GuestVa};
 
@@ -140,6 +141,8 @@ pub fn summarize<R: Resolver>(
 pub struct Layout {
     base: GuestVa,
     reserved: Vec<ByteRange>,
+    /// Base of the deferred-stop region; `Some` selects that diagnostic policy.
+    deferred: Option<GuestVa>,
 }
 impl Layout {
     pub fn new(base: GuestVa, reserved: &[ByteRange]) -> Result<Self, Error> {
@@ -158,10 +161,71 @@ impl Layout {
         Ok(Self {
             base,
             reserved: owned,
+            deferred: None,
         })
+    }
+    /// As [`Self::new`], and selects the deferred-stop diagnostic policy
+    /// (docs/BOUNDED_STARTUP.md): missing dependencies are accepted as
+    /// deferred, and each deferrable requirement row binds to its own entry
+    /// at `stops + k * DEFERRED_STRIDE`. The region is never mapped. `stops`
+    /// must be nonzero and page aligned; the linker checks that the region
+    /// overlaps no module page, service entry or reservation.
+    pub fn with_deferred_stops(
+        base: GuestVa,
+        reserved: &[ByteRange],
+        stops: GuestVa,
+    ) -> Result<Self, Error> {
+        if stops.0 == 0 || !stops.0.is_multiple_of(DEFERRED_STRIDE) {
+            return Err(Error::Layout);
+        }
+        let mut layout = Self::new(base, reserved)?;
+        layout.deferred = Some(stops);
+        Ok(layout)
     }
     pub fn reserved_regions(&self) -> &[ByteRange] {
         &self.reserved
+    }
+    /// The deferred-stop base when that policy is selected.
+    pub fn deferred_stops(&self) -> Option<GuestVa> {
+        self.deferred
+    }
+    /// The deferred-stop region for `rows` entries, checked against module
+    /// pages, the service entries and every reservation. O(R + P).
+    pub(super) fn deferred_range(
+        &self,
+        rows: usize,
+        plan: &SparseProcessPlan<'_>,
+        services: Option<ByteRange>,
+    ) -> Result<Option<ByteRange>, Error> {
+        let Some(base) = self.deferred else {
+            return Ok(None);
+        };
+        if rows == 0 {
+            return Ok(None);
+        }
+        if rows > MAX_DEFERRED {
+            return Err(Error::Limit);
+        }
+        let range =
+            ByteRange::new(base, rows as u64 * DEFERRED_STRIDE).map_err(|_| Error::Layout)?;
+        let (start, end) = (range.start().0, range.start().0 + range.len());
+        if end > 1 << 47 {
+            return Err(Error::Layout);
+        }
+        let overlaps = |s: u64, e: u64| start < e && s < end;
+        if services.is_some_and(|r| overlaps(r.start().0, r.start().0 + r.len()))
+            || self
+                .reserved
+                .iter()
+                .any(|r| overlaps(r.start().0, r.start().0 + r.len()))
+            || plan
+                .modules
+                .iter()
+                .any(|m| m.layout.pages.iter().any(|r| overlaps(r.start, r.end)))
+        {
+            return Err(Error::Layout);
+        }
+        Ok(Some(range))
     }
     pub(super) fn workspace(&self) -> usize {
         self.reserved.capacity() * size_of::<ByteRange>()
@@ -202,6 +266,7 @@ pub(super) fn unused_layout() -> Layout {
     Layout {
         base: GuestVa(16),
         reserved: Vec::new(),
+        deferred: None,
     }
 }
 /// Borrowed token and its exact issuing catalog. Token alone carries no callable

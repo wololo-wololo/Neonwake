@@ -101,7 +101,36 @@ pub enum Resolution {
     /// exactly one supplied module that has no such definition (gABI: value 0).
     /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
     AbsentWeak,
+    /// Deferred-stop diagnostic policy only (docs/BOUNDED_STARTUP.md): a
+    /// missing or unresolved weak requirement bound to its own never-mapped
+    /// entry, so its first use stops. Not a provider and never coverage.
+    /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
+    Deferred {
+        entry: nw_memory::GuestVa,
+    },
     Blocked(Blocker),
+}
+/// Distance between deferred-stop entries: one page each, so an access at a
+/// small offset from an entry stays attributable to it.
+pub const DEFERRED_STRIDE: u64 = 4096;
+/// At most this many requirement rows may be deferred in one link.
+pub const MAX_DEFERRED: usize = 16_384;
+/// Whether a strictly blocked row may bind to a deferred stop: an undefined
+/// requirement with no provider at all (`MissingProvider`) or an unresolved
+/// weak reference, of symbol type NOTYPE, OBJECT or FUNC. Ambiguous,
+/// other-version, visibility, TLS and preemptible-definition rows never are.
+pub fn deferrable(req: &super::linkage::SymbolRequirement<'_>, resolution: Resolution) -> bool {
+    req.definition == Definition::Undefined
+        && matches!(req.source.kind, 0..=2)
+        && match resolution {
+            Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) => {
+                req.outcome == Outcome::MissingProvider
+            }
+            Resolution::Blocked(Blocker::WeakPolicy) => {
+                req.outcome == Outcome::UnresolvedWeakPolicy
+            }
+            _ => false,
+        }
 }
 /// Weak rows by strict-policy result. `blocked` rows hold `Blocker::WeakPolicy`
 /// before any service binding; a catalog may later bind weak references.
@@ -275,6 +304,49 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             *binding = Resolution::Service {
                 slot,
                 entry: nw_memory::GuestVa(range.start().0 + slot as u64 * ENTRY_STRIDE),
+            };
+        }
+        Ok(())
+    }
+    /// Rows still blocked after strict and service binding that the deferred
+    /// policy may bind. O(N).
+    pub(in crate::container) fn deferrable_rows(&self) -> usize {
+        self.report
+            .symbols()
+            .iter()
+            .zip(&self.resolutions)
+            .filter(|(req, r)| deferrable(req, **r))
+            .count()
+    }
+    /// Binds every deferrable row, in row order, to `range.start + k *
+    /// DEFERRED_STRIDE` and appends its row index to `rows` (ordinal `k`).
+    /// The caller sized `range` and `rows` from [`Self::deferrable_rows`].
+    /// O(N).
+    pub(in crate::container) fn bind_deferred(
+        &mut self,
+        range: nw_memory::ByteRange,
+        rows: &mut Vec<usize>,
+    ) -> Result<(), super::sparse::linked::services::Error> {
+        use super::sparse::linked::services::Error;
+        for (index, (binding, req)) in self
+            .resolutions
+            .iter_mut()
+            .zip(self.report.symbols())
+            .enumerate()
+        {
+            if !deferrable(req, *binding) {
+                continue;
+            }
+            let offset = (rows.len() as u64)
+                .checked_mul(DEFERRED_STRIDE)
+                .filter(|o| *o < range.len())
+                .ok_or(Error::Layout)?;
+            if rows.len() == rows.capacity() {
+                return Err(Error::Limit);
+            }
+            rows.push(index);
+            *binding = Resolution::Deferred {
+                entry: nw_memory::GuestVa(range.start().0 + offset),
             };
         }
         Ok(())

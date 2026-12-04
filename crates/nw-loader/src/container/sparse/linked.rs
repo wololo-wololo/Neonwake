@@ -69,6 +69,11 @@ pub struct Usage {
     pub mappings: usize,
     pub mapped_view_bytes: usize,
     pub mapped_view_peak_bound: usize,
+    /// Deferred-stop policy only: `MissingProvider` dependency records accepted
+    /// as deferred instead of refusing the link. Never coverage.
+    pub deferred_dependencies: usize,
+    /// Deferred-stop policy only: requirement rows bound to deferred entries.
+    pub deferred_entries: usize,
 }
 /// Storage and original metadata are retained, including all unresolved startup
 /// obligations. There is deliberately no conversion to an execution capability.
@@ -83,8 +88,31 @@ pub struct DiagnosticLinkedImage<'a, A = tls::NoTls, R: services::Resolver = ser
     service_layout: services::Layout,
     service_range: Option<ByteRange>,
     service_tokens: Vec<Option<R::Token>>,
+    deferred_range: Option<ByteRange>,
+    /// Requirement row of each deferred entry, in entry order.
+    deferred_rows: Vec<usize>,
 }
 impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
+    /// The never-mapped deferred-stop region, when that policy bound rows.
+    pub fn deferred_range(&self) -> Option<ByteRange> {
+        self.deferred_range
+    }
+    /// The requirement row (an index into `bindings()` and the linkage
+    /// report's symbols) whose deferred entry is exactly `address`. O(1).
+    pub fn deferred_row(&self, address: GuestVa) -> Option<usize> {
+        let range = self.deferred_range?;
+        let delta = address.0.checked_sub(range.start().0)?;
+        if delta >= range.len() || !delta.is_multiple_of(binding::DEFERRED_STRIDE) {
+            return None;
+        }
+        self.deferred_rows
+            .get((delta / binding::DEFERRED_STRIDE) as usize)
+            .copied()
+    }
+    /// Requirement rows bound to deferred entries, in entry order.
+    pub fn deferred_rows(&self) -> &[usize] {
+        &self.deferred_rows
+    }
     pub fn memory(&self) -> &Memory {
         self.storage.memory()
     }
@@ -278,11 +306,21 @@ impl<'a> SparseProcessPlan<'a> {
             limits.workspace,
         )?;
         let guests = services.check_guests(&report).map_err(Error::Services)?;
-        if report.dependencies().iter().enumerate().any(|(i, d)| {
-            d.outcome != linkage::Outcome::ExactCandidate
-                && !(d.outcome == linkage::Outcome::MissingProvider
-                    && services.supplies(&guests, &report, i))
-        }) {
+        // The deferred-stop policy accepts a missing provider the resolver does
+        // not supply as deferred; every other outcome still refuses.
+        let deferring = service_layout.deferred_stops().is_some();
+        for (i, d) in report.dependencies().iter().enumerate() {
+            if d.outcome == linkage::Outcome::ExactCandidate {
+                continue;
+            }
+            let missing = d.outcome == linkage::Outcome::MissingProvider;
+            if missing && services.supplies(&guests, &report, i) {
+                continue;
+            }
+            if missing && deferring {
+                usage.deferred_dependencies += 1;
+                continue;
+            }
             return Err(Error::MissingDependency.into());
         }
         // Per-report coverage facts are only for this gate.
@@ -307,6 +345,26 @@ impl<'a> SparseProcessPlan<'a> {
         bindings
             .bind_services(&services, service_range, &mut service_tokens)
             .map_err(Error::Services)?;
+        let rows = if deferring {
+            bindings.deferrable_rows()
+        } else {
+            0
+        };
+        let deferred_range = service_layout
+            .deferred_range(rows, &self, service_range)
+            .map_err(Error::Services)?;
+        charge(
+            &mut usage.workspace_bound,
+            rows * size_of::<usize>(),
+            limits.workspace,
+        )?;
+        let mut deferred_rows = reserve(rows)?;
+        if let Some(range) = deferred_range {
+            bindings
+                .bind_deferred(range, &mut deferred_rows)
+                .map_err(Error::Services)?;
+        }
+        usage.deferred_entries = deferred_rows.len();
         let relocations: usize = self
             .modules
             .iter()
@@ -530,10 +588,14 @@ impl<'a> SparseProcessPlan<'a> {
             service_layout,
             service_range,
             service_tokens,
+            deferred_range,
+            deferred_rows,
         })
     }
 }
 
+#[cfg(test)]
+mod deferred;
 #[cfg(test)]
 mod growth;
 #[cfg(test)]

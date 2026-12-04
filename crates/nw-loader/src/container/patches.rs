@@ -18,6 +18,9 @@ pub enum Error {
     /// A proven-absent weak symbol used by a TLS or non-64-bit/GOT/PLT
     /// relocation kind, or with a nonzero addend.
     AbsentWeakUse,
+    /// A deferred-stop entry used by a relocation kind other than 64-bit,
+    /// GLOB_DAT or JUMP_SLOT, or with a nonzero addend.
+    DeferredUse,
 }
 pub struct Patch {
     pub(in crate::container) address: GuestVa,
@@ -146,6 +149,12 @@ impl<'b, 'r, 'a> PatchPlan<'b, 'r, 'a> {
                             return Err(Error::AbsentWeakUse);
                         }
                         Some(Value::Absolute(0))
+                    } else if let Resolution::Deferred { entry } = resolution {
+                        // An exact entry keeps the first use attributable.
+                        if !matches!(record.kind, 1 | 6 | 7) || record.addend != 0 {
+                            return Err(Error::DeferredUse);
+                        }
+                        Some(Value::Address(entry.0))
                     } else if let Resolution::Service { entry, .. } = resolution {
                         if matches!(record.kind, 1 | 7) && record.addend != 0 {
                             return Err(Error::ServiceAddend);
