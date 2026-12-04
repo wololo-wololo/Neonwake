@@ -493,18 +493,17 @@ impl Network {
     /// never sees it twice), and the check stays in progress until its
     /// final answer. O(1).
     pub(super) fn commit(&mut self, next: Next) {
-        match next.slot {
-            Some(slot) => {
-                let table = match next.delivery.library {
-                    Library::Net => &mut self.callbacks,
-                    Library::Np => &mut self.np_callbacks,
-                };
-                if let Some(r) = &mut table[slot] {
-                    r.owed = false;
-                }
-                self.deliveries[next.participant] = Some(next.delivery);
+        if let Some(slot) = next.slot {
+            let table = match next.delivery.library {
+                Library::Net => &mut self.callbacks,
+                Library::Np => &mut self.np_callbacks,
+            };
+            if let Some(Some(r)) = table.get_mut(slot) {
+                r.owed = false;
             }
-            None => self.deliveries[next.participant] = None,
+        }
+        if let Some(d) = self.deliveries.get_mut(next.participant) {
+            *d = next.slot.map(|_| next.delivery);
         }
     }
 

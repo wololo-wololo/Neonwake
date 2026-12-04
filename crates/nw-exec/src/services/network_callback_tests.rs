@@ -155,11 +155,12 @@ fn thread_or_process_exit_inside_a_network_callback_ends_the_session() {
     }
     for handler in [exit as super::Handler, finalize] {
         let mut d = Driver::with_exit_services();
-        let (error, _) = d.aborts(move |g| {
+        let (error, result) = d.aborts(move |g| {
             g.2.insert(F1, handler);
             g.call(Service::NetCallbackRegister, &[F1, 1, OUT]).unwrap();
             g.call(Service::NetCallbackCheck, &[])
         });
+        assert!(result.is_err());
         assert_eq!(error, Error::UnsupportedProfile);
         assert_eq!(d.dispatcher.network_callbacks(), (0, 0, 1));
     }
@@ -381,6 +382,8 @@ fn a_check_never_waits_and_costs_one_epoch_per_callback() {
 fn cancelling_during_a_delivery_never_hangs_and_holds_no_tokens() {
     static INSIDE: AtomicBool = AtomicBool::new(false);
     static RELEASE: AtomicBool = AtomicBool::new(false);
+    INSIDE.store(false, Ordering::SeqCst);
+    RELEASE.store(false, Ordering::SeqCst);
     fn waits(_: &mut Guest, _: [u64; 6]) -> Result<u64, Error> {
         INSIDE.store(true, Ordering::SeqCst);
         let limit = Instant::now() + LONG;
@@ -454,6 +457,8 @@ fn a_high_bit_user_id_is_one_user_for_delivery_and_country() {
 fn a_registration_on_another_thread_during_a_check_waits_for_the_next() {
     static INSIDE: AtomicBool = AtomicBool::new(false);
     static RELEASE: AtomicBool = AtomicBool::new(false);
+    INSIDE.store(false, Ordering::SeqCst);
+    RELEASE.store(false, Ordering::SeqCst);
     // Guest code polls safepoints on its loops, so other threads' epochs
     // still quiesce while this callback runs.
     fn waits(g: &mut Guest, _: [u64; 6]) -> Result<u64, Error> {
