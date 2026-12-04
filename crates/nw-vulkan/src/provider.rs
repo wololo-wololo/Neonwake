@@ -8,7 +8,10 @@
 //! [`Executor`]; it is complete only once its effects are published. A
 //! registered display buffer is a checked canonical range; a flip is
 //! accepted only for a registered, still-mapped buffer, after every earlier
-//! submission published, and records the backing version it shows.
+//! submission published, and records the backing version it shows. A
+//! buffer's size is its pitch times its height times its format's bytes per
+//! pixel, and its format must be one the device can present
+//! ([`Provider::supports`]).
 //!
 //! Not done: presenting a flipped buffer to a host window, vblank timing
 //! and asynchronous completion (submissions complete before they return).
@@ -37,6 +40,9 @@ pub enum Error {
     StaleBuffer,
     /// Attributes outside the supported set or limits.
     InvalidAttributes,
+    /// The device lacks the optimal-tiling features a display buffer of this
+    /// format needs: transfer destination and source, and blit source.
+    UnsupportedFormat(PixelFormat),
     /// The buffer's range is not mapped readable in one mapping.
     InvalidRange(nw_memory::Error),
     Capacity,
@@ -44,14 +50,78 @@ pub enum Error {
     Execute(submission::Error),
 }
 
-/// Pixel formats a display buffer can have. Others are refused.
+/// Pixel formats a display buffer can have. Others are refused. Each is a
+/// little-endian memory layout, named by its channels from the lowest
+/// address or bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     /// 8-bit R, G, B, A in byte order.
     Rgba8,
     /// 8-bit B, G, R, A in byte order.
     Bgra8,
+    /// One little-endian 32-bit word per pixel: 10-bit unsigned normalized
+    /// R in bits 0-9, G in 10-19, B in 20-29 and 2-bit A in 30-31.
+    Rgb10A2,
+    /// 16-bit IEEE half-float R, G, B, A in that order: 8 bytes per pixel.
+    Rgba16f,
 }
+
+impl PixelFormat {
+    /// Every format, in declaration order (`format as usize` indexes it).
+    pub const ALL: [Self; 4] = [Self::Rgba8, Self::Bgra8, Self::Rgb10A2, Self::Rgba16f];
+
+    /// What a device must support for this format with optimal tiling to
+    /// present a display buffer on the planned presentation path: a copy of
+    /// the buffer's bytes into an image (`TRANSFER_DST`) and a converting
+    /// blit from that image into the presentation image's format
+    /// (`BLIT_SRC`, whose source image needs transfer-source usage:
+    /// `TRANSFER_SRC`). The provider tests model that path; revisit this set
+    /// when presentation is implemented.
+    pub(crate) const DISPLAY_FEATURES: ash::vk::FormatFeatureFlags =
+        ash::vk::FormatFeatureFlags::from_raw(
+            ash::vk::FormatFeatureFlags::TRANSFER_DST.as_raw()
+                | ash::vk::FormatFeatureFlags::TRANSFER_SRC.as_raw()
+                | ash::vk::FormatFeatureFlags::BLIT_SRC.as_raw(),
+        );
+
+    /// Bytes one pixel takes in memory.
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2 => 4,
+            Self::Rgba16f => 8,
+        }
+    }
+
+    /// The Vulkan format that reads this memory layout. Vulkan names a
+    /// packed format's components from the most significant bit, so the
+    /// layout with R in the low bits is `A2B10G10R10`; byte-order formats
+    /// are named from the lowest address, as here.
+    pub(crate) const fn vk_format(self) -> ash::vk::Format {
+        use ash::vk::Format;
+        match self {
+            Self::Rgba8 => Format::R8G8B8A8_UNORM,
+            Self::Bgra8 => Format::B8G8R8A8_UNORM,
+            Self::Rgb10A2 => Format::A2B10G10R10_UNORM_PACK32,
+            Self::Rgba16f => Format::R16G16B16A16_SFLOAT,
+        }
+    }
+
+    /// Whether `features` (a format's optimal-tiling features) let a
+    /// device present a display buffer of the format.
+    pub(crate) fn displayable(features: ash::vk::FormatFeatureFlags) -> bool {
+        features.contains(Self::DISPLAY_FEATURES)
+    }
+}
+
+// `ALL[i] as usize == i`, so a table built in `ALL` order is indexed by
+// `format as usize`.
+const _: () = {
+    let mut i = 0;
+    while i < PixelFormat::ALL.len() {
+        assert!(PixelFormat::ALL[i] as usize == i);
+        i += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attributes {
@@ -63,12 +133,18 @@ pub struct Attributes {
 }
 
 impl Attributes {
-    /// Bytes of a buffer with these attributes, or `None` outside limits.
+    /// Bytes of a buffer with these attributes, or `None` outside limits:
+    /// the pitch in pixels times the height times the format's bytes per
+    /// pixel. At most 8192 * 8192 * 8 bytes, so it cannot overflow.
     fn bytes(self) -> Option<u64> {
         let ok = (1..=MAX_EXTENT).contains(&self.width)
             && (1..=MAX_EXTENT).contains(&self.height)
             && (self.width..=MAX_EXTENT).contains(&self.pitch);
-        ok.then(|| u64::from(self.pitch) * u64::from(self.height) * 4)
+        ok.then(|| {
+            u64::from(self.pitch)
+                * u64::from(self.height)
+                * u64::from(self.format.bytes_per_pixel())
+        })
     }
 }
 
@@ -113,17 +189,29 @@ pub struct Provider {
     displays: [Option<Display>; MAX_DISPLAYS],
     /// Submissions accepted, each complete before `submit` returned.
     submitted: u64,
+    /// Whether the device can present a display buffer of each format,
+    /// indexed by `format as usize`. Queried once, when the device was
+    /// created.
+    displayable: [bool; PixelFormat::ALL.len()],
 }
 
 impl Provider {
     pub fn new(scheduler: Scheduler) -> Self {
         let executor = Executor::new(scheduler.device_waves());
+        let displayable = scheduler.display_formats();
         Self {
             scheduler,
             executor,
             displays: Default::default(),
             submitted: 0,
+            displayable,
         }
+    }
+
+    /// Whether the device can present a display buffer of `format`
+    /// ([`Error::UnsupportedFormat`] names the features this needs). O(1).
+    pub fn supports(&self, format: PixelFormat) -> bool {
+        self.displayable[format as usize]
     }
 
     pub fn scheduler(&mut self) -> &mut Scheduler {
@@ -172,8 +260,9 @@ impl Provider {
     }
 
     /// Registers the buffer at `address` with `attributes` as `index` of
-    /// `display`. Its whole range must be mapped readable in one mapping.
-    /// O(log M) for M mappings.
+    /// `display`. The device must support its format ([`Self::supports`]),
+    /// and its whole range (pitch * height * bytes per pixel) must be mapped
+    /// readable in one mapping. O(log M) for M mappings.
     pub fn register_buffer(
         &mut self,
         display: u32,
@@ -182,6 +271,12 @@ impl Provider {
         attributes: Attributes,
     ) -> Result<(), Error> {
         let bytes = attributes.bytes().ok_or(Error::InvalidAttributes)?;
+        // Checked with the attributes, before the display, as the other
+        // attribute and range errors are; the registration service checks
+        // the handle first, so a guest sees `EBADF` for a closed display.
+        if !self.supports(attributes.format) {
+            return Err(Error::UnsupportedFormat(attributes.format));
+        }
         let range = ByteRange::new(address, bytes).map_err(Error::InvalidRange)?;
         let mapping = self.memory().resolve(range).map_err(Error::InvalidRange)?;
         // A read lease proves the range is readable now.
@@ -304,3 +399,7 @@ impl Provider {
         Ok((d.flips, d.last))
     }
 }
+
+#[cfg(test)]
+#[path = "provider_tests.rs"]
+mod tests;

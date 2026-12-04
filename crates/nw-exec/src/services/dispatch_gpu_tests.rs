@@ -49,6 +49,9 @@ const PIXELS: usize = 128;
 /// Authored pixel-format words.
 const RGBA: u64 = 0xA0A0_0000_0000_0001;
 const BGRA: u64 = 0xB0B0_0000_0000_0002;
+/// Authored words for the packed 10:10:10:2 and the half-float layouts.
+const PACKED: u64 = 0xC0C0_0000_0000_0003;
+const HALF: u64 = 0xD0D0_0000_0000_0004;
 const SYSTEM: u64 = 0xff;
 const LONG: Duration = Duration::from_secs(30);
 /// The services, in import order: import i is `GPU[i]`.
@@ -344,7 +347,12 @@ impl Session {
     #[cfg(feature = "gpu")]
     fn with(memory: &Memory, provider: Provider) -> Self {
         let mut s = Self::new(memory);
-        let formats = [(RGBA, PixelFormat::Rgba8), (BGRA, PixelFormat::Bgra8)];
+        let formats = [
+            (RGBA, PixelFormat::Rgba8),
+            (BGRA, PixelFormat::Bgra8),
+            (PACKED, PixelFormat::Rgb10A2),
+            (HALF, PixelFormat::Rgba16f),
+        ];
         s.dispatcher.install_gpu(provider, &formats).unwrap();
         s
     }
@@ -569,6 +577,62 @@ fn the_display_sequence_renders_flips_and_shuts_down() {
             ]
         );
         assert!(!s.provider().is_open(d as u32), "closed");
+        s.finish();
+    });
+}
+
+/// The packed 10:10:10:2 and half-float words, bound like the 8-bit ones:
+/// each registers a buffer of its own size (4 and 8 bytes a pixel), which a
+/// submission renders, the guest reads back and a flip shows.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn packed_and_half_float_buffers_register_at_their_size_render_and_flip() {
+    // Byte offsets in the 4 KiB frame mapping, and bytes per 16x8 buffer.
+    const PACKED_AT: u64 = FRAME;
+    const HALF_AT: u64 = FRAME + 1024;
+    const HALF_BYTES: u32 = 2 * FRAME_BYTES as u32;
+    // 512 bytes before the mapping's end: room for a 4-byte-pixel buffer,
+    // not an 8-byte one.
+    const TAIL: u64 = FRAME + 4096 - FRAME_BYTES;
+    each_device(|m, provider| {
+        let mut s = Session::with(&m, provider);
+        let worker = s.spawn(|g| {
+            let mut r = Vec::new();
+            let d = g.open()?;
+            r.push(g.attribute(PACKED, 0)?);
+            r.push(g.register(d, 0, &[PACKED_AT])?);
+            r.push(g.register(d, 2, &[TAIL])?);
+            r.push(g.attribute(HALF, 0)?);
+            r.push(g.register(d, 1, &[HALF_AT])?);
+            r.push(g.register(d, 3, &[TAIL])?);
+            let render = [
+                copy(SOURCE, PACKED_AT, FRAME_BYTES as u32),
+                copy(SOURCE, HALF_AT, HALF_BYTES),
+                release(FLAG, 7),
+            ]
+            .concat();
+            r.push(g.compute(0x20, &render)?);
+            let source = g.read(SOURCE, HALF_BYTES as usize);
+            assert_eq!(g.read(PACKED_AT, FRAME_BYTES as usize), source[..512]);
+            assert_eq!(g.read(HALF_AT, HALF_BYTES as usize), source);
+            r.push(g.flip(d, 0, 10)?);
+            let packed = g.status(d)?;
+            r.push(g.flip(d, 1, 11)?);
+            let half = g.status(d)?;
+            Ok::<_, Error>((d as u32, r, packed, half))
+        });
+        s.run(|| worker.is_finished()).unwrap();
+        let (d, r, packed, half) = worker.join().unwrap().unwrap();
+        let efault = err(Errno::EFAULT);
+        assert_eq!(r, [0, 0, 0, 0, 0, efault, 0, 0, 0]);
+        assert_eq!((packed, half), ((1, 10, 0, 0), (2, 11, 0, 1)));
+        let format = |p: &mut Provider, i| p.attributes(d, i).map(|a| a.format);
+        let p = s.provider();
+        assert_eq!(format(p, 0), Ok(PixelFormat::Rgb10A2));
+        assert_eq!(format(p, 1), Ok(PixelFormat::Rgba16f));
+        assert_eq!(format(p, 2), Ok(PixelFormat::Rgb10A2));
+        assert!(format(p, 3).is_err(), "the refused half-float tail");
         s.finish();
     });
 }

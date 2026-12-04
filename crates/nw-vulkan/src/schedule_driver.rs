@@ -11,6 +11,7 @@ use crate::{
     },
     gpu::{Buffer, Features, Gpu},
     messages::Messages,
+    provider::PixelFormat,
 };
 use ash::vk;
 use nw_shader::module_cache::Lowered;
@@ -41,6 +42,9 @@ pub(crate) struct Vulkan {
     limits: vk::PhysicalDeviceLimits,
     // The optional guest-wave features enabled on the device.
     features: Features,
+    // Whether the device can present a display buffer of each provider pixel
+    // format, indexed by `format as usize`.
+    display_formats: [bool; PixelFormat::ALL.len()],
 }
 pub(crate) struct Batch {
     id: u64,
@@ -84,6 +88,9 @@ impl Vulkan {
             .map(|d| d.waves())
             .unwrap_or_default()
     }
+    pub fn display_formats(&self) -> [bool; PixelFormat::ALL.len()] {
+        self.display_formats
+    }
     pub fn new(index: usize) -> Result<Self, Error> {
         let context = Context::new(true, false)?;
         let devices = context.devices()?;
@@ -107,6 +114,17 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: same enumerated device.
         let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+        let display_formats = PixelFormat::ALL.map(|format| {
+            // SAFETY: `vkGetPhysicalDeviceFormatProperties` needs a physical
+            // device of this live instance, which `physical` is, and a valid
+            // format, which every `vk_format` is (a Vulkan 1.0 core format).
+            let properties = unsafe {
+                context
+                    .instance
+                    .get_physical_device_format_properties(physical, format.vk_format())
+            };
+            PixelFormat::displayable(properties.optimal_tiling_features)
+        });
         // Guest programs need these where the device has them; a module that
         // needs a missing one is refused when it is recorded.
         let feature = |name| {
@@ -181,6 +199,7 @@ impl Vulkan {
             profile,
             limits,
             features,
+            display_formats,
         })
     }
     fn check(&self) -> Result<(), Error> {
