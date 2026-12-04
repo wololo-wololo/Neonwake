@@ -509,11 +509,14 @@ program that interpolates its color. It checks exact pixels for listed,
 instanced and 16- and 32-bit indexed draws, RGBA and BGRA targets, clamped
 colors, a scissor away from the origin, zero instances and all four cull
 and face combinations, the UNORM8 conversion of 79 boundary values, and
-1920x1080 and 3840x2160 targets. It checks
+1024x1024, 1920x1080 and 3840x2160 targets. It checks
 command order: positions and indices written by `WRITE_DATA` in the same
 batch just before the draws that read them, writes around the draws, a
 second draw over the first, and a flip in the same command buffer showing
-them. It reads 100 frames concurrently without a torn frame, and checks
+them. It reads 100 frames concurrently without a torn frame (a frame whose
+batch admission meets the reader's lease, `Memory(Busy)`, has published
+nothing and is submitted again; without that retry the test failed 10 of
+100 runs before this change and 7 of 100 after it), and checks
 refusals: 8-bit indices, an incomplete triangle, a target bound as a
 program buffer (exactly or in part) and missing state. All six tests pass
 on both local devices (NVIDIA RTX 4070 Ti SUPER and the AMD iGPU).

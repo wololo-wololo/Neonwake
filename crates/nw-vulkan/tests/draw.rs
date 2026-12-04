@@ -507,6 +507,7 @@ fn concurrent_readers_see_whole_frames_in_command_order() {
             })
         };
         let mut skipped = false;
+        let mut prior = SENTINEL;
         for k in 0..100 {
             let (first, last, pixel) = if k % 2 == 0 {
                 (GREEN, RED, RGBA_RED)
@@ -515,13 +516,33 @@ fn concurrent_readers_see_whole_frames_in_command_order() {
             };
             let words = [listed(first, 0, false, 1), listed(last, 0, false, 1)].concat();
             let decoded = decode_graphics(&m, &words);
-            let result = executor.execute(&mut scheduler, &decoded);
+            // Admission refuses a batch while the reader holds its lease on
+            // the target (`Memory(Busy)`), publishing nothing; the frame's one
+            // batch is then submitted again.
+            let busy = |r: &Result<Report, Error>| {
+                matches!(
+                    r,
+                    Err(Error::Schedule {
+                        error: ScheduleError::Memory(nw_memory::Error::Busy),
+                        ..
+                    })
+                )
+            };
+            let mut result = executor.execute(&mut scheduler, &decoded);
+            for _ in 0..1000 {
+                if !busy(&result) {
+                    break;
+                }
+                assert_eq!(read(&m, TARGET, PIXELS), expected(prior), "frame {k}");
+                result = executor.execute(&mut scheduler, &decoded);
+            }
             if unsupported(&result) {
                 skipped = true;
                 break;
             }
             result.unwrap_or_else(|e| panic!("device {device} frame {k}: {e:?}"));
             assert_eq!(read(&m, TARGET, PIXELS), expected(pixel), "frame {k}");
+            prior = pixel;
         }
         stop.store(true, Ordering::Release);
         let seen = reader.join().unwrap();
