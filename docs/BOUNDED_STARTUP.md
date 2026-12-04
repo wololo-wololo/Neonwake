@@ -28,7 +28,9 @@ conflict between #190, #192 and #194.
 
 Every completed protocol exits 3 with one redacted JSON line whose
 `"startup"` is always `"untested"`, including an entry that returns. Exit 2 is
-a usage error. The JSON never contains a path, name, symbol, address or byte.
+a usage error on every host. The JSON never contains a path, name, symbol,
+address or byte. An existing evidence file (`evidence-exists`) or a missing
+evidence directory (`evidence-directory-unavailable`) refuses before any run.
 
 ## Deferred-stop binding policy (loader)
 
@@ -65,11 +67,29 @@ after the catalog services and builds its Machine with
 `Machine::with_traps_from(first_deferred_import)`. A call or jump to such an
 entry stops in phase `import` with `missing-import` at that entry, carrying the
 failed call's steps and budget; the dispatcher's matching slots are traps
-(`Dispatcher::linked(.., traps, ..)`). Nothing is answered or skipped.
+(`Dispatcher::linked(.., traps, ..)`). Nothing is answered or skipped. Bound
+services plus callable deferred entries above the Machine's import cap
+(`MAX_CODE_RANGES`, 4,096) refuse admission as `admission-imports`, before the
+owner allocates its import tables.
 
 A deferred `OBJECT` entry is not an import. A load or store through it
 touches unmapped memory and stops with a guest memory error at the accessing
 instruction; a transfer to it is refused at the transferring instruction.
+
+### Conservative choices
+
+The policy may stop where a console would continue; it never continues where
+a console would stop:
+
+- A weak `NOTYPE` or `OBJECT` reference whose absence a supplied module proves
+  is deferred as a non-null entry, although the gABI value is zero. A guarded
+  use stops instead of being skipped. (Proven-absent weak `FUNC` references
+  keep the existing zero binding.)
+- A missing symbol whose dependency module is supplied but lacks the export
+  has preflight outcome `MissingProvider` and is deferred like an unsupplied
+  module's symbol. It is counted among deferred entries, not dependencies.
+- An `R_X86_64_NONE` relocation naming a deferred row refuses with
+  `DeferredUse`.
 
 ## Run composition (CLI worker)
 
@@ -122,17 +142,25 @@ cleanup failures), options and delegated module count, a lowercase code, a
 phase, sixteen counts and private fields. The parent rejects unknown values,
 nonzero reserved bytes and inconsistent combinations: execution flags,
 steps or a phase before the run stage; an entry without initialization; a
-deferred-import class without a trap import and row; delegation without the
-option or before the lifecycle; steps above budget used; a budget out of range.
+deferred-import class without a trap import, a row and the import phase;
+delegation without the option or before the lifecycle; more completed than
+planned initializer calls; deferred entries above the loader cap; steps above
+budget used; a budget out of range.
 
-Initializer stops carry `init:` before the execution code. A stop inside an
-initializer has `initialization_complete: false`; `entry_started` is set only
-when initialization completed and the failure is the entry's own.
+Initializer stops carry `init:` before the execution code. Progress flags come
+from measured evidence only: an instruction was reached when the stopping call
+has guest evidence or a loader-owned initializer call returned, and retired
+when the stopping call retired a step or such a call returned. Completed
+initializer *calls* are counted, because a module without calls completes
+without running anything. `entry_started` needs completed initialization, an
+entry execution failure and guest evidence for it; a host failure after
+initialization carries none. A stop inside an initializer has
+`initialization_complete: false`.
 
 The public JSON prints the stage, class, code, phase, flags, options and these
 counts: modules, input bytes, deferred dependency records, deferred entries,
 deferred trap imports, catalog services, initializer calls planned and
-modules completed, the stopping call's steps and budget, admitted code ranges
+completed, the stopping call's steps and budget, admitted code ranges
 and bytes, pool stack and TLS bytes, and the step budget.
 
 Private fields (module ordinal and module-relative offset of the first
@@ -151,6 +179,8 @@ one before running anything (`evidence-exists`).
   deferred function slot stops at its entry after four retired instructions;
   a read through a deferred object stops at the reading instruction; a jump to
   an object entry is refused at the jump.
+- Admission: callable deferred entries one above the Machine import cap refuse
+  as `Imports` with clean cleanup.
 - Containment (`nw-host` worker tests): a 128 MiB Job limit refuses a 256 MiB
   commit that succeeds without the limit; zero is an input error.
 - Command (`neonwake/tests/startup_run.rs` and unit tests): usage refusals,
@@ -167,9 +197,9 @@ delegation, the supplied target-title inputs link under deferred stops, admit,
 plan their initializers and execute target instructions inside the first
 planned initializer before the first recorded stop, a deferred import. No
 initializer completes and the entry does not start. With the default preinit
-policy the run refuses at the lifecycle gate instead. The stop's identity, its
-mapping to existing issues, the counts and the coordinates are private
-evidence.
+policy the run refuses at the lifecycle gate instead (#195). Repeated cold runs
+give the same stop. The stop's identity, its mapping to existing issues, the
+counts and the coordinates are private evidence.
 
 ## Not claimed
 
@@ -177,4 +207,7 @@ No startup, title screen, gameplay or performance claim. Deferred stops
 supply nothing; modules that are not supplied never run their initializers.
 The layout, caller registers, argument block, main owner and companion
 preinit delegation are explicit diagnostic choices. The Job memory limit is
-Windows-only; other hosts report `unsupported-host`.
+Windows-only; other hosts report `unsupported-host`. After a deferred-import
+stop the worker rebuilds the linkage report once, while the owner is still
+open, to name the stopping row privately; that peak stays under the Job limit
+for the measured input but is an extra O(report) cost.
