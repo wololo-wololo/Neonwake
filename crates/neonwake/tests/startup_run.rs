@@ -363,3 +363,24 @@ fn the_bound_stack_guard_is_initialized_before_guest_code_reads_it() {
         "{text}"
     );
 }
+
+#[test]
+fn a_process_name_object_without_a_program_name_is_refused_before_execution() {
+    // The run has no explicit program name, so the catalog refuses the
+    // object instead of binding an invented string; nothing is read or run.
+    let input = Temp::new(&build(load(relocation_target(load(0), 1))));
+    let manifest = Temp::new(b"object ProcessName module 0x102 library 0x7 BCDEFGHIJKL\n");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--providers".as_ref(),
+        manifest.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    for field in [
+        r#""stage":"providers","class":"refused-before-execution","reason":"catalog-refused""#,
+        r#""execution":"not-attempted","first_instruction_reached":false"#,
+        r#""input_bytes":0,"deferred_dependency_records":0,"#,
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+}
