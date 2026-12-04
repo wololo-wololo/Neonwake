@@ -111,11 +111,17 @@ guest-needed <soname> <module> <version>
   `MutexClose`, `ThreadCreate`, `ThreadExit`, `ThreadJoin`, `ThreadDetach`,
   `ThreadSelf`, `KeyCreate`, `KeyDelete`, `KeySetValue`, `KeyGetValue`,
   `ErrnoLocation`, `PosixClockGettime`, `StaticTlsGetAddr`, `CxaExitRegister`,
-  `CxaExitFinalize`, and the memory family (docs/DIRECT_MEMORY.md):
-  `DirectAllocate`, `DirectAllocateMain`, `DirectRelease`, `DirectSize`,
-  `VirtualReserve`, `DirectMap`, `DirectMapTyped`, `FlexibleMap`,
-  `FlexibleMapNamed`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` and
-  `VirtualQuery`. Matching is exact and case-sensitive.
+  `CxaExitFinalize`, `PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread`,
+  `PosixLseek`, `ThreadExitHookSet`, `SystemModuleLoad`, `SystemModuleUnload`,
+  `ImageLoadStart`, `ImageStopUnload`, `UserInitialize`, `UserInitial`,
+  `UserList`, `InputInitialize`, `InputOpen`, `InputClose`, `InputRead`,
+  `AudioOutOpen`, `AudioOutOutput`, `AudioOutClose`, the memory family
+  ([direct memory](DIRECT_MEMORY.md)): `DirectAllocate`, `DirectAllocateMain`,
+  `DirectRelease`, `DirectSize`, `VirtualReserve`, `DirectMap`,
+  `DirectMapTyped`, `FlexibleMap`, `FlexibleMapNamed`, `MemoryUnmap`,
+  `MemoryProtect`, `MemoryTypeProtect`, `VirtualQuery`, and the 20 offline
+  network services ([offline network services](NETWORK_SERVICES.md#services),
+  `Service::NETWORK`). Matching is exact and case-sensitive.
 - Versions are `0x` followed by one to four hexadecimal digits (`0x102`).
 - A NID is exactly 11 identity-alphabet bytes (`is_nid`).
 - Names are 1 to 255 printable non-blank bytes. Any other byte, including

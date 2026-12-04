@@ -95,7 +95,7 @@ const MODULE_BITS: usize = 64;
 /// The set of services one scope supplies: one bit per [`Service`]
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
-type Mask = u64;
+type Mask = u128;
 /// The abstract family of `service`, named by its leader: one of its own
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
@@ -127,36 +127,56 @@ const fn family(service: Service) -> Service {
         DirectAllocate | DirectAllocateMain | DirectRelease | DirectSize | VirtualReserve
         | DirectMap | DirectMapTyped | FlexibleMap | FlexibleMapNamed | MemoryUnmap
         | MemoryProtect | MemoryTypeProtect | VirtualQuery => DirectAllocate,
+        // Offline network (#138): queries are single-service families; a
+        // family shares one table and must be bound whole in one scope.
+        NetStateGet => NetStateGet,
+        NetInfoGet => NetInfoGet,
+        NetCallbackRegister | NetCallbackUnregister | NetCallbackCheck => NetCallbackRegister,
+        NpStateGet => NpStateGet,
+        NpOnlineIdGet => NpOnlineIdGet,
+        NpAccountIdGet => NpAccountIdGet,
+        NpRequestCreate | NpRequestDelete | NpRequestPoll | NpRequestAbort
+        | NpReachabilityCheck | NpAccountAgeGet => NpRequestCreate,
+        NpAuthRequestCreate | NpAuthCodeGet | NpAuthIdTokenGet | NpAuthRequestPoll
+        | NpAuthRequestAbort | NpAuthRequestDelete => NpAuthRequestCreate,
     }
+}
+const TOTAL_SERVICES: usize = Service::ALL.len() + Service::NETWORK.len();
+/// Whether `list` is dense starting at discriminant `start`, every family's
+/// leader is a member of that same family, and `start + list.len() <= bits`.
+const fn fits_from(list: &[Service], start: usize, bits: u32) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        let leader = family(list[i]);
+        if list[i] as usize != start + i || family(leader) as usize != leader as usize {
+            return false;
+        }
+        i += 1;
+    }
+    start + list.len() <= bits as usize
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in
 /// declaration order (so the largest discriminant is `ALL.len() - 1`), and
 /// every family's leader is a member of that same family.
 const fn fits(all: &[Service], bits: u32) -> bool {
-    let mut i = 0;
-    while i < all.len() {
-        let leader = family(all[i]);
-        if all[i] as usize != i || family(leader) as usize != leader as usize {
-            return false;
-        }
-        i += 1;
-    }
-    all.len() <= bits as usize
+    fits_from(all, 0, bits)
 }
 // Adding a service past `Mask::BITS`, or naming a family by a service
 // outside it, fails the build.
 const _: () = assert!(
-    fits(&Service::ALL, Mask::BITS),
-    "Service::ALL must be dense and fit the catalog family Mask (widen Mask), \
+    fits(&Service::ALL, Mask::BITS)
+        && fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS),
+    "Service::ALL and Service::NETWORK must be dense in order and fit Mask, \
      and each family must be named by one of its own members"
 );
 /// The bit of the service at `index`, or `None` unless `index` is in
-/// `Service::ALL`. `fits` makes `ALL` dense, so a variant left out of it has
-/// an index `>= ALL.len()`: refusing it here keeps both the shift below
-/// `Mask::BITS` (no wrap onto another service's bit) and its family's index
-/// inside `COMPLETE` (no out-of-bounds panic in `complete`).
+/// `Service::ALL` or `Service::NETWORK`. `fits` / `fits_from` keep them dense,
+/// so a variant left out of both has an index `>= TOTAL_SERVICES`: refusing it
+/// here keeps both the shift below `Mask::BITS` (no wrap onto another
+/// service's bit) and its family's index inside `COMPLETE` (no out-of-bounds
+/// panic in `complete`).
 const fn bit_at(index: usize) -> Option<Mask> {
-    if index < Service::ALL.len() {
+    if index < TOTAL_SERVICES {
         Some(1 << index)
     } else {
         None
@@ -167,19 +187,25 @@ const fn bit(service: Service) -> Option<Mask> {
 }
 /// The exact service set of each family, indexed by its leader's
 /// discriminant (other entries stay empty), built once at compile time.
-const COMPLETE: [Mask; Service::ALL.len()] = {
-    let mut complete = [0; Service::ALL.len()];
+const COMPLETE: [Mask; TOTAL_SERVICES] = {
+    let mut complete = [0; TOTAL_SERVICES];
     let mut i = 0;
     while i < Service::ALL.len() {
         let s = Service::ALL[i];
         complete[family(s) as usize] |= bit(s).expect("fits");
         i += 1;
     }
+    let mut j = 0;
+    while j < Service::NETWORK.len() {
+        let s = Service::NETWORK[j];
+        complete[family(s) as usize] |= bit(s).expect("fits");
+        j += 1;
+    }
     complete
 };
 /// The members of the family led by `f`. O(1). In bounds for every `f` that
-/// is the family of a service `bit` accepted: that service is in `ALL`, and
-/// the `COMPLETE` build fails to compile if its leader is not.
+/// is the family of a service `bit` accepted: that service is in `ALL` or
+/// `NETWORK`, and the `COMPLETE` build fails to compile if its leader is not.
 fn complete(f: Service) -> Mask {
     COMPLETE[f as usize]
 }

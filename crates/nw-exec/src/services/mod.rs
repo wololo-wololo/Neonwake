@@ -13,6 +13,7 @@ mod keys;
 pub mod manifest;
 mod marshal;
 pub mod modules;
+pub mod network;
 mod preflight;
 mod process_exit;
 mod reads;

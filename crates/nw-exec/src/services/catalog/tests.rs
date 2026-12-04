@@ -438,23 +438,28 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
 
 #[test]
 fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
-    // The build-time assertion, observable: dense ALL within Mask::BITS.
+    // The build-time assertion, observable: dense ALL + NETWORK within Mask::BITS.
     assert!(fits(&Service::ALL, Mask::BITS));
-    for (i, s) in Service::ALL.iter().enumerate() {
-        assert_eq!(*s as usize, i, "Service::ALL is dense in order");
+    assert!(fits_from(
+        &Service::NETWORK,
+        Service::ALL.len(),
+        Mask::BITS
+    ));
+    for (i, s) in Service::each().enumerate() {
+        assert_eq!(s as usize, i, "Service::ALL + NETWORK is dense in order");
     }
     // One service more than a mask holds is refused, as is a gap or reorder.
-    let len = Service::ALL.len() as u32;
-    assert!(fits(&Service::ALL, len));
-    assert!(!fits(&Service::ALL, len - 1));
+    let len = TOTAL_SERVICES as u32;
+    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), len));
+    assert!(!fits_from(&Service::NETWORK, Service::ALL.len(), len - 1));
     assert!(!fits(&Service::ALL[1..], Mask::BITS));
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
-    // A variant missing from ALL has an index of at least ALL.len(), below
-    // the width or past it: it is refused, never wrapped onto another
-    // service's bit nor used as an index past COMPLETE.
-    let len = Service::ALL.len();
+    // A variant missing from ALL + NETWORK has an index of at least
+    // TOTAL_SERVICES, below the width or past it: it is refused, never wrapped
+    // onto another service's bit nor used as an index past COMPLETE.
+    let len = TOTAL_SERVICES;
     assert_eq!(bit_at(len - 1), Some(1 << (len - 1)));
     assert_eq!(bit_at(len), None);
     assert_eq!(bit_at(Mask::BITS as usize), None);
@@ -463,22 +468,21 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
 
 /// Every family leader, in declaration order.
 fn leaders() -> impl Iterator<Item = Service> {
-    Service::ALL.into_iter().filter(|s| family(*s) == *s)
+    Service::each().filter(|s| family(*s) == *s)
 }
 
 #[test]
 fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other
-    // entry is empty, and the families partition `Service::ALL`.
+    // entry is empty, and the families partition `Service::each()`.
     let old = |f: Service| -> Mask {
-        Service::ALL
-            .iter()
-            .filter(|s| family(**s) == f)
-            .fold(0, |bits, s| bits | (1 << *s as u32))
+        Service::each()
+            .filter(|s| family(*s) == f)
+            .fold(0, |bits, s| bits | (1 << s as u32))
     };
     let mut union: Mask = 0;
-    for f in Service::ALL {
+    for f in Service::each() {
         assert_eq!(complete(f), old(f), "family {f:?}");
         let leader = family(f) == f;
         assert_eq!(complete(f) != 0, leader, "only {f:?}'s leader has a set");
@@ -488,8 +492,8 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
         assert_eq!(union & complete(f), 0, "families are disjoint");
         union |= complete(f);
     }
-    assert_eq!(union.count_ones() as usize, Service::ALL.len());
-    for s in Service::ALL {
+    assert_eq!(union.count_ones() as usize, TOTAL_SERVICES);
+    for s in Service::each() {
         let bit = bit(s).unwrap();
         assert_eq!(bit.count_ones(), 1);
         assert_ne!(complete(family(s)) & bit, 0);
@@ -542,8 +546,7 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
     // Each family alone and complete admits; dropping any one member, or
     // splitting it across library versions, refuses with Ownership.
     for f in leaders() {
-        let members: Vec<Service> = Service::ALL
-            .into_iter()
+        let members: Vec<Service> = Service::each()
             .filter(|s| family(*s) == f)
             .collect();
         assert!(members.len() <= MEMBER_NIDS.len());
