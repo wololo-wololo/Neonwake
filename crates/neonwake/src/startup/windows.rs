@@ -229,6 +229,9 @@ struct Record {
     providers: bool,
     /// Whether an explicit `argv[0]` was supplied for the process-name object.
     program_name: bool,
+    /// Whether the guard bytes were actually drawn from the host generator.
+    /// Set only after a successful draw; implies `providers`.
+    entropy: bool,
     attribute_gate: AttributeGate,
     // Supplied modules, input bytes, missing dependency records, raw attributes,
     // unresolved weak symbol records, dependency records still missing after
@@ -249,6 +252,7 @@ impl Record {
         bytes[10] = u8::from(self.providers);
         bytes[11] = self.attribute_gate.code();
         bytes[12] = u8::from(self.program_name);
+        bytes[13] = u8::from(self.entropy);
         for (out, value) in bytes[16..]
             .as_chunks_mut::<8>()
             .0
@@ -265,7 +269,9 @@ impl Record {
             || bytes[9] > 1
             || bytes[10] > 1
             || bytes[12] > 1
-            || bytes[13..16] != [0; 3]
+            || bytes[13] > 1
+            || bytes[14..16] != [0; 2]
+            || (bytes[13] != 0 && bytes[10] == 0)
         {
             return None;
         }
@@ -308,6 +314,7 @@ impl Record {
             cleanup_failed: bytes[9] != 0,
             providers,
             program_name: bytes[12] != 0,
+            entropy: bytes[13] != 0,
             attribute_gate,
             counts,
         })
@@ -440,9 +447,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     ] = record.counts;
     let attribute_gate = record.attribute_gate.label();
     let providers = if record.providers { "manifest" } else { "none" };
-    // Guard bytes are drawn from the host generator whenever a manifest is
-    // read; the bytes themselves are never reported.
-    let entropy = if record.providers { "host" } else { "none" };
+    // Reported only after a successful host draw; the bytes are never reported.
+    let entropy = if record.entropy { "host" } else { "none" };
     let name = if record.program_name {
         "explicit"
     } else {
@@ -465,6 +471,7 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
         cleanup_failed: false,
         providers: options.manifest.is_some(),
         program_name: options.program_name.is_some(),
+        entropy: false,
         attribute_gate: AttributeGate::NotEvaluated,
         counts: [paths.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
@@ -503,7 +510,11 @@ fn read_bounded(
 /// this short-lived worker's lifetime because catalog keys are `'static`; it
 /// is at most MAX_MANIFEST_BYTES + 1 bytes and is never written back. Object
 /// initial values are the host guard bytes and the explicit program name.
-fn providers(path: &OsStr, argv0: Option<&OsString>) -> Result<Catalog, Reason> {
+fn providers(
+    path: &OsStr,
+    argv0: Option<&OsString>,
+    entropy: &mut bool,
+) -> Result<Catalog, Reason> {
     let file = File::open(path).map_err(|_| Reason::ManifestUnavailable)?;
     let metadata = file.metadata().map_err(|_| Reason::ManifestUnavailable)?;
     if !metadata.is_file() {
@@ -521,6 +532,7 @@ fn providers(path: &OsStr, argv0: Option<&OsString>) -> Result<Catalog, Reason> 
     )?;
     let mut guard = [0; GUARD_BYTES];
     nw_host::entropy::fill(&mut guard).map_err(|_| Reason::EntropyUnavailable)?;
+    *entropy = true;
     let argv0 = match argv0 {
         Some(name) => Some(program_name(name).ok_or(Reason::ManifestRefused)?),
         None => None,
@@ -573,7 +585,7 @@ fn attempt(options: Options<'_>, paths: &[OsString], record: &mut Record) -> Res
     // The small manifest is admitted, parsed and checked before any module input.
     let catalog = options
         .manifest
-        .map(|p| providers(p.as_os_str(), options.program_name))
+        .map(|p| providers(p.as_os_str(), options.program_name, &mut record.entropy))
         .transpose()?;
     let mut files = Vec::with_capacity(paths.len());
     // Admit the aggregate size before reserving any file-sized buffer. Retain
@@ -702,6 +714,7 @@ mod tests {
             cleanup_failed: false,
             providers,
             program_name: providers,
+            entropy: providers,
             attribute_gate: AttributeGate::Admitted,
             counts: if providers {
                 [3, 1024, 2, 1, 0, 1, 5, 4, 1, 3, 0, 2, 1]
@@ -734,7 +747,8 @@ mod tests {
             (11, 0),
             (11, 2),
             (12, 2),
-            (13, 1),
+            (13, 2),
+            (14, 1),
             (15, 1),
             (16, 0),
             (16, 17),
@@ -769,6 +783,7 @@ mod tests {
             cleanup_failed: false,
             providers: true,
             program_name: false,
+            entropy: true,
             attribute_gate: AttributeGate::Admitted,
             counts: [3, 1024, 2, 1, weak, 1, weak, 0, 1, weak, 0, 0, 0],
         };
@@ -779,9 +794,10 @@ mod tests {
         .encode();
         assert_eq!(Record::decode(&at_limit.encode()), Some(at_limit));
         assert!(Record::decode(&over).is_none());
-        // Without a manifest, no coverage or catalog binding can be reported.
+        // Without a manifest, no coverage, catalog binding or guard draw can
+        // be reported.
         let none = record(false).encode();
-        for (index, value) in [(56, 1), (72, 1), (112, 1)] {
+        for (index, value) in [(13, 1), (56, 1), (72, 1), (112, 1)] {
             let mut bad = none;
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");

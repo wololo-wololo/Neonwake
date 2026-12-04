@@ -34,9 +34,10 @@ derived from a name.
 ## Catalog and manifest
 
 `Catalog::with_objects(entries, values)` adds at most one exact key per kind.
-Refusals: more than two entries (`Limit`); an invalid module, library or NID, a
-second key for one kind or a repeated key (`Identity`); a key that is also a
-service key (`Conflict`). It mints a new generation, so tokens from the earlier
+Refusals: more than two entries, or accounted catalog workspace above the cap
+passed in, the same cap as `Catalog::new` (`Limit`); an invalid module, library
+or NID, a second key for one kind or a repeated key (`Identity`); a key that is
+also a service key (`Conflict`). It mints a new generation, so tokens from the earlier
 catalog are stale. Object tokens and service tokens are separate spaces:
 `Catalog::index` refuses an object token and `Catalog::object` refuses a
 service token. `find_object` returns a token only for the exact key, kind
@@ -66,6 +67,11 @@ or one 8-byte, 8-aligned guest pointer to an offset inside another declaration
 of the same resolver. Declarations that no key exports (the process-name string)
 are internal.
 
+`summarize`, which `startup-check` uses for its counts, applies the same rules
+as binding: an object row counts as bound only with a valid token and an
+importer size of 0 or exactly the declaration's; a claimed row the link would
+refuse counts as unresolved.
+
 `Layout::with_objects(base)` gives an explicit region base, aligned to the
 16 KiB layout page. When a catalog declares objects and a base is set, the
 loader lays all declarations out in index order at their alignments, rounds the
@@ -92,9 +98,11 @@ pointer, service entry or function token is never written as an object address.
 ## Storage
 
 The region is allocated only if at least one object actually binds. It is one
-canonical backing, mapped read-write at the region base, written through the
-same `Memory` path as module bytes, after the linked image's other storage is
-reserved and before TLS and relocation patches. The extra backing, mapping,
+canonical backing, mapped read-write at the region base, and written with
+canonical `Memory::write_exact` (the path relocation patches use) after the
+linked image's other storage is reserved and before TLS and relocation patches.
+The writer re-checks each declaration against the validated layout and refuses
+(`Layout`) rather than write past the region if a resolver answers differently. The extra backing, mapping,
 mapped-view and logical bytes are charged against the existing mapping,
 window and capacity limits before allocation; `memory_capacity` is raised only
 within `logical_limit`. `LinkedImage::object_storage()` exposes the range,
@@ -111,18 +119,20 @@ memory versions.
 
 `neonwake startup-check [--providers <manifest>] [--program-name <argv0>] ...`
 draws 64 guard bytes from the host system random generator
-(`nw_host::entropy::fill`, `BCryptGenRandom` with the system-preferred RNG) and
-passes `--program-name` as `argv[0]`. The object region base is the explicit
+(`nw_host::entropy::fill`, `BCryptGenRandom` with the system-preferred RNG)
+whenever it reads a manifest, and passes `--program-name` as `argv[0]`. The object region base is the explicit
 diagnostic address `0x20000000`, in the same unused first slot as the service
 entries. The record becomes `NWSTART4`, with `catalog_bound_object_requirements`,
-`guard_entropy` (`host` or `none`) and `program_name` (`explicit` or `none`).
+`guard_entropy` (`host` only after a successful draw, else `none`; a failed
+draw reports `entropy-unavailable`) and `program_name` (`explicit` or `none`).
 The program name itself is never echoed. See [the startup attempt](STARTUP_ATTEMPT.md).
 
 ## Costs
 
 For S symbols, J declarations (J <= 64), K object keys (K <= 2), R relocations
 and B laid-out bytes (B <= 64 KiB): catalog construction is O(K log K + A) for
-an `argv[0]` of A bytes; layout validation is O(J + M) for M module page ranges;
+an `argv[0]` of A bytes; layout validation is O(J + M + V) for M module page
+ranges and V reserved ranges;
 binding adds O(S log K); patch planning stays O(R log R); `object_target` is
 O(log J); initialization writes O(J + B). One backing and one mapping are added
 only when something binds.
@@ -136,11 +146,14 @@ holding the string's guest address; storage lifetime with fault injection at
 every later phase; `GLOB_DAT` and in-range `R_X86_64_64` admitted, out-of-range
 addends, `JUMP_SLOT` and other kinds refused; weak, wrong-kind and other-family
 object imports refused; importer size 0 or exact accepted, otherwise refused;
-stale and foreign tokens refused before storage; region placement, alignment,
+stale and foreign tokens refused before storage; summary counts equal to what
+the link binds; the region's mapping and logical bytes refused at exactly one
+below their limits, with no storage left; region placement, alignment,
 overlap with reserved, service and module ranges; invalid declarations; catalog
-refusals for missing or zero values, duplicate kinds or keys and service-key
-conflicts; manifest object directives; and `startup-check` refusing objects
-without `--program-name` and counting them with it.
+refusals for missing or zero values, duplicate kinds or keys, service-key
+conflicts and the workspace cap; manifest object directives; and `startup-check` refusing objects
+without `--program-name`, counting them with it, and reporting no guard draw
+for a manifest it could not read.
 
 ## What is not proven
 

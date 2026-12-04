@@ -444,6 +444,17 @@ fn catalog_objects_need_an_explicit_program_name_and_are_counted() {
         text.contains(r#""catalog_bound_object_requirements":1,"guard_entropy":"host","program_name":"explicit"}"#),
         "{text}"
     );
+    // A manifest that is never read draws no guard bytes, and says so.
+    fs::remove_file(&manifest.0).unwrap();
+    let text = run_named(Some(&manifest), Some("/a/run"), &[&input]);
+    assert!(
+        text.contains(r#""phase":"providers","reason":"manifest-unavailable""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""guard_entropy":"none","program_name":"explicit"}"#),
+        "{text}"
+    );
     // An unprintable program name is a usage error in the parent.
     let output = Command::new(env!("CARGO_BIN_EXE_neonwake"))
         .args(["startup-check", "--program-name", "bad	name"])

@@ -14,7 +14,8 @@ image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
 report unsupported containment. `--providers` and `--program-name` are recognized
 only before the first input, each at most once and in either order; each needs a
 value and at least one input must follow. Otherwise usage error 2. The program
-name must be 1 to 4,096 printable ASCII bytes.
+name must be at most 4,096 printable ASCII bytes; an empty name is explicit
+and gives an empty process name, as an empty `argv[0]` does in the FreeBSD CRT.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -66,7 +67,7 @@ reported by the link as `services-refused`.
 
 The manifest may also name [runtime data objects](RUNTIME_DATA_IMPORTS.md).
 With any manifest the worker fills 64 stack-guard bytes from the host system
-random generator after reading it, and passes `--program-name` as the explicit `argv[0]`; it never derives one from
+random generator after reading it and before parsing it, and passes `--program-name` as the explicit `argv[0]`; it never derives one from
 an input path. Without `--program-name`, a process-name object refuses as
 `catalog-refused`; a failed random draw reports `entropy-unavailable` before any
 module input. Objects are laid out at the explicit diagnostic base `0x20000000`,
@@ -81,7 +82,7 @@ unresolved, catalog-bound and proven-absent rows together, and admitted attribut
 records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
 aggregate counts, provider mode (`none` or `manifest`), `guard_entropy`
-(`host` with a manifest, else `none`), `program_name` (`explicit` or `none`,
+(`host` only after a successful host draw, else `none`), `program_name` (`explicit` or `none`,
 never the name), cleanup result and explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
