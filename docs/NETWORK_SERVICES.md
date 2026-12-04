@@ -212,6 +212,13 @@ Per-call checks, in order:
   global variant only for a registration made after an earlier check;
 - the account-state unregister range code follows the library-binary reading
   over one emulator's code;
+- the account-country *user not found* code rests on one source's console
+  measurement; the *signed out* answer for known users is emulator consensus;
+- the account callbacks' user argument is the initial user, from the
+  library-binary reading only;
+- a check on any thread delivers every owed registration, including ones
+  made on other threads; no source scopes delivery to the registering
+  thread;
 - **asynchronous deferral**: a data call on a request returns 0 and the poll
   reports `0x80550006`. One source derives this for reachability and the
   authorization calls; for the account-age query, two other sources answer
@@ -240,14 +247,13 @@ Every call is O(1) apart from one scan of a fixed table: at most 32 identity
 slots, 16 authorization slots or 8 callback slots. Each call makes at most two
 guest reads (an 8-byte size word and a record of at most 40 bytes) and one
 4-byte guest write, and no heap allocation. The tables are part of the
-`Dispatcher` value: two arrays of at most 32 slots and 8 flags, created
-without allocation. Catalog validation keeps its existing bounds. The family
+`Dispatcher` value: two request arrays of at most 32 slots, two 8-slot
+registration arrays and one in-progress check per participant slot (64),
+about 2.5 KiB in all, created without allocation. Catalog validation keeps its existing bounds. The family
 and completeness checks cost O(|ALL| + |NETWORK|) per family for an
 87-service enum, and `Service::from_name` costs O(87) bounded comparisons.
 A check scans at most 8 slots per delivered callback, so it costs
-O(8 * (owed + 1)) and one epoch per callback plus one. The tables now also
-hold 16 registrations and one in-progress check per participant slot (64),
-still without allocation.
+O(8 * (owed + 1)) and one epoch per callback plus one.
 
 There is no guest-sized input. Table sizes are fixed caps checked before every
 insertion, so there is no growth curve to measure. The tests count the
@@ -287,7 +293,15 @@ the model-port coordinator.
   - cancellation inside a callback ends the check without a hang or a wait
     token;
   - every account-state argument check and limit, and account country for
-    known and unknown users, with the output never written.
+    known and unknown users, with the output never written;
+  - a high-bit user id is one user for delivery and country, and a
+    registration on another thread during a check waits for the next check.
+- **Machine sessions** (`tests/machine_services/network_callbacks.rs`, model
+  and native backends): authored guest code registers, checks and receives
+  both callback kinds with the console values; a check inside a process-exit
+  handler or a thread-key destructor returns into it; process-exit
+  finalization or thread exit inside a network callback is refused before any
+  handler or destructor runs.
 
 See the pull request for compiled mutations, 100-repetition threaded runs and
 the private before/after aggregate counts on the real inputs.
