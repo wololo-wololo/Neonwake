@@ -855,6 +855,8 @@ mod thread_hook;
 
 #[path = "machine_services/first_launch.rs"]
 mod first_launch;
+#[path = "machine_services/pthread_guest.rs"]
+mod pthread_guest;
 #[path = "machine_services/sleep_equeue.rs"]
 mod sleep_equeue;
 
