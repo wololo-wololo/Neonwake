@@ -172,6 +172,23 @@ pub struct DrawSetup {
     pub instance_index: bool,
     /// `PA_SU_SC_MODE_CNTL`: cull and face bits.
     pub cull: u32,
+    /// A full NGG program (`PRIMGEN_PASSTHRU_EN` 0, #88), with every NGG
+    /// stage register ([`crate::ngg::NggRegister`]) written; `None`: the
+    /// passthrough program.
+    pub ngg: Option<NggSetup>,
+}
+
+/// The NGG stage of a [`DrawSetup`] with a full primitive shader: triangle
+/// lists, `GS_VGPR_COMP_CNT` 1 (v1 holds the third corner), no primitive
+/// ids, vertex reuse on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NggSetup {
+    /// `LDS_SIZE`, in 512-byte blocks (at most 128).
+    pub lds_blocks: u32,
+    /// Every vertex and primitive limit of a subgroup (`ES_VERTS_PER_SUBGRP`,
+    /// `GS_PRIMS_PER_SUBGRP`, the group sizes and `MAX_VERTS_PER_SUBGROUP`),
+    /// 1 to 256.
+    pub subgroup: u32,
 }
 
 impl DrawSetup {
@@ -195,11 +212,17 @@ impl DrawSetup {
                 g::SPI_SHADER_PGM_HI_ES,
                 (self.vertex >> 40) as u32,
             ),
-            (RegSpace::Sh, g::SPI_SHADER_PGM_RSRC1_GS, 0xC0 << 12),
+            (
+                RegSpace::Sh,
+                g::SPI_SHADER_PGM_RSRC1_GS,
+                0xC0 << 12 | u32::from(self.ngg.is_some()) << 29,
+            ),
             (
                 RegSpace::Sh,
                 g::SPI_SHADER_PGM_RSRC2_GS,
-                user(self.vertex_user_data.len()) | (u32::from(self.instance_index) * 3) << 16,
+                user(self.vertex_user_data.len())
+                    | (u32::from(self.instance_index) * 3) << 16
+                    | self.ngg.map_or(0, |n| n.lds_blocks << 19),
             ),
             (
                 RegSpace::Sh,
@@ -227,7 +250,7 @@ impl DrawSetup {
         let context = [
             (
                 g::VGT_SHADER_STAGES_EN,
-                2 << 3 | 1 << 13 | 1 << 25 | wave(22),
+                2 << 3 | 1 << 13 | u32::from(self.ngg.is_none()) << 25 | wave(22),
             ),
             (g::SPI_VS_OUT_CONFIG, (self.interpolants.max(1) - 1) << 1),
             (g::SPI_PS_INPUT_ENA, self.inputs),
@@ -301,6 +324,27 @@ impl DrawSetup {
             (g::GE_MULTI_PRIM_IB_RESET_EN, 0),
         ];
         r.extend(uconfig.map(|(o, v)| (RegSpace::Uconfig, o, v)));
+        if let Some(n) = self.ngg {
+            use crate::ngg::NggRegister as N;
+            let s = n.subgroup;
+            for (register, value) in [
+                // PRIM_GRP_SIZE and VERT_GRP_SIZE.
+                (N::GeCntl, s | s << 9),
+                // PRIM_AMP_FACTOR 1: an NGG vertex shader.
+                (N::GeNggSubgrpCntl, 1),
+                (N::GeMaxOutputPerSubgroup, s),
+                // ES_VERTS_PER_SUBGRP, GS_PRIMS_PER_SUBGRP and
+                // GS_INST_PRIMS_IN_SUBGRP.
+                (N::VgtGsOnchipCntl, s | s << 11 | s << 22),
+                // OUTPRIM_TYPE TRISTRIP: triangles.
+                (N::VgtGsOutPrimType, 2),
+                (N::VgtPrimitiveidEn, 0),
+                (N::PaClNggCntl, 0),
+            ] {
+                let (space, offset) = register.location();
+                r.push((space, offset, value));
+            }
+        }
         r
     }
 }

@@ -16,14 +16,17 @@
 //! work that has not run, images, samplers and device-address accesses.
 
 use crate::schedule::{
-    Binding, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestStage, MAX_BINDINGS,
-    MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token, draw_work,
+    Binding, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestMesh, GuestStage,
+    MAX_BINDINGS, MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token, draw_work,
 };
 use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Draw, Groups, IndexType, Op};
 use nw_gpu::graphics::GraphicsLaunch;
+use nw_gpu::ngg::NggStage;
+use nw_gpu::ngg::subgroup::{DrawInput, Former, IndexSource, SubgroupError, subgroups};
 use nw_gpu::ordered::{ComputeLaunch, LaunchError, Ordered};
 use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
+use nw_shader::mesh::{self, LaunchLayout, MeshLowering};
 use nw_shader::module_cache::{self, Lowering, ModuleCache};
 use nw_shader::ssa::Stage;
 use nw_shader::ssa::SystemValue;
@@ -84,6 +87,28 @@ pub enum Error {
         command: usize,
         error: Box<crate::provider::Error>,
     },
+    /// The device cannot run the mesh module of the draw at `command`
+    /// (#88): the first constraint of [`crate::mesh::check`] it fails on
+    /// its queried profile. Nothing from `command` on was admitted.
+    Mesh {
+        command: usize,
+        rejection: crate::mesh::Rejection,
+    },
+}
+
+/// One draw a guest draw becomes: its geometry module, and the launch
+/// records for a mesh module.
+type Run = (std::sync::Arc<module_cache::Lowered>, Option<GuestMesh>);
+
+/// The name of what subgroup formation refuses.
+fn subgroup_refusal(error: SubgroupError) -> &'static str {
+    match error {
+        SubgroupError::Stage { field, .. } => field,
+        SubgroupError::Input(_) => "NGG input primitive type",
+        SubgroupError::OutputMismatch { .. } => "VGT_GS_OUT_PRIM_TYPE",
+        SubgroupError::PrimitiveDoesNotFit { .. } => "NGG subgroup limits",
+        SubgroupError::IndexBufferTooSmall { .. } => "index buffer",
+    }
 }
 
 /// What a completed submission did.
@@ -95,6 +120,9 @@ pub struct Report {
     pub dispatches: usize,
     /// Draws executed, including those with no vertices or instances.
     pub draws: usize,
+    /// Mesh draws recorded for full NGG programs (#88): one per run of
+    /// subgroups with the same wave count.
+    pub mesh_draws: usize,
     /// Commands executed as buffer writes, copies or fills.
     pub transfers: usize,
     /// Command indices of interrupting releases, each reported only after
@@ -731,29 +759,49 @@ impl Executor {
         };
         // This is a command refusal before scheduler admission. Preserve
         // the normal refusal path that publishes commands already queued.
-        draw_work(vertices, instances, [scissor[2], scissor[3]])
+        let area = [scissor[2], scissor[3]];
+        let (count, copies) = (u64::from(vertices), u64::from(instances));
+        draw_work((count * copies, count.div_ceil(3) * copies), area)
             .map_err(|_| unsupported("draw work limit"))?;
         let wave = |wave32| if wave32 { 32 } else { 64 };
         let v = &launch.vertex;
-        let mut vertex = TranslateOptions::ngg_passthrough(PassthroughLaunch {
-            wave_size: wave(v.wave32),
-            user_sgprs: u32::from(v.user_sgprs),
-            es_vgpr_comp_cnt: if launch.instance_index { 3 } else { 0 },
-        })
-        .ok_or(unsupported("vertex user data"))?;
-        vertex.shared_vgpr_blocks = Some(v.shared_vgprs);
-        vertex.float_mode =
-            FloatMode::from_rsrc1(v.rsrc1, FloatMode::fp16_overflow_bit(Stage::Vertex));
-        vertex.strict_mode_writes = true;
-        let vertex = self.module(
-            scheduler,
-            batch,
-            command,
-            v.shader,
-            &vertex,
-            Lowering::Vertex,
-            report,
-        )?;
+        // A full NGG program runs as mesh draws, one per run of subgroups
+        // with the same wave count; the passthrough one as a vertex shader.
+        let runs = match &launch.ngg {
+            Some(stage) => self.mesh_runs(
+                scheduler,
+                batch,
+                command,
+                (&launch, stage),
+                (indices, vertices, instances, area),
+                report,
+            )?,
+            None => {
+                let mut vertex = TranslateOptions::ngg_passthrough(PassthroughLaunch {
+                    wave_size: wave(v.wave32),
+                    user_sgprs: u32::from(v.user_sgprs),
+                    es_vgpr_comp_cnt: if launch.instance_index { 3 } else { 0 },
+                })
+                .ok_or(unsupported("vertex user data"))?;
+                vertex.shared_vgpr_blocks = Some(v.shared_vgprs);
+                vertex.float_mode =
+                    FloatMode::from_rsrc1(v.rsrc1, FloatMode::fp16_overflow_bit(Stage::Vertex));
+                vertex.strict_mode_writes = true;
+                let vertex = self.module(
+                    scheduler,
+                    batch,
+                    command,
+                    v.shader,
+                    &vertex,
+                    Lowering::Vertex,
+                    report,
+                )?;
+                vec![(vertex, None)]
+            }
+        };
+        let Some(vertex) = runs.first().map(|(module, _)| module.clone()) else {
+            return Ok(());
+        };
         let p = &launch.pixel;
         let pixel = self.module(
             scheduler,
@@ -790,6 +838,8 @@ impl Executor {
             .map(|&r| (r, true))
             .collect();
         ranges.push((target, true));
+        // A mesh draw's indices were read on the host to form its subgroups.
+        let indices = indices.filter(|_| launch.ngg.is_none());
         if let Some((range, _)) = indices {
             ranges.push((range, false));
         }
@@ -801,44 +851,209 @@ impl Executor {
                 what: "color target bound as a program buffer",
             });
         }
-        // All fallible command preparation precedes binding commit, so a
-        // refused command cannot alter the prefix that the caller flushes.
-        let vertex_control = vr.control(command, &vertex, v.user_data())?;
+        // All fallible preparation for every run precedes binding commit,
+        // so refusal cannot change the accepted prefix the caller flushes.
+        let runs = runs
+            .into_iter()
+            .map(|(module, mesh)| {
+                let control = vr.control(command, &module, v.user_data())?;
+                Ok((module, mesh, control))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         let pixel_control = pr.control(command, &pixel, p.user_data())?;
         let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
         let (stages, rest) = bound.split_at(vr.buffers.len() + pr.buffers.len());
         let (vertex_buffers, pixel_buffers) = stages.split_at(vr.buffers.len());
-        let vertex = GuestStage {
-            control: vertex_control,
-            module: vertex,
-            buffers: vertex_buffers.to_vec(),
-        };
         let pixel = GuestStage {
             control: pixel_control,
             module: pixel,
             buffers: pixel_buffers.to_vec(),
         };
         let viewport = launch.viewport;
-        batch.operations.push(Operation::GuestDraw {
-            draw: batch.draws.len(),
-        });
-        batch.draws.push(GuestDraw {
-            vertex,
-            pixel,
-            target: rest[0],
-            width: launch.target.width,
-            height: launch.target.height,
-            bgra: launch.target.bgra,
-            viewport: [viewport.x, viewport.y, viewport.width, viewport.height],
-            scissor,
-            cull_front: launch.cull_front,
-            cull_back: launch.cull_back,
-            front_clockwise: launch.front_clockwise,
-            vertices,
-            instances,
-            indices: indices.map(|(_, wide)| (rest[1], wide)),
-        });
+        // Every run's module translates the same program with the same
+        // options, so they share its resource plan and buffers; each has its
+        // own control words.
+        for (module, mesh, control) in runs {
+            let vertex = GuestStage {
+                control,
+                module,
+                buffers: vertex_buffers.to_vec(),
+            };
+            let (vertices, instances) = if mesh.is_some() {
+                report.mesh_draws += 1;
+                (0, 0)
+            } else {
+                (vertices, instances)
+            };
+            batch.operations.push(Operation::GuestDraw {
+                draw: batch.draws.len(),
+            });
+            batch.draws.push(GuestDraw {
+                vertex,
+                pixel: pixel.clone(),
+                target: rest[0],
+                width: launch.target.width,
+                height: launch.target.height,
+                bgra: launch.target.bgra,
+                viewport: [viewport.x, viewport.y, viewport.width, viewport.height],
+                scissor,
+                cull_front: launch.cull_front,
+                cull_back: launch.cull_back,
+                front_clockwise: launch.front_clockwise,
+                vertices,
+                instances,
+                indices: indices.map(|(_, wide)| (rest[1], wide)),
+                mesh,
+            });
+        }
         Ok(())
+    }
+
+    /// The mesh draws of the full NGG program of `launch` (#88): its
+    /// subgroups formed by `nw_gpu::ngg::subgroup` from the draw's indices
+    /// (read once every earlier writer published) for each instance in
+    /// turn, split into runs of consecutive subgroups with the same wave
+    /// count, each with the module lowered for that count and its launch
+    /// records. Runs keep the guest's subgroup order, and a mesh draw keeps
+    /// its workgroups' order, so primitives rasterize in the guest's order.
+    /// The device's mesh gate is checked for each module before admission.
+    ///
+    /// O(n * I) for n indices and I instances, plus O(1) per launch-record
+    /// word, which the draw work limit bounds (at most 9 words per thread a
+    /// module may run, and `MAX_DRAW_VERTEX_WORK` such threads).
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_runs(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        (launch, stage): (&GraphicsLaunch, &NggStage),
+        (indices, count, instances, area): (Option<(ByteRange, bool)>, u32, u32, [u32; 2]),
+        report: &mut Report,
+    ) -> Result<Vec<Run>, Error> {
+        let unsupported = |what| Error::Unsupported { command, what };
+        // A device without mesh shaders is named as such, before the
+        // subgroup constraints `select_mesh` checks.
+        scheduler
+            .mesh_shaders()
+            .map_err(|rejection| Error::Mesh { command, rejection })?;
+        let former = Former::new(stage).map_err(|error| unsupported(subgroup_refusal(error)))?;
+        let lanes = stage.module.wave.lanes();
+        let wave = mesh::select_mesh(lanes, &self.waves).map_err(|_| Error::Wave { command })?;
+        let bytes = match indices {
+            Some((range, wide)) => Some((
+                self.published(scheduler, batch, command, range, report)?,
+                wide,
+            )),
+            None => None,
+        };
+        let source = match &bytes {
+            None => IndexSource::Auto,
+            Some((bytes, wide)) => IndexSource::Indexed {
+                bytes,
+                index: if *wide {
+                    IndexType::U32
+                } else {
+                    IndexType::U16
+                },
+                // `graphics_launch` refused GE_MULTI_PRIM_IB_RESET_EN.
+                restart: None,
+            },
+        };
+        let draw = DrawInput {
+            source,
+            count,
+            instances,
+        };
+        // T_max of the widest module (contract §6).
+        const MAX_THREADS: u16 = mesh::MAX_THREADS as u16;
+        const _: () = assert!(MAX_THREADS as u32 == mesh::MAX_THREADS);
+        // (waves, records) of each run, in draw order.
+        let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut work = 0u64;
+        for instance in 0..instances {
+            let formed = subgroups(&former, draw, MAX_THREADS)
+                .map_err(|error| unsupported(subgroup_refusal(error)))?;
+            for subgroup in formed {
+                let waves = subgroup.waves();
+                // Each workgroup may output T_max vertices and primitives.
+                work += u64::from(waves * lanes);
+                draw_work((work, work), area).map_err(|_| unsupported("draw work limit"))?;
+                let layout = LaunchLayout {
+                    wave_size: lanes,
+                    waves,
+                };
+                if runs.last().is_none_or(|&(w, _)| w != waves) {
+                    runs.push((waves, Vec::new()));
+                }
+                let (_, records) = runs.last_mut().expect("pushed above");
+                layout.record_into(
+                    records,
+                    subgroup.gs_tg_info(),
+                    subgroup.threads(),
+                    |w| subgroup.merged_wave_info(w),
+                    |t| subgroup.launch_vgprs(t, instance),
+                );
+            }
+        }
+        // The launch, float mode and user data come from the stage; the
+        // rest as for the passthrough program.
+        let mut options = TranslateOptions::ngg(&stage.module);
+        options.shared_vgpr_blocks = Some(launch.vertex.shared_vgprs);
+        options.strict_mode_writes = true;
+        let mut lowered = Vec::with_capacity(runs.len());
+        for (waves, records) in runs {
+            let module = self.module(
+                scheduler,
+                batch,
+                command,
+                launch.vertex.shader,
+                &options,
+                Lowering::Mesh {
+                    ngg: stage.module,
+                    mesh: MeshLowering { wave, waves },
+                },
+                report,
+            )?;
+            let interface = module.module.interface();
+            let (Some(m), Some(requirements)) = (interface.mesh, interface.mesh_requirements())
+            else {
+                return Err(unsupported("mesh module"));
+            };
+            scheduler
+                .mesh_check(&requirements.into())
+                .map_err(|rejection| Error::Mesh { command, rejection })?;
+            let words = m.layout.words();
+            lowered.push((module, Some(GuestMesh { records, words })));
+        }
+        Ok(lowered)
+    }
+
+    /// The bytes of `range`, read from canonical memory once every earlier
+    /// command of the batch that writes them, through any alias, has
+    /// published.
+    fn published(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        range: ByteRange,
+        report: &mut Report,
+    ) -> Result<Vec<u8>, Error> {
+        let memory_error = |error| Error::Memory { command, error };
+        let mapping = scheduler.memory().resolve(range).map_err(memory_error)?;
+        if batch
+            .outputs_overlap(scheduler.memory(), mapping, range)
+            .map_err(memory_error)?
+        {
+            self.flush(scheduler, batch, command, report)?;
+        }
+        let mut bytes = vec![0; range.len() as usize];
+        scheduler
+            .memory()
+            .read_exact(range.start(), &mut bytes)
+            .map_err(memory_error)?;
+        Ok(bytes)
     }
 
     /// The program at `shader`, translated with `options` and lowered with

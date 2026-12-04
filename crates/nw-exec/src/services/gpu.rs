@@ -453,8 +453,11 @@ fn execution(error: Execution) -> Error {
         | Execution::Resources { .. }
         | Execution::Unsupported { .. }
         | Execution::WaitUnsatisfied { .. }
+        // A device without what a guest mesh draw needs (#88).
+        | Execution::Mesh { .. }
         | Execution::Schedule {
-            error: ScheduleError::GuestStatus(_) | ScheduleError::GuestGroups,
+            error:
+                ScheduleError::GuestStatus(_) | ScheduleError::GuestGroups | ScheduleError::Mesh(_),
             ..
         } => Error::UnsupportedProfile,
         Execution::Memory { error, .. } => Error::Memory(error),

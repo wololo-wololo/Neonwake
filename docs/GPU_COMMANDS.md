@@ -309,9 +309,13 @@ launch VGPRs, the interpolant and export counts, the linear color target,
 the viewport and the intersection of every enabled scissor with the target,
 and the cull state. The modelled shape is:
 
-- `VGT_SHADER_STAGES_EN`: ES as the primitive shader, `PRIMGEN_EN` and
-  `PRIMGEN_PASSTHRU_EN`, no LS, HS, GS, VS, fast launch or `NO_MSG`;
-- no scratch, trap, exception or LDS in either stage;
+- `VGT_SHADER_STAGES_EN`: ES as the primitive shader and `PRIMGEN_EN`, no
+  LS, HS, GS, VS, fast launch or `NO_MSG`. With `PRIMGEN_PASSTHRU_EN` the
+  program is a passthrough vertex program; without it, a full NGG program
+  (#88), whose stage `GraphicsLaunch::ngg` carries as `nw_gpu::ngg` decodes
+  it from the NGG registers (each missing one named), LDS included;
+- no scratch, trap or exception in either stage, and no LDS in a
+  passthrough or pixel program;
 - `SPI_PS_INPUT_ENA` equal to `SPI_PS_INPUT_ADDR`, among the perspective and
   linear centers and the x and y position, with at least one barycentric;
   `SPI_BARYC_CNTL` 0; each `SPI_PS_INPUT_CNTL_k` reading param k plainly;
@@ -339,7 +343,10 @@ that later writes and cleared state do not reach a draw, that bits which
 only shape waves leave the launch unchanged, and the scissor intersection.
 
 Not modelled yet: indirect draws, 8-bit indices, other primitive types,
-non-passthrough NGG (#88), depth and stencil targets, blending, MSAA, tiled
+the full NGG outputs beyond slice 1 of the mesh lowering (#88: clip and cull
+distances, point size and points, POS1-4, window-space positions, primitive
+parameters and wave32, each refused by name), depth and stencil targets,
+blending, MSAA, tiled
 or compressed targets, other formats, more than one target, and subpixel
 precision beyond the host's own. Triangle edge state must be explicitly
 programmed with `PA_SC_EDGERULE.ER_TRI = 0xA` (left/top included, right/bottom

@@ -1,9 +1,10 @@
 //! Draw launch state from the registers a draw was reached with (#142).
 //!
 //! [`Ordered::graphics_launch`] gathers what one draw needs from the
-//! per-command register view: the NGG passthrough vertex program and the
-//! pixel program (address, RSRC words, user data, wave size), the pixel
-//! program's launch inputs, the color target, the viewport, the scissor and
+//! per-command register view: the NGG program (passthrough, or a full one
+//! with its decoded [`NggStage`], #88) and the pixel program (address,
+//! RSRC words, user data, wave size), the pixel program's launch inputs,
+//! the color target, the viewport, the scissor and
 //! the cull state. It models one draw shape exactly, and refuses every other
 //! value of a register it reads with the field that differs
 //! ([`LaunchError::Unsupported`]); a register the draw needs but the
@@ -19,6 +20,7 @@
 //! (`src/amd/registers/gfx103.json`), as [`crate::waves`] does.
 
 use crate::decode::{Draw, IndexType, Op, RegSpace};
+use crate::ngg::{NggError, NggRegister, NggRegisters, NggStage};
 use crate::ordered::{LaunchError, Ordered};
 use nw_memory::GuestVa;
 
@@ -186,8 +188,15 @@ pub struct GraphicsLaunch {
     /// Index of the draw in [`crate::decode::Decoded::commands`].
     pub command: usize,
     pub draw: Draw,
-    /// The NGG passthrough program (`SPI_SHADER_PGM_*_ES`, `*_GS`).
+    /// The NGG program (`SPI_SHADER_PGM_*_ES`, `*_GS`).
     pub vertex: StageLaunch,
+    /// `None` for the passthrough program, which runs as a vertex shader.
+    /// Otherwise (`PRIMGEN_PASSTHRU_EN` = 0) the NGG stage decoded by
+    /// [`NggStage::decode`] from the registers as they stood at the draw,
+    /// its LDS (`LDS_SIZE`) included: the program runs as a mesh shader
+    /// (#88). A register `CLEAR_STATE` reset counts as unwritten, as for
+    /// every other register here ([`Ordered::register`]).
+    pub ngg: Option<NggStage>,
     /// `ES_VGPR_COMP_CNT` is 3: v8 holds the instance index.
     pub instance_index: bool,
     pub pixel: StageLaunch,
@@ -291,12 +300,13 @@ impl Ordered<'_> {
         let uc = |offset, what| get(RegSpace::Uconfig, offset, what);
         let unsupported = |field| Err(LaunchError::Unsupported { field });
 
-        // Stages: NGG with the passthrough primitive shader, no tessellation
-        // or geometry stage, no fast launch, the allocation message sent.
+        // Stages: NGG with the passthrough primitive shader or a full one
+        // (#88), no tessellation or geometry stage, no fast launch, the
+        // allocation message sent.
         let stages = cx(reg::VGT_SHADER_STAGES_EN, "VGT_SHADER_STAGES_EN")?;
         expect(stages, bits(3, 4), 2 << 3, "ES_EN")?;
         expect(stages, 1 << 13, 1 << 13, "PRIMGEN_EN")?;
-        expect(stages, 1 << 25, 1 << 25, "PRIMGEN_PASSTHRU_EN")?;
+        let passthrough = stages & 1 << 25 != 0;
         // LS, HS, GS, VS, DYNAMIC_HS, DISPATCH_DRAW, VS_WAVE_ID,
         // ORDERED_ID_MODE, GS_FAST_LAUNCH, NGG_WAVE_ID, PASSTHRU_NO_MSG and
         // the reserved bits. MAX_PRIMGRP_IN_WAVE, DIS_DEALLOC_ACCUM and the
@@ -328,7 +338,14 @@ impl Ordered<'_> {
             0,
             "SPI_SHADER_PGM_RSRC2_GS trap or exceptions",
         )?;
-        expect(vertex_rsrc2, bits(18, 26), 0, "SPI_SHADER_PGM_RSRC2_GS LDS")?;
+        // A passthrough program runs as a vertex shader, which has no LDS.
+        // A full NGG program's LDS is the decoded stage's.
+        let ngg = if passthrough {
+            expect(vertex_rsrc2, bits(18, 26), 0, "SPI_SHADER_PGM_RSRC2_GS LDS")?;
+            None
+        } else {
+            Some(self.ngg_stage(command)?)
+        };
         let vertex = StageLaunch {
             wave32: waves.geometry == crate::waves::WaveSize::Wave32,
             ..vertex
@@ -602,6 +619,7 @@ impl Ordered<'_> {
             command,
             draw: *draw,
             vertex,
+            ngg,
             instance_index,
             pixel,
             inputs,
@@ -613,6 +631,29 @@ impl Ordered<'_> {
             cull_front: su & 1 != 0,
             cull_back: su >> 1 & 1 != 0,
             front_clockwise: su >> 2 & 1 != 0,
+        })
+    }
+
+    /// The full NGG stage of the draw at `command`: every [`NggRegister`]
+    /// as it stood there, decoded. A register reset by `CLEAR_STATE` is
+    /// missing, as everywhere in this module. O(log V) for each of the
+    /// twenty registers.
+    fn ngg_stage(&self, command: usize) -> Result<NggStage, LaunchError> {
+        let mut registers = NggRegisters::default();
+        for register in NggRegister::ALL {
+            let (space, offset) = register.location();
+            let value = self
+                .register(command, space, offset)
+                .ok_or(LaunchError::MissingState {
+                    what: register.name(),
+                })?;
+            registers.set(register, value);
+        }
+        NggStage::decode(&registers).map_err(|error| match error {
+            NggError::Missing(register) => LaunchError::MissingState {
+                what: register.name(),
+            },
+            NggError::Unsupported { field, .. } => LaunchError::Unsupported { field },
         })
     }
 

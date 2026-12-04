@@ -18,7 +18,93 @@ fn setup() -> DrawSetup {
         pixel_user_data: vec![0xAB; 33 - 2],
         instance_index: true,
         cull: 1 << 1 | 1 << 2,
+        ngg: None,
     }
+}
+
+/// [`setup`] with a full wave64 NGG program of 3 LDS blocks and subgroups
+/// of at most 96 vertices and primitives.
+fn ngg_setup() -> DrawSetup {
+    DrawSetup {
+        wave32: false,
+        ngg: Some(crate::authoring::NggSetup {
+            lds_blocks: 3,
+            subgroup: 96,
+        }),
+        ..setup()
+    }
+}
+
+/// Without `PRIMGEN_PASSTHRU_EN` the launch carries the decoded NGG stage,
+/// its LDS included, and the passthrough launch none; the stage's own
+/// registers are read at the draw, and each missing one is named.
+#[test]
+fn a_full_ngg_program_launches_with_its_decoded_stage() {
+    use crate::ngg::{NggRegister, OutputPrimitive, Passthrough, WaveSize};
+    assert_eq!(launch(&setup().registers(), AUTO).unwrap().ngg, None);
+    let registers = ngg_setup().registers();
+    let l = launch(&registers, AUTO).unwrap();
+    let stage = l.ngg.expect("a full NGG stage");
+    assert_eq!(stage.module.passthrough, Passthrough::Off);
+    assert_eq!(stage.module.lds_bytes, 3 * 512);
+    assert_eq!(stage.module.wave, WaveSize::Wave64);
+    assert_eq!(stage.module.output, OutputPrimitive::TriStrip);
+    assert_eq!(stage.module.gs_vgpr_components, 1);
+    assert_eq!(stage.module.user_sgprs, 3);
+    assert_eq!(stage.program, 0x12_3456_7800);
+    assert_eq!((stage.limits.vertices, stage.limits.primitives), (96, 96));
+    assert_eq!(l.vertex.shader, GuestVa(stage.program));
+    // LDS is refused for the passthrough program only.
+    let lds = |r: Vec<_>| {
+        with(
+            r,
+            RegSpace::Sh,
+            reg::SPI_SHADER_PGM_RSRC2_GS,
+            3 << 1 | 1 << 19,
+        )
+    };
+    assert_eq!(
+        launch(&lds(setup().registers()), AUTO),
+        Err(LaunchError::Unsupported {
+            field: "SPI_SHADER_PGM_RSRC2_GS LDS"
+        })
+    );
+    assert_eq!(
+        launch(&lds(registers.clone()), AUTO)
+            .unwrap()
+            .ngg
+            .unwrap()
+            .module
+            .lds_bytes,
+        512
+    );
+    for register in [
+        NggRegister::GeCntl,
+        NggRegister::GeNggSubgrpCntl,
+        NggRegister::GeMaxOutputPerSubgroup,
+        NggRegister::VgtGsOnchipCntl,
+        NggRegister::VgtGsOutPrimType,
+        NggRegister::VgtPrimitiveidEn,
+        NggRegister::PaClNggCntl,
+    ] {
+        let (space, offset) = register.location();
+        let mut fewer = registers.clone();
+        fewer.retain(|&(s, o, _)| (s, o) != (space, offset));
+        assert_eq!(
+            launch(&fewer, AUTO),
+            Err(LaunchError::MissingState {
+                what: register.name()
+            })
+        );
+    }
+    // The decoder's refusals keep their field names.
+    let (space, offset) = NggRegister::VgtGsOutPrimType.location();
+    assert_eq!(
+        launch(&with(registers, space, offset, 1 << 31), AUTO),
+        Err(LaunchError::Unsupported {
+            field: "UNIQUE_TYPE_PER_STREAM"
+        })
+    );
 }
 
 fn push(d: &mut Decoded, op: Op) {
@@ -222,12 +308,6 @@ fn unmodelled_fields_are_refused_by_name() {
             reg::VGT_SHADER_STAGES_EN,
             stages & !(1 << 13),
             "PRIMGEN_EN",
-        ),
-        (
-            C,
-            reg::VGT_SHADER_STAGES_EN,
-            stages & !(1 << 25),
-            "PRIMGEN_PASSTHRU_EN",
         ),
         (
             C,

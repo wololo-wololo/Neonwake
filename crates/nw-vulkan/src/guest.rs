@@ -703,6 +703,35 @@ pub(crate) fn graphics_support(
     Ok(())
 }
 
+/// [`graphics_support`] for a mesh module `m` (#88) and pixel module `p`
+/// with one target: the pixel module's waves, features and limits, and
+/// the float controls and 64-bit integers of both. The mesh stage's own
+/// workgroup, output, subgroup and reconvergence needs are
+/// [`crate::mesh::check`]'s.
+pub(crate) fn mesh_pixel_support(
+    profile: &Profile,
+    limits: &vk::PhysicalDeviceLimits,
+    m: &Interface,
+    p: &Interface,
+) -> Result<(), Error> {
+    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
+    let feature = |name| has_feature(details, name);
+    if !runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT) {
+        return Err(Error::UnsupportedWave);
+    }
+    let supported = pixel_limits(limits, p, 1)
+        && feature("fragmentStoresAndAtomics")
+        && feature("shaderDemoteToHelperInvocation")
+        && (!p.barycentric || feature("fragmentShaderBarycentric"))
+        && (!m.int64 || feature("shaderInt64"))
+        && has_float_controls(details, m)
+        && has_float_controls(details, p);
+    if !supported {
+        return Err(Error::UnsupportedDevice);
+    }
+    Ok(())
+}
+
 fn graphics_limits(
     limits: &vk::PhysicalDeviceLimits,
     vertex: &Interface,
@@ -711,8 +740,18 @@ fn graphics_limits(
 ) -> bool {
     // User-defined locations consume slots through the highest location, and
     // built-in inputs and outputs also count (VUID-RuntimeSpirv-Location-06272).
-    let param_components = |params: u32| 4 * (32 - params.leading_zeros());
     let vertex_components = param_components(vertex.params) + 4; // Position
+    vertex_components <= limits.max_vertex_output_components && pixel_limits(limits, pixel, targets)
+}
+
+/// Components of `params` locations: user-defined locations consume slots
+/// through the highest location.
+fn param_components(params: u32) -> u32 {
+    4 * (32 - params.leading_zeros())
+}
+
+/// The pixel module's attachment, input and output limits with `targets`.
+fn pixel_limits(limits: &vk::PhysicalDeviceLimits, pixel: &Interface, targets: u32) -> bool {
     let pixel_components = param_components(pixel.params) + pixel.pixel_builtin_components;
     // The combined output limit includes the color outputs, the status
     // storage buffer and any guest storage the fragment shader could write
@@ -720,7 +759,6 @@ fn graphics_limits(
     let pixel_outputs = u64::from(pixel.targets.count_ones()) + 1 + u64::from(pixel.buffers);
     targets <= limits.max_color_attachments
         && targets <= limits.max_fragment_output_attachments
-        && vertex_components <= limits.max_vertex_output_components
         && pixel_components <= limits.max_fragment_input_components
         && pixel_outputs <= u64::from(limits.max_fragment_combined_output_resources)
 }

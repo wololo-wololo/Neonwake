@@ -19,7 +19,7 @@ use nw_gpu::ngg::{NggModule, OutputPrimitive, Passthrough, ProvokingVertex};
 use nw_shader::{
     mesh::{MeshLowering, MeshPrimitive, MeshShape},
     spirv::{self, CONTROL_BINDING, Error, MAX_LDS_BYTES, Module, status},
-    ssa::Stage,
+    ssa::{Op, Stage},
     testing::{asm::*, compile_planned, ngg},
     wave::{WaveLowering, operations},
 };
@@ -403,45 +403,58 @@ fn fixtures_cover_the_contract() {
     }
 }
 
-/// The `OpAccessChain`s into the `BuiltIn Position` output of `module`: one
-/// per component of each position store.
-fn position_accesses(module: &Module) -> usize {
-    let words = module.words();
-    let instructions = || {
-        let mut at = 5;
-        std::iter::from_fn(move || {
-            let count = (*words.get(at)? >> 16) as usize;
-            let instruction = &words[at..at + count];
-            at += count;
-            Some(instruction)
-        })
-    };
-    // OpDecorate %id BuiltIn Position.
-    let position = instructions()
-        .find(|i| i[0] & 0xFFFF == 71 && i[2..] == [11, 0])
-        .expect("a Position output")[1];
-    // OpAccessChain %type %id %base ...
-    instructions()
-        .filter(|i| i[0] & 0xFFFF == 65 && i[3] == position)
-        .count()
-}
-
-/// An export whose operands are all wave-uniform (constants, with the
-/// launch EXEC) is still a per-lane write: `Paired` performs it for both of
-/// an invocation's guest threads.
+/// An explicit all-lane EXEC makes every operand of this export uniform.
+/// Paired still writes the position of each present guest lane.
 #[test]
 fn paired_performs_uniform_exports_in_both_slots() {
-    let module = ngg::module(
-        OutputPrimitive::TriStrip,
-        ProvokingVertex::First,
-        Passthrough::NoMessage,
-    );
-    let mut code = vec![vop1(OP_V_MOV_B32, 20, F_ONE)];
+    let fixture = ngg::Fixture {
+        name: "uniform position export".into(),
+        module: ngg::module(
+            OutputPrimitive::TriStrip,
+            ProvokingVertex::First,
+            Passthrough::NoMessage,
+        ),
+        subgroup: ngg::list(42, 14, 3, true),
+        knobs: ngg::Knobs::default(),
+    };
+    let mut code = vec![
+        sopp(0x0A, 0),                      // s_barrier
+        sop1(0x04, EXEC_LO, inline_neg(1)), // s_mov_b64 exec, -1
+        vop1(OP_V_MOV_B32, 20, F_ONE),
+    ];
     code.extend(exp(12, 0xF, [20, 20, 20, 20], true, false));
     code.push(S_ENDPGM);
-    for (wave, stores) in [(NATIVE, 4), (WaveLowering::Paired, 8)] {
-        let lowered = lower_code_as(&code, &module, MeshLowering { wave, waves: 1 }).unwrap();
-        assert_eq!(position_accesses(&lowered), stores, "{wave:?}");
+    let (function, plan) = compile_planned(&code, ngg::CODE_ADDRESS, &fixture.options()).unwrap();
+    let export = function
+        .values
+        .iter()
+        .find(|value| matches!(value.op, Op::Export(attr) if attr.target == 12))
+        .unwrap();
+    let mut constants = vec![Some(u64::from(1f32.to_bits())); 4];
+    constants.push(Some(1));
+    assert_eq!(
+        export
+            .args
+            .iter()
+            .map(|&arg| function.as_const(arg))
+            .collect::<Vec<_>>(),
+        constants,
+    );
+    let waves = fixture.subgroup.waves();
+    let count = fixture.subgroup.threads();
+    assert_eq!((waves, count), (1, 42));
+    let expected = ngg::MeshOutput {
+        count,
+        positions: vec![Some([1f32.to_bits(); 4]); count as usize],
+        params: vec![None; count as usize],
+        primitives: vec![None; count as usize],
+        status: 0,
+    };
+    for wave in LOWERINGS {
+        let shape = MeshShape::new(&fixture.module, MeshLowering { wave, waves }).unwrap();
+        let module = spirv::emit_mesh(&function, &plan, shape).unwrap();
+        let output = evaluate(&module, &fixture, waves, &[0]).unwrap();
+        assert_same(&format!("{} {wave:?}", fixture.name), &output, &expected);
     }
 }
 

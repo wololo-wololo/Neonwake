@@ -216,7 +216,24 @@ impl LaunchLayout {
         merged_wave_info: impl Fn(u32) -> u32,
         vgprs: impl Fn(u32) -> [u32; 9],
     ) -> Vec<u32> {
-        let mut words = vec![0; self.words() as usize];
+        let mut words = Vec::new();
+        self.record_into(&mut words, gs_tg_info, threads, merged_wave_info, vgprs);
+        words
+    }
+
+    /// [`Self::record`] appended to `out`, so a run of records needs no
+    /// allocation per record. O(words).
+    pub fn record_into(
+        self,
+        out: &mut Vec<u32>,
+        gs_tg_info: u32,
+        threads: u32,
+        merged_wave_info: impl Fn(u32) -> u32,
+        vgprs: impl Fn(u32) -> [u32; 9],
+    ) {
+        let start = out.len();
+        out.resize(start + self.words() as usize, 0);
+        let words = &mut out[start..];
         words[Self::GS_TG_INFO as usize] = gs_tg_info;
         words[Self::THREADS as usize] = threads;
         for w in 0..self.waves {
@@ -227,7 +244,6 @@ impl LaunchLayout {
                 words[self.vgpr(k as u32, t) as usize] = value;
             }
         }
-        words
     }
 }
 

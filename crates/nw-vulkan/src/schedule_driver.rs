@@ -50,6 +50,8 @@ pub(crate) struct Vulkan {
     limits: vk::PhysicalDeviceLimits,
     // The optional guest compute and draw features enabled on the device.
     features: Features,
+    // `VK_EXT_mesh_shader`'s commands, loaded when `features.mesh_shader`.
+    mesh: Option<ash::ext::mesh_shader::Device>,
     // Whether the device can present a display buffer of each provider pixel
     // format, indexed by `format as usize`.
     display_formats: [bool; PixelFormat::ALL.len()],
@@ -106,6 +108,32 @@ impl Vulkan {
     }
     pub fn display_formats(&self) -> [bool; PixelFormat::ALL.len()] {
         self.display_formats
+    }
+    /// [`crate::mesh::check`] on this device's queried profile, and
+    /// `meshShader` enabled here.
+    pub fn mesh_check(
+        &self,
+        requirements: &crate::mesh::Requirements,
+    ) -> Result<(), crate::mesh::Rejection> {
+        crate::mesh::check(&self.profile, requirements)?;
+        self.mesh_shaders()
+    }
+    /// Whether this device draws mesh shaders: it has `VK_EXT_mesh_shader`
+    /// and `meshShader` is enabled here.
+    pub fn mesh_shaders(&self) -> Result<(), crate::mesh::Rejection> {
+        use crate::mesh::Rejection;
+        if self.features.mesh_shader {
+            Ok(())
+        } else if self
+            .profile
+            .details
+            .as_ref()
+            .is_some_and(|d| d.mesh.is_some())
+        {
+            Err(Rejection::Feature("meshShader"))
+        } else {
+            Err(Rejection::Extension("VK_EXT_mesh_shader"))
+        }
     }
     pub fn new(index: usize) -> Result<Self, Error> {
         let context = Context::new(true, false)?;
@@ -164,9 +192,18 @@ impl Vulkan {
             fragment_barycentric: feature("fragmentShaderBarycentric"),
             // VK_KHR_shader_quad_control requires the reconvergence extension.
             quad_control: maximal_reconvergence && feature("shaderQuadControl"),
+            // Guest NGG programs drawn as mesh shaders (#88).
+            mesh_shader: profile
+                .details
+                .as_ref()
+                .and_then(|d| d.mesh.as_ref())
+                .is_some_and(|m| m.mesh_shader),
             ..Features::default()
         };
         let mut extensions = Vec::new();
+        if features.mesh_shader {
+            extensions.push(ash::ext::mesh_shader::NAME);
+        }
         if features.maximal_reconvergence {
             extensions.push(ash::khr::shader_maximal_reconvergence::NAME);
         }
@@ -178,11 +215,13 @@ impl Vulkan {
         }
         // SAFETY: profile checks every enabled feature, and each optional
         // feature above is one the profile reports supported, which for an
-        // extension's feature includes the device having the extension. Each
-        // extension is passed exactly when its feature is requested (quad
-        // control only with the maximal reconvergence it requires), and none
-        // needs an instance extension. Family supports graphics and compute
-        // and belongs to the physical device from this context.
+        // extension's feature includes the device having the extension (the
+        // profile has mesh details only for a device with
+        // `VK_EXT_mesh_shader`). Each extension is passed exactly when its
+        // feature is requested (quad control only with the maximal
+        // reconvergence it requires), and none needs an instance extension.
+        // Family supports graphics and compute and belongs to the physical
+        // device from this context.
         let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
         // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
@@ -219,7 +258,13 @@ impl Vulkan {
         // SAFETY: `record_draw` is its only user, and renders to the single
         // attachment it requires.
         let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
+        // Loading needs only the live instance and the device made with the
+        // extension enabled; calling the commands is checked where recorded.
+        let mesh = features
+            .mesh_shader
+            .then(|| ash::ext::mesh_shader::Device::new(&gpu.context().instance, gpu.device()));
         Ok(Self {
+            mesh,
             gpu,
             owner: Arc::new(()),
             closed: false,
@@ -1044,6 +1089,12 @@ fn scope(access: Access) -> (Stage, Flags) {
             Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
         ),
         Access::IndexRead => (Stage::INDEX_INPUT, Flags::INDEX_READ),
+        // Only a mesh draw has it, and `Scheduler::submit_guest` admits
+        // one only with `meshShader` enabled.
+        Access::MeshReadWrite => (
+            Stage::MESH_SHADER_EXT | Stage::FRAGMENT_SHADER,
+            Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
+        ),
         Access::IndirectRead => (
             Stage::COMPUTE_SHADER | Stage::DRAW_INDIRECT,
             Flags::SHADER_STORAGE_READ | Flags::INDIRECT_COMMAND_READ,
