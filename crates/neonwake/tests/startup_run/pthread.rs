@@ -120,10 +120,11 @@ fn fixture(wait: bool) -> (Temp, Temp) {
             .extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, at, 0, 0, 0, 0]); // mov qword [rsp+at],0
     }
     use Arg::{Slot, Value, Zero};
-    // A recursive attribute, a mutex from it, then the attribute destroyed.
+    // A recursive attribute that a refused type update keeps, a mutex from
+    // it, then the attribute destroyed.
     g.call(ATTR_INIT, &[Slot(ATTR)], 0);
-    g.call(ATTR_SET, &[Slot(ATTR), Value(9)], EINVAL);
     g.call(ATTR_SET, &[Slot(ATTR), Value(2)], 0);
+    g.call(ATTR_SET, &[Slot(ATTR), Value(9)], EINVAL);
     g.call(ATTR_GET, &[Slot(ATTR), Slot(TYPE)], 0);
     g.code
         .extend_from_slice(&[0x83, 0x7c, 0x24, TYPE, 2, 0x74, 2, 0x0f, 0x0b]); // cmp dword [rsp+TYPE],2; je +2; ud2

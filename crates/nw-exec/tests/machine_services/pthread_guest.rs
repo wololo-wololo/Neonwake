@@ -219,22 +219,23 @@ fn assert_page(s: &Setup, records: usize, changed: &[(u64, &[u8])], live: &[u64]
 fn kernel_steps(at: &At) -> Vec<Step> {
     let d = |offset| at.d(offset);
     vec![
-        // Attributes: default type, a refused set, a set, a refused output.
+        // Attributes: default type, a set, refused sets that must keep it,
+        // a refused output.
         step("attr init", ATTR_INIT, &[d(ATTR)], 0),
         step("attr default type", ATTR_GET, &[d(ATTR), d(TYPE1)], 0),
-        step("attr type 5", ATTR_SET, &[d(ATTR), 5], status(EINVAL)),
-        step(
-            "attr type -1",
-            ATTR_SET,
-            &[d(ATTR), u64::MAX],
-            status(EINVAL),
-        ),
         // An `int` argument is the low half of its register.
         step(
             "attr recursive",
             ATTR_SET,
             &[d(ATTR), 0xdead_beef_0000_0002],
             0,
+        ),
+        step("attr type 5", ATTR_SET, &[d(ATTR), 5], status(EINVAL)),
+        step(
+            "attr type -1",
+            ATTR_SET,
+            &[d(ATTR), u64::MAX],
+            status(EINVAL),
         ),
         step("attr get recursive", ATTR_GET, &[d(ATTR), d(TYPE2)], 0),
         step(
