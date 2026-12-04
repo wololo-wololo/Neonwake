@@ -11,7 +11,7 @@ fn read<P: MemoryPort>(
     r: &Registers,
 ) -> Result<u64, Error> {
     match operand {
-        Operand::Vector(_) => Err(Error::UnsupportedInstruction),
+        Operand::Vector { .. } => Err(Error::UnsupportedInstruction),
         Operand::Reg(reg) => Ok(reg.get(&r.gpr)),
         Operand::Imm(value) => Ok(value),
         Operand::Memory { width, .. } => load(p, r, operand.address(&r.gpr, r.fs, r.gs)?, width),
@@ -109,6 +109,16 @@ pub(super) fn execute<P: MemoryPort>(
             };
             write(a, p, &mut next, value)?;
         }
+        Op::LeadingZeros => {
+            let value = read(b, p, r)?;
+            let count = u64::from(value.leading_zeros()) - (64 - width as u64 * 8);
+            write(a, p, &mut next, count)?;
+            // Intel SDM LZCNT: CF reports zero input; ZF reports zero count.
+            // Other arithmetic flags are undefined; preserve them deterministically.
+            next.flags = (r.flags & !(CF | ZF))
+                | if value == 0 { CF } else { 0 }
+                | if count == 0 { ZF } else { 0 };
+        }
         Op::Lea => {
             let value = b.address(&r.gpr, r.fs, r.gs)?;
             write(a, p, &mut next, value)?;
@@ -168,6 +178,17 @@ pub(super) fn execute<P: MemoryPort>(
                 && destination.width == 4
             {
                 destination.set(&mut next.gpr, destination.get(&r.gpr));
+            }
+        }
+        Op::CompareExchange128 => {
+            let expected = (u128::from(r.gpr[2]) << 64) | u128::from(r.gpr[0]);
+            let replacement = (u128::from(r.gpr[1]) << 64) | u128::from(r.gpr[3]);
+            let address = access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, 16, true)?;
+            let old = p.compare_exchange128(address, expected, replacement)?;
+            next.flags = (r.flags & !ZF) | if old == expected { ZF } else { 0 };
+            if old != expected {
+                next.gpr[0] = old as u64;
+                next.gpr[2] = (old >> 64) as u64;
             }
         }
         Op::Exchange | Op::Xadd | Op::CompareExchange => {

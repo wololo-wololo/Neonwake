@@ -132,6 +132,17 @@ pub trait MemoryPort: Send {
     ) -> Result<u64, Error> {
         Err(Error::UnsupportedProfile)
     }
+    /// One indivisible 128-bit compare/exchange under the coordinator mutex.
+    /// Both outcomes require writable, 16-byte aligned memory.
+    fn compare_exchange128(
+        &mut self,
+        _epoch: u64,
+        _address: GuestVa,
+        _expected: u128,
+        _replacement: u128,
+    ) -> Result<u128, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// Claims the 16 canonical bytes of a native import frame after checking
     /// writable access in an active epoch. Ports without this capability reject
     /// native participant runs before writing or entering guest code.
@@ -1614,6 +1625,19 @@ impl<P: MemoryPort> Participant<P> {
         let mut state = self.admitted()?;
         let epoch = state.epoch;
         state.port.atomic(epoch, address, width, op)
+    }
+    /// Serializes the entire checked transaction with all participant accesses.
+    pub fn compare_exchange128(
+        &mut self,
+        address: GuestVa,
+        expected: u128,
+        replacement: u128,
+    ) -> Result<u128, Error> {
+        let mut state = self.admitted()?;
+        let epoch = state.epoch;
+        state
+            .port
+            .compare_exchange128(epoch, address, expected, replacement)
     }
     fn claim_stack_frame(&self, address: GuestVa) -> Result<StackFrameClaim, Error> {
         let state = self.admitted()?;

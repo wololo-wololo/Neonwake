@@ -299,6 +299,28 @@ impl MemoryPort for CheckedCanonicalPort {
         Ok(old)
     }
 
+    fn compare_exchange128(
+        &mut self,
+        identity: u64,
+        address: GuestVa,
+        expected: u128,
+        replacement: u128,
+    ) -> Result<u128, Error> {
+        if !address.0.is_multiple_of(16) {
+            return Err(Error::Range);
+        }
+        self.access(identity)?
+            .ok_or(Error::OutOfOrder)?
+            .check(address, 16, true)?;
+        let mut bytes = [0; 16];
+        self.read(identity, address, &mut bytes)?;
+        let old = u128::from_le_bytes(bytes);
+        // CMPXCHG16B has a write cycle even when comparison fails.
+        let value = if old == expected { replacement } else { old };
+        self.write(identity, address, &value.to_le_bytes())?;
+        Ok(old)
+    }
+
     fn claim_stack_frame(&self, identity: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
         let epoch = self.access(identity)?.ok_or(Error::OutOfOrder)?;
         epoch.check(address, 16, true)?;

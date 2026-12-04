@@ -54,8 +54,9 @@ FS/GS with decoded address-size behavior. Width-correct register effects include
 false dword CMOV, zero-count dword shifts and failed register CMPXCHG.
 
 The [startup vector subset](STARTUP_VECTOR.md) additionally admits VEX.128
-VXORPS and VMOVUPS, with register, load and store forms. Register writes zero
-the upper YMM half; memory operations use one checked 16-byte canonical copy.
+VXORPS and VEX.128/256 VMOVUPS and VEX.128/256 VMOVDQU, with register, load and store forms. VEX.128
+register writes zero the upper YMM half; VEX.256 moves replace the full YMM.
+Memory operations use one checked 16- or 32-byte canonical copy.
 
 Each instruction stages registers until its memory operation succeeds. Imports
 use actual canonical return/argument slots; service stack writes survive resume.
@@ -191,3 +192,19 @@ mappings, inline instruction or Vulkan oracles; native Windows/Linux checks and
 independent unsafe review remain required. No donor code or new third-party
 dependency was added. The explicit test-only memory fault feature forwards the
 existing host harness; runtime dependencies do not enable it.
+
+The checked machine also admits 16/32/64-bit `LZCNT` register and memory
+sources. It computes a width-limited count, CF for zero input, and ZF for a
+zero result, following the [Intel instruction reference](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf).
+Undefined arithmetic flags are preserved deterministically. Reads complete
+before state changes, and ordinary 16/32/64-bit destination write rules apply.
+This operation has constant time and storage cost.
+
+`CMPXCHG16B` uses a full 16-byte compare/exchange under the coordinator mutex,
+including accesses through canonical aliases. Both locked and unlocked forms
+receive conservative indivisibility. The address must be 16-byte aligned and
+writable even on comparison failure; the failed case writes the old bytes back.
+Only ZF changes, and failure loads the old value into RDX:RAX. The reference is
+the Intel SDM CMPXCHG8B/CMPXCHG16B entry. Ports without this capability refuse
+by default. It uses fixed-size O(1) computation/storage plus existing canonical
+lookup costs, with no escaping pointer or host atomic instruction.

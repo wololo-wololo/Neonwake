@@ -60,7 +60,10 @@ pub(super) fn mask(width: usize) -> u64 {
 
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
-    Vector(usize),
+    Vector {
+        index: usize,
+        width: usize,
+    },
     Reg(Reg),
     Imm(u64),
     Memory {
@@ -72,7 +75,7 @@ pub(super) enum Operand {
 impl Operand {
     pub fn width(self) -> usize {
         match self {
-            Self::Vector(_) => 16,
+            Self::Vector { width, .. } => width,
             Self::Reg(r) => r.width,
             Self::Memory { width, .. } => width,
             Self::Imm(_) => 8,
@@ -121,6 +124,7 @@ pub(super) enum Op {
     Shr,
     Sar,
     Imul,
+    LeadingZeros,
     Push,
     Pop,
     Leave,
@@ -133,6 +137,7 @@ pub(super) enum Op {
     Exchange,
     Xadd,
     CompareExchange,
+    CompareExchange128,
     Nop,
 }
 pub(super) struct Decoded {
@@ -171,6 +176,14 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Movzx => Op::Extend(false),
         M::Movsx | M::Movsxd => Op::Extend(true),
         M::Lea => Op::Lea,
+        M::Lzcnt
+            if matches!(
+                i.code(),
+                Code::Lzcnt_r16_rm16 | Code::Lzcnt_r32_rm32 | Code::Lzcnt_r64_rm64
+            ) =>
+        {
+            Op::LeadingZeros
+        }
         M::Add => Op::Add,
         M::Adc => Op::Adc,
         M::Sub => Op::Sub,
@@ -210,6 +223,7 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         M::Xchg => Op::Exchange,
         M::Xadd => Op::Xadd,
         M::Cmpxchg => Op::CompareExchange,
+        M::Cmpxchg16b if i.code() == Code::Cmpxchg16b_m128 => Op::CompareExchange128,
         M::Nop => Op::Nop,
         _ if i.is_jcc_short_or_near() => Op::Branch(condition),
         M::Seta
@@ -261,7 +275,9 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
                     } else {
                         i.memory_size().size()
                     };
-                    if !matches!(width, 1 | 2 | 4 | 8) {
+                    if !matches!(width, 1 | 2 | 4 | 8)
+                        && !(matches!(op, Op::CompareExchange128) && width == 16)
+                    {
                         return Err(Error::UnsupportedInstruction);
                     }
                     let mut address_instruction = i;
@@ -287,8 +303,10 @@ pub(super) fn decode(ip: u64, bytes: &[u8]) -> Result<Decoded, Error> {
         return Err(Error::UnsupportedProfile);
     }
     if i.has_lock_prefix()
-        && (!matches!(op, Op::Exchange | Op::Xadd | Op::CompareExchange | Op::Add)
-            || !matches!(operands.first(), Some(Operand::Memory { .. })))
+        && (!matches!(
+            op,
+            Op::Exchange | Op::Xadd | Op::CompareExchange | Op::CompareExchange128 | Op::Add
+        ) || !matches!(operands.first(), Some(Operand::Memory { .. })))
     {
         return Err(Error::UnsupportedInstruction);
     }
