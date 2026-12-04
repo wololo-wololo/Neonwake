@@ -632,3 +632,37 @@ fn second_mapping_of_mapped_pages_stops_the_session() {
     );
     s.done(Some(Error::UnsupportedProfile));
 }
+
+/// Another owner pins the mapping table, as a GPU submission's frozen
+/// snapshot does when it runs outside a GPU phase. A flexible map then
+/// changes nothing, frees its backing and stops the session with `Busy`,
+/// not as a failed edit (docs/AUDIT_175_FIXES.md). The coordinator's own GPU
+/// phase ends before services run, so it never causes this.
+#[test]
+fn a_map_while_another_owner_pins_the_table_stops_cleanly_with_busy() {
+    let s = Setup::new(false, 1, SERVICES.len(), &[], |base, data, _| {
+        let mut code = Code::default();
+        code.begin();
+        code.store(data + 8, base + ARENA_OFFSET);
+        code.service(
+            Service::FlexibleMap,
+            &[data + 8, VM_PAGE, 3, u64::from(MAP_FIXED)],
+            data + 0x100,
+        );
+        code.store(data + 0x108, 1);
+        code.end();
+        code
+    });
+    let before = s.memory.allocated_bytes().unwrap();
+    let mappings = s.memory.snapshot_mappings(64).unwrap().entries().len();
+    let table = s.memory.snapshot_mappings(64).unwrap();
+    assert_eq!(s.memory_session(s.vm()), Err(Error::Busy));
+    drop(table);
+    assert_eq!((s.word(0x100), s.word(0x108)), (0, 0));
+    assert_eq!(s.memory.allocated_bytes().unwrap(), before);
+    assert_eq!(
+        s.memory.snapshot_mappings(64).unwrap().entries().len(),
+        mappings
+    );
+    s.done(Some(Error::Busy));
+}

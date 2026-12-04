@@ -163,6 +163,22 @@ impl Reason {
     }
 }
 
+/// Defines `REFUSALS`, the attribute refusals in record-code order, and
+/// `refusal_code`, from one list. The match is exhaustive, so a refusal kind
+/// missing from the list does not compile, and every listed kind is in the
+/// table; the check after `AttributeGate` ties each code to its table position.
+macro_rules! refusals {
+    ($($kind:ident = $code:literal),+ $(,)?) => {
+        const REFUSALS: &[attributes::Error] = &[$(attributes::Error::$kind),+];
+        /// The record code of a refusal.
+        const fn refusal_code(e: attributes::Error) -> u8 {
+            match e {
+                $(attributes::Error::$kind => $code),+
+            }
+        }
+    };
+}
+
 /// Attribute classification, evaluated independently of the dependency gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AttributeGate {
@@ -171,29 +187,23 @@ enum AttributeGate {
     Refused(attributes::Error),
 }
 impl AttributeGate {
-    const REFUSALS: [attributes::Error; 10] = [
-        attributes::Error::UnsupportedTag,
-        attributes::Error::ReservedBits,
-        attributes::Error::UnsupportedFlags,
-        attributes::Error::MissingLibrary,
-        attributes::Error::DirectionConflict,
-        attributes::Error::AmbiguousLibrary,
-        attributes::Error::UnsupportedFamily,
-        attributes::Error::Duplicate,
-        attributes::Error::Limit,
-        attributes::Error::Allocation,
-    ];
+    refusals! {
+        UnsupportedTag = 2,
+        ReservedBits = 3,
+        UnsupportedFlags = 4,
+        MissingLibrary = 5,
+        DirectionConflict = 6,
+        AmbiguousLibrary = 7,
+        UnsupportedFamily = 8,
+        Duplicate = 9,
+        Limit = 10,
+        Allocation = 11,
+    }
     fn code(self) -> u8 {
         match self {
             Self::NotEvaluated => 0,
             Self::Admitted => 1,
-            Self::Refused(e) => {
-                let index = Self::REFUSALS
-                    .iter()
-                    .position(|&candidate| candidate == e)
-                    .expect("all attributes::Error variants are in REFUSALS");
-                (index + 2) as u8
-            }
+            Self::Refused(e) => Self::refusal_code(e),
         }
     }
     fn from_code(code: u8) -> Option<Self> {
@@ -213,6 +223,15 @@ impl AttributeGate {
         }
     }
 }
+// Every table entry encodes to its own position, so codes are distinct and
+// contiguous, and `from_code` inverts `code` for every refusal kind.
+const _: () = {
+    let mut i = 0;
+    while i < AttributeGate::REFUSALS.len() {
+        assert!(AttributeGate::refusal_code(AttributeGate::REFUSALS[i]) as usize == i + 2);
+        i += 1;
+    }
+};
 
 #[derive(Debug, Eq, PartialEq)]
 struct Record {
@@ -716,8 +735,11 @@ mod tests {
             bad[index] = value;
             assert!(Record::decode(&bad).is_none(), "{index}");
         }
-        // Every gate code round-trips, and a refusal needs raw records.
-        for code in 0..12u8 {
+        // Every gate code round-trips, a code past the table decodes to
+        // nothing, and a refusal needs raw records.
+        let codes = AttributeGate::REFUSALS.len() as u8 + 2;
+        assert_eq!(AttributeGate::from_code(codes), None);
+        for code in 0..codes {
             let gate = AttributeGate::from_code(code).unwrap();
             assert_eq!(gate.code(), code);
             let mut record = record(true);

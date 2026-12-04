@@ -204,10 +204,12 @@ fn append(strings: &mut Vec<u8>, name: &[u8]) -> u64 {
     offset as u64
 }
 pub fn bytes(spec: &Spec, role: Role) -> Vec<u8> {
-    bytes_with_addends(spec, role, &[])
+    bytes_with_addends(spec, role, &[], 0)
 }
-/// As `bytes`, with explicit addends for the first relocation records.
-pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
+/// As `bytes`, with explicit addends for the first relocation records, and
+/// every byte of the relocation targets set to `fill`. A nonzero `fill`
+/// shows whether a patch wrote a target, even when it writes zero.
+pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64], fill: u8) -> Vec<u8> {
     let mut strings = vec![0];
     let mut tags = Vec::new();
     for (tag, id, version, name) in &spec.names {
@@ -234,7 +236,7 @@ pub fn bytes_with_addends(spec: &Spec, role: Role, addends: &[i64]) -> Vec<u8> {
     let rel_at = payload.len();
     payload.resize(rel_at + spec.relocs.len() * 24, 0);
     let targets = payload.len();
-    payload.resize(targets + spec.relocs.len() * 8, 0);
+    payload.resize(targets + spec.relocs.len() * 8, fill);
     for (i, &(kind, symbol)) in spec.relocs.iter().enumerate() {
         if kind != 0 {
             put64(

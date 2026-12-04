@@ -61,6 +61,19 @@ pub struct ScreenStats {
     pub not_ready: u64,
 }
 
+/// Whether a screen's Vulkan instance runs the Khronos validation layer.
+/// Tests and diagnostics validate; an ordinary host need not have the layer.
+/// The choice is explicit and reported by [`WindowScreen::validation`], never
+/// taken from the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validation {
+    /// Core and synchronization validation; creation fails without the
+    /// layer, and any message fails the screen.
+    Enabled,
+    /// No layer or messenger is requested, so no message can be reported.
+    Disabled,
+}
+
 /// What one attempt to present did.
 enum Attempt {
     Presented,
@@ -136,6 +149,8 @@ pub struct WindowScreen {
     pub(in crate::screen) stats: ScreenStats,
     messages: Messages,
     failed: bool,
+    /// The result of the teardown in `finish`, returned again by later calls.
+    finished: Option<Result<(), Error>>,
 }
 
 impl Drop for WindowScreen {
@@ -159,9 +174,20 @@ impl Drop for WindowScreen {
 impl WindowScreen {
     /// Opens a window of outer size `size` and a validated device at
     /// `device_index` that presents to it. With `readback`, every presented
-    /// image is also copied back for [`Self::take_captures`].
+    /// image is also copied back for [`Self::take_captures`]. The same as
+    /// [`Self::with_validation`] with [`Validation::Enabled`].
     pub fn new(device_index: usize, size: (i32, i32), readback: bool) -> Result<Self, Error> {
-        let context = Context::new(true, true)?;
+        Self::with_validation(device_index, size, readback, Validation::Enabled)
+    }
+
+    /// As [`Self::new`], with an explicit validation choice.
+    pub fn with_validation(
+        device_index: usize,
+        size: (i32, i32),
+        readback: bool,
+        validation: Validation,
+    ) -> Result<Self, Error> {
+        let context = Context::new(validation == Validation::Enabled, true)?;
         let devices = context.devices()?;
         let &physical = devices.get(device_index).ok_or(Error::DevicesChanged)?;
         // SAFETY: `physical` was enumerated from `context`.
@@ -171,7 +197,7 @@ impl WindowScreen {
         let (Some(family), true) = (family, profile.is_supported()) else {
             return Err(Error::UnsupportedDevice);
         };
-        let window = Window::new(size)?;
+        let window = Window::with_names(size, "NeonwakeGuestScreen", "Neonwake")?;
         let messages = context.messages();
         // SAFETY: a supported profile means Vulkan 1.3 with `synchronization2`,
         // `dynamicRendering` and timeline semaphores; `family` is a graphics
@@ -217,6 +243,7 @@ impl WindowScreen {
             stats: ScreenStats::default(),
             messages,
             failed: false,
+            finished: None,
         };
         // SAFETY: `physical` and `family` belong to this instance, and the
         // surface is live.
@@ -283,7 +310,17 @@ impl WindowScreen {
         self.stats
     }
 
-    /// Validation messages so far. Nothing is submitted after one.
+    /// Whether this screen's instance runs the validation layer, as created.
+    pub fn validation(&self) -> Validation {
+        if self.gpu.context().validating() {
+            Validation::Enabled
+        } else {
+            Validation::Disabled
+        }
+    }
+
+    /// Validation messages so far. Nothing is submitted after one. Always
+    /// empty without validation.
     pub fn messages(&self) -> Vec<String> {
         self.messages.snapshot()
     }
@@ -731,7 +768,7 @@ impl Screen for WindowScreen {
 
     fn finish(&mut self) -> Result<(), Error> {
         if self.surface == vk::SurfaceKHR::null() {
-            return Ok(());
+            return self.finished.unwrap_or(Ok(()));
         }
         if self.failed {
             return Err(Error::CompletionUnknown);
@@ -750,7 +787,8 @@ impl Screen for WindowScreen {
         // and retired above, and `destroy_surface` needs the device idle first.
         unsafe { self.gpu.device().device_wait_idle() }.map_err(|e| self.fail(Error::from(e)))?;
         self.destroy_surface();
-        self.gpu.finish()?;
-        self.check_messages()
+        let finished = self.gpu.finish().and_then(|()| self.check_messages());
+        self.finished = Some(finished);
+        finished
     }
 }
