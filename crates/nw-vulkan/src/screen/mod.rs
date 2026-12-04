@@ -158,6 +158,13 @@ impl Drop for WindowScreen {
         if self.surface == vk::SurfaceKHR::null() {
             return;
         }
+        // Presentations that have finished are released first, with the same
+        // non-waiting checks as `retire`, so a screen dropped without
+        // `retire` or `finish` keeps only work whose completion is unknown.
+        // A failed check marks the screen failed, and everything is kept.
+        if !self.failed {
+            let _ = self.retire_finished(&mut Vec::new());
+        }
         let presenting = self
             .slots
             .iter()
@@ -458,6 +465,37 @@ impl WindowScreen {
         Ok(busy.id)
     }
 
+    /// Releases, in show order, each presented slot whose timeline value has
+    /// been reached and whose present fence has signaled, without waiting,
+    /// and appends its flip to `done`. A failed check marks the screen failed.
+    fn retire_finished(&mut self, done: &mut Vec<FlipId>) -> Result<(), Error> {
+        let completed = self.gpu.completed().map_err(|e| self.fail(e))?;
+        while let Some(&index) = self.order.front() {
+            let Some(busy) = &self.slots[index].busy else {
+                return Err(self.fail(Error::InvalidRequest));
+            };
+            if busy.value > completed {
+                break;
+            }
+            let fence = self.slots[index].fence;
+            let status = injected(Call::PresentWait).and_then(|()| {
+                // SAFETY: a live fence of this device.
+                unsafe { self.gpu.device().get_fence_status(fence) }.map_err(Error::from)
+            });
+            match status {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(self.fail(e)),
+            }
+            // SAFETY: the timeline reached the slot's value and its present
+            // fence signaled.
+            let id = unsafe { self.release_slot(index) }.map_err(|e| self.fail(e))?;
+            self.order.pop_front();
+            done.extend(id);
+        }
+        Ok(())
+    }
+
     fn destroy_surface(&mut self) {
         if self.surface == vk::SurfaceKHR::null() {
             return;
@@ -739,31 +777,7 @@ impl Screen for WindowScreen {
     fn retire(&mut self, done: &mut Vec<FlipId>) -> Result<(), Error> {
         self.ensure_open()?;
         self.window.pump();
-        let completed = self.gpu.completed().map_err(|e| self.fail(e))?;
-        while let Some(&index) = self.order.front() {
-            let Some(busy) = &self.slots[index].busy else {
-                return Err(self.fail(Error::InvalidRequest));
-            };
-            if busy.value > completed {
-                break;
-            }
-            let fence = self.slots[index].fence;
-            let status = injected(Call::PresentWait).and_then(|()| {
-                // SAFETY: a live fence of this device.
-                unsafe { self.gpu.device().get_fence_status(fence) }.map_err(Error::from)
-            });
-            match status {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => return Err(self.fail(e)),
-            }
-            // SAFETY: the timeline reached the slot's value and its present
-            // fence signaled.
-            let id = unsafe { self.release_slot(index) }.map_err(|e| self.fail(e))?;
-            self.order.pop_front();
-            done.extend(id);
-        }
-        Ok(())
+        self.retire_finished(done)
     }
 
     fn finish(&mut self) -> Result<(), Error> {

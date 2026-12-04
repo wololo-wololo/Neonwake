@@ -764,3 +764,43 @@ fn alternating_formats_and_sizes_keep_the_swapchain_and_resources_bounded() {
     eprintln!("alternating stats: {stats:?}");
     rig.finish();
 }
+
+/// A frame of the window's size and byte order, for direct screen tests.
+fn window_frame(screen: &mut WindowScreen, value: u32) -> crate::display::Frame {
+    let (width, height) = screen.surface_extent().unwrap();
+    crate::display::Frame {
+        attributes: Some(Attributes {
+            format: PixelFormat::Bgra8Srgb,
+            tiling: Tiling::Linear,
+            width,
+            height,
+            pitch: width,
+        }),
+        pixels: color(value).to_le_bytes().repeat((width * height) as usize),
+        version: None,
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn dropping_after_finished_presentations_releases_the_device() {
+    LEAKED.set(false);
+    let mut screen = WindowScreen::new(0, SIZE, false).unwrap();
+    let frame = window_frame(&mut screen, 4);
+    let id = crate::display::FlipId(1);
+    assert_eq!(show(&mut screen, id, &frame), Shown::Presented);
+    // Wait for the work from outside the screen, without retiring it.
+    let device = screen.gpu.device().clone();
+    for slot in &screen.slots {
+        if slot.busy.as_ref().is_some_and(|busy| busy.presenting) {
+            // SAFETY: a live fence of this device, attached to the slot's
+            // presentation; waiting does not change its state.
+            unsafe { device.wait_for_fences(&[slot.fence], true, TIMEOUT_NS) }.unwrap();
+        }
+    }
+    // SAFETY: the screen is not used during the wait.
+    unsafe { device.device_wait_idle() }.unwrap();
+    assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+    drop(screen);
+    assert!(!LEAKED.get(), "finished work was quarantined");
+}
