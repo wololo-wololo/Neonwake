@@ -11,12 +11,13 @@ use nw_exec::{
     },
     startup::{
         AdmissionError, CleanupError, CodeLimits, Error as AdmitError, LinkedImage, ParameterError,
-        Profile, RelocatedField, StartupOwner,
+        Preview, PreviewGate, Profile, RelocatedField, StartupOwner,
     },
     tls::{Arg, EntryKind, EntryRequest, PoolConfig, TlsCaps, TlsLayout},
 };
 use nw_kernel::{GuestClock, Kernel};
 use nw_loader::container::{
+    Container,
     parameters::Kind,
     sparse::{
         LAYOUT_PAGE, ModuleInput, ModulePlacement, Role, SparseProcessPlan,
@@ -894,4 +895,89 @@ fn cleanup_failures_stay_typed_and_separate() {
     assert_eq!(cleanup.pool, Some(nw_exec::tls::Error::Busy));
     assert!(cleanup.storage.unwrap().indeterminate);
     drop(pool);
+}
+
+fn preview_of(fixture: &Fixture, limits: CodeLimits) -> Preview {
+    let plan = plan_with(&fixture.inputs, BIAS, 0);
+    let parameters: Vec<_> = fixture
+        .inputs
+        .iter()
+        .map(|bytes| {
+            Container::parse(bytes)
+                .unwrap()
+                .program_payloads()
+                .unwrap()
+                .inspect_parameters()
+        })
+        .collect();
+    nw_exec::startup::preview(&plan, &parameters, limits)
+}
+
+#[test]
+fn the_pre_link_preview_projects_the_same_rules_as_admission() {
+    let code_len = code(0).len() as u64;
+    let fixture = Fixture::new(extras(Vec::new()));
+    let preview = preview_of(&fixture, CodeLimits::DEFAULT);
+    let owner = fixture.owner();
+    let p = owner.process_parameters().unwrap();
+    assert_eq!(
+        preview,
+        Preview {
+            code_ranges: owner.accounting().code_ranges,
+            code_bytes: code_len,
+            process_parameter_bytes: p.size(),
+            relocated_parameter_fields: p.relocated_fields().len(),
+            gate: PreviewGate::WithinProfile,
+        }
+    );
+    owner.close().unwrap();
+    assert_eq!(
+        preview_of(
+            &fixture,
+            CodeLimits {
+                bytes: code_len - 1,
+                ..CodeLimits::DEFAULT
+            }
+        )
+        .gate,
+        PreviewGate::CodeLimit
+    );
+    // Refusals agree with admission on the same inputs.
+    let mut prefix = extras(Vec::new());
+    prefix.envelope.as_mut().unwrap().head.truncate(8);
+    let mut twice = extras(Vec::new());
+    twice.envelope.as_mut().unwrap().repeat = 1;
+    for (extras, expected) in [
+        (prefix, ParameterError::RelocatedPrefix),
+        (twice, ParameterError::Duplicate),
+    ] {
+        let fixture = Fixture::new(extras);
+        let preview = preview_of(&fixture, CodeLimits::DEFAULT);
+        assert_eq!(preview.gate, PreviewGate::Parameters(expected));
+        assert_eq!(
+            (
+                preview.process_parameter_bytes,
+                preview.relocated_parameter_fields
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            refusal(StartupOwner::admit(
+                fixture.image(),
+                Profile::new(pool(POOL))
+            ))
+            .cause,
+            AdmitError::Parameters(expected)
+        );
+    }
+    // No envelope: nothing to report, still within the profile.
+    let fixture = Fixture::new(Extras {
+        envelope: None,
+        ..extras(Vec::new())
+    });
+    let preview = preview_of(&fixture, CodeLimits::DEFAULT);
+    assert_eq!(
+        (preview.gate, preview.process_parameter_bytes),
+        (PreviewGate::WithinProfile, 0)
+    );
 }

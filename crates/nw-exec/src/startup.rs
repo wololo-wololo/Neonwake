@@ -22,9 +22,10 @@ use crate::{
 };
 use nw_kernel::{GuestClock, Services};
 use nw_loader::container::{
-    parameters::{Kind, MAX_PARAMETER_BYTES, PREFIX_BYTES},
+    dynamic::Relocation,
+    parameters::{self, Kind, MAX_PARAMETER_BYTES, PREFIX_BYTES, Parameters},
     sparse::{
-        Role,
+        Role, Segment, SparseProcessPlan,
         linked::{DiagnosticLinkedImage, services::ENTRY_STRIDE},
     },
 };
@@ -605,30 +606,16 @@ impl<'a> StartupOwner<'a> {
                     .memory()
                     .read_exact(GuestVa(start + 8), &mut prefix[8..])
                     .map_err(|_| Error::Parameters(ParameterError::Unreadable))?;
-                // Relocation targets are in module coordinates; every admitted
-                // relocation writes one 64-bit word.
-                let inside = || {
-                    module.metadata().relocations().iter().filter_map(move |r| {
-                        let target = bias.checked_add(r.target)?;
-                        (r.kind != 0 && target < end && target.saturating_add(8) > start)
-                            .then_some((target, r.kind))
-                    })
-                };
-                let mut count = 0;
-                for (target, _) in inside() {
-                    if target < start + PREFIX_BYTES as u64 {
-                        return refuse(ParameterError::RelocatedPrefix);
-                    }
-                    if target + 8 > end {
-                        return refuse(ParameterError::Straddle);
-                    }
-                    count += 1;
-                }
+                let relocations = module.metadata().relocations();
+                let count =
+                    relocated_fields(relocations, bias, start, end).map_err(Error::Parameters)?;
                 charge(workspace, count * size_of::<RelocatedField>(), cap)?;
                 let mut fields = reserve(count)?;
-                fields.extend(inside().map(|(target, kind)| RelocatedField {
-                    offset: (target - start) as u32,
-                    kind,
+                fields.extend(inside(relocations, bias, start, end).map(|(target, kind)| {
+                    RelocatedField {
+                        offset: (target - start) as u32,
+                        kind,
+                    }
                 }));
                 fields.sort_unstable_by_key(|f| f.offset);
                 out.push(ParameterRange {
@@ -944,6 +931,158 @@ impl<'a> StartupOwner<'a> {
             Err(cleanup)
         }
     }
+}
+
+/// Relocation records whose 64-bit word overlaps `[start, end)`, as biased
+/// targets. Relocation targets are in module coordinates; every admitted
+/// relocation writes one 64-bit word.
+fn inside(
+    relocations: &[Relocation],
+    bias: u64,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (u64, u32)> + '_ {
+    relocations.iter().filter_map(move |r| {
+        let target = bias.checked_add(r.target)?;
+        (r.kind != 0 && target < end && target.saturating_add(8) > start)
+            .then_some((target, r.kind))
+    })
+}
+
+/// Counts the relocated fields of an envelope, refusing a relocation that
+/// overlaps its typed prefix or straddles its end. O(R).
+fn relocated_fields(
+    relocations: &[Relocation],
+    bias: u64,
+    start: u64,
+    end: u64,
+) -> Result<usize, ParameterError> {
+    let mut count = 0;
+    for (target, _) in inside(relocations, bias, start, end) {
+        if target < start + PREFIX_BYTES as u64 {
+            return Err(ParameterError::RelocatedPrefix);
+        }
+        if target + 8 > end {
+            return Err(ParameterError::Straddle);
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// The admission rules a declared layout can be checked against before
+/// linking. `startup-check` reports it when the real inputs cannot link yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewGate {
+    /// Executable LOADs and parameter envelopes satisfy the preview rules.
+    WithinProfile,
+    /// Executable LOADs or bytes above [`CodeLimits`].
+    CodeLimit,
+    Parameters(ParameterError),
+}
+
+/// A projection of admission over the plan and raw (pre-relocation) parameter
+/// envelopes. It is not admission: final views, live permissions, relocated
+/// values, catalog tokens, pool placement and capacity need a linked image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Preview {
+    /// Executable LOADs with initialized bytes (one final view each: RELRO
+    /// splits only writable LOADs, and planning refuses writable code).
+    pub code_ranges: usize,
+    pub code_bytes: u64,
+    /// The main module's process envelope size; 0 if absent or refused.
+    pub process_parameter_bytes: u64,
+    /// Relocation records inside it; 0 if absent or refused.
+    pub relocated_parameter_fields: usize,
+    pub gate: PreviewGate,
+}
+
+/// Projects admission onto a plan. `parameters[m]` is module `m`'s raw
+/// inspection (`ProgramPayloads::inspect_parameters`) from the same input.
+/// The first refusal in admission order (code, then parameters) is the gate.
+/// O(S + P·R) for S LOADs, P envelopes and R relocations of their modules.
+pub fn preview(
+    plan: &SparseProcessPlan<'_>,
+    parameters: &[Result<Parameters, parameters::Error>],
+    limits: CodeLimits,
+) -> Preview {
+    let limits = CodeLimits {
+        ranges: limits.ranges.min(CodeLimits::DEFAULT.ranges),
+        bytes: limits.bytes.min(CodeLimits::DEFAULT.bytes),
+    };
+    let mut out = Preview {
+        code_ranges: 0,
+        code_bytes: 0,
+        process_parameter_bytes: 0,
+        relocated_parameter_fields: 0,
+        gate: PreviewGate::WithinProfile,
+    };
+    let initialized = |s: &Segment| {
+        let file = s.file_range();
+        (file.end - file.start).min(s.range().len())
+    };
+    for segment in plan.modules().iter().flat_map(|m| m.layout().segments()) {
+        let bytes = initialized(segment);
+        if segment.declared_flags() & EXECUTE != 0 && bytes != 0 {
+            out.code_ranges += 1;
+            out.code_bytes = out.code_bytes.saturating_add(bytes);
+        }
+    }
+    if out.code_ranges > limits.ranges || out.code_bytes > limits.bytes {
+        out.gate = PreviewGate::CodeLimit;
+        return out;
+    }
+    let (mut bytes, mut fields) = (0, 0);
+    for (m, module) in plan.modules().iter().enumerate() {
+        let layout = module.layout();
+        let bias = layout.placement().bias;
+        let refused = |e| PreviewGate::Parameters(e);
+        let records = match parameters.get(m) {
+            Some(Ok(records)) => records.records(),
+            Some(Err(parameters::Error::Duplicate)) => {
+                out.gate = refused(ParameterError::Duplicate);
+                return out;
+            }
+            Some(Err(parameters::Error::Source(_))) | None => {
+                out.gate = refused(ParameterError::Unreadable);
+                return out;
+            }
+            Some(Err(_)) => {
+                out.gate = refused(ParameterError::Extent);
+                return out;
+            }
+        };
+        for record in records {
+            let main = layout.placement().role == Role::Main;
+            if record.kind() == Kind::Process && !main {
+                out.gate = refused(ParameterError::CompanionProcess);
+                return out;
+            }
+            let file = record.file_range();
+            let size = file.end - file.start;
+            let start = bias.saturating_add(record.address());
+            let end = start.saturating_add(size);
+            let held = layout.segments().iter().any(|s| {
+                let first = s.range().start().0;
+                first <= start && end <= first + initialized(s)
+            });
+            if !held {
+                out.gate = refused(ParameterError::Extent);
+                return out;
+            }
+            match relocated_fields(module.metadata().relocations(), bias, start, end) {
+                Ok(count) if record.kind() == Kind::Process => (bytes, fields) = (size, count),
+                Ok(_) => {}
+                Err(e) => {
+                    out.gate = refused(e);
+                    return out;
+                }
+            }
+        }
+    }
+    out.process_parameter_bytes = bytes;
+    out.relocated_parameter_fields = fields;
+    out
 }
 
 /// Closes the pool if this is its last owner, then the image. A pool still
