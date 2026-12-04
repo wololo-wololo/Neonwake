@@ -29,6 +29,11 @@ impl<P: MemoryPort> GuestThread<P> {
     /// process frame is kept intact: constructors use a lower frame, below its
     /// red zone, on the same thread, TLS and coordinator participant.
     ///
+    /// A `DT_INIT` that owns a delegated shared preinit span
+    /// ([`Lifecycle::shared_preinit`]) must also have read every slot of that
+    /// span with guest instruction loads before it returns; otherwise the call
+    /// fails with [`Error::PreinitUnconsumed`] and the entry never starts.
+    ///
     /// Every constructor must actually return with a balanced stack. An explicit
     /// thread exit, cancellation, fault or exhausted shared budget records the
     /// failing call and prevents process entry. Intermediate returns never invoke
@@ -84,8 +89,25 @@ impl<P: MemoryPort> GuestThread<P> {
             }
         }
         while let Some(call) = lifecycle.begin_init()? {
+            // A DT_INIT that owns a delegated preinit span must read every
+            // slot of it during this call (docs/PREINIT_OWNERSHIP.md).
+            let owned = lifecycle
+                .shared_preinit()
+                .iter()
+                .find(|d| {
+                    call.phase == init::Phase::Init
+                        && d.module == call.module
+                        && d.initializer == call.target
+                })
+                .map(|d| d.array);
             let mut execution = None;
             let result = (|| {
+                if let Some(span) = owned {
+                    let watch = init::SlotWatch::new(span).ok_or(Error::Limit)?;
+                    if self.participant.arm_watch(watch).is_some() {
+                        return Err(Error::Reentry);
+                    }
+                }
                 budget = budget.checked_sub(1).ok_or(Error::Limit)?;
                 let rsp = call_frame(self.entry.rsp.0)?;
                 if rsp
@@ -120,6 +142,13 @@ impl<P: MemoryPort> GuestThread<P> {
                 steps += outcome.steps;
                 Ok(())
             })();
+            // Disarmed on every path; only a returned owner is judged.
+            let watch = self.participant.take_watch();
+            let result = result.and_then(|()| match (owned, watch) {
+                (None, _) => Ok(()),
+                (Some(_), Some(watch)) if watch.complete() => Ok(()),
+                (Some(_), _) => Err(Error::PreinitUnconsumed),
+            });
             lifecycle
                 .finish(result)
                 .map_err(|error| InitializationFailure { error, execution })?;

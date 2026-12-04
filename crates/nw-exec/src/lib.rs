@@ -103,6 +103,10 @@ pub enum Error {
     /// unqualified identifier, an unbalanced release, or runtime image
     /// lifecycle (docs/MODULE_LIFECYCLE.md). It is the run's first stop.
     ModuleLifecycle(services::modules::Refusal),
+    /// A `DT_INIT` that owns a delegated shared preinit span returned without
+    /// guest instruction loads of every slot of that span, so its ownership
+    /// was not demonstrated (docs/PREINIT_OWNERSHIP.md). The call fails.
+    PreinitUnconsumed,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -154,6 +158,7 @@ impl Error {
             Self::CallbackDepth => "callback-depth",
             Self::ExitInDestructor => "exit-in-destructor",
             Self::ModuleLifecycle(refusal) => refusal.reason.code(),
+            Self::PreinitUnconsumed => "preinit-unconsumed",
         }
     }
 }

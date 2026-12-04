@@ -16,7 +16,9 @@ use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
 
 mod ownership;
-pub use ownership::{DelegatedPreinit, Ownership};
+mod watch;
+pub use ownership::{DelegatedPreinit, Ownership, crt_owned_shared_preinit};
+pub(crate) use watch::SlotWatch;
 
 /// Hard upper bounds, shared with the loader so they cannot drift. A caller's
 /// [`InitCaps`] may be lower, never higher.

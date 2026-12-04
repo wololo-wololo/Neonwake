@@ -800,6 +800,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: self.inner.clone(),
             slot,
             released: false,
+            watch: None,
             _not_sync: PhantomData,
         })
     }
@@ -832,6 +833,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: self.inner.clone(),
             slot,
             released: false,
+            watch: None,
             _not_sync: PhantomData,
         })
     }
@@ -1419,6 +1421,9 @@ pub struct Participant<P: MemoryPort> {
     inner: Arc<Inner<P>>,
     slot: usize,
     released: bool,
+    /// Armed only while a `DT_INIT` owning a delegated preinit span runs on
+    /// this participant (`thread::initialized`). Private to its thread.
+    watch: Option<crate::init::SlotWatch>,
     _not_sync: PhantomData<Cell<()>>,
 }
 impl<P: MemoryPort> Participant<P> {
@@ -1524,6 +1529,26 @@ impl<P: MemoryPort> Participant<P> {
         let mut state = self.admitted()?;
         let epoch = state.epoch;
         state.port.read(epoch, address, out)
+    }
+    /// Counts a successful guest instruction load toward an armed preinit
+    /// slot watch. One branch when none is armed. O(1).
+    #[inline]
+    pub(crate) fn note_load(&mut self, address: GuestVa, width: usize) {
+        if let Some(watch) = self.watch.as_mut() {
+            watch.note(address, width);
+        }
+    }
+    /// Arms a fresh watch, replacing none; returns the previous one, if any,
+    /// so a caller can refuse a nested arm. O(1) plus the watch's allocation.
+    pub(crate) fn arm_watch(
+        &mut self,
+        watch: crate::init::SlotWatch,
+    ) -> Option<crate::init::SlotWatch> {
+        self.watch.replace(watch)
+    }
+    /// Disarms and returns the watch. O(1).
+    pub(crate) fn take_watch(&mut self) -> Option<crate::init::SlotWatch> {
+        self.watch.take()
     }
     pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         let mut state = self.admitted()?;

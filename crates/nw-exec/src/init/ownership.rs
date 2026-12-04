@@ -1,5 +1,5 @@
 //! Explicit ownership choices, independent of ELF tags or inferred CRT patterns.
-use super::{Error, InitModule, MAX_INIT_MODULES, MainOwner, Role};
+use super::{DT_PREINIT_ARRAY, Error, InitModule, MAX_INIT_MODULES, MainOwner, Role};
 
 /// A preinit span delegated to one module's admitted DT_INIT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,4 +45,28 @@ pub(super) fn delegated(
         mask[module] = true;
     }
     Ok(mask)
+}
+
+/// The researched console startup policy (docs/PREINIT_OWNERSHIP.md): every
+/// shared module whose preinit record is nonempty, in input order, for
+/// [`Ownership::shared_preinit`]. The module's own `DT_INIT` owns that array;
+/// the loader never reads or schedules it. Selecting a module does not prove
+/// its CRT consumes the array: the lifecycle still refuses a missing
+/// `DT_INIT`, and `GuestThread::run_initialized` fails the owning call with
+/// [`crate::Error::PreinitUnconsumed`] unless guest code read every slot.
+/// Main, empty records and other tags are never selected. Repeated preinit
+/// tags are left to the lifecycle's record check. O(M + R) for M modules and
+/// R records; one allocation of at most M positions.
+pub fn crt_owned_shared_preinit(modules: &[InitModule<'_>]) -> Vec<usize> {
+    modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.placement.role == Role::Shared
+                && m.records
+                    .iter()
+                    .any(|r| r.tag == DT_PREINIT_ARRAY && !r.values.is_empty())
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
