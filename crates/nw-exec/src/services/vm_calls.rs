@@ -386,29 +386,15 @@ fn plan<P: MemoryPort + 'static>(
             })();
             match planned {
                 Err(refusal) => Err(refusal),
-                Ok((target, prot, no_overwrite, no_coalesce)) => match vm.create_flexible(
-                    len,
-                    target.map_or(0, |at| vm.flexible_in(at, at.saturating_add(len))),
-                )? {
-                    Err(refusal) => Err(refusal),
-                    Ok(backing) => {
-                        let kind = Kind::Flexible { backing, offset: 0 };
-                        let area = Area::new(len, kind, prot, 0, no_coalesce);
-                        match vm.plan_place(target, area, PAGE, no_overwrite) {
-                            Err(refusal) => {
-                                vm.discard_flexible(backing)?;
-                                Err(refusal)
-                            }
-                            Ok((placed, mut change)) => {
-                                Vm::attach(&mut change, backing);
-                                Ok(Plan::Change {
-                                    change,
-                                    out: Some((at, placed)),
-                                })
-                            }
-                        }
+                Ok((target, prot, no_overwrite, no_coalesce)) => {
+                    match vm.plan_flexible(target, len, prot, no_overwrite, no_coalesce)? {
+                        Err(refusal) => Err(refusal),
+                        Ok((placed, change)) => Ok(Plan::Change {
+                            change,
+                            out: Some((at, placed)),
+                        }),
                     }
-                },
+                }
             }
         }
         Service::MemoryUnmap => {
@@ -468,7 +454,10 @@ fn plan<P: MemoryPort + 'static>(
 /// zero-ended window or one above the direct size stops (sources conflict);
 /// EAGAIN when nothing fits. The output is checked writable first and
 /// written before answering; nothing is allocated if it faults.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the 6-argument DirectAllocate guest ABI"
+)]
 fn allocate<P: MemoryPort + 'static>(
     vm: &mut Vm,
     coordinator: &Coordinator<P>,
@@ -519,7 +508,10 @@ fn allocate<P: MemoryPort + 'static>(
 /// than 72, a reservation or flexible area (whose reported bits conflict
 /// between sources) and an area the console could have merged with a
 /// neighbour stop the session.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the 4-argument VirtualQuery guest ABI plus context"
+)]
 fn query<P: MemoryPort + 'static>(
     vm: &Vm,
     coordinator: &Coordinator<P>,

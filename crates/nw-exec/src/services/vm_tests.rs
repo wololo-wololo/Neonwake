@@ -531,3 +531,92 @@ fn spans_aliases_and_replaced_flexible_bytes() {
     assert!(!vm.aliases(phys, PAGE));
     assert!(!vm.aliases(phys + 2 * PAGE, 2 * PAGE));
 }
+
+#[test]
+fn large_alignment_search_never_overlaps_prior_or_intermediate_ranges() {
+    // Direct search: [0x1_0000, 0x5_0000) and [0x6_0000, 0x9_0000) exist.
+    // A 0x4_0000-aligned search from 0x1000 must skip past both to 0xc_0000,
+    // never landing inside [0x6_0000, 0x9_0000) at 0x8_0000.
+    let mut vm = vm();
+    let a = vm.allocate(0x1_0000, 64 * MIB, 0x4_0000, PAGE, 0).unwrap().unwrap();
+    let b = vm.allocate(0x6_0000, 64 * MIB, 0x3_0000, PAGE, 0).unwrap().unwrap();
+    assert_eq!((a, b), (0x1_0000, 0x6_0000));
+    let c = vm
+        .allocate(0x1000, 64 * MIB, 0x1_0000, 0x4_0000, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c, 0xc_0000);
+
+    // Hole search with an arena base unaligned to 0x4_0000: an existing area
+    // starting before `align_up(arena, 0x4_0000)` and ending inside it must not
+    // be skipped by `plan_place(None, ...)`.
+    let arena = ARENA + 0x1_0000;
+    let mut unaligned = Vm::new(
+        Memory::with_backend(128 << 20, Backend::Model),
+        VmConfig {
+            arena: GuestVa(arena),
+            ..config()
+        },
+    )
+    .unwrap();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let ua = unaligned
+        .allocate(0x1_0000, 64 * MIB, 0x4_0000, PAGE, 0)
+        .unwrap()
+        .unwrap();
+    let ub = unaligned
+        .allocate(0x6_0000, 64 * MIB, 0x3_0000, PAGE, 0)
+        .unwrap()
+        .unwrap();
+    let first = place(&mut unaligned, Some(arena), direct(ua, 0x4_0000, rw));
+    assert_eq!(first, arena);
+    let second = place(
+        &mut unaligned,
+        Some(arena + 0x5_0000),
+        direct(ub, 0x3_0000, rw),
+    );
+    assert_eq!(second, arena + 0x5_0000);
+    let hole = unaligned
+        .plan_place(None, Area::new(0x1_0000, Kind::Reserved, 0, 0, false), 0x4_0000, false)
+        .unwrap()
+        .0;
+    assert!(hole >= arena + 0x8_0000 && hole % 0x4_0000 == 0, "hole={hole:#x}");
+    assert_eq!(hole, ARENA + 0xc_0000);
+}
+
+#[test]
+fn flexible_plan_checks_placement_before_held_budget_or_allocation() {
+    let mut vm = vm();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    // Fill flexible_held up to FLEXIBLE_HELD_FACTOR * flexible_size (8 MiB),
+    // leaving a mapped flexible area at ARENA.
+    let (at, change) = vm
+        .plan_flexible(None, 4 * MIB, rw, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(at, ARENA);
+    apply(&mut vm, change);
+    let unmapped = vm.plan_unmap(ARENA + PAGE, ARENA + 4 * MIB).unwrap();
+    apply(&mut vm, unmapped);
+    let b1 = vm.create_flexible(3 * MIB, 0).unwrap().unwrap();
+    let b2 = vm.create_flexible(MIB - PAGE, 0).unwrap().unwrap();
+    let _ = (b1, b2);
+    // flexible_held == 8 MiB (2 * flexible_size), so creating another backing
+    // would fail with Limit, yet no_overwrite over ARENA must return ENOMEM
+    // first without touching the flexible budget.
+    assert_eq!(
+        vm.plan_flexible(Some(ARENA), PAGE, rw, true, false)
+            .unwrap()
+            .err(),
+        Some(ENOMEM)
+    );
+    assert_eq!(
+        vm.plan_flexible(Some(ARENA - PAGE), PAGE, rw, true, false)
+            .unwrap()
+            .err(),
+        Some(Refusal::Unsupported)
+    );
+    // Unmapped bounds helpers stay safe on empty/wrapping inputs.
+    assert_eq!(vm.flexible_in(ARENA + PAGE, ARENA), 0);
+    assert!(!vm.aliases(u64::MAX - PAGE + 1, PAGE));
+}

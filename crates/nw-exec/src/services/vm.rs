@@ -280,18 +280,7 @@ impl Vm {
     /// The lowest aligned offset in `[start, end)` where `len` bytes fit
     /// between allocations. O(log A + k).
     fn find_direct(&self, start: u64, end: u64, len: u64, alignment: u64) -> Option<u64> {
-        let mut at = align_up(start, alignment)?;
-        // An allocation that begins before `at` can still cover it.
-        if let Some((&s, a)) = self.direct.range(..at).next_back() {
-            at = at.max(align_up(s + a.len, alignment)?);
-        }
-        for (&s, a) in self.direct.range(at..) {
-            if at.checked_add(len)? <= s || at >= end {
-                break;
-            }
-            at = align_up(s + a.len, alignment)?;
-        }
-        (at.checked_add(len)? <= end).then_some(at)
+        find_gap(&self.direct, |a| a.len, start, end, len, alignment)
     }
 
     /// The allocation holding all of `[phys, phys + len)`. O(log A).
@@ -328,14 +317,14 @@ impl Vm {
     /// The lowest `alignment`-aligned arena address where `len` bytes fit
     /// between areas. O(log N + k).
     fn find_hole(&self, len: u64, alignment: u64) -> Option<u64> {
-        let mut at = align_up(self.config.arena.0, alignment)?;
-        for (&s, a) in self.areas.range(at..) {
-            if at.checked_add(len)? <= s {
-                break;
-            }
-            at = align_up(s + a.len, alignment)?;
-        }
-        (at.checked_add(len)? <= self.arena_end()).then_some(at)
+        find_gap(
+            &self.areas,
+            |a| a.len,
+            self.config.arena.0,
+            self.arena_end(),
+            len,
+            alignment,
+        )
     }
 
     /// Areas overlapping `[start, end)`, in address order. O(log N + k).
@@ -391,6 +380,33 @@ impl Vm {
         change.insert.push((at, area));
         self.check_count(&change)?;
         Ok((at, change))
+    }
+
+    /// Validates placement first, then allocates a flexible backing and attaches
+    /// it to the planned change. O(log N + k).
+    pub fn plan_flexible(
+        &mut self,
+        at: Option<u64>,
+        len: u64,
+        prot: u16,
+        no_overwrite: bool,
+        no_coalesce: bool,
+    ) -> Result<Refused<(u64, Change)>, nw_memory::Error> {
+        let placeholder = Area::new(len, Kind::Reserved, prot, 0, no_coalesce);
+        let (placed, mut change) = match self.plan_place(at, placeholder, PAGE, no_overwrite) {
+            Ok(planned) => planned,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let replaced = self.flexible_in(placed, placed.saturating_add(len));
+        let backing = match self.create_flexible(len, replaced)? {
+            Ok(backing) => backing,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some((_, area)) = change.insert.last_mut() {
+            area.kind = Kind::Flexible { backing, offset: 0 };
+        }
+        Self::attach(&mut change, backing);
+        Ok(Ok((placed, change)))
     }
 
     /// Records removing area `a` at `s` and re-adding its parts outside
@@ -605,7 +621,10 @@ impl Vm {
                 .iter()
                 .filter(|(_, a)| a.kind != Kind::Reserved)
                 .count();
-            if table.entries().len() - removed + inserted > nw_memory::MAX_CPU_EPOCH_MAPPINGS {
+            let Some(remaining) = table.entries().len().checked_sub(removed) else {
+                return Ok(Err(Refusal::Unsupported));
+            };
+            if remaining + inserted > nw_memory::MAX_CPU_EPOCH_MAPPINGS {
                 return Ok(Err(Refusal::Limit));
             }
         }
@@ -614,6 +633,9 @@ impl Vm {
 
     /// Flexible bytes mapped in `[start, end)`. O(log N + k).
     pub fn flexible_in(&self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
         self.overlapping(start, end)
             .filter(|(_, a)| matches!(a.kind, Kind::Flexible { .. }))
             .map(|(s, a)| (s + a.len).min(end) - s.max(start))
@@ -623,8 +645,9 @@ impl Vm {
     /// Whether any mapped direct area already maps a physical page of
     /// `[phys, phys + len)`. O(N).
     pub fn aliases(&self, phys: u64, len: u64) -> bool {
+        let end = phys.saturating_add(len);
         self.areas.values().any(|a| match a.kind {
-            Kind::Direct { phys: p } => p < phys + len && p + a.len > phys,
+            Kind::Direct { phys: p } => p < end && p + a.len > phys,
             _ => false,
         })
     }
@@ -773,6 +796,31 @@ impl Vm {
             });
         before || after
     }
+}
+
+/// Lowest `alignment`-aligned offset in `[start, end)` where `len` bytes fit
+/// without overlapping any entry in `map`. O(log M + k).
+fn find_gap<T>(
+    map: &BTreeMap<u64, T>,
+    len_of: impl Fn(&T) -> u64,
+    start: u64,
+    end: u64,
+    len: u64,
+    alignment: u64,
+) -> Option<u64> {
+    let iter_from = align_up(start, alignment)?;
+    let mut at = iter_from;
+    // An entry starting before `iter_from` can still cover `at`.
+    if let Some((&s, item)) = map.range(..iter_from).next_back() {
+        at = at.max(align_up(s + len_of(item), alignment)?);
+    }
+    for (&s, item) in map.range(iter_from..) {
+        if at.checked_add(len)? <= s || at >= end {
+            break;
+        }
+        at = at.max(align_up(s + len_of(item), alignment)?);
+    }
+    (at.checked_add(len)? <= end).then_some(at)
 }
 
 #[cfg(test)]

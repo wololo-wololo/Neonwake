@@ -29,7 +29,7 @@ fn id(service: Service) -> u32 {
     SERVICES.iter().position(|s| *s == service).unwrap() as u32
 }
 /// A console error result as the guest sees it in RAX (sign-extended).
-fn sce(errno: Errno) -> u64 {
+fn err_code(errno: Errno) -> u64 {
     i64::from((ERROR_BASE | errno.0 as u32) as i32) as u64
 }
 
@@ -205,9 +205,9 @@ fn guest_allocates_maps_remaps_queries_unmaps_and_releases_one_backing() {
             0,
             0,
             0,
-            sce(Errno::EINVAL),
-            sce(Errno::EINVAL),
-            sce(Errno::EACCES),
+            err_code(Errno::EINVAL),
+            err_code(Errno::EINVAL),
+            err_code(Errno::EACCES),
             0,
         ]
     );
@@ -403,7 +403,7 @@ fn released_and_double_released_ranges_are_refused() {
     });
     let before = s.memory.allocated_bytes().unwrap();
     assert_eq!(s.memory_session(s.vm()), Ok(0));
-    assert_eq!((s.word(0x100), s.word(0x108)), (0, sce(Errno::ENOMEM)));
+    assert_eq!((s.word(0x100), s.word(0x108)), (0, err_code(Errno::ENOMEM)));
     assert_eq!(s.word(0x10), s.base + ARENA_OFFSET + VM_PAGE, "unchanged");
     // The refused second backing was freed; the first stays mapped.
     assert_eq!(

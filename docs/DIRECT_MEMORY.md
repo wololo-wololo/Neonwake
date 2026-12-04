@@ -155,9 +155,10 @@ mappings.
 
 ## Binding
 
-The thirteen services form one catalog family (family 7): a manifest binds
-all of them in one exact module/library/version scope or none. Names are the
-`Service` variant names listed in docs/DEPENDENCY_COVERAGE.md.
+The thirteen services form one catalog family (leader `DirectAllocate`): a
+manifest binds all of them in one exact module/library/version scope or none.
+Names are the `Service` variant names listed in
+[dependency coverage](DEPENDENCY_COVERAGE.md).
 
 ## Validation
 
