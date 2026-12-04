@@ -485,9 +485,13 @@ fn only_strong_object_imports_of_an_exported_identity_bind() {
         let p = plan(&input, Backend::Model);
         let report = LinkageReport::new(&p, Default::default()).unwrap();
         let mut bindings = binding::BindingPlan::strict_diagnostic(&report).unwrap();
+        let resolver = Objs::guard();
+        let region = layout()
+            .objects(&resolver, resolver.object_count(), &p, None)
+            .unwrap();
         let mut tokens = [None];
         bindings
-            .bind_objects(&Objs::guard(), Some((GuestVa(BASE), &[0])), &mut tokens)
+            .bind_objects(&resolver, region.as_ref(), &mut tokens)
             .unwrap();
         assert_eq!(bindings.resolutions()[1], Resolution::Blocked(expected));
         assert_eq!(tokens, [None]);
