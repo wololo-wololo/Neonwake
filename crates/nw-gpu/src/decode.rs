@@ -1005,12 +1005,15 @@ impl Decoder<'_> {
                 // AMD GFX10's addressless flushes have a fixed event index.
                 // Match the full control word so sample, timestamp and MEC
                 // offload modes never become an ordinary flush in the IR.
+                const CS_FLUSH: u32 = builder::CS_PARTIAL_FLUSH | 4 << 8;
+                const VS_FLUSH: u32 = builder::VS_PARTIAL_FLUSH | 4 << 8;
+                const PS_FLUSH: u32 = builder::PS_PARTIAL_FLUSH | 4 << 8;
                 let event = match p[0] {
-                    0x407 => 0x07, // CS_PARTIAL_FLUSH, index 4
+                    CS_FLUSH => builder::CS_PARTIAL_FLUSH,
                     // VS/PS partial flush, or (index 0) VGT_FLUSH and the
                     // builder's color/depth metadata flushes.
-                    0x40f
-                    | 0x410
+                    VS_FLUSH
+                    | PS_FLUSH
                     | 0x24
                     | builder::FLUSH_AND_INV_DB_META
                     | builder::FLUSH_AND_INV_CB_META => {

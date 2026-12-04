@@ -313,7 +313,7 @@ and run without the `gpu` feature.
 
 A builder answers an address or stops the session (`UnsupportedProfile`)
 with guest memory unchanged: a null, unmapped or read-only object or packet
-range, a misaligned cursor or NOP address, a packet past the chunk end less
+range, a misaligned cursor or NOP address, a non-empty packet past the chunk end less
 the reserved dwords (or a reserve larger than the address below the chunk
 end), a packet that would overwrite its own object, an event outside the
 set or a non-zero last event argument.
@@ -339,8 +339,10 @@ buffer with the same object layout) and the other library calls.
 - Decision: room is the chunk end less the reserved dwords, and running out
   of it stops the session, because that is the room the guest counts, and
   the library's answer to a full chunk is the guest's callback, guest code a
-  service cannot call. A cursor already inside the reserve is refused even
-  for no packet: no builder leaves one there (enforced by
+  service cannot call. A call that writes nothing (zero padding, a wait
+  until safe) needs no room, so it is answered even when the cursor is
+  inside the reserve: the guest clamps its padding at 0 and asks for none
+  there (enforced by
   `builders_fill_up_to_the_reserve_and_around_their_object` and
   `builder_refusals_stop_the_session_with_nothing_written`, 30 cases).
 - Decision: a builder never answers an error; every refusal stops the
@@ -354,6 +356,7 @@ buffer with the same object layout) and the other library calls.
   flip signature and turn padding into a flip. Writing only a header and
   one dword per 0x4000 keeps padding O(dwords / 0x4000) writes (enforced by
   `nops_fill_exactly_the_dwords_asked`,
+  `long_padding_is_maximal_nops_then_the_rest`,
   `every_builder_packet_decodes_as_its_command` and
   `a_built_command_buffer_decodes_from_its_submission_record`, which pads
   over a stale flip).
@@ -537,9 +540,11 @@ validation and synchronization validation on, and no validation message.
   `builder_refusals_stop_the_session_with_nothing_written` covers 30
   refusals. `builders_fill_up_to_the_reserve_and_around_their_object` pins
   the inclusive bounds: a packet ending exactly at the reserve, just before
-  its object or starting just after it, and the guest's own padding.
+  its object or starting just after it, the guest's own padding, and empty
+  calls answered with the cursor inside the reserve.
   `set_nop_writes_nops_at_an_address_and_answers_it` covers the raw-address
-  NOPs, and `a_built_command_buffer_decodes_from_its_submission_record`
+  NOPs, `long_padding_is_maximal_nops_then_the_rest` padding longer than
+  one NOP through both NOP services, and `a_built_command_buffer_decodes_from_its_submission_record`
   decodes what the guest would submit, padding over a stale flip.
 
 `crates/nw-gpu` pins the packets: `builder` unit tests (events, stall,

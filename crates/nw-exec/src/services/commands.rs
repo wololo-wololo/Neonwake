@@ -52,6 +52,7 @@ const MAX_DWORDS: usize = if FLIP_DWORDS > EVENT_DWORDS {
 } else {
     EVENT_DWORDS
 };
+const _: () = assert!(STALL.len() <= MAX_DWORDS);
 
 /// What a builder writes.
 enum Packet {
@@ -165,6 +166,16 @@ fn append<P: MemoryPort>(
     // Only the cursor, the chunk end and the reserved count (the low half of
     // the last field) are read.
     let [_, _, cursor, chunk_end, _, _, last] = fields.map(u64::from_le_bytes);
+    if packet.len() == 0 {
+        // Nothing is written, so no room is needed: the guest clamps its
+        // padding at 0 and asks for none even when its cursor is inside the
+        // reserve.
+        return if cursor.is_multiple_of(4) {
+            Ok(Ok(cursor))
+        } else {
+            Err(Error::UnsupportedProfile)
+        };
+    }
     let reserved = u64::from(last as u32);
     // The room the guest itself counts: the chunk end less the reserved
     // dwords. A packet must end at or before it.
@@ -179,11 +190,9 @@ fn append<P: MemoryPort>(
     if cursor < object_end && object.0 < next {
         return Err(Error::UnsupportedProfile);
     }
-    write(access, cursor, packet)?;
-    if next != cursor {
-        // Inside the object marshalling checked writable: no wrap.
-        access.write(GuestVa(object.0 + CURSOR), &next.to_le_bytes())?;
-    }
+    place(access, cursor, packet)?;
+    // Inside the object marshalling checked writable: no wrap.
+    access.write(GuestVa(object.0 + CURSOR), &next.to_le_bytes())?;
     Ok(Ok(cursor))
 }
 
@@ -197,14 +206,14 @@ fn set_nop<P: MemoryPort>(
     if !at.is_multiple_of(4) {
         return Err(Error::UnsupportedProfile);
     }
-    write(access, at, &packet)?;
+    place(access, at, &packet)?;
     Ok(Ok(at))
 }
 
 /// Checks `packet`'s range at `at` writable, then writes it; a refused
 /// range stops the session with nothing written. Nothing is checked or
 /// written for an empty packet.
-fn write<P: MemoryPort>(
+fn place<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     at: u64,
     packet: &Packet,

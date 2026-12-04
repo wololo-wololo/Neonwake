@@ -52,6 +52,9 @@ const FRAME_BYTES: u64 = PIXELS as u64 * 4;
 const SOURCE: u64 = 0x20_0020_0000;
 const FLAG: u64 = 0x20_0030_0000;
 const PIXELS: usize = 128;
+/// Room for padding longer than one maximal NOP.
+const PADDING: u64 = 0x20_0040_0000;
+const PADDING_BYTES: u64 = 0x28000;
 /// Authored pixel-format words.
 const RGBA: u64 = 0xA0A0_0000_0000_0001;
 const BGRA: u64 = 0xB0B0_0000_0000_0002;
@@ -135,6 +138,9 @@ fn memory() -> Memory {
         )
         .unwrap();
     }
+    let b = m.allocate(PADDING_BYTES as usize).unwrap();
+    let range = ByteRange::new(GuestVa(PADDING), PADDING_BYTES).unwrap();
+    m.map(range, b, 0, Protection::ReadWrite).unwrap();
     let source: Vec<u32> = (0..PIXELS as u32).map(|i| 0xFF00_0000 | i).collect();
     m.write_exact(GuestVa(SOURCE), &words(&source)).unwrap();
     m
@@ -1121,6 +1127,17 @@ fn builders_fill_up_to_the_reserve_and_around_their_object() {
             (COMMANDS + 28) as i64
         );
         cursors.push(g.cursor());
+        // A cursor inside the reserve: the guest's clamped padding (none)
+        // and an empty packet are still answered, with nothing written.
+        let inside = object(COMMANDS, COMMANDS + 0x80, COMMANDS + 0x100, 0x30);
+        g.write(CB, &inside);
+        assert_eq!(g.pad()?, (COMMANDS + 0x80) as i64);
+        assert_eq!(
+            g.call(Service::GpuCommandWaitSafe, &[CB, 1, 0])?,
+            (COMMANDS + 0x80) as i64
+        );
+        assert_eq!(g.read(CB, COMMAND_BUFFER_LEN as usize), inside);
+        assert_eq!(g.read(COMMANDS + 28, 0xe4), [STALE; 0xe4]);
         g.begin(CB - 8, CB + 0x100);
         event(g)?;
         cursors.push(g.cursor());
@@ -1193,6 +1210,38 @@ fn set_nop_writes_nops_at_an_address_and_answers_it() {
     assert_eq!(buffer, words(&expected));
 }
 
+/// Padding longer than one NOP, through both NOP services: maximal NOPs,
+/// then the rest, each with only its header and first payload dword
+/// written.
+#[test]
+fn long_padding_is_maximal_nops_then_the_rest() {
+    const MAX: u64 = 0x4000;
+    let second = PADDING + 0x14000;
+    let (run, result, _) = without_device(move |g| {
+        g.write(PADDING, &vec![STALE; PADDING_BYTES as usize]);
+        let set = g.call(Service::GpuCommandSetNop, &[PADDING, MAX + 5])?;
+        g.write(CB, &object(second, second, PADDING + PADDING_BYTES, 0));
+        let nop = g.call(Service::GpuCommandNop, &[CB, MAX + 1])?;
+        Ok((set, nop, g.cursor(), g.read(PADDING, PADDING_BYTES as usize)))
+    });
+    run.unwrap();
+    let (set, nop, cursor, bytes) = result.unwrap();
+    assert_eq!((set, nop), (PADDING as i64, second as i64));
+    assert_eq!(cursor, second + (MAX + 1) * 4);
+    let mut expected = vec![STALE_WORD; PADDING_BYTES as usize / 4];
+    let mut put = |at: u64, values: &[u32]| {
+        let i = ((at - PADDING) / 4) as usize;
+        expected[i..i + values.len()].copy_from_slice(values);
+    };
+    // 0x4000 dwords (count 0x3FFE), then 5; then 0x4000 and the one-dword
+    // NOP.
+    put(PADDING, &[0xFFFE_1000, 0]);
+    put(PADDING + MAX * 4, &[0xC003_1000, 0]);
+    put(second, &[0xFFFE_1000, 0]);
+    put(second + MAX * 4, &[NOP_1]);
+    assert!(bytes == words(&expected));
+}
+
 /// What the guest submits after building decodes from its own submission
 /// record as the commands it built: the padding is skipped, the events,
 /// the stall and the flip are in place, and the stale bytes the padding
@@ -1249,13 +1298,13 @@ fn builder_refusals_stop_the_session_with_nothing_written() {
         // A flip one dword short of the chunk, or of the reserve.
         (room(COMMANDS, COMMANDS + 24), flip),
         (Some(object(COMMANDS, COMMANDS, COMMANDS + 28, 1)), flip),
-        // A cursor inside the reserve, even for no packet, or a reserve
+        // A packet from a cursor inside the reserve, or with a reserve
         // larger than the address below the chunk end.
         (
             Some(object(COMMANDS, COMMANDS, COMMANDS + 0x100, 0x41)),
-            nop,
+            event,
         ),
-        (Some(object(4, 4, 8, 3)), nop),
+        (Some(object(4, 4, 8, 3)), |g| g.call(GpuCommandStall, &[CB])),
         // Padding one dword longer than the room.
         (room(COMMANDS, COMMANDS + 0x100), |g| {
             g.call(GpuCommandNop, &[CB, 0x41])
