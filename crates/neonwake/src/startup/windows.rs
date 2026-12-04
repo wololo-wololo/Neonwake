@@ -163,6 +163,22 @@ impl Reason {
     }
 }
 
+/// Defines `REFUSALS`, the attribute refusals in record-code order, and
+/// `refusal_code`, from one list. The match is exhaustive, so a refusal kind
+/// missing from the list does not compile, and every listed kind is in the
+/// table; the check after `AttributeGate` ties each code to its table position.
+macro_rules! refusals {
+    ($($kind:ident = $code:literal),+ $(,)?) => {
+        const REFUSALS: &[attributes::Error] = &[$(attributes::Error::$kind),+];
+        /// The record code of a refusal.
+        const fn refusal_code(e: attributes::Error) -> u8 {
+            match e {
+                $(attributes::Error::$kind => $code),+
+            }
+        }
+    };
+}
+
 /// Attribute classification, evaluated independently of the dependency gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AttributeGate {
@@ -171,34 +187,17 @@ enum AttributeGate {
     Refused(attributes::Error),
 }
 impl AttributeGate {
-    const REFUSALS: [attributes::Error; 10] = [
-        attributes::Error::UnsupportedTag,
-        attributes::Error::ReservedBits,
-        attributes::Error::UnsupportedFlags,
-        attributes::Error::MissingLibrary,
-        attributes::Error::DirectionConflict,
-        attributes::Error::AmbiguousLibrary,
-        attributes::Error::UnsupportedFamily,
-        attributes::Error::Duplicate,
-        attributes::Error::Limit,
-        attributes::Error::Allocation,
-    ];
-    /// The record code of a refusal. Exhaustive, so a new refusal kind does
-    /// not compile until it has a code; a compile-time check below ties it to
-    /// `REFUSALS`, so every refusal decodes from its own code.
-    const fn refusal_code(e: attributes::Error) -> u8 {
-        match e {
-            attributes::Error::UnsupportedTag => 2,
-            attributes::Error::ReservedBits => 3,
-            attributes::Error::UnsupportedFlags => 4,
-            attributes::Error::MissingLibrary => 5,
-            attributes::Error::DirectionConflict => 6,
-            attributes::Error::AmbiguousLibrary => 7,
-            attributes::Error::UnsupportedFamily => 8,
-            attributes::Error::Duplicate => 9,
-            attributes::Error::Limit => 10,
-            attributes::Error::Allocation => 11,
-        }
+    refusals! {
+        UnsupportedTag = 2,
+        ReservedBits = 3,
+        UnsupportedFlags = 4,
+        MissingLibrary = 5,
+        DirectionConflict = 6,
+        AmbiguousLibrary = 7,
+        UnsupportedFamily = 8,
+        Duplicate = 9,
+        Limit = 10,
+        Allocation = 11,
     }
     fn code(self) -> u8 {
         match self {
@@ -224,8 +223,8 @@ impl AttributeGate {
         }
     }
 }
-// Every table entry encodes to its own position, so `from_code` inverts
-// `code` for each refusal.
+// Every table entry encodes to its own position, so codes are distinct and
+// contiguous, and `from_code` inverts `code` for every refusal kind.
 const _: () = {
     let mut i = 0;
     while i < AttributeGate::REFUSALS.len() {
