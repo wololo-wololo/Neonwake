@@ -122,6 +122,11 @@ const fn family(service: Service) -> Service {
         UserInitialize | UserInitial | UserList => UserInitialize,
         InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
         AudioOutOpen | AudioOutOutput | AudioOutClose => AudioOutOpen,
+        // One shared address space and direct pool: every memory service
+        // sees the others' areas, so the family is bound together (#131).
+        DirectAllocate | DirectAllocateMain | DirectRelease | DirectSize | VirtualReserve
+        | DirectMap | DirectMapTyped | FlexibleMap | FlexibleMapNamed | MemoryUnmap
+        | MemoryProtect | MemoryTypeProtect | VirtualQuery => DirectAllocate,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

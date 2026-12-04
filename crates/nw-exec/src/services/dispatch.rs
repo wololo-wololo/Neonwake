@@ -17,6 +17,8 @@ use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::vm::Vm;
+use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
@@ -147,6 +149,32 @@ pub enum Service {
     AudioOutOutput,
     /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
     AudioOutClose,
+    /// `(search start, search end, len, alignment, type, phys out) -> int` (#131).
+    DirectAllocate,
+    /// `(len, alignment, type, phys out) -> int`: the whole direct space (#131).
+    DirectAllocateMain,
+    /// `(phys start, len) -> int`: one whole unmapped allocation (#131).
+    DirectRelease,
+    /// `() -> the direct (physical) space size` (#131).
+    DirectSize,
+    /// `(address in/out, len, flags, alignment) -> int` (#131).
+    VirtualReserve,
+    /// `(address in/out, len, prot, flags, phys, alignment) -> int` (#131).
+    DirectMap,
+    /// `(address in/out, len, type, prot, flags, phys, alignment) -> int` (#131).
+    DirectMapTyped,
+    /// `(address in/out, len, prot, flags) -> int` (#131).
+    FlexibleMap,
+    /// `(address in/out, len, prot, flags, name) -> int` (#131).
+    FlexibleMapNamed,
+    /// `(address, len) -> int` (#131).
+    MemoryUnmap,
+    /// `(address, len, prot) -> int` (#131).
+    MemoryProtect,
+    /// `(address, len, type, prot) -> int` (#131).
+    MemoryTypeProtect,
+    /// `(address, flags, record out, record size) -> int` (#131).
+    VirtualQuery,
 }
 
 const I32: Arg = Arg::Int {
@@ -164,6 +192,11 @@ const U64: Arg = Arg::Int {
 const I64: Arg = Arg::Int {
     width: Width::W64,
     signed: true,
+};
+/// A memory mapping name: at most 31 bytes and the terminator.
+const NAME: Arg = Arg::Str {
+    max: super::vm_calls::NAME_LEN,
+    null: Null::Rejected,
 };
 const PATH: Arg = Arg::Str {
     max: PATH_MAX,
@@ -221,7 +254,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 63] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -272,6 +305,19 @@ impl Service {
         Self::AudioOutOpen,
         Self::AudioOutOutput,
         Self::AudioOutClose,
+        Self::DirectAllocate,
+        Self::DirectAllocateMain,
+        Self::DirectRelease,
+        Self::DirectSize,
+        Self::VirtualReserve,
+        Self::DirectMap,
+        Self::DirectMapTyped,
+        Self::FlexibleMap,
+        Self::FlexibleMapNamed,
+        Self::MemoryUnmap,
+        Self::MemoryProtect,
+        Self::MemoryTypeProtect,
+        Self::VirtualQuery,
     ];
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -345,6 +391,19 @@ impl Service {
             Self::AudioOutOpen => "AudioOutOpen",
             Self::AudioOutOutput => "AudioOutOutput",
             Self::AudioOutClose => "AudioOutClose",
+            Self::DirectAllocate => "DirectAllocate",
+            Self::DirectAllocateMain => "DirectAllocateMain",
+            Self::DirectRelease => "DirectRelease",
+            Self::DirectSize => "DirectSize",
+            Self::VirtualReserve => "VirtualReserve",
+            Self::DirectMap => "DirectMap",
+            Self::DirectMapTyped => "DirectMapTyped",
+            Self::FlexibleMap => "FlexibleMap",
+            Self::FlexibleMapNamed => "FlexibleMapNamed",
+            Self::MemoryUnmap => "MemoryUnmap",
+            Self::MemoryProtect => "MemoryProtect",
+            Self::MemoryTypeProtect => "MemoryTypeProtect",
+            Self::VirtualQuery => "VirtualQuery",
         }
     }
     /// The service with exactly this stable name. O(|ALL|) bounded comparisons.
@@ -409,6 +468,21 @@ impl Service {
             // address is decoded as a number and checked when copied.
             Self::AudioOutOutput => signature(&[U64, U64], STATUS),
             Self::AudioOutClose => signature(&[U64], STATUS),
+            // #131: pointers are plain 64-bit addresses the provider checks
+            // and copies itself, so a bad pointer is a guest fault, not EFAULT.
+            Self::DirectAllocate => signature(&[I64, I64, U64, U64, I32, U64], STATUS),
+            Self::DirectAllocateMain => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectRelease => signature(&[I64, U64], STATUS),
+            Self::DirectSize => signature(&[], WORD),
+            Self::VirtualReserve => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectMap => signature(&[U64, U64, I32, I32, I64, U64], STATUS),
+            Self::DirectMapTyped => signature(&[U64, U64, I32, I32, I32, I64, U64], STATUS),
+            Self::FlexibleMap => signature(&[U64, U64, I32, I32], STATUS),
+            Self::FlexibleMapNamed => signature(&[U64, U64, I32, I32, NAME], STATUS),
+            Self::MemoryUnmap => signature(&[U64, U64], STATUS),
+            Self::MemoryProtect => signature(&[U64, U64, I32], STATUS),
+            Self::MemoryTypeProtect => signature(&[U64, U64, I32, I32], STATUS),
+            Self::VirtualQuery => signature(&[U64, I32, U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -491,6 +565,8 @@ pub struct Dispatcher {
     local: Local,
     /// Audio output, once a host sink is installed.
     audio: Option<Audio>,
+    /// The memory services' state; `None` until [`Dispatcher::with_memory`].
+    vm: Option<Vm>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -596,6 +672,7 @@ impl Dispatcher {
             modules: SystemModules::unissued(),
             local: Local::new(Profile::default(), None),
             audio: None,
+            vm: None,
         })
     }
 
@@ -638,6 +715,18 @@ impl Dispatcher {
         let audio = Audio::new(sink, depth, self.owner.clone()).ok_or(DispatchError::Allocation)?;
         self.audio = Some(audio);
         Ok(())
+    }
+
+    /// Gives the memory services (#131) their state. Without it a memory
+    /// service call stops the session (`UnsupportedProfile`). The Vm's
+    /// Memory must be the session's canonical Memory; every call checks it.
+    pub fn with_memory(mut self, vm: Vm) -> Self {
+        self.vm = Some(vm);
+        self
+    }
+    /// The memory services' state, for inspection.
+    pub fn memory_services(&self) -> Option<&Vm> {
+        self.vm.as_ref()
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -1078,6 +1167,11 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        if service.is_memory() {
+            let vm = self.vm.as_mut().ok_or(Error::UnsupportedProfile)?;
+            let rax = vm_calls::serve(vm, coordinator, sealed, service, &request)?;
+            return coordinator.respond(sealed, participant, signature.ret.reply(rax));
+        }
         // A POSIX file service runs its authored provider and answers errors
         // through the caller's errno word, which outlives a blocked call.
         let (service, posix) = match service.posix_file() {
@@ -1436,7 +1530,21 @@ impl Dispatcher {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
                 Ok(audio.close(int(&args, 0)? as u64))
             }
-            Service::AudioOutOutput => Err(Error::Host),
+            Service::AudioOutOutput
+            // Served by `vm_calls::serve` before this point.
+            | Service::DirectAllocate
+            | Service::DirectAllocateMain
+            | Service::DirectRelease
+            | Service::DirectSize
+            | Service::VirtualReserve
+            | Service::DirectMap
+            | Service::DirectMapTyped
+            | Service::FlexibleMap
+            | Service::FlexibleMapNamed
+            | Service::MemoryUnmap
+            | Service::MemoryProtect
+            | Service::MemoryTypeProtect
+            | Service::VirtualQuery => Err(Error::Host),
         }
     }
 

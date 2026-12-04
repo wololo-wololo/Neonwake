@@ -158,6 +158,25 @@ impl MemoryPort for CheckedCanonicalPort {
         }
     }
 
+    fn service_edits(&self) -> bool {
+        self.mode == AddressMode::CheckedTranslated
+    }
+
+    fn begin_service_edit(&mut self, epoch: u64) -> Result<Memory, Error> {
+        if !self.service_edits() {
+            return Err(Error::UnsupportedProfile);
+        }
+        self.begin_edit(epoch)
+    }
+
+    fn end_service_edit(&mut self) -> Result<u64, Error> {
+        self.end_edit()
+    }
+
+    fn fail_service_edit(&mut self) {
+        self.terminal();
+    }
+
     fn check_memory(&self, memory: &Memory) -> Result<(), Error> {
         if self.memory.same_address_space(memory) {
             Ok(())
