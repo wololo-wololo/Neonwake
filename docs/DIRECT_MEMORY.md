@@ -56,12 +56,15 @@ memory service stops the session with `UnsupportedProfile`.
   only then commits its area table. If any step fails, every alias it touched
   is restored to the same backing, offset, range and protection (a fresh
   mapping generation), a backing created for the change is freed and the
-  error is returned. A failed edit, or a failed restore, ends the session:
+  error is returned. A `Busy` step becomes a refusal after the restore
+  (below). Any other failed edit, or a failed restore, ends the session:
   `edit_service` treats a callback error as terminal and shuts canonical
-  memory down, so no partial topology is ever used. After the audit, the
-  only failure a guest call can meet inside `apply` is a pinned table, at
-  the first step (`Busy`, below); a later failure needs another owner to
-  change memory during the edit, or an engine defect
+  memory down, so no partial topology is ever used. After the audit, a guest
+  call can meet `Busy` at the first step (a pinned table, or a lease on an
+  alias it removes) or after earlier steps (a lease, that does not conflict
+  with the CPU epoch, on a backing it maps); both are tested end to end.
+  A host failure at a later map step (a host view that cannot be made,
+  exhausted mapping identities) stays terminal
   (docs/DIRECT_MEMORY_ACCEPTANCE.md).
 - **Memory another owner holds.** Canonical memory never waits for another
   owner. If a lease or a pending publication holds a backing the change would
@@ -175,10 +178,10 @@ mappings, B live backings.
 | `DirectSize` | O(1) |
 | `DirectAllocate`, `DirectAllocateMain` | O(log A + k) plus one backing creation |
 | `DirectRelease` | O(log A + N) |
-| `VirtualReserve` | O(log N + k) planning + O(M log N + N) audit; no topology edit |
-| `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M log N + N + k log B) audit + O(k log M) transaction + O(M log M) refreeze |
+| `VirtualReserve` | O(log N + k) planning + O(M(log N + log A) + N) audit; no topology edit |
+| `DirectMap`, `DirectMapTyped` | O(N) alias check + O(log N + k) planning + O(M(log N + log A) + N + k(log A + log B)) audit + O(k log M) transaction + O(M log M) refreeze |
 | `FlexibleMap(Named)`, `MemoryUnmap`, `MemoryProtect`, `MemoryTypeProtect` | as `DirectMap` without the alias check |
-| `VirtualQuery` | O(M log N + N) audit + O(log N) |
+| `VirtualQuery` | O(M(log N + log A) + N) audit + O(log N) |
 | `Vm::new` | O(M) |
 
 ## Binding
@@ -217,19 +220,21 @@ Authored tests, all on synthetic addresses:
   every entry point refuses another address space, and every arena entry
   point refuses foreign, removed and re-protected aliases with no change;
   the native port; guest errors over several areas; double takes of
-  released and reserved ranges; table pins, another owner's lease, a freed
-  backing, every capacity cap and release of a backing another owner maps,
-  each leaving canonical memory unchanged with no backing leaked.
+  released and reserved ranges; table pins, another owner's leases (one that
+  keeps the guest from running, one met at the first step and one met after
+  earlier steps, restored), a freed backing, every capacity cap and release
+  of a backing another owner maps, each leaving canonical memory unchanged
+  with no backing leaked.
 
 ## Not established
 
 - Any measurement on a console of the refused cases above.
 - Direct aliasing (two live mappings of the same physical pages) in a title
   process, and the aliasing-enable service.
-- An `apply` failure after an earlier step of a service edit is covered by
-  the mechanism's rollback tests and the edit's terminal-error test, not end
-  to end: through guest calls it needs another owner to change memory during
-  the edit, which no deterministic test arranges.
+- A host failure at a later step of a service edit, or a failed restore, is
+  covered by the mechanism's rollback tests and the edit's terminal-error
+  test, not end to end: no deterministic test arranges one. The `Busy`
+  restore after earlier steps is covered end to end.
 - Whether these calls set the thread's errno variable.
 - Native (exact-address) sessions: topology edits are refused there. Making
   them possible needs a way to change host mappings under parked native

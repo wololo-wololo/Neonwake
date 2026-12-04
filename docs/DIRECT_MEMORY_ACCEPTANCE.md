@@ -58,15 +58,15 @@ services of the family.
 | foreign: other address space | `DirectSize` only | other entry points | all 13 entry points stop with `StaleCapability` before any change |
 | foreign: mapping in the arena | mechanism audit; #187 query unit test | not end to end | each audited entry point (reserve, map, typed map, flexible, named, unmap, protect, typed protect, query) stops with no change; allocate, size and release do not consult the arena and keep working |
 | foreign: native port | map and flexible map refused | other entry points | allocate, size, reserve, query, reservation-only unmap and release work natively; every alias edit stops with no change and frees a flexible backing it made |
-| rollback: guest errors over several areas | single-area errors | multi-area ranges | typed protect across direct + flexible is `ENOTSUP` with the direct part unchanged and still writable; no-overwrite over a hole + mapping is `ENOMEM` with the hole still a hole |
+| refusal before any change: guest errors over several areas | single-area errors | multi-area ranges | planning refusals, not rollbacks: typed protect across direct + flexible is `ENOTSUP` with the direct part unchanged and still writable; no-overwrite over a hole + mapping is `ENOMEM` with the hole still a hole |
 | rollback: `Busy` before any step | mechanism (#191); session test with a pinned table on a fresh map | edits that remove aliases | a protect that would split an alias, and a fixed map over an area, with a pinned table, stop with `Busy`, no change, handle and bytes kept, made backing freed |
-| rollback: another owner's lease | mechanism (#191) | is it reachable from a guest call? | **Result:** no. The coordinator cannot resume guest execution while another owner holds a lease, so no guest call meets one; once released, the same edit runs |
-| rollback: failure after earlier steps | mechanism (#191, `failed_apply_restores_every_alias_and_area`) | end to end | **Result:** the only deterministic trigger found (a backing another owner freed) is now refused before any step; see below |
+| rollback: another owner's lease | mechanism (#191) | is it reachable from a guest call? | **Result:** it depends on the lease. One that conflicts with the CPU epoch (a read lease on a read/write alias) keeps the coordinator from resuming guest execution, so no guest call meets it; once released, the same edit runs. One that does not conflict (a read lease on a read-only alias) is reachable: the guest's unmap of the alias stops with `Busy` at the probe, before any step, handle and state kept |
+| rollback: failure after earlier steps | mechanism (#191, `failed_apply_restores_every_alias_and_area`) | end to end | **Result:** reachable and tested. A fixed direct map over the second page of a flexible area, while another owner read-leases the direct backing through a read-only alias outside the arena, unmaps the area and maps its kept first page before the direct map meets `Busy`. `apply` restores the whole area (backing, offset, protection, bytes), the session stops with `Busy`, canonical memory stays open and nothing leaks. A second trigger (a backing another owner freed) is now refused before any step; see below |
 | rollback: capacity | mechanism caps | end to end | area cap (`Limit`), canonical-table cap (`Limit`, made flexible backing freed), flexible budget (`UnsupportedProfile`), held-backing cap (`Limit`) and `Memory` byte capacity for a flexible backing (`Memory(Capacity)`) each stop with no change |
-| rollback: protection | single-area refusals | multi-area | protect across direct + reservation stops (`UnsupportedProfile`) with the direct part unchanged |
+| refusal before any change: protection | single-area refusals | multi-area | a planning refusal: protect across direct + reservation stops (`UnsupportedProfile`) with the direct part unchanged |
 | rollback: partial unmap | mechanism | end to end under failure | a fixed map over part of a flexible area, refused for a freed backing: the whole area keeps its handle, backing and bytes |
 | rollback: flexible-backing creation | native refusal frees it; #191 pinned-table test | capacity at creation; refusal after creation | capacity before creation, and the table-cap refusal after creation, both leave allocated bytes unchanged |
-| rollback: restore failure | terminal by contract | not reachable without a concurrent owner changing memory during the edit | unchanged; documented as a limit |
+| rollback: restore failure, host failure at a later step | terminal by contract | not reachable deterministically | unchanged; documented as a limit (see below) |
 
 ## Failure points inside one edit
 
@@ -86,26 +86,36 @@ the arena during the edit. `OutOfBounds` would be an engine defect. A table
 pin or busy backing that appears during the edit is a race with an owner
 outside the coordinator.
 
-**Result.** Two candidates for a deterministic failure after earlier steps
-were tried end to end:
+**Result.** Three triggers for a failure after earlier steps were tried end
+to end:
 
-- A `Busy` map of a backing another owner leases. Not reachable: the
-  coordinator refuses to resume guest execution while any lease is held
-  (`Memory(Busy)` from `resume`), so a guest call never runs then. A pinned
-  table is reachable, but it fails the first canonical step.
+- A `Busy` map of a backing another owner leases. Whether a guest call can
+  meet it depends on the lease. `resume` refuses only leases that conflict
+  with the CPU epoch's own reservations (a read lease on a read/write alias,
+  any write lease): with one held, guest execution never resumes. A read
+  lease taken through a read-only alias does not conflict, so the guest runs
+  and meets it. When the leased backing is the one a fixed map over part of
+  a flexible area maps, `apply` has already unmapped the area and mapped its
+  kept piece. It undoes the piece and maps the whole area again; the edit
+  becomes a `Busy` refusal, canonical memory stays open, and the test finds
+  the area at its old backing, offset, protection and bytes, no address
+  written and only the area's own backing allocated. A pinned table is also
+  reachable, but it fails the first canonical step.
 - `UnknownBacking`: another owner frees the backing of a direct allocation
   that has no mapping, then the guest maps it with a fixed map over part of
   a flexible area. The flexible area was unmapped and its kept piece mapped
-  before the map failed. `apply` restored the area, but a failed edit is
-  terminal and the coordinator shut canonical memory down (`Shutdown` on
-  every later access). That is safe (no partial topology is ever used) but
-  ends the address space for stale state that can be detected beforehand.
-
-The audit now checks that every backing a change maps still exists, so the
-second case is refused before any step with memory intact. After that, every
-failure a guest call can meet inside `apply` happens at the first canonical
-step; later failures need a concurrent owner or an engine defect and stay
-terminal by contract.
+  before the map failed. `apply` restored the area, but a failed edit other
+  than `Busy` is terminal and the coordinator shut canonical memory down
+  (`Shutdown` on every later access). That is safe (no partial topology is
+  ever used) but ends the address space for stale state that can be detected
+  beforehand. The audit now checks that every backing a change maps still
+  exists with room for the area, so this case is refused before any step
+  with memory intact.
+- Host failures at a later map step stay terminal: a host view of a backing
+  that cannot be made on the host backend (`Error::Host` from the storage
+  view), or exhausted mapping identities. Neither can be arranged
+  deterministically by a test, and a failed restore after them is terminal
+  too. Both shut canonical memory down rather than leave a partial topology.
 
 ## Defects found
 
@@ -124,9 +134,10 @@ in-arena mapping must be the area's own alias with the area's backing,
 offset and protection, every mapped area must be found, and every backing to
 map must exist with room for the area (`Memory::backing_size`, a new
 O(log B) query that grants no byte access). Each case stops the session with
-`UnsupportedProfile` before any step. Cost: O(M log N + N + k log B) for M
-mappings, N areas, k inserted areas and B backings, against O(M log N)
-before.
+`UnsupportedProfile` before any step. The backing, offset and size
+comparisons are internal consistency checks. Cost: O(M(log N + log A) + N +
+k(log A + log B)) for M mappings, N areas, A allocations, k inserted areas
+and B backings, against O(M log N) before.
 
 ## Ports
 
@@ -139,10 +150,9 @@ limit (DIRECT_MEMORY.md).
 
 - Console measurement of any of the rules above.
 - Editing memory the GPU still owns (#142); the ignored test from #191 stays.
-- A failure after earlier steps of an edit (and a failed restore) is
-  terminal and shuts canonical memory down; through guest calls it needs a
-  concurrent owner, which no deterministic test arranges. Its restore is
-  covered at the mechanism level only.
+- A host failure at a later step of an edit, or a failed restore, is
+  terminal and shuts canonical memory down; no deterministic test arranges
+  one. The `Busy` restore after earlier steps is covered end to end.
 - Release of an allocation whose backing another owner freed stops with
   `Memory(UnknownBacking)` and keeps the record; it is not refused as stale
   ownership first.
