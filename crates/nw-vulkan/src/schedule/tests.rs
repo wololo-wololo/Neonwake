@@ -1686,7 +1686,7 @@ fn shared_draw_images_charge_one_cross_combined_extent_and_per_draw_controls() {
 }
 
 #[test]
-fn draw_extent_overflow_is_refused_before_recording() {
+fn target_extent_overflow_is_refused_before_recording() {
     let mut draw = guest_triangle();
     let slice = |_| {
         Ok(Slice {
