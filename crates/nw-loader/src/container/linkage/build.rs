@@ -153,10 +153,25 @@ fn analyze_budgeted<'a>(
                 definition,
                 outcome,
                 relocation_uses: 0,
+                absence_scope: None,
                 candidates: 0..0,
             });
         }
     }
+    // Exact newer-family module and library export scopes by (kind, name rank,
+    // version, module). Only weak absence proofs below consult this index.
+    let scope_count = local
+        .iter()
+        .filter(|&&(i, _)| scope_kind(&declarations[i]))
+        .count();
+    let mut scopes = Owned::new(scope_count, w)?;
+    for &(i, rank) in local.iter() {
+        let d = &declarations[i];
+        if scope_kind(d) {
+            scopes.push((d.kind, rank, d.version, d.module_index));
+        }
+    }
+    cost::sort(&mut scopes, |a, b| Ok(a.cmp(b)))?;
     // Local ID and rank index is no longer needed. Its reservation refunds immediately.
     drop(local);
     cost::sort(&mut exports, |a, b| {
@@ -183,8 +198,12 @@ fn analyze_budgeted<'a>(
                 _ => missing_candidate(&exports, key, s.source.binding, w)?,
             };
             s.candidates = candidates;
+            if s.outcome == Outcome::UnresolvedWeakPolicy {
+                s.absence_scope = absence_scope(&scopes, key)?;
+            }
         }
     }
+    drop(scopes);
     for (i, d) in declarations.iter().enumerate() {
         if !matches!(
             d.kind,
@@ -305,6 +324,36 @@ fn missing_candidate(
     } else {
         Outcome::MissingProvider
     })
+}
+fn scope_kind(d: &Declaration<'_>) -> bool {
+    d.family == NamespaceFamily::Newer
+        && matches!(
+            d.kind,
+            DeclarationKind::ModuleExport | DeclarationKind::LibraryExport
+        )
+}
+/// The unique supplied module exporting the exact module scope, if it also
+/// exports the exact library scope exactly once. O(log D) per weak row.
+fn absence_scope(
+    scopes: &[(DeclarationKind, u32, u16, usize)],
+    key: Identity<'_>,
+) -> Result<Option<usize>, Error> {
+    let (module_rank, module_version, library_rank, library_version) = key.scope();
+    let modules = cost::equal_range(scopes, |&(k, r, v, _)| {
+        Ok((k, r, v).cmp(&(DeclarationKind::ModuleExport, module_rank, module_version)))
+    })?;
+    let [(_, _, _, module)] = scopes[modules] else {
+        return Ok(None);
+    };
+    let libraries = cost::equal_range(scopes, |&(k, r, v, m)| {
+        Ok((k, r, v, m).cmp(&(
+            DeclarationKind::LibraryExport,
+            library_rank,
+            library_version,
+            module,
+        )))
+    })?;
+    Ok((libraries.len() == 1).then_some(module))
 }
 fn provider_compare(
     a: &Declaration<'_>,

@@ -13,10 +13,13 @@ use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::input::{Local, Profile, STATE_LEN, USER_LIST_LEN};
 use super::marshal::checked;
 use super::modules::{Image, SystemModules};
+use super::network::Network;
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
 use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::vm::Vm;
+use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
 use super::{
     Arg, Args, Bound, Len, Null, Provider, ProviderKey, Registry, Ret, Signature, Status, Value,
@@ -147,6 +150,73 @@ pub enum Service {
     AudioOutOutput,
     /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
     AudioOutClose,
+    /// `(search start, search end, len, alignment, type, phys out) -> int` (#131).
+    DirectAllocate,
+    /// `(len, alignment, type, phys out) -> int`: the whole direct space (#131).
+    DirectAllocateMain,
+    /// `(phys start, len) -> int`: one whole unmapped allocation (#131).
+    DirectRelease,
+    /// `() -> the direct (physical) space size` (#131).
+    DirectSize,
+    /// `(address in/out, len, flags, alignment) -> int` (#131).
+    VirtualReserve,
+    /// `(address in/out, len, prot, flags, phys, alignment) -> int` (#131).
+    DirectMap,
+    /// `(address in/out, len, type, prot, flags, phys, alignment) -> int` (#131).
+    DirectMapTyped,
+    /// `(address in/out, len, prot, flags) -> int` (#131).
+    FlexibleMap,
+    /// `(address in/out, len, prot, flags, name) -> int` (#131).
+    FlexibleMapNamed,
+    /// `(address, len) -> int` (#131).
+    MemoryUnmap,
+    /// `(address, len, prot) -> int` (#131).
+    MemoryProtect,
+    /// `(address, len, type, prot) -> int` (#131).
+    MemoryTypeProtect,
+    /// `(address, flags, record out, record size) -> int` (#131).
+    VirtualQuery,
+    // Offline network family (#138, `network.rs`): console result codes.
+    /// `(state out) -> 0`, writing the disconnected state.
+    NetStateGet,
+    /// `(code, info out) -> not connected`; writes nothing.
+    NetInfoGet,
+    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
+    NetCallbackRegister,
+    /// `(id) -> 0`.
+    NetCallbackUnregister,
+    /// `() -> 0`; no state change is ever owed offline.
+    NetCallbackCheck,
+    /// `(user, state out) -> 0`, writing the signed-out state.
+    NpStateGet,
+    /// `(user, online id out) -> signed out`; writes nothing.
+    NpOnlineIdGet,
+    /// `(user, account id out) -> signed out`; writes nothing.
+    NpAccountIdGet,
+    /// `(parameter) -> request id`.
+    NpRequestCreate,
+    /// `(request) -> 0`.
+    NpRequestDelete,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpRequestPoll,
+    /// `(request) -> 0`.
+    NpRequestAbort,
+    /// `(request, user) -> 0`; the poll reports signed out.
+    NpReachabilityCheck,
+    /// `(request, user, age out) -> 0`; the poll reports signed out.
+    NpAccountAgeGet,
+    /// `(parameter) -> request id`.
+    NpAuthRequestCreate,
+    /// `(request, parameter, code out, issuer out) -> 0`; signed out.
+    NpAuthCodeGet,
+    /// `(request, parameter, token out) -> 0`; signed out.
+    NpAuthIdTokenGet,
+    /// `(request, result out) -> 0` (finished) after one use.
+    NpAuthRequestPoll,
+    /// `(request) -> 0`.
+    NpAuthRequestAbort,
+    /// `(request) -> 0`.
+    NpAuthRequestDelete,
 }
 
 const I32: Arg = Arg::Int {
@@ -164,6 +234,11 @@ const U64: Arg = Arg::Int {
 const I64: Arg = Arg::Int {
     width: Width::W64,
     signed: true,
+};
+/// A memory mapping name: at most 31 bytes and the terminator.
+const NAME: Arg = Arg::Str {
+    max: super::vm_calls::NAME_LEN,
+    null: Null::Rejected,
 };
 const PATH: Arg = Arg::Str {
     max: PATH_MAX,
@@ -221,7 +296,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 63] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -272,7 +347,49 @@ impl Service {
         Self::AudioOutOpen,
         Self::AudioOutOutput,
         Self::AudioOutClose,
+        Self::DirectAllocate,
+        Self::DirectAllocateMain,
+        Self::DirectRelease,
+        Self::DirectSize,
+        Self::VirtualReserve,
+        Self::DirectMap,
+        Self::DirectMapTyped,
+        Self::FlexibleMap,
+        Self::FlexibleMapNamed,
+        Self::MemoryUnmap,
+        Self::MemoryProtect,
+        Self::MemoryTypeProtect,
+        Self::VirtualQuery,
     ];
+    /// The offline network family (#138), kept apart from [`Self::ALL`] so
+    /// tables indexed by core services stay unchanged.
+    pub const NETWORK: [Self; 20] = [
+        Self::NetStateGet,
+        Self::NetInfoGet,
+        Self::NetCallbackRegister,
+        Self::NetCallbackUnregister,
+        Self::NetCallbackCheck,
+        Self::NpStateGet,
+        Self::NpOnlineIdGet,
+        Self::NpAccountIdGet,
+        Self::NpRequestCreate,
+        Self::NpRequestDelete,
+        Self::NpRequestPoll,
+        Self::NpRequestAbort,
+        Self::NpReachabilityCheck,
+        Self::NpAccountAgeGet,
+        Self::NpAuthRequestCreate,
+        Self::NpAuthCodeGet,
+        Self::NpAuthIdTokenGet,
+        Self::NpAuthRequestPoll,
+        Self::NpAuthRequestAbort,
+        Self::NpAuthRequestDelete,
+    ];
+
+    /// Every service: [`Self::ALL`], then [`Self::NETWORK`].
+    pub fn each() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(Self::NETWORK)
+    }
 
     /// The authored file service a POSIX-convention file service runs, or
     /// `None`. Both share one provider: descriptors, cursors, read-only
@@ -289,6 +406,101 @@ impl Service {
             Self::PosixLseek => Self::FileSeek,
             _ => return None,
         })
+    }
+
+    /// The stable repository name a provider manifest selects this service by.
+    /// It is the variant name, never a console identity. O(1).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FileOpen => "FileOpen",
+            Self::FileClose => "FileClose",
+            Self::FileRead => "FileRead",
+            Self::FilePread => "FilePread",
+            Self::FileSeek => "FileSeek",
+            Self::FileStat => "FileStat",
+            Self::PathStat => "PathStat",
+            Self::EventCreate => "EventCreate",
+            Self::EventSignal => "EventSignal",
+            Self::EventWait => "EventWait",
+            Self::EventClose => "EventClose",
+            Self::MutexCreate => "MutexCreate",
+            Self::MutexLock => "MutexLock",
+            Self::MutexTrylock => "MutexTrylock",
+            Self::MutexUnlock => "MutexUnlock",
+            Self::MutexClose => "MutexClose",
+            Self::ThreadCreate => "ThreadCreate",
+            Self::ThreadExit => "ThreadExit",
+            Self::ThreadJoin => "ThreadJoin",
+            Self::ThreadDetach => "ThreadDetach",
+            Self::ThreadSelf => "ThreadSelf",
+            Self::KeyCreate => "KeyCreate",
+            Self::KeyDelete => "KeyDelete",
+            Self::KeySetValue => "KeySetValue",
+            Self::KeyGetValue => "KeyGetValue",
+            Self::ErrnoLocation => "ErrnoLocation",
+            Self::PosixClockGettime => "PosixClockGettime",
+            Self::StaticTlsGetAddr => "StaticTlsGetAddr",
+            Self::CxaExitRegister => "CxaExitRegister",
+            Self::CxaExitFinalize => "CxaExitFinalize",
+            Self::PosixOpen => "PosixOpen",
+            Self::PosixClose => "PosixClose",
+            Self::PosixRead => "PosixRead",
+            Self::PosixPread => "PosixPread",
+            Self::PosixLseek => "PosixLseek",
+            Self::ThreadExitHookSet => "ThreadExitHookSet",
+            Self::SystemModuleLoad => "SystemModuleLoad",
+            Self::SystemModuleUnload => "SystemModuleUnload",
+            Self::ImageLoadStart => "ImageLoadStart",
+            Self::ImageStopUnload => "ImageStopUnload",
+            Self::UserInitialize => "UserInitialize",
+            Self::UserInitial => "UserInitial",
+            Self::UserList => "UserList",
+            Self::InputInitialize => "InputInitialize",
+            Self::InputOpen => "InputOpen",
+            Self::InputClose => "InputClose",
+            Self::InputRead => "InputRead",
+            Self::AudioOutOpen => "AudioOutOpen",
+            Self::AudioOutOutput => "AudioOutOutput",
+            Self::AudioOutClose => "AudioOutClose",
+            Self::DirectAllocate => "DirectAllocate",
+            Self::DirectAllocateMain => "DirectAllocateMain",
+            Self::DirectRelease => "DirectRelease",
+            Self::DirectSize => "DirectSize",
+            Self::VirtualReserve => "VirtualReserve",
+            Self::DirectMap => "DirectMap",
+            Self::DirectMapTyped => "DirectMapTyped",
+            Self::FlexibleMap => "FlexibleMap",
+            Self::FlexibleMapNamed => "FlexibleMapNamed",
+            Self::MemoryUnmap => "MemoryUnmap",
+            Self::MemoryProtect => "MemoryProtect",
+            Self::MemoryTypeProtect => "MemoryTypeProtect",
+            Self::VirtualQuery => "VirtualQuery",
+            Self::NetStateGet => "NetStateGet",
+            Self::NetInfoGet => "NetInfoGet",
+            Self::NetCallbackRegister => "NetCallbackRegister",
+            Self::NetCallbackUnregister => "NetCallbackUnregister",
+            Self::NetCallbackCheck => "NetCallbackCheck",
+            Self::NpStateGet => "NpStateGet",
+            Self::NpOnlineIdGet => "NpOnlineIdGet",
+            Self::NpAccountIdGet => "NpAccountIdGet",
+            Self::NpRequestCreate => "NpRequestCreate",
+            Self::NpRequestDelete => "NpRequestDelete",
+            Self::NpRequestPoll => "NpRequestPoll",
+            Self::NpRequestAbort => "NpRequestAbort",
+            Self::NpReachabilityCheck => "NpReachabilityCheck",
+            Self::NpAccountAgeGet => "NpAccountAgeGet",
+            Self::NpAuthRequestCreate => "NpAuthRequestCreate",
+            Self::NpAuthCodeGet => "NpAuthCodeGet",
+            Self::NpAuthIdTokenGet => "NpAuthIdTokenGet",
+            Self::NpAuthRequestPoll => "NpAuthRequestPoll",
+            Self::NpAuthRequestAbort => "NpAuthRequestAbort",
+            Self::NpAuthRequestDelete => "NpAuthRequestDelete",
+        }
+    }
+    /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
+    /// comparisons.
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        Self::each().find(|s| s.name().as_bytes() == name)
     }
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -348,6 +560,43 @@ impl Service {
             // address is decoded as a number and checked when copied.
             Self::AudioOutOutput => signature(&[U64, U64], STATUS),
             Self::AudioOutClose => signature(&[U64], STATUS),
+            // #131: pointers are plain 64-bit addresses the provider checks
+            // and copies itself, so a bad pointer is a guest fault, not EFAULT.
+            Self::DirectAllocate => signature(&[I64, I64, U64, U64, I32, U64], STATUS),
+            Self::DirectAllocateMain => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectRelease => signature(&[I64, U64], STATUS),
+            Self::DirectSize => signature(&[], WORD),
+            Self::VirtualReserve => signature(&[U64, U64, I32, U64], STATUS),
+            Self::DirectMap => signature(&[U64, U64, I32, I32, I64, U64], STATUS),
+            Self::DirectMapTyped => signature(&[U64, U64, I32, I32, I32, I64, U64], STATUS),
+            Self::FlexibleMap => signature(&[U64, U64, I32, I32], STATUS),
+            Self::FlexibleMapNamed => signature(&[U64, U64, I32, I32, NAME], STATUS),
+            Self::MemoryUnmap => signature(&[U64, U64], STATUS),
+            Self::MemoryProtect => signature(&[U64, U64, I32], STATUS),
+            Self::MemoryTypeProtect => signature(&[U64, U64, I32, I32], STATUS),
+            Self::VirtualQuery => signature(&[U64, I32, U64, U64], STATUS),
+            // Network: integer arguments only, so decoding never faults and
+            // each provider checks its own nulls in the console's order.
+            Self::NetStateGet | Self::NpRequestCreate | Self::NpAuthRequestCreate => {
+                signature(&[U64], STATUS)
+            }
+            Self::NetInfoGet
+            | Self::NpStateGet
+            | Self::NpOnlineIdGet
+            | Self::NpAccountIdGet
+            | Self::NpRequestPoll
+            | Self::NpAuthRequestPoll => signature(&[I32, U64], STATUS),
+            Self::NetCallbackRegister => signature(&[U64, U64, U64], STATUS),
+            Self::NetCallbackUnregister
+            | Self::NpRequestDelete
+            | Self::NpRequestAbort
+            | Self::NpAuthRequestAbort
+            | Self::NpAuthRequestDelete => signature(&[I32], STATUS),
+            Self::NetCallbackCheck => signature(&[], STATUS),
+            Self::NpReachabilityCheck => signature(&[I32, I32], STATUS),
+            Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
+            Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
+            Self::NpAuthIdTokenGet => signature(&[I32, U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -430,6 +679,10 @@ pub struct Dispatcher {
     local: Local,
     /// Audio output, once a host sink is installed.
     audio: Option<Audio>,
+    /// The memory services' state; `None` until [`Dispatcher::with_memory`].
+    vm: Option<Vm>,
+    /// Offline network registrations and requests (#138): fixed tables.
+    network: Network,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -458,7 +711,7 @@ pub(super) fn catalog_handlers(
 }
 
 /// An unsigned or signed decoded integer as its 64-bit pattern.
-fn int(args: &Args, i: usize) -> Result<i64, Error> {
+pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
     match args.value(i) {
         Some(Value::Unsigned(v)) => Ok(v as i64),
         Some(Value::Signed(v)) => Ok(v),
@@ -535,6 +788,8 @@ impl Dispatcher {
             modules: SystemModules::unissued(),
             local: Local::new(Profile::default(), None),
             audio: None,
+            vm: None,
+            network: Network::new(),
         })
     }
 
@@ -577,6 +832,18 @@ impl Dispatcher {
         let audio = Audio::new(sink, depth, self.owner.clone()).ok_or(DispatchError::Allocation)?;
         self.audio = Some(audio);
         Ok(())
+    }
+
+    /// Gives the memory services (#131) their state. Without it a memory
+    /// service call stops the session (`UnsupportedProfile`). The Vm's
+    /// Memory must be the session's canonical Memory; every call checks it.
+    pub fn with_memory(mut self, vm: Vm) -> Self {
+        self.vm = Some(vm);
+        self
+    }
+    /// The memory services' state, for inspection.
+    pub fn memory_services(&self) -> Option<&Vm> {
+        self.vm.as_ref()
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -729,6 +996,11 @@ impl Dispatcher {
     }
     pub fn clock(&self) -> &GuestClock {
         &self.sync.clock
+    }
+    /// Live offline network state: (connection callbacks, identity requests,
+    /// authorization requests).
+    pub fn network_live(&self) -> (usize, usize, usize) {
+        self.network.live()
     }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
@@ -1017,6 +1289,11 @@ impl Dispatcher {
         coordinator.check_service(sealed, &self.owner)?;
         let service = self.service(request.import).ok_or(Error::MissingImport)?;
         let signature = service.signature();
+        if service.is_memory() {
+            let vm = self.vm.as_mut().ok_or(Error::UnsupportedProfile)?;
+            let rax = vm_calls::serve(vm, coordinator, sealed, service, &request)?;
+            return coordinator.respond(sealed, participant, signature.ret.reply(rax));
+        }
         // A POSIX file service runs its authored provider and answers errors
         // through the caller's errno word, which outlives a blocked call.
         let (service, posix) = match service.posix_file() {
@@ -1375,7 +1652,45 @@ impl Dispatcher {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
                 Ok(audio.close(int(&args, 0)? as u64))
             }
-            Service::AudioOutOutput => Err(Error::Host),
+            Service::AudioOutOutput
+            // Served by `vm_calls::serve` before this point.
+            | Service::DirectAllocate
+            | Service::DirectAllocateMain
+            | Service::DirectRelease
+            | Service::DirectSize
+            | Service::VirtualReserve
+            | Service::DirectMap
+            | Service::DirectMapTyped
+            | Service::FlexibleMap
+            | Service::FlexibleMapNamed
+            | Service::MemoryUnmap
+            | Service::MemoryProtect
+            | Service::MemoryTypeProtect
+            | Service::VirtualQuery => Err(Error::Host),
+            Service::NetStateGet
+            | Service::NetInfoGet
+            | Service::NetCallbackRegister
+            | Service::NetCallbackUnregister
+            | Service::NetCallbackCheck
+            | Service::NpStateGet
+            | Service::NpOnlineIdGet
+            | Service::NpAccountIdGet
+            | Service::NpRequestCreate
+            | Service::NpRequestDelete
+            | Service::NpRequestPoll
+            | Service::NpRequestAbort
+            | Service::NpReachabilityCheck
+            | Service::NpAccountAgeGet
+            | Service::NpAuthRequestCreate
+            | Service::NpAuthCodeGet
+            | Service::NpAuthIdTokenGet
+            | Service::NpAuthRequestPoll
+            | Service::NpAuthRequestAbort
+            | Service::NpAuthRequestDelete => {
+                // A console result code, not a negated errno.
+                let code = self.network.call(access, service, &args)?;
+                Ok(Ok(u64::from(code)))
+            }
         }
     }
 

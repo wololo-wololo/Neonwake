@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nw-exec = { path = "../nw-exec" }
 nw-host = { path = "../nw-host" }
 nw-gpu = { path = "../nw-gpu" }
 nw-loader = { path = "../nw-loader" }

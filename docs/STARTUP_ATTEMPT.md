@@ -3,7 +3,7 @@
 On Windows x64, build `neonwake`, then run:
 
 ```text
-neonwake startup-check <main-file> [companion-files...]
+neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
@@ -11,7 +11,8 @@ loader. It does not execute guest instructions. A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
-report unsupported containment.
+report unsupported containment. `--providers` is recognized only as the first
+argument and needs a manifest path and at least one input; otherwise usage error 2.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -20,8 +21,8 @@ non-executing implementation detail, not a supported standalone command or an
 authentication boundary. The installed executable and directory must be trusted.
 Windows process creation and scheduling have no hard real-time guarantee.
 
-Relative input paths become lexical absolute paths before forwarding; input opens
-and parsing occur only in the worker. The worker opens at most 16 regular files
+Relative input and manifest paths become lexical absolute paths before
+forwarding; all opens and parsing occur only in the worker. The worker opens at most 16 regular files
 read-only, checks the combined metadata size against 512 MiB before allocating
 file buffers, retains each handle and reads at most its admitted size plus one.
 A changed byte count refuses the attempt. This does not claim an atomic snapshot
@@ -34,17 +35,64 @@ Input zero is main; the rest are companions. Diagnostic placements use disjoint
 4 GiB-spaced biases, checked by `SparseProcessPlan`, with the model memory backend.
 These are explicit diagnostic choices, not a proven retail address layout. The
 worker uses existing default process, linkage and materialization limits without
-raising them, supplies no external providers or guessed TLS adapter, and does not
-reinterpret unknown attributes or weak-symbol policy. It closes any successful
-diagnostic image before reporting the remaining execution-policy gate.
+raising them, supplies no guessed TLS adapter, and does not reinterpret unknown
+attributes or weak-symbol policy. It closes any successful diagnostic image before
+reporting the remaining execution-policy gate.
+
+## Provider manifests
+
+Without `--providers`, the worker supplies no external providers and links exactly
+as before. With it, the worker first opens the manifest read-only, requires a
+regular file, checks its metadata size against its own 1 MiB cap (separate from
+the 512 MiB module input cap and not counted in `input_bytes`), reads at most
+that size plus one byte and refuses a changed byte count. It then parses the
+manifest strictly into an implemented catalog, as described in
+[dependency coverage](DEPENDENCY_COVERAGE.md), before any module input is opened.
+Linking uses `link_diagnostic_with_services` with no TLS adapter and service
+entries at the explicit diagnostic base `0x10000000`, inside the first 4 GiB slot
+that holds no module; the loader still refuses any overlap with module pages.
+The manifest buffer is leaked for the worker's lifetime because catalog keys are
+`'static`. A manifest names real provider identities and must stay private; it
+is never echoed, and no line number or field reaches the output.
+
+Manifest failures report phase `providers` with reason `manifest-unavailable`,
+`regular-file-required`, `manifest-limit`, `manifest-size-changed`,
+`manifest-refused` (syntax, limits, duplicates) or `catalog-refused` (a catalog
+construction rule such as an incomplete family, undeclared coverage or a
+conflicting association). A catalog that conflicts with the supplied guests is
+reported by the link as `services-refused`.
 
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-56-byte record with checked codes and counts. It never echoes arbitrary worker
+112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
+an attribute gate code and bounded, mutually consistent counts (for example,
+uncovered records never exceed missing ones, preflight weak rows never exceed the
+unresolved, catalog-bound and proven-absent rows together, and admitted attribute
+records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
-aggregate counts, cleanup result and explicit zero guest instructions. Names,
+aggregate counts, provider mode (`none` or `manifest`), cleanup result and
+explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
+
+The counts are `modules`, `input_bytes`, `missing_dependency_records` (missing
+providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
+`uncovered_dependency_records` (missing-provider records the catalog does not
+supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
+no exact guest candidate and no catalog provider, including weak and unsupported
+rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
+coverage and service-binding rules. Without a manifest, or when the catalog refuses
+the guest set as a conflict, no coverage applies: uncovered equals missing and no
+symbol is catalog-bound. Counts stay zero for a phase that was not reached.
+
+The [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) is reported from the
+link's own classifiers, independently of the dependency gate: `attribute_gate`
+(`admitted`, `not-evaluated` or the first refusal code), `admitted_attribute_records`,
+`weak_bound_records` (weak definitions, weak-involved exact candidates and
+catalog-bound weak references), `weak_absent_records` (proven-absent weak
+functions resolving to zero) and `weak_blocked_records` (weak rows still refused).
+A link that passes the dependency gate and then refuses an attribute reports
+reason `attributes-refused`.
 
 ## Work and memory bounds
 
@@ -52,7 +100,9 @@ For `M` files and `B` total input bytes, input handling is O(M + B) time and
 O(M + B) storage, with M <= 16 and B <= 512 MiB checked before file-sized
 allocations. Each file gets one reserved buffer, plus one byte for growth
 detection. Plans borrow these buffers. Inspecting counts makes one linear pass
-over the retained module, dependency and symbol records.
+over the retained module, dependency and symbol records. A manifest adds an
+O(B) read of at most 1 MiB, its parse and catalog construction (see
+[the costs](DEPENDENCY_COVERAGE.md#costs)), and one guest check and summary pass.
 
 The command inherits the loader's bounded metadata inspection, sorted linkage
 indexes, strict binding and relocation costs; see
@@ -65,7 +115,10 @@ The supervisor adds bounded capture and linear encoded-argument/drained-byte wor
 
 Authored end-to-end fixtures check missing dependencies, privacy, unchanged input,
 oversized and missing files, relative paths and successful diagnostic linking at
-1, 4 and 16 modules with exact input byte counts. Linking success must still
+1, 4 and 16 modules with exact input byte counts. Manifest fixtures check module
+then ELF coverage clearing a missing dependency with a catalog-bound service,
+guest/catalog conflicts, typed and redacted manifest and catalog refusals before
+module input, oversized and missing manifests, and flag usage errors. Linking success must still
 refuse execution. The worker tests separately prove deadline, abnormal-exit,
 output-bound and retirement behavior. Neither fixture category proves game startup.
 
@@ -73,21 +126,22 @@ output-bound and retirement behavior. Neither fixture category proves game start
 
 The bounded real-file attempt stops at `missing-dependency` before storage
 allocation or guest execution. Input fingerprints remain unchanged. The supplied
-set also exposes uninterpreted attributes and unresolved weak-policy records;
-those are later gates, not silently accepted dependencies. No stopping guest PC
+set's attribute records are all admitted and its weak rows are classified
+independently (see [the policy](ATTRIBUTE_WEAK_POLICY.md)); the two unresolved weak
+references stay refused until their provider scopes are supplied or implemented. No stopping guest PC
 exists for this result.
 
 | Gate | Evidence still required |
 | --- | --- |
-| Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. |
-| Linking policy | Interpret raw attributes, unresolved weak behavior, TLS and relocations without suppressing refusals; retain exact plan and provider identity through preparation. |
+| Runtime dependency closure | Supplied matching images or qualified exact module/library/version provider families, followed by every required imported symbol's behavior. A matching symbol hash alone does not grant module coverage. Explicit module, ELF and SONAME-less coverage can now be declared in a private manifest ([dependency coverage](DEPENDENCY_COVERAGE.md)); it does not qualify any family. |
+| Linking policy | Observed attribute combinations and demonstrated weak cases are interpreted ([#129](ATTRIBUTE_WEAK_POLICY.md)); weak references in unsupplied scopes, TLS and relocations still need their providers; retain exact plan and provider identity through preparation. |
 | Runtime ownership | Transfer/share the exact TLS plan generation and retained service catalog into the thread pool and dispatcher; preserve storage ownership and final RELRO mapping boundaries. |
 | Executable admission | Derive initialized executable extents from final mappings; resolve the current aggregate 64 MiB Machine code limit with bounded evidence. Diagnostic linked storage has no executable capability. |
 | Initial thread and companions | Prove the required TCB fields and caller-specific companion arguments. Existing static negative TLS offsets and local fallback behavior do not prove a full TCB or every caller. Every TCB/DTV word except the psABI self word now stops with `tls-unproven-tcb-word`. Constructor registers are only the supplied values. See [the ABI research](STARTUP_ABI_RESEARCH.md) and [the field status](STARTUP_TCB_ARGUMENT_EVIDENCE.md#implemented-admission-and-remaining-blockers-140). |
 | Constructors and services | Qualify process exit callbacks, thread-destructor registration and process-parameter access by exact provider and verified semantics. Authored C++ callback support alone does not admit the target provider. Run only after prior gates and retain the first real unsupported instruction/import. |
 | Guest graphics submission | Connect decoded PM4 state to retained shader, binding and attachment identities under a sealed canonical epoch. Existing authored scheduling and fixed offscreen draws are not this connection. |
 | Mesh and wave support | Reconcile launch records, subgroup formation, bound storage and pipelines; supply the required Paired wave64 mesh path on subgroup-32 hardware. Native-only mesh and separate #8 fixtures do not establish the combined path. |
-| Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. A host-authored presentation check does not prove a guest frame. |
+| Presentation | Consume the completed guest color buffer and version with correct swapchain ownership and retirement. The [presentation side](GUEST_PRESENTATION.md) captures the exact published version and retires flips through present fences, but only authored buffers have been presented. A title frame still needs the decoded display calls (#141), guest submissions (#142) and startup. A host-authored presentation check does not prove a guest frame. |
 
 The graphics survey covers the #8/#88 stack and #15 optimizations. At the reviewed
 heads, #96 `661b0e7a` fixes wave-count bounds and allocation symmetry but remains

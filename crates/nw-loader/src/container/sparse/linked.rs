@@ -2,7 +2,7 @@
 //! strict no-interposition policy. This is not an executable process image.
 use super::materialize::ViewPlan;
 use super::{MaterializedSegment, SparseProcessPlan, UnlinkedStorageImage};
-use crate::container::{binding, linkage, patches};
+use crate::container::{attributes, binding, linkage, patches};
 use nw_memory::{ByteRange, CleanupFailure, GuestVa, Memory, Protection};
 use std::{cell::RefCell, ops::Range};
 pub mod services;
@@ -17,7 +17,7 @@ pub enum Error {
     Tls(tls::Error),
     Services(services::Error),
     MissingDependency,
-    UninterpretedAttributes,
+    Attributes(attributes::Refusal),
     Limit,
     Allocation,
 }
@@ -78,6 +78,7 @@ pub struct DiagnosticLinkedImage<'a, A = tls::NoTls, R: services::Resolver = ser
     adapter: A,
     templates: Vec<tls::Template>,
     bindings: Vec<binding::Resolution>,
+    attributes: attributes::AttributePlan,
     services: R,
     service_layout: services::Layout,
     service_range: Option<ByteRange>,
@@ -106,6 +107,10 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     /// are observational data, never callable targets or mutation capabilities.
     pub fn bindings(&self) -> &[binding::Resolution] {
         &self.bindings
+    }
+    /// Admitted attribute records, retained as typed unexercised obligations.
+    pub fn attributes(&self) -> &attributes::AttributePlan {
+        &self.attributes
     }
     pub fn service_range(&self) -> Option<ByteRange> {
         self.service_range
@@ -266,21 +271,22 @@ impl<'a> SparseProcessPlan<'a> {
             report.usage().workspace_peak,
             limits.workspace,
         )?;
-        services.check_guests(&report).map_err(Error::Services)?;
-        if report.dependencies().iter().any(|d| {
+        let guests = services.check_guests(&report).map_err(Error::Services)?;
+        if report.dependencies().iter().enumerate().any(|(i, d)| {
             d.outcome != linkage::Outcome::ExactCandidate
                 && !(d.outcome == linkage::Outcome::MissingProvider
-                    && services.supplies(&report.declarations()[d.declaration_index]))
+                    && services.supplies(&guests, &report, i))
         }) {
             return Err(Error::MissingDependency.into());
         }
-        if self
-            .modules
-            .iter()
-            .any(|m| !m.metadata.attributes().is_empty())
-        {
-            return Err(Error::UninterpretedAttributes.into());
-        }
+        // Per-report coverage facts are only for this gate.
+        drop(guests);
+        charge(
+            &mut usage.workspace_bound,
+            attributes::AttributePlan::workspace_bound(&report),
+            limits.workspace,
+        )?;
+        let attributes = attributes::AttributePlan::check(&report).map_err(Error::Attributes)?;
         let adapter_bytes = adapter
             .prepare(&self, limits.workspace - usage.workspace_bound)
             .map_err(Error::Tls)?;
@@ -513,6 +519,7 @@ impl<'a> SparseProcessPlan<'a> {
             adapter,
             templates,
             bindings,
+            attributes,
             services,
             service_layout,
             service_range,
@@ -527,3 +534,5 @@ mod growth;
 mod oracle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod weak;

@@ -195,7 +195,7 @@ impl Setup {
         trap: bool,
         clock: GuestClock,
     ) -> Dispatcher {
-        const NIDS: [&[u8]; 8] = [
+        const NIDS: [&[u8]; 16] = [
             b"service0000",
             b"service0001",
             b"service0002",
@@ -204,6 +204,14 @@ impl Setup {
             b"service0005",
             b"service0006",
             b"service0007",
+            b"service0008",
+            b"service0009",
+            b"service0010",
+            b"service0011",
+            b"service0012",
+            b"service0013",
+            b"service0014",
+            b"service0015",
         ];
         let key = |nid| ProviderKey {
             module: b"service",
@@ -769,6 +777,8 @@ mod static_tls;
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
 
+#[path = "machine_services/memory.rs"]
+mod memory_services;
 #[path = "machine_services/module_lifecycle.rs"]
 mod module_lifecycle;
 #[path = "machine_services/thread_hook.rs"]

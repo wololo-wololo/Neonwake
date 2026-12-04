@@ -1259,25 +1259,52 @@ impl Gpu {
         commands: &[vk::CommandBuffer],
         value: u64,
     ) -> Result<(), Error> {
+        // SAFETY: the same preconditions, with no extra semaphores.
+        unsafe { self.enqueue_with(commands, value, &[], &[]) }
+    }
+    /// As [`Self::enqueue`], and the first batch also waits for `waits` and
+    /// the last also signals `signals`, such as a swapchain acquire and the
+    /// semaphore a presentation waits for.
+    ///
+    /// # Safety
+    /// As for [`Self::enqueue`]. Each binary semaphore to wait for must have a
+    /// pending signal and no other pending wait, and each to signal must be
+    /// unsignaled with no pending signal or wait. All are owned by `self`.
+    pub unsafe fn enqueue_with(
+        &mut self,
+        commands: &[vk::CommandBuffer],
+        value: u64,
+        waits: &[vk::SemaphoreSubmitInfo],
+        signals: &[vk::SemaphoreSubmitInfo],
+    ) -> Result<(), Error> {
+        if commands.is_empty() {
+            return Err(Error::InvalidRequest);
+        }
         let commands: Vec<_> = commands
             .iter()
             .map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
             .collect();
-        let signals = [vk::SemaphoreSubmitInfo::default()
+        let signals: Vec<_> = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.timeline)
             .value(value)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let waits = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.timeline)
-            .value(self.latest)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)]
+        .into_iter()
+        .chain(signals.iter().copied())
+        .collect();
+        let previous = (self.latest != 0).then(|| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.timeline)
+                .value(self.latest)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        });
+        let waits: Vec<_> = previous.into_iter().chain(waits.iter().copied()).collect();
         let last = commands.len() - 1;
         let infos: Vec<_> = commands
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let info = vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(c));
-                let info = if i == 0 && self.latest != 0 {
+                let info = if i == 0 {
                     info.wait_semaphore_infos(&waits)
                 } else {
                     info

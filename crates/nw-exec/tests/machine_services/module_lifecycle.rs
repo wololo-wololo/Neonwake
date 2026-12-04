@@ -46,6 +46,8 @@ fn catalog() -> Catalog {
         Registry::new(&providers).unwrap(),
         &pairs,
         &[COVERAGE],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap()

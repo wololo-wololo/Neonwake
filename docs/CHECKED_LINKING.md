@@ -39,9 +39,12 @@ of defined symbols. Section/category distinguishes definitions from undefined
 symbols; zero and SHN_ABS remain valid values. Protected/hidden/internal/local
 definitions retain their local identity; export eligibility is inherited from
 checked preflight. Default-visible definitions bind locally under this named
-no-interposition diagnostic choice. Weak cases, ambiguity, unsupported identity
-families and every uninterpreted dynamic attribute reject preparation. Every
-undefined symbol and dependency declaration is checked, including unused ones.
+no-interposition diagnostic choice. Only the demonstrated weak cases and the two
+observed library-attribute combinations are admitted; see
+[attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md). Other weak cases,
+ambiguity, unsupported identity families and every other dynamic attribute
+reject preparation. Every undefined symbol and dependency declaration is
+checked, including unused ones.
 
 The ordinary arithmetic profile implements NONE, ABS64=S+A, GLOB_DAT=S,
 eager JUMP_SLOT=S+A and RELATIVE=B+A, with checked signed addends and u64 results.
@@ -77,10 +80,15 @@ past the table. Each
 family is named by one of its own members (its leader), not a hand-picked
 number, so branches adding families cannot collide; the build assertion also
 fails if a leader is outside its family. This conservative policy does not prove a
-console ABI mapping. A separate exact module-coverage manifest is required;
-finding one service never supplies an entire dependency implicitly. ELF DT_NEEDED
-coverage by HLE remains unsupported. No allocator, FILE-object or other service
-family is synthesized from names or a NID.
+console ABI mapping. Finding one service never supplies an entire dependency
+implicitly. A catalog admits a missing dependency only through separate explicit
+declarations: exact console module coverage for a newer module import, exact
+SONAME ELF coverage (associated with declared module coverage) for a `DT_NEEDED`,
+or a checked SONAME-less supplied-module association. Neither namespace covers
+the other, and catalog coverage of a dependency that the supplied guests also
+provide refuses as a conflict before storage. See
+[dependency coverage](DEPENDENCY_COVERAGE.md). No allocator, FILE-object or
+other service family is synthesized from names or a NID.
 
 Service entries are reserved guest dispatch identities with a 16-byte stride.
 They are not host pointers, executable thunks or mapped backing. Bounds check the
@@ -130,7 +138,9 @@ S counts symbols, P service providers, R relocations, M mapped intervals, and W
 copied/staged bytes. RELRO unions are sorted once per module and searched against
 disjoint LOADs. TLS preparation and template capture are linear in descriptors
 and initialized template bytes. Catalog validation is O(P log P + C log P) for
-C coverage declarations, with exact bounded key comparisons and no recursion.
+C module coverage declarations, plus the ELF and guest-needed terms in
+[dependency coverage](DEPENDENCY_COVERAGE.md#costs), with exact bounded key
+comparisons and no recursion.
 
 Preparation has a separately enforced 512 MiB maximum accounted workspace budget,
 8,192 mappings and 1 GiB mapped-window budget; callers may lower them. Accounting

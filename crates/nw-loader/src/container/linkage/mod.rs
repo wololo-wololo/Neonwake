@@ -152,6 +152,12 @@ pub struct SymbolRequirement<'a> {
     pub definition: Definition,
     pub outcome: Outcome,
     pub relocation_uses: usize,
+    /// For an `UnresolvedWeakPolicy` row only: the single supplied module that
+    /// exports both the exact newer-family module scope and the exact library
+    /// scope of this identity. Its complete checked symbol table then proves the
+    /// weak definition absent. `None` means absence is unproven (no or several
+    /// supplied scopes); a service catalog is never such proof.
+    pub absence_scope: Option<usize>,
     candidates: Range<usize>,
 }
 pub struct Candidate<'a> {

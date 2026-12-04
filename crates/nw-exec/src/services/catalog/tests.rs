@@ -45,6 +45,8 @@ fn catalog() -> Catalog {
             module: b"module",
             version: 0x102,
         }],
+        &[],
+        &[],
         1 << 20,
     )
     .unwrap()
@@ -152,7 +154,14 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
     for status in [Status::DiagnosticTrap, Status::Unsupported] {
         providers[0].status = status;
         assert!(matches!(
-            Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20),
+            Catalog::new(
+                Registry::new(&providers).unwrap(),
+                &pairs,
+                &[],
+                &[],
+                &[],
+                1 << 20
+            ),
             Err(Error::Unsupported)
         ));
     }
@@ -161,6 +170,8 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
         Catalog::new(
             Registry::new(&providers).unwrap(),
             &pairs[1..],
+            &[],
+            &[],
             &[],
             1 << 20
         ),
@@ -171,18 +182,34 @@ fn provider_status_signature_handlers_family_and_manifest_are_separate_gates() {
             Registry::new(&providers[..6]).unwrap(),
             &pairs[..6],
             &[],
+            &[],
+            &[],
             1 << 20
         ),
         Err(Error::Ownership)
     ));
     providers[0].signature = Service::FileClose.signature();
     assert!(matches!(
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20),
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            &pairs,
+            &[],
+            &[],
+            &[],
+            1 << 20
+        ),
         Err(Error::Signature)
     ));
     let (providers, pairs) = declarations();
-    let no_manifest =
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20).unwrap();
+    let no_manifest = Catalog::new(
+        Registry::new(&providers).unwrap(),
+        &pairs,
+        &[],
+        &[],
+        &[],
+        1 << 20,
+    )
+    .unwrap();
     assert_eq!(
         checked(&inputs())
             .link_diagnostic_with_services(Default::default(), NoTls, no_manifest, layout())
@@ -199,7 +226,12 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
         match case {
             0 => import.names[1].2 += 1,
             1 => import.symbols[0].kind = 1,
-            _ => import.symbols[0].binding = 2,
+            // #129: a weak reference binds to the implemented exact identity,
+            // never to another version or kind.
+            _ => {
+                import.symbols[0].binding = 2;
+                import.symbols[0].kind = 1;
+            }
         }
         let input = vec![bytes(&import, Role::Main)];
         assert!(
@@ -208,6 +240,15 @@ fn version_kind_guest_conflicts_and_layout_collisions_never_fall_back() {
                 .is_err()
         );
     }
+    let mut weak = Spec::importer();
+    weak.attrs.clear();
+    weak.symbols[0].binding = 2;
+    let input = vec![bytes(&weak, Role::Main)];
+    let image = checked(&input)
+        .link_diagnostic_with_services(Default::default(), NoTls, catalog(), layout())
+        .unwrap();
+    assert!(matches!(image.bindings()[1], Resolution::Service { .. }));
+    image.close().unwrap();
     let mut import = Spec::importer();
     import.attrs.clear();
     let input = pair(&import, &Spec::provider());
@@ -263,6 +304,8 @@ fn singleton_service_contract(service: Service) {
             Registry::new(&[service.provider(key)]).unwrap(),
             &[(key, service)],
             coverage,
+            &[],
+            &[],
             1 << 20,
         )
         .unwrap()
@@ -275,6 +318,8 @@ fn singleton_service_contract(service: Service) {
             Registry::new(&[wrong_signature]).unwrap(),
             &[(key, service)],
             &coverage,
+            &[],
+            &[],
             1 << 20
         ),
         Err(Error::Signature)
@@ -355,7 +400,14 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
             .iter()
             .map(|&(key, service)| service.provider(key))
             .collect();
-        Catalog::new(Registry::new(&providers).unwrap(), spec, &coverage, 1 << 20)
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            spec,
+            &coverage,
+            &[],
+            &[],
+            1 << 20,
+        )
     };
     assert!(build(&pair).is_ok());
     assert!(matches!(build(&pair[..1]), Err(Error::Ownership)));
@@ -372,30 +424,38 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
         finalize_service.provider(finalize),
     ];
     assert!(matches!(
-        Catalog::new(Registry::new(&wrong).unwrap(), &pair, &coverage, 1 << 20),
+        Catalog::new(
+            Registry::new(&wrong).unwrap(),
+            &pair,
+            &coverage,
+            &[],
+            &[],
+            1 << 20
+        ),
         Err(Error::Signature)
     ));
 }
 
 #[test]
 fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
-    // The build-time assertion, observable: dense ALL within Mask::BITS.
+    // The build-time assertion, observable: dense ALL + NETWORK within Mask::BITS.
     assert!(fits(&Service::ALL, Mask::BITS));
-    for (i, s) in Service::ALL.iter().enumerate() {
-        assert_eq!(*s as usize, i, "Service::ALL is dense in order");
+    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS));
+    for (i, s) in Service::each().enumerate() {
+        assert_eq!(s as usize, i, "Service::ALL + NETWORK is dense in order");
     }
     // One service more than a mask holds is refused, as is a gap or reorder.
-    let len = Service::ALL.len() as u32;
-    assert!(fits(&Service::ALL, len));
-    assert!(!fits(&Service::ALL, len - 1));
+    let len = TOTAL_SERVICES as u32;
+    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), len));
+    assert!(!fits_from(&Service::NETWORK, Service::ALL.len(), len - 1));
     assert!(!fits(&Service::ALL[1..], Mask::BITS));
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
-    // A variant missing from ALL has an index of at least ALL.len(), below
-    // the width or past it: it is refused, never wrapped onto another
-    // service's bit nor used as an index past COMPLETE.
-    let len = Service::ALL.len();
+    // A variant missing from ALL + NETWORK has an index of at least
+    // TOTAL_SERVICES, below the width or past it: it is refused, never wrapped
+    // onto another service's bit nor used as an index past COMPLETE.
+    let len = TOTAL_SERVICES;
     assert_eq!(bit_at(len - 1), Some(1 << (len - 1)));
     assert_eq!(bit_at(len), None);
     assert_eq!(bit_at(Mask::BITS as usize), None);
@@ -404,22 +464,21 @@ fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
 
 /// Every family leader, in declaration order.
 fn leaders() -> impl Iterator<Item = Service> {
-    Service::ALL.into_iter().filter(|s| family(*s) == *s)
+    Service::each().filter(|s| family(*s) == *s)
 }
 
 #[test]
 fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other
-    // entry is empty, and the families partition `Service::ALL`.
+    // entry is empty, and the families partition `Service::each()`.
     let old = |f: Service| -> Mask {
-        Service::ALL
-            .iter()
-            .filter(|s| family(**s) == f)
-            .fold(0, |bits, s| bits | (1 << *s as u32))
+        Service::each()
+            .filter(|s| family(*s) == f)
+            .fold(0, |bits, s| bits | (1 << s as u32))
     };
     let mut union: Mask = 0;
-    for f in Service::ALL {
+    for f in Service::each() {
         assert_eq!(complete(f), old(f), "family {f:?}");
         let leader = family(f) == f;
         assert_eq!(complete(f) != 0, leader, "only {f:?}'s leader has a set");
@@ -429,8 +488,8 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
         assert_eq!(union & complete(f), 0, "families are disjoint");
         union |= complete(f);
     }
-    assert_eq!(union.count_ones() as usize, Service::ALL.len());
-    for s in Service::ALL {
+    assert_eq!(union.count_ones() as usize, TOTAL_SERVICES);
+    for s in Service::each() {
         let bit = bit(s).unwrap();
         assert_eq!(bit.count_ones(), 1);
         assert_ne!(complete(family(s)) & bit, 0);
@@ -439,7 +498,7 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
 
 #[test]
 fn every_family_is_admitted_only_complete_in_one_scope() {
-    const MEMBER_NIDS: [&[u8]; 10] = [
+    const MEMBER_NIDS: [&[u8]; 13] = [
         b"family00001",
         b"family00002",
         b"family00003",
@@ -450,6 +509,9 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         b"family00008",
         b"family00009",
         b"family00010",
+        b"family00011",
+        b"family00012",
+        b"family00013",
     ];
     let build = |members: &[Service], split: bool| {
         let pairs: Vec<_> = members
@@ -468,15 +530,19 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
             })
             .collect();
         let providers: Vec<_> = pairs.iter().map(|(k, s)| s.provider(*k)).collect();
-        Catalog::new(Registry::new(&providers).unwrap(), &pairs, &[], 1 << 20)
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            &pairs,
+            &[],
+            &[],
+            &[],
+            1 << 20,
+        )
     };
     // Each family alone and complete admits; dropping any one member, or
     // splitting it across library versions, refuses with Ownership.
     for f in leaders() {
-        let members: Vec<Service> = Service::ALL
-            .into_iter()
-            .filter(|s| family(*s) == f)
-            .collect();
+        let members: Vec<Service> = Service::each().filter(|s| family(*s) == f).collect();
         assert!(members.len() <= MEMBER_NIDS.len());
         assert!(build(&members, false).is_ok(), "family {f:?} complete");
         for skip in 0..members.len() {
