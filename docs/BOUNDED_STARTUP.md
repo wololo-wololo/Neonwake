@@ -101,8 +101,8 @@ a console would stop:
 1. Catalog from the manifest, or an empty catalog. Runtime data objects use
    host-generated stack-guard entropy and the same neutral `argv[0] = "main"`
    supplied to the guest entry for the process-name object.
-2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 1,728 MiB
-   explicit runtime headroom: the 1,536 MiB direct budget, the 64 MiB flexible
+2. Inputs read with the existing bounds; diagnostic 4 GiB placements; 6,336 MiB
+   explicit runtime headroom: the 6,144 MiB direct budget, the 64 MiB flexible
    budget at its held factor of 2, and 64 MiB for the pool's stacks and TLS
    blocks ([startup ownership](STARTUP_OWNERSHIP.md)).
 3. Dependency edges for the initializer graph: only `DT_NEEDED` and newer
@@ -144,7 +144,7 @@ These are explicit diagnostic choices, not a proven console profile (#140).
 
 The worker runs under `nw_host::worker::run_worker_with_memory`: a Job with
 one active process, kill-on-close, a 60 s deadline, 4 KiB bounded capture and
-a 4 GiB per-process committed-memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`).
+an 8 GiB per-process committed-memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`).
 A zero memory limit is an input error. The parent reports only a complete
 protocol: exit 0, closed pipes, nothing discarded, empty stderr and a record
 whose module count, provider flag, main owner, preinit option and budget match
@@ -281,3 +281,10 @@ O(1) work per import and per worker exit, with O(1) extra retained space.
 
 The optional [GPU capture profile](GPU_LAUNCH.md) composes the existing provider
 inside the contained worker; it is disabled by default and claims no visible presentation.
+
+The launcher reports `direct_memory_bytes` and `worker_memory_bytes` with each
+completed run. The explicit 6 GiB direct budget allows initialization allocations
+that exceed the previous 1.5 GiB diagnostic profile; it is not a retail hardware
+capacity claim. Canonical-memory admission still charges every backing, and the
+8 GiB worker job remains the independent hard bound. Allocation failure is never
+converted into success.

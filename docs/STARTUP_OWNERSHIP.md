@@ -232,7 +232,7 @@ The diagnostic launcher installs the existing canonical `Vm` before running
 initializers. Its explicit arena is the 64–128 GiB guest window; link-time
 reservation and `Vm::new` both reject overlapping images. A module whose
 4 GiB placement slot overlaps this window is refused, never moved silently.
-The diagnostic direct budget is 1,536 MiB and flexible budget is 64 MiB. Plan
+The diagnostic direct budget is 6,144 MiB and flexible budget is 64 MiB. Plan
 headroom includes both the direct budget and the flexible backing-retention
 factor, plus 64 MiB for stacks, TLS and runtime data. Virtual reservation itself
 commits no backing. These are bounded launcher choices, not retail capacity
@@ -241,9 +241,9 @@ An authored CLI fixture reserves a page, replaces it with flexible storage,
 reads/writes it through guest instructions and unmaps it before returning.
 
 Runtime headroom uses the explicit `with_runtime_headroom` profile (maximum
-2 GiB), while the original 512 MiB input-image logical limit and any lowered
+7 GiB), while the original 512 MiB input-image logical limit and any lowered
 caller limit still apply to LOADs and resolver objects. The old
 `with_memory_headroom` API retains its combined image/headroom ceiling.
-The launcher requests 1,728 MiB runtime capacity and keeps its 4 GiB worker
+The launcher requests 6,336 MiB runtime capacity and keeps its 8 GiB worker
 commit limit. Capacity selection creates no backing; allocation remains checked
 by canonical Memory and VM's separate direct/flexible budgets.

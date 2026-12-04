@@ -18,7 +18,7 @@ pub const LAYOUT_PAGE: u64 = 16 << 10;
 pub const COPY_CHUNK: usize = 1 << 20;
 /// Explicit runtime capacity beyond the separately bounded image profile.
 /// Selecting this capacity allocates nothing; the execution owner bounds OS use.
-pub const MAX_RUNTIME_HEADROOM: usize = 2 << 30;
+pub const MAX_RUNTIME_HEADROOM: usize = 7 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -239,7 +239,7 @@ impl<'a> SparseProcessPlan<'a> {
     }
     /// Selects a separate runtime allocation budget, replacing prior headroom.
     /// LOADs and resolver objects still fit the original image logical limit;
-    /// at most 2 GiB of extra capacity is admitted, without allocating storage.
+    /// at most 7 GiB of extra capacity is admitted, without allocating storage.
     /// The caller must bound runtime placement, OS costs and process lifetime.
     /// O(1); ordinary `with_memory_headroom` retains its image-inclusive ceiling.
     pub fn with_runtime_headroom(mut self, bytes: usize) -> Result<Self, Error> {

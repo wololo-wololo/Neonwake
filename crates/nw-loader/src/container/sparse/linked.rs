@@ -153,6 +153,10 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     pub fn usage(&self) -> Usage {
         self.usage
     }
+    /// Exact resolver retained by this linked image, including its catalog identity.
+    pub fn service_resolver(&self) -> &R {
+        &self.services
+    }
     pub fn tls_resolver(&self) -> &A {
         &self.adapter
     }

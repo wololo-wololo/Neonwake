@@ -35,6 +35,8 @@ const EVIDENCE: &str = "--evidence";
 const COMPANION_PREINIT: &str = "--companion-preinit";
 /// Option bit: shared preinit arrays delegated to their module's `DT_INIT`.
 const DELEGATE_PREINIT_BIT: u8 = 1;
+const SYSTEM_MODULES_BIT: u8 = 2;
+const SYSTEM_MODULES: &str = "--system-modules";
 /// The loader's deferred-entry cap (`binding::MAX_DEFERRED`).
 const MAX_DEFERRED_ENTRIES: u64 = nw_loader::container::binding::MAX_DEFERRED as u64;
 /// Never-mapped deferred-stop region, inside the first 4 GiB slot that holds
@@ -57,7 +59,7 @@ const RUNTIME_BASE: u64 = 0x5000_0000;
 const VM_BASE: u64 = 64 << 30;
 const VM_RESERVED: u64 = 64 << 30;
 /// Diagnostic physical budgets, not a claim about retail hardware capacity.
-const VM_DIRECT_BYTES: u64 = 1536 << 20;
+const VM_DIRECT_BYTES: u64 = 6 << 30;
 const VM_FLEXIBLE_BYTES: u64 = 64 << 20;
 /// The thread pool's link-time reservation, also in the first slot.
 const POOL_BASE: u64 = 0x4000_0000;
@@ -79,7 +81,7 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIESCENCE: Duration = Duration::from_secs(5);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Job per-process committed-memory limit of the worker.
-const WORKER_MEMORY: usize = 4 << 30;
+const WORKER_MEMORY: usize = 8 << 30;
 /// Neutral argv[0]; the authentic program name is unproven.
 const PROGRAM: &str = "main";
 
@@ -87,6 +89,7 @@ const PROGRAM: &str = "main";
 /// required first, so the policy is always an explicit selection.
 struct Options<'a> {
     manifest: Option<&'a OsString>,
+    system_modules: Option<&'a OsString>,
     gpu: Option<&'a OsString>,
     main: MainOwner,
     delegate: bool,
@@ -106,6 +109,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
     }
     let mut options = Options {
         manifest: None,
+        system_modules: None,
         gpu: None,
         main: MainOwner::EntryOwnsInitFini,
         // Shared preinit arrays belong to their module's DT_INIT by default
@@ -115,7 +119,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
         evidence: None,
         inputs: &[],
     };
-    let mut seen = [false; 6];
+    let mut seen = [false; 7];
     while let [flag, value, tail @ ..] = rest
         && is_flag(flag)
     {
@@ -126,6 +130,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
             EVIDENCE,
             COMPANION_PREINIT,
             gpu_profile::FLAG,
+            SYSTEM_MODULES,
         ]
         .iter()
         .position(|f| flag == f)?;
@@ -156,6 +161,7 @@ fn parse(args: &[OsString]) -> Option<Options<'_>> {
                     _ => return None,
                 }
             }
+            6 => options.system_modules = Some(value),
             _ => {
                 gpu_profile::parse(value.to_str()?)?;
                 options.gpu = Some(value);
@@ -189,7 +195,7 @@ fn unreported(reason: &str) -> ExitCode {
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let Some(options) = parse(args) else {
         eprintln!(
-            "startup-run requires --deferred-stops [--providers <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
+            "startup-run requires --deferred-stops [--providers <manifest>] [--system-modules <manifest>] [--main-init entry|loader] [--companion-preinit reject|delegate] [--gpu-capture <device:rgba8-srgb|bgra8-srgb:0xWORD>] [--budget <1..=1000000000>] [--evidence <new-file>], one main and at most 15 companions."
         );
         return ExitCode::from(2);
     };
@@ -206,6 +212,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     };
     let Ok(manifest) = options.manifest.map(absolute).transpose() else {
         return unavailable("manifest-path-unavailable");
+    };
+    let Ok(system_modules) = options.system_modules.map(absolute).transpose() else {
+        return unavailable("system-modules-path-unavailable");
     };
     let Ok(evidence) = options.evidence.map(absolute).transpose() else {
         return unavailable("evidence-path-unavailable");
@@ -243,6 +252,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     if let Some(gpu) = options.gpu {
         args.extend([OsStr::new(gpu_profile::FLAG), gpu.as_os_str()]);
     }
+    if let Some(path) = &system_modules {
+        args.extend([OsStr::new(SYSTEM_MODULES), path.as_os_str()]);
+    }
     if let Some(manifest) = &manifest {
         args.extend([OsStr::new(PROVIDERS), manifest.as_os_str()]);
     }
@@ -274,6 +286,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 && (r.flags & PROVIDERS_FLAG != 0) == manifest.is_some()
                 && (r.flags & MAIN_BY_ENTRY != 0) == (options.main == MainOwner::EntryOwnsInitFini)
                 && (r.options & DELEGATE_PREINIT_BIT != 0) == options.delegate
+                && (r.options & SYSTEM_MODULES_BIT != 0) == system_modules.is_some()
                 && r.counts[14] == options.budget
                 && r.gpu[..3]
                     == options
@@ -322,6 +335,13 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
     } else {
         "not-attempted"
     };
+    let system_modules = if record.options & SYSTEM_MODULES_BIT != 0 {
+        "explicit"
+    } else {
+        "none"
+    };
+    let direct_memory_bytes = VM_DIRECT_BYTES;
+    let worker_memory_bytes = WORKER_MEMORY;
     let gpu_mode = gpu_profile::mode(&record.gpu);
     let gpu_format = gpu_profile::format(&record.gpu);
     let g = record.gpu;
@@ -331,7 +351,7 @@ fn print_public(record: &Record, providers: bool, evidence: bool) {
         _ => "null",
     };
     println!(
-        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":0,"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
+        r#"{{"startup":"untested","command":"startup-run","policy":"deferred-stops","runtime_profile":"host-wall-monotonic-entropy","direct_memory_bytes":{direct_memory_bytes},"worker_memory_bytes":{worker_memory_bytes},"gpu_mode":"{gpu_mode}","gpu_format":"{gpu_format}","gpu_device_ordinal":{device},"gpu_installed":{installed},"gpu_cleanup":{cleanup},"gpu_submissions":{submissions},"captured_frames":{frames},"blank_flips":{blanks},"presented_frames":0,"stage":"{}","class":"{}","reason":"{}","phase":"{}","companion_preinit":"{}","delegated_preinit_modules":{},"execution":"{execution}","first_instruction_reached":{},"first_instruction_retired":{},"initialization_complete":{},"entry_started":{},"providers":"{providers}","system_modules":"{system_modules}","main_init":"{main}","modules":{},"input_bytes":{},"deferred_dependency_records":{},"deferred_entries":{},"deferred_trap_imports":{},"catalog_services":{},"initializer_calls_planned":{},"initializer_calls_completed":{},"stop_call_steps":{},"stop_call_budget_used":{},"code_ranges":{},"code_bytes":{},"stack_bytes":{},"tls_bytes":{},"step_budget":{},"pool_cleanup_failed":{},"storage_cleanup_failed":{},"private_evidence":{evidence},"worker_exit":0,"capture":"complete","backend":"model","placement":"diagnostic-4gib-slots","deadline_ms":{}}}"#,
         record.stage.label(),
         record.class.label(),
         record.code,

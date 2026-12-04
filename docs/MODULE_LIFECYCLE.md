@@ -168,3 +168,40 @@ That is authored evidence of bounded behaviour, not a title result.
   no console code for these failures is proven (enforced by
   `undeclared_identifiers_stop_the_run` and
   `unbalanced_release_stops_instead_of_retiring`).
+
+## Contained launcher configuration (#217)
+
+`startup-run --deferred-stops --providers providers.txt --system-modules modules.txt main.bin`
+selects an explicit activation table before the first initializer. For example,
+an authored provider manifest covering `example` version 1 can be paired with:
+
+```text
+system-module 0x7 example 0x1
+```
+
+The ID is `0x` plus one to eight hex digits; the version uses one to four.
+Names follow the provider manifest's printable-ASCII name rules. Blank lines,
+whole-line `#` comments and CRLF are accepted. Unknown directives, extra fields,
+non-ASCII bytes, duplicate IDs, duplicate coverage, missing coverage or a wrong
+version refuse. Limits are 1 MiB, 65,536 lines and 4,096 entries, checked before
+entry allocation. No implicit mappings exist.
+
+The launcher builds and attaches the table using the resolver retained by the
+linked image, rather than a reconstructed catalog. This activates only existing
+host providers. It does not load ELF images, run new initializers, extend TLS,
+or implement unload of code. An unknown ID or unbalanced unload remains the
+first runtime stop. Public output reports only `system_modules: explicit|none`;
+paths, module identities and import arguments remain private evidence.
+
+The two-pass parser costs O(B + S log S + S log C), for B input bytes, S IDs and
+C coverage records, with O(S) temporary storage and bounded name comparisons.
+One bounded manifest buffer remains alive for the contained worker's lifetime,
+matching the provider manifest's static-key ownership. Unit checks cover syntax,
+bounds and exact coverage; authored command checks exercise activation balance,
+missing configuration, unknown IDs, duplicate IDs and coverage mismatch with
+pool/storage cleanup on each path.
+
+Parser growth checks successfully activate and release all IDs at 1, 64 and
+4,096 entries: 38, 2,432 and 155,648 input bytes respectively. Each input has
+two bounded linear scans before the table's coverage checks and sorts; no
+timing threshold makes the test dependent on host load.

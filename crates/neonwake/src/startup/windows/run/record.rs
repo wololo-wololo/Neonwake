@@ -1,5 +1,5 @@
 //! Wire record format (`NWRUN003`) and consistency validation for `startup-run`.
-use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES};
+use super::{DELEGATE_PREINIT_BIT, MAX_BUDGET, MAX_DEFERRED_ENTRIES, SYSTEM_MODULES_BIT};
 use crate::startup::windows::{MAX_INPUT, MAX_MODULES};
 use nw_exec::{
     coordinator::{ImportId, Request},
@@ -342,7 +342,7 @@ impl Record {
             && (!initialized || c[7] == c[6])
             && c[3] <= MAX_DEFERRED_ENTRIES
             && (self.class != Class::DeferredImport || self.phase == "import")
-            && self.options & !DELEGATE_PREINIT_BIT == 0
+            && self.options & !(DELEGATE_PREINIT_BIT | SYSTEM_MODULES_BIT) == 0
             && u64::from(self.delegated) < c[0]
             && (self.options & DELEGATE_PREINIT_BIT != 0 || self.delegated == 0)
             && (self.stage > Stage::Lifecycle || self.delegated == 0)
@@ -479,7 +479,7 @@ mod tests {
             r.class = Class::Budget;
             r.private[4] = NONE;
         }));
-        cases.push(mutate(&|r| r.options = 2));
+        cases.push(mutate(&|r| r.options = 4));
         cases.push(mutate(&|r| r.delegated = 3));
         cases.push(mutate(&|r| {
             r.refuse(Stage::Lifecycle, "init-record");

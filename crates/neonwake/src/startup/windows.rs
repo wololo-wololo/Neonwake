@@ -775,6 +775,25 @@ fn read_bounded(
     Ok(bytes)
 }
 
+/// Read-only, bounded manifest bytes, shared by provider and activation configuration.
+fn read_manifest(path: &OsStr) -> Result<Vec<u8>, Reason> {
+    let file = File::open(path).map_err(|_| Reason::ManifestUnavailable)?;
+    let metadata = file.metadata().map_err(|_| Reason::ManifestUnavailable)?;
+    if !metadata.is_file() {
+        return Err(Reason::ManifestType);
+    }
+    let size = metadata.len();
+    if size > MAX_MANIFEST_BYTES as u64 {
+        return Err(Reason::ManifestLimit);
+    }
+    read_bounded(
+        file,
+        size,
+        Reason::ManifestUnavailable,
+        Reason::ManifestChanged,
+    )
+}
+
 /// Bounded read of the manifest, counted separately from module input bytes,
 /// then a strict parse into an implemented catalog. The buffer is leaked for
 /// this short-lived worker's lifetime because catalog keys are `'static`; it
@@ -785,21 +804,7 @@ fn providers(
     argv0: Option<&OsString>,
     entropy: &mut bool,
 ) -> Result<Catalog, Reason> {
-    let file = File::open(path).map_err(|_| Reason::ManifestUnavailable)?;
-    let metadata = file.metadata().map_err(|_| Reason::ManifestUnavailable)?;
-    if !metadata.is_file() {
-        return Err(Reason::ManifestType);
-    }
-    let size = metadata.len();
-    if size > MAX_MANIFEST_BYTES as u64 {
-        return Err(Reason::ManifestLimit);
-    }
-    let bytes = read_bounded(
-        file,
-        size,
-        Reason::ManifestUnavailable,
-        Reason::ManifestChanged,
-    )?;
+    let bytes = read_manifest(path)?;
     let mut guard = [0; GUARD_BYTES];
     nw_host::entropy::fill(&mut guard).map_err(|_| Reason::EntropyUnavailable)?;
     *entropy = true;

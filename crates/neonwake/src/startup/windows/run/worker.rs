@@ -62,20 +62,41 @@ pub(crate) fn worker(args: &[OsString]) -> ExitCode {
             }
             rest => ([0; 11], rest),
         };
+        let (system_modules, rest) = match rest {
+            [flag, path, rest @ ..] if flag == super::SYSTEM_MODULES => (Some(path), rest),
+            rest => (None, rest),
+        };
         let (manifest, inputs) = match rest {
             [flag, manifest, inputs @ ..] if flag == PROVIDERS => (Some(manifest), inputs),
             inputs => (None, inputs),
         };
-        (1..=MAX_MODULES)
-            .contains(&inputs.len())
-            .then_some((main, delegate, budget, manifest, inputs, gpu))
+        (1..=MAX_MODULES).contains(&inputs.len()).then_some((
+            main,
+            delegate,
+            budget,
+            manifest,
+            inputs,
+            gpu,
+            system_modules,
+        ))
     })();
-    let Some((main, delegate, budget, manifest, inputs, gpu)) = parsed else {
+    let Some((main, delegate, budget, manifest, inputs, gpu, system_modules)) = parsed else {
         return ExitCode::from(2);
     };
     let mut record = Record::new(inputs.len(), manifest.is_some(), main, delegate, budget);
     record.gpu = gpu;
-    execute(main, delegate, budget, manifest, inputs, &mut record);
+    if system_modules.is_some() {
+        record.options |= super::SYSTEM_MODULES_BIT;
+    }
+    execute(
+        main,
+        delegate,
+        budget,
+        manifest,
+        system_modules,
+        inputs,
+        &mut record,
+    );
     match std::io::stdout().write_all(&record.encode()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
@@ -229,6 +250,7 @@ fn execute(
     delegate: bool,
     budget: u64,
     manifest: Option<&OsString>,
+    system_modules: Option<&OsString>,
     inputs: &[OsString],
     record: &mut Record,
 ) {
@@ -322,7 +344,15 @@ fn execute(
     record.counts[11] = accounting.code_bytes;
     record.counts[12] = accounting.stack_bytes;
     record.counts[13] = accounting.tls_bytes;
-    let outcome = run_owned(&mut owner, main, delegate, budget, &needed, record);
+    let outcome = run_owned(
+        &mut owner,
+        main,
+        delegate,
+        budget,
+        &needed,
+        system_modules,
+        record,
+    );
     let cleanup = owner.close().err();
     record_cleanup(record, cleanup);
     if let Err((stage, code)) = outcome {
@@ -338,6 +368,7 @@ fn run_owned(
     delegate: bool,
     budget: u64,
     needed: &[Vec<usize>],
+    system_modules: Option<&OsString>,
     record: &mut Record,
 ) -> Result<(), (Stage, String)> {
     // By default every shared module with a nonempty preinit array hands it
@@ -396,6 +427,17 @@ fn run_owned(
         },
     )
     .map_err(|error| (Stage::Dispatcher, ExecError::from(error).code().to_owned()))?;
+    let table = system_modules
+        .map(|path| {
+            let bytes = crate::startup::windows::read_manifest(path.as_os_str())
+                .map_err(|e| (Stage::Dispatcher, reason_code(e).to_owned()))?;
+            nw_exec::services::manifest::parse_system_modules(
+                bytes.leak(),
+                owner.image().service_resolver(),
+            )
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))
+        })
+        .transpose()?;
     let kernel = Kernel::new(false);
     let clock = super::host_services::clock(kernel.services())
         .map_err(|code| (Stage::Dispatcher, code.to_owned()))?;
@@ -421,6 +463,11 @@ fn run_owned(
             )
         })?
         .with_memory(vm);
+    if let Some(table) = table {
+        dispatcher
+            .attach_system_modules(owner.image().service_resolver(), table)
+            .map_err(|e| (Stage::Dispatcher, e.code().to_owned()))?;
+    }
     dispatcher
         .install_entropy(Box::new(super::host_services::HostEntropy))
         .map_err(|error| (Stage::Dispatcher, error.code().to_owned()))?;
