@@ -74,7 +74,8 @@ observed uses test it.
 shared predicate, to every relocation use of an `AbsentWeak` row without building
 patches, so it can run while other rows are still unresolved. Inspection admits
 only 64-bit, GLOB_DAT and JUMP_SLOT relocations against a function symbol (`NONE`
-and `RELATIVE` need symbol zero, TLS kinds a TLS symbol), so a nonzero addend is
+and `RELATIVE` need symbol zero, and a TLS kind that names a symbol needs a TLS
+symbol), so a nonzero addend is
 the only inadmissible absent-weak use that reaches it.
 
 `BindingPlan::weak_summary` counts weak rows by result and `services::summarize`

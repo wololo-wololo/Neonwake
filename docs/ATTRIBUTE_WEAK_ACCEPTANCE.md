@@ -72,9 +72,9 @@ fixtures in `attributes.rs`, `sparse/linked/weak.rs`, `catalog/coverage.rs` and
    zero or as `classified`.
 4. Fixtures: the absent-weak use check agrees with the link for every admitted
    kind and addend, and refuses beside an unrelated unresolved row that stops
-   the patch plan first (other kinds cannot reach it; see the table); written
-   values for a
-   weak reference bound to a protected weak or global candidate and for a
+   the patch plan first, and finds a companion module's uses through its own
+   symbol offset (other kinds cannot reach it; see the table); written values
+   for a weak reference bound to a protected weak or global candidate and for a
    reference to a protected weak definition of the same module, and the
    service entry written for a catalog-bound weak reference; an
    integration test where a dependency is missing and an absent weak use is

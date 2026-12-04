@@ -70,7 +70,8 @@ reserved zero) and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
 unresolved, catalog-bound and proven-absent rows together, admitted attribute
 records equal raw ones exactly when the gate is `admitted`, and weak bound and
-blocked counts are zero unless the weak gate classified the rows). The record
+blocked counts are zero unless the strict plan was evaluated, that is, unless the
+weak gate is `classified` or `absent-weak-use`). The record
 passes only from the worker to its own parent, which is the same executable, so
 the weak gate keeps the 112-byte `NWSTART3` size and version. It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
@@ -103,7 +104,8 @@ strict plan itself refused, with bound and blocked counts unknown and reported a
 zero; and `not-evaluated` when an earlier phase stopped. A refused weak
 classification is therefore never read as "no weak rows". The worker refuses
 with `linkage-invariant` if the strict plan and the coverage summary disagree on
-proven-absent rows. A link that passes the dependency gate and then refuses an
+proven-absent rows; the proven-absent count itself comes from the coverage
+summary and is reported with every gate, so that record still decodes. A link that passes the dependency gate and then refuses an
 attribute reports reason `attributes-refused`; one that refuses an absent-weak
 use reports `patches-refused`.
 
