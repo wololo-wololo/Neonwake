@@ -594,31 +594,67 @@ impl Vm {
         from < end && to > start && from < to
     }
 
-    /// Checks the canonical table against this `Vm` before a change: every
-    /// mapping in the arena must be one of its own areas' aliases (another
-    /// owner could have mapped there after construction), and the table
-    /// after `change` must fit the frozen-epoch bound
-    /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). A foreign mapping is
-    /// `Unsupported`; overflow is `Limit`. O(M log N) for M mappings.
+    /// Checks the canonical table against this `Vm` before a change or a
+    /// query, both ways. Every mapping in the arena must be one of its own
+    /// areas' aliases with the area's backing, offset and protection (another
+    /// owner could have mapped there, or re-protected an alias), and every
+    /// alias the areas record must still be mapped (another owner could have
+    /// unmapped it). Every backing `change` will map must still exist (an
+    /// unmapped allocation's backing could have been freed), and the table
+    /// after it must fit the frozen-epoch bound
+    /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). Foreign or stale state is
+    /// `Unsupported`; overflow is `Limit`. Checked before any canonical step,
+    /// so the change never fails halfway over it. The backing, offset and
+    /// size comparisons are internal consistency checks: they hold unless the
+    /// `Vm` or its allocations are inconsistent. O(M(log N + log A) + N +
+    /// k(log A + log B)) for M mappings, N areas, A allocations, k inserted
+    /// areas and B backings.
     pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
         let table = self
             .memory
             .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)?;
         let (arena, end) = (self.config.arena.0, self.arena_end());
+        let mut found = 0;
         for entry in table.entries() {
             let range = entry.mapping.range();
             let start = range.start().0;
             if start < end && start + range.len() > arena {
-                let ours = self
-                    .areas
-                    .get(&start)
-                    .is_some_and(|a| a.mapping == Some(entry.mapping));
+                let ours = self.areas.get(&start).is_some_and(|a| {
+                    a.mapping == Some(entry.mapping)
+                        && host(a.prot) == entry.protection
+                        && self
+                            .locate(a.kind, a.len)
+                            .is_ok_and(|(b, o)| (b, o) == (entry.backing, entry.offset as u64))
+                });
                 if !ours {
                     return Ok(Err(Refusal::Unsupported));
                 }
+                found += 1;
             }
         }
+        if found != self.areas.values().filter(|a| a.mapping.is_some()).count() {
+            return Ok(Err(Refusal::Unsupported));
+        }
         if let Some(change) = change {
+            for (_, area) in change
+                .insert
+                .iter()
+                .filter(|(_, a)| a.kind != Kind::Reserved)
+            {
+                let Ok((backing, offset)) = self.locate(area.kind, area.len) else {
+                    return Ok(Err(Refusal::Unsupported));
+                };
+                match self.memory.backing_size(backing) {
+                    Ok(size)
+                        if offset
+                            .checked_add(area.len)
+                            .is_some_and(|end| end <= size as u64) => {}
+                    Ok(_) | Err(nw_memory::Error::UnknownBacking) => {
+                        return Ok(Err(Refusal::Unsupported));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             let removed = change
                 .remove
                 .iter()

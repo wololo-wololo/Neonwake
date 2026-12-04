@@ -666,3 +666,6 @@ fn a_map_while_another_owner_pins_the_table_stops_cleanly_with_busy() {
     );
     s.done(Some(Error::Busy));
 }
+
+#[path = "memory_acceptance.rs"]
+mod acceptance;

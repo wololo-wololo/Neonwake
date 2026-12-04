@@ -455,6 +455,19 @@ impl Memory {
             }
         }
     }
+    /// The size of a live backing: `UnknownBacking` once it was freed, so an
+    /// owner can check a backing it records before mapping it. Grants no
+    /// byte access. O(log B) for B backings.
+    pub fn backing_size(&self, id: BackingId) -> Result<usize, Error> {
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        s.backings
+            .get(&id)
+            .map(|b| b.size)
+            .ok_or(Error::UnknownBacking)
+    }
     pub fn free(&self, id: BackingId) -> Result<(), Error> {
         let mut s = lock(&self.0.space)?;
         let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?;
