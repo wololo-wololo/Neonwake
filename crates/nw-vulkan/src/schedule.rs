@@ -1053,13 +1053,6 @@ impl<D: Driver> Core<D> {
             retired.map_err(|e| self.fail(e))?;
             match outcome {
                 Err(e) => {
-                    if let Some(observer) = &mut self.cancellations {
-                        let token = Token {
-                            epoch: self.epoch,
-                            value: p.value,
-                        };
-                        observer(token, e);
-                    }
                     self.rejected.insert(p.value, e);
                     // Token values only grow, so the oldest outcome goes first:
                     // O(log k) and bounded memory however many walks miss.
@@ -1067,6 +1060,15 @@ impl<D: Driver> Core<D> {
                         && let Some((value, _)) = self.rejected.pop_first()
                     {
                         self.forgotten = value;
+                    }
+                    // After the outcome is recorded, so `status` answers it
+                    // even if the observer unwinds.
+                    if let Some(observer) = &mut self.cancellations {
+                        let token = Token {
+                            epoch: self.epoch,
+                            value: p.value,
+                        };
+                        observer(token, e);
                     }
                 }
                 Ok(bytes) => {

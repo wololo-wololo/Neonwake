@@ -456,6 +456,25 @@ fn cancellations_are_reported_in_order_with_publications_and_never_expire() {
     c.finish().unwrap();
 }
 
+#[test]
+fn a_cancellation_is_recorded_before_its_observer_runs() {
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    c.set_cancellation_observer(Some(Box::new(|_, _| panic!("observer"))));
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c
+        .submit(&[binding], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    c.driver.done = 1;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.poll()));
+    assert!(unwound.is_err());
+    // The outcome survives the observer's unwind.
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    c.set_cancellation_observer(None);
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 /// Model driver. Completion advances only when a test sets `done`.
 #[derive(Default)]
 pub(crate) struct Fake {
