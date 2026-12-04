@@ -2036,3 +2036,52 @@ fn a_compute_write_is_seen_after_the_compute_barrier_in_command_order() {
         s.finish();
     });
 }
+
+/// A later refused command cannot erase the event for an already accepted
+/// flip. Inspect the ready queue before terminal cleanup discards waiters.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn accepted_prefix_flip_notifies_even_when_a_later_flip_is_refused() {
+    each_device(|m, provider| {
+        let mut s = Session::with(&m, provider);
+        let setup = s.spawn(|g| {
+            let display = g.open()?;
+            let queue = g.queue()?;
+            assert_eq!(g.flip_event(queue, display)?, 0);
+            Ok::<_, Error>((display, queue))
+        });
+        s.run(|| setup.is_finished()).unwrap();
+        let (display, queue) = setup.join().unwrap().unwrap();
+        let waiter = s.spawn(move |g| g.queue_wait(queue, false));
+        s.serve_until(|d| d.waits().waiting() == 1).unwrap();
+        let flipper = s.spawn(move |g| {
+            g.begin(COMMANDS, COMMANDS + 4096);
+            g.set_flip(display, -1, 8, 1)?;
+            // Only the first display is open; this otherwise valid packet
+            // reaches the provider after the accepted blank flip.
+            g.set_flip(display + 1, -1, 8, 2)?;
+            g.submit_built()
+        });
+        assert_eq!(
+            s.run(|| flipper.is_finished()),
+            Err(Error::UnsupportedProfile)
+        );
+        let counts = s
+            .dispatcher
+            .gpu
+            .as_deref_mut()
+            .unwrap()
+            .flip_counts()
+            .unwrap();
+        assert_eq!(counts[display as usize - 1], 1, "the prefix was accepted");
+        assert_eq!(s.dispatcher.waits().waiting(), 0);
+        assert!(
+            s.dispatcher.waits().has_ready(),
+            "the accepted flip resolved its waiter"
+        );
+        assert_eq!(flipper.join().unwrap(), Err(Error::Closed));
+        assert_eq!(waiter.join().unwrap(), Err(Error::Closed));
+        s.finish();
+    });
+}
