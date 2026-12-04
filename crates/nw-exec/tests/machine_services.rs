@@ -781,5 +781,7 @@ mod process_exit;
 mod memory_services;
 #[path = "machine_services/module_lifecycle.rs"]
 mod module_lifecycle;
+#[path = "machine_services/network_callbacks.rs"]
+mod network_callbacks;
 #[path = "machine_services/thread_hook.rs"]
 mod thread_hook;
