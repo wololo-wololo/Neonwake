@@ -26,8 +26,9 @@ use windows_sys::Win32::{
     System::{
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         },
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT,
@@ -230,7 +231,7 @@ fn open_inheritable(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
-fn job() -> io::Result<OwnedHandle> {
+fn job(process_memory: Option<usize>) -> io::Result<OwnedHandle> {
     // SAFETY: Null arguments request the default security descriptor, a
     // noninheritable handle, and an unnamed job.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
@@ -244,6 +245,10 @@ fn job() -> io::Result<OwnedHandle> {
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(bytes) = process_memory {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = bytes;
+    }
     // SAFETY: `job` keeps the live job handle and has JOB_OBJECT_SET_ATTRIBUTES.
     // `limits` has the layout and size for this information class and remains
     // readable for the call.
@@ -345,6 +350,7 @@ impl Drop for Attributes<'_> {
 pub(super) fn spawn(
     executable: &Path,
     arguments: &[&OsStr],
+    process_memory: Option<usize>,
 ) -> Result<(Child, [OwnedHandle; 2]), LaunchError> {
     let at = |stage| move |error| LaunchError { stage, error };
     if !executable.is_absolute() {
@@ -359,7 +365,7 @@ pub(super) fn spawn(
     let directory = wide(parent.as_os_str()).map_err(at(LaunchStage::Input))?;
     let mut command =
         command_line(executable.as_os_str(), arguments).map_err(at(LaunchStage::Input))?;
-    let job = job().map_err(at(LaunchStage::Job))?;
+    let job = job(process_memory).map_err(at(LaunchStage::Job))?;
     let (stdout, stdout_writer) = output_pipe().map_err(at(LaunchStage::Stdio))?;
     let (stderr, stderr_writer) = output_pipe().map_err(at(LaunchStage::Stdio))?;
     let stdin = open_inheritable(&[b'N' as u16, b'U' as u16, b'L' as u16, 0], GENERIC_READ)
