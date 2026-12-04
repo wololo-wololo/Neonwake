@@ -67,7 +67,7 @@ combined threads/keys/errno family; the POSIX clock; static TLS; process
 exit; the POSIX-convention files (open, close, read, pread, lseek); the
 thread teardown hook ([THREAD_EXIT_HOOK.md](THREAD_EXIT_HOOK.md)); each of the
 four [module lifecycle](MODULE_LIFECYCLE.md) services; local users; input
-devices; see STARTUP_SERVICES.md). Mixed
+devices; audio output ports (open, output, close); see STARTUP_SERVICES.md). Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a

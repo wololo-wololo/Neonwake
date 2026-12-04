@@ -378,7 +378,7 @@ pub(crate) fn check_support(
     Ok(subgroup)
 }
 
-pub(crate) fn has_feature(details: &Details, name: &str) -> bool {
+fn has_feature(details: &Details, name: &str) -> bool {
     details.has_feature(name)
 }
 

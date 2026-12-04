@@ -125,7 +125,7 @@ impl Vulkan {
             profile
                 .details
                 .as_ref()
-                .is_some_and(|d| crate::guest::has_feature(d, name))
+                .is_some_and(|d| d.has_feature(name))
         };
         let features = Features {
             subgroup_size_control: feature("subgroupSizeControl"),
