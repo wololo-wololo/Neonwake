@@ -610,9 +610,10 @@ fn invalid_and_stale_resources_are_guest_errors() {
             r.push(attr(g, [RECORD, RGBA, 0, 16, 8, 0, 0, 1])?);
             r.push(attr(g, [0, RGBA, 0, 16, 8, 0, 0, 0])?);
             r.push(attr(g, [ROM, RGBA, 0, 16, 8, 0, 0, 0])?);
-            // Registration arguments (EINVAL x6): set 1, count 0, past the
-            // last index, a negative start, a trailing argument, a record
-            // the attribute service did not fill.
+            // Registration arguments (EINVAL x7): set 1, count 0, past the
+            // last index from its start or from index 0 (more entries than
+            // could be copied), a negative start, a trailing argument, a
+            // record the attribute service did not fill.
             g.attribute(RGBA, 0)?;
             let reg = |g: &mut Guest, args: [u64; 8]| g.call(DisplayRegisterBuffers, &args);
             g.register(d, 0, &[FRAME])?; // Writes the entry; registered.
@@ -623,6 +624,8 @@ fn invalid_and_stale_resources_are_guest_errors() {
                 g,
                 [du, 0, MAX_BUFFERS as u64, ENTRIES, 1, RECORD, 0, 0],
             )?);
+            let all = MAX_BUFFERS as u64 + 1;
+            r.push(reg(g, [du, 0, 0, ENTRIES, all, RECORD, 0, 0])?);
             r.push(reg(g, [du, 0, u64::MAX, ENTRIES, 1, RECORD, 0, 0])?);
             r.push(reg(g, [du, 0, 0, ENTRIES, 1, RECORD, 1, 0])?);
             g.write(DATA + 0x800, &[0; ATTRIBUTE_LEN as usize]);
@@ -668,7 +671,7 @@ fn invalid_and_stale_resources_are_guest_errors() {
             &[ebadf; 6],
             &[einval; 5],
             &[efault; 2],
-            &[einval; 6],
+            &[einval; 7],
             &[efault; 4],
             &[efault, 0, err(Errno::EBUSY)],
             &[einval; 3],
