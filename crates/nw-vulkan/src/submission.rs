@@ -195,7 +195,8 @@ impl Batch {
             && e > start
         {
             if s == start && e == end {
-                self.bindings[index].write |= write;
+                // Existing intent changes only after every range of the
+                // incoming command has been admitted by bind_ranges.
                 return Ok(Bound::Index(index));
             }
             return Ok(Bound::Flush);
@@ -565,8 +566,8 @@ impl Executor {
     }
 
     /// Binds every range in one batch, flushing the batch first when one
-    /// of them cannot join it. Bindings added by a failed attempt are
-    /// removed before the flush.
+    /// of them cannot join it. A failed attempt removes tentative bindings
+    /// and never promotes the accepted prefix's existing write intent.
     fn bind_ranges(
         &mut self,
         scheduler: &mut Scheduler,
@@ -579,15 +580,22 @@ impl Executor {
             let mark = batch.bindings.len();
             let mut indices = Vec::with_capacity(ranges.len());
             for &(range, write) in ranges {
-                match batch
-                    .bind(scheduler.memory(), range, write, mark)
-                    .map_err(|error| Error::Memory { command, error })?
-                {
+                let bound = match batch.bind(scheduler.memory(), range, write, mark) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        batch.truncate(mark);
+                        return Err(Error::Memory { command, error });
+                    }
+                };
+                match bound {
                     Bound::Index(i) => indices.push(i),
                     Bound::Flush => break,
                 }
             }
             if indices.len() == ranges.len() {
+                for (&index, &(_, write)) in indices.iter().zip(ranges) {
+                    batch.bindings[index].write |= write;
+                }
                 return Ok(indices);
             }
             batch.truncate(mark);
@@ -654,8 +662,8 @@ impl Executor {
                 what: "group count",
             });
         }
-        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
         let control = resources.control(command, &lowered, launch.user_data())?;
+        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
         let groups = match launch.groups {
             Groups::Direct(g) => GuestGroups::Direct(g),
             Groups::Indirect(_) => GuestGroups::Indirect(indices[buffers]),
@@ -785,10 +793,7 @@ impl Executor {
         if let Some((range, _)) = indices {
             ranges.push((range, false));
         }
-        let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
-        let (stages, rest) = bound.split_at(vr.buffers.len() + pr.buffers.len());
-        let (vertex_buffers, pixel_buffers) = stages.split_at(vr.buffers.len());
-        if stages.contains(&rest[0]) {
+        if vr.buffers.contains(&target) || pr.buffers.contains(&target) {
             // The host renders and resolves the target separately from the
             // programs' own accesses to it.
             return Err(Error::Resources {
@@ -796,13 +801,20 @@ impl Executor {
                 what: "color target bound as a program buffer",
             });
         }
+        // All fallible command preparation precedes binding commit, so a
+        // refused command cannot alter the prefix that the caller flushes.
+        let vertex_control = vr.control(command, &vertex, v.user_data())?;
+        let pixel_control = pr.control(command, &pixel, p.user_data())?;
+        let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let (stages, rest) = bound.split_at(vr.buffers.len() + pr.buffers.len());
+        let (vertex_buffers, pixel_buffers) = stages.split_at(vr.buffers.len());
         let vertex = GuestStage {
-            control: vr.control(command, &vertex, v.user_data())?,
+            control: vertex_control,
             module: vertex,
             buffers: vertex_buffers.to_vec(),
         };
         let pixel = GuestStage {
-            control: pr.control(command, &pixel, p.user_data())?,
+            control: pixel_control,
             module: pixel,
             buffers: pixel_buffers.to_vec(),
         };
