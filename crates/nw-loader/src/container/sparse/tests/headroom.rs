@@ -109,3 +109,89 @@ fn headroom_reconfiguration_replaces_and_zero_restores_exact_load_capacity() {
         image.close().unwrap();
     }
 }
+
+#[test]
+fn runtime_headroom_has_an_independent_cap_without_allocating_or_weakening_image_limits() {
+    let input = input(&basic(), Role::Main, 0x8000);
+    let loads = plan(&input, Backend::Model, Limits::default())
+        .unwrap()
+        .cost()
+        .logical_bytes;
+    let limits = Limits {
+        logical: loads,
+        ..Limits::default()
+    };
+    for backend in [Backend::Model, Backend::Host] {
+        for extra in [0, 17, MAX_RUNTIME_HEADROOM] {
+            let configured = plan(&input, backend, limits)
+                .unwrap()
+                .with_runtime_headroom(extra)
+                .unwrap();
+            assert_eq!(configured.memory_capacity, loads + extra);
+            let image = configured.materialize().unwrap();
+            assert_eq!(image.memory().stats().unwrap().logical_bytes, loads);
+            assert_eq!(
+                image.memory().allocate(extra + 1),
+                Err(nw_memory::Error::Capacity)
+            );
+            if extra == 17 {
+                let allocation = image.memory().allocate(extra).unwrap();
+                assert_eq!(image.memory().allocate(1), Err(nw_memory::Error::Capacity));
+                image.memory().free(allocation).unwrap();
+            }
+            image.close().unwrap();
+        }
+        for extra in [MAX_RUNTIME_HEADROOM + 1, usize::MAX] {
+            assert_eq!(
+                plan(&input, backend, limits)
+                    .unwrap()
+                    .with_runtime_headroom(extra)
+                    .unwrap_err(),
+                Error::Limit
+            );
+        }
+        let reset = plan(&input, backend, limits)
+            .unwrap()
+            .with_runtime_headroom(MAX_RUNTIME_HEADROOM)
+            .unwrap()
+            .with_memory_headroom(0)
+            .unwrap();
+        assert_eq!(reset.memory_capacity, loads);
+        assert_eq!(reset.runtime_headroom, 0);
+        let reset = plan(&input, backend, limits)
+            .unwrap()
+            .with_runtime_headroom(17)
+            .unwrap()
+            .with_runtime_headroom(0)
+            .unwrap();
+        assert_eq!(reset.memory_capacity, loads);
+        assert_eq!(reset.runtime_headroom, 0);
+        let replaced = plan(&input, backend, Limits::default())
+            .unwrap()
+            .with_memory_headroom(31)
+            .unwrap()
+            .with_runtime_headroom(17)
+            .unwrap();
+        assert_eq!(replaced.memory_capacity, loads + 17);
+        assert_eq!(replaced.runtime_headroom, 17);
+        assert!(
+            plan(&input, backend, limits)
+                .unwrap()
+                .with_runtime_headroom(17)
+                .unwrap()
+                .with_memory_headroom(1)
+                .is_err()
+        );
+        assert!(
+            plan(
+                &input,
+                backend,
+                Limits {
+                    logical: loads - 1,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
+    }
+}
