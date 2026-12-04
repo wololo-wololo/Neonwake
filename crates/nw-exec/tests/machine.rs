@@ -21,6 +21,8 @@ mod report;
 mod vector;
 #[path = "machine/vector_fill.rs"]
 mod vector_fill;
+#[path = "machine/vector_qword.rs"]
+mod vector_qword;
 
 struct Setup {
     memory: Memory,

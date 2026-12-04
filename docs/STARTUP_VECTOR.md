@@ -109,3 +109,33 @@ change. VMOVDQA requires a 16-byte aligned guest memory address and stops with
 PSHUFB and MOVDQA entries in the
 [public instruction reference](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf).
 All computation and storage remain bounded by 32 bytes.
+
+## Quadword add and extracts (#214)
+
+A later bounded startup retry stopped at VEX.128 VPADDQ, and the next inspected
+block needs VMOVQ to a 64-bit scalar and VPEXTRQ. Private addresses and bytes
+remain local. The contract comes from Intel SDM Vol. 2 (325383-078US), volume 2B:
+[PADDB/PADDW/PADDD/PADDQ](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf)
+pages 4-210 through 4-216, MOVD/MOVQ pages 4-56 through 4-59 and
+PEXTRB/PEXTRD/PEXTRQ pages 4-288 through 4-290.
+
+Three more exact iced-x86 codes are admitted: VEX.128.66.0F.WIG D4 (VPADDQ
+xmm, xmm, xmm/m128), VEX.128.66.0F.W1 7E (VMOVQ r64/m64, xmm) and
+VEX.128.66.0F3A.W1 16 ib (VPEXTRQ r64/m64, xmm, imm8). The decoder already
+refuses VEX.L=1 and non-1111b VEX.vvvv for the two extracts. W0 encodings
+(VMOVD r32/m32, xmm and VPEXTRD), the other VMOVQ forms, legacy SSE, their
+VEX.256 and EVEX forms and LOCK are not admitted.
+
+VPADDQ adds two independent 64-bit lanes with wraparound; no carry crosses bit
+64. Both sources are read before the destination is written, so aliases use old
+values, and the destination's upper 16 bytes are cleared. VMOVQ stores or
+transfers the low quadword; VPEXTRQ selects the quadword with imm8 bit 0 and
+ignores bits 7:1. Both preserve the whole source vector, write all 64 bits of a
+register destination, and store exactly eight bytes to a memory destination.
+Flags are unchanged by all three.
+
+Memory operands use the same checked path as above: one whole 16-byte read or
+8-byte write through the current participant, any alignment, refused before any
+commit when the span is readonly, unmapped, crosses mappings or leaves the
+canonical profile. Each operation is O(1) time on fixed 16-byte operands with no
+heap allocation and no new register storage.

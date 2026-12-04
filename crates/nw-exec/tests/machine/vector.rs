@@ -1,6 +1,6 @@
 use super::*;
 
-fn registers(s: &Setup) -> Registers {
+pub(super) fn registers(s: &Setup) -> Registers {
     let mut r = Registers {
         rip: s.base,
         flags: 0xcd7,

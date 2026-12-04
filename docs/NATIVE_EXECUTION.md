@@ -54,9 +54,10 @@ FS/GS with decoded address-size behavior. Width-correct register effects include
 false dword CMOV, zero-count dword shifts and failed register CMPXCHG.
 
 The [startup vector subset](STARTUP_VECTOR.md) additionally admits VEX.128
-VXORPS and VEX.128/256 VMOVUPS and VEX.128/256 VMOVDQU, with register, load and store forms. VEX.128
-register writes zero the upper YMM half; VEX.256 moves replace the full YMM.
-Memory operations use one checked 16- or 32-byte canonical copy.
+VXORPS and VEX.128/256 VMOVUPS and VEX.128/256 VMOVDQU, with register, load and
+store forms, plus VPADDQ and VMOVQ/VPEXTRQ to r64/m64. VEX.128 vector register
+writes zero the upper YMM half; VEX.256 moves replace the full YMM. Each memory
+operand is one checked canonical copy of its full width (8, 16 or 32 bytes).
 
 Each instruction stages registers until its memory operation succeeds. Imports
 use actual canonical return/argument slots; service stack writes survive resume.
