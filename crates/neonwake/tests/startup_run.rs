@@ -1,0 +1,204 @@
+//! Authored `startup-run` command checks (docs/BOUNDED_STARTUP.md). Every
+//! container is built by `test_fixtures`; no private input.
+#![cfg(all(windows, target_arch = "x86_64"))]
+use nw_loader::container::{
+    sparse::{ModuleInput, ModulePlacement, Role, SparseProcessPlan},
+    test_fixtures::{Extras, Spec, Sym, bytes_with},
+};
+use nw_memory::Backend;
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+/// The command's diagnostic placement of the first input.
+const BIAS: u64 = 1 << 32;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn path(tag: &str) -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "nw-private-run-sentinel-{tag}-{}-{}.bin",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+    fn new(contents: &[u8]) -> Self {
+        let temp = Self::path("input");
+        fs::write(&temp.0, contents).unwrap();
+        temp
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn command(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_neonwake"))
+        .arg("startup-run")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A completed protocol: exit 3, no stderr, redacted single-line JSON.
+fn report(args: &[&std::ffi::OsStr]) -> String {
+    let output = command(args);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("sentinel"), "{text}");
+    assert!(text.contains(r#""startup":"untested","command":"startup-run""#));
+    text
+}
+
+/// A missing function (row 1) called through its JUMP_SLOT.
+fn spec() -> Spec {
+    let mut spec = Spec::importer();
+    spec.attrs.clear();
+    let mut object = Sym::import();
+    object.name = b"BCDEFGHIJKL#B#C".to_vec();
+    object.kind = 1;
+    spec.symbols.push(object);
+    spec.relocs = vec![(7, 1), (6, 2)];
+    spec
+}
+
+fn build(code: Vec<u8>) -> Vec<u8> {
+    bytes_with(
+        &spec(),
+        Role::Main,
+        &[],
+        &Extras {
+            code,
+            ..Default::default()
+        },
+    )
+}
+
+/// `sub rsp,8; mov rcx,slot; mov rax,[rcx]; call rax; add rsp,8; ret`.
+fn call(slot: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xec, 8, 0x48, 0xb9];
+    c.extend_from_slice(&slot.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x8b, 0x01, 0xff, 0xd0, 0x48, 0x83, 0xc4, 8, 0xc3]);
+    c
+}
+
+/// The function slot's address in the command's placement.
+fn slot() -> u64 {
+    let probe = build(call(0));
+    let plan = SparseProcessPlan::new(
+        &[ModuleInput {
+            bytes: &probe,
+            placement: ModulePlacement {
+                ordinal: 0,
+                role: Role::Main,
+                bias: BIAS,
+            },
+        }],
+        Backend::Model,
+        Default::default(),
+    )
+    .unwrap();
+    BIAS + plan.modules()[0].metadata().relocations()[0].target
+}
+
+#[test]
+fn the_policy_must_be_selected_explicitly_before_any_input_is_read() {
+    let input = Temp::new(&build(call(slot())));
+    for args in [
+        vec![input.0.as_os_str()],
+        vec!["--budget".as_ref(), "5".as_ref(), input.0.as_os_str()],
+        vec!["--deferred-stops".as_ref()],
+        vec![
+            "--deferred-stops".as_ref(),
+            "--budget".as_ref(),
+            "0".as_ref(),
+            input.0.as_os_str(),
+        ],
+    ] {
+        let output = command(&args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_call_to_a_missing_function_is_a_recorded_deferred_import_stop() {
+    let input = Temp::new(&build(call(slot())));
+    let evidence = Temp::path("evidence");
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--evidence".as_ref(),
+        evidence.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    for field in [
+        r#""stage":"run","class":"deferred-import","reason":"missing-import","phase":"import""#,
+        r#""execution":"attempted","first_instruction_reached":true,"first_instruction_retired":true"#,
+        r#""initialization_complete":true,"entry_started":true"#,
+        r#""deferred_entries":2,"deferred_trap_imports":1,"catalog_services":0"#,
+        r#""stop_call_steps":4,"#,
+        r#""private_evidence":true"#,
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    // Coordinates and the identity reach only the new evidence file.
+    assert!(!text.contains("deferred_row") && !text.contains("identity"));
+    let private = fs::read_to_string(&evidence.0).unwrap();
+    assert!(private.contains(r#""stop_module":null"#), "{private}");
+    assert!(private.contains(r#""deferred_row_module":0"#), "{private}");
+    assert!(private.contains(r#""deferred_row_symbol":1"#), "{private}");
+    assert!(private.contains(r#""first_module":0,"first_offset":"#));
+    // An existing evidence file is never overwritten; nothing runs.
+    let again = report(&[
+        "--deferred-stops".as_ref(),
+        "--evidence".as_ref(),
+        evidence.0.as_os_str(),
+        input.0.as_os_str(),
+    ]);
+    assert!(again.contains(r#""reason":"evidence-exists""#), "{again}");
+    assert!(again.contains(r#""execution":"not-attempted""#));
+    assert_eq!(fs::read_to_string(&evidence.0).unwrap(), private);
+}
+
+#[test]
+fn the_step_budget_stops_the_run_before_the_import() {
+    let input = Temp::new(&build(call(slot())));
+    let text = report(&[
+        "--deferred-stops".as_ref(),
+        "--budget".as_ref(),
+        "2".as_ref(),
+        input.0.as_os_str(),
+    ]);
+    assert!(
+        text.contains(r#""class":"budget-exhausted","reason":"execution-limit","phase":"budget""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""step_budget":2,"#), "{text}");
+    assert!(text.contains(r#""private_evidence":false"#));
+}
+
+#[test]
+fn a_refused_link_never_executes() {
+    // A nonzero addend on the deferred function's slot refuses the link.
+    let mut spec = spec();
+    spec.relocs = vec![(1, 1)];
+    let input = Temp::new(&nw_loader::container::test_fixtures::bytes_with_addends(
+        &spec,
+        Role::Main,
+        &[8],
+    ));
+    let text = report(&["--deferred-stops".as_ref(), input.0.as_os_str()]);
+    assert!(
+        text.contains(r#""stage":"link","class":"refused-before-execution""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""execution":"not-attempted","first_instruction_reached":false"#));
+    assert!(text.contains(r#""stop_call_steps":0,"#));
+}
