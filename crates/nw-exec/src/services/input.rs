@@ -256,18 +256,21 @@ impl Local {
     /// | 10 | flags: `CONNECTED`, `INTERCEPTED` |
     /// | 11..16 | zero |
     /// | 16..24 | this handle's sample number, from 1 (u64) |
-    /// | 24..32 | `now_ns`, the guest monotonic time of the read (u64) |
+    /// | 24..32 | `now()`, the guest monotonic time of the read (u64) |
     ///
     /// Disconnected and intercepted reads have neutral controls.
+    /// `now` is called only for an open handle, before the device is
+    /// sampled; its failure ends the session.
     pub fn read(
         &mut self,
         handle: u64,
-        now_ns: u64,
+        now: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<Result<[u8; STATE_LEN], Errno>, Error> {
         let slot = match self.find(handle) {
             Ok(slot) => slot,
             Err(errno) => return Ok(Err(errno)),
         };
+        let now_ns = now()?;
         let (_, port) = self.profile.users[slot].ok_or(Error::Host)?;
         let source = self.source.as_mut().ok_or(Error::Host)?;
         let sample = source.sample(port)?;

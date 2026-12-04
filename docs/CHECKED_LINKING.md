@@ -62,11 +62,12 @@ TLS IDs are minted by that exact plan, not derived from supplied-module ordinals
 
 The concrete service catalog requires implemented status, a matching handler and
 exact signature. Complete abstract families must use one module/library/version
-scope: files; events; mutexes; the combined threads/keys/errno family; the
-POSIX-convention files (open, close, read, pread, lseek); and the separate thread
-teardown hook ([THREAD_EXIT_HOOK.md](THREAD_EXIT_HOOK.md)). The clock, static TLS
-address and process-exit families, and each of the four
-[module lifecycle](MODULE_LIFECYCLE.md) services, are families of their own. Mixed
+scope: the families of `catalog::family` (files; events; mutexes; the
+combined threads/keys/errno family; the POSIX clock; static TLS; process
+exit; the POSIX-convention files (open, close, read, pread, lseek); the
+thread teardown hook ([THREAD_EXIT_HOOK.md](THREAD_EXIT_HOOK.md)); each of the
+four [module lifecycle](MODULE_LIFECYCLE.md) services; local users; input
+devices; see STARTUP_SERVICES.md). Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a

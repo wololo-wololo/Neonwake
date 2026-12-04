@@ -36,7 +36,7 @@ fn fields(record: [u8; STATE_LEN]) -> (u32, [u8; 4], [u8; 2], u8, u64, u64) {
     )
 }
 fn read(l: &mut Local, handle: u64, now: u64) -> (u32, [u8; 4], [u8; 2], u8, u64, u64) {
-    fields(l.read(handle, now).unwrap().unwrap())
+    fields(l.read(handle, || Ok(now)).unwrap().unwrap())
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn sample_counter_overflow_is_a_host_failure() {
     let mut l = ready(&[(10, 0)], &[]);
     let h = l.open(10).unwrap();
     l.open[0].as_mut().unwrap().samples = u64::MAX;
-    assert_eq!(l.read(h, 0), Err(Error::Host));
+    assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
 }
 
 #[test]
@@ -129,13 +129,13 @@ fn handles_are_per_user_and_never_reused() {
     assert_eq!(l.open(20), Ok(2));
     assert_eq!(l.close(1), Ok(0));
     assert_eq!(l.close(1), Err(Errno::EBADF));
-    assert_eq!(l.read(1, 0), Ok(Err(Errno::EBADF)));
+    assert_eq!(l.read(1, || Ok(0)), Ok(Err(Errno::EBADF)));
     assert_eq!(l.open(10), Ok(3));
     // The closed handle stays dead after its user reopened.
-    assert_eq!(l.read(1, 0), Ok(Err(Errno::EBADF)));
+    assert_eq!(l.read(1, || Ok(0)), Ok(Err(Errno::EBADF)));
     for bad in [0, 4, u64::MAX, 1 << 32 | 3] {
         assert_eq!(l.close(bad), Err(Errno::EBADF));
-        assert_eq!(l.read(bad, 0), Ok(Err(Errno::EBADF)));
+        assert_eq!(l.read(bad, || Ok(0)), Ok(Err(Errno::EBADF)));
     }
     assert_eq!(l.close(2), Ok(0));
     assert_eq!(l.close(3), Ok(0));
@@ -146,7 +146,7 @@ fn handle_exhaustion_is_eagain() {
     let mut l = ready(&[(10, 0)], &[]);
     l.next = u32::MAX;
     assert_eq!(l.open(10), Err(Errno::EAGAIN));
-    assert_eq!(l.read(u64::from(u32::MAX), 0), Ok(Err(Errno::EBADF)));
+    assert_eq!(l.read(u64::from(u32::MAX), || Ok(0)), Ok(Err(Errno::EBADF)));
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn host_source_failures_end_the_session_not_the_guest_call() {
         let mut l = Local::new(Profile::new(&[(1, 0)]).unwrap(), Some(Box::new(source)));
         l.input_init().unwrap();
         let h = l.open(1).unwrap();
-        assert_eq!(l.read(h, 0), Err(Error::Host));
+        assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
     }
     // Undefined bits are refused while unfocused too.
     let mut l = Local::new(
@@ -308,7 +308,7 @@ fn host_source_failures_end_the_session_not_the_guest_call() {
     );
     l.input_init().unwrap();
     let h = l.open(1).unwrap();
-    assert_eq!(l.read(h, 0), Err(Error::Host));
+    assert_eq!(l.read(h, || Ok(0)), Err(Error::Host));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -381,4 +381,15 @@ mod host {
         }
         assert_eq!(host.sample(PORTS), Err(Error::Host));
     }
+}
+
+#[test]
+fn the_clock_is_read_only_for_an_open_handle() {
+    let mut l = ready(&[(10, 0)], &[]);
+    let never = || -> Result<u64, Error> { panic!("clock read for a bad handle") };
+    assert_eq!(l.read(1, never), Ok(Err(Errno::EBADF)));
+    let h = l.open(10).unwrap();
+    assert_eq!(l.read(h, || Err(Error::Host)), Err(Error::Host));
+    // The failed clock read consumed no sample.
+    assert_eq!(read(&mut l, h, 3).4, 1);
 }

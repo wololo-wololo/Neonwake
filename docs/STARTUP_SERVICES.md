@@ -1898,9 +1898,30 @@ Relative deadlines must fit the guest clock's u64 nanosecond domain.
 
 `services::input` holds the user and device provider state (`Local`), the
 host input source (`Host`, XInput on Windows x86-64) and deterministic
-authored fixtures (`Fixture`). No `Service` is bound to it yet: the
-abstract services and their dispatcher wiring follow in their own slice,
-after the family mask that #132 replaces. Every record below is
+authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
+session; without it there is no user and no input source. Two abstract
+families serve it (led by `UserInitialize` and `InputInitialize`, each admitted only
+complete in one scope, over the #132 `u64` family mask):
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `UserInitialize` | none | 0 |
+| `UserInitial` | user id (`Out`, 4 bytes) | 0 |
+| `UserList` | list (`Out`, 16 bytes) | user count |
+| `InputInitialize` | none | 0 |
+| `InputOpen` | user id (u32) | device handle (i64) |
+| `InputClose` | handle (u64) | 0 |
+| `InputRead` | handle (u64), state (`Out`, 32 bytes) | 0 |
+
+Outputs are non-null and checked before the provider runs, so a bad
+record is EFAULT and consumes no device sample. Decode and the write
+share one service access, so the write-time recheck cannot fault; if it
+did after a sample was taken, the session ends rather than lose the
+sample. `InputOpen` does not need `UserInitialize`: the two families are
+independent, and it accepts any profile user id. The clock is read only
+for an open handle. Errors are the negated
+codes of the operation table below. `InputRead` stamps the guest
+monotonic clock. Every record below is
 Neonwake's own authored layout; the private requirement matrix maps a
 console import to one only with exact evidence, and an unproven console
 record stays refused (its import stays `Unsupported` or missing). No UI
@@ -1971,7 +1992,8 @@ checked before allocation); building one is O(F) time and memory.
 
 ### Limits
 
-- Not bound to any import or `Service` yet; no ABI is claimed.
+- The services are Neonwake's abstract ABI; no console import is bound to
+  one, and no console ABI is claimed.
 - Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
   touch, light, vibration or other host. No window owns the focus flag
   yet, so the host source reads intercepted until one does.

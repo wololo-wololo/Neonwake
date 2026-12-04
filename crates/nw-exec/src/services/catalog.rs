@@ -58,6 +58,8 @@ const fn family(service: Service) -> Service {
         SystemModuleUnload => SystemModuleUnload,
         ImageLoadStart => ImageLoadStart,
         ImageStopUnload => ImageStopUnload,
+        UserInitialize | UserInitial | UserList => UserInitialize,
+        InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in
