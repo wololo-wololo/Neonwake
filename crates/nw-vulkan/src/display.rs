@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nw_memory::{BackingId, ByteRange, GuestVa, Mapping, Memory};
+use nw_memory::{BackingId, ByteRange, CpuLease, GuestVa, Memory};
 
 use crate::schedule::{self, Observer, Published, Status, Token};
 
@@ -249,10 +249,11 @@ struct Group {
     count: usize,
 }
 
-/// A buffer's guest range and its canonical bytes.
+/// A buffer's guest range and its canonical bytes. The mapping that holds the
+/// range is looked up at each capture: a topology edit of other pages of the
+/// same mapping replaces its handle but keeps these bytes (docs/DIRECT_MEMORY.md).
 #[derive(Clone, Copy)]
 struct Target {
-    mapping: Mapping,
     range: ByteRange,
     backing: BackingId,
     offset: usize,
@@ -317,16 +318,36 @@ fn blank() -> Frame {
     }
 }
 
-/// Reads the buffer's current canonical bytes under a read lease.
+/// Leases the one live mapping that holds `range` for reading, and returns
+/// the lease with the canonical backing, its version and the backing offset
+/// of `range`. O(log M) for M mappings. Refused with `Memory(Busy)` while a
+/// publication or a CPU writer owns the backing.
+fn lease_range(
+    memory: &Memory,
+    range: ByteRange,
+) -> Result<(CpuLease, BackingId, u64, usize), Error> {
+    let mapping = memory.resolve(range)?;
+    let lease = memory.try_lease_read(mapping)?;
+    let (backing, version) = lease.backing_version()?;
+    let relative = range.start().0 - mapping.range().start().0;
+    let offset = usize::try_from(relative)
+        .ok()
+        .and_then(|r| lease.backing_offset().checked_add(r))
+        .ok_or(Error::Capacity)?;
+    Ok((lease, backing, version, offset))
+}
+
+/// Reads the buffer's current canonical bytes under a read lease, through
+/// whichever mapping holds its range now. Bytes of another backing or offset
+/// are `Stale`.
 fn read_current(
     memory: &Memory,
     spare: &mut Vec<Vec<u8>>,
     target: Target,
     attributes: Attributes,
 ) -> Result<Frame, Error> {
-    let lease = memory.try_lease_read(target.mapping)?;
-    let (backing, version) = lease.backing_version()?;
-    if backing != target.backing {
+    let (lease, backing, version, offset) = lease_range(memory, target.range)?;
+    if backing != target.backing || offset != target.offset {
         return Err(Error::Stale);
     }
     let mut pixels = spare.pop().unwrap_or_default();
@@ -469,16 +490,8 @@ impl<S: Screen> Display<S> {
     /// CPU writer owns the backing.
     fn resolve(&self, address: GuestVa, bytes: usize) -> Result<Target, Error> {
         let range = ByteRange::new(address, bytes as u64)?;
-        let mapping = self.memory.resolve(range)?;
-        let lease = self.memory.try_lease_read(mapping)?;
-        let (backing, _) = lease.backing_version()?;
-        let relative = address.0 - mapping.range().start().0;
-        let offset = usize::try_from(relative)
-            .ok()
-            .and_then(|r| lease.backing_offset().checked_add(r))
-            .ok_or(Error::Capacity)?;
+        let (_, backing, _, offset) = lease_range(&self.memory, range)?;
         Ok(Target {
-            mapping,
             range,
             backing,
             offset,

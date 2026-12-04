@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use nw_memory::{Backend, Protection};
+use nw_memory::{Backend, Mapping, Protection};
 
 use super::*;
 use crate::schedule::tests::Fake;
@@ -615,6 +615,87 @@ fn a_producer_cancelled_without_publishing_skips_only_its_flip() {
         f.display.pump(&f.core),
         Err(Error::Producer(schedule::Error::DeviceLost))
     );
+}
+
+#[test]
+fn buffers_follow_their_canonical_bytes_across_unrelated_topology_edits() {
+    let mut f = fixture(2);
+    f.memory
+        .write_exact(GuestVa(BASE), &pixels(0x0707_0707))
+        .unwrap();
+    let backing = f.version().0;
+    // As a direct-memory edit of the second buffer's pages does: the area's
+    // one mapping is replaced by pieces with the same backing and offsets,
+    // and the first buffer's piece gets a new mapping handle.
+    f.memory.unmap(f.mapping).unwrap();
+    let piece = |at: u64, protection| {
+        f.memory
+            .map(
+                ByteRange::new(GuestVa(BASE + at), BUFFER).unwrap(),
+                backing,
+                at,
+                protection,
+            )
+            .unwrap()
+    };
+    let first = piece(0, Protection::ReadWrite);
+    let second = piece(BUFFER, Protection::Read);
+    f.mapping = first;
+    // Current bytes, and bytes read at a producer's publication.
+    f.flip(Some(0), FlipSource::Current, 1);
+    let token = f.fill_bytes(BASE, BUFFER / 2, 0x0808_0808);
+    f.flip(Some(0), FlipSource::After(token), 2);
+    f.complete();
+    f.pump();
+    let status = f.release(2);
+    assert_eq!((status.completed, status.skipped), (2, 0));
+    let shown = &f.display.screen().shown;
+    assert_eq!(shown[0].2, pixels(0x0707_0707));
+    let half = BUFFER as usize / 2;
+    assert_eq!(&shown[1].2[..half], &pixels(0x0808_0808)[..half]);
+    assert_eq!(&shown[1].2[half..], &pixels(0x0707_0707)[half..]);
+
+    // Other bytes at the buffer's address are refused, not shown.
+    let request = |index| FlipRequest {
+        index: Some(index),
+        source: FlipSource::Current,
+        argument: 0,
+    };
+    f.memory.unmap(second).unwrap();
+    let moved = f
+        .memory
+        .map(
+            ByteRange::new(GuestVa(BASE + BUFFER), BUFFER).unwrap(),
+            backing,
+            0,
+            Protection::Read,
+        )
+        .unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(1), &f.core),
+        Err(Error::Stale)
+    );
+    f.memory.unmap(moved).unwrap();
+    let other_backing = f.memory.allocate(BUFFER as usize).unwrap();
+    let foreign = f
+        .memory
+        .map(
+            ByteRange::new(GuestVa(BASE + BUFFER), BUFFER).unwrap(),
+            other_backing,
+            0,
+            Protection::Read,
+        )
+        .unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(1), &f.core),
+        Err(Error::Stale)
+    );
+    f.memory.unmap(foreign).unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(1), &f.core),
+        Err(Error::Memory(nw_memory::Error::OutOfBounds))
+    );
+    assert_eq!(f.display.status().submitted, 2);
 }
 
 #[test]
