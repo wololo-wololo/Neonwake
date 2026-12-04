@@ -31,6 +31,7 @@ const FILE_NIDS: [&[u8]; 7] = [
 const GUARD_NID: &[u8] = b"GUARDOBJECT";
 const NAME_NID: &[u8] = b"PROGRAMNAME";
 const OBJECTS: u64 = 0x7000_0000;
+const WORKSPACE: usize = 1 << 20;
 static GUARD: [u8; GUARD_BYTES] = {
     let mut g = [0; GUARD_BYTES];
     let mut i = 0;
@@ -63,7 +64,7 @@ fn services_covering(coverage: &[Coverage]) -> Catalog {
         coverage,
         &[],
         &[],
-        1 << 20,
+        WORKSPACE,
     )
     .unwrap()
 }
@@ -87,7 +88,7 @@ fn values(argv0: &'static [u8]) -> ObjectValues<'static> {
 }
 fn catalog() -> Catalog {
     services()
-        .with_objects(&entries(), values(b"/app0/sub/run.bin"))
+        .with_objects(&entries(), values(b"/app0/sub/run.bin"), WORKSPACE)
         .unwrap()
 }
 fn layout() -> Layout {
@@ -303,7 +304,7 @@ fn missing_invented_or_ambiguous_objects_refuse() {
     ];
     for (name, entries, values, expected) in cases {
         assert_eq!(
-            services().with_objects(&entries, values).err(),
+            services().with_objects(&entries, values, WORKSPACE).err(),
             Some(expected),
             "{name}"
         );
@@ -313,7 +314,20 @@ fn missing_invented_or_ambiguous_objects_refuse() {
         guard: Some(&zero_word),
         argv0: Some(b"x"),
     };
-    services().with_objects(&name_only, refused_value).unwrap();
+    services()
+        .with_objects(&name_only, refused_value, WORKSPACE)
+        .unwrap();
+    // The objects' tables and name string count against the same cap as the
+    // services: one byte less than the total refuses.
+    let total = catalog().workspace_bound();
+    let fits = services().with_objects(&entries(), values(b"/app0/sub/run.bin"), total);
+    assert_eq!(fits.unwrap().workspace_bound(), total);
+    assert_eq!(
+        services()
+            .with_objects(&entries(), values(b"/app0/sub/run.bin"), total - 1)
+            .err(),
+        Some(Error::Limit)
+    );
 }
 
 #[test]
@@ -355,7 +369,7 @@ fn guest_definitions_of_a_claimed_object_conflict_before_storage() {
     let inputs = pair(&a, &provider);
     // No module coverage here, so only the object claim can conflict.
     let with_object = services_covering(&[])
-        .with_objects(&entries()[..1], values(b"x"))
+        .with_objects(&entries()[..1], values(b"x"), WORKSPACE)
         .unwrap();
     assert_eq!(
         link(&inputs, with_object).unwrap_err().cause,

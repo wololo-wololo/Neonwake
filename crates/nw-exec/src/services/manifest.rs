@@ -322,7 +322,7 @@ pub fn parse_with(
             if objects.is_empty() {
                 Ok(catalog)
             } else {
-                catalog.with_objects(&objects, values)
+                catalog.with_objects(&objects, values, workspace)
             }
         })
         .map_err(ManifestError::Catalog)

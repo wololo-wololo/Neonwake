@@ -404,18 +404,25 @@ impl Catalog {
     /// Add the qualified data objects (docs/RUNTIME_DATA_IMPORTS.md) with
     /// their explicit initial values, replacing any earlier set, and mint a new
     /// generation so no earlier token selects anything here. Refuses with
-    /// `Conflict` when an object key equals a service provider key, plus the
-    /// refusals of each entry's own checks (see `ObjectValues`).
+    /// `Conflict` when an object key equals a service provider key, `Limit`
+    /// when the catalog's accounted workspace would exceed `workspace` (the
+    /// same cap as `new`), plus the refusals of each entry's own checks (see
+    /// `ObjectValues`).
     pub fn with_objects(
         mut self,
         entries: &[(ProviderKey<'static>, DataObject)],
         values: ObjectValues<'_>,
+        workspace: usize,
     ) -> Result<Self, Error> {
         let objects = objects::Objects::new(entries, values)?;
         if entries.iter().any(|(k, _)| self.registry.find(*k).is_ok()) {
             return Err(Error::Conflict);
         }
-        self.workspace = self.workspace - self.objects.workspace() + objects.workspace();
+        let total = self.workspace - self.objects.workspace() + objects.workspace();
+        if total > workspace {
+            return Err(Error::Limit);
+        }
+        self.workspace = total;
         self.objects = objects;
         self.generation = NEXT_GENERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
