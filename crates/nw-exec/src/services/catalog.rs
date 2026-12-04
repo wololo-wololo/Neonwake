@@ -112,7 +112,9 @@ const fn family(service: Service) -> Service {
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         PosixOpen | PosixClose | PosixRead | PosixPread | PosixLseek => PosixOpen,
-        ThreadExitHookSet => ThreadExitHookSet,
+        ThreadExitHookSet | ModuleCleanupQueryHookSet | ModuleCleanupNoticeHookSet => {
+            ThreadExitHookSet
+        }
         // Each lifecycle service is its own family: a title may import any
         // one of them without the others (docs/MODULE_LIFECYCLE.md).
         SystemModuleLoad => SystemModuleLoad,

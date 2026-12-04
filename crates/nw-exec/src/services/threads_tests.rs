@@ -1621,6 +1621,33 @@ fn failed_creates_leave_no_object_behind() {
     d.close_clean();
 }
 
+/// Without an owning Machine there is no code admission, so every teardown
+/// hook registration is refused and the guest is never answered.
+#[test]
+fn teardown_hook_registrations_need_a_machine() {
+    for service in [
+        Service::ThreadExitHookSet,
+        Service::ModuleCleanupQueryHookSet,
+        Service::ModuleCleanupNoticeHookSet,
+    ] {
+        let mut d = Driver::new(Limits::DEFAULT);
+        let main = d.main(move |g| {
+            g.call(service, &[E_RET])?;
+            panic!("{service:?} must not answer without a Machine");
+        });
+        assert_eq!(
+            d.run_while(|_| !main.worker.is_finished()),
+            Err(Error::UnsupportedProfile)
+        );
+        assert_eq!(d.coordinator.failure(), Some(Error::UnsupportedProfile));
+        assert!(matches!(
+            main.worker.join().unwrap(),
+            Err(End::Fail(Error::Closed))
+        ));
+        d.join_workers();
+    }
+}
+
 #[test]
 fn static_tls_plain_attachment_has_no_resolver_authority() {
     let mut d = Driver::new(Limits::DEFAULT);
@@ -1781,7 +1808,7 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
         Ok(Reply::Exit { value: 7 }),
         "no hook yet: its exit calls none"
     );
-    threads.hook = Some(GuestVa(0x4000));
+    threads.hooks[TeardownHook::Thread as usize] = Some(GuestVa(0x4000));
     let mut asked = Vec::new();
     // Slot 0's end is already posted: the coordinator refuses its exit call
     // with OutOfOrder, which leaves it unarmed rather than failing.
@@ -1793,10 +1820,10 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
             Ok(())
         }
     };
-    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(threads.arm(TeardownHook::Thread, &mut call_at_exit), Ok(()));
     // Arming again asks only the unarmed live slot: an armed thread keeps
     // the coordinator's mark it already has.
-    assert_eq!(threads.arm(&mut call_at_exit), Ok(()));
+    assert_eq!(threads.arm(TeardownHook::Thread, &mut call_at_exit), Ok(()));
     assert_eq!(asked, [0, 1, 0], "an exit that began is not armed again");
     // The posted end ended before the hook existed: no refusal, no call.
     assert_eq!(threads.exited(&mut waits, gone.raw(), Ok(1)), Ok(0));
@@ -1827,7 +1854,102 @@ fn a_registered_hook_arms_only_threads_that_can_still_run_it() {
     // The arming callback's errors are returned.
     let mut fresh = Threads::new();
     attach(&mut fresh, &mut waits, 4);
-    assert_eq!(fresh.arm(|_| Err(Error::Closed)), Err(Error::Closed));
+    assert_eq!(
+        fresh.arm(TeardownHook::Thread, |_| Err(Error::Closed)),
+        Err(Error::Closed)
+    );
+}
+
+/// A module cleanup hook is never called by a thread's end, so its
+/// registration arms only the main thread (whose return is then refused):
+/// workers, including ones attached later, keep ending without the protocol.
+/// Each service maps to its own hook kind; only the thread hook arms workers.
+#[test]
+fn a_module_cleanup_hook_arms_only_the_main_thread() {
+    use TeardownHook::{Notice, Query, Thread};
+    let kinds = [
+        Service::ThreadExitHookSet,
+        Service::ModuleCleanupQueryHookSet,
+        Service::ModuleCleanupNoticeHookSet,
+    ]
+    .map(Service::teardown_hook);
+    assert_eq!(kinds, [Some(Thread), Some(Query), Some(Notice)]);
+    assert_eq!(Service::ThreadExit.teardown_hook(), None);
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let slot = |i| ParticipantId::for_test(i);
+    let attach = |threads: &mut Threads, waits: &mut Waits<u32>, i, main| {
+        threads
+            .attach(waits, slot(i), GuestVa(0x80), true, main)
+            .unwrap()
+    };
+    for kind in [Query, Notice] {
+        let mut threads = Threads::new();
+        let worker = attach(&mut threads, &mut waits, 0, false);
+        let main = attach(&mut threads, &mut waits, 1, true);
+        assert_eq!(threads.hooked_main(slot(1)), Ok(false), "none registered");
+        threads.hooks[kind as usize] = Some(GuestVa(0x4000));
+        let mut asked = Vec::new();
+        let call_at_exit = |p: ParticipantId| {
+            asked.push(p.index());
+            Ok(())
+        };
+        assert_eq!(threads.arm(kind, call_at_exit), Ok(()));
+        assert_eq!(asked, [1], "only the main slot gets an exit call");
+        assert_eq!(threads.hooked_main(slot(1)), Ok(true));
+        assert_eq!(threads.hooked_main(slot(0)), Ok(false));
+        // No hook is due on any exit: the thread hook is not registered.
+        assert_eq!(threads.begin_exit(slot(0), 4), Ok(Reply::Exit { value: 4 }));
+        assert_eq!(threads.exited(&mut waits, worker.raw(), Ok(4)), Ok(0));
+        let late = attach(&mut threads, &mut waits, 2, false);
+        assert_eq!(threads.exited(&mut waits, late.raw(), Ok(5)), Ok(0));
+        // The armed main thread's end without its exit protocol is refused.
+        assert_eq!(
+            threads.exited(&mut waits, main.raw(), Ok(6)),
+            Err(Error::UnsupportedProfile)
+        );
+    }
+}
+
+/// A module cleanup registration that cannot arm the main thread is
+/// refused: its end is already posted (`OutOfOrder`), its exit began, or
+/// there is no main thread. The thread hook accepts all three, as before.
+#[test]
+fn a_module_cleanup_hook_is_refused_when_the_main_thread_cannot_be_armed() {
+    let mut waits: Waits<u32> = Waits::new(Limits::DEFAULT);
+    let slot = |i| ParticipantId::for_test(i);
+    for case in 0..3 {
+        for kind in [
+            TeardownHook::Query,
+            TeardownHook::Notice,
+            TeardownHook::Thread,
+        ] {
+            let mut threads = Threads::new();
+            threads
+                .attach(&mut waits, slot(0), GuestVa(0x80), true, false)
+                .unwrap();
+            if case < 2 {
+                threads
+                    .attach(&mut waits, slot(1), GuestVa(0x80), true, true)
+                    .unwrap();
+            }
+            if case == 1 {
+                assert_eq!(threads.begin_exit(slot(1), 0), Ok(Reply::Exit { value: 0 }));
+            }
+            let posted = |p: ParticipantId| {
+                if case == 0 && p.index() == 1 {
+                    Err(Error::OutOfOrder)
+                } else {
+                    Ok(())
+                }
+            };
+            let expected = if kind.arms_workers() {
+                Ok(())
+            } else {
+                Err(Error::UnsupportedProfile)
+            };
+            assert_eq!(threads.arm(kind, posted), expected, "case {case} {kind:?}");
+        }
+    }
 }
 
 /// #136: the user and input services end to end, over the same catalog.

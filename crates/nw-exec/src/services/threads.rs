@@ -84,8 +84,28 @@ pub(super) struct Threads {
     records: BTreeMap<Handle, Record>,
     pub(super) keys: Keys,
     pub(super) pending: Vec<Pending>,
-    /// The process-wide thread teardown hook (`ThreadExitHookSet`).
-    pub(super) hook: Option<GuestVa>,
+    /// The registered process-wide teardown hooks, by [`TeardownHook`].
+    pub(super) hooks: [Option<GuestVa>; TeardownHook::COUNT],
+}
+
+/// A process-wide teardown hook a runtime registers once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TeardownHook {
+    /// Called on each later exiting thread (`ThreadExitHookSet`).
+    Thread,
+    /// Module cleanup query hook (`ModuleCleanupQueryHookSet`): never called.
+    Query,
+    /// Module cleanup notice hook (`ModuleCleanupNoticeHookSet`): never called.
+    Notice,
+}
+
+impl TeardownHook {
+    const COUNT: usize = 3;
+    /// Whether a thread's end calls this hook, so that registering it arms
+    /// every live thread rather than only the main thread.
+    pub(super) const fn arms_workers(self) -> bool {
+        matches!(self, Self::Thread)
+    }
 }
 
 /// A wait-table error that a thread operation cannot cause: a driver bug.
@@ -100,7 +120,7 @@ impl Threads {
             records: BTreeMap::new(),
             keys: Keys::new(),
             pending: Vec::new(),
-            hook: None,
+            hooks: [None; TeardownHook::COUNT],
         }
     }
 
@@ -150,7 +170,7 @@ impl Threads {
                 exit: None,
                 main: false,
                 hook_due: None,
-                armed: self.hook.is_some(),
+                armed: self.thread_hook().is_some(),
             },
         );
     }
@@ -223,32 +243,52 @@ impl Threads {
     pub(super) fn main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
         Ok(self.record(participant)?.main)
     }
-    /// Whether the calling participant is the main thread while a
-    /// teardown hook is registered. O(log T).
-    pub(super) fn hooked_main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
-        Ok(self.hook.is_some() && self.main(participant)?)
+    /// The registered thread teardown hook.
+    pub(super) fn thread_hook(&self) -> Option<GuestVa> {
+        self.hooks[TeardownHook::Thread as usize]
     }
-    /// Arms every bound thread whose exit has not begun and that is not
-    /// armed yet, giving its slot an exit call with `call_at_exit`
+    /// Whether the calling participant is the main thread while any
+    /// teardown hook (thread or module cleanup) is registered. O(log T).
+    pub(super) fn hooked_main(&mut self, participant: ParticipantId) -> Result<bool, Error> {
+        let hooked = self.hooks.iter().any(Option::is_some);
+        Ok(hooked && self.main(participant)?)
+    }
+    /// Arms the threads a `kind` registration needs: every bound thread
+    /// whose exit has not begun and that is not armed yet, or only the main
+    /// thread if no thread end calls `kind`. Each gets an exit call with
+    /// `call_at_exit`
     /// ([`Coordinator::call_at_exit`](crate::coordinator::Coordinator::call_at_exit)).
     /// Its `OutOfOrder` means the slot's end is already posted: that thread
-    /// stays unarmed. Any other error is returned. O(P log T) for P
-    /// participant slots.
+    /// stays unarmed. Any other error is returned.
+    ///
+    /// A hook that no thread end calls is armed only for the main thread's
+    /// return, its unproven process-exit call. If the main thread cannot be
+    /// armed (its end is posted, its exit began, or it is gone), that call
+    /// may already be under way, so the registration is
+    /// `UnsupportedProfile`. O(P log T) for P participant slots.
     pub(super) fn arm(
         &mut self,
+        kind: TeardownHook,
         mut call_at_exit: impl FnMut(ParticipantId) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let workers = kind.arms_workers();
+        let mut main_armed = false;
         for thread in self.by_slot.iter().flatten() {
             let record = self.records.get_mut(thread).ok_or(Error::Host)?;
-            if record.exit.is_none() && !record.armed {
+            if record.exit.is_none() && !record.armed && (record.main || workers) {
                 record.armed = match call_at_exit(record.slot) {
                     Ok(()) => true,
                     Err(Error::OutOfOrder) => false,
                     Err(error) => return Err(error),
                 };
             }
+            main_armed |= record.main && record.armed;
         }
-        Ok(())
+        if workers || main_armed {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedProfile)
+        }
     }
     /// Begins the calling thread's exit with `value` (a `ThreadExit` call,
     /// or the end of its entry, `Call::Exiting`) and returns its first
@@ -262,7 +302,7 @@ impl Threads {
         participant: ParticipantId,
         value: u64,
     ) -> Result<Reply, Error> {
-        let hook = self.hook;
+        let hook = self.thread_hook();
         let record = self.record(participant)?;
         if record.exit.is_some() {
             return Err(Error::ExitInDestructor);
