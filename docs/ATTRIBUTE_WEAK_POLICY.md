@@ -70,16 +70,27 @@ untyped references are not admitted as absent. Guest code reaching a zero
 JUMP_SLOT without first testing its GOT entry would fault at address zero; the
 observed uses test it.
 
+`patches::check_absent_weak_uses` applies the same admission rule, through one
+shared predicate, to every relocation use of an `AbsentWeak` row without building
+patches, so it can run while other rows are still unresolved. Inspection admits
+only 64-bit, GLOB_DAT and JUMP_SLOT relocations against a function symbol (`NONE`
+and `RELATIVE` need symbol zero, and a TLS kind that names a symbol needs a TLS
+symbol), so a nonzero addend is
+the only inadmissible absent-weak use that reaches it.
+
 `BindingPlan::weak_summary` counts weak rows by result and `services::summarize`
 adds `weak_resolver_symbols` and `absent_weak_symbols`, so reports use the link's
 own rules. Proven-absent rows are not unresolved.
 
 ## Startup record
 
-`startup-check` now emits a 112-byte `NWSTART3` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md))
-with `attribute_gate`, `admitted_attribute_records`, `weak_bound_records`,
+`startup-check` emits the 160-byte `NWSTART5` record ([STARTUP_ATTEMPT.md](STARTUP_ATTEMPT.md),
+[support imports](SUPPORT_IMPORTS.md)) with `attribute_gate`,
+`admitted_attribute_records`, `weak_gate`, `weak_bound_records`,
 `weak_absent_records` and `weak_blocked_records`, evaluated from the same
-classifiers before, and independently of, the dependency gate.
+classifiers before, and independently of, the dependency gate. The weak gate
+reports a strict-plan refusal or an inadmissible absent-weak use as a typed
+code instead of zero counts ([acceptance audit](ATTRIBUTE_WEAK_ACCEPTANCE.md)).
 
 ## Costs
 
@@ -87,7 +98,9 @@ For D declarations, A attribute records, S symbols and W weak rows without a
 candidate: attribute classification is O(D log D + A log D) time and O(D + A)
 memory (A, D <= 16,384, charged to the link workspace before use); the scope
 index is O(D log D) inside the preflight budget plus O(log D) per weak row; weak
-binding and the weak summary are O(S). No pass is nested over another.
+binding, `patches::check_absent_weak_uses` (`O(R)` time for `R` relocation
+records and `O(1)` memory), and the weak summary are O(S) + O(R). No pass is
+nested over another.
 
 ## Validation
 
@@ -100,9 +113,14 @@ supplied symbols), unproven scopes (none, other versions, missing library scope,
 two module scopes), weak object and untyped references, missing strong symbols,
 hidden same-identity definitions, a library scope exported twice, conflicting
 guest-absence and catalog authorities, absent-weak patches for each admitted kind and
-for nonzero addends, catalog binding of an implemented weak reference and refusal
-without one, and the `startup-check` record including gate reporting while the
-dependency gate refuses. Compiled mutation and review results are recorded with
+for nonzero addends (targets prefilled with a nonzero sentinel), the absent-weak
+use check agreeing with the link for every admitted kind and addend and refusing
+beside an unrelated unresolved row, the addresses written for weak references
+bound to global and weak protected candidates and for a module's reference to its
+own protected weak definition, catalog binding of an implemented weak reference
+(including the entry written) and refusal without one, and the `startup-check`
+record including attribute and weak gate reporting, each weak gate code and
+strict-plan refusal, while the dependency gate refuses. Compiled mutation and review results are recorded with
 the change.
 
 ## Not proven

@@ -628,18 +628,19 @@ fn geometry(module: &NggModule, wave: u32) -> TranslateOptions {
     options
 }
 
-/// Paired: a lowering the policy and launch checks run before refusing.
-const PAIRED: MeshLowering = MeshLowering {
-    wave: WaveLowering::Paired,
+/// Native wave32 for a wave64 stage: a lowering the policy and launch
+/// checks run before refusing.
+const REFUSED: MeshLowering = MeshLowering {
+    wave: WaveLowering::Native { subgroup: 32 },
     waves: 1,
 };
 
 /// What a request that passes every check but the lowering fails with.
-const PAIRED_ERROR: Error = Error::MeshLowering(WaveLowering::Paired);
+const REFUSED_ERROR: Error = Error::MeshLowering(WaveLowering::Native { subgroup: 32 });
 
 /// The error of a mesh request for `module` with `options`, lowered
-/// [`PAIRED`]: a request that passes every other check fails with
-/// [`PAIRED_ERROR`].
+/// [`REFUSED`]: a request that passes every other check fails with
+/// [`REFUSED_ERROR`].
 fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
     let code = program(7);
     let (mem, mapping) = fixture(&code);
@@ -652,7 +653,7 @@ fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
             options,
             Lowering::Mesh {
                 ngg: module,
-                mesh: PAIRED,
+                mesh: REFUSED,
             },
         )
         .err();
@@ -663,7 +664,8 @@ fn mesh_error(options: &TranslateOptions, module: NggModule) -> Option<Error> {
 }
 
 /// A mesh request must match the stage's translation and launch, then its
-/// lowering is checked: only Native wave64 with 1..=4 waves is implemented.
+/// lowering is checked: only Native wave64 and Paired with 1..=4 waves are
+/// implemented.
 #[test]
 fn mesh_requests_are_checked_and_refused() {
     let module = ngg().module;
@@ -709,7 +711,7 @@ fn mesh_requests_are_checked_and_refused() {
     float.float.ieee = true;
     let request = geometry(&float, 64);
     assert!(request.float_mode.ieee);
-    assert_eq!(mesh_error(&request, float), Some(PAIRED_ERROR));
+    assert_eq!(mesh_error(&request, float), Some(REFUSED_ERROR));
     // At most the user SGPRs RSRC2_GS loads.
     assert_eq!(
         mesh_error(
@@ -741,32 +743,50 @@ fn mesh_requests_are_checked_and_refused() {
         assert_ne!(options, launch);
         assert_eq!(mesh_error(&options, module), Some(Error::NggLaunch));
     }
-    assert_eq!(mesh_error(&launch, module), Some(PAIRED_ERROR));
-    // Only Native with the stage's wave size, and 1..=4 waves of 64.
+    assert_eq!(mesh_error(&launch, module), Some(REFUSED_ERROR));
+    // Only Native with the stage's wave size or Paired, and 1..=4 waves
+    // of 64.
     let native = |subgroup, waves| MeshLowering {
         wave: WaveLowering::Native { subgroup },
         waves,
     };
+    let paired = |waves| MeshLowering {
+        wave: WaveLowering::Paired,
+        waves,
+    };
+    let other = |wave| MeshLowering { wave, waves: 1 };
     for (mesh, error) in [
         (
             native(32, 1),
             Error::MeshLowering(WaveLowering::Native { subgroup: 32 }),
         ),
         (
-            MeshLowering {
-                wave: WaveLowering::LaneWave,
-                waves: 1,
-            },
+            other(WaveLowering::LaneWave),
             Error::MeshLowering(WaveLowering::LaneWave),
+        ),
+        (
+            other(WaveLowering::QuadWave),
+            Error::MeshLowering(WaveLowering::QuadWave),
         ),
         (native(64, 0), Error::MeshWaves(0)),
         (native(64, 5), Error::MeshWaves(5)),
+        (paired(0), Error::MeshWaves(0)),
+        (paired(5), Error::MeshWaves(5)),
     ] {
         assert_eq!(check_mesh_lowering(&module, mesh), Err(error), "{mesh:?}");
     }
     for waves in 1..=4 {
         assert!(check_mesh_lowering(&module, native(64, waves)).is_ok());
+        assert!(check_mesh_lowering(&module, paired(waves)).is_ok());
     }
+    // Paired pairs the lanes of a wave64 stage only.
+    let mut wave32 = module;
+    wave32.wave = WaveSize::Wave32;
+    assert_eq!(
+        check_mesh_lowering(&wave32, paired(1)),
+        Err(Error::MeshLowering(WaveLowering::Paired))
+    );
+    assert!(check_mesh_lowering(&wave32, native(32, 1)).is_ok());
     // No mesh shape for what check_mesh refuses by output type.
     for (output, field, value) in [
         (OutputPrimitive::PointList, "PA_SU_POINT_SIZE", 0),
@@ -905,7 +925,7 @@ fn mesh_policy_rejections_name_their_field() {
         change(&mut module);
         assert_eq!(
             mesh_error(&geometry(&module, 64), module),
-            Some(PAIRED_ERROR)
+            Some(REFUSED_ERROR)
         );
     };
     accepted(&|_| {});
@@ -1004,7 +1024,10 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
     for mesh in [
         MeshLowering { waves: 1, ..native },
         MeshLowering { waves: 4, ..native },
-        PAIRED,
+        MeshLowering {
+            wave: WaveLowering::Paired,
+            ..native
+        },
         MeshLowering {
             wave: WaveLowering::Native { subgroup: 32 },
             ..native
@@ -1023,11 +1046,11 @@ fn the_mesh_key_is_the_module_part_of_the_stage() {
     }
 }
 
-/// A Native mesh request compiles through the cache, keyed by its waves:
-/// the same request hits, another wave count is another variant of the
-/// same code.
+/// A mesh request compiles through the cache, keyed by its lowering and
+/// waves: the same request hits, another wave count or lowering is another
+/// variant of the same code.
 #[test]
-fn native_mesh_requests_compile_and_are_cached_per_lowering() {
+fn mesh_requests_compile_and_are_cached_per_lowering() {
     use nw_shader::testing::ngg;
     let module = ngg::module(
         OutputPrimitive::TriStrip,
@@ -1039,7 +1062,7 @@ fn native_mesh_requests_compile_and_are_cached_per_lowering() {
     let mut options = TranslateOptions::ngg(&module);
     options.strict_mode_writes = true;
     let mut cache = ModuleCache::new();
-    let request = |cache: &mut ModuleCache, waves| {
+    let request_as = |cache: &mut ModuleCache, wave, waves| {
         cache
             .module(
                 &mem,
@@ -1048,13 +1071,13 @@ fn native_mesh_requests_compile_and_are_cached_per_lowering() {
                 &options,
                 Lowering::Mesh {
                     ngg: module,
-                    mesh: MeshLowering {
-                        wave: WaveLowering::Native { subgroup: 64 },
-                        waves,
-                    },
+                    mesh: MeshLowering { wave, waves },
                 },
             )
             .unwrap()
+    };
+    let request = |cache: &mut ModuleCache, waves| {
+        request_as(cache, WaveLowering::Native { subgroup: 64 }, waves)
     };
     let two = request(&mut cache, 2);
     let interface = two.module.interface();
@@ -1074,6 +1097,22 @@ fn native_mesh_requests_compile_and_are_cached_per_lowering() {
     let requirements = four.module.interface().mesh_requirements().unwrap();
     assert_eq!(requirements.local_size, [64, 4, 1]);
     assert_eq!(cache.statistics(), stats(1, 0, 2, 0));
+    // Paired: the same guest workgroup and T_max on [32, waves, 1].
+    let paired = request_as(&mut cache, WaveLowering::Paired, 2);
+    let interface = paired.module.interface();
+    assert_eq!(interface.local_size, [128, 1, 1]);
+    assert_eq!(interface.wave_lowering, Some(WaveLowering::Paired));
+    let requirements = interface.mesh_requirements().unwrap();
+    assert_eq!(requirements.local_size, [32, 2, 1]);
+    assert_eq!(requirements.subgroup_size, Some(32));
+    assert_eq!(interface.mesh.unwrap().max_threads, 128);
+    assert!(!Arc::ptr_eq(&two, &paired));
+    assert!(Arc::ptr_eq(
+        &paired,
+        &request_as(&mut cache, WaveLowering::Paired, 2)
+    ));
+    // One more miss for the Paired variant, one more hit for its repeat.
+    assert_eq!(cache.statistics(), stats(2, 0, 3, 0));
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::errno::Bridge;
 use nw_loader::container::{
     binding::Resolution,
     sparse::{
@@ -376,6 +377,50 @@ fn singleton_service_contract(service: Service) {
 }
 
 #[test]
+fn argument_getters_are_one_family_led_by_the_count_getter() {
+    assert_eq!(family(Service::ProcessArgv), Service::ProcessArgc);
+    let count = ProviderKey {
+        module: b"module",
+        library: b"library",
+        nid: b"argument001",
+        module_version: 0x102,
+        library_version: 7,
+    };
+    let vector = ProviderKey {
+        nid: b"argument002",
+        ..count
+    };
+    let build = |spec: &[(ProviderKey<'static>, Service)]| {
+        let providers: Vec<_> = spec.iter().map(|&(k, s)| s.provider(k)).collect();
+        Catalog::new(
+            Registry::new(&providers).unwrap(),
+            spec,
+            &[],
+            &[],
+            &[],
+            1 << 20,
+        )
+    };
+    let pair = [
+        (count, Service::ProcessArgc),
+        (vector, Service::ProcessArgv),
+    ];
+    assert!(build(&pair).is_ok());
+    // Either getter alone, or the two in different scopes, would let the
+    // count and the vector come from different providers.
+    assert!(matches!(build(&pair[..1]), Err(Error::Ownership)));
+    assert!(matches!(build(&pair[1..]), Err(Error::Ownership)));
+    let split = ProviderKey {
+        library_version: 8,
+        ..vector
+    };
+    assert!(matches!(
+        build(&[pair[0], (split, Service::ProcessArgv)]),
+        Err(Error::Ownership)
+    ));
+}
+
+#[test]
 fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
     let register = ProviderKey {
         module: b"module",
@@ -438,25 +483,37 @@ fn process_exit_catalog_requires_both_exact_signatures_in_one_scope() {
 
 #[test]
 fn family_mask_capacity_covers_every_service_and_refuses_overflow() {
-    // The build-time assertion, observable: dense ALL + NETWORK within Mask::BITS.
-    assert!(fits(&Service::ALL, Mask::BITS));
-    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS));
+    // The build-time assertion, observable: dense ALL + NETWORK + SUPPORT
+    // within Mask::BITS.
+    let save_start = Service::ALL.len() + Service::NETWORK.len();
+    let support = save_start + Service::SAVE_DATA.len();
+    assert!(fits_from(&Service::SAVE_DATA, save_start, Mask::BITS));
+    assert!(fits_from(&Service::SUPPORT, support, Mask::BITS));
     for (i, s) in Service::each().enumerate() {
-        assert_eq!(s as usize, i, "Service::ALL + NETWORK is dense in order");
+        assert_eq!(
+            s as usize, i,
+            "Service::ALL + NETWORK + SAVE_DATA + SUPPORT is dense in order"
+        );
     }
+    assert_eq!(Service::each().count(), TOTAL_SERVICES);
     // One service more than a mask holds is refused, as is a gap or reorder.
     let len = TOTAL_SERVICES as u32;
-    assert!(fits_from(&Service::NETWORK, Service::ALL.len(), len));
-    assert!(!fits_from(&Service::NETWORK, Service::ALL.len(), len - 1));
+    assert!(fits_from(&Service::SAVE_DATA, save_start, len));
+    assert!(fits_from(&Service::SUPPORT, support, len));
+    assert!(!fits_from(&Service::SUPPORT, support, len - 1));
+    assert!(!fits_from(&Service::SUPPORT, support + 1, Mask::BITS));
     assert!(!fits(&Service::ALL[1..], Mask::BITS));
     let mut swapped = Service::ALL;
     swapped.swap(0, 1);
     assert!(!fits(&swapped, Mask::BITS));
-    // A variant missing from ALL + NETWORK has an index of at least
+    // A variant missing from the three lists has an index of at least
     // TOTAL_SERVICES, below the width or past it: it is refused, never wrapped
     // onto another service's bit nor used as an index past COMPLETE.
     let len = TOTAL_SERVICES;
-    assert_eq!(bit_at(len - 1), Some(1 << (len - 1)));
+    assert_eq!(bit_at(127), Some(Mask([1 << 127, 0])));
+    assert_eq!(bit_at(128), Some(Mask([0, 1])));
+    assert_ne!(bit_at(0), bit_at(128));
+    assert_eq!(bit_at(len - 1), Some(Mask([0, 1 << (len - 129)])));
     assert_eq!(bit_at(len), None);
     assert_eq!(bit_at(Mask::BITS as usize), None);
     assert_eq!(bit_at(usize::MAX), None);
@@ -468,32 +525,121 @@ fn leaders() -> impl Iterator<Item = Service> {
 }
 
 #[test]
+fn gpu_services_form_display_submission_and_command_families() {
+    use Service::*;
+    let members = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(|s| family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    // Each group is exactly the services its provider group performs; the
+    // unqualified calls (ring setup, flip rate, attribute changes) have no
+    // service to be admitted as. The flip event registration is the display
+    // library's, so it joins the display family.
+    assert_eq!(
+        members(DisplayOpen),
+        [
+            DisplayOpen,
+            DisplayClose,
+            DisplayOutputStatus,
+            DisplaySetBufferAttribute,
+            DisplayRegisterBuffers,
+            DisplayUnregisterBuffers,
+            DisplaySubmitFlip,
+            DisplayFlipStatus,
+            DisplayAddFlipEvent,
+        ]
+    );
+    assert_eq!(
+        members(GpuSubmitDraw),
+        [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
+    );
+    // The kernel sleep stands alone; the event queue calls are one family.
+    assert_eq!(members(SleepMicros), [SleepMicros]);
+    assert_eq!(
+        members(EventQueueCreate),
+        [EventQueueCreate, EventQueueDelete, EventQueueWait]
+    );
+    // The command-buffer builders, draw and compute, form one family.
+    assert_eq!(
+        members(GpuCommandFlip),
+        [
+            GpuCommandFlip,
+            GpuCommandWaitSafe,
+            GpuCommandEvent,
+            GpuCommandNop,
+            GpuCommandStall,
+            GpuCommandSetNop,
+            GpuCommandComputeEvent,
+            GpuCommandComputeAcquire
+        ]
+    );
+}
+
+#[test]
 fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other
     // entry is empty, and the families partition `Service::each()`.
-    let old = |f: Service| -> Mask {
-        Service::each()
-            .filter(|s| family(*s) == f)
-            .fold(0, |bits, s| bits | (1 << s as u32))
-    };
-    let mut union: Mask = 0;
-    for f in Service::each() {
-        assert_eq!(complete(f), old(f), "family {f:?}");
-        let leader = family(f) == f;
-        assert_eq!(complete(f) != 0, leader, "only {f:?}'s leader has a set");
-        if leader {
-            assert_ne!(complete(f) & bit(f).unwrap(), 0, "{f:?} leads itself");
+    let expected = |f: Service| -> Mask {
+        let mut words = [0u128; 2];
+        for (index, service) in Service::each().enumerate() {
+            if family(service) == f {
+                // Independent split, not the bit helper or its division.
+                if index < 128 {
+                    words[0] |= 1u128 << index;
+                } else {
+                    words[1] |= 1u128 << (index - 128);
+                }
+            }
         }
-        assert_eq!(union & complete(f), 0, "families are disjoint");
-        union |= complete(f);
+        Mask(words)
+    };
+    let mut union = Mask::EMPTY;
+    for f in Service::each() {
+        assert_eq!(complete(f), expected(f), "family {f:?}");
+        let leader = family(f) == f;
+        assert_eq!(
+            complete(f) != Mask::EMPTY,
+            leader,
+            "only {f:?}'s leader has a set"
+        );
+        if leader {
+            assert_ne!(
+                complete(f).intersection(bit(f).unwrap()),
+                Mask::EMPTY,
+                "{f:?} leads itself"
+            );
+        }
+        assert_eq!(
+            union.intersection(complete(f)),
+            Mask::EMPTY,
+            "families are disjoint"
+        );
+        union = union.union(complete(f));
     }
     assert_eq!(union.count_ones() as usize, TOTAL_SERVICES);
     for s in Service::each() {
         let bit = bit(s).unwrap();
         assert_eq!(bit.count_ones(), 1);
-        assert_ne!(complete(family(s)) & bit, 0);
+        assert_ne!(complete(family(s)).intersection(bit), Mask::EMPTY);
     }
+}
+
+/// The module cleanup hooks are registered next to the thread hook by one
+/// provider scope, so a scope supplies all three or none of them.
+#[test]
+fn teardown_hooks_form_one_family() {
+    let hooks = [
+        Service::ThreadExitHookSet,
+        Service::ModuleCleanupQueryHookSet,
+        Service::ModuleCleanupNoticeHookSet,
+    ];
+    let bits = hooks
+        .iter()
+        .fold(Mask::EMPTY, |all, s| all.union(bit(*s).unwrap()));
+    assert_eq!(complete(Service::ThreadExitHookSet), bits);
 }
 
 #[test]
@@ -564,6 +710,34 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         build(&Service::ALL[..10], false),
         Err(Error::Ownership)
     ));
+    // The POSIX and kernel file bridges are separate families: a library
+    // that supplies only one convention is complete.
+    for bridge in [Bridge::Posix, Bridge::Status] {
+        let members: Vec<_> = Service::ALL
+            .into_iter()
+            .filter(|s| s.file_bridge().is_some_and(|(_, b)| b == bridge))
+            .collect();
+        assert_eq!(members.len(), 5);
+        assert!(build(&members, false).is_ok(), "{bridge:?} alone");
+    }
+    // Queued reads are two families, the kernel calls and the command
+    // library, each complete in its own library.
+    let queued = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(move |s| s.queued() && family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    let (kernel, library) = (
+        queued(Service::QueuedResolve),
+        queued(Service::CommandsCreate),
+    );
+    assert_eq!((kernel.len(), library.len()), (6, 8));
+    let all = Service::ALL.into_iter().filter(|s| s.queued()).count();
+    assert_eq!(kernel.len() + library.len(), all);
+    for members in [kernel, library] {
+        assert!(build(&members, false).is_ok(), "{members:?} alone");
+    }
 }
 
 #[test]

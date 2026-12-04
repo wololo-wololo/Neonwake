@@ -568,3 +568,34 @@ fn increasing_instruction_counts_and_deep_guest_recursion_do_not_use_host_frames
     assert_eq!(result.registers.gpr[4], entry.rsp.0 + 8);
     close(&s);
 }
+
+#[test]
+fn the_largest_authored_import_id_reaches_the_provider() {
+    let service = GuestVa(0x7000_0000);
+    // mov eax,service; jmp rax. The import returns to the root call sentinel.
+    let code = [0xb8, 0, 0, 0, 0x70, 0xff, 0xe0];
+    let id = ImportId(u32::MAX);
+    let s = setup(&code, false, &[(service, id)]);
+    let result = std::thread::scope(|scope| {
+        let p = s.c.enter().unwrap();
+        let machine = &s.machine;
+        let entry = s.entry;
+        let worker = scope.spawn(move || machine.run(p, entry, 16));
+        if s.c
+            .wait_for_request(Duration::from_secs(3))
+            .unwrap()
+            .is_request()
+        {
+            let quiesced = s.c.quiesce(Duration::from_secs(3)).unwrap();
+            let mut sealed = s.c.seal(quiesced).map_err(|e| e.1).unwrap();
+            let (who, request) = sealed.requests().next().unwrap();
+            s.c.respond(&mut sealed, who, Reply::Return { rax: 73, rdx: 0 })
+                .unwrap();
+            s.c.resume(sealed).map_err(|e| e.1).unwrap();
+            assert_eq!(request.import, id);
+        }
+        worker.join().unwrap()
+    });
+    close(&s);
+    assert_eq!(result.unwrap().registers.gpr[0], 73);
+}

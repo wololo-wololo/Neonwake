@@ -5,6 +5,8 @@
 mod tests;
 mod windows;
 
+pub use windows::require_current_worker_limits;
+
 use std::{
     ffi::OsStr,
     io,
@@ -114,7 +116,26 @@ pub fn run_worker(
     args: &[&OsStr],
     limits: Limits,
 ) -> Result<Report, LaunchError> {
-    run(executable, args, limits, None)
+    run(executable, args, limits, None, None)
+}
+
+/// As [`run_worker`], with a Job per-process committed-memory limit of
+/// `process_memory` bytes (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`). A worker that
+/// commits beyond it fails its allocation; the parent observes its exit.
+/// Zero is refused as input.
+pub fn run_worker_with_memory(
+    executable: &Path,
+    args: &[&OsStr],
+    limits: Limits,
+    process_memory: usize,
+) -> Result<Report, LaunchError> {
+    if process_memory == 0 {
+        return Err(LaunchError {
+            stage: LaunchStage::Input,
+            error: io::Error::new(io::ErrorKind::InvalidInput, "invalid worker memory limit"),
+        });
+    }
+    run(executable, args, limits, None, Some(process_memory))
 }
 
 /// Requests termination once a trusted worker emits an expected stdout prefix.
@@ -126,7 +147,7 @@ pub fn run_worker_until_stdout(
     limits: Limits,
     prefix: &[u8],
 ) -> Result<Report, LaunchError> {
-    run(executable, args, limits, Some(prefix))
+    run(executable, args, limits, Some(prefix), None)
 }
 
 fn run(
@@ -134,6 +155,7 @@ fn run(
     args: &[&OsStr],
     limits: Limits,
     prefix: Option<&[u8]>,
+    process_memory: Option<usize>,
 ) -> Result<Report, LaunchError> {
     let start = Instant::now();
     let input_error = |error| LaunchError {
@@ -153,7 +175,7 @@ fn run(
         )));
     }
     let mut capture = Capture::new(limits.capture_bytes).map_err(input_error)?;
-    let (child, pipes) = windows::spawn(executable, args)?;
+    let (child, pipes) = windows::spawn(executable, args, process_memory)?;
     let mut worker = Worker {
         child,
         armed: true,

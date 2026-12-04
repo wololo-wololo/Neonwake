@@ -121,6 +121,55 @@ fn process_exit_all_filter_retains_duplicate_registrations() {
 }
 
 #[test]
+fn module_hook_registered_during_main_return_never_answers_the_callback() {
+    for native in [false, true] {
+        for hook in [
+            Service::ModuleCleanupQueryHookSet,
+            Service::ModuleCleanupNoticeHookSet,
+        ] {
+            let s = Setup::new(native, 1, 5, &[], |base, data, _| {
+                let mut code = Code::default();
+                code.begin();
+                register(&mut code, base + ROUTINE as u64, 0, DSO_A);
+                code.imm(0, MARK);
+                code.end();
+
+                code.at(ROUTINE);
+                code.begin();
+                code.imm(7, 1);
+                record(&mut code, data);
+                code.imm(7, base + NESTED as u64);
+                code.call(if hook == Service::ModuleCleanupQueryHookSet {
+                    3
+                } else {
+                    4
+                });
+                code.imm(7, 2);
+                record(&mut code, data);
+                code.end();
+
+                code.at(NESTED);
+                code.emit(&[0xc3]);
+                code
+            });
+            let services = [
+                REGISTER,
+                FINALIZE,
+                Service::ThreadExitHookSet,
+                Service::ModuleCleanupQueryHookSet,
+                Service::ModuleCleanupNoticeHookSet,
+            ];
+            assert_eq!(
+                s.run(s.dispatcher(&services, false), RUN),
+                Err(Error::UnsupportedProfile)
+            );
+            assert_log(&s, &[1]);
+            s.done(Some(Error::UnsupportedProfile));
+        }
+    }
+}
+
+#[test]
 fn process_exit_cap_returns_signed_failure_without_recording() {
     for native in [false, true] {
         let s = Setup::new(native, 1, 2, &[], |base, data, _| {
@@ -382,11 +431,11 @@ fn process_exit_constructor_registration_waits_for_normal_entry_return() {
                 &s.coordinator,
                 s.dispatcher(&[REGISTER, FINALIZE], false),
                 &s.pool,
-                InitializedEntry {
-                    entry: s.entry(),
-                    lifecycle: &mut lifecycle,
-                    constructor_args: [0; 6]
-                },
+                InitializedEntry::authored(
+                    s.entry(),
+                    &mut lifecycle,
+                    &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
+                ),
                 RUN,
             ),
             Ok(MARK),

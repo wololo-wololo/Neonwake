@@ -64,6 +64,14 @@ pub enum Refusal {
     /// A host cap ([`MAX_AREAS`], [`MAX_ALLOCATIONS`], the arena): the
     /// session stops.
     Limit,
+    /// Another owner holds canonical memory the change needs: a lease or a
+    /// pending publication of a backing it touches, or a pinned mapping table
+    /// (docs/MEMORY_CONTRACT.md: edits never wait for them). No canonical
+    /// change: the areas, bytes and backings are as before, though aliases
+    /// restored after a step may carry new mapping handles. Owners inside
+    /// the coordinator never cause it, because GPU work ends before services
+    /// run (docs/AUDIT_175_FIXES.md).
+    Busy,
 }
 pub type Refused<T> = Result<T, Refusal>;
 pub(super) const EINVAL: Refusal = Refusal::Guest(Errno::EINVAL);
@@ -586,31 +594,73 @@ impl Vm {
         from < end && to > start && from < to
     }
 
-    /// Checks the canonical table against this `Vm` before a change: every
-    /// mapping in the arena must be one of its own areas' aliases (another
-    /// owner could have mapped there after construction), and the table
-    /// after `change` must fit the frozen-epoch bound
-    /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). A foreign mapping is
-    /// `Unsupported`; overflow is `Limit`. O(M log N) for M mappings.
+    /// Checks the canonical table against this `Vm` before a change or a
+    /// query, both ways. Every mapping in the arena must be one of its own
+    /// areas' aliases with the area's backing, offset and protection (another
+    /// owner could have mapped there, or re-protected an alias), and every
+    /// alias the areas record must still be mapped (another owner could have
+    /// unmapped it). Every backing `change` will map must still exist (an
+    /// unmapped allocation's backing could have been freed), and the table
+    /// after it must fit the frozen-epoch bound
+    /// ([`nw_memory::MAX_CPU_EPOCH_MAPPINGS`]). Foreign or stale state is
+    /// `Unsupported`; overflow is `Limit`. Checked before any canonical step,
+    /// so the change never fails halfway over it. The backing, offset and
+    /// size comparisons are internal consistency checks: they hold unless the
+    /// `Vm` or its allocations are inconsistent. O(M(log N + log A) + N +
+    /// k(log N + log A + log B)) when `change` is `Some`, or
+    /// O(M(log N + log A) + N) when `None`, for M mappings, N areas, A
+    /// allocations, k touched/inserted areas and B backings.
     pub fn audit(&self, change: Option<&Change>) -> Result<Refused<()>, nw_memory::Error> {
-        let table = self
+        let table = match self
             .memory
-            .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)?;
+            .snapshot_mappings(nw_memory::MAX_CPU_EPOCH_MAPPINGS)
+        {
+            Ok(table) => table,
+            Err(nw_memory::Error::Busy) => return Ok(Err(Refusal::Busy)),
+            Err(error) => return Err(error),
+        };
         let (arena, end) = (self.config.arena.0, self.arena_end());
+        let mut found = 0;
         for entry in table.entries() {
             let range = entry.mapping.range();
             let start = range.start().0;
             if start < end && start + range.len() > arena {
-                let ours = self
-                    .areas
-                    .get(&start)
-                    .is_some_and(|a| a.mapping == Some(entry.mapping));
+                let ours = self.areas.get(&start).is_some_and(|a| {
+                    a.mapping == Some(entry.mapping)
+                        && host(a.prot) == entry.protection
+                        && self
+                            .locate(a.kind, a.len)
+                            .is_ok_and(|(b, o)| (b, o) == (entry.backing, entry.offset as u64))
+                });
                 if !ours {
                     return Ok(Err(Refusal::Unsupported));
                 }
+                found += 1;
             }
         }
+        if found != self.areas.values().filter(|a| a.mapping.is_some()).count() {
+            return Ok(Err(Refusal::Unsupported));
+        }
         if let Some(change) = change {
+            for (_, area) in change
+                .insert
+                .iter()
+                .filter(|(_, a)| a.kind != Kind::Reserved)
+            {
+                let Ok((backing, offset)) = self.locate(area.kind, area.len) else {
+                    return Ok(Err(Refusal::Unsupported));
+                };
+                match self.memory.backing_size(backing) {
+                    Ok(size)
+                        if offset
+                            .checked_add(area.len)
+                            .is_some_and(|end| end <= size as u64) => {}
+                    Ok(_) | Err(nw_memory::Error::UnknownBacking) => {
+                        return Ok(Err(Refusal::Unsupported));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             let removed = change
                 .remove
                 .iter()
@@ -660,10 +710,42 @@ impl Vm {
     /// returned and memory no longer matches the areas: the caller ends the
     /// session (an edit failure is terminal). Must run with no table pin, in
     /// a topology edit. A change with no canonical alias may run anywhere.
-    /// O(k log M) for k aliases and M mappings.
-    pub fn apply(&mut self, memory: &Memory, mut change: Change) -> Result<(), nw_memory::Error> {
+    ///
+    /// Another owner of the memory the change needs is a refusal, not a
+    /// failure: `Ok(Err(Refusal::Busy))` after nothing changed. Before any
+    /// step, every alias to remove is probed with a non-waiting exclusive
+    /// lease, so a lease or pending publication there changes nothing at all.
+    /// A `Busy` that still arrives at a step (a pinned table, another
+    /// backing, or a race) is the same refusal once every touched alias is
+    /// restored. O(k log M) for k aliases and M mappings.
+    pub fn apply(
+        &mut self,
+        memory: &Memory,
+        mut change: Change,
+    ) -> Result<Refused<()>, nw_memory::Error> {
+        // Every early return frees a flexible backing made for the change.
         if !memory.same_address_space(&self.memory) {
+            self.abandon(change)?;
             return Err(nw_memory::Error::StaleMapping);
+        }
+        for &s in &change.remove {
+            let Some(&area) = self.areas.get(&s) else {
+                self.abandon(change)?;
+                return Err(nw_memory::Error::StaleMapping);
+            };
+            if let Some(m) = area.mapping {
+                match memory.try_lease(m) {
+                    Ok(probe) => drop(probe),
+                    Err(nw_memory::Error::Busy) => {
+                        self.abandon(change)?;
+                        return Ok(Err(Refusal::Busy));
+                    }
+                    Err(error) => {
+                        self.abandon(change)?;
+                        return Err(error);
+                    }
+                }
+            }
         }
         let mut unmapped: Vec<(u64, Area)> = Vec::new();
         let mut mapped: Vec<Mapping> = Vec::new();
@@ -713,9 +795,12 @@ impl Vm {
             if let Some(backing) = change.created {
                 self.discard_flexible(backing)?;
             }
-            return Err(error);
+            return match error {
+                nw_memory::Error::Busy => Ok(Err(Refusal::Busy)),
+                error => Err(error),
+            };
         }
-        self.commit(change)
+        self.commit(change).map(Ok)
     }
 
     /// Commits areas and flexible accounting, then frees flexible backings

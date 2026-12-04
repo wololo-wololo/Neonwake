@@ -30,10 +30,80 @@ pub struct RunLimits {
 
 /// Initializers and root entry of a prepared process.
 pub struct InitializedEntry<'a> {
-    pub entry: EntryRequest<'a>,
-    pub lifecycle: &'a mut init::Lifecycle,
-    /// Explicit arguments for each constructor's selected ABI.
-    pub constructor_args: [u64; 6],
+    entry: InitializedRoot<'a>,
+    lifecycle: &'a mut init::Lifecycle,
+    profiles: &'a [Option<init::CallerProfile>],
+}
+
+enum InitializedRoot<'a> {
+    Authored(EntryRequest<'a>),
+    Crt {
+        target: GuestVa,
+        argv: &'a [&'a [u8]],
+        cleanup: GuestVa,
+    },
+}
+
+impl<'a> InitializedEntry<'a> {
+    /// Resolve the root request against the Machine that will execute it.
+    pub(crate) fn request(&self, machine: &Machine) -> Result<EntryRequest<'a>, Error> {
+        match &self.entry {
+            InitializedRoot::Authored(entry) => Ok(*entry),
+            InitializedRoot::Crt {
+                target,
+                argv,
+                cleanup,
+            } => {
+                machine.check_cleanup(*cleanup)?;
+                Ok(EntryRequest::crt_process(*target, argv, *cleanup))
+            }
+        }
+    }
+
+    /// An explicitly authored entry and its module caller profiles, in module
+    /// order. An initializer without a profile is refused before any call.
+    pub fn authored(
+        entry: EntryRequest<'a>,
+        lifecycle: &'a mut init::Lifecycle,
+        profiles: &'a [Option<init::CallerProfile>],
+    ) -> Self {
+        Self {
+            entry: InitializedRoot::Authored(entry),
+            lifecycle,
+            profiles,
+        }
+    }
+
+    /// The main-CRT startup (#140), the only way to build its entry: the
+    /// block and registers of `EntryRequest::crt_process`, run after the
+    /// loader-owned initializers. `cleanup` must be callable on `machine`,
+    /// the Machine that runs the session (`machine::CLEANUP_STUB` is the
+    /// authored no-op), else [`Error::MissingFunction`]. The CRT calls main's
+    /// DT_INIT itself, so a lifecycle that would also run it (any main owner
+    /// but [`init::MainOwner::EntryOwnsInitFini`]) is
+    /// [`init::Error::MainOwnership`]. O(log R) for R code ranges.
+    pub fn crt(
+        machine: &Machine,
+        target: GuestVa,
+        argv: &'a [&'a [u8]],
+        cleanup: GuestVa,
+        lifecycle: &'a mut init::Lifecycle,
+        profiles: &'a [Option<init::CallerProfile>],
+    ) -> Result<Self, StartupError> {
+        machine.check_cleanup(cleanup)?;
+        if lifecycle.main_owner() != init::MainOwner::EntryOwnsInitFini {
+            return Err(StartupError::Initialization(init::Error::MainOwnership));
+        }
+        Ok(Self {
+            entry: InitializedRoot::Crt {
+                target,
+                argv,
+                cleanup,
+            },
+            lifecycle,
+            profiles,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -180,18 +250,39 @@ pub fn run_initialized_machine_session_reported(
     startup: InitializedEntry<'_>,
     limits: RunLimits,
 ) -> Result<crate::machine::Summary, StartupFailure> {
+    let entry = startup.request(machine)?;
     run_session(
         machine,
         coordinator,
         dispatcher,
         pool,
-        &startup.entry,
+        &entry,
         limits,
-        Some((startup.lifecycle, startup.constructor_args)),
+        Some((startup.lifecycle, startup.profiles)),
     )
 }
 
-type Initializers<'a> = (&'a mut init::Lifecycle, [u64; 6]);
+type Initializers<'a> = (&'a mut init::Lifecycle, &'a [Option<init::CallerProfile>]);
+
+/// Validates the pure run request bounds and entry kind before starting a session.
+pub(crate) fn validate_run_request(
+    entry: &EntryRequest<'_>,
+    limits: RunLimits,
+) -> Result<Instant, Error> {
+    let now = Instant::now();
+    if limits.steps_per_thread == 0
+        || limits.timeout.is_zero()
+        || limits.quiescence_timeout.is_zero()
+        || now.checked_add(limits.quiescence_timeout).is_none()
+    {
+        return Err(Error::Limit);
+    }
+    let deadline = now.checked_add(limits.timeout).ok_or(Error::Limit)?;
+    if entry.kind != EntryKind::Call {
+        return Err(Error::UnsupportedProfile);
+    }
+    Ok(deadline)
+}
 
 fn run_session(
     machine: &Machine,
@@ -202,18 +293,7 @@ fn run_session(
     limits: RunLimits,
     initializers: Option<Initializers<'_>>,
 ) -> Result<crate::machine::Summary, StartupFailure> {
-    let now = Instant::now();
-    if limits.steps_per_thread == 0
-        || limits.timeout.is_zero()
-        || limits.quiescence_timeout.is_zero()
-        || now.checked_add(limits.quiescence_timeout).is_none()
-    {
-        return Err(Error::Limit.into());
-    }
-    let deadline = now.checked_add(limits.timeout).ok_or(Error::Limit)?;
-    if entry.kind != EntryKind::Call {
-        return Err(Error::UnsupportedProfile.into());
-    }
+    let deadline = validate_run_request(entry, limits)?;
     machine.check_entry(entry.target)?;
     machine.check_session(coordinator)?;
     dispatcher.check_start(coordinator)?;
@@ -291,6 +371,8 @@ impl Session<'_> {
             })?;
         self.dispatcher.bind_tls(&guest)?;
         self.dispatcher.bind_process_main(guest.id(), root)?;
+        self.dispatcher
+            .bind_arguments(entry.block_address(&guest.entry()));
         let tag = root.raw();
         workers.launch(tag, guest, initializers)?;
         Ok(tag)
@@ -510,8 +592,8 @@ impl<'scope, 'env> Workers<'scope, 'env> {
             .spawn_scoped(self.scope, move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     match initializers {
-                        Some((lifecycle, args)) => guest
-                            .run_initialized_reported(machine, lifecycle, args, budget)
+                        Some((lifecycle, profiles)) => guest
+                            .run_initialized_reported(machine, lifecycle, profiles, budget)
                             .map_err(|failure| StartupFailure {
                                 cause: StartupError::Initialization(failure.error),
                                 execution: failure.execution.map(|failure| GuestFailure {

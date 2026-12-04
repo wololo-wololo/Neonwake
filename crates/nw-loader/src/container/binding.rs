@@ -97,11 +97,47 @@ pub enum Resolution {
         slot: usize,
         entry: nw_memory::GuestVa,
     },
+    /// A strong `OBJECT` import bound to declaration `slot` of the resolver's
+    /// object region: owned canonical guest storage of `size` bytes at `address`.
+    Object {
+        slot: usize,
+        address: nw_memory::GuestVa,
+        size: u64,
+    },
     /// A weak function reference whose exact module/library scope is exported by
     /// exactly one supplied module that has no such definition (gABI: value 0).
     /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
     AbsentWeak,
+    /// Deferred-stop diagnostic policy only (docs/BOUNDED_STARTUP.md): a
+    /// missing or unresolved weak requirement bound to its own never-mapped
+    /// entry, so its first use stops. Not a provider and never coverage.
+    /// Patches admit only addend-zero 64-bit, GLOB_DAT and JUMP_SLOT uses.
+    Deferred {
+        entry: nw_memory::GuestVa,
+    },
     Blocked(Blocker),
+}
+/// Distance between deferred-stop entries: one page each, so an access at a
+/// small offset from an entry stays attributable to it.
+pub const DEFERRED_STRIDE: u64 = 4096;
+/// At most this many requirement rows may be deferred in one link.
+pub const MAX_DEFERRED: usize = 16_384;
+/// Whether a strictly blocked row may bind to a deferred stop: an undefined
+/// requirement with no provider at all (`MissingProvider`) or an unresolved
+/// weak reference, of symbol type NOTYPE, OBJECT or FUNC. Ambiguous,
+/// other-version, visibility, TLS and preemptible-definition rows never are.
+pub fn deferrable(req: &super::linkage::SymbolRequirement<'_>, resolution: Resolution) -> bool {
+    req.definition == Definition::Undefined
+        && matches!(req.source.kind, 0..=2)
+        && match resolution {
+            Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) => {
+                req.outcome == Outcome::MissingProvider
+            }
+            Resolution::Blocked(Blocker::WeakPolicy) => {
+                req.outcome == Outcome::UnresolvedWeakPolicy
+            }
+            _ => false,
+        }
 }
 /// Weak rows by strict-policy result. `blocked` rows hold `Blocker::WeakPolicy`
 /// before any service binding; a catalog may later bind weak references.
@@ -275,6 +311,92 @@ impl<'r, 'a> BindingPlan<'r, 'a> {
             *binding = Resolution::Service {
                 slot,
                 entry: nw_memory::GuestVa(range.start().0 + slot as u64 * ENTRY_STRIDE),
+            };
+        }
+        Ok(())
+    }
+    /// Bind every strong missing `OBJECT` import whose exact identity the
+    /// resolver exports to that declaration's address in `region` (all
+    /// importers of one identity receive one address). An importer that
+    /// declares a nonzero size different from the declaration refuses with
+    /// `Signature`; a bound object without a region refuses with `Layout`.
+    /// `tokens` records one token per declaration. O(S) `find_object` calls.
+    pub(in crate::container) fn bind_objects<R: super::sparse::linked::services::Resolver>(
+        &mut self,
+        resolver: &R,
+        region: Option<&super::sparse::linked::services::Region<'_>>,
+        tokens: &mut [Option<R::Token>],
+    ) -> Result<(), super::sparse::linked::services::Error> {
+        use super::sparse::linked::services::{Error, object_candidate};
+        for (binding, req) in self.resolutions.iter_mut().zip(self.report.symbols()) {
+            if *binding != Resolution::Blocked(Blocker::Preflight(Outcome::MissingProvider)) {
+                continue;
+            }
+            let Some(identity) = object_candidate(req) else {
+                continue;
+            };
+            let Some(token) = resolver.find_object(identity)? else {
+                continue;
+            };
+            let slot = resolver.object_index(token)?;
+            let stored = tokens.get_mut(slot).ok_or(Error::Identity)?;
+            let region = region.ok_or(Error::Layout)?;
+            let size = region.declarations.get(slot).ok_or(Error::Identity)?.size;
+            if req.source.size != 0 && req.source.size != size {
+                return Err(Error::Signature);
+            }
+            let offset = *region.offsets.get(slot).ok_or(Error::Identity)?;
+            if stored.is_some_and(|previous| previous != token) {
+                return Err(Error::Identity);
+            }
+            *stored = Some(token);
+            *binding = Resolution::Object {
+                slot,
+                address: nw_memory::GuestVa(region.range.start().0 + offset),
+                size,
+            };
+        }
+        Ok(())
+    }
+    /// Rows still blocked after strict and service binding that the deferred
+    /// policy may bind. O(N).
+    pub(in crate::container) fn deferrable_rows(&self) -> usize {
+        self.report
+            .symbols()
+            .iter()
+            .zip(&self.resolutions)
+            .filter(|(req, r)| deferrable(req, **r))
+            .count()
+    }
+    /// Binds every deferrable row, in row order, to `range.start + k *
+    /// DEFERRED_STRIDE` and appends its row index to `rows` (ordinal `k`).
+    /// The caller sized `range` and `rows` from [`Self::deferrable_rows`].
+    /// O(N).
+    pub(in crate::container) fn bind_deferred(
+        &mut self,
+        range: nw_memory::ByteRange,
+        rows: &mut Vec<usize>,
+    ) -> Result<(), super::sparse::linked::services::Error> {
+        use super::sparse::linked::services::Error;
+        for (index, (binding, req)) in self
+            .resolutions
+            .iter_mut()
+            .zip(self.report.symbols())
+            .enumerate()
+        {
+            if !deferrable(req, *binding) {
+                continue;
+            }
+            let offset = (rows.len() as u64)
+                .checked_mul(DEFERRED_STRIDE)
+                .filter(|o| *o < range.len())
+                .ok_or(Error::Layout)?;
+            if rows.len() == rows.capacity() {
+                return Err(Error::Limit);
+            }
+            rows.push(index);
+            *binding = Resolution::Deferred {
+                entry: nw_memory::GuestVa(range.start().0 + offset),
             };
         }
         Ok(())

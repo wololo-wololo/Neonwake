@@ -203,7 +203,7 @@ pub fn decode<P: MemoryPort>(
 /// just before a hole succeeds at any mapping granularity, and one that runs
 /// into it faults. The next chunk is twice the last one read, so a string of
 /// L bytes costs O(L) bytes copied and O(log max) checks, a hole included.
-fn string<P: MemoryPort>(
+pub(super) fn string<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     address: GuestVa,
     max: usize,

@@ -196,9 +196,9 @@ keeps two kinds of check apart:
 
 The policy lives here, and not in the register decoder, because it widens as the
 lowering grows while the decoder stays true to the hardware. Then
-`check_mesh_lowering` accepts only `Native` with the stage's wave size
-(`Error::MeshLowering` names `Paired` and the graphics lowerings; `select_mesh`
-does not offer them) and 1..=256/W
+`check_mesh_lowering` accepts `Native` with the stage's wave size and, for a
+wave64 stage, `Paired` (`select_mesh`'s candidates; `Error::MeshLowering` names
+any other lowering) and 1..=256/W
 waves (`Error::MeshWaves`). A refused request caches nothing. See
 [GPU_COMMANDS.md](GPU_COMMANDS.md#ngg-stage-registers) and
 [NGG_CONTRACT.md](NGG_CONTRACT.md).
@@ -677,7 +677,7 @@ Hardware checks retain Khronos synchronization validation and disable implicit
 layers with `VK_LOADER_LAYERS_DISABLE=~implicit~`. Authored shader evidence does
 not establish target-title playability.
 
-### Mesh lowering (#88, slice 1: `Native`)
+### Mesh lowering (#88: `Native` and `Paired`)
 
 `spirv::emit_mesh` lowers a geometry (NGG primitive shader) function to a
 `VK_EXT_mesh_shader` module (`MeshEXT`, SPIR-V 1.6), one workgroup per subgroup the
@@ -686,6 +686,22 @@ of [WAVE_LOWERING.md](WAVE_LOWERING.md): the host subgroup is the guest wave (W 
 64), the local size is `[W, waves, 1]`, guest thread `t = W * SubgroupId +
 SubgroupLocalInvocationId`, and a subgroup of T < T_max threads runs partial waves
 whose lanes past T are absent, exactly as a partial compute workgroup.
+
+Under `Paired` (wave64 on a 32-lane device, WP3's compute model) the local size is
+`[32, waves, 1]`: one host subgroup per guest wave still, each invocation j
+carrying guest threads `t0 = 64 * SubgroupId + j` (slot 0) and `t0 + 32` (slot 1).
+The emitter's Paired machinery does the rest: lane-varying values, the launch
+VGPRs included, are emitted once per slot, and per-lane writes, exports included
+(their EXEC bit is lane-varying), once per slot for the slot's thread; ballots and
+lane reads combine the two slots; a branch on a lane-varying value is refused.
+The mesh state that is per thread is per slot: the `exp prim` value, the pos0 and
+parameter "written" flags and the usability word, which each slot publishes, so
+all T_max words are written before the final barrier. What is per wave or per
+workgroup is emitted once per invocation: GS_ALLOC_REQ is recorded by guest lane
+0 (slot 0 of host lane 0) (contract §9.4), each `s_barrier` and the module's two
+barriers are one `OpControlBarrier` covering both slots (§9.6), and
+`OpSetMeshOutputsEXT` keeps its uniform count. The launch record, `T_max` and the
+outputs are those of `Native`; only the host subgroup size and local size differ.
 
 **Launch values.** `TranslateOptions::ngg` maps user data to s8+, s2 to
 `GsTgInfo`, s3 to `MergedWaveInfo` and v0..v8 to `NggVgpr(k)`, with initial EXEC
@@ -755,11 +771,12 @@ vertices and primitives, 4 components per parameter, 16 bytes per vertex output
 (pos0 and each parameter) and 4 per primitive, shared memory `LDS + 4 * (4 +
 T_max)`, a required subgroup size of W with full subgroups, BASIC and BALLOT (and
 SHUFFLE when used), and maximal reconvergence. `mesh::select_mesh` picks the
-lowering against `DeviceWaves` with the mesh stage's bits: `Native` with W, else
-a rejection naming the constraints `Native` fails. `Paired` is not a candidate
-(the emitter refuses it as `Error::MeshLowering(Paired)`), so on a 32-lane-only
-device (RTX 5090) a wave64 program is refused with `SubgroupSize(64)`, never
-emitted for a size the device cannot run. No workgroup variable of a mesh
+lowering against `DeviceWaves` with the mesh stage's bits, from compute's
+candidates: `Native` with W, then for wave64 `Paired`, else a rejection naming
+the constraints each candidate fails. So a 32-lane-only device (the RTX 5090
+and the RTX 4070 Ti SUPER) runs a wave64 program as `Paired`, never as a
+module for a size it cannot run. `nw_vulkan::mesh::Requirements` converts from
+`MeshRequirements` (`From`), field for field. No workgroup variable of a mesh
 module has an initializer, the guest LDS included: it is undefined at launch
 (contract §9.3), unlike the compute path's zero-initialised LDS. So
 `MeshRequirements::zero_initialize_workgroup_memory` is false.
@@ -807,6 +824,22 @@ module has an initializer, the guest LDS included: it is undefined at launch
   synchronisation. Enforced by the `export-before-request` fixture, and by
   `export-before-request-without-lane-0`, where the recording lane 0 has EXEC
   clear at every export of its wave.
+- Decision: `Paired` mesh reuses WP3's slot pairing (two guest lanes per
+  invocation, one 32-lane subgroup per guest wave), not two host subgroups per
+  guest wave — because it is the lowering compute already runs and validates on
+  32-lane devices, it halves the invocations (four waves fit the RTX 4070 Ti
+  SUPER's 128 mesh invocations, which `Native` at 256 would not), and it keeps
+  the launch record, the allocation words and both barriers unchanged: no lane
+  read crosses a subgroup. Enforced by every fixture executed under `Paired` at
+  subgroup size 32 in both subgroup orders, and by the Vulkan gate test that
+  converts each fixture's requirements.
+- Decision: per-thread mesh state is per slot and declared twice only under
+  `Paired`; a `Native` module is byte-identical to before — because sharing one
+  `exp prim` or usability variable between the slots would lose slot 0's
+  primitive to slot 1's, and a `Native` change would invalidate cached modules
+  (`COMPILER_VERSION` is unchanged). Enforced by the fixture outputs (a mutation
+  sharing the variables culls or misindexes the upper half) and by comparing every
+  fixture's `Native` words before and after the change.
 
 **Costs.** Emission is O(n + p) for n SSA values and p exported parameters; the
 prologue and epilogue are a constant number of instructions (three corners at
@@ -844,14 +877,15 @@ semantics, `OpSetMeshOutputsEXT` after `guest`, swapped connectivity fields, wro
 rotation, null bit, NaN test, implicit allocation and its count width, lane 0
 recording, request, order and launch checks, culled indices, usability, launch
 record offsets and absent lanes, the entry zeroing, output counts, the wave-count
-check) are each caught. The `Paired` half
-mapping does not exist in this slice.
+check) are each caught. Every fixture also runs as `Paired` at host subgroup size
+32, and mutations of the slot mapping (slot 1 on slot 0's thread, one shared
+private export state) are caught; a wave-uniform export is performed in both
+slots.
 
-**Limits.** No device available runs a wave64 `Native` mesh module (the RTX 5090's
-subgroup is 32), so there is no hardware evidence; the evaluator stands in for one.
-`Paired` (#8's WP3), the draw path that forms subgroups and binds the launch buffer,
-the `nw_vulkan::mesh::Requirements` conversion (after #92), the slice-1 refusals
-above, primitive parameters and window-space positions are later work.
+**Limits.** No device available runs a wave64 `Native` mesh module (the 32-lane
+NVIDIA devices); `Paired` is what they run. The draw path that forms subgroups and
+binds the launch buffer, the slice-1 refusals above, primitive parameters and
+window-space positions are later work.
 
 ## Tests and limits
 

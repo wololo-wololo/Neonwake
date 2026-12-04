@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod authoring;
+pub mod builder;
 pub mod decode;
+pub mod graphics;
 pub mod ngg;
 pub mod ordered;
 pub mod pm4;

@@ -34,16 +34,16 @@ pub(super) fn refused(error: WaitError) -> Result<Errno, Error> {
     })
 }
 
-/// The guest code of a finished event wait or mutex lock. A join's value is
-/// delivered by the dispatcher, and sleeps have no provider: seeing either
-/// here is a host failure.
+/// The guest code of a finished event or queue wait, mutex lock or sleep. A
+/// join's value is delivered by the dispatcher: seeing one here is a host
+/// failure.
 pub(super) fn finished(outcome: Outcome) -> Result<Result<u64, Errno>, Error> {
     Ok(match outcome {
-        Outcome::Signaled | Outcome::Acquired => Ok(0),
+        Outcome::Signaled | Outcome::Acquired | Outcome::Slept => Ok(0),
         Outcome::Timeout => Err(Errno::ETIMEDOUT),
         Outcome::Deleted => Err(Errno::ECANCELED),
         Outcome::Abandoned => Err(Errno::ENOTRECOVERABLE),
-        Outcome::Joined(_) | Outcome::Slept => return Err(Error::Host),
+        Outcome::Joined(_) => return Err(Error::Host),
     })
 }
 
@@ -107,6 +107,14 @@ impl Objects {
     /// Creates an unowned error-checking mutex. O(log N).
     pub(super) fn mutex(&mut self) -> Guest<Handle> {
         table(self.waits.mutex())
+    }
+    /// Creates an event queue with no pending event. O(log N).
+    pub(super) fn queue(&mut self) -> Guest<Handle> {
+        table(self.waits.queue())
+    }
+    /// An event queue argument, else EINVAL. O(log N).
+    pub(super) fn queue_handle(&self, raw: u64) -> Result<Handle, Errno> {
+        self.object(raw, Kind::Queue)
     }
     /// Undoes a creation whose handle could not be delivered.
     pub(super) fn undo(&mut self, handle: Handle) -> Result<(), Error> {
@@ -185,9 +193,40 @@ impl Objects {
         ))
     }
 
-    /// Waits for an event or locks a mutex, with a relative timeout in
-    /// nanoseconds (`INFINITE` never expires), or tries a mutex once
-    /// (`timeout == None`: EBUSY when owned, by anyone). Answers at once
+    /// Sleeps the caller for `micros` microseconds of guest monotonic time,
+    /// the clock every wait deadline uses: 0 answers at once; otherwise
+    /// `block` parks the participant and the deadline's expiry in a later
+    /// sealed epoch answers it (`Slept`, 0). No host thread spins or sleeps
+    /// for it. O(log N + log W).
+    pub(super) fn sleep(
+        &mut self,
+        participant: ParticipantId,
+        micros: u32,
+        cookie: u64,
+        block: impl FnOnce() -> Result<WaitToken, Error>,
+    ) -> Result<Step, Error> {
+        let caller = self.caller(participant)?;
+        let after = Timeout::After(Duration::from_micros(micros.into()));
+        let (now, deadline) = match deadline(&self.clock, after) {
+            Ok(times) => times,
+            Err(KernelError::Overflow) => return Ok(Step::Answer(Err(Errno::EINVAL))),
+            Err(_) => return Err(Error::Host),
+        };
+        Ok(Step::Answer(
+            match self
+                .waits
+                .wait(caller, Wait::Sleep, deadline, now, cookie, block)
+            {
+                Ok(None) => return Ok(Step::Blocked),
+                Ok(Some(outcome)) => finished(outcome)?,
+                Err(error) => Err(refused(error)?),
+            },
+        ))
+    }
+
+    /// Waits for an event or an event queue or locks a mutex, with a
+    /// relative timeout in nanoseconds (`INFINITE` never expires), or tries a
+    /// mutex once (`timeout == None`: EBUSY when owned, by anyone). Answers at once
     /// when ready, polled or expired; otherwise `block` parks the
     /// participant and the answer comes from [`Waits::complete_ready`].
     /// O(log N + log W).

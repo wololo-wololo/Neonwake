@@ -42,6 +42,17 @@ and S explicitly delegated modules, bounded by the existing module cap. A fixed
 module-cap bitmap detects duplicate choices without a nested scan. It changes
 neither canonical memory, execution budget, target checks nor thread ownership.
 
+## Researched default and runtime check (#195)
+
+[PREINIT_OWNERSHIP_PLAN.md](PREINIT_OWNERSHIP_PLAN.md) establishes that a
+shared module's preinit array is consumed by that module's own `DT_INIT`,
+not by the loader. `init::crt_owned_shared_preinit` selects every nonempty
+shared array for this primitive, and `startup-run` uses it by default.
+`GuestThread::run_initialized` now fails an owning `DT_INIT` that returns
+without guest loads of every delegated slot (`preinit-unconsumed`). See
+[PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md). `Lifecycle::new` and
+`with_main_owner` still refuse a nonempty shared array.
+
 ## Argument research decision
 
 The initial plan considered distinct register bindings per planned call. Further
@@ -50,6 +61,12 @@ authority or return-status contract. That extension is deferred until a concrete
 caller needs it. The existing runner still takes explicit supplied arguments;
 no guessed argc/argv/envp, callback, parameter pointer or status interpretation
 is installed. Shared-preinit ownership does not settle those separate questions.
+
+Update for #140: one concrete caller is now decoded. The runner takes one
+optional `CallerProfile` per module position, and a module with a planned call
+and no profile is refused before any call runs. Only the companion C-library
+initializer's profile (zero arguments, checked status 0) is admitted. See
+[remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
 
 ## Acceptance
 

@@ -16,7 +16,7 @@
 //! - Packets whose effect depends on GPU-time memory values (predication,
 //!   conditional execution) and every packet outside the subset are rejected
 //!   with a reason code, never skipped.
-use crate::{Packet, pm4, pm4::op, waves};
+use crate::{Packet, builder, pm4, pm4::op, waves};
 mod memory;
 mod state;
 use memory::CommandMemory;
@@ -101,7 +101,8 @@ pub enum Reason {
         opcode: u32,
         field: &'static str,
     },
-    /// Wrong payload length or a reserved value. `NOP` takes any length.
+    /// Wrong payload length or a reserved value. `NOP` takes any length,
+    /// except one carrying a builder flip.
     Malformed {
         opcode: u32,
     },
@@ -279,8 +280,14 @@ pub enum Op {
     Event {
         event: u32,
     },
-    /// Cache acquire; ordering only.
+    /// Cache acquire: one full memory barrier in command order. The
+    /// packet's range and cache actions ([`builder::ACQUIRE_CACHE`]) are a
+    /// subset of it, so they are not kept.
     Acquire,
+    /// A display flip the command-buffer builder wrote
+    /// ([`builder`](crate::builder)): it shows what every earlier command
+    /// wrote. Graphics queue only.
+    Flip(builder::Flip),
 }
 
 /// A guest range a command reads or writes.
@@ -830,7 +837,15 @@ impl Pass<'_, '_> {
         let shader_type = (packet.header >> 1 & 1) as usize;
         let state = &mut self.state;
         let op = match opcode {
-            op::NOP => return Ok(Next::Continue),
+            // A NOP is skipped unless it carries the builder's flip, which
+            // only a draw command buffer holds.
+            op::NOP => match builder::Flip::decode(p) {
+                None => return Ok(Next::Continue),
+                Some(flip) => {
+                    graphics_only()?;
+                    Op::Flip(flip.ok_or(malformed)?)
+                }
+            },
             op::CONTEXT_CONTROL => {
                 graphics_only()?;
                 exact(2)?;
@@ -1238,11 +1253,20 @@ impl Pass<'_, '_> {
                 // AMD GFX10's addressless flushes have a fixed event index.
                 // Match the full control word so sample, timestamp and MEC
                 // offload modes never become an ordinary flush in the IR.
+                const CS_FLUSH: u32 = builder::CS_PARTIAL_FLUSH | 4 << 8;
+                const VS_FLUSH: u32 = builder::VS_PARTIAL_FLUSH | 4 << 8;
+                const PS_FLUSH: u32 = builder::PS_PARTIAL_FLUSH | 4 << 8;
                 let event = match p[0] {
-                    0x407 => 0x07, // CS_PARTIAL_FLUSH, index 4
-                    0x40f | 0x410 | 0x24 => {
+                    CS_FLUSH => builder::CS_PARTIAL_FLUSH,
+                    // VS/PS partial flush, or (index 0) VGT_FLUSH and the
+                    // builder's color/depth metadata flushes.
+                    VS_FLUSH
+                    | PS_FLUSH
+                    | 0x24
+                    | builder::FLUSH_AND_INV_DB_META
+                    | builder::FLUSH_AND_INV_CB_META => {
                         graphics_only()?;
-                        p[0] & 0x3f // VS/PS partial flush, or VGT_FLUSH (index 0)
+                        p[0] & 0x3f
                     }
                     _ => return Err(unsupported("addressless event control")),
                 };
@@ -1250,10 +1274,29 @@ impl Pass<'_, '_> {
             }
             op::ACQUIRE_MEM => {
                 // The RDNA form: coherence control, size (2), base (2), poll
-                // interval and GCR_CNTL.
-                exact(7)?;
-                if p.iter().any(|&value| value != 0) {
-                    return Err(unsupported("acquire range or cache control"));
+                // interval and GCR_CNTL. Its cache actions over its range are
+                // one full memory barrier in command order, a superset of
+                // them; anything else it could ask is refused.
+                let &[control, size, size_hi, base, base_hi, poll, cache] = p else {
+                    return Err(malformed);
+                };
+                if control != 0 {
+                    return Err(unsupported("coherence control"));
+                }
+                if poll >> 16 != 0 {
+                    return Err(unsupported("poll interval"));
+                }
+                if cache & !builder::ACQUIRE_CACHE != 0 {
+                    return Err(unsupported("cache control"));
+                }
+                // All of memory, or a range inside the 48-bit address space
+                // (256-byte units; an empty range acts on nothing).
+                if [size, size_hi, base, base_hi] != builder::WHOLE_MEMORY {
+                    let units = |lo, hi| u64::from(lo) | u64::from(hi) << 32;
+                    let end = units(base, base_hi).checked_add(units(size, size_hi));
+                    if end.is_none_or(|end| end > builder::ADDRESS_END_256) {
+                        return Err(Reason::AddressOverflow);
+                    }
                 }
                 Op::Acquire
             }

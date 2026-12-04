@@ -10,6 +10,8 @@ use nw_loader::container::{
     sparse::linked::services::{Error, Resolver},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+mod objects;
+pub use objects::{DataObject, GUARD_BYTES, MAX_ARGV0, ObjectValues};
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A separate, explicit declaration of diagnostic console module coverage. No
@@ -40,6 +42,8 @@ pub struct GuestNeeded {
 pub struct Token {
     generation: u64,
     slot: u32,
+    /// Object declaration tokens and service tokens are distinct spaces.
+    object: bool,
 }
 pub struct Catalog {
     registry: Registry,
@@ -51,6 +55,7 @@ pub struct Catalog {
     guest_needed: Vec<(&'static [u8], usize)>,
     /// Sorted, unique module identities that `guest_needed` refers to.
     guest_modules: Vec<(&'static [u8], u16)>,
+    objects: objects::Objects,
     generation: u64,
     workspace: usize,
 }
@@ -95,12 +100,28 @@ const MODULE_BITS: usize = 64;
 /// The set of services one scope supplies: one bit per [`Service`]
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
-type Mask = u128;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Mask([u128; 2]);
+impl Mask {
+    const BITS: u32 = 256;
+    const EMPTY: Self = Self([0; 2]);
+    const fn union(self, other: Self) -> Self {
+        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+    #[cfg(test)]
+    fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+    }
+    #[cfg(test)]
+    fn count_ones(self) -> u32 {
+        self.0[0].count_ones() + self.0[1].count_ones()
+    }
+}
 /// The abstract family of `service`, named by its leader: one of its own
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
 /// branches adding families cannot collide (`fits` checks the leader).
-const fn family(service: Service) -> Service {
+pub(super) const fn family(service: Service) -> Service {
     use Service::*;
     match service {
         FileOpen | FileClose | FileRead | FilePread | FileSeek | FileStat | PathStat => FileOpen,
@@ -112,7 +133,9 @@ const fn family(service: Service) -> Service {
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         PosixOpen | PosixClose | PosixRead | PosixPread | PosixLseek => PosixOpen,
-        ThreadExitHookSet => ThreadExitHookSet,
+        ThreadExitHookSet | ModuleCleanupQueryHookSet | ModuleCleanupNoticeHookSet => {
+            ThreadExitHookSet
+        }
         // Each lifecycle service is its own family: a title may import any
         // one of them without the others (docs/MODULE_LIFECYCLE.md).
         SystemModuleLoad => SystemModuleLoad,
@@ -120,8 +143,25 @@ const fn family(service: Service) -> Service {
         ImageLoadStart => ImageLoadStart,
         ImageStopUnload => ImageStopUnload,
         UserInitialize | UserInitial | UserList => UserInitialize,
-        InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
-        AudioOutOpen | AudioOutOutput | AudioOutClose => AudioOutOpen,
+        InputInitialize | InputOpen | InputClose | InputRead | InputInformation => InputInitialize,
+        SplashHide => SplashHide,
+        AudioOutOpen
+        | AudioOutOutput
+        | AudioOutClose
+        | AudioOutSetVolume
+        | AudioOutSetSpeakerMix => AudioOutOpen,
+        AudioCtxInitialize
+        | AudioCtxResetParam
+        | AudioCtxQueryMemory
+        | AudioCtxCreate
+        | AudioCtxSetAttributes
+        | AudioCtxUserCreate
+        | AudioCtxPortCreate
+        | AudioCtxPortGetState
+        | AudioCtxPortSetAttributes
+        | AudioCtxAdvance
+        | AudioCtxPush
+        | AudioCtxPortDestroy => AudioCtxInitialize,
         // One shared address space and direct pool: every memory service
         // sees the others' areas, so the family is bound together (#131).
         DirectAllocate | DirectAllocateMain | DirectRelease | DirectSize | VirtualReserve
@@ -139,9 +179,63 @@ const fn family(service: Service) -> Service {
         | NpReachabilityCheck | NpAccountAgeGet => NpRequestCreate,
         NpAuthRequestCreate | NpAuthCodeGet | NpAuthIdTokenGet | NpAuthRequestPoll
         | NpAuthRequestAbort | NpAuthRequestDelete => NpAuthRequestCreate,
+        NpStateCallbackRegister | NpStateCallbackUnregister | NpCallbackCheck => {
+            NpStateCallbackRegister
+        }
+        NpAccountCountryGet => NpAccountCountryGet,
+        ProcessArgc | ProcessArgv => ProcessArgc,
+        KernelOpen | KernelClose | KernelRead | KernelPread | KernelLseek => KernelOpen,
+        QueuedResolve | QueuedResolveEach | QueuedStat | QueuedSubmit | QueuedSubmitResult
+        | QueuedWait => QueuedResolve,
+        CommandsCreate | CommandsDestroy | CommandsReset | CommandsSetBuffer
+        | CommandsWriteLabel | ReadCommandsCreate | ReadCommandsDestroy | ReadCommandsFile => {
+            CommandsCreate
+        }
+        DisplayOpen
+        | DisplayClose
+        | DisplayOutputStatus
+        | DisplaySetBufferAttribute
+        | DisplayRegisterBuffers
+        | DisplayUnregisterBuffers
+        | DisplaySubmitFlip
+        | DisplayFlipStatus
+        | DisplayAddFlipEvent => DisplayOpen,
+        GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
+        SleepMicros => SleepMicros,
+        EventQueueCreate | EventQueueDelete | EventQueueWait => EventQueueCreate,
+        GpuCommandFlip
+        | GpuCommandWaitSafe
+        | GpuCommandEvent
+        | GpuCommandNop
+        | GpuCommandStall
+        | GpuCommandSetNop
+        | GpuCommandComputeEvent
+        | GpuCommandComputeAcquire => GpuCommandFlip,
+        // Save-data memory (#135): one initialization flag and slot table,
+        // so the family is bound whole in one scope.
+        SaveDataInitialize | SaveDataTerminate | SaveDataMemorySetup | SaveDataMemoryGet
+        | SaveDataMemorySet => SaveDataInitialize,
+        // Support (#139): no service shares state with another, so each is
+        // its own single-service family.
+        MemCopy => MemCopy,
+        MemFill => MemFill,
+        StrLength => StrLength,
+        StrCompare => StrCompare,
+        StrCompareBounded => StrCompareBounded,
+        StrCopyBounded => StrCopyBounded,
+        StrAppendBounded => StrAppendBounded,
+        StrFind => StrFind,
+        StrToUnsignedLong => StrToUnsignedLong,
+        PureVirtualCall => PureVirtualCall,
+        RandomBytes => RandomBytes,
+        RtcCurrentTick => RtcCurrentTick,
+        RtcCurrentClock => RtcCurrentClock,
+        RtcDateToUnix => RtcDateToUnix,
+        RtcUnixToDate => RtcUnixToDate,
     }
 }
-const TOTAL_SERVICES: usize = Service::ALL.len() + Service::NETWORK.len();
+const TOTAL_SERVICES: usize =
+    Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len() + Service::SUPPORT.len();
 /// Whether `list` is dense starting at discriminant `start`, every family's
 /// leader is a member of that same family, and `start + list.len() <= bits`.
 const fn fits_from(list: &[Service], start: usize, bits: u32) -> bool {
@@ -164,19 +258,33 @@ const fn fits(all: &[Service], bits: u32) -> bool {
 // Adding a service past `Mask::BITS`, or naming a family by a service
 // outside it, fails the build.
 const _: () = assert!(
-    fits(&Service::ALL, Mask::BITS) && fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS),
-    "Service::ALL and Service::NETWORK must be dense in order and fit Mask, \
+    fits(&Service::ALL, Mask::BITS)
+        && fits_from(&Service::NETWORK, Service::ALL.len(), Mask::BITS)
+        && fits_from(
+            &Service::SAVE_DATA,
+            Service::ALL.len() + Service::NETWORK.len(),
+            Mask::BITS
+        )
+        && fits_from(
+            &Service::SUPPORT,
+            Service::ALL.len() + Service::NETWORK.len() + Service::SAVE_DATA.len(),
+            Mask::BITS
+        ),
+    "Service::ALL, Service::NETWORK, Service::SAVE_DATA and Service::SUPPORT must be dense in order and fit Mask, \
      and each family must be named by one of its own members"
 );
 /// The bit of the service at `index`, or `None` unless `index` is in
-/// `Service::ALL` or `Service::NETWORK`. `fits` / `fits_from` keep them dense,
+/// `Service::ALL`, `Service::NETWORK`, `Service::SAVE_DATA` or `Service::SUPPORT`. `fits` /
+/// `fits_from` keep them dense,
 /// so a variant left out of both has an index `>= TOTAL_SERVICES`: refusing it
 /// here keeps both the shift below `Mask::BITS` (no wrap onto another
 /// service's bit) and its family's index inside `COMPLETE` (no out-of-bounds
 /// panic in `complete`).
 const fn bit_at(index: usize) -> Option<Mask> {
-    if index < TOTAL_SERVICES {
-        Some(1 << index)
+    if index < TOTAL_SERVICES && index < Mask::BITS as usize {
+        let mut words = [0; 2];
+        words[index / 128] = 1 << (index % 128);
+        Some(Mask(words))
     } else {
         None
     }
@@ -187,24 +295,37 @@ const fn bit(service: Service) -> Option<Mask> {
 /// The exact service set of each family, indexed by its leader's
 /// discriminant (other entries stay empty), built once at compile time.
 const COMPLETE: [Mask; TOTAL_SERVICES] = {
-    let mut complete = [0; TOTAL_SERVICES];
+    let mut complete = [Mask::EMPTY; TOTAL_SERVICES];
     let mut i = 0;
     while i < Service::ALL.len() {
         let s = Service::ALL[i];
-        complete[family(s) as usize] |= bit(s).expect("fits");
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
         i += 1;
     }
     let mut j = 0;
     while j < Service::NETWORK.len() {
         let s = Service::NETWORK[j];
-        complete[family(s) as usize] |= bit(s).expect("fits");
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
         j += 1;
+    }
+    let mut k = 0;
+    while k < Service::SAVE_DATA.len() {
+        let s = Service::SAVE_DATA[k];
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
+        k += 1;
+    }
+    let mut m = 0;
+    while m < Service::SUPPORT.len() {
+        let s = Service::SUPPORT[m];
+        complete[family(s) as usize] = complete[family(s) as usize].union(bit(s).expect("fits"));
+        m += 1;
     }
     complete
 };
 /// The members of the family led by `f`. O(1). In bounds for every `f` that
-/// is the family of a service `bit` accepted: that service is in `ALL` or
-/// `NETWORK`, and the `COMPLETE` build fails to compile if its leader is not.
+/// is the family of a service `bit` accepted: that service is in `ALL`,
+/// `NETWORK`, `SAVE_DATA` or `SUPPORT`, and the `COMPLETE` build fails to compile if its
+/// leader is not.
 fn complete(f: Service) -> Mask {
     COMPLETE[f as usize]
 }
@@ -297,9 +418,11 @@ impl Catalog {
         while start < order.len() {
             let g = group(order[start]);
             let mut end = start;
-            let mut bits: Mask = 0;
+            let mut bits = Mask::EMPTY;
             while end < order.len() && group(order[end]) == g {
-                bits |= bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?;
+                bits = bits.union(
+                    bit(handlers[order[end]].expect("checked handler")).ok_or(Error::Limit)?,
+                );
                 end += 1;
             }
             if bits != complete(g.0) {
@@ -391,9 +514,44 @@ impl Catalog {
             elf: sonames,
             guest_needed: needed,
             guest_modules: modules,
+            objects: objects::Objects::default(),
             generation,
             workspace: charge,
         })
+    }
+    /// Add the qualified data objects (docs/RUNTIME_DATA_IMPORTS.md) with
+    /// their explicit initial values, replacing any earlier set, and mint a new
+    /// generation so no earlier token selects anything here. Refuses with
+    /// `Conflict` when an object key equals a service provider key, `Limit`
+    /// when the catalog's accounted workspace would exceed `workspace` (the
+    /// same cap as `new`), plus the refusals of each entry's own checks (see
+    /// `ObjectValues`).
+    pub fn with_objects(
+        mut self,
+        entries: &[(ProviderKey<'static>, DataObject)],
+        values: ObjectValues<'_>,
+        workspace: usize,
+    ) -> Result<Self, Error> {
+        let objects = objects::Objects::new(entries, values)?;
+        if entries.iter().any(|(k, _)| self.registry.find(*k).is_ok()) {
+            return Err(Error::Conflict);
+        }
+        let total = self.workspace - self.objects.workspace() + objects.workspace();
+        if total > workspace {
+            return Err(Error::Limit);
+        }
+        self.workspace = total;
+        self.objects = objects;
+        self.generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Limit)?;
+        Ok(self)
+    }
+    /// The data object an object token selects.
+    pub fn object(&self, token: Token) -> Result<DataObject, Error> {
+        self.objects
+            .object(self.object_index(token)?)
+            .ok_or(Error::Stale)
     }
     /// Whether the catalog itself claims this dependency declaration, through
     /// module coverage, ELF coverage or a guest-needed association. O(log N).
@@ -456,13 +614,46 @@ impl Resolver for Catalog {
             Ok(id) => Ok(Some(Token {
                 generation: self.generation,
                 slot: id.0,
+                object: false,
             })),
             Err(super::Missing::OtherVersion) => Err(Error::VersionMismatch),
             Err(super::Missing::Absent) => Ok(None),
         }
     }
     fn index(&self, token: Token) -> Result<usize, Error> {
-        if token.generation != self.generation || token.slot as usize >= self.registry.len() {
+        if token.object
+            || token.generation != self.generation
+            || token.slot as usize >= self.registry.len()
+        {
+            return Err(Error::Stale);
+        }
+        Ok(token.slot as usize)
+    }
+    fn object_count(&self) -> usize {
+        self.objects.count()
+    }
+    fn object(
+        &self,
+        index: usize,
+    ) -> Option<nw_loader::container::sparse::linked::services::ObjectDecl<'_>> {
+        self.objects.decl(index)
+    }
+    /// O(K) for K <= 2 objects. Only exact newer-family `OBJECT` identities.
+    fn find_object(&self, identity: Identity<'_>) -> Result<Option<Token>, Error> {
+        if identity.family != NamespaceFamily::Newer || identity.kind != 1 {
+            return Err(Error::Unsupported);
+        }
+        Ok(self.objects.find(key(identity))?.map(|slot| Token {
+            generation: self.generation,
+            slot: slot as u32,
+            object: true,
+        }))
+    }
+    fn object_index(&self, token: Token) -> Result<usize, Error> {
+        if !token.object
+            || token.generation != self.generation
+            || token.slot as usize >= self.objects.exported()
+        {
             return Err(Error::Stale);
         }
         Ok(token.slot as usize)
@@ -484,7 +675,7 @@ impl Resolver for Catalog {
                 || req.outcome == Outcome::ExactCandidate
                 || proven_absent)
                 && let Some(identity) = req.identity
-                && self.registry.find(key(identity)).is_ok()
+                && (self.registry.find(key(identity)).is_ok() || self.objects.claims(key(identity)))
             {
                 return Err(Error::Conflict);
             }

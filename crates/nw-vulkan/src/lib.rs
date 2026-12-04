@@ -5,6 +5,7 @@
 pub mod binding;
 mod check;
 pub mod display;
+mod draw;
 mod gpu;
 pub mod guest;
 mod host_import;
@@ -342,6 +343,13 @@ impl Context {
         Ok(context)
     }
 
+    /// Whether this instance was created with the validation layer and its
+    /// messenger.
+    #[cfg(windows)]
+    fn validating(&self) -> bool {
+        self.messenger.is_some()
+    }
+
     /// Returns a handle to the message list that can outlive this context.
     fn messages(&self) -> Messages {
         self.messages.clone()
@@ -507,6 +515,10 @@ impl Context {
         ];
         let optional = [
             ("shaderInt64", int64 == vk::TRUE),
+            (
+                "fullDrawIndexUint32",
+                core.full_draw_index_uint32 == vk::TRUE,
+            ),
             (
                 "shaderDenormPreserveFloat32",
                 properties12.shader_denorm_preserve_float32 == vk::TRUE,

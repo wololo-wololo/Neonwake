@@ -236,6 +236,158 @@ fn changed_code_recompiles_and_a_reused_program_hits() {
     }
 }
 
+/// Code written through one alias of a backing and run through another
+/// after the compute barrier (the compute partial flush, then an acquire):
+/// the program read for the dispatch is the one the copy wrote, because
+/// the executor compares canonical bytes, not guest addresses, before it
+/// reads code from canonical memory.
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn code_written_through_an_alias_runs_after_the_barrier() {
+    use nw_gpu::builder::{ACQUIRE_CACHE, CS_PARTIAL_FLUSH, acquire, event};
+    const ALIASED: u64 = 0x10_0050_0000;
+    const ALIAS: u64 = 0x10_0060_0000;
+    let input: Vec<u32> = (0..WORDS as u32).collect();
+    let m = memory();
+    let backing = m.allocate(4096).unwrap();
+    for base in [ALIASED, ALIAS] {
+        let range = ByteRange::new(GuestVa(base), 4096).unwrap();
+        m.map(range, backing, 0, Protection::ReadWrite).unwrap();
+    }
+    // The new program takes its addend from an inline constant.
+    let mut new = program();
+    new[5] = vop2(0x25, 1, inline_u32(40), 1);
+    let len = new.len() as u32 * 4;
+    for (device, mut scheduler) in schedulers(&m) {
+        m.write_exact(GuestVa(ALIASED), &bytes(&program())).unwrap();
+        m.write_exact(GuestVa(C), &bytes(&new)).unwrap();
+        let mut executor = Executor::new(scheduler.device_waves());
+        let words = [
+            compute_program(
+                ALIASED,
+                [THREADS, 1, 1],
+                0,
+                rsrc2(9, [true, false, false], 1, 0),
+            ),
+            write_data(A, &input),
+            copy(C, ALIAS, len),
+            event(CS_PARTIAL_FLUSH).unwrap().to_vec(),
+            acquire(ACQUIRE_CACHE, 0, 0).unwrap().to_vec(),
+            user_data(&user(A, B, 2)),
+            dispatch([GROUPS, 1, 1], false),
+        ]
+        .concat();
+        let decoded = decode_submission(&m, &words);
+        match executor.execute(&mut scheduler, &decoded) {
+            Ok(report) => assert_eq!(report.dispatches, 1),
+            Err(Error::Wave { .. }) => continue,
+            Err(error) => panic!("device {device}: {error:?}"),
+        }
+        assert_eq!(
+            read(&m, B, WORDS),
+            input.iter().map(|v| v + 40).collect::<Vec<_>>(),
+            "device {device}: the copied program ran"
+        );
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+        eprintln!("device {device}: passed");
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn stale_descriptor_pointer_errors_retry_after_the_alias_writer_publishes() {
+    check_descriptor_pointer_retry(false);
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn split_descriptor_word_retries_after_the_alias_writer_publishes() {
+    check_descriptor_pointer_retry(true);
+}
+
+fn check_descriptor_pointer_retry(split_word: bool) {
+    const TABLE: u64 = 0x10_0070_0000;
+    const ALIAS: u64 = 0x10_0080_0000;
+    let m = memory();
+    let backing = m.allocate(4096).unwrap();
+    let table_views: &[(u64, u64, u64)] = if split_word {
+        &[(TABLE, 0, 2), (TABLE + 2, 2, 4094)]
+    } else {
+        &[(TABLE, 0, 4096)]
+    };
+    for (base, offset, len) in table_views.iter().copied().chain([(ALIAS, 0, 4096)]) {
+        m.map(
+            ByteRange::new(GuestVa(base), len).unwrap(),
+            backing,
+            offset,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    }
+    // Load the table pointer into s[16:17], then the two V#s into
+    // s[0:7]. The original program still takes its addend from s8.
+    let code = [
+        smem(0x01, 16, 0, 0, NULL),
+        vec![sopp(0x0C, 0)],
+        smem(0x03, 0, 8, 0, NULL),
+        vec![sopp(0x0C, 0)],
+        program(),
+    ]
+    .concat();
+    m.write_exact(GuestVa(CODE), &bytes(&code)).unwrap();
+    m.write_exact(GuestVa(C), &bytes(&user(A, B, 0)[..8]))
+        .unwrap();
+    let input: Vec<u32> = (0..WORDS as u32).collect();
+    m.write_exact(GuestVa(A), &bytes(&input)).unwrap();
+    let data = [TABLE as u32, (TABLE >> 32) as u32, 0, 0, 0, 0, 0, 0, 17];
+    let mut executed = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        for wave32 in [true, false] {
+            let mut executor = Executor::new(scheduler.device_waves());
+            m.write_exact(GuestVa(TABLE), &[0; 8]).unwrap();
+            let launch = [
+                program_state(),
+                user_data(&data),
+                dispatch([GROUPS, 1, 1], wave32),
+            ]
+            .concat();
+            // Without a producer the same null pointer must still refuse.
+            let decoded = decode_submission(&m, &launch);
+            match executor.execute(&mut scheduler, &decoded) {
+                Err(Error::Wave { .. }) => continue,
+                Err(Error::Resources {
+                    what: "descriptors",
+                    ..
+                }) => {}
+                other => panic!("device {device}: missing pointer: {other:?}"),
+            }
+            // The initially missing data is provisional: an earlier alias
+            // write publishes the pointer that materialization must retry.
+            let words = [write_data(ALIAS, &[C as u32, (C >> 32) as u32]), launch].concat();
+            let decoded = decode_submission(&m, &words);
+            m.write_exact(GuestVa(B), &bytes(&[0xDEAD_BEEF; WORDS]))
+                .unwrap();
+            let report = executor.execute(&mut scheduler, &decoded).unwrap();
+            assert_eq!(report.dispatches, 1);
+            assert_eq!(
+                report.tokens.len(),
+                2,
+                "producer and dispatch publish separately"
+            );
+            assert_eq!(
+                read(&m, B, WORDS),
+                input.iter().map(|value| value + 17).collect::<Vec<_>>(),
+                "device {device}, wave32 {wave32}: the published table was used"
+            );
+            executed += 1;
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+    assert!(executed > 0, "no supported wave executed the regression");
+}
+
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn unexecutable_commands_are_refused_after_earlier_work_publishes() {
@@ -383,6 +535,41 @@ fn work_the_scheduler_still_holds_publishes_before_memory_is_read() {
         }
         assert_eq!(read(&m, A, WORDS), [40; WORDS]);
         assert_eq!(read(&m, B, WORDS), [42; WORDS], "device {device}");
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn a_flip_without_a_display_is_refused_after_the_work_before_it() {
+    let m = memory();
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        m.write_exact(GuestVa(A), &bytes(&[0; 2])).unwrap();
+        let flip = nw_gpu::builder::Flip {
+            display: 1,
+            index: 0,
+            mode: 0,
+            argument: 0,
+        };
+        let words = [
+            write_data(A, &[1]),
+            flip.encode().to_vec(),
+            write_data(A + 4, &[2]),
+        ]
+        .concat();
+        m.write_exact(GuestVa(COMMANDS), &bytes(&words)).unwrap();
+        let decoded = decode(&m, Queue::Graphics, GuestVa(COMMANDS), words.len() as u32).unwrap();
+        assert_eq!(
+            executor.execute(&mut scheduler, &decoded),
+            Err(Error::Unsupported {
+                command: 1,
+                what: "flip without a display",
+            }),
+            "device {device}"
+        );
+        assert_eq!(read(&m, A, 2), [1, 0], "only the write before it ran");
         scheduler.finish().unwrap();
         assert!(scheduler.validation_messages().is_empty());
     }

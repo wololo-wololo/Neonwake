@@ -24,12 +24,12 @@ fn direct(phys: u64, len: u64, prot: u16) -> Area {
 fn place(vm: &mut Vm, at: Option<u64>, area: Area) -> u64 {
     let (at, change) = vm.plan_place(at, area, PAGE, false).unwrap();
     let memory = vm.memory().clone();
-    vm.apply(&memory, change).unwrap();
+    vm.apply(&memory, change).unwrap().unwrap();
     at
 }
 fn apply(vm: &mut Vm, change: Change) {
     let memory = vm.memory().clone();
-    vm.apply(&memory, change).unwrap();
+    vm.apply(&memory, change).unwrap().unwrap();
 }
 fn write(vm: &Vm, at: u64, bytes: &[u8]) {
     vm.memory().write_exact(GuestVa(at), bytes).unwrap();
@@ -633,4 +633,199 @@ fn flexible_plan_checks_placement_before_held_budget_or_allocation() {
     // Unmapped bounds helpers stay safe on empty/wrapping inputs.
     assert_eq!(vm.flexible_in(ARENA + PAGE, ARENA), 0);
     assert!(!vm.aliases(u64::MAX - PAGE + 1, PAGE));
+}
+
+/// The area's canonical mapping handles, in address order.
+fn handles(vm: &Vm) -> Vec<Option<Mapping>> {
+    vm.areas().map(|(_, a)| a.mapping).collect()
+}
+
+#[test]
+fn edits_of_memory_another_owner_holds_are_refused_without_change() {
+    let mut vm = vm();
+    let phys = vm.allocate(0, MIB, 0x10000, PAGE, 0).unwrap().unwrap();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let at = place(&mut vm, None, direct(phys, 2 * PAGE, rw));
+    write(&vm, at + PAGE, b"kept");
+    let memory = vm.memory().clone();
+    let mapping = handles(&vm)[0].unwrap();
+    let before = (spans(&vm), handles(&vm), memory.allocated_bytes().unwrap());
+    let unchanged = |vm: &Vm| {
+        assert_eq!(
+            (spans(vm), handles(vm), memory.allocated_bytes().unwrap()),
+            before
+        );
+    };
+    // A CPU lease, or a pending GPU publication, on the backing: the alias
+    // is probed before any step, so even its handle stays.
+    let lease = memory.try_lease_read(mapping).unwrap();
+    for change in [
+        vm.plan_protect(at, at + PAGE, PROT_CPU_READ, None).unwrap(),
+        vm.plan_unmap(at + PAGE, at + 2 * PAGE).unwrap(),
+    ] {
+        assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+        unchanged(&vm);
+    }
+    // A fixed flexible map over the held pages frees the backing it made.
+    let (_, change) = vm
+        .plan_flexible(Some(at), PAGE, rw, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    unchanged(&vm);
+    drop(lease);
+    let range = ByteRange::new(GuestVa(at), 4).unwrap();
+    let version = memory
+        .try_lease_read(mapping)
+        .unwrap()
+        .backing_version()
+        .unwrap()
+        .1;
+    let publication = memory.begin_publication(mapping, range, version).unwrap();
+    let change = vm.plan_protect(at, at + PAGE, PROT_CPU_READ, None).unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    unchanged(&vm);
+    drop(publication);
+    assert_eq!(read(&vm, at + PAGE, 4), b"kept");
+
+    // A pinned mapping table (a GPU submission's frozen snapshot): the first
+    // step refuses, and a flexible backing made for the change is freed.
+    let table = memory.snapshot_mappings(8).unwrap();
+    let (_, change) = vm
+        .plan_flexible(None, PAGE, rw, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    unchanged(&vm);
+    let change = vm.plan_unmap(at, at + PAGE).unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    unchanged(&vm);
+    drop(table);
+
+    // An edit across two areas, where only the second is held: the probe
+    // refuses before the first is unmapped, so its handle stays too.
+    let other = vm.allocate(0, MIB, PAGE, PAGE, 0).unwrap().unwrap();
+    let next = place(&mut vm, Some(at + 2 * PAGE), direct(other, PAGE, rw));
+    let before = (spans(&vm), handles(&vm), memory.allocated_bytes().unwrap());
+    let held = handles(&vm)[1].unwrap();
+    let lease = memory.try_lease_read(held).unwrap();
+    let change = vm.plan_unmap(at, next + PAGE).unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    assert_eq!(
+        (spans(&vm), handles(&vm), memory.allocated_bytes().unwrap()),
+        before
+    );
+    drop(lease);
+
+    // With the owners gone, the same edits apply.
+    let change = vm.plan_protect(at, at + PAGE, PROT_CPU_READ, None).unwrap();
+    apply(&mut vm, change);
+    assert_eq!(read(&vm, at + PAGE, 4), b"kept");
+}
+
+#[test]
+fn a_busy_step_after_other_steps_restores_them_and_is_refused() {
+    let mut vm = vm();
+    let phys = vm.allocate(0, MIB, 2 * PAGE, PAGE, 0).unwrap().unwrap();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    // The allocation's first page is mapped and held by another owner.
+    let held = place(&mut vm, None, direct(phys, PAGE, rw));
+    let flexible = Area::new(PAGE, Kind::Reserved, rw, 0, false);
+    let (at, change) = vm.plan_place(None, flexible, PAGE, false).unwrap();
+    apply(&mut vm, change);
+    let (_, change) = vm
+        .plan_flexible(Some(at), PAGE, rw, false, false)
+        .unwrap()
+        .unwrap();
+    apply(&mut vm, change);
+    write(&vm, at, b"flex");
+    let memory = vm.memory().clone();
+    let lease = memory
+        .try_lease_read(
+            memory
+                .resolve(ByteRange::new(GuestVa(held), PAGE).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    let before = (
+        spans(&vm),
+        vm.flexible_used(),
+        memory.allocated_bytes().unwrap(),
+    );
+    // Mapping the second page over the flexible area unmaps it first; the
+    // map then meets the held backing, and the unmap is undone.
+    let (_, change) = vm
+        .plan_place(Some(at), direct(phys + PAGE, PAGE, rw), PAGE, false)
+        .unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Err(Refusal::Busy)));
+    assert_eq!(
+        (
+            spans(&vm),
+            vm.flexible_used(),
+            memory.allocated_bytes().unwrap()
+        ),
+        before
+    );
+    assert_eq!(read(&vm, at, 4), b"flex");
+    drop(lease);
+    // The restored area holds its fresh handle: later edits work.
+    let change = vm.plan_unmap(at, at + PAGE).unwrap();
+    apply(&mut vm, change);
+}
+
+/// Open limit (docs/AUDIT_175_FIXES.md): on the console the CPU may edit
+/// unrelated pages of memory that the GPU is still writing; the GPU keeps
+/// its view until it retires. Canonical memory refuses edits of a backing
+/// with a pending publication and never waits, and nothing versions mapping
+/// tables yet, so this fails today.
+#[test]
+#[ignore = "open limit: concurrent CPU topology edits while the GPU owns the backing (#142)"]
+fn unrelated_edits_proceed_while_the_gpu_writes_the_allocation() {
+    let mut vm = vm();
+    let phys = vm.allocate(0, MIB, 0x10000, PAGE, 0).unwrap().unwrap();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let at = place(&mut vm, None, direct(phys, 2 * PAGE, rw));
+    let memory = vm.memory().clone();
+    let mapping = handles(&vm)[0].unwrap();
+    let range = ByteRange::new(GuestVa(at + PAGE), 4).unwrap();
+    let publication = memory.begin_publication(mapping, range, 0).unwrap();
+    let change = vm.plan_protect(at, at + PAGE, PROT_CPU_READ, None).unwrap();
+    assert_eq!(vm.apply(&memory, change), Ok(Ok(())));
+    drop(publication);
+}
+
+#[test]
+fn a_change_refused_before_any_step_frees_its_flexible_backing() {
+    let mut vm = vm();
+    let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+    let plan = |vm: &mut Vm| {
+        vm.plan_flexible(None, PAGE, rw, false, false)
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    // An area to remove that the engine does not hold (an internal error).
+    let memory = vm.memory().clone();
+    let mut change = plan(&mut vm);
+    assert!(change.created.is_some());
+    assert_eq!(memory.allocated_bytes().unwrap() as u64, PAGE);
+    change.remove.push(ARENA + ARENA_LEN - PAGE);
+    assert_eq!(
+        vm.apply(&memory, change),
+        Err(nw_memory::Error::StaleMapping)
+    );
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    assert_eq!(memory.allocated_bytes().unwrap(), 0);
+    // Another address space.
+    let change = plan(&mut vm);
+    assert_eq!(memory.allocated_bytes().unwrap() as u64, PAGE);
+    let foreign = Memory::with_backend(1 << 20, Backend::Model);
+    assert_eq!(
+        vm.apply(&foreign, change),
+        Err(nw_memory::Error::StaleMapping)
+    );
+    assert_eq!((vm.flexible_used(), vm.flexible_held()), (0, 0));
+    assert_eq!(memory.allocated_bytes().unwrap(), 0);
 }

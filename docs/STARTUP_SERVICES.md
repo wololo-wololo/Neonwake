@@ -455,6 +455,45 @@ an assertion:
 
 ### Decisions
 
+- **Decision: the four first-launch services take the decoded shapes:
+  the splash call reads no argument, initialization takes one record
+  pointer and accepts only null, the initial user is a 4-byte output and
+  the list a 16-byte output of four u32 ids, each answering 0, because
+  those are what the call sites pass and read** (enforced by
+  `the_first_launch_user_calls_follow_their_decoded_layout` and, from
+  real guest instructions on both memory backends,
+  `first_launch_user_calls_answer_the_profile_on_both_backends`).
+- **Decision: every error of those four services is refused, never a
+  guest code, because their only call sites ignore the result and so
+  prove no error convention; the SCE kernel status of #171 is a different
+  facility and is not reused** (enforced by
+  `a_user_call_before_initialization_is_refused`,
+  `a_repeated_or_parameterized_initialization_is_refused` and
+  `a_bad_user_record_pointer_is_refused_not_answered_efault`).
+- **Decision: a user list with a slot no profile user fills is refused,
+  because the console value of an empty slot is unproven (the caller
+  zeroes the record first, which proves neither that the slot is written
+  nor with what)** (enforced by
+  `a_missing_user_or_unfilled_list_slot_is_refused_never_invented`,
+  `a_list_slot_with_no_user_is_refused_not_invented` and
+  `an_unproven_list_slot_ends_the_session_on_both_backends`). Until that
+  value is proven, only a 4-user profile passes the list call.
+- **Decision: `SplashHide` answers 0 without acting, because Neonwake
+  shows no splash screen, so none remains after the call; a future host
+  splash must be hidden here** (enforced by
+  `the_first_launch_user_calls_follow_their_decoded_layout`).
+- **Decision: the two online checks of the bundled web-API module (a
+  text filter and a communication-restriction query) get no offline
+  answer, because no decoded call site shows the title handling a
+  "not available" result; the host imports they reach stay unbound**
+  (enforced by `required_imports_bind_only_to_implemented_providers`:
+  preflight blocks a required import with no implemented provider).
+- **Decision: the device services take the decoded pad shapes (see
+  "Local users and input devices"), because the call sites are now
+  decoded; what they leave unproven is left zero or refused** (enforced by
+  `device_calls_follow_their_decoded_shapes_and_handle_lifetimes` and,
+  from real guest instructions on both memory backends,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends`).
 Each decision is enforced in `waits.rs`, proved by the tests named in it and
 guarded by a mutation that those tests catch (see Evidence).
 
@@ -587,7 +626,7 @@ The abstract services listed above return the negated guest error number in RAX,
 sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, sleeps and directories have no service.
+variables and directories have no service (the microsecond sleep and event queues are in Sleep and event queues below).
 Their imports stay `Unsupported` until the matrix shows a need for them.
 Module lifecycle requests are classified in [module lifecycle](MODULE_LIFECYCLE.md).
 Directories are typed unsupported: a directory path is ENOENT (no directory
@@ -602,7 +641,7 @@ fabricated offset is not.
 `PosixOpen`, `PosixClose`, `PosixRead`, `PosixPread` and `PosixLseek` have
 the FreeBSD amd64 libc signatures of `open`, `close`, `read`, `pread` and
 `lseek`. `open` flags are a C `int`, and its variadic mode is never consumed
-because creation is EROFS. `Service::posix_file` maps each one to its authored
+because creation is EROFS. `Service::file_bridge` maps each one to its authored
 service, so descriptors, cursors, the offset lock, read-only capabilities,
 prefix copy-out and error order are shared, not duplicated. Only the error
 answer differs, as in the FreeBSD `read(2)`/`open(2)` RETURN VALUES: `-1` in
@@ -615,6 +654,252 @@ catalog family. Stat has no POSIX form: FreeBSD `struct stat` is not the
 authored 16-byte record, and no layout is invented. Binding a console import
 to these services is still the private requirement matrix's decision; this
 admits no import by name.
+
+#### SCE status convention for files (#132)
+
+`KernelOpen`, `KernelClose`, `KernelRead`, `KernelPread` and `KernelLseek`
+are the kernel file API: the same signatures as the POSIX services (`int`
+results for open and close, `ssize_t`/`off_t` for read, pread and seek).
+`Service::file_bridge` maps them onto the same authored services, so only the
+error answer differs again: the error's SCE kernel status, `0x8002_0000 |
+code` as a negative 32-bit `int`, sign-extended to 64 bits (`Errno::status`).
+No errno word is written, and a blocked read or seek carries the convention to
+its completion like the POSIX one. Success values are unchanged (a descriptor,
+`0` for close, a count or an offset).
+
+- Decision: one status per FreeBSD code, `0x8002_0000 | code`, for codes
+  `1..=94` only, because the public SCE kernel error table and FreeBSD
+  `errno.h` give each of those numbers the same name and diverge from 95
+  (FreeBSD `ENOTRECOVERABLE`) (enforced by
+  `errno_status_follows_the_public_kernel_table_through_ecapmode_only`).
+- Decision: an error without a confirmed status refuses the call with
+  `UnsupportedProfile` instead of inventing a status, because a wrong status
+  is a silent wrong answer (enforced by
+  `a_status_answer_refuses_an_error_without_a_confirmed_status`). The file
+  services produce no such code.
+- Decision: the status is sign-extended in every result width, because
+  callers test an `int` result by its sign and use a 64-bit read or seek
+  result whole, so the same negative value must reach both (enforced by
+  `kernel_file_services_answer_the_sce_status_and_never_touch_errno`).
+- Decision: no kernel stat, because the console stat record is not the
+  authored 16-byte record, and call-site evidence covers only a few of its
+  fields, not the whole layout. Those imports stay first-stop refusals.
+
+The five form one catalog family, apart from the POSIX one. As with the POSIX
+services, binding an import to them is the private requirement matrix's
+decision.
+
+#### Queued reads (#132)
+
+A second read path names files by a read id and reads them through command
+buffers: the caller encodes read and label records into a guest buffer, submits
+it, and either polls a label in guest memory or waits for the submission.
+`services::queued` serves both halves, and both are host imports, so the record
+encoding is ours. It reuses the authored file services: lookups go through
+`Files` (normalization, the read-only manifest, capability refusals) and every
+read runs on the existing read pool (`Reads`, owned by a submission instead of
+a blocked call), so slicing, per-epoch copy caps and cancellation are shared.
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `QueuedResolve`, `QueuedResolveEach` | prefix (`Str`), path pointer array, count (u32), ids out (u32 each), sizes out (u64 each), an opaque word | 0 |
+| `QueuedStat` | id (u32), record | always `-1` |
+| `QueuedSubmit` | command buffer object, priority (u32) | 0 |
+| `QueuedSubmitResult` | object, priority, result (`Out`, 4 bytes), submission id (`Out`, 4 bytes) | 0 |
+| `QueuedWait` | submission id (u32) | 0, once it ran |
+| `CommandsCreate`, `CommandsDestroy`, `CommandsReset` | object | 0 |
+| `CommandsSetBuffer` | object, base, size | 0 |
+| `CommandsWriteLabel` | object, label address, value, flags | 0 |
+| `ReadCommandsCreate`, `ReadCommandsDestroy` | object, two opaque words | 0 |
+| `ReadCommandsFile` | object, two opaque words, id, destination, length, offset (stack) | 0 |
+
+A record is 32 bytes: a kind (u32, 1 read, 2 label), then for a read its id
+(u32), destination, length and file offset (u64 each), and for a label its
+value (u32), address (u64) and two zero words. A submission reads the records
+back from the guest buffer, checks all of them, then runs them in order. A read
+runs to its end on the read pool. A label is written in a sealed epoch once
+every earlier record has run, so its bytes are in guest memory first. Read ids
+start at 1, one per normalized path for the session. The file stays pinned in
+`Files` with no descriptor and closes at session end. Submission ids start at
+1, are shared by both submit forms and are never reused.
+
+- Decision: the kernel half answers `-1` with the code in the caller's errno
+  word, not an SCE status, because private call-site evidence shows the
+  caller's own wrapper turns `-1` and errno into a status (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: fixed 32-byte records written into the guest's buffer and read
+  back at submit, because encoder and consumer are both ours and a read with
+  its label (64 bytes) fits well inside the smallest buffer the private
+  evidence shows; the guest may rewrite its buffer, so submit checks every
+  record (enforced by
+  `records_fit_the_guest_buffer_and_are_this_module_s_own_encoding` and
+  `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a command buffer object is a key for host state, never
+  dereferenced, because its guest layout is not ours to define (enforced by
+  the unit tests, whose object address is unmapped).
+- Decision: a submit with a bad record runs none of them: an unknown id is
+  EBADF, an unwritable destination or label EFAULT, an unknown kind or a
+  nonzero reserved word EINVAL, as the authored services use those codes
+  (enforced by `submitted_records_are_checked_before_any_of_them_runs`).
+- Decision: a label is written only after the reads before it are whole,
+  driven by read completion and never by a timer (enforced by
+  `a_queued_read_writes_its_label_only_after_every_byte_landed`, which holds
+  the reads across epochs and a long clock advance, and by
+  `queued_reads_from_guest_code_land_before_their_labels_on_both_backends`).
+- Decision: a label is a 32-bit write and a value above 32 bits or nonzero
+  flags is refused, because the proven caller clears the label before it
+  submits and compares it with a small value, which a 32-bit write satisfies
+  for either compare width without touching bytes it may not own (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: `QueuedWait` blocks on the coordinator until its submission has
+  run, answers 0 at once for one that already ran, and refuses an id never
+  issued with EINVAL; a failed submit issues no id. A wait blocked in the
+  epoch its submission ends completes in the next one (enforced by
+  `queued_submissions_have_unique_ids_and_a_wait_blocks_until_its_submission_ran`
+  and `a_wait_blocked_in_the_epoch_its_submission_ends_completes_in_the_next`).
+- Decision: the result word is 0 when the submission is accepted, because a
+  submission either runs whole or ends the session, so no other result is
+  observable (enforced by the same test).
+- Decision: priority is accepted and ignored. Each submission runs its records
+  in order, and no order between submissions is promised (enforced by the same
+  test, which submits with two priorities).
+- Decision: stat is refused with EOPNOTSUPP for a known id (EBADF for an
+  unknown one) and writes nothing, because the record layout is not proven
+  and the manifest keeps no modification time, so even the one field the
+  evidence shows would be an invented value. The private evidence shows the
+  caller tolerates a failed stat (enforced by
+  `queued_resolve_names_each_path_once_and_answers_posix_errors`).
+- Decision: the opaque last resolve word is never written. A failed one-path
+  resolve is its guest error, with nothing written. Any failure of a
+  many-path or per-path resolve ends the session, since that word may carry
+  meaning in such an answer (enforced by both resolve tests).
+- Decision: a resolve joins prefix and path only when the readings with and
+  without a separator name the same path; otherwise the session ends, because
+  which reading is meant is not proven. A count of 0 ends it too; more than
+  `MAX_RESOLVE` is `Limit` (enforced by
+  `queued_calls_without_a_proven_answer_end_the_session`).
+- Decision: a read past the end of its file ends the session at submit,
+  because neither a short read nor an error is proven (same test).
+- Decision: every command library refusal ends the session (unknown, null or
+  doubly created object, a record before its buffer or read object, a full or
+  unwritable buffer), because no status of that library is known (same test).
+- Decision: cancellation drops queued submissions and returns the blocked
+  waits' tokens; nothing is written after it (enforced by
+  `a_cancelled_session_drops_its_queued_waits_and_writes_no_label`).
+- Decision: the counter-write and counter-wait records, the buffer base and
+  offset getters, and the library's memory-mapping half stay unbound
+  first-stop refusals. No sequence proven so far needs them; the
+  memory-mapping half is next.
+
+Costs: a resolve is O(count (L + log F)) for paths of L bytes over F files; a
+submit is O(R + log S) for R records and S submissions, plus one range check
+per record; running a submission is O(1) per record plus its reads. Caps:
+`MAX_RESOLVE` paths per call, `MAX_COMMAND_BUFFERS` objects,
+`MAX_SUBMISSIONS` unrun submissions, 64 KiB of command bytes staged per
+submit, and 32,768 records charged across pending submissions. Each limit
+returns `Limit` when exceeded. The record charge is released when the
+submission finishes and drops its command storage. The two halves are
+separate catalog families. Binding an import to them is still the private
+requirement matrix's decision.
+
+#### Sleep and event queues (#132)
+
+A poll loop sleeps a few microseconds between polls of a label, a shutdown
+loop sleeps longer, and the display loop waits on an event queue for its
+flips with a timeout. All of them run on the existing wait table and guest
+clock: a sleep is the table's `Wait::Sleep`, and a queue is a new
+`Kind::Queue` object, waited on like an auto-reset event that no event
+service can reach (`services::equeue`).
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `SleepMicros` | microseconds (u32) | 0 |
+| `EventQueueCreate` | handle (`Out`, 8 bytes), name (u64, not read) | 0 |
+| `EventQueueDelete` | handle (u64) | 0 |
+| `EventQueueWait` | handle, event array (u64, never written), count asked (i32), count (`Out`, 4 bytes), timeout (`In`, 4 bytes of microseconds, or null) | 0 |
+| `DisplayAddFlipEvent` | queue handle, display (i32), user data (u64) | 0 |
+
+The four kernel services answer like the POSIX file services: `-1`, with the
+code in the calling thread's errno word. A blocked sleep or wait writes errno
+in the epoch that completes it. `DisplayAddFlipEvent` is a display library
+call: it answers a negated code, as the other display services do, and joins
+their catalog family. The sleep is a family of its own and the three queue
+calls are another.
+
+- Decision: the kernel services use the POSIX convention, not the SCE
+  status of the kernel file services, because the private call-site evidence
+  shows each caller either ignores the answer or tests it only against zero,
+  and the poll loop's wrapper is the same `-1`-and-errno wrapper as the
+  queued reads' (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero` and
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`).
+- Decision: a sleep parks on the guest clock until `now + micros`, and the
+  driver's host wait sleeps until that deadline, because the wait table
+  already expires deadlines in sealed epochs and the driver never spins; a
+  sleep of 0 answers at once (enforced by
+  `a_sleep_parks_on_the_guest_clock_until_its_deadline_and_zero_returns_at_once`
+  and, on both backends from guest code, by
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`,
+  which reads the guest clock around the sleeps).
+- Decision: a queue holds at most one pending event, a wait consumes it, and
+  waiters wake one per event in FIFO order, because the only proven source is
+  a display flip, and the caller handles a flip by reading the flip status, so
+  several flips before one wait need to wake it only once (enforced by
+  `a_queue_holds_one_pending_event_that_one_wait_consumes_in_fifo_order`).
+- Decision: no event record is written; a wait reports only its count, 1
+  after an event and 0 after any error, because the proven caller reads the
+  count and then the flip status through the display service and never the
+  record. User data must be 0, since a record would have carried it; any other
+  value ends the session (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  checks the event array is untouched, and by
+  `flip_events_outside_the_proven_shapes_stop_the_session`).
+- Decision: the timeout is a 4-byte microsecond count read at the call, and a
+  null timeout never expires; a timeout answers `-1` with ETIMEDOUT and count
+  0, because that is the kernel's timed-out wait (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  advances the manual clock one microsecond short of the deadline and then to
+  it).
+- Decision: the count is checked when the wait is called (EFAULT, nothing
+  consumed) and again when it completes, where an unwritable count is EFAULT
+  with nothing written, because guest memory may change between the epochs
+  (enforced by
+  `a_queue_wait_without_a_writable_count_is_efault_and_consumes_nothing`). Only
+  a non-null event array and a positive count asked are proven; anything else
+  ends the session (enforced by
+  `queue_calls_outside_the_proven_shapes_end_the_session`).
+- Decision: deleting a queue wakes its waiters with ECANCELED and count 0, as
+  closing an event does, and an unknown or deleted handle is EINVAL; an event
+  service given a queue handle is EINVAL too (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`).
+- Decision: each flip the provider accepts, a blank one included, triggers
+  every queue registered for that display once, and a refused flip triggers
+  nothing, because an accepted flip is a completed flip in the provider
+  (enforced by `each_accepted_flip_wakes_one_queue_wait_with_one_event`).
+- Decision: a queue hears one display; registering it again for the same
+  display is a no-op, and for another display ends the session, because one
+  source per queue is all the evidence shows. A display that is not open is
+  EBADF. Closing a display drops its queues' registrations and pending events,
+  so a reused display handle never reaches them, and deleting a queue drops
+  its registration (enforced by
+  `each_accepted_flip_wakes_one_queue_wait_with_one_event`,
+  `flip_events_outside_the_proven_shapes_stop_the_session` and
+  `flips_trigger_only_the_queues_registered_for_their_display`).
+- Decision: a queue wait's completion cookie carries the count address above
+  the service index, so completion writes the count without a side table
+  (enforced by
+  `queue_wait_cookies_carry_their_count_and_plain_cookies_are_unchanged`).
+- Decision: without a GPU provider, `DisplayAddFlipEvent` ends the session
+  before any guest error, like every display service (enforced by
+  `a_flip_event_without_a_provider_stops_the_session`).
+
+Costs: a sleep, create, delete or wait is O(log N) in the wait table's N
+objects, plus O(W) for a delete's W waiters; registration is O(log Q) for Q
+registered queues; a flip adds O(k (log Q + log N)) for the display's k
+queues; closing a display is the same. Caps: queues share the wait table's
+object cap and sleeps its waiter cap (`Limit` past each, answered as EAGAIN).
+Binding an import to these services is still the private requirement matrix's
+decision.
 
 ### Contract
 
@@ -1632,6 +1917,20 @@ and killed).
   that reads errno from a fixed TCB offset needs the matrix to bind
   `ErrnoLocation` instead.
 
+### Process argument getters (#140)
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `ProcessArgc` | none | the 32-bit count at the root entry block's argc word, read on each call |
+| `ProcessArgv` | none | the root entry block's inline argv vector (block + 8) |
+
+One family, led by `ProcessArgc`. The Machine session binds the root entry's
+block address once, from the prepared frame, before the root runs. The getters
+copy nothing, so they report exactly what the entry received and any guest
+store to it since. Without an entry block, a call stops the session with
+`UnsupportedProfile`. Each call is O(1). Rationale and tests are in
+[remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
+
 ## Registry and clock evidence
 
 All of the following were run on Windows: formatting check, all-target Clippy
@@ -1899,48 +2198,66 @@ Relative deadlines must fit the guest clock's u64 nanosecond domain.
 `services::input` holds the user and device provider state (`Local`), the
 host input source (`Host`, XInput on Windows x86-64) and deterministic
 authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
-session; without it there is no user and no input source. Two abstract
-families serve it (led by `UserInitialize` and `InputInitialize`, each admitted only
-complete in one scope, over the #132 `u64` family mask):
+session; without it there is no user and no input source. Three
+families serve it (led by `UserInitialize`, `InputInitialize` and
+`SplashHide`, each admitted only complete in one scope, over the #132
+`u64` family mask). Every argument shown as a 32-bit int ignores the
+register bits above it:
 
 | Service | Arguments | Result |
 | --- | --- | --- |
-| `UserInitialize` | none | 0 |
+| `SplashHide` | none read | 0 |
+| `UserInitialize` | parameter record (u64, only null) | 0 |
 | `UserInitial` | user id (`Out`, 4 bytes) | 0 |
-| `UserList` | list (`Out`, 16 bytes) | user count |
+| `UserList` | list (`Out`, 16 bytes) | 0 |
 | `InputInitialize` | none | 0 |
-| `InputOpen` | user id (u32) | device handle (i64) |
-| `InputClose` | handle (u64) | 0 |
-| `InputRead` | handle (u64), state (`Out`, 32 bytes) | 0 |
+| `InputOpen` | user id (i32), type (i32, only 0), index (i32, only 0), parameter record (u64, only null) | device handle (i64, 1 to `i32::MAX`) |
+| `InputClose` | handle (i32) | 0 |
+| `InputRead` | handle (i32), state (`Out`, 128 bytes) | 0 |
+| `InputInformation` | handle (i32), information (u64, never read or written) | EOPNOTSUPP |
 
 Outputs are non-null and checked before the provider runs, so a bad
 record is EFAULT and consumes no device sample. Decode and the write
 share one service access, so the write-time recheck cannot fault; if it
 did after a sample was taken, the session ends rather than lose the
 sample. `InputOpen` does not need `UserInitialize`: the two families are
-independent, and it accepts any profile user id. The clock is read only
-for an open handle. Errors are the negated
-codes of the operation table below. `InputRead` stamps the guest
-monotonic clock. Every record below is
-Neonwake's own authored layout; the private requirement matrix maps a
-console import to one only with exact evidence, and an unproven console
-record stays refused (its import stays `Unsupported` or missing). No UI
-or system-dialog operation is provided, so none can report success.
+independent, and it accepts any profile user id.
+
+Every service here follows a decoded first-launch call site (the private
+requirement matrix holds the evidence). The splash call and three user
+calls run in the main thread's prologue, before its frame loop; the pad
+calls are initialization, one open per positive user id, a state read
+and a controller-information call at startup and on every frame, and
+close of every user slot at shutdown, a never-opened slot as -1. A site
+that ignores a result proves no error code, so every error of
+`SplashHide`, the user services and `InputInitialize`, a bad record
+pointer included, is refused (`UnsupportedProfile` ends the session)
+instead of answered. The open, read and information sites branch on any
+error (a negative open skips that user, a non-zero read skips the frame,
+a non-zero information answer keeps the title's defaults), and the
+shutdown close of a never-opened slot is part of every normal exit, so
+those four answer negated codes. `InputInformation` answers EOPNOTSUPP
+for every handle, before or after initialization, with no `Local`
+operation; the others answer the `Local` codes below. An open of any
+other type, index or parameter record is refused. The private requirement
+matrix maps a console import to a service only with exact evidence; an
+unproven console record stays refused. No other UI or system-dialog
+operation is provided, so none can report success.
 
 | Operation | Result |
 | --- | --- |
-| `user_init` | 0; EALREADY when repeated |
-| `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user |
-| `user_list` | a 16-byte record of 4 u32 ids (unused `NO_USER`) and the count; ENXIO before `user_init` |
-| `input_init` | 0; ENODEV without a host source, EALREADY when repeated |
-| `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN when handles run out |
-| `close(handle)` | 0; EBADF if not open |
-| `read(handle, now)` | the 32-byte state record; EBADF if not open |
+| `user_init` | 0; EALREADY when repeated (refused) |
+| `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user (refused) |
+| `user_list` | a 16-byte record of the 4 profile user ids in login order; ENXIO before `user_init`, EOPNOTSUPP with fewer than 4 users (refused) |
+| `input_init` | 0; ENODEV without a host source, EALREADY when repeated (refused) |
+| `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN past `HANDLE_MAX` |
+| `close(handle)` | 0; EBADF if not open (-1, never opened or already closed) |
+| `read(handle)` | the 128-byte state record; EBADF if not open |
 
-The state record is buttons (u32), sticks `[lx, ly, rx, ry]` (0 to 255, 128
-centred, y down; neutral when disconnected or intercepted), triggers `[l, r]`, flags (`CONNECTED` 1, `INTERCEPTED`
-2), five zero bytes, the handle's sample number from 1 (u64) and the
-guest monotonic time of the read (u64).
+The state record is 128 zero bytes except byte `0x4c` (`CONNECTED_AT`),
+which is 1 (`CONNECTED`) while the source reports the device connected
+and 0 otherwise. That byte is the only field whose position the call
+sites prove.
 
 ### Decisions
 
@@ -1951,22 +2268,66 @@ guest monotonic time of the read (u64).
   `profiles_are_checked_and_never_invented`). User names and other
   profile fields have no operation.
 - **Decision: a device opens whatever its connection, and a disconnected
-  port reads with flags 0 rather than failing,
-  because the guest must observe disconnect and reconnect through the
-  same handle; a port with no source report never connects. Its
-  controls read neutral (sticks centred), so a guest that ignores the
-  flags sees no held stick** (enforced
-  by `no_device_is_always_connected` and
-  `reads_follow_the_fixture_connection_and_focus`).
-- **Decision: an unfocused connected device reads `CONNECTED |
-  INTERCEPTED` with neutral controls, and the host source starts
-  unfocused, because input must not reach the guest without the window
-  and no control may stay held across a focus loss** (enforced by
-  `reads_follow_the_fixture_connection_and_focus` and
+  port reads with the connected byte 0 and answer 0 rather than failing,
+  because the call site reads that byte (a proven branch) while a
+  non-zero answer's code would be invented; the guest observes
+  disconnect and reconnect through the same handle, and a port with no
+  source report never connects** (enforced by
+  `no_device_is_always_connected` and
+  `reads_deliver_only_the_fixture_connection`).
+- **Decision: the state record is written whole with only the connected
+  byte set and every other byte zero, rather than refused, because
+  refusing would end the first launch at its first state read, while
+  zero is exactly what the caller writes before each read; no button,
+  stick or trigger value is delivered until its position is proven, so
+  the title sees a connected, idle pad (a held control is never
+  invented)** (enforced by `reads_deliver_only_the_fixture_connection`,
+  `device_calls_follow_their_decoded_shapes_and_handle_lifetimes` and
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends`, which
+  each check all 128 bytes and the bytes past them).
+- **Decision: the connected byte follows the source's connection only,
+  focused or not, because focus gates control values and none are
+  delivered; the host XInput source still drives it** (enforced by
+  `reads_deliver_only_the_fixture_connection`,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
   `the_host_source_reports_connection_and_focus`).
-- **Decision: handles start at 1, are never reused and are one per
-  profile user, because a stale handle must not reach a reopened
-  device** (enforced by `handles_are_per_user_and_never_reused`).
+- **Decision: the controller-information call always answers
+  EOPNOTSUPP and reads or writes no guest byte, because both of its
+  sites (startup and every frame) keep their defaults on any non-zero
+  answer, while a 0 answer would make the title trust an unproven record
+  and call a further device import that stays unbound. EOPNOTSUPP is the
+  input family's existing "outside the implemented subset" code (the
+  user list uses it for an unproven slot); ENODEV already means "no
+  host source" at initialization, so it would mislabel a connected pad.
+  The handle is not checked, so the answer never depends on it**
+  (enforced by `controller_information_answers_eopnotsupp_and_writes_nothing`,
+  `device_calls_before_initialization_answer_errors` and
+  `controller_information_answers_an_error_on_both_backends`).
+- **Decision: an open with a type, index or parameter record other than
+  0, 0 and null is refused, because only that shape is proven** (enforced
+  by `an_unproven_open_shape_is_refused`).
+- **Decision: init errors are refused, because that site ignores its
+  answer and no init error happens on a normal launch** (enforced by
+  `without_a_source_input_initialization_is_refused` and
+  `a_repeated_input_initialization_is_refused`).
+- **Decision: a close of a handle that is not open, -1 included,
+  answers EBADF and leaves every open handle open, because the shutdown
+  site closes all four user slots with no sign check and ignores the
+  answer, so a never-opened slot's -1 reaches close on every normal
+  exit; refusing would end every normal session in a failure. EBADF is
+  the family's existing code for a handle that is not open (read
+  answers it too). A close of an open handle still answers 0 and frees
+  it** (enforced by `closing_a_handle_that_is_not_open_answers_ebadf`,
+  `device_calls_before_initialization_answer_errors`,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
+  `controller_information_answers_an_error_on_both_backends`,
+  whose guest code closes -1 with bits set above it).
+- **Decision: handles start at 1, are never reused, are one per profile
+  user and never exceed `i32::MAX`, because a stale handle must not
+  reach a reopened device and a negative open answer means "no device"
+  whether it is read as 32 or 64 bits** (enforced by
+  `handles_are_per_user_and_never_reused` and
+  `handles_stay_non_negative_as_32_bit_ints`).
 - **Decision: a source failure or undefined button bits are host
   failures that end the session, never guest codes** (enforced by
   `host_source_failures_end_the_session_not_the_guest_call`).
@@ -1992,10 +2353,17 @@ checked before allocation); building one is O(F) time and memory.
 
 ### Limits
 
-- The services are Neonwake's abstract ABI; no console import is bound to
-  one, and no console ABI is claimed.
+- Only the shapes above are evidence-backed. No button, stick, trigger,
+  timestamp or other state field is delivered, and the
+  controller-information call answers EOPNOTSUPP, until their layouts
+  are proven. The device import a site calls after a 0 information
+  answer stays unbound and refused.
 - Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
   touch, light, vibration or other host. No window owns the focus flag
-  yet, so the host source reads intercepted until one does.
+  yet, so the host source reports unfocused until one does (which will
+  gate control values once they are delivered): the only
+  window in the tree is the `nw-vulkan` presentation check, which is not
+  a session window. The session's host window owner sets the `Host`
+  focus flag when it gains focus and clears it when it loses it.
 - The real host test passes with or without a gamepad attached; guest
   acceptance must prove guest-visible actions, not host input.

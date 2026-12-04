@@ -83,12 +83,10 @@ Selection tries the candidates in order and picks the first whose constraints al
   guest hardware stage: an NGG program that shades vertices is a geometry-stage program.
 - **Geometry (NGG), hull, domain.** Rejected by `select`. An NGG program lowered to a
   mesh shader (#88) is selected by `mesh::select_mesh`: `Native` with the guest's
-  size under the mesh stage's bits (`stages::MESH` in the subgroup and required-size
-  stages, size control, full subgroups, BASIC and BALLOT, maximal reconvergence).
-  `Paired` is not a candidate: the mesh emitter refuses it
-  (`module_cache::Error::MeshLowering`). A 32-lane-only device thus rejects wave64
-  NGG naming `SubgroupSize(64)`. See
-  [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native).
+  size, then for wave64 `Paired`, under the mesh stage's bits (`stages::MESH` in the
+  subgroup and required-size stages, size control, full subgroups, BASIC and BALLOT,
+  maximal reconvergence). A 32-lane-only device thus runs wave64 NGG as `Paired`.
+  See [SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired).
   Passthrough NGG runs as a host vertex shader under `LaneWave` since WP4a;
   the caller chooses it from the guest registers (`TranslateOptions::ngg_passthrough`).
 
@@ -509,7 +507,6 @@ guest registers that a program is passthrough; the emitter checks only the code.
 - Non-passthrough NGG, which is #88's mesh path.
 - WP5 (`Native`/`Paired` inside mesh shaders).
 - WP6 optimisations.
-- Wiring a guest draw to `ngg_passthrough`. No guest draw path exists yet.
 - The launch primitive's flags (null primitive, edge flags). The program exports them
   unmodified, so they are the draw's: the caller's host draw must reproduce them.
 
@@ -834,20 +831,14 @@ barrier and `v_mbcnt` belongs to the mesh lowering (WP5).
 ## Work package 5 (WP5): waves inside mesh shaders (not done here)
 
 WP5 lowers guest waves inside the mesh workgroups that #88 builds for non-passthrough
-NGG. The mesh emitter and its selection (`mesh::select_mesh`,
-`module_cache::check_mesh_lowering`) exist only in #88's open pull requests, which
-are not merged. There `Native` is the only candidate, and `Paired` is refused with
-`MeshLowering`. So a wave64 NGG program has no lowering on a 32-lane host.
-
-`Paired` inside a mesh workgroup reuses this branch's pieces: two host subgroups per
-guest wave, cross-half lane reads through workgroup memory, and a guest thread
-`W * wave + lane` whose slot is unchanged. It also changes #88's launch layout and
-allocation barriers. Our passthrough NGG launch values (WP4a) and #88's NGG launch
-contract describe the same registers in different types, so those have to be
-reconciled first. A trial merge shows the two designs overlap in 8 files. WP5 is
-therefore left for after #88 merges, together with its owner, rather than built here
-on unmerged branches. Until then, wave64 NGG programs other than passthrough are
-rejected on a 32-lane host. They are not run incorrectly.
+NGG. #88 lowers wave64 NGG as `Paired` with WP3's slot pairing: one 32-lane
+subgroup per guest wave, two guest lanes per invocation, so no lane read crosses a
+subgroup and #88's launch layout and barriers are unchanged (see
+[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired)). An
+earlier plan here, two host subgroups per guest wave with cross-half lane reads
+through workgroup memory, is not needed. Reconciling the passthrough launch values
+(WP4a) with #88's NGG launch contract, which describe the same registers in
+different types, remains.
 
 ## Work package 6 (WP6): measured optimisations
 
@@ -1121,7 +1112,7 @@ guard, helpers excluded from unwritten-target checks (with the wqm-export fixtur
 the status, lane reads past the quad and quad-uniform values.
 
 These are authored and structural checks. They are no evidence about the target title,
-and no guest draw path uses Quad-wave yet. Not tested: other GPUs (AMD's 64-lane fragment
+and the guest draw path of #142 (`docs/GPU_SCHEDULING.md`, Guest draws) is their only user. Not tested: other GPUs (AMD's 64-lane fragment
 subgroups among them) and Linux hardware runs, helper buffer stores, pixel exits through
 the loop limit or an unreachable block, DPP row operations past the quad, and packing
 several quads into one wave.

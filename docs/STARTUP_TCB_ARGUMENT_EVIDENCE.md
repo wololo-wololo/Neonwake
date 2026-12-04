@@ -138,15 +138,90 @@ Field status for the initial thread and created threads:
 
 See [TCB admission](TLS_LIFECYCLE.md#initial-thread-tcb-admission-140).
 
-Companion callers are not verified. The runner takes one explicit register
-set for every constructor and never derives one from the entry's argument
-block. A supplied zero stays zero, and the entry keeps its own envp pointer.
-This is covered by `constructors_receive_only_supplied_registers_never_the_entry_block`.
-Constructor return values are not consumed. No caller profile, argument
-synthesis or return-status policy is installed. Per-caller registers, callback
-provenance, the split between main and module parameters, return handling and
-startup order still need the paired call-site and entry observations listed
-above. Until then each one is an explicit launch blocker.
+### Caller profiles admitted from private call-site decoding
+
+Private static decoding of the target's main CRT entry and of one companion
+initializer now establishes a bounded caller contract. The detailed
+observations stay in ignored local reports. Only the contract below is
+recorded here, under abstract names. No target bytes are used by the
+fixtures and no title was executed.
+
+- Decision: admit one companion initializer profile, `CallerProfile::C_LIBRARY`
+  (RDI, RSI and RDX zero, DT_INIT status 0 checked), because the bundled C
+  library's initializer passes its first two arguments only to a nonnull
+  third-argument callback and otherwise returns 0, so zero arguments select
+  the callback-free path and a nonzero status means the contract did not hold
+  (enforced by `crt_profile_runs_the_companion_once_and_getters_share_the_writable_block`
+  and `crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main_init`).
+- Decision: profiles are per module position, and a module with a planned
+  call and no profile refuses the whole start before any call runs
+  (`init::Error::Unadmitted`), because only that one initializer's convention
+  is proven; another companion must not inherit it (enforced by
+  `crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main_init`).
+- Decision: the status is the C `int` in EAX, read for DT_INIT only, because
+  the psABI leaves RAX's upper half undefined for an `int` and array entries
+  return nothing (enforced by the `UpperHalf` case and the array entry that
+  returns 1 in `crt_profile_runs_the_companion_once_and_getters_share_the_writable_block`).
+  A mismatch is `Error::InitStatus` (`init-status`) and the entry
+  never starts.
+- Decision: the CRT entry is built only by `InitializedEntry::crt` (the
+  request constructor is crate-private), and it puts a callable cleanup in
+  RSI, never null, because the CRT registers that register with the guest C
+  library's `atexit` without a null test. `crt` checks the address against
+  the Machine that runs the session: nonzero, in retained code and not an
+  import slot, else `MissingFunction` before anything runs (enforced by
+  `cleanup_is_callable_code_never_null_data_or_an_import_slot`). A host with no
+  cleanup of its own places `machine::CLEANUP_STUB`, one authored `ret`, in an
+  executable range it owns and retains for the Machine. The stub changes no
+  guest state. Loader-owned finalization stays with `init::Lifecycle`; the
+  stub does not run it.
+- Decision: `InitializedEntry::crt` requires `MainOwner::EntryOwnsInitFini`,
+  because the CRT calls main's DT_INIT itself, so a loader call would
+  initialize main twice (`init::Error::MainOwnership` otherwise; enforced by
+  `crt_profile_refuses_an_unproven_caller_a_wrong_status_and_a_loader_owned_main_init`,
+  and the run test checks main's DT_INIT ran exactly once).
+- Decision: the CRT entry block is argc then the inline argv vector at +8,
+  with an empty envp and auxv, on the writable thread stack, because the CRT
+  reads a 32-bit argc at +0 and argv at +8, passes main a null envp (main
+  replaces it), and main stores its own `argv[0]` even when argc is 0. For
+  argc 0 that store overwrites argv's terminator, and the empty envp's
+  terminator at +16 still ends the vector; for argc 1 or more the terminator
+  is untouched (enforced by
+  `crt_profile_runs_the_companion_once_and_getters_share_the_writable_block`
+  with argc 0 and 1).
+- Decision: add the `ProcessArgc`/`ProcessArgv` services (family led by
+  `ProcessArgc`), answering from the root entry's block itself, because the
+  executable also imports kernel argument getters and they must return the
+  same count and the same writable vector as the entry. The block address is
+  bound once by the Machine session from the root's prepared frame. argc is
+  read from the block on every call (one checked 4-byte read) and argv is the
+  block's vector address. Nothing is copied, so a guest store to either is
+  what the getters report (enforced by the `rewrite` case of the run test).
+  Without an entry block a getter stops the session with
+  `UnsupportedProfile` instead of inventing arguments (enforced by
+  `argument_getters_without_an_entry_block_stop_the_session`). Both are O(1).
+
+The earlier test `constructors_receive_only_supplied_registers_never_the_entry_block`
+still holds: a profile's registers are exactly the supplied values and are
+never derived from the entry block.
+
+### Still blocked
+
+Each item below remains a launch blocker until paired call-site and entry
+observations exist:
+
+- Every companion whose initializer convention is not decoded, including its
+  DT_INIT shape and any relocation-filled constructor lists. Such a module has
+  no profile and refuses the start.
+- What the guest C library's environment initializer reads from the entry
+  block beyond argc and argv. The profile supplies only the minimal tail
+  (empty envp, auxv terminator).
+- The meaning and execution order of the cleanup procedure at process exit,
+  relative to CRT finalization. The stub only makes the registration callable.
+- Return consumption beyond the admitted initializer's status, the startup
+  order across several companions, and the main-versus-module parameter split.
+- Thread-pointer accesses through register-relative FS forms were not searched
+  exhaustively. The TCB refusal above stays in force for them.
 
 ## Source scope and licensing
 

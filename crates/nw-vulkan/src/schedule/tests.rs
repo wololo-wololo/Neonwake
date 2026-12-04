@@ -2,6 +2,121 @@ use super::*;
 use nw_memory::{Backend, GuestVa, Protection};
 
 #[test]
+fn logical_cost_counts_canonical_windows_and_provisional_writes_at_bounded_sizes() {
+    for count in [1, 8, 64] {
+        // Repeated aliases, holes, multiple identities and mixed write intent.
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                let start = (i / 8 * 16 + i % 2 * 4) as u64;
+                (i % 4, start, start + 4, i % 7 == 0)
+            })
+            .collect();
+        let visits = std::cell::Cell::new(0);
+        let result = canonical_bytes(
+            entries
+                .iter()
+                .copied()
+                .inspect(|_| visits.set(visits.get() + 1)),
+        )
+        .unwrap();
+        // Independent byte enumeration finds each backing's allocated window;
+        // gaps still cost storage, and any output makes the entire window readback.
+        let (mut input, mut output) = (0, 0);
+        for id in 0..4 {
+            let occupied: Vec<_> = (0..256u64)
+                .filter(|byte| {
+                    entries
+                        .iter()
+                        .any(|&(key, start, end, _)| key == id && (start..end).contains(byte))
+                })
+                .collect();
+            if let (Some(first), Some(last)) = (occupied.first(), occupied.last()) {
+                let len = (last - first + 1) as usize;
+                input += len;
+                if entries.iter().any(|&(key, _, _, write)| key == id && write) {
+                    output += len;
+                }
+            }
+        }
+        assert_eq!(result, (count * 4, input, output));
+        assert_eq!(visits.get(), count);
+        let operations: Vec<_> = (0..count)
+            .map(|i| Operation::Draw {
+                vertices: 0,
+                target: 1,
+                arguments: (i % 2 == 0).then_some(2),
+            })
+            .collect();
+        let cost = operation_cost(&operations, &[], &[], None).unwrap();
+        assert_eq!(
+            cost.bytes(input, output).unwrap(),
+            input * 3 + output * 2 + count * 16384 + count.div_ceil(2) * 40
+        );
+        eprintln!("logical cost: {count} canonical visits, {count} operation visits");
+    }
+    let visits = std::cell::Cell::new(0);
+    assert_eq!(
+        canonical_bytes(
+            std::iter::repeat((0, 0, 4, false)).inspect(|_| visits.set(visits.get() + 1))
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(visits.get(), MAX_BINDINGS + 1);
+    assert!(matches!(
+        operation_cost(
+            &vec![
+                Operation::Fill {
+                    target: 0,
+                    value: 0
+                };
+                MAX_OPERATIONS + 1
+            ],
+            &[],
+            &[],
+            None
+        ),
+        Err(Error::Capacity)
+    ));
+}
+
+#[test]
+fn logical_cost_checks_auxiliary_arithmetic_and_combined_scratch() {
+    let a = OperationCost::draw(2, 3, 5, [0, 0, 100, 1]).unwrap();
+    let b = OperationCost::draw(7, 11, 13, [0, 0, 1, 100]).unwrap();
+    assert_eq!(a.bytes(0, 0).unwrap(), 40 + 1800);
+    assert_eq!(a.checked_add(b).unwrap().bytes(0, 0).unwrap(), 164 + 180000);
+    assert_eq!(
+        OperationCost::draw(0, 0, 0, [u32::MAX, u32::MAX, 0, 1])
+            .unwrap()
+            .bytes(0, 0),
+        Ok(18)
+    );
+    assert!(matches!(
+        OperationCost::draw(0, 0, 0, [u32::MAX, 0, 1, 1]),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OperationCost::draw(usize::MAX, 1, 0, [0; 4]),
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        OperationCost::compute(usize::MAX, true),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(OperationCost::compute(4, true).unwrap().bytes(8, 4), Ok(88));
+    assert_eq!(
+        OperationCost::default().bytes(usize::MAX, 0),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        OperationCost::default().bytes(0, usize::MAX),
+        Err(Error::Capacity)
+    );
+    assert_eq!(canonical_bytes([(0, 4, 4, true)]), Err(Error::Invalid));
+    assert_eq!(canonical_bytes([(0, 8, 4, true)]), Err(Error::Invalid));
+}
+
+#[test]
 fn cpu_readmission_requires_fresh_health_publication_and_retirement() {
     for failure in 0..4 {
         let (memory, binding, _) = fixture(Backend::Model);
@@ -62,7 +177,7 @@ fn cpu_readmission_rejects_foreign_memory_tokens_and_terminal_scheduler() {
 
 #[test]
 fn invalid_limits_are_rejected_before_device_discovery() {
-    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, 64 * MAX_BYTES + 1)] {
+    for (capacity, budget) in [(0, 1), (65, 1), (1, 0), (1, MAX_BUDGET + 1)] {
         assert!(matches!(
             Scheduler::new(
                 Memory::with_backend(64, Backend::Model),
@@ -403,6 +518,78 @@ fn walk_outcomes_are_bounded_and_evicted_tokens_are_stale() {
     c.finish().unwrap();
 }
 
+#[test]
+fn cancellations_are_reported_in_order_with_publications_and_never_expire() {
+    use std::sync::{Arc, Mutex};
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    // Each retired token: `None` for a publication, the cancellation's error
+    // otherwise.
+    type Retired = Vec<(Token, Option<Error>)>;
+    let seen: Arc<Mutex<Retired>> = Arc::default();
+    let sink = seen.clone();
+    c.set_observer(Some(Box::new(move |p: Published<'_>| {
+        sink.lock().unwrap().push((p.token, None));
+    })));
+    let sink = seen.clone();
+    assert!(
+        c.set_cancellation_observer(Some(Box::new(move |token, error| {
+            sink.lock().unwrap().push((token, Some(error)));
+        })))
+        .is_none()
+    );
+    let op = [Operation::Transform { words: 0 }];
+    let mut expected = Vec::new();
+    // A publication, then more cancellations than `status` keeps, then
+    // another publication.
+    for (done, outcome) in std::iter::once(None)
+        .chain(std::iter::repeat_n(
+            Some(Error::NoHit),
+            super::MAX_WALK_OUTCOMES + 1,
+        ))
+        .chain([Some(Error::GuestStatus(2)), None])
+        .enumerate()
+    {
+        c.driver.read_error = outcome;
+        let token = c.submit(&[binding], &op).unwrap();
+        c.driver.done = done as u64 + 1;
+        c.poll().unwrap();
+        expected.push((token, outcome));
+    }
+    assert_eq!(*seen.lock().unwrap(), expected);
+    assert_eq!(c.status(expected[1].0), Err(Error::StaleToken));
+    assert_eq!(c.stats.published, 2);
+    // The publication observer alone is never told about cancellations.
+    assert!(c.set_cancellation_observer(None).is_some());
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c.submit(&[binding], &op).unwrap();
+    c.driver.done += 1;
+    c.poll().unwrap();
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    assert_eq!(seen.lock().unwrap().len(), expected.len());
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
+#[test]
+fn a_cancellation_is_recorded_before_its_observer_runs() {
+    let (m, binding, alias) = fixture(Backend::Model);
+    let mut c = Core::new(Fake::default(), m.clone(), 2, 8192).unwrap();
+    c.set_cancellation_observer(Some(Box::new(|_, _| panic!("observer"))));
+    c.driver.read_error = Some(Error::NoHit);
+    let token = c
+        .submit(&[binding], &[Operation::Transform { words: 0 }])
+        .unwrap();
+    c.driver.done = 1;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.poll()));
+    assert!(unwound.is_err());
+    // The outcome survives the observer's unwind.
+    assert_eq!(c.status(token), Err(Error::NoHit));
+    c.set_cancellation_observer(None);
+    m.unmap(alias).unwrap();
+    c.finish().unwrap();
+}
+
 /// Model driver. Completion advances only when a test sets `done`.
 #[derive(Default)]
 pub(crate) struct Fake {
@@ -634,6 +821,59 @@ fn invalid_operations_capacity_and_cpu_contention_never_reach_driver() {
     assert_eq!(other.status(token), Err(Error::StaleToken));
     c.driver.done = 2;
     assert_eq!(c.poll(), Err(Error::CompletionUnknown));
+}
+/// A walk keeps its 8 MiB admission bound (`docs/FIRST_ACCESS.md`) after
+/// other admissions grew to 64 MiB: an 8 MiB readable mapping and the
+/// 8-byte output exceed it.
+#[test]
+fn a_walk_keeps_its_eight_mib_admission_bound() {
+    use crate::residency::{Walk, admit};
+    let m = Memory::with_backend(9 << 20, Backend::Model);
+    let map = |start, len| {
+        let id = m.allocate(len as usize).unwrap();
+        let range = ByteRange::new(GuestVa(start), len).unwrap();
+        (m.map(range, id, 0, Protection::ReadWrite).unwrap(), range)
+    };
+    let (_, readable) = map(0x10_0000, 8 << 20);
+    let (mapping, range) = map(0x100_0000, 8);
+    let output = Binding {
+        mapping,
+        range,
+        write: true,
+    };
+    let walk = Walk {
+        root: readable.start(),
+        selector: 0,
+        max_steps: 1,
+    };
+    let (snapshot, bindings, op) = admit(&m, &[readable], walk, output).unwrap();
+    let mut c = Core::new(Fake::default(), m.clone(), 1, MAX_BUDGET).unwrap();
+    assert_eq!(
+        c.submit_with_snapshot(&bindings, &[op], Some(snapshot)),
+        Err(Error::Capacity)
+    );
+    assert_eq!(c.driver.calls, 0);
+}
+/// A word operation runs in one dispatch of at most 65535 groups, so its
+/// slice holds at most `MAX_WORD_BYTES` now that a binding may be 64 MiB.
+#[test]
+fn word_slices_fit_one_dispatch() {
+    // 65535 groups of 64 words, then one block more.
+    let len = 65_535 * 256 + 256;
+    let m = Memory::with_backend(len as usize, Backend::Model);
+    let id = m.allocate(len as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x10_0000), len).unwrap();
+    let mapping = m.map(range, id, 0, Protection::ReadWrite).unwrap();
+    let mut c = Core::new(Fake::default(), m, 1, MAX_BUDGET).unwrap();
+    for (bytes, expected) in [(len, Err(Error::Unsupported)), (len - 256, Ok(()))] {
+        let b = Binding {
+            mapping,
+            range: ByteRange::new(range.start(), bytes).unwrap(),
+            write: true,
+        };
+        let result = c.submit(&[b], &[Operation::Transform { words: 0 }]);
+        assert_eq!(result.map(|_| ()), expected, "{bytes} bytes");
+    }
 }
 #[test]
 fn hazards_retain_all_reader_scopes_and_alias_backing_identity() {
@@ -1125,6 +1365,7 @@ impl Plan {
                 after: Access::ComputeReadWrite,
             }]],
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
     pub(crate) fn test_walk() -> Self {
@@ -1157,6 +1398,7 @@ impl Plan {
             }],
             barriers: vec![vec![]],
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
 }
@@ -1242,6 +1484,7 @@ impl Plan {
             operations,
             barriers,
             guest: Guest::default(),
+            draw_extent: None,
         }
     }
 }
@@ -1349,4 +1592,619 @@ fn every_publication_path_reports_exact_versions_and_bytes() {
         );
     }
     assert_eq!(version(binding.mapping), (backing, base + 3));
+}
+
+/// A minimal scheduled triangle, with no stage storage bindings.
+fn guest_triangle() -> GuestDraw {
+    use nw_shader::{
+        module_cache::Lowered,
+        spirv::{emit_pixel, emit_vertex},
+        ssa::{Stage, SystemValue},
+        testing::{asm::*, compile_planned, graphics_programs},
+        translate::{InputValue, TranslateOptions},
+    };
+    use std::sync::Arc;
+
+    let [vertex, pixel] = [Stage::Vertex, Stage::Pixel].map(|stage| {
+        let mut options = TranslateOptions::with_user_data(32, stage, 0);
+        let code = if stage == Stage::Vertex {
+            options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+            graphics_programs::vertex()
+        } else {
+            let mut code = vec![vop1(OP_V_MOV_B32, 0, inline_u32(0))];
+            code.extend(exp(0, 0xF, [0; 4], true, true));
+            code.push(S_ENDPGM);
+            code
+        };
+        let (function, plan) = compile_planned(&code, 0x1000, &options).unwrap();
+        let module = if stage == Stage::Vertex {
+            emit_vertex(&function, &plan)
+        } else {
+            emit_pixel(&function, &plan)
+        }
+        .unwrap();
+        assert_eq!(module.interface().buffers, 0);
+        GuestStage {
+            control: vec![0; module.interface().control_words() as usize],
+            module: Arc::new(Lowered { plan, module }),
+            buffers: Vec::new(),
+        }
+    });
+    GuestDraw {
+        vertex,
+        pixel,
+        target: 0,
+        width: 1,
+        height: 1,
+        bgra: false,
+        viewport: [0.0, 0.0, 1.0, 1.0],
+        scissor: [0, 0, 1, 1],
+        cull_front: false,
+        cull_back: false,
+        front_clockwise: false,
+        vertices: 3,
+        instances: 1,
+        indices: None,
+        mesh: None,
+    }
+}
+
+/// A writable target with precisely these dimensions, without a GPU.
+fn draw_target(width: u32, height: u32) -> (Memory, Binding) {
+    let len = u64::from(width) * u64::from(height) * 4;
+    let memory = Memory::with_backend(len as usize, Backend::Model);
+    let backing = memory.allocate(len as usize).unwrap();
+    let range = ByteRange::new(GuestVa(0x10_0000), len).unwrap();
+    let mapping = memory
+        .map(range, backing, 0, Protection::ReadWrite)
+        .unwrap();
+    (
+        memory,
+        Binding {
+            mapping,
+            range,
+            write: true,
+        },
+    )
+}
+
+#[test]
+fn unused_draw_records_never_size_images_or_invalidate_a_fill() {
+    let mut unused = guest_triangle();
+    unused.scissor = [0, 0, u32::MAX, u32::MAX];
+    unused.width = u32::MAX;
+    unused.height = u32::MAX;
+    unused.target = usize::MAX;
+    for records in [1, 8, 64] {
+        let (memory, binding) = draw_target(1, 1);
+        let mut core = Core::new(Fake::default(), memory.clone(), 1, 20).unwrap();
+        let token = core
+            .submit_planned(
+                &[binding],
+                &[Operation::Fill {
+                    target: 0,
+                    value: 0x1234_5678,
+                }],
+                None,
+                Guest {
+                    draws: vec![unused.clone(); records],
+                    ..Guest::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(core.stats.live_bytes, 20, "unused records {records}");
+        core.driver.done = token.value;
+        core.poll().unwrap();
+        let mut bytes = [0; 4];
+        memory
+            .read_exact(binding.range.start(), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, 0x1234_5678u32.to_le_bytes());
+        core.finish().unwrap();
+    }
+}
+
+#[test]
+fn mesh_features_follow_bounded_operation_references() {
+    let vertex = guest_triangle();
+    let mut mesh = vertex.clone();
+    // Deliberately invalid unused metadata must not require mesh support.
+    mesh.mesh = Some(GuestMesh {
+        records: Vec::new(),
+        words: 0,
+    });
+    for count in [1, 8, 64] {
+        let mut draws = vec![mesh.clone(); count];
+        draws.push(vertex.clone());
+        assert_eq!(
+            referenced_mesh(
+                &[Operation::Fill {
+                    target: 0,
+                    value: 7
+                }],
+                &draws
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count }; 256], &draws),
+            Ok(false)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: 0 }], &draws),
+            Ok(true)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count + 1 }], &draws),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            referenced_mesh(&[Operation::GuestDraw { draw: count }; 257], &draws),
+            Err(Error::Capacity)
+        );
+    }
+}
+
+#[test]
+fn planned_draw_extent_uses_only_validated_operation_references() {
+    let (memory, binding) = draw_target(8, 8);
+    let mut draw = guest_triangle();
+    draw.width = 8;
+    draw.height = 8;
+    let mut unused = draw.clone();
+    unused.scissor = [u32::MAX; 4];
+    for (scissor, operations, expected) in [
+        (
+            [0, 0, 8, 8],
+            vec![Operation::Fill {
+                target: 0,
+                value: 0,
+            }],
+            None,
+        ),
+        (
+            [8, 7, 0, 1],
+            vec![Operation::GuestDraw { draw: 1 }],
+            Some([1, 1]),
+        ),
+        (
+            [7, 8, 1, 0],
+            vec![Operation::GuestDraw { draw: 1 }],
+            Some([1, 1]),
+        ),
+        (
+            [2, 3, 4, 2],
+            vec![Operation::GuestDraw { draw: 1 }; 8],
+            Some([6, 5]),
+        ),
+    ] {
+        draw.scissor = scissor;
+        let (plan, ownership, _) = prepare(
+            &memory,
+            &[binding],
+            &operations,
+            Guest {
+                draws: vec![unused.clone(), draw.clone()],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        )
+        .unwrap();
+        assert_eq!(plan.draw_extent(), expected);
+        drop((plan, ownership));
+    }
+    draw.scissor = [7, 0, 2, 1];
+    assert!(matches!(
+        prepare(
+            &memory,
+            &[binding],
+            &[Operation::GuestDraw { draw: 0 }],
+            Guest {
+                draws: vec![draw.clone()],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        ),
+        Err(Error::Invalid)
+    ));
+    draw.scissor = [0, 0, 1, 1];
+    assert!(matches!(
+        prepare(
+            &memory,
+            &[binding],
+            &[Operation::GuestDraw { draw: 0 }; MAX_OPERATIONS + 1],
+            Guest {
+                draws: vec![draw],
+                ..Guest::default()
+            },
+            MAX_BYTES,
+        ),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(draw_image_bytes(None), Ok(0));
+    assert_eq!(draw_image_bytes(Some([1, 1])), Ok(18));
+    assert_eq!(draw_image_bytes(Some([u32::MAX; 2])), Err(Error::Capacity));
+}
+
+/// The rejecting driver distinguishes admission from recording without
+/// pretending to render: exact budget reaches it; one byte less does not.
+fn check_draw_budget(draws: Vec<GuestDraw>, operations: Vec<Operation>, expected: usize) {
+    let (memory, binding) = draw_target(draws[0].width, draws[0].height);
+    for (budget, calls) in [(expected - 1, 0), (expected, 1)] {
+        let mut core = Core::new(
+            Fake {
+                prepare_error: true,
+                ..Fake::default()
+            },
+            memory.clone(),
+            1,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            core.submit_planned(
+                &[binding],
+                &operations,
+                None,
+                Guest {
+                    draws: draws.clone(),
+                    ..Guest::default()
+                },
+            ),
+            Err(Error::Capacity)
+        );
+        assert_eq!(core.driver.calls, calls, "budget {budget}");
+        // Both admission refusal and driver refusal release canonical ownership.
+        memory
+            .write_exact(binding.range.start(), &[0x5a; 4])
+            .unwrap();
+    }
+}
+
+#[test]
+fn shared_draw_images_charge_one_cross_combined_extent_and_per_draw_controls() {
+    let mut draw = guest_triangle();
+    draw.width = 8;
+    draw.height = 8;
+    draw.scissor = [2, 3, 4, 2];
+    let control = (draw.vertex.control.len() + draw.pixel.control.len()) * 4;
+    for count in [1, 8, 64] {
+        // Canonical target: 256 bytes with five representations. Scratch
+        // image: right edge 6, bottom edge 5, 16-byte color plus 2-byte depth.
+        let expected = 1280 + 540 + count * control;
+        check_draw_budget(
+            vec![draw.clone()],
+            vec![Operation::GuestDraw { draw: 0 }; count],
+            expected,
+        );
+        eprintln!(
+            "{count} draw references: scratch 540 bytes, controls {} bytes",
+            count * control
+        );
+    }
+    let mut empty = draw.clone();
+    empty.scissor = [8, 8, 0, 0];
+    check_draw_budget(
+        vec![empty],
+        vec![Operation::GuestDraw { draw: 0 }],
+        1280 + 18 + control,
+    );
+    // The full operation bound remains admitted for repeated references.
+    check_draw_budget(
+        vec![draw.clone()],
+        vec![Operation::GuestDraw { draw: 0 }; MAX_OPERATIONS],
+        1280 + 540 + MAX_OPERATIONS * control,
+    );
+    draw.width = 64;
+    draw.height = 1;
+    draw.scissor = [48, 0, 16, 1];
+    let mut tall = draw.clone();
+    tall.width = 1;
+    tall.height = 64;
+    tall.scissor = [0, 48, 1, 16];
+    // Two individually narrow draws need a 64x64 shared rectangle, not
+    // the sum of their areas or the largest individual area.
+    check_draw_budget(
+        vec![draw, tall],
+        vec![
+            Operation::GuestDraw { draw: 0 },
+            Operation::GuestDraw { draw: 1 },
+        ],
+        1280 + 73728 + 2 * control,
+    );
+}
+
+#[test]
+fn target_extent_overflow_is_refused_before_recording() {
+    let mut draw = guest_triangle();
+    let slice = |_| {
+        Ok(Slice {
+            group: 0,
+            offset: 0,
+            len: 4,
+            write: true,
+        })
+    };
+    assert_eq!(validate_draw(&draw, slice), Ok(()));
+    for (width, height) in [
+        ((1 << 31) - 1, (1 << 31) + 1),
+        (1 << 31, 1 << 31),
+        (u32::MAX, u32::MAX),
+    ] {
+        draw.width = width;
+        draw.height = height;
+        assert_eq!(validate_draw(&draw, slice), Err(Error::Invalid));
+    }
+}
+
+#[test]
+fn indexed_draw_refuses_stage_storage_aliases_but_allows_adjacent_bytes() {
+    use nw_shader::{
+        module_cache::Lowered,
+        spirv::emit_vertex,
+        ssa::{Stage, SystemValue},
+        testing::{asm::*, compile_planned, graphics_programs},
+        translate::{InputValue, TranslateOptions},
+    };
+    use std::sync::Arc;
+
+    let mut draw = guest_triangle();
+    let mut options = TranslateOptions::with_user_data(32, Stage::Vertex, 4);
+    options.vgprs = vec![(0, InputValue::System(SystemValue::VertexIndex))];
+    let mut code = mubuf(
+        OP_BUFFER_STORE_DWORD,
+        0,
+        0,
+        0,
+        inline_u32(0),
+        0,
+        true,
+        false,
+        false,
+    );
+    code.extend(graphics_programs::vertex());
+    let (function, plan) = compile_planned(&code, 0x1000, &options).unwrap();
+    let module = emit_vertex(&function, &plan).unwrap();
+    assert_eq!(module.interface().buffers, 1);
+    draw.vertex = GuestStage {
+        control: vec![0; module.interface().control_words() as usize],
+        module: Arc::new(Lowered { plan, module }),
+        buffers: vec![1],
+    };
+    draw.indices = Some((2, true));
+
+    let target = Slice {
+        group: 0,
+        offset: 0,
+        len: 4,
+        write: true,
+    };
+    let storage = Slice {
+        group: 1,
+        offset: 16,
+        len: 12,
+        write: true,
+    };
+    for (group, offset, result) in [
+        (1, 16, Err(Error::Invalid)),
+        (1, 20, Err(Error::Invalid)),
+        (1, 4, Ok(())),
+        (1, 28, Ok(())),
+        (2, 16, Ok(())),
+    ] {
+        let slices = [
+            target,
+            storage,
+            Slice {
+                group,
+                offset,
+                len: 12,
+                write: false,
+            },
+        ];
+        assert_eq!(
+            validate_draw(&draw, |i| slices.get(i).copied().ok_or(Error::Invalid)),
+            result,
+            "group {group}, offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn repeated_draw_bindings_keep_one_dependency_per_access_pair() {
+    use Access::{ComputeReadWrite, CopyWrite, GraphicsReadWrite, IndexRead};
+    let slices = [
+        Slice {
+            group: 0,
+            offset: 0,
+            len: 4,
+            write: true,
+        },
+        Slice {
+            group: 1,
+            offset: 0,
+            len: 16,
+            write: true,
+        },
+        Slice {
+            group: 1,
+            offset: 16,
+            len: 8,
+            write: false,
+        },
+    ];
+    let mut draw = guest_triangle();
+    draw.indices = Some((2, false));
+    let op = Operation::GuestDraw { draw: 0 };
+    for slots in [1, 8, 32] {
+        // Model multiple descriptor slots naming the same canonical buffer.
+        draw.vertex.buffers = vec![1; slots];
+        draw.pixel.buffers = vec![1; slots];
+        let guest = Guest {
+            draws: vec![draw.clone()],
+            ..Guest::default()
+        };
+        let dependencies = dependencies_with(&slices, &[op, op], &guest, 2).unwrap();
+        let edges = |i: usize| {
+            dependencies[i]
+                .iter()
+                .map(|edge| (edge.group, edge.before, edge.after))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            edges(0),
+            [
+                (0, CopyWrite, ComputeReadWrite),
+                (1, CopyWrite, GraphicsReadWrite),
+                (1, CopyWrite, IndexRead),
+            ],
+            "{slots} descriptor slots per stage"
+        );
+        assert_eq!(
+            edges(1),
+            [
+                (0, ComputeReadWrite, ComputeReadWrite),
+                (1, GraphicsReadWrite, GraphicsReadWrite),
+                (1, IndexRead, GraphicsReadWrite),
+                (1, GraphicsReadWrite, IndexRead),
+            ],
+            "{slots} descriptor slots per stage"
+        );
+    }
+}
+
+#[test]
+fn draw_work_caps_each_draw_and_the_batch() {
+    // A vertex draw's work, as `GuestDraw::work` computes it.
+    let draw_work = |vertices: u32, instances: u32, scissor| {
+        let (v, i) = (u64::from(vertices), u64::from(instances));
+        draw_work((v * i, v.div_ceil(3) * i), scissor)
+    };
+    // The logical work profile is independent of the enlarged binding budget.
+    let vertex_cap = 2_097_152;
+    assert_eq!(
+        draw_work(vertex_cap, 1, [0; 2]),
+        Ok((u64::from(vertex_cap), 0))
+    );
+    assert_eq!(draw_work(vertex_cap + 1, 1, [0; 2]), Err(Error::Capacity));
+
+    let instances = (MAX_DRAW_RASTER_WORK / 256) as u32;
+    assert_eq!(
+        draw_work(3, instances, [16, 16]),
+        Ok((3 * u64::from(instances), MAX_DRAW_RASTER_WORK))
+    );
+    assert_eq!(draw_work(3, instances + 1, [16, 16]), Err(Error::Capacity));
+    assert_eq!(draw_work(3, 2, [u32::MAX; 2]), Err(Error::Capacity));
+
+    let mut draw = guest_triangle();
+    let op = Operation::GuestDraw { draw: 0 };
+    for (vertices, instances, scissor) in [(vertex_cap, 1, [0; 4]), (3, instances, [0, 0, 16, 16])]
+    {
+        draw.vertices = vertices;
+        draw.instances = instances;
+        draw.scissor = scissor;
+        let guest = Guest {
+            draws: vec![draw.clone()],
+            ..Guest::default()
+        };
+        assert_eq!(validate_draw_work(&[op], &guest), Ok(()));
+        assert_eq!(validate_draw_work(&[op, op], &guest), Err(Error::Capacity));
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn odd_sized_draw_preserves_exact_coverage() {
+    use std::time::{Duration, Instant};
+
+    let (memory, mut binding, _) = fixture(Backend::Model);
+    let start = binding.range.start();
+    binding.range = ByteRange::new(start, 4).unwrap();
+    let mut ran = 0;
+    for device in 0..crate::discover().unwrap().len() {
+        let Ok(mut scheduler) = Scheduler::new(memory.clone(), device, 1, 4096) else {
+            continue;
+        };
+        let mut draw = guest_triangle();
+        // Even a referenced draw must ignore unrelated side-table geometry
+        // when the driver allocates its shared images.
+        let mut unused = draw.clone();
+        unused.scissor = [0, 0, u32::MAX, u32::MAX];
+        for culled in [false, true] {
+            memory.write_exact(start, &[0xa5; 8]).unwrap();
+            draw.cull_front = culled;
+            draw.cull_back = culled;
+            let token = match scheduler.submit_guest(
+                &[binding],
+                &[Operation::GuestDraw { draw: 0 }],
+                Vec::new(),
+                Vec::new(),
+                vec![draw.clone(), unused.clone()],
+            ) {
+                Ok(token) => token,
+                Err(Error::Unsupported) if !culled => break,
+                Err(error) => panic!("device {device}: {error:?}"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while scheduler.status(token).unwrap() != Status::CpuVisible {
+                scheduler.poll().unwrap();
+                assert!(Instant::now() < deadline, "GPU wait timed out");
+                std::thread::yield_now();
+            }
+            let mut bytes = [0; 8];
+            memory.read_exact(start, &mut bytes).unwrap();
+            let pixel = if culled { [0xa5; 4] } else { [0; 4] };
+            assert_eq!(bytes[..4], pixel, "device {device}, culled {culled}");
+            assert_eq!(bytes[4..], [0xa5; 4], "neighbor stays unchanged");
+            ran += 1;
+        }
+        scheduler.finish().unwrap();
+        assert!(scheduler.validation_messages().is_empty());
+    }
+    assert!(ran > 0, "no supported device rendered the odd target");
+}
+
+#[test]
+fn published_writes_are_maximal_contiguous_runs() {
+    let memory = Memory::with_backend(256, Backend::Model);
+    let (a, b) = (memory.allocate(64).unwrap(), memory.allocate(64).unwrap());
+    let part = |group, offset, len, backing, at| Part {
+        group,
+        offset,
+        len,
+        backing,
+        at,
+    };
+    let bytes = vec![(0..64).collect::<Vec<u8>>(), (100..164).collect()];
+    let parts = vec![
+        vec![
+            // Two tails of overlapping bindings, then an adjacent binding.
+            part(0, 0, 8, a, 16),
+            part(0, 8, 8, a, 24),
+            part(0, 16, 4, a, 32),
+            // A gap, then another run.
+            part(0, 24, 4, a, 40),
+            // Adjacent in staging but not in the backing.
+            part(0, 28, 4, a, 48),
+            // Adjacent in the backing but not in staging.
+            part(0, 40, 4, a, 52),
+        ],
+        // Adjacent in both, but another group and backing.
+        vec![part(1, 44, 4, b, 56)],
+    ];
+    let runs: Vec<_> = written(&parts, &bytes)
+        .iter()
+        .map(|w| (w.backing, w.offset, w.bytes.to_vec()))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (a, 16, (0..20).collect()),
+            (a, 40, (24..28).collect()),
+            (a, 48, (28..32).collect()),
+            (a, 52, (40..44).collect()),
+            (b, 56, (144..148).collect()),
+        ]
+    );
+    assert!(written(&[], &bytes).is_empty());
 }

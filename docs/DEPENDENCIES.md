@@ -21,7 +21,7 @@ include the required licence notices in any binary release.
 | `libloading` | 0.8.9 | ISC | Used by `ash` to load Vulkan at run time |
 | `cfg-if` | 1.0.5 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` |
 | `smallvec` | 1.16.6 | MIT (offered as MIT OR Apache-2.0) | Small operand lists in `nw-shader`, pinned with `=` |
-| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush, worker fault and diagnostic worker supervisor calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
+| `windows-sys` | 0.61.2 | MIT (offered as MIT OR Apache-2.0) | Memory, executable-memory, cache flush, worker fault, diagnostic worker supervisor and stack-guard entropy calls in `nw-host`, and the presentation check's window in `nw-vulkan`; Windows only, pinned with `=` |
 | `windows-link` | 0.2.1 | MIT (offered as MIT OR Apache-2.0) | Used by `libloading` and `windows-sys`, Windows only |
 | `libc` | 0.2.177 | MIT (offered as MIT OR Apache-2.0) | Memory calls in `nw-host`, Linux only, pinned with `=` |
 | `iced-x86` | 1.21.0 | MIT | x86-64 instruction decoding behind `nw-exec`'s private decoder adapter (#63), pinned with `=` |
@@ -55,6 +55,9 @@ other crates' notices still need to be added before any binary release.
   records) and `Win32_Media_Multimedia` (only the IEEE float format tag) to the same
   pinned 0.61.2 package: no new crate, version or licence, and `Cargo.lock` is
   unchanged. The calls link against the system `winmm.dll`; no audio library is bundled.
+  The #130 guard source (`nw_host::entropy`) adds `Win32_Security_Cryptography` for
+  `BCryptGenRandom` with the system-preferred generator, linking the system
+  `bcrypt.dll`: no new crate or version, and `Cargo.lock` is unchanged.
 - **`windows-sys` features in `nw-vulkan`:** `Win32_Foundation`, `Win32_Graphics_Gdi` (a
   type needed by the window class), `Win32_System_LibraryLoader` and
   `Win32_UI_WindowsAndMessaging`, only to create, resize and close one window.
@@ -99,8 +102,9 @@ third-party package.
 
 The `startup-check` command (#66) adds a workspace path dependency from the
 `neonwake` CLI to `nw-host`, only to run its contained worker
-(`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`). The CLI calls no OS binding
-directly and adds no third-party package.
+(`nw_host::worker`, see `docs/WORKER_CONTAINMENT.md`), and `startup-run` (#145)
+adds a workspace path dependency from `neonwake` to `nw-kernel`. The CLI calls no
+OS binding directly and adds no third-party package.
 
 NW-21 adds workspace-only dependencies from `nw-vulkan` to `nw-memory`, and from
 `nw-replay` to both. The CPU replay oracle stays independent; the Vulkan replay

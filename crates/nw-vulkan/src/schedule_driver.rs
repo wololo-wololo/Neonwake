@@ -1,5 +1,7 @@
 //! Vulkan-only boundary for the safe scheduler. All child resources are retained
 //! by Gpu, including during partial construction and unknown completion.
+mod draws;
+
 use crate::schedule::{
     Access, Driver, Error, GuestGroups, Operation, Plan, Slice, SubmitError, WordOp,
 };
@@ -11,6 +13,7 @@ use crate::{
     },
     gpu::{Buffer, Features, Gpu},
     messages::Messages,
+    provider::PixelFormat,
 };
 use ash::vk;
 use nw_shader::module_cache::Lowered;
@@ -22,8 +25,8 @@ use vk::{
     PipelineStageFlags2 as Stage,
 };
 
-/// Pipelines are created once per device and owned by `gpu` until it is
-/// destroyed; batches only add descriptor pools and per-draw images.
+/// Authored pipelines are persistent. Batches own their translated pipelines,
+/// descriptor pools and scratch images until retirement.
 pub(crate) struct Vulkan {
     gpu: Gpu,
     owner: Arc<()>,
@@ -36,6 +39,8 @@ pub(crate) struct Vulkan {
     guard: ComputePipeline,
     // `residency.comp`: four storage buffers and 24 bytes of push constants.
     residency: ComputePipeline,
+    // `resolve.comp`, which writes guest draws into their targets.
+    resolve: crate::draw::Resolve,
     // The triangle pipeline with fetched vertices.
     draw: vk::Pipeline,
     next_batch: u64,
@@ -43,8 +48,13 @@ pub(crate) struct Vulkan {
     max_difference: u64,
     profile: Profile,
     limits: vk::PhysicalDeviceLimits,
-    // The optional guest-wave features enabled on the device.
+    // The optional guest compute and draw features enabled on the device.
     features: Features,
+    // `VK_EXT_mesh_shader`'s commands, loaded when `features.mesh_shader`.
+    mesh: Option<ash::ext::mesh_shader::Device>,
+    // Whether the device can present a display buffer of each provider pixel
+    // format, indexed by `format as usize`.
+    display_formats: [bool; PixelFormat::ALL.len()],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -61,7 +71,7 @@ pub(crate) struct Batch {
     readbacks: Vec<Option<Buffer>>,
     // Each guard's result readback, and whose guard it is.
     guards: Vec<(Buffer, Guard)>,
-    // Each guest launch's host-visible control buffer, holding its status.
+    // Host-visible control buffers holding each guest shader's status.
     statuses: Vec<Buffer>,
     // Guest modules, retained until the batch retires.
     _modules: Vec<Arc<Lowered>>,
@@ -96,6 +106,35 @@ impl Vulkan {
             .map(|d| d.waves())
             .unwrap_or_default()
     }
+    pub fn display_formats(&self) -> [bool; PixelFormat::ALL.len()] {
+        self.display_formats
+    }
+    /// [`crate::mesh::check`] on this device's queried profile, and
+    /// `meshShader` enabled here.
+    pub fn mesh_check(
+        &self,
+        requirements: &crate::mesh::Requirements,
+    ) -> Result<(), crate::mesh::Rejection> {
+        crate::mesh::check(&self.profile, requirements)?;
+        self.mesh_shaders()
+    }
+    /// Whether this device draws mesh shaders: it has `VK_EXT_mesh_shader`
+    /// and `meshShader` is enabled here.
+    pub fn mesh_shaders(&self) -> Result<(), crate::mesh::Rejection> {
+        use crate::mesh::Rejection;
+        if self.features.mesh_shader {
+            Ok(())
+        } else if self
+            .profile
+            .details
+            .as_ref()
+            .is_some_and(|d| d.mesh.is_some())
+        {
+            Err(Rejection::Feature("meshShader"))
+        } else {
+            Err(Rejection::Extension("VK_EXT_mesh_shader"))
+        }
+    }
     pub fn new(index: usize) -> Result<Self, Error> {
         let context = Context::new(true, false)?;
         let devices = context.devices()?;
@@ -119,6 +158,17 @@ impl Vulkan {
         let messages = context.messages();
         // SAFETY: same enumerated device.
         let limits = unsafe { context.instance.get_physical_device_properties(physical) }.limits;
+        let display_formats = PixelFormat::ALL.map(|format| {
+            // SAFETY: `vkGetPhysicalDeviceFormatProperties` needs a physical
+            // device of this live instance, which `physical` is, and a valid
+            // format, which every `vk_format` is (a Vulkan 1.0 core format).
+            let properties = unsafe {
+                context
+                    .instance
+                    .get_physical_device_format_properties(physical, format.vk_format())
+            };
+            PixelFormat::displayable(properties.optimal_tiling_features)
+        });
         // Guest programs need these where the device has them; a module that
         // needs a missing one is refused when it is recorded.
         let feature = |name| {
@@ -127,26 +177,52 @@ impl Vulkan {
                 .as_ref()
                 .is_some_and(|d| d.has_feature(name))
         };
+        let maximal_reconvergence = feature("shaderMaximalReconvergence");
         let features = Features {
             subgroup_size_control: feature("subgroupSizeControl"),
             compute_full_subgroups: feature("computeFullSubgroups"),
             shader_int64: feature("shaderInt64"),
+            full_draw_index_uint32: feature("fullDrawIndexUint32"),
             zero_initialize_workgroup_memory: feature("shaderZeroInitializeWorkgroupMemory"),
-            maximal_reconvergence: feature("shaderMaximalReconvergence"),
+            maximal_reconvergence,
+            // Guest draws (`guest::graphics_support`).
+            graphics_stores: feature("vertexPipelineStoresAndAtomics")
+                && feature("fragmentStoresAndAtomics"),
+            demote_to_helper: feature("shaderDemoteToHelperInvocation"),
+            fragment_barycentric: feature("fragmentShaderBarycentric"),
+            // VK_KHR_shader_quad_control requires the reconvergence extension.
+            quad_control: maximal_reconvergence && feature("shaderQuadControl"),
+            // Guest NGG programs drawn as mesh shaders (#88).
+            mesh_shader: profile
+                .details
+                .as_ref()
+                .and_then(|d| d.mesh.as_ref())
+                .is_some_and(|m| m.mesh_shader),
             ..Features::default()
         };
-        let reconvergence = [ash::khr::shader_maximal_reconvergence::NAME];
-        let extensions: &[&std::ffi::CStr] = if features.maximal_reconvergence {
-            &reconvergence
-        } else {
-            &[]
-        };
+        let mut extensions = Vec::new();
+        if features.mesh_shader {
+            extensions.push(ash::ext::mesh_shader::NAME);
+        }
+        if features.maximal_reconvergence {
+            extensions.push(ash::khr::shader_maximal_reconvergence::NAME);
+        }
+        if features.quad_control {
+            extensions.push(ash::khr::shader_quad_control::NAME);
+        }
+        if features.fragment_barycentric {
+            extensions.push(ash::khr::fragment_shader_barycentric::NAME);
+        }
         // SAFETY: profile checks every enabled feature, and each optional
-        // feature above is one the profile reports supported; the maximal
-        // reconvergence extension is passed exactly when its feature is
-        // requested, and needs no instance extension. Family supports graphics
-        // and compute and belongs to the physical device from this context.
-        let mut gpu = unsafe { Gpu::new(context, physical, family, extensions, features) }?;
+        // feature above is one the profile reports supported, which for an
+        // extension's feature includes the device having the extension (the
+        // profile has mesh details only for a device with
+        // `VK_EXT_mesh_shader`). Each extension is passed exactly when its
+        // feature is requested (quad control only with the maximal
+        // reconvergence it requires), and none needs an instance extension.
+        // Family supports graphics and compute and belongs to the physical
+        // device from this context.
+        let mut gpu = unsafe { Gpu::new(context, physical, family, &extensions, features) }?;
         // SAFETY: the three authored compute shaders were built for Vulkan 1.3
         // and validated with `spirv-val`, use only the `Shader` capability, and
         // declare `main` with a literal workgroup of 64 or 1 invocations. The
@@ -178,10 +254,17 @@ impl Vulkan {
                 )?,
             )
         };
+        let resolve = crate::draw::Resolve::new(&mut gpu)?;
         // SAFETY: `record_draw` is its only user, and renders to the single
         // attachment it requires.
         let draw = unsafe { triangle_pipeline(&mut gpu, true) }?;
+        // Loading needs only the live instance and the device made with the
+        // extension enabled; calling the commands is checked where recorded.
+        let mesh = features
+            .mesh_shader
+            .then(|| ash::ext::mesh_shader::Device::new(&gpu.context().instance, gpu.device()));
         Ok(Self {
+            mesh,
             gpu,
             owner: Arc::new(()),
             closed: false,
@@ -190,6 +273,7 @@ impl Vulkan {
             schedule,
             guard,
             residency,
+            resolve,
             draw,
             next_batch: 1,
             messages,
@@ -197,6 +281,7 @@ impl Vulkan {
             profile,
             limits,
             features,
+            display_formats,
         })
     }
     fn check(&self) -> Result<(), Error> {
@@ -234,7 +319,8 @@ impl Vulkan {
                 | Usage::TRANSFER_SRC
                 | Usage::STORAGE_BUFFER
                 | Usage::VERTEX_BUFFER
-                | Usage::INDIRECT_BUFFER;
+                | Usage::INDIRECT_BUFFER
+                | Usage::INDEX_BUFFER;
             // SAFETY: bounded nonempty word-aligned sizes, mandatory usages.
             let (source, local) = unsafe {
                 (
@@ -275,6 +361,10 @@ impl Vulkan {
         let mut modules: Vec<Arc<Lowered>> = Vec::new();
         // One pipeline per distinct module of this batch, retired with it.
         let mut pipelines: HashMap<*const Lowered, (ComputePipeline, u32)> = HashMap::new();
+        // One per distinct module pair and cull state.
+        let mut draws: draws::DrawPipelines = HashMap::new();
+        // The batch's draw targets, made at its first draw.
+        let mut targets = None;
         for (i, &op) in plan.operations().iter().enumerate() {
             let cmd = self.gpu.begin()?;
             for d in &plan.barriers()[i] {
@@ -352,8 +442,9 @@ impl Vulkan {
                     // - a pipeline from `self.gpu` matching the buffers and push
                     //   words: `self.residency` has four bindings and 24 bytes.
                     // - storage buffers of at most 2^27 bytes: the arena, table
-                    //   and output group are bounded by the 8 MiB admission limit,
-                    //   and `checked` has 20 bytes; all have STORAGE_BUFFER usage.
+                    //   and output group are bounded by the 8 MiB walk
+                    //   admission limit, and `checked` has 20 bytes; all have
+                    //   STORAGE_BUFFER usage.
                     // - one group, and in-bounds accesses: the shader checks every
                     //   arena index against the arena length, reads only `rows`
                     //   six-word table rows, writes the five `checked` words,
@@ -639,6 +730,24 @@ impl Vulkan {
                         };
                     }
                 }
+                Operation::GuestDraw { draw } => {
+                    let d = plan.guest().draws.get(draw).ok_or(Error::Invalid)?;
+                    let pipeline = self.draw_pipeline(d, &mut draws, &mut modules)?;
+                    // SAFETY: `cmd` came from `begin` for this operation and
+                    // only the plan's barriers were recorded since, which
+                    // order every earlier access to the draw's bindings
+                    // before its graphics storage, index and compute
+                    // accesses (`accesses`). `d` is the plan's draw for this
+                    // operation, `buffers` are its local buffers, and
+                    // `pipeline` was made for `d`.
+                    // `targets` is this batch's, made by `guest_draw` for
+                    // `plan`, and the batch's command buffers are submitted
+                    // in recording order.
+                    let controls = unsafe {
+                        self.guest_draw(plan, &buffers, cmd, (d, pipeline), &mut targets)
+                    }?;
+                    statuses.extend(controls);
+                }
             }
             // SAFETY: `cmd` came from `begin`. Every helper above that renders
             // also ends rendering, and no queries are used.
@@ -747,10 +856,11 @@ impl Vulkan {
         // SAFETY: `cmd` records outside rendering, by the precondition.
         // `self.guard` has two bindings and 12 push bytes, matching two buffers
         // and three words. Both are STORAGE_BUFFERs of `self.gpu`, of at most
-        // 8 MiB. Admission checked that the argument slice holds 12 or 16 bytes
-        // from `offset`, and the shader reads only those words and writes the
-        // five words of `checked`, with one group. The precondition orders
-        // earlier writes to the arguments; `checked` is new.
+        // `MAX_BYTES` (64 MiB). Admission checked that the argument slice
+        // holds 12 or 16 bytes from `offset`, and the shader reads only those
+        // words and writes the five words of `checked`, with one group.
+        // The precondition orders earlier writes to the arguments.
+        // `checked` is new.
         unsafe {
             record_dispatch(
                 &mut self.gpu,
@@ -808,12 +918,14 @@ impl Vulkan {
         // - a pipeline from `self.gpu` matching the buffers and push words:
         //   `self.schedule` has one binding and 16 push bytes.
         // - storage buffers of at most 2^27 bytes: local buffers are
-        //   STORAGE_BUFFERs of at most 8 MiB, the admission limit.
+        //   STORAGE_BUFFERs of at most `MAX_BYTES` (64 MiB), the admission
+        //   limit.
         // - group limits and in-bounds accesses: admission checked a nonempty
-        //   word-aligned slice inside the buffer of at most 8 MiB, so `groups`
-        //   is 1-32768. The shader skips words past `count`, so `groups` groups
-        //   of 64 words cover the slice and stay inside it. An indirect buffer
-        //   from `guard` holds at most `groups` groups or zero work, has
+        //   word-aligned slice of at most `MAX_WORD_BYTES` (65535 * 256)
+        //   inside the buffer, so `groups` is 1-65535. The shader skips words
+        //   past `count`, so `groups` groups of 64 words cover the slice and
+        //   stay inside it. An indirect buffer from `guard` holds at most
+        //   `groups` groups or zero work, has
         //   INDIRECT_BUFFER usage, and its barrier makes it visible.
         unsafe {
             record_dispatch(
@@ -972,6 +1084,17 @@ fn scope(access: Access) -> (Stage, Flags) {
         ),
         Access::VertexRead => (Stage::VERTEX_ATTRIBUTE_INPUT, Flags::VERTEX_ATTRIBUTE_READ),
         Access::UpdateWrite => (Stage::ALL_TRANSFER, Flags::TRANSFER_WRITE),
+        Access::GraphicsReadWrite => (
+            Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER,
+            Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
+        ),
+        Access::IndexRead => (Stage::INDEX_INPUT, Flags::INDEX_READ),
+        // Only a mesh draw has it, and `Scheduler::submit_guest` admits
+        // one only with `meshShader` enabled.
+        Access::MeshReadWrite => (
+            Stage::MESH_SHADER_EXT | Stage::FRAGMENT_SHADER,
+            Flags::SHADER_STORAGE_READ | Flags::SHADER_STORAGE_WRITE,
+        ),
         Access::IndirectRead => (
             Stage::COMPUTE_SHADER | Stage::DRAW_INDIRECT,
             Flags::SHADER_STORAGE_READ | Flags::INDIRECT_COMMAND_READ,

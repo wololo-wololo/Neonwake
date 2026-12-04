@@ -222,6 +222,30 @@ impl MemoryPort for CheckedCanonicalPort {
             None => Ok(self.snapshot()?.check_access(address, len, write)?),
         }
     }
+    fn ranges_overlap(
+        &self,
+        epoch: u64,
+        a: nw_memory::ByteRange,
+        b: nw_memory::ByteRange,
+    ) -> Result<bool, Error> {
+        self.access(epoch)?;
+        Ok(self.snapshot()?.overlaps(a, b)?)
+    }
+    fn range_has_aliases(&self, epoch: u64, range: nw_memory::ByteRange) -> Result<bool, Error> {
+        self.access(epoch)?;
+        Ok(self.snapshot()?.range_has_aliases(range)?)
+    }
+    fn copy_backwards(
+        &self,
+        epoch: u64,
+        src: nw_memory::ByteRange,
+        dst: nw_memory::ByteRange,
+    ) -> Result<bool, Error> {
+        self.access(epoch)?;
+        self.snapshot()?
+            .copy_backwards(src, dst)?
+            .ok_or(Error::UnsupportedProfile)
+    }
 
     fn read(&mut self, epoch: u64, address: GuestVa, out: &mut [u8]) -> Result<(), Error> {
         self.check(epoch, address, out.len(), false)?;

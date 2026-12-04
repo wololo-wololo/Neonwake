@@ -66,3 +66,52 @@ fn console_codes_are_the_base_plus_errno() {
     assert!(known_type(0) && known_type(9) && known_type(11) && known_type(12));
     assert!(!known_type(10) && !known_type(13) && !known_type(u32::MAX));
 }
+
+/// A hole is EACCES only while the arena is exclusively the service's: once
+/// another owner maps there after construction, the query stops the session
+/// instead of reporting a hole over a mapped page.
+#[test]
+fn query_of_a_hole_stops_when_another_owner_mapped_into_the_arena() {
+    use crate::coordinator::{AddressMode, CheckedCanonicalPort};
+    use crate::services::vm::VmConfig;
+    use nw_memory::{Backend, ByteRange, Memory, Protection};
+    use std::time::Duration;
+
+    let arena = 0x10_0000_0000;
+    let info = 0x1_0000;
+    let hole = arena + 4 * PAGE;
+    for foreign in [false, true] {
+        let memory = Memory::with_backend(1 << 20, Backend::Model);
+        let data = memory.allocate(PAGE as usize).unwrap();
+        let range = ByteRange::new(GuestVa(info), PAGE).unwrap();
+        memory.map(range, data, 0, Protection::ReadWrite).unwrap();
+        let config = VmConfig {
+            direct_size: 1 << 20,
+            flexible_size: 1 << 20,
+            arena: GuestVa(arena),
+            arena_len: 16 * PAGE,
+        };
+        let vm = Vm::new(memory.clone(), config).unwrap();
+        if foreign {
+            let other = memory.allocate(PAGE as usize).unwrap();
+            let range = ByteRange::new(GuestVa(hole), PAGE).unwrap();
+            memory.map(range, other, 0, Protection::Read).unwrap();
+        }
+        let c = Coordinator::start(
+            CheckedCanonicalPort::new(memory.clone()),
+            AddressMode::CheckedTranslated,
+        )
+        .unwrap();
+        let mut sealed = c
+            .seal(c.quiesce(Duration::from_secs(5)).unwrap())
+            .map_err(|e| e.1)
+            .unwrap();
+        let answer = query(&vm, &c, &mut sealed, hole, 0, info, QUERY_INFO_LEN).unwrap();
+        if foreign {
+            assert!(matches!(answer, Err(Refusal::Unsupported)));
+        } else {
+            assert!(matches!(answer, Err(Refusal::Guest(Errno::EACCES))));
+        }
+        c.close(sealed).map_err(|e| e.1).unwrap();
+    }
+}

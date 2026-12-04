@@ -28,8 +28,9 @@ couldn't return.
 | `DMA_DATA` memory copy or fill | `Copy` or `Fill` |
 | `WAIT_REG_MEM` on memory | `Wait` with its compare function, reference and mask |
 | `RELEASE_MEM` bottom-of-pipe event, index 5, with no data, 32-bit or 64-bit data | `Release`: no interrupt, interrupt-only without data, or interrupt after write confirmation with data. Cache/DMA-wait/notification extensions are rejected. |
-| `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4) and VGT flush (index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
-| `ACQUIRE_MEM` (RDNA 7-dword form, all zero payload) | Ordering-only `Acquire`; cache/range actions are not modelled. |
+| `EVENT_WRITE` addressless flush | CS partial flush (index 4) on either queue; VS/PS partial flush (index 4), and VGT flush and the color/depth metadata flush-and-invalidate events (`FLUSH_AND_INV_CB_META`, `FLUSH_AND_INV_DB_META`, index 0) on graphics. Sampling, timestamps, offload and other event types are rejected. |
+| `NOP` carrying the builder's flip | `Flip`, graphics queue only: the host-defined flip packet of `nw_gpu::builder` (signature `NWFL`, display, buffer index, mode, argument). A signed NOP of any other length is `Malformed`. A flip is not shader work. |
+| `ACQUIRE_MEM` (RDNA 7-dword form) with zero coherence control, a 16-bit poll interval, `GCR_CNTL` within `nw_gpu::builder::ACQUIRE_CACHE` (the GLM metadata, GLK scalar, GLV vector, GL1 and GL2 cache invalidations, the GL2 write-back, the GL1/GL2 range-only forms and the reverse order) and a coherence range that is all of memory (`WHOLE_MEMORY`) or lies inside the 48-bit address space | `Acquire`: one full memory barrier in command order, either queue. The range and cache actions are a subset of it, so they are not kept. Any other coherence control, cache bit (discards, unsequenced, forward order, physical addresses, instruction-cache invalidation, metadata and scalar write-backs, reserved bits) or poll-interval bit is `UnsupportedField`; a range past the address space is `AddressOverflow`. An empty range is accepted anywhere inside it, since the barrier is whole either way (the builder never writes one at a non-zero base). |
 | `NOP`, type-2 filler, `CONTEXT_CONTROL` with zero payload, `PFP_SYNC_ME` | No command. The last two are graphics queue only; context load/shadow changes are rejected. |
 
 `Op::accesses()` lists every fixed guest range a command reads or writes. A
@@ -60,8 +61,9 @@ except `NOP` must have its exact payload length. In particular:
   release interrupts, and address bits above 47.
 - **Unmodelled addressing/state:** indirect DMA source/destination offsets,
   nonzero indirect-draw register destinations, indirect-buffer VMID and other
-  controls, context load/shadow masks, state push/pop and acquire cache/range
-  fields are rejected. Accepted indirect draws use register locations zero.
+  controls, context load/shadow masks, state push/pop and acquire coherence
+  controls and cache actions outside the modelled set are rejected.
+  Accepted indirect draws use register locations zero.
 - **Discarded controls:** header filter controls, extra index/draw modes,
   write-confirm/engine/cache controls and DMA synchronization modes are rejected.
   Waits use the plain memory-space form; their poll interval is a scheduling
@@ -297,6 +299,62 @@ size and launch inputs between them and checks each launch. Seven
 deliberate mutations (lookup boundary, unstable sort, clear direction, axis
 order, LDS granularity, clear scope, a dropped refusal) were each caught.
 
+### Guest draws
+
+`Ordered::graphics_launch(command)` gathers one draw's launch the same way
+(`src/graphics.rs`, offsets from Mesa's gfx10.3 register database): the
+passthrough NGG vertex program (`SPI_SHADER_PGM_*_ES`, `RSRC1/2_GS`,
+`USER_DATA_GS`), the pixel program (`*_PS`), their wave sizes, the pixel
+launch VGPRs, the interpolant and export counts, the linear color target,
+the viewport and the intersection of every enabled scissor with the target,
+and the cull state. The modelled shape is:
+
+- `VGT_SHADER_STAGES_EN`: ES as the primitive shader and `PRIMGEN_EN`, no
+  LS, HS, GS, VS, fast launch or `NO_MSG`. With `PRIMGEN_PASSTHRU_EN` the
+  program is a passthrough vertex program; without it, a full NGG program
+  (#88), whose stage `GraphicsLaunch::ngg` carries as `nw_gpu::ngg` decodes
+  it from the NGG registers (each missing one named), LDS included;
+- no scratch, trap or exception in either stage, and no LDS in a
+  passthrough or pixel program;
+- `SPI_PS_INPUT_ENA` equal to `SPI_PS_INPUT_ADDR`, among the perspective and
+  linear centers and the x and y position, with at least one barycentric;
+  `SPI_BARYC_CNTL` 0; each `SPI_PS_INPUT_CNTL_k` reading param k plainly;
+  `NUM_INTERP` within the exported params;
+- 32-bit ABGR color export to target 0 only, position export 4, no Z;
+- one target: `CB_COLOR0` linear, `COLOR_8_8_8_8` UNORM in RGBA or BGRA
+  order, pitch equal to its width (a multiple of 64), one sample, no
+  compression, `ROUND_MODE` 0 (round to nearest, the UNORM conversion of
+  `docs/GPU_SCHEDULING.md`, Guest draws) and `SIMPLE_FLOAT` 1 (the only
+  value Mesa sets; what 0 changes is undocumented); `BLEND_CLAMP` and
+  `BLEND_BYPASS` are accepted, as they act only on blending;
+  `CB_TARGET_MASK` and `CB_SHADER_MASK` 0xF; ROP copy; no
+  blending, depth, stencil, alpha-to-mask, MSAA, conservative raster or VRS;
+- the viewport transform on every axis with D3D clip space and linear
+  attribute clipping, pixel centers at .5, and every enabled scissor inside
+  the viewport (the guest's guard band would otherwise show);
+- triangle lists with `GE_MIN/MAX_VTX_INDX` 0 and ~0, no index offset or
+  primitive restart, and 16- or 32-bit indices.
+
+Every register read must have been written (a `ClearState` unwrites the
+context registers, whose defaults are not guessed), and every other field
+of a read register is refused by name (`Unsupported { field }`).
+`src/graphics/tests.rs` checks the modelled launch, each refusal's name,
+that later writes and cleared state do not reach a draw, that bits which
+only shape waves leave the launch unchanged, and the scissor intersection.
+
+Not modelled yet: indirect draws, 8-bit indices, other primitive types,
+the full NGG outputs beyond slice 1 of the mesh lowering (#88: clip and cull
+distances, point size and points, POS1-4, window-space positions, primitive
+parameters and wave32, each refused by name), depth and stencil targets,
+blending, MSAA, tiled
+or compressed targets, other formats, more than one target, and subpixel
+precision beyond the host's own. Triangle edge state must be explicitly
+programmed with `PA_SC_EDGERULE.ER_TRI = 0xA` (left/top included, right/bottom
+excluded), the RADV convention; other triangle masks refuse. Vulkan permits
+implementation-dependent boundary ownership, so the exact pixel-center edge
+oracle in `tests/draw.rs` is a device acceptance gate, not evidence for every
+vendor. Cross-vendor boundary equivalence remains unverified.
+
 `nw_gpu::authoring` builds the packets of these fixtures. It is shared with
 the Vulkan executor's tests and holds only self-authored encodings of the
 subset above.
@@ -308,6 +366,18 @@ failure and rejected field, call/chain/depth/cycle handling (including one
 chained buffer called twice), both budgets at their boundaries, fetches after
 shader work, and self-produced or self-modified commands. The interval set is
 checked against a naive model on 12,800 random operations.
+
+`crates/nw-gpu/tests/flip.rs` decodes the builder's flip between other
+commands (an unsigned NOP of the same length stays skipped), refuses it on the
+compute queue and at any other length, and fetches a called buffer after it,
+since a flip is not shader work, and decodes every builder packet (each
+event, the stall, and padding of 1 to 0x4001 dwords over a stale flip on both
+queues) as its command, including the compute barrier (the compute partial
+flush, then an acquire over all of memory or a range) on both queues.
+`tests/event_modes.rs` pins the accepted event set over both queues, all 64
+event types and all 16 indices. `tests/packet_modes.rs` pins the acquire:
+every `GCR_CNTL` bit, coherence-control bit and poll-interval bit alone on
+both queues, and ranges at and past the end of the address space.
 
 On the author's pre-review revision, 40 deliberate mistakes were made in the decoder, one at a time, and a test
 failed for each. They include every check named above, each payload length,
@@ -475,7 +545,7 @@ The key holds the module part and the mesh lowering only: keying on the subgroup
 limits would compile identical modules twice. `ModuleCache::module` runs
 `check_mesh`, then `check_mesh_lowering`, and caches nothing for a refused request
 (see
-[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-slice-1-native) for the
+[SHADER_COMPILER.md](SHADER_COMPILER.md#mesh-lowering-88-native-and-paired) for the
 lowering and its slice-1 refusals).
 
 `check_mesh` first requires the request to match the stage:
@@ -666,7 +736,7 @@ primitive on a triangle-list grid at 10K, 100K and 1M indices.
 - Connecting decoded commands to synthetic replay, then to the runtime's
   submission and flip imports.
 - Fetching GPU-produced command buffers after their dependencies.
-- Predication, conditional execution, queries, flips and the rest of the packet
+- Predication, conditional execution, queries and the rest of the packet
   set.
 - Compute queue specifics beyond its indirect dispatch form and rejecting
   graphics-only packets.

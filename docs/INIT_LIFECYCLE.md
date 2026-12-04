@@ -108,8 +108,10 @@ policy can delegate selected shared preinit spans to their retained DT_INIT.
 It checks and records the exact relocated aligned span and initializer, without
 reading slots or pre-admitting their targets. Canonical execution checks actual
 CRT reads/calls; the policy itself proves no mapped coverage or execution.
-See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). Other arrays and main ownership
-retain their separate rules.
+See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). The researched console startup
+selection of every nonempty shared array, and the run-time check that its
+`DT_INIT` reads every slot, are in [PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md).
+Other arrays and main ownership retain their separate rules.
 
 ## State machine
 
@@ -273,8 +275,12 @@ not constructor entries. The original process entry is checked before calls too.
 
 Each constructor runs on the same participant and TP. Its call frame sits below
 the original entry's red zone, leaving the original argc/argv/envp/auxv storage
-unchanged. Six explicit scalar constructor arguments are supplied by the caller;
-no console constructor signature is guessed. In particular FreeBSD rtld's
+unchanged. Six explicit scalar constructor arguments are supplied by the caller,
+per module, as a `CallerProfile`; a module without one refuses the start, and
+an optional checked DT_INIT status stops it on a mismatch. Only the #140
+companion C-library profile is admitted from evidence
+([remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md)); no other
+console constructor signature is guessed. In particular FreeBSD rtld's
 `call_init_pointer` passes argc/argv/environ, while another profile may differ.
 Main CRT ownership must be established separately to prevent double initialization.
 The bridge does not replace dependency planning or establish relocation readiness.

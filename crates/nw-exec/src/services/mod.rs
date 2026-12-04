@@ -2,12 +2,17 @@
 //! A provider is immutable metadata addressed by `ProviderId`, never a host
 //! pointer. See docs/STARTUP_SERVICES.md for the contract and open decisions.
 #![forbid(unsafe_code)]
+mod audio_context;
 pub mod audio_out;
 pub mod catalog;
 mod clock;
+mod commands;
 mod dispatch;
+mod equeue;
 mod errno;
 pub(crate) mod files;
+#[cfg(feature = "gpu")]
+mod gpu;
 pub mod input;
 mod keys;
 pub mod manifest;
@@ -16,9 +21,13 @@ pub mod modules;
 pub mod network;
 mod preflight;
 mod process_exit;
+mod queued;
 mod reads;
+pub mod save_data;
+pub mod save_store;
 mod session;
 mod signature;
+pub mod support;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
@@ -29,8 +38,13 @@ pub mod waits;
 use nw_loader::container::linkage::is_nid;
 use std::fmt;
 
-pub use dispatch::{DispatchError, Dispatcher, Service};
+pub use dispatch::{
+    ATTRIBUTE_LEN, BUFFER_ENTRY_LEN, COMMAND_BUFFER_LEN, DispatchError, Dispatcher,
+    FLIP_STATUS_LEN, SUBMISSION_LEN, Service,
+};
 pub use errno::Errno;
+#[cfg(feature = "gpu")]
+pub use gpu::MAX_FORMATS;
 pub use keys::{DESTRUCTOR_ITERATIONS, KEYS_MAX};
 pub use marshal::{Args, Fault, Marshalled, decode};
 pub use preflight::{
@@ -38,6 +52,7 @@ pub use preflight::{
 };
 pub use process_exit::MAX_PROCESS_EXIT_CALLBACKS;
 pub use reads::{ReadLimits, ReadPath};
+pub(crate) use session::validate_run_request;
 pub use session::{
     GuestFailure, InitializedEntry, RunLimits, StartupError, StartupFailure,
     run_initialized_machine_session, run_initialized_machine_session_reported, run_machine_session,

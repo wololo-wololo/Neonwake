@@ -304,6 +304,7 @@ impl Interface {
     pub fn mesh_requirements(&self) -> Option<MeshRequirements> {
         let mesh = self.mesh?;
         let params = self.params.count_ones();
+        let parameter_locations = u32::BITS - self.params.leading_zeros();
         let mut operations = crate::wave::operations::BASIC | crate::wave::operations::BALLOT;
         if self.shuffle {
             operations |= crate::wave::operations::SHUFFLE;
@@ -312,9 +313,12 @@ impl Interface {
             local_size: self.host_local_size,
             output_vertices: mesh.max_threads,
             output_primitives: mesh.max_threads,
-            output_components: 4 * params,
+            // Reserve the user span through the highest declared location,
+            // plus one location each for Position and CullPrimitiveEXT.
+            // Output memory counts declared locations and excludes indices.
+            output_components: 4 * (2 + parameter_locations),
             vertex_output_bytes: 16 * (1 + params),
-            primitive_output_bytes: 4,
+            primitive_output_bytes: 16,
             shared_memory_bytes: self.lds_bytes + 4 * (mesh::ALLOCATION_WORDS + mesh.max_threads),
             subgroup_size: self.wave_lowering.and_then(WaveLowering::required_subgroup),
             full_subgroups: true,
@@ -416,10 +420,11 @@ pub fn emit_compute_lowered(
 /// Lowers a geometry (NGG) `function`, translated with
 /// [`crate::translate::TranslateOptions::ngg`], to a `VK_EXT_mesh_shader`
 /// module of `shape` (#88; [`crate::mesh`], `docs/SHADER_COMPILER.md`).
-/// Only `Native` with the function's wave size is implemented; another
-/// lowering fails with [`Error::WaveLowering`]. The workgroup is `[W,
-/// waves, 1]`, one full subgroup of the required size W per guest wave;
-/// its launch values come from the launch buffer
+/// `Native` with the function's wave size and, for wave64, `Paired` are
+/// implemented; another lowering fails with [`Error::WaveLowering`]. The
+/// workgroup is `[S, waves, 1]`, one full subgroup of the required size S
+/// per guest wave (`Paired`: S = 32, each invocation carrying guest lanes
+/// j and j + 32, as for compute); its launch values come from the launch buffer
 /// ([`MeshInterface::launch_binding`]). LDS, `s_barrier`, lane operations
 /// and partial waves are lowered as for compute. Every guest exit returns
 /// to one epilogue after a final workgroup barrier.
@@ -699,9 +704,8 @@ fn emit(
     emitter.lane_slots = lane_slots;
     if lowering == Some(WaveLowering::Paired) {
         emitter.lanes_per_host = 2;
-        // A per-lane memory write is made by every lane, so once per slot,
-        // even with wave-uniform operands (its EXEC bit, presence and
-        // `add_tid` address are the lane's).
+        // Memory writes and mesh exports write each lane's own result or
+        // address. Emit them per slot even when all operands are uniform.
         emitter.varying = crate::opt::uniform::uniform_values(function)
             .into_iter()
             .zip(&function.values)
@@ -1560,27 +1564,35 @@ impl<'f> Emitter<'f> {
             .wave_lowering
             .ok_or(Error::Stage(self.interface.stage))?;
         let bad = if self.mesh.is_some() {
-            // Native mesh uses one slot per host invocation. Its actual thread
-            // count and launch inputs come from this workgroup's record.
+            // A mesh invocation's slots are its guest threads, whose count
+            // and launch inputs come from this workgroup's record.
             let launch = self.mesh_launch()?;
             let workgroup_id = self.builtin(builtin::WORKGROUP_ID, Type::U32X3)?;
             let zero = self.u32(0)?;
             let none = self.emit(op::COMPOSITE_CONSTRUCT, Type::U32X3, &[zero, zero, zero])?;
+            let upper = if self.lanes_per_host == 2 {
+                self.iop_imm(op::I_ADD, lane, 32)?
+            } else {
+                lane
+            };
             self.builtins = Some(Builtins {
                 lane,
-                lanes: [lane; 2],
+                lanes: [lane, upper],
                 launched: None,
                 compute: Some(ComputeBuiltins {
                     local_id: [none; 2],
                     workgroup_id,
                     global_id: [none; 2],
-                    local_index: [launch.thread; 2],
+                    local_index: launch.thread,
                     wave: launch.wave,
-                    present: [launch.present; 2],
+                    present: launch.present,
                 }),
             });
-            let wave_size = self.u32(self.interface.wave_size)?;
-            self.icmp(op::I_NOT_EQUAL, size, wave_size)?
+            let subgroup = lowering
+                .required_subgroup()
+                .ok_or(Error::WaveLowering(lowering))?;
+            let subgroup = self.u32(subgroup)?;
+            self.icmp(op::I_NOT_EQUAL, size, subgroup)?
         } else {
             // Full subgroups of the required size S, with X = S and
             // ceil(T / W) of them, so the pair (SubgroupId,
@@ -4227,8 +4239,9 @@ fn check_passthrough(function: &Function) -> Result<(), Error> {
     }
 }
 
-/// Whether `op` writes memory once per active lane. `Paired` emits such a
-/// write in both slots even when its operands are wave-uniform.
+/// Whether `op` writes memory, or a mesh export its lane's outputs, once per
+/// active lane. `Paired` emits such a write in both slots even when its
+/// operands are wave-uniform.
 fn per_lane_write(op: Op) -> bool {
     matches!(
         op,
@@ -4237,6 +4250,7 @@ fn per_lane_write(op: Op) -> bool {
             | Op::ScratchStore { .. }
             | Op::LdsStore { .. }
             | Op::GdsStore { .. }
+            | Op::Export(_)
     )
 }
 

@@ -84,8 +84,8 @@ pub struct Requirements {
     pub local_size: [u32; 3],
     pub output_vertices: u32,
     pub output_primitives: u32,
-    /// Output components (scalars) of all output variables, counted as
-    /// `maxMeshOutputComponents` counts them.
+    /// Minimum `maxMeshOutputComponents`, allowing for built-ins and the
+    /// span through the highest declared output location.
     pub output_components: u32,
     /// Bytes of one output vertex and of one output primitive, counting every
     /// output except the primitive indices, with each location as 4 scalars of
@@ -104,6 +104,28 @@ pub struct Requirements {
     /// Raw `VkSubgroupFeatureFlags` bits of the operations the mesh stage uses.
     pub subgroup_operations: u32,
     pub maximal_reconvergence: bool,
+}
+
+/// What a lowered guest mesh module needs ([`nw_shader::mesh`]), field for
+/// field: `nw-shader` states the requirements without depending on this
+/// crate, and the draw path checks them here before it builds a pipeline.
+impl From<nw_shader::mesh::MeshRequirements> for Requirements {
+    fn from(r: nw_shader::mesh::MeshRequirements) -> Self {
+        Self {
+            local_size: r.local_size,
+            output_vertices: r.output_vertices,
+            output_primitives: r.output_primitives,
+            output_components: r.output_components,
+            vertex_output_bytes: r.vertex_output_bytes,
+            primitive_output_bytes: r.primitive_output_bytes,
+            shared_memory_bytes: r.shared_memory_bytes,
+            zero_initialize_workgroup_memory: r.zero_initialize_workgroup_memory,
+            subgroup_size: r.subgroup_size,
+            full_subgroups: r.full_subgroups,
+            subgroup_operations: r.subgroup_operations,
+            maximal_reconvergence: r.maximal_reconvergence,
+        }
+    }
 }
 
 impl Requirements {
@@ -410,6 +432,122 @@ mod tests {
     #[test]
     fn the_paired_shape_at_subgroup_32_fits_the_recorded_device() {
         assert_eq!(check(&device(), &requirements()), Ok(()));
+    }
+
+    /// The emitter's own requirements, converted: every authored NGG
+    /// fixture lowered `Paired` fits the recorded device, and the same
+    /// module lowered `Native` is refused by its subgroup size.
+    #[test]
+    fn lowered_fixtures_convert_and_meet_the_gate() {
+        use nw_shader::{
+            mesh::{MeshLowering, MeshShape},
+            spirv,
+            testing::{compile_planned, ngg},
+            wave::WaveLowering,
+        };
+        let mut profile = device();
+        // The fixtures read other lanes (`v_readlane`), which needs SHUFFLE
+        // in the mesh stage; both local GPUs report it.
+        details(&mut profile).subgroup_operations |= Ops::SHUFFLE.as_raw();
+        for (fixture, waves) in ngg::all() {
+            let (function, plan) =
+                compile_planned(&fixture.code(), ngg::CODE_ADDRESS, &fixture.options()).unwrap();
+            let lowered = |wave| {
+                let shape = MeshShape::new(&fixture.module, MeshLowering { wave, waves }).unwrap();
+                let module = spirv::emit_mesh(&function, &plan, shape).unwrap();
+                let shader = module.interface().mesh_requirements().unwrap();
+                let required = Requirements::from(shader);
+                assert_eq!(required.local_size, shader.local_size);
+                assert_eq!(required.subgroup_size, shader.subgroup_size);
+                required
+            };
+            let paired = lowered(WaveLowering::Paired);
+            assert_eq!(paired.local_size, [32, waves, 1]);
+            assert_eq!(check(&profile, &paired), Ok(()), "{}", fixture.name);
+            // Native: twice the invocations, past the device's 128 at four
+            // waves, and a subgroup size it lacks.
+            let native = lowered(WaveLowering::Native { subgroup: 64 });
+            let refusal = if waves * 64 > 128 {
+                Rejection::Limit {
+                    name: "maxMeshWorkGroupInvocations",
+                    device: 128,
+                    required: u64::from(waves * 64),
+                }
+            } else {
+                Rejection::SubgroupSize {
+                    size: 64,
+                    min: 32,
+                    max: 32,
+                }
+            };
+            assert_eq!(check(&profile, &native), Err(refusal), "{}", fixture.name);
+        }
+    }
+
+    #[test]
+    fn emitted_mesh_cull_location_counts_toward_both_output_memory_limits() {
+        use nw_gpu::ngg::{OutputPrimitive, Passthrough, ProvokingVertex};
+        use nw_shader::{
+            mesh::{MeshLowering, MeshShape},
+            spirv,
+            testing::{asm::*, compile_planned, ngg},
+            translate::TranslateOptions,
+            wave::WaveLowering,
+        };
+
+        // Position plus eleven user locations and the per-primitive cull
+        // location. At 256 vertices and primitives this exceeds even the
+        // minimum maxMeshPayloadAndOutputMemorySize of 48,128 bytes.
+        let mut stage = ngg::module(
+            OutputPrimitive::TriStrip,
+            ProvokingVertex::First,
+            Passthrough::NoMessage,
+        );
+        stage.exports.param_count_minus_one = 10;
+        let mut code = vec![vop1(OP_V_MOV_B32, 20, F_ONE)];
+        for target in 32..43 {
+            code.extend(exp(target, 0xF, [20; 4], false, false));
+        }
+        code.extend(exp(12, 0xF, [20; 4], true, false));
+        code.push(S_ENDPGM);
+        let options = TranslateOptions::ngg(&stage);
+        let (function, plan) = compile_planned(&code, ngg::CODE_ADDRESS, &options).unwrap();
+        let shape = MeshShape::new(
+            &stage,
+            MeshLowering {
+                wave: WaveLowering::Paired,
+                waves: 4,
+            },
+        )
+        .unwrap();
+        let module = spirv::emit_mesh(&function, &plan, shape).unwrap();
+        let required = Requirements::from(module.interface().mesh_requirements().unwrap());
+        assert_eq!(required.output_components, 13 * 4);
+        const OUTPUT_MEMORY: u32 = 256 * 13 * 16;
+        let mut profile = device();
+        mesh(&mut profile).max_mesh_output_memory_size = OUTPUT_MEMORY;
+        mesh(&mut profile).max_mesh_payload_and_output_memory_size = OUTPUT_MEMORY;
+        assert_eq!(check(&profile, &required), Ok(()));
+
+        mesh(&mut profile).max_mesh_output_memory_size -= 1;
+        assert_eq!(
+            check(&profile, &required),
+            Err(Rejection::Limit {
+                name: "maxMeshOutputMemorySize",
+                device: u64::from(OUTPUT_MEMORY - 1),
+                required: u64::from(OUTPUT_MEMORY),
+            })
+        );
+        mesh(&mut profile).max_mesh_output_memory_size = OUTPUT_MEMORY;
+        mesh(&mut profile).max_mesh_payload_and_output_memory_size -= 1;
+        assert_eq!(
+            check(&profile, &required),
+            Err(Rejection::Limit {
+                name: "maxMeshPayloadAndOutputMemorySize",
+                device: u64::from(OUTPUT_MEMORY - 1),
+                required: u64::from(OUTPUT_MEMORY),
+            })
+        );
     }
 
     #[test]

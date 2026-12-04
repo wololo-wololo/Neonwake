@@ -59,7 +59,7 @@ fn empty_shared_preinit_does_not_prevent_actual_companion_startup() {
         assert!(life.shared_preinit().is_empty());
         let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
         assert_eq!(
-            t.run_initialized(&s.machine, &mut life, [0; 6], 100)
+            t.run_initialized(&s.machine, &mut life, &every([0; 6]), 100)
                 .unwrap()
                 .result,
             Ok(43)
@@ -158,7 +158,8 @@ fn shared_crt_executes_its_delegated_preinit_once() {
             assert_eq!(life.init_calls()[0].phase, Phase::Init);
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
             let tls = GuestVa(t.tp().0 - 16);
-            let result = t.run_initialized(&s.machine, &mut life, [array.0, 0, 0, 0, 0, 0], 100);
+            let result =
+                t.run_initialized(&s.machine, &mut life, &every([array.0, 0, 0, 0, 0, 0]), 100);
             if fault != 0 {
                 assert!(matches!(result, Err(nw_exec::init::Error::Failed(_))));
                 assert!(matches!(life.state(), State::InitFailed(_)));

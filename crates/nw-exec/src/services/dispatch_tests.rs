@@ -48,8 +48,9 @@ const SLICED: ReadLimits = ReadLimits {
 };
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
-/// The services this catalog covers: files, sync, then the POSIX files.
-const SERVICES: [Service; 21] = [
+/// The services this catalog covers: files, sync, the POSIX and kernel
+/// files, queued reads, then the kernel sleep and event queues.
+const SERVICES: [Service; 44] = [
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -71,6 +72,29 @@ const SERVICES: [Service; 21] = [
     Service::PosixRead,
     Service::PosixPread,
     Service::PosixLseek,
+    Service::KernelOpen,
+    Service::KernelClose,
+    Service::KernelRead,
+    Service::KernelPread,
+    Service::KernelLseek,
+    Service::QueuedResolve,
+    Service::QueuedResolveEach,
+    Service::QueuedStat,
+    Service::QueuedSubmit,
+    Service::QueuedSubmitResult,
+    Service::QueuedWait,
+    Service::CommandsCreate,
+    Service::CommandsDestroy,
+    Service::CommandsReset,
+    Service::CommandsSetBuffer,
+    Service::CommandsWriteLabel,
+    Service::ReadCommandsCreate,
+    Service::ReadCommandsDestroy,
+    Service::ReadCommandsFile,
+    Service::SleepMicros,
+    Service::EventQueueCreate,
+    Service::EventQueueDelete,
+    Service::EventQueueWait,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-fopen--",
@@ -94,6 +118,29 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-pread--",
     b"nid-ppread-",
     b"nid-plseek-",
+    b"nid-kopen--",
+    b"nid-kclose-",
+    b"nid-kread--",
+    b"nid-kpread-",
+    b"nid-klseek-",
+    b"nid-qresol-",
+    b"nid-qeach--",
+    b"nid-qstat--",
+    b"nid-qsubmt-",
+    b"nid-qresul-",
+    b"nid-qwait--",
+    b"nid-cnew---",
+    b"nid-cdel---",
+    b"nid-creset-",
+    b"nid-cbuf---",
+    b"nid-clabel-",
+    b"nid-rnew---",
+    b"nid-rdel---",
+    b"nid-rfile--",
+    b"nid-sleep--",
+    b"nid-eqnew--",
+    b"nid-eqdel--",
+    b"nid-eqwait-",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
@@ -183,8 +230,8 @@ impl Drop for Tree {
     }
 }
 
-fn memory(huge: usize) -> Memory {
-    let memory = Memory::with_backend((4 << 20) + huge, Backend::Model);
+fn memory(huge: usize, backend: Backend) -> Memory {
+    let memory = Memory::with_backend((4 << 20) + huge, backend);
     for (start, len, protection) in [
         (DATA, 4096, Protection::ReadWrite),
         (ROM, 4096, Protection::Read),
@@ -270,13 +317,23 @@ impl Driver {
         Self::with(manual_clock, ReadLimits::DEFAULT, Limits::DEFAULT, 0)
     }
     fn with(manual_clock: bool, reads: ReadLimits, limits: Limits, huge: usize) -> Self {
+        Self::on(manual_clock, reads, limits, huge, Backend::Model)
+    }
+    /// [`Self::with`] over guest memory of the given backend.
+    fn on(
+        manual_clock: bool,
+        reads: ReadLimits,
+        limits: Limits,
+        huge: usize,
+        backend: Backend,
+    ) -> Self {
         let tree = Tree::new();
         let kernel = Kernel::new(manual_clock);
         let services = kernel.services();
         services.mount_files("app", tree.manifest()).unwrap();
         let clock = GuestClock::new(services.clone(), NonZeroU64::new(1_000_000_000).unwrap());
         let registry = registry();
-        let memory = memory(huge);
+        let memory = memory(huge, backend);
         let port = ModelPort::new(memory.clone());
         let coordinator =
             Arc::new(Coordinator::start(port, AddressMode::CheckedTranslated).unwrap());
@@ -465,8 +522,11 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
     );
     let kernel = Kernel::new(true);
     let clock = || GuestClock::new(kernel.services(), NonZeroU64::MIN);
-    let coordinator =
-        Coordinator::start(ModelPort::new(memory(0)), AddressMode::CheckedTranslated).unwrap();
+    let coordinator = Coordinator::start(
+        ModelPort::new(memory(0, Backend::Model)),
+        AddressMode::CheckedTranslated,
+    )
+    .unwrap();
     let build = |catalog: &[(ProviderKey<'static>, Service)]| {
         Dispatcher::new(
             &registry,
@@ -495,7 +555,7 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
         },
     )
     .unwrap();
-    // This catalog covers the file, sync and POSIX file services.
+    // This catalog covers the file, sync, POSIX and kernel file services.
     for (k, service) in SERVICES.iter().copied().enumerate() {
         assert_eq!(d.service(ImportId(k as u32)), Some(service));
     }
@@ -2012,17 +2072,17 @@ fn errno_word(errno: Errno) -> u64 {
 }
 impl Guest {
     /// Resets the errno word, calls, and returns (RAX, errno word).
-    fn posix(&mut self, service: Service, args: &[u64]) -> (i64, u64) {
+    fn bridged(&mut self, service: Service, args: &[u64]) -> (i64, u64) {
         self.participant
             .write(GuestVa(self.errno), &ERRNO_SENTINEL.to_le_bytes())
             .unwrap();
         let rax = self.call(service, args).unwrap();
         (rax, self.word(self.errno))
     }
-    /// [`Self::posix`] for an open of `path`.
-    fn posix_open(&mut self, service: Service, path: &[u8], flags: u64) -> (i64, u64) {
+    /// [`Self::bridged`] for an open of `path`.
+    fn bridged_open(&mut self, service: Service, path: &[u8], flags: u64) -> (i64, u64) {
         let at = self.path(path);
-        self.posix(service, &[at, flags])
+        self.bridged(service, &[at, flags])
     }
 }
 
@@ -2031,13 +2091,13 @@ fn posix_file_services_answer_minus_one_and_set_only_the_callers_errno() {
     let mut d = Driver::new(false);
     let (steps, read, pread, tail) = d.solo(|g| {
         let mut steps = vec![
-            g.posix_open(Service::PosixOpen, b"/app/missing", 0),
+            g.bridged_open(Service::PosixOpen, b"/app/missing", 0),
             // Write access on the read-only mount.
-            g.posix_open(Service::PosixOpen, b"/app/small.txt", 1),
+            g.bridged_open(Service::PosixOpen, b"/app/small.txt", 1),
             // A null path faults before any lookup.
-            g.posix(Service::PosixOpen, &[0, 0]),
+            g.bridged(Service::PosixOpen, &[0, 0]),
             // C `int` flags: bits above 32 are not part of the argument.
-            g.posix_open(Service::PosixOpen, b"/app/small.txt", 0xffff_ffff_0000_0000),
+            g.bridged_open(Service::PosixOpen, b"/app/small.txt", 0xffff_ffff_0000_0000),
         ];
         let fd = steps[3].0 as u64;
         for (service, args) in [
@@ -2057,12 +2117,12 @@ fn posix_file_services_answer_minus_one_and_set_only_the_callers_errno() {
             // The authored services keep the negated code and leave errno.
             (Service::FileClose, &[fd]),
         ] {
-            steps.push(g.posix(service, args));
+            steps.push(g.bridged(service, args));
         }
-        steps.push(g.posix_open(Service::FileOpen, b"/app/missing", 0));
+        steps.push(g.bridged_open(Service::FileOpen, b"/app/missing", 0));
         // A path without a NUL within PATH_MAX is ENAMETOOLONG, as for open.
         g.fill(DATA, PATH_MAX as usize + 8, b'a');
-        steps.push(g.posix(Service::PosixOpen, &[DATA, 0]));
+        steps.push(g.bridged(Service::PosixOpen, &[DATA, 0]));
         let tail = g.read(BUF + 16, SMALL.len() - 4);
         (steps, g.read(BUF, 4), g.read(BUF + 8, 4), tail)
     });
@@ -2094,26 +2154,6 @@ fn posix_file_services_answer_minus_one_and_set_only_the_callers_errno() {
         failed(Errno::ENAMETOOLONG),
     ];
     assert_eq!(steps, expected);
-    // Same provider and signature, except C `int` open flags.
-    for service in Service::ALL {
-        let Some(file) = service.posix_file() else {
-            continue;
-        };
-        let (posix, authored) = (service.signature(), file.signature());
-        assert_eq!(posix.ret, authored.ret);
-        if service == Service::PosixOpen {
-            assert_eq!(posix.args[0], authored.args[0]);
-            assert_eq!(
-                posix.args[1],
-                Arg::Int {
-                    width: Width::W32,
-                    signed: true
-                }
-            );
-        } else {
-            assert_eq!(posix.args, authored.args);
-        }
-    }
     assert_eq!(read, SMALL[..4]);
     assert_eq!(pread, SMALL[..4]);
     assert_eq!(tail, SMALL[4..]);
@@ -2129,7 +2169,7 @@ fn a_blocked_posix_read_reports_a_fault_through_errno_at_completion() {
     let end = BUF + BUF_LEN as u64;
     let (read, errno, offset) = d.solo(move |g| {
         let fd = g.open(b"/app/sub/big.bin", 0) as u64;
-        let (read, errno) = g.posix(Service::PosixRead, &[fd, end - 4096, 8192]);
+        let (read, errno) = g.bridged(Service::PosixRead, &[fd, end - 4096, 8192]);
         let offset = g
             .call(Service::PosixLseek, &[fd, 0, SEEK_CUR as u64])
             .unwrap();
@@ -2142,6 +2182,20 @@ fn a_blocked_posix_read_reports_a_fault_through_errno_at_completion() {
 
 #[test]
 fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
+    let failed = (-1, errno_word(Errno::EINVAL));
+    seek_behind_a_read(Service::PosixRead, Service::PosixLseek, failed);
+}
+
+#[test]
+fn a_kernel_seek_waiting_behind_a_read_reports_its_error_as_a_status() {
+    let failed = (i64::from(0x8002_0016_u32 as i32), ERRNO_SENTINEL);
+    seek_behind_a_read(Service::KernelRead, Service::KernelLseek, failed);
+}
+
+/// Two threads with held reads: a negative `SEEK_SET` through `lseek` waits
+/// behind a `read` on the offset lock, then answers `failed` (RAX, errno
+/// word) without moving the offset.
+fn seek_behind_a_read(read: Service, lseek: Service, failed: (i64, u64)) {
     const HALF: u64 = 512 << 10;
     let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
     let fd = open_solo(&mut d, b"/app/sub/big.bin");
@@ -2152,16 +2206,14 @@ fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
     let done = d.finished.load(Ordering::SeqCst);
     // Each thread has its own errno word: the seeker's error leaves the
     // reader's alone.
-    let read = d.spawn(reader, move |g| {
-        g.posix(Service::PosixRead, &[fd, BUF, HALF])
-    });
+    let read = d.spawn(reader, move |g| g.bridged(read, &[fd, BUF, HALF]));
     let seek = d.spawn(seeker, move |g| {
         await_step(g, &s_step, 1)?;
         s_step.store(2, Ordering::SeqCst);
         // A negative SEEK_SET takes the offset lock (vn_seek): it waits for
         // the read, then fails.
-        let set = g.posix(Service::PosixLseek, &[fd, u64::MAX, SEEK_SET as u64]);
-        let after = g.posix(Service::PosixLseek, &[fd, 0, SEEK_CUR as u64]);
+        let set = g.bridged(lseek, &[fd, u64::MAX, SEEK_SET as u64]);
+        let after = g.bridged(lseek, &[fd, 0, SEEK_CUR as u64]);
         Ok::<_, Error>((set, after))
     });
     d.run_while(|d| d.dispatcher.reads_in_flight() == 0)
@@ -2176,10 +2228,7 @@ fn a_posix_seek_waiting_behind_a_read_reports_its_error_through_errno() {
     // The read moved the offset to HALF; the failed seek left it there.
     assert_eq!(
         seek.join().unwrap(),
-        Ok((
-            (-1, errno_word(Errno::EINVAL)),
-            (HALF as i64, ERRNO_SENTINEL)
-        ))
+        Ok((failed, (HALF as i64, ERRNO_SENTINEL)))
     );
     assert_eq!(d.end(), 0);
 }
@@ -2242,3 +2291,209 @@ fn a_posix_seek_answered_after_cancellation_writes_no_errno() {
 
 #[path = "dispatch_audio_tests.rs"]
 mod audio;
+#[test]
+fn every_file_bridge_runs_its_authored_service_with_its_signature() {
+    let mut bridged = Vec::new();
+    for service in Service::ALL {
+        let Some((file, bridge)) = service.file_bridge() else {
+            continue;
+        };
+        bridged.push((file, bridge));
+        // Same provider and result; C `int` open flags.
+        let (own, authored) = (service.signature(), file.signature());
+        assert_eq!(own.ret, authored.ret, "{service:?}");
+        if file == Service::FileOpen {
+            assert_eq!(own.args[0], authored.args[0]);
+            let int = Arg::Int {
+                width: Width::W32,
+                signed: true,
+            };
+            assert_eq!(own.args[1..], [int]);
+        } else {
+            assert_eq!(own.args, authored.args, "{service:?}");
+        }
+    }
+    // Each convention bridges exactly the five descriptor services.
+    let files = [
+        Service::FileOpen,
+        Service::FileClose,
+        Service::FileRead,
+        Service::FilePread,
+        Service::FileSeek,
+    ];
+    for bridge in [Bridge::Posix, Bridge::Status] {
+        let mut covered: Vec<_> = bridged
+            .iter()
+            .filter(|(_, b)| *b == bridge)
+            .map(|(file, _)| *file)
+            .collect();
+        covered.sort_by_key(|s| *s as usize);
+        assert_eq!(covered, files, "{bridge:?}");
+    }
+}
+
+#[test]
+fn errno_status_follows_the_public_kernel_table_through_ecapmode_only() {
+    // Independent values from the public SCE kernel error table.
+    for (errno, status) in [
+        (Errno::EPERM, 0x8002_0001_u32),
+        (Errno::ENOENT, 0x8002_0002),
+        (Errno::EBADF, 0x8002_0009),
+        (Errno::EFAULT, 0x8002_000e),
+        (Errno::EINVAL, 0x8002_0016),
+        (Errno::EROFS, 0x8002_001e),
+        (Errno::EAGAIN, 0x8002_0023),
+        (Errno::EOPNOTSUPP, 0x8002_002d),
+        (Errno::ENAMETOOLONG, 0x8002_003f),
+        (Errno::EOVERFLOW, 0x8002_0054),
+        (Errno::ENOTCAPABLE, 0x8002_005d),
+        (Errno(94), 0x8002_005e), // ECAPMODE, the last shared name.
+    ] {
+        // A negative `int`, sign-extended for 64-bit results.
+        let rax = 0xffff_ffff_0000_0000 | u64::from(status);
+        assert_eq!(errno.status(), Some(rax), "{errno:?}");
+    }
+    // Every code the file providers answer has one, so a kernel file call
+    // is never refused (files.rs and reads.rs).
+    for errno in [
+        Errno::ENOENT,
+        Errno::EBADF,
+        Errno::EACCES,
+        Errno::EFAULT,
+        Errno::EEXIST,
+        Errno::ENOTDIR,
+        Errno::EINVAL,
+        Errno::EMFILE,
+        Errno::EROFS,
+        Errno::EOPNOTSUPP,
+        Errno::ENAMETOOLONG,
+        Errno::EOVERFLOW,
+        Errno::ENOTCAPABLE,
+    ] {
+        assert!(errno.status().is_some(), "{errno:?}");
+    }
+    // FreeBSD 95 is ENOTRECOVERABLE, the table's 95 is another error; 0 and
+    // negatives are not codes.
+    for errno in [
+        Errno(0),
+        Errno::ENOTRECOVERABLE,
+        Errno(96),
+        Errno(-1),
+        Errno(i32::MIN),
+        Errno(i32::MAX),
+    ] {
+        assert_eq!(errno.status(), None, "{errno:?}");
+    }
+}
+
+#[test]
+fn a_status_answer_refuses_an_error_without_a_confirmed_status() {
+    let mut d = Driver::new(false);
+    let mut sealed = d.seal_idle();
+    let coordinator = &d.coordinator;
+    let mut answer = |result| errno::answer(coordinator, &mut sealed, Convention::Status, result);
+    assert_eq!(answer(Ok(7)), Ok(7));
+    assert_eq!(answer(Err(Errno::ENOENT)), Ok(0xffff_ffff_8002_0002));
+    assert_eq!(
+        answer(Err(Errno::ENOTRECOVERABLE)),
+        Err(Error::UnsupportedProfile)
+    );
+    d.coordinator.resume(sealed).map_err(|e| e.1).unwrap();
+    assert_eq!(d.end(), 0);
+}
+
+#[test]
+fn kernel_file_services_answer_the_sce_status_and_never_touch_errno() {
+    let mut d = Driver::new(false);
+    let (steps, read, pread, tail) = d.solo(|g| {
+        let mut steps = vec![
+            g.bridged_open(Service::KernelOpen, b"/app/missing", 0),
+            g.bridged_open(Service::KernelOpen, b"/app/small.txt", 1),
+            g.bridged(Service::KernelOpen, &[0, 0]),
+            g.bridged_open(
+                Service::KernelOpen,
+                b"/app/small.txt",
+                0xffff_ffff_0000_0000,
+            ),
+        ];
+        let fd = steps[3].0 as u64;
+        for (service, args) in [
+            (Service::KernelRead, &[fd, ROM, 4][..]),
+            (Service::KernelRead, &[fd, BUF, 4]),
+            (Service::KernelPread, &[fd, BUF, 4, u64::MAX]),
+            (Service::KernelPread, &[fd, BUF + 8, 4, 0]),
+            (Service::KernelLseek, &[fd, 0, 99]),
+            (Service::KernelLseek, &[fd, u64::MAX, SEEK_SET as u64]),
+            (Service::KernelLseek, &[fd, 0, SEEK_CUR as u64]),
+            (Service::KernelRead, &[fd, BUF + 16, 4096]),
+            (Service::KernelRead, &[fd, BUF, 4096]),
+            (Service::KernelClose, &[fd]),
+            (Service::KernelClose, &[fd]),
+            (Service::KernelClose, &[u64::MAX]),
+        ] {
+            steps.push(g.bridged(service, args));
+        }
+        g.fill(DATA, PATH_MAX as usize + 8, b'a');
+        steps.push(g.bridged(Service::KernelOpen, &[DATA, 0]));
+        let tail = g.read(BUF + 16, SMALL.len() - 4);
+        (steps, g.read(BUF, 4), g.read(BUF + 8, 4), tail)
+    });
+    let fd = steps[3].0;
+    assert!(fd >= 0);
+    let len = SMALL.len() as i64;
+    let ok = |value| (value, ERRNO_SENTINEL);
+    // A negative `int` status in RAX; errno keeps its sentinel.
+    let failed = |status: u32| (i64::from(status as i32), ERRNO_SENTINEL);
+    let expected = [
+        failed(0x8002_0002), // ENOENT
+        failed(0x8002_001e), // EROFS
+        failed(0x8002_000e), // EFAULT
+        ok(fd),
+        failed(0x8002_000e),
+        ok(4),
+        failed(0x8002_0016), // EINVAL
+        ok(4),
+        failed(0x8002_0016),
+        failed(0x8002_0016),
+        // The failed read, pread and seeks left the cursor where it was.
+        ok(4),
+        ok(len - 4),
+        ok(0),
+        ok(0),
+        failed(0x8002_0009), // EBADF
+        failed(0x8002_0009),
+        failed(0x8002_003f), // ENAMETOOLONG
+    ];
+    assert_eq!(steps, expected);
+    assert_eq!(read, SMALL[..4]);
+    assert_eq!(pread, SMALL[..4]);
+    assert_eq!(tail, SMALL[4..]);
+    assert_eq!(d.end(), 0);
+    assert_eq!(d.kernel.services().open_files(), Ok(0));
+}
+
+#[test]
+fn a_blocked_kernel_read_reports_a_fault_as_a_status_at_completion() {
+    let mut d = Driver::with(false, SLICED, Limits::DEFAULT, 0);
+    // Asynchronous, and off the end of BUF: the mapped prefix is copied and
+    // counted, then the EFAULT status arrives at completion.
+    let end = BUF + BUF_LEN as u64;
+    let (read, errno, offset) = d.solo(move |g| {
+        let fd = g.open(b"/app/sub/big.bin", 0) as u64;
+        let (read, errno) = g.bridged(Service::KernelRead, &[fd, end - 4096, 8192]);
+        let offset = g
+            .call(Service::KernelLseek, &[fd, 0, SEEK_CUR as u64])
+            .unwrap();
+        (read, errno, offset)
+    });
+    let efault = i64::from(0x8002_000e_u32 as i32);
+    assert_eq!((read, errno, offset), (efault, ERRNO_SENTINEL, 4096));
+    assert_eq!(d.end(), 0);
+    assert_big(&d.memory, end - 4096, 4096);
+}
+
+#[path = "queued_tests.rs"]
+mod queued;
+
+#[path = "sleep_equeue_tests.rs"]
+mod sleep_equeue;

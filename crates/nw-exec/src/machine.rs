@@ -102,7 +102,18 @@ pub struct Machine {
     memory: Memory,
     code: Vec<CodeRange>,
     imports: BTreeMap<GuestVa, ImportId>,
+    /// Import IDs at or above this are deferred-stop traps
+    /// (docs/BOUNDED_STARTUP.md): reaching one stops the call in the Machine
+    /// with `MissingImport` at the import address, never asking a provider.
+    traps_from: Option<ImportId>,
 }
+
+/// The authored no-op cleanup procedure (#140): one `ret`. A host that has
+/// no cleanup of its own writes these bytes into an executable range it owns
+/// and retains for the Machine (a [`Machine::from_ranges`] extent), then
+/// passes their address to `InitializedEntry::crt`. Calling it changes no
+/// guest state; loader-owned finalization stays with `init::Lifecycle`.
+pub const CLEANUP_STUB: [u8; 1] = [0xc3];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -137,6 +148,19 @@ impl Machine {
             .map_err(|_| Error::MissingFunction)
     }
 
+    /// Whether `at` is callable here as the cleanup procedure a CRT process
+    /// entry receives in RSI (#140): nonzero, in retained code and not an
+    /// import slot, else `MissingFunction`. The admitted CRT registers it
+    /// with the guest C library's `atexit` without a null test, so a null or
+    /// unmapped one is refused before the entry starts. O(log R) for R code
+    /// ranges.
+    pub(crate) fn check_cleanup(&self, at: GuestVa) -> Result<(), Error> {
+        if at.0 == 0 {
+            return Err(Error::MissingFunction);
+        }
+        self.check_entry(at)
+    }
+
     pub fn new(
         program: &nw_loader::LoadedProgram,
         imports: &[(GuestVa, ImportId)],
@@ -162,6 +186,18 @@ impl Machine {
         ranges: &[ByteRange],
         imports: &[(GuestVa, ImportId)],
     ) -> Result<Self, Error> {
+        Self::with_limit(memory, ranges, imports, MAX_IMAGE_BYTES)
+    }
+    /// As [`Self::from_ranges`] with an explicit aggregate byte cap, for extents
+    /// that an owner derived from final linked views and accounted itself
+    /// (`crate::startup`). Admission work is O(K log K) in K ranges and does not
+    /// grow with code bytes, so `max_bytes` bounds admitted storage, not work.
+    pub(crate) fn with_limit(
+        memory: &Memory,
+        ranges: &[ByteRange],
+        imports: &[(GuestVa, ImportId)],
+        max_bytes: u64,
+    ) -> Result<Self, Error> {
         if ranges.is_empty() || ranges.len() > MAX_CODE_RANGES || imports.len() > MAX_CODE_RANGES {
             return Err(Error::Limit);
         }
@@ -169,7 +205,7 @@ impl Machine {
             .iter()
             .try_fold(0u64, |sum, r| sum.checked_add(r.len()))
             .ok_or(Error::Limit)?;
-        if total > MAX_IMAGE_BYTES {
+        if total > max_bytes {
             return Err(Error::Limit);
         }
         let mut ranges = ranges.to_vec();
@@ -201,7 +237,15 @@ impl Machine {
             memory: memory.clone(),
             code,
             imports: table,
+            traps_from: None,
         })
+    }
+    /// Makes every import ID at or above `first` a trap. An owner that built
+    /// the import table with its deferred-stop entries last (`crate::startup`)
+    /// sets this once, before any run. O(1).
+    pub(crate) fn with_traps_from(mut self, first: ImportId) -> Self {
+        self.traps_from = Some(first);
+        self
     }
     fn range(&self, ip: u64) -> Result<&CodeRange, Error> {
         let i = self.code.partition_point(|c| c.range.start().0 <= ip);

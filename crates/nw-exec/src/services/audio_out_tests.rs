@@ -168,6 +168,50 @@ fn format_admits_exact_subset_only() {
     }
 }
 
+/// The data-format word picks one of six authored (channels, sample)
+/// pairs; every other word is EINVAL, and the granule and rate are still
+/// checked by `Format::new`.
+#[test]
+fn format_word_names_exactly_six_layouts() {
+    let expected = [
+        (1, Sample::S16),
+        (2, Sample::S16),
+        (8, Sample::S16),
+        (1, Sample::F32),
+        (2, Sample::F32),
+        (8, Sample::F32),
+    ];
+    for (param, (channels, sample)) in (0u32..).zip(expected) {
+        let f = Format::from_param(param, 256, RATE).unwrap();
+        assert_eq!(
+            (f.channels(), f.sample(), f.granule()),
+            (channels, sample, 256)
+        );
+        assert_eq!(Format::from_param(param, 300, RATE), Err(Errno::EINVAL));
+        assert_eq!(Format::from_param(param, 256, 44_100), Err(Errno::EINVAL));
+    }
+    for param in [6, 7, 8, 0x100, 1 << 31, u32::MAX] {
+        assert_eq!(Format::from_param(param, 256, RATE), Err(Errno::EINVAL));
+    }
+}
+
+/// Handles are answered in a 32-bit signed result: the last one issued
+/// is `i32::MAX`, and the open after it is EAGAIN with no stream opened.
+#[test]
+fn handles_stop_at_the_largest_positive_int() {
+    let mut r = rig(1);
+    let f = stereo(256);
+    r.ports.next = MAX_HANDLE;
+    assert_eq!(r.ports.open(f), Ok(i32::MAX as u64));
+    assert_eq!(r.ports.open(f), Err(Errno::EAGAIN));
+    assert_eq!(
+        r.streams.lock().unwrap().len(),
+        1,
+        "no stream for the refusal"
+    );
+    assert!(r.ports.is_open(i32::MAX as u64));
+}
+
 #[test]
 fn granule_bytes_are_exact_and_within_one_copy() {
     let f = Format::new(1, Sample::S16, 256, RATE).unwrap();

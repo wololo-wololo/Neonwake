@@ -15,16 +15,25 @@
 //! verified ends the session with [`Error::UnsupportedProfile`] instead of a
 //! guessed code. A non-null guest pointer that cannot be read or written ends
 //! the session as a native dereference would; no code is invented for it.
+//!
+//! A registered state callback owes the current state once: *disconnected*
+//! for the connection library, *signed out* for the account library. The
+//! library's check call delivers what is owed as guest callbacks on the
+//! calling thread, one at a time ([`Reply::Callback`] then
+//! [`crate::coordinator::Call::Returned`]), and then returns 0. The state
+//! never changes offline, so nothing else is ever owed.
 //! See docs/NETWORK_SERVICES.md for the contract and its sources.
-use super::{Args, Service, dispatch::int};
+use super::{Args, Service, dispatch::int, input::Local};
 use crate::{
     Error,
-    coordinator::{MemoryPort, ServiceAccess},
+    coordinator::{MAX_PARTICIPANTS, MemoryPort, ParticipantId, Reply, ServiceAccess},
 };
 use nw_memory::GuestVa;
 
 /// Connection-state callback slots.
 pub const NET_CALLBACKS: usize = 8;
+/// Account-state callback slots.
+pub const NP_CALLBACKS: usize = 8;
 /// Live online-identity requests.
 pub const NP_REQUESTS: usize = 32;
 /// Live authorization requests.
@@ -46,13 +55,25 @@ pub mod net {
     pub const ID_NOT_FOUND: u32 = 0x8041_2104;
     /// The only connection state offline.
     pub const STATE_DISCONNECTED: u32 = 0;
+    /// The event a new registration is owed offline: the console is
+    /// disconnected (the event numbers are 1 disconnected, 2 disconnect
+    /// finished, 3 address obtained).
+    pub const EVENT_DISCONNECTED: u64 = 1;
 }
 /// Online-identity results.
 pub mod np {
-    /// A null pointer, negative user id, or invalid request id.
+    /// A null pointer, user id `-1`, or a request that cannot take the call.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0003;
     /// No online account is signed in.
     pub const SIGNED_OUT: u32 = 0x8055_0006;
+    /// The user id names no user of this console.
+    pub const USER_NOT_FOUND: u32 = 0x8055_0007;
+    /// The callback function is already registered.
+    pub const CALLBACK_ALREADY_REGISTERED: u32 = 0x8055_0008;
+    /// No callback is registered under this id.
+    pub const CALLBACK_NOT_REGISTERED: u32 = 0x8055_0009;
+    /// Every account-state callback slot is taken.
+    pub const CALLBACK_MAX: u32 = 0x8055_001D;
     /// A parameter structure whose size word does not match the expected size.
     pub const INVALID_SIZE: u32 = 0x8055_0011;
     /// The request was aborted before a data call consumed it.
@@ -61,7 +82,8 @@ pub mod np {
     pub const REQUEST_MAX: u32 = 0x8055_0013;
     /// No live online-identity request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0014;
-    /// The request has not been consumed by a data call yet.
+    /// A poll of a request that has not finished (unused or aborted), or a
+    /// callback id outside 1 to [`super::NP_CALLBACKS`].
     pub const INVALID_ID: u32 = 0x8055_0015;
     /// The only account state offline.
     pub const STATE_SIGNED_OUT: u32 = 1;
@@ -72,7 +94,8 @@ pub mod np {
 }
 /// Authorization results. A signed-out console answers with [`np::SIGNED_OUT`].
 pub mod auth {
-    /// A null pointer, negative user id, or invalid request id.
+    /// A null pointer, user id `-1`, a request id of 0 or below, or a request
+    /// that cannot take the call.
     pub const INVALID_ARGUMENT: u32 = 0x8055_0301;
     /// A parameter structure whose size word does not match the expected size.
     pub const INVALID_SIZE: u32 = 0x8055_0302;
@@ -82,7 +105,8 @@ pub mod auth {
     pub const REQUEST_MAX: u32 = 0x8055_0305;
     /// No live authorization request has this id.
     pub const REQUEST_NOT_FOUND: u32 = 0x8055_0306;
-    /// The authorization request has not been consumed by a data call yet.
+    /// A poll of an authorization request that has not finished: unused or
+    /// aborted.
     pub const INVALID_ID: u32 = 0x8055_0307;
     /// The first authorization request id.
     pub const REQUEST_BASE: u32 = 0x1000_0001;
@@ -240,9 +264,53 @@ impl<const N: usize> Requests<N> {
 const _: () = assert!(np::REQUEST_BASE as u64 + NP_REQUESTS as u64 <= i32::MAX as u64);
 const _: () = assert!(auth::REQUEST_BASE as u64 + AUTH_REQUESTS as u64 <= i32::MAX as u64);
 
+/// A state-callback registration. `serial` orders it against a check in
+/// progress; `owed` until its one delivery of the current state is consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Registration {
+    function: u64,
+    argument: u64,
+    serial: u64,
+    owed: bool,
+}
+
+/// The library whose check call delivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Library {
+    Net,
+    Np,
+}
+
+/// A check in progress on one participant. It delivers the registrations
+/// that were owed when it began (`serial <= cutoff`), lowest slot first;
+/// one made during the check waits for the next check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Delivery {
+    library: Library,
+    cutoff: u64,
+    /// The account-state callbacks' user argument.
+    user: u64,
+}
+
+/// The next answer of a check: a callback for `slot`, or the check's
+/// final 0 (`slot` is `None`). Committed with [`Network::commit`] only after
+/// the coordinator accepted the reply.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Next {
+    participant: usize,
+    delivery: Delivery,
+    slot: Option<usize>,
+    pub(super) reply: Reply,
+}
+
 /// The offline network state of one dispatcher: fixed tables, no heap.
 pub(super) struct Network {
-    callbacks: [bool; NET_CALLBACKS],
+    callbacks: [Option<Registration>; NET_CALLBACKS],
+    np_callbacks: [Option<Registration>; NP_CALLBACKS],
+    /// The serial of the last registration; registrations never reuse one.
+    serial: u64,
+    /// The check in progress on each participant slot, at most one.
+    deliveries: [Option<Delivery>; MAX_PARTICIPANTS],
     np: Requests<NP_REQUESTS>,
     auth: Requests<AUTH_REQUESTS>,
 }
@@ -280,7 +348,10 @@ fn auth_param_invalid<P: MemoryPort>(
 impl Network {
     pub(super) const fn new() -> Self {
         Self {
-            callbacks: [false; NET_CALLBACKS],
+            callbacks: [None; NET_CALLBACKS],
+            np_callbacks: [None; NP_CALLBACKS],
+            serial: 0,
+            deliveries: [None; MAX_PARTICIPANTS],
             np: Requests::new(np::REQUEST_BASE, &NP_CODES),
             auth: Requests::new(auth::REQUEST_BASE, &AUTH_CODES),
         }
@@ -288,10 +359,152 @@ impl Network {
     /// Live (registrations, identity requests, authorization requests).
     pub(super) fn live(&self) -> (usize, usize, usize) {
         (
-            self.callbacks.iter().filter(|&&c| c).count(),
+            self.callbacks.iter().flatten().count(),
             self.np.live(),
             self.auth.live(),
         )
+    }
+    /// Live account-state registrations, owed deliveries of both libraries,
+    /// and checks in progress.
+    pub(super) fn callbacks_live(&self) -> (usize, usize, usize) {
+        let owed = self
+            .callbacks
+            .iter()
+            .chain(&self.np_callbacks)
+            .flatten()
+            .filter(|r| r.owed)
+            .count();
+        (
+            self.np_callbacks.iter().flatten().count(),
+            owed,
+            self.deliveries.iter().flatten().count(),
+        )
+    }
+    /// Whether a check is delivering on `participant`: its calls of
+    /// `Returned` belong to that check.
+    pub(super) fn delivering(&self, participant: ParticipantId) -> bool {
+        self.deliveries
+            .get(participant.index())
+            .is_some_and(Option::is_some)
+    }
+    fn table(&self, library: Library) -> &[Option<Registration>] {
+        match library {
+            Library::Net => &self.callbacks,
+            Library::Np => &self.np_callbacks,
+        }
+    }
+    /// A new registration's serial. A u64 counter of registrations cannot
+    /// wrap.
+    fn serial(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+    /// Begins a check call (`service` is one of the two check services) on
+    /// `participant`. `user` is the console's initial user, which the
+    /// account-state callbacks receive; without one, a check that owes a
+    /// delivery is [`Error::UnsupportedProfile`], since no truthful user id
+    /// exists. A second check on a participant that is still delivering is
+    /// `UnsupportedProfile` too (unverified). O(slots).
+    pub(super) fn check(
+        &self,
+        participant: ParticipantId,
+        service: Service,
+        user: Option<u32>,
+    ) -> Result<Next, Error> {
+        if self.delivering(participant) {
+            return Err(Error::UnsupportedProfile);
+        }
+        let library = match service {
+            Service::NetCallbackCheck => Library::Net,
+            Service::NpCallbackCheck => Library::Np,
+            _ => return Err(Error::Host),
+        };
+        let cutoff = self.serial;
+        let owed = self.table(library).iter().flatten().any(|r| r.owed);
+        let user = match (library, user) {
+            (Library::Np, None) if owed => return Err(Error::UnsupportedProfile),
+            (Library::Np, Some(user)) => u64::from(user),
+            _ => 0,
+        };
+        let delivery = Delivery {
+            library,
+            cutoff,
+            user,
+        };
+        Ok(self.next(participant.index(), delivery))
+    }
+    /// The answer to the `Returned` of the callback a check on
+    /// `participant` delivered. `OutOfOrder` if none is in progress.
+    pub(super) fn returned(&self, participant: ParticipantId) -> Result<Next, Error> {
+        let delivery = self
+            .deliveries
+            .get(participant.index())
+            .copied()
+            .flatten()
+            .ok_or(Error::OutOfOrder)?;
+        Ok(self.next(participant.index(), delivery))
+    }
+    /// The lowest slot still owed under `delivery`'s cutoff, as a callback,
+    /// else the check's final 0.
+    fn next(&self, participant: usize, delivery: Delivery) -> Next {
+        let found = self
+            .table(delivery.library)
+            .iter()
+            .enumerate()
+            .find_map(|(slot, r)| {
+                r.filter(|r| r.owed && r.serial <= delivery.cutoff)
+                    .map(|r| (slot, r))
+            });
+        let (slot, reply) = match found {
+            Some((slot, r)) => {
+                let args = match delivery.library {
+                    // (event, argument)
+                    Library::Net => [net::EVENT_DISCONNECTED, r.argument, 0, 0, 0, 0],
+                    // (user, state, user data)
+                    Library::Np => [
+                        delivery.user,
+                        u64::from(np::STATE_SIGNED_OUT),
+                        r.argument,
+                        0,
+                        0,
+                        0,
+                    ],
+                };
+                let entry = GuestVa(r.function);
+                (Some(slot), Reply::Callback { entry, args })
+            }
+            None => {
+                let check = match delivery.library {
+                    Library::Net => Service::NetCallbackCheck,
+                    Library::Np => Service::NpCallbackCheck,
+                };
+                (None, check.signature().ret.reply(0))
+            }
+        };
+        Next {
+            participant,
+            delivery,
+            slot,
+            reply,
+        }
+    }
+    /// Records an accepted [`Next`]: the delivered registration owes
+    /// nothing more (consumed before the guest runs, so a re-entrant call
+    /// never sees it twice), and the check stays in progress until its
+    /// final answer. O(1).
+    pub(super) fn commit(&mut self, next: Next) {
+        if let Some(slot) = next.slot {
+            let table = match next.delivery.library {
+                Library::Net => &mut self.callbacks,
+                Library::Np => &mut self.np_callbacks,
+            };
+            if let Some(Some(r)) = table.get_mut(slot) {
+                r.owed = false;
+            }
+        }
+        if let Some(d) = self.deliveries.get_mut(next.participant) {
+            *d = next.slot.map(|_| next.delivery);
+        }
     }
 
     /// Answers one call of a network service with its raw 32-bit result.
@@ -303,6 +516,7 @@ impl Network {
         access: &mut ServiceAccess<'_, P>,
         service: Service,
         args: &Args,
+        local: &Local,
     ) -> Result<u32, Error> {
         use Service::*;
         Ok(match service {
@@ -330,13 +544,20 @@ impl Network {
                 }
             }
             NetCallbackRegister => {
-                let (function, id) = (address(args, 0)?, address(args, 2)?);
+                let (function, argument, id) =
+                    (address(args, 0)?, address(args, 1)?, address(args, 2)?);
                 if function == 0 || id == 0 {
                     net::INVALID_ADDR
-                } else if let Some(slot) = self.callbacks.iter().position(|&c| !c) {
+                } else if let Some(slot) = self.callbacks.iter().position(Option::is_none) {
                     // Written first, so a fault registers nothing.
                     access.write(GuestVa(id), &(slot as u32).to_le_bytes())?;
-                    self.callbacks[slot] = true;
+                    let serial = self.serial();
+                    self.callbacks[slot] = Some(Registration {
+                        function,
+                        argument,
+                        serial,
+                        owed: true,
+                    });
                     0
                 } else {
                     net::CALLBACK_MAX
@@ -346,15 +567,61 @@ impl Network {
                 let id = int(args, 0)?;
                 match usize::try_from(id).ok().filter(|&id| id < NET_CALLBACKS) {
                     None => net::INVALID_ID,
-                    Some(slot) if !self.callbacks[slot] => net::ID_NOT_FOUND,
+                    Some(slot) if self.callbacks[slot].is_none() => net::ID_NOT_FOUND,
                     Some(slot) => {
-                        self.callbacks[slot] = false;
+                        self.callbacks[slot] = None;
                         0
                     }
                 }
             }
-            // The state never changes offline, so no callback is owed.
-            NetCallbackCheck => 0,
+            NpStateCallbackRegister => {
+                let (function, argument) = (address(args, 0)?, address(args, 1)?);
+                let mut live = self.np_callbacks.iter().flatten();
+                if function == 0 {
+                    np::INVALID_ARGUMENT
+                } else if live.any(|r| r.function == function) {
+                    np::CALLBACK_ALREADY_REGISTERED
+                } else if let Some(slot) = self.np_callbacks.iter().position(Option::is_none) {
+                    let serial = self.serial();
+                    self.np_callbacks[slot] = Some(Registration {
+                        function,
+                        argument,
+                        serial,
+                        owed: true,
+                    });
+                    slot as u32 + 1
+                } else {
+                    np::CALLBACK_MAX
+                }
+            }
+            NpStateCallbackUnregister => {
+                let id = int(args, 0)?;
+                let slot = id
+                    .checked_sub(1)
+                    .and_then(|slot| usize::try_from(slot).ok())
+                    .filter(|&slot| slot < NP_CALLBACKS);
+                match slot {
+                    None => np::INVALID_ID,
+                    Some(slot) if self.np_callbacks[slot].is_none() => np::CALLBACK_NOT_REGISTERED,
+                    Some(slot) => {
+                        self.np_callbacks[slot] = None;
+                        0
+                    }
+                }
+            }
+            // A user of this console has no online account signed in; any
+            // other id names no user. The output is never written. The id is
+            // the 32-bit value the user services take (`as u32`, as there).
+            NpAccountCountryGet => {
+                let (user, out) = (int(args, 0)?, address(args, 1)?);
+                if user == NO_USER || out == 0 {
+                    np::INVALID_ARGUMENT
+                } else if local.known_user(user as u32) {
+                    np::SIGNED_OUT
+                } else {
+                    np::USER_NOT_FOUND
+                }
+            }
             NpStateGet => {
                 let (user, state) = (int(args, 0)?, address(args, 1)?);
                 if state == 0 || user == NO_USER {
@@ -407,13 +674,13 @@ impl Network {
             }
             NpAuthCodeGet | NpAuthIdTokenGet => {
                 let (id, param, output) = (int(args, 0)?, address(args, 1)?, address(args, 2)?);
-                let null_output =
-                    output == 0 || (service == NpAuthCodeGet && address(args, 3)? == 0);
                 let size = match service {
                     NpAuthCodeGet => auth::CODE_PARAM_SIZE,
                     _ => auth::TOKEN_PARAM_SIZE,
                 };
-                if param == 0 || null_output {
+                // Only the parameter and the code or token output are checked.
+                // The issuer pointer is neither checked nor written offline.
+                if param == 0 || output == 0 {
                     auth::INVALID_ARGUMENT
                 } else if word(access, param)? != size {
                     auth::INVALID_SIZE

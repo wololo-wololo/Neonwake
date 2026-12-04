@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! The mesh stage of the emitter: geometry (NGG) functions lowered to
-//! `VK_EXT_mesh_shader` modules under `Native` (#88; [`crate::mesh`]).
+//! `VK_EXT_mesh_shader` modules under `Native` or `Paired` (#88;
+//! [`crate::mesh`]). Under `Paired` each invocation carries guest threads
+//! `t` and `t + 32` of its wave in slots 0 and 1: every per-thread step
+//! below runs once per slot, with the slot's own thread, presence and
+//! private export state, while the uniform steps (the allocation, the
+//! barriers, `OpSetMeshOutputsEXT`) run once per invocation.
 //!
 //! The guest program becomes a function `guest`, which every exit returns
 //! from. `main` calls it between the module's own prologue and epilogue:
@@ -50,19 +55,22 @@ pub(super) struct MeshState {
     /// words below T_max after it.
     pub usable: u32,
     /// Private: whether this wave has executed an export instruction. Set
-    /// whatever EXEC holds, so it is uniform in the wave.
+    /// whatever EXEC holds, so it is uniform in the wave (and shared by the
+    /// slots, which are lanes of one wave).
     pub exported: u32,
-    /// Private: the last `exp prim` value, and whether there was one.
-    pub primitive: u32,
-    pub primitive_written: u32,
-    /// Private: whether pos0 was exported, and with no NaN component.
-    pub position_written: u32,
-    pub position_usable: u32,
+    /// Private, per slot (the same variable twice under `Native`): the
+    /// last `exp prim` value, and whether there was one.
+    pub primitive: [u32; 2],
+    pub primitive_written: [u32; 2],
+    /// Private, per slot: whether pos0 was exported, and with no NaN
+    /// component.
+    pub position_written: [u32; 2],
+    pub position_usable: [u32; 2],
     /// Output `f32x4[T_max]`, `BuiltIn Position`.
     pub positions: u32,
     /// Per exported parameter: its output `u32x4[T_max]` and a private
-    /// "written" flag.
-    pub params: BTreeMap<u8, (u32, u32)>,
+    /// "written" flag per slot.
+    pub params: BTreeMap<u8, (u32, [u32; 2])>,
     /// This invocation's launch values in the function being emitted.
     pub builtins: Option<MeshBuiltins>,
 }
@@ -70,15 +78,15 @@ pub(super) struct MeshState {
 /// An invocation's launch values, loaded in the current function.
 #[derive(Clone, Copy)]
 pub(super) struct MeshBuiltins {
-    /// Guest thread `W * SubgroupId + SubgroupLocalInvocationId`: its vertex
-    /// and primitive slot.
-    pub thread: u32,
+    /// Per slot, guest thread `W * SubgroupId + SubgroupLocalInvocationId`,
+    /// plus 32 in `Paired`'s slot 1: its vertex and primitive slot.
+    pub thread: [u32; 2],
     /// Word of the workgroup's launch record.
     pub record: u32,
     /// T, the subgroup's launched threads.
     pub threads: u32,
-    /// `thread < T` (a bool).
-    pub present: u32,
+    /// Per slot, `thread < T` (a bool).
+    pub present: [u32; 2],
     /// `SubgroupId`.
     pub wave: u32,
 }
@@ -92,6 +100,18 @@ impl Emitter<'_> {
         self.mesh()
             .builtins
             .expect("the prologue loads the launch values")
+    }
+
+    /// A private variable of `t` per slot: one shared by both slots unless
+    /// the module is `Paired`.
+    fn private_slots(&mut self, t: Type) -> Result<[u32; 2], Error> {
+        let first = self.private(t)?;
+        let second = if self.lanes_per_host == 2 {
+            self.private(t)?
+        } else {
+            first
+        };
+        Ok([first, second])
     }
 
     /// A private variable of `t` starting at zero.
@@ -162,10 +182,10 @@ impl Emitter<'_> {
         let allocation = self.workgroup_words(ALLOCATION_WORDS)?;
         let usable = self.workgroup_words(max_threads)?;
         self.status = self.private(Type::U32)?;
-        let primitive = self.private(Type::U32)?;
-        let primitive_written = self.private(Type::BOOL)?;
-        let position_written = self.private(Type::BOOL)?;
-        let position_usable = self.private(Type::BOOL)?;
+        let primitive = self.private_slots(Type::U32)?;
+        let primitive_written = self.private_slots(Type::BOOL)?;
+        let position_written = self.private_slots(Type::BOOL)?;
+        let position_usable = self.private_slots(Type::BOOL)?;
         let wave_exported = self.private(Type::BOOL)?;
         let positions = self.output_array(Type::F32X4, max_threads)?;
         self.decorate(positions, &[decoration::BUILT_IN, builtin::POSITION]);
@@ -174,7 +194,7 @@ impl Emitter<'_> {
         for n in (0..32u8).filter(|n| exported >> n & 1 != 0) {
             let output = self.output_array(Type::U32X4, max_threads)?;
             self.decorate(output, &[decoration::LOCATION, n.into()]);
-            let written = self.private(Type::BOOL)?;
+            let written = self.private_slots(Type::BOOL)?;
             params.insert(n, (output, written));
         }
         self.mesh = Some(MeshState {
@@ -210,13 +230,19 @@ impl Emitter<'_> {
         let record = self.iop_imm(op::I_MUL, x, self.mesh().layout.words())?;
         let threads = self.record_word(record, LaunchLayout::THREADS)?;
         let present = self.icmp(op::U_LESS_THAN, thread, threads)?;
-        let builtins = MeshBuiltins {
-            thread,
+        let mut builtins = MeshBuiltins {
+            thread: [thread; 2],
             record,
             threads,
-            present,
+            present: [present; 2],
             wave,
         };
+        if self.lanes_per_host == 2 {
+            // Slot 1: the upper half of the guest wave.
+            let upper = self.iop_imm(op::I_ADD, thread, 32)?;
+            builtins.thread[1] = upper;
+            builtins.present[1] = self.icmp(op::U_LESS_THAN, upper, threads)?;
+        }
         self.mesh.as_mut().expect("a mesh module").builtins = Some(builtins);
         Ok(builtins)
     }
@@ -239,12 +265,13 @@ impl Emitter<'_> {
                 let index = self.iop(op::I_ADD, first, b.wave)?;
                 self.load_word(self.mesh().launch, index)
             }
+            // Varying (`opt::uniform`): emitted in each slot, for its thread.
             SystemValue::NggVgpr(k) => {
                 let first = self.iop_imm(op::I_ADD, b.record, layout.vgpr(k.into(), 0))?;
-                let index = self.iop(op::I_ADD, first, b.thread)?;
+                let index = self.iop(op::I_ADD, first, b.thread[self.slot])?;
                 let value = self.load_word(self.mesh().launch, index)?;
                 let zero = self.u32(0)?;
-                self.select(Type::U32, b.present, value, zero)
+                self.select(Type::U32, b.present[self.slot], value, zero)
             }
             _ => unreachable!("stage_supports admits the NGG values only"),
         }
@@ -252,15 +279,18 @@ impl Emitter<'_> {
 
     /// `s_sendmsg` GS_ALLOC_REQ (`stage_supports` admits no other message).
     /// The message is scalar: the wave sends it whatever EXEC holds, so
-    /// lane 0, which every wave has, records it once per wave: it counts the
-    /// request and stores M0[10:0] and M0[22:12] (contract §3, §9.4).
-    /// Control flow is wave-uniform, so lane 0 is here when its wave is.
+    /// guest lane 0, which every wave has, records it once per wave: it
+    /// counts the request and stores M0[10:0] and M0[22:12] (contract §3,
+    /// §9.4). Under `Paired` guest lane 0 is slot 0 of host lane 0; slot 1
+    /// carries lanes 32-63, so the message is recorded once even if it were
+    /// emitted in both slots. Control flow is wave-uniform, so lane 0 is
+    /// here when its wave is.
     /// A wave that has already executed an export sets the order word: its
     /// exports came before the allocation (§9.4). That a wave exports
     /// before another wave's request is not detected: the waves' order is
     /// not observable without a barrier.
     pub(super) fn mesh_allocate(&mut self, m0: u32) -> Result<(), Error> {
-        let lane = self.builtins().lane;
+        let lane = self.builtins().lanes[self.slot];
         let zero = self.u32(0)?;
         let first = self.icmp(op::I_EQUAL, lane, zero)?;
         let exported = self.load(Type::BOOL, self.mesh().exported)?;
@@ -299,9 +329,12 @@ impl Emitter<'_> {
     /// write vertex slot `t` of their output in place; `exp prim` keeps its
     /// value for the epilogue. Lanes whose EXEC is clear write nothing, and
     /// an absent lane's export is not performed ([`Self::present_exec`]).
+    /// An export is a per-lane write (`per_lane_write`), so `Paired` emits
+    /// it in each slot, for the slot's thread.
     pub(super) fn mesh_export(&mut self, attr: ExportAttr, args: &[u32]) -> Result<(), Error> {
         let exec = self.present_exec(args[4])?;
-        let thread = self.mesh_builtins().thread;
+        let slot = self.slot;
+        let thread = self.mesh_builtins().thread[slot];
         let true_id = self.constant(Type::BOOL, 1)?;
         let wave_exported = self.mesh().exported;
         inst(&mut self.body, op::STORE, &[wave_exported, true_id]);
@@ -333,7 +366,8 @@ impl Emitter<'_> {
                     }
                     let usable = e.emit(op::LOGICAL_NOT, Type::BOOL, &[nan])?;
                     let state = e.mesh();
-                    let (written, usable_flag) = (state.position_written, state.position_usable);
+                    let (written, usable_flag) =
+                        (state.position_written[slot], state.position_usable[slot]);
                     inst(&mut e.body, op::STORE, &[written, true_id]);
                     inst(&mut e.body, op::STORE, &[usable_flag, usable]);
                     Ok(())
@@ -341,7 +375,7 @@ impl Emitter<'_> {
             }
             20 => {
                 let state = self.mesh();
-                let (primitive, written) = (state.primitive, state.primitive_written);
+                let (primitive, written) = (state.primitive[slot], state.primitive_written[slot]);
                 self.guarded(exec, |e| {
                     inst(&mut e.body, op::STORE, &[primitive, args[0]]);
                     inst(&mut e.body, op::STORE, &[written, true_id]);
@@ -350,6 +384,7 @@ impl Emitter<'_> {
             }
             target => {
                 let (output, written) = self.mesh().params[&(target - 32)];
+                let written = written[slot];
                 let u32_type = self.ty(Type::U32)?;
                 let pointer_type = self.pointer(storage::OUTPUT, u32_type)?;
                 self.guarded(exec, |e| {
@@ -397,7 +432,7 @@ impl Emitter<'_> {
         // Thread 0 zeroes the allocation words; the entry barrier makes
         // them visible before any wave can request (§9.3).
         let zero = self.u32(0)?;
-        let first = self.icmp(op::I_EQUAL, b.thread, zero)?;
+        let first = self.icmp(op::I_EQUAL, b.thread[0], zero)?;
         let allocation = self.mesh().allocation;
         self.guarded(first, |e| {
             for word in 0..ALLOCATION_WORDS {
@@ -410,14 +445,16 @@ impl Emitter<'_> {
         self.control_barrier(words::SCOPE_WORKGROUP)?;
         let call = self.fresh();
         self.emit_to(op::FUNCTION_CALL, void, call, &[guest]);
-        // Publish this vertex slot's usability for the primitives that
-        // name it.
-        let usable = self.load(Type::BOOL, self.mesh().position_usable)?;
-        let one = self.u32(1)?;
-        let zero = self.u32(0)?;
-        let word = self.select(Type::U32, usable, one, zero)?;
-        let pointer = self.workgroup_word(self.mesh().usable, b.thread)?;
-        inst(&mut self.body, op::STORE, &[pointer, word]);
+        // Publish each slot's vertex usability for the primitives that name
+        // it: every one of the T_max words is written.
+        for slot in 0..self.lanes_per_host {
+            let usable = self.load(Type::BOOL, self.mesh().position_usable[slot])?;
+            let one = self.u32(1)?;
+            let zero = self.u32(0)?;
+            let word = self.select(Type::U32, usable, one, zero)?;
+            let pointer = self.workgroup_word(self.mesh().usable, b.thread[slot])?;
+            inst(&mut self.body, op::STORE, &[pointer, word]);
+        }
         // The final barrier: every wave's request, exports and usability
         // are visible after it, and only after it (§9.6).
         self.control_barrier(words::SCOPE_WORKGROUP)?;
@@ -428,13 +465,13 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// The allocation checks and the primitive slot of this invocation
-    /// (contract §9.4, §9.7, §9.10). `count` is `min(T, T_max)`.
+    /// The allocation checks, once, and the primitive slot of each of this
+    /// invocation's slots (contract §9.4, §9.7, §9.10). `count` is `min(T,
+    /// T_max)`.
     fn mesh_epilogue(&mut self, b: MeshBuiltins, count: u32) -> Result<(), Error> {
         let state = self.mesh();
-        let (allocation, usable_words, shape, max_threads, layout) = (
+        let (allocation, shape, max_threads, layout) = (
             state.allocation,
-            state.usable,
             state.shape,
             state.max_threads,
             state.layout,
@@ -492,12 +529,48 @@ impl Emitter<'_> {
         let culled = self.emit(op::LOGICAL_OR, Type::BOOL, &[bad_allocation, bad_launch])?;
         let vertices = self.select(Type::U32, culled, zero, vertices)?;
         let primitives = self.select(Type::U32, culled, zero, primitives)?;
+        let allocated = Allocated {
+            vertices,
+            primitives,
+            count,
+        };
+        let mut outputs = None;
+        for slot in 0..self.lanes_per_host {
+            self.mesh_slot(b, slot, allocated, &mut outputs)?;
+        }
+        Ok(())
+    }
 
+    /// Slot `slot`'s vertex checks and primitive slot, after the allocation
+    /// checks. `outputs` holds the index and cull outputs once the first
+    /// slot has declared them.
+    fn mesh_slot(
+        &mut self,
+        b: MeshBuiltins,
+        slot: usize,
+        allocated: Allocated,
+        outputs: &mut Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        let Allocated {
+            vertices,
+            primitives,
+            count,
+        } = allocated;
+        let state = self.mesh();
+        let (usable_words, shape, max_threads) = (state.usable, state.shape, state.max_threads);
+        let thread = b.thread[slot];
+        let zero = self.u32(0)?;
+        let max = self.u32(max_threads)?;
         // An allocated vertex its thread did not export is undefined in
         // Vulkan, as in the vertex path.
-        let owns_vertex = self.icmp(op::U_LESS_THAN, b.thread, vertices)?;
-        let mut flags = vec![self.mesh().position_written];
-        flags.extend(self.mesh().params.values().map(|&(_, written)| written));
+        let owns_vertex = self.icmp(op::U_LESS_THAN, thread, vertices)?;
+        let mut flags = vec![self.mesh().position_written[slot]];
+        flags.extend(
+            self.mesh()
+                .params
+                .values()
+                .map(|&(_, written)| written[slot]),
+        );
         for written in flags {
             let written = self.load(Type::BOOL, written)?;
             let unwritten = self.emit(op::LOGICAL_NOT, Type::BOOL, &[written])?;
@@ -506,11 +579,11 @@ impl Emitter<'_> {
         }
 
         // Primitive slot `t`.
-        let value = self.load(Type::U32, self.mesh().primitive)?;
-        let exported = self.load(Type::BOOL, self.mesh().primitive_written)?;
+        let value = self.load(Type::U32, self.mesh().primitive[slot])?;
+        let exported = self.load(Type::BOOL, self.mesh().primitive_written[slot])?;
         let null_bit = self.field(value, 31, 1)?;
         let not_null = self.icmp(op::I_EQUAL, null_bit, zero)?;
-        let owns_primitive = self.icmp(op::U_LESS_THAN, b.thread, primitives)?;
+        let owns_primitive = self.icmp(op::U_LESS_THAN, thread, primitives)?;
         let named = self.and(owns_primitive, exported)?;
         let named = self.and(named, not_null)?;
         let true_id = self.constant(Type::BOOL, 1)?;
@@ -549,26 +622,32 @@ impl Emitter<'_> {
             MeshPrimitive::Triangles => (Type::U32X3, builtin::PRIMITIVE_TRIANGLE_INDICES_EXT),
         };
         let index_value = self.emit(op::COMPOSITE_CONSTRUCT, element, &indices)?;
-        let index_output = self.output_array(element, max_threads)?;
-        self.decorate(index_output, &[decoration::BUILT_IN, which]);
-        let cull_output = self.output_array(Type::BOOL, max_threads)?;
-        self.decorate(
-            cull_output,
-            &[decoration::BUILT_IN, builtin::CULL_PRIMITIVE_EXT],
-        );
-        self.decorate(cull_output, &[decoration::PER_PRIMITIVE_EXT]);
+        let (index_output, cull_output) = match *outputs {
+            Some(declared) => declared,
+            None => {
+                let index_output = self.output_array(element, max_threads)?;
+                self.decorate(index_output, &[decoration::BUILT_IN, which]);
+                let cull_output = self.output_array(Type::BOOL, max_threads)?;
+                self.decorate(
+                    cull_output,
+                    &[decoration::BUILT_IN, builtin::CULL_PRIMITIVE_EXT],
+                );
+                self.decorate(cull_output, &[decoration::PER_PRIMITIVE_EXT]);
+                *outputs.insert((index_output, cull_output))
+            }
+        };
         let element_type = self.ty(element)?;
         let element_pointer = self.pointer(storage::OUTPUT, element_type)?;
         let bool_type = self.ty(Type::BOOL)?;
         let bool_pointer = self.pointer(storage::OUTPUT, bool_type)?;
-        let declared = self.icmp(op::U_LESS_THAN, b.thread, count)?;
+        let declared = self.icmp(op::U_LESS_THAN, thread, count)?;
         self.guarded(declared, |e| {
             let pointer = e.fresh();
             e.emit_to(
                 op::ACCESS_CHAIN,
                 element_pointer,
                 pointer,
-                &[index_output, b.thread],
+                &[index_output, thread],
             );
             inst(&mut e.body, op::STORE, &[pointer, index_value]);
             let pointer = e.fresh();
@@ -576,10 +655,19 @@ impl Emitter<'_> {
                 op::ACCESS_CHAIN,
                 bool_pointer,
                 pointer,
-                &[cull_output, b.thread],
+                &[cull_output, thread],
             );
             inst(&mut e.body, op::STORE, &[pointer, cull]);
             Ok(())
         })
     }
+}
+
+/// The allocation every slot's checks read: the allocated vertices and
+/// primitives (0 once culled) and `min(T, T_max)`.
+#[derive(Clone, Copy)]
+struct Allocated {
+    vertices: u32,
+    primitives: u32,
+    count: u32,
 }

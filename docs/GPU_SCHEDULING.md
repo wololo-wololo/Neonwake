@@ -152,8 +152,12 @@ before the second submission.
 
 Limits are synthetic safety bounds, not asserted target-title requirements:
 
-- 1-64 bindings and 1-256 operations per admission; at most 8 MiB of summed binding
-  bytes and of canonical buffer windows. Word-aligned ranges are required.
+- 1-64 bindings and 1-256 operations per admission; at most 64 MiB of summed
+  binding bytes and of canonical buffer windows (8 MiB for a residency walk), room
+  for a 3840x2160 8-bit draw target and its programs' buffers while every local
+  buffer stays within the 2^27-byte minimum `maxStorageBufferRange`. A word
+  operation's slice is at most 65535 * 256 bytes, one dispatch. Word-aligned
+  ranges are required.
 - Configurable 1-64 in-flight batches and logical budget up to 512 MiB. The budget
   charges upload and device representations plus a CPU snapshot of each backing
   group (3x its bytes), a device and CPU readback only for groups with output
@@ -372,7 +376,8 @@ quarantine policy. Those failure paths lack dedicated fault injection here.
 
 ## Ordered guest submissions (#142)
 
-`nw_vulkan::submission::Executor::execute(&mut scheduler, &decoded)` runs one
+`nw_vulkan::submission::Executor::execute(&mut scheduler, &decoded)` (or
+`execute_presenting`, which also performs flips through a display) runs one
 [decoded](GPU_COMMANDS.md) submission on the scheduler's queue against
 canonical memory, in command order. It replaces none of the contract above.
 It adds two operations and the code that turns commands into them:
@@ -401,14 +406,18 @@ For each command, the executor:
 | `Release` with data | The batch is flushed and published, then `Write`: publication across backings is not atomic, so whoever sees the release value already sees every earlier output |
 | `Copy`, `Fill` | The existing `Copy` and `Fill` |
 | `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
-| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order |
+| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order. So every command after an `Acquire` sees every write before it, which is one full memory barrier in command order: a superset of any range or cache action the packet names. Every access the executor runs is tracked by canonical backing, aliases included (device-address and other untracked accesses are refused), so no write escapes that order. |
 | `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
-| `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
+| `Draw` | `Ordered::graphics_launch` gives the modelled graphics state (see "Guest draws" below); both programs are compiled through `ModuleCache` and their descriptors read like a dispatch's, and the draw becomes `Operation::GuestDraw`. Indirect draws, incomplete triangles and a target the programs also bind are refused. A draw with no vertices or instances does nothing. |
+| `Flip` | The batch is flushed and published, then the caller's display performs the flip (`execute_presenting`'s `present`) before any later command runs. Reported in `Report::flips`. A display refusal is `Error::Flip`; `execute` has no display and refuses every flip (`Unsupported`). |
 
 Authority is per operation. Register state comes from the command's own
 position. Code and descriptor words are read only after every earlier
 command that writes them has published: the batch is flushed first when it
-writes the code range or any descriptor word the materializer read. Work the
+writes the code range or any descriptor word the materializer read. That
+check compares canonical backing bytes, which each binding records when it
+is bound, so a write through one alias flushes a read through another; it
+scans at most `MAX_BINDINGS` bindings. Work the
 scheduler still holds when `execute` starts (an earlier batch that timed
 out, or another caller's) is published first. When a command is refused, the
 batch before it is still published, as the command processor would have
@@ -417,7 +426,12 @@ executed it. Nothing after it runs. A refusal the GPU detects (`GuestStatus`,
 `Error::Timeout` name the batch's first command: every command before the
 error's `command` is published and none from it on.
 
-Batches follow the scheduler's limits (256 operations, 64 bindings, 8 MiB).
+Batches follow the scheduler's limits (256 operations, 64 bindings). A
+new binding joins an existing batch only while its summed bindings stay
+within 8 MiB. A command that needs more (a display-sized target) starts a
+new batch, up to the 64 MiB admission limit. Later commands may reuse exact
+already-bound ranges in that batch; another new range beyond the batching
+threshold causes a flush.
 An exactly repeated range shares one binding, and its write intent is
 merged. A range partially overlapping one already bound flushes the batch
 first, because the scheduler rejects overlapping outputs. Each batch is
@@ -448,8 +462,9 @@ whose V#s change between dispatches.
 Limits refused explicitly in this slice: images, samplers, device-address
 (FLAT) accesses, deferred or bindless tables, candidate buffers, zero-length
 V#s, misaligned binding offsets, `TG_SIZE_EN`/scratch/trap launches,
-workgroups of more than 2^32 threads (`Wave`), draws,
-and aliased overlapping outputs across backings (scheduler `Invalid`).
+workgroups of more than 2^32 threads (`Wave`), draws outside the modelled
+shape below, and aliased overlapping outputs across backings (scheduler
+`Invalid`).
 
 Cost, for C commands, V register values and b bindings in a batch: O(V log V)
 to index the registers, O(log V) per launch, O(log b) per bound range, plus
@@ -481,6 +496,265 @@ work the scheduler still held is published before `execute` reads memory
 (`work_the_scheduler_still_holds_publishes_before_memory_is_read`), and a
 thread count that would wrap to 64 is refused rather than wrapped.
 
+### Guest draws
+
+The bounded draw profile: an NGG passthrough vertex program and a pixel
+program drawing triangle lists into one linear 8-bit RGBA or BGRA target,
+with no depth, stencil, blending or MSAA. `nw_gpu::graphics` reads that
+state from the registers as they stood at the draw and refuses every field
+outside it by name (`docs/GPU_COMMANDS.md`, Guest draws).
+`Operation::GuestDraw { draw }` indexes a `GuestDraw`: both stages' modules,
+control words and buffer bindings, the target binding and size, the Vulkan
+viewport and scissor, cull state, vertex and instance counts and an optional
+16- or 32-bit index binding. The driver records it with `draw.rs`:
+
+1. The pipeline is made once per batch for each module pair and cull state,
+   after `guest::graphics_support` (for a mesh module, `mesh::check` and
+   `guest::mesh_pixel_support`) and the descriptor limits accept both
+   modules with the features enabled at device creation. It retires with
+   the batch.
+2. The draw renders into the batch's `R32G32B32A32_UINT` color image (the
+   raw bits of the pixel program's export) and `D16` image, over a render
+   area equal to its scissor, which the load op clears to 0 and depth 1.0.
+   Every fragment writes depth 0 (test `ALWAYS`, viewport depth range 0..0),
+   so depth 0 marks the pixels the draw covered.
+3. `resolve.comp` samples both images over the scissor rectangle (8x8
+   groups) and writes each covered pixel's converted bytes into the target.
+   Uncovered pixels keep their bytes.
+4. Vertex and pixel buffers use a `VERTEX_SHADER | FRAGMENT_SHADER` storage
+   scope (`GraphicsReadWrite`), indices an `INDEX_INPUT` scope (`IndexRead`),
+   and the target a compute scope. Each draw's control buffers join the
+   batch's statuses.
+
+Decision: a batch's draws share one color and one depth image, sized to the
+right and bottom edges of referenced, validated draws' scissors. Admission
+stores this checked extent in `Plan`; budget accounting and allocation use
+the same value. Unused draw records cannot select image allocations, and
+the resolve reads them as sampled images rather than through buffer copies.
+The images are not guest bytes, so they are kept out of the binding limit
+and charged once per batch to the scheduler's logical budget (18 bytes a
+pixel); the budget, not a pixel cap, bounds a target. Each draw's first
+barrier discards the images (`UNDEFINED`) after the previous resolve's reads
+(compute source stage), and its last makes its writes visible to the
+resolve's sampled reads. At 1024x1024, 1920x1080 and 3840x2160, a second
+draw into the target with an offset scissor reuses the images in the same
+batch, and every pixel is exact; a further draw into a small target joins
+that batch at 1024x1024 (4 MiB) and starts its own after a display-sized
+target (over the 8 MiB batching limit). An empty scissor records no resolve,
+and the draw after it still reuses the images. Enforced by
+`display_sized_targets_are_drawn_exactly` (batch counts asserted) and the
+`scissored`, `empty scissor` and `culled reuse` cases of
+`guest_draws_write_exactly_the_covered_pixels`.
+Rejected: per-target intermediates (memory grows with the draw count),
+tiling the draw (it would run the vertex program, which can write memory,
+more than once) and writing the target directly as a storage image (the
+target is guest bytes in a buffer, and the conversion must be the host's own
+explicit conversion profile, below).
+
+Decision: a covered pixel converts each 32-bit float export (the modelled
+`SPI_SHADER_32_ABGR` format) to UNORM8 as D3D11 functional spec 3.2.3.6
+FLOAT -> UNORM states: NaN gives 0, values clamp to [0, 1] (+inf to 255,
+-inf and -0.0 to 0), and c * 255 rounds to the nearest integer. The
+following public API and driver references inform this selected profile:
+- [Vulkan fixed-point conversion](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fixedfpconv): clamp
+  to [0, 1], then either of the two nearest integers; implementations
+  "should round to nearest", must be exact on integers, and NaN is not
+  specified.
+- [D3D11 3.2.3.6](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#FLOATtoUNORM): NaN to 0, clamp, c * 255, add 0.5 and
+  truncate, within 0.6 ULP (`D3D11_FLOAT32_TO_INTEGER_TOLERANCE_IN_ULP`).
+- AMD documents no CB conversion arithmetic in the RDNA ISA guides; the
+  export only selects the format (`SPI_SHADER_COL_FORMAT`). Mesa's radeonsi
+  (`si_state.c`, `si_initialize_color_surface`) sets `CB_COLOR0_INFO.ROUND_MODE`
+  to 0 (round) for UNORM, SNORM and SRGB and to 1 (truncate) for float and
+  integer formats, citing the register spec, and sets `SIMPLE_FLOAT` for
+  every target.
+`resolve.comp` computes the nearest integer exactly in integer arithmetic,
+which fits the cited API rounding allowances. Those APIs do not specify the
+console's fixed-function arithmetic; this is a deterministic implementation
+profile, not evidence of exact console pixel agreement. Ties
+cannot be told apart: the only float whose product with 255 is a half
+integer is 0.5 (an exact (2k + 1) / 510 needs 255 | 2k + 1 with 2k + 1 below
+510), and 127.5 gives 128 rounding half up (D3D) and half to even alike. A
+`ROUND_MODE` of 1 is refused by name (`nw_gpu::graphics`), because the rule
+it selects is not this one, and so is a `SIMPLE_FLOAT` of 0, because Mesa
+always sets 1 and what 0 changes is undocumented; `BLEND_CLAMP` and
+`BLEND_BYPASS` act only on blending, which is off. Enforced by `float_colors_convert_to_unorm8_by_the_documented_rule`:
+1555 values (every k/255 and (k + 1/2)/255 across all 256 output levels with their
+one-ulp neighbours, 0.5, 1/510, 2^-9, denormals, zeros, infinities, NaNs and
+out-of-range values) through flat channels, compared with an independent
+f64 reference that rounds half to even; and by the `CB_COLOR0_INFO
+ROUND_MODE` and `SIMPLE_FLOAT` cases of `src/graphics/tests.rs`. Unverified: no real AMD
+hardware output was compared; a CB that computed c * 255 + 0.5 in float32
+could differ by one within D3D's tolerance next to a half integer.
+
+Decision: coverage comes from a depth image rather than from comparing the
+color with its clear value, because a program may export any bits,
+including the clear value. Enforced by `guest_draws_write_exactly_the_covered_pixels`,
+whose cull cases leave every sentinel pixel unchanged.
+
+Decision: the guest's `FACE` maps directly to Vulkan's front face (0 to
+counter-clockwise, 1 to clockwise), the inverse of RADV's mapping of
+Vulkan's front face to `FACE`; both work in y-down framebuffer coordinates. Enforced by the four cull cases of
+`guest_draws_write_exactly_the_covered_pixels`.
+
+Decision: a draw writes its target with the resolve dispatch, so a target
+a program also binds as a buffer is refused (`Resources`): the two writes
+would have no defined order. Enforced by `draws_outside_the_modelled_shape_are_refused`.
+
+Decision: a draw of a vertex count that is not a multiple of 3 is refused,
+because whether the guest runs the vertex program for the vertices of an
+incomplete triangle is not modelled, and the program can write memory.
+Enforced by `draws_outside_the_modelled_shape_are_refused`.
+
+A 32-bit index binding requires the device's `fullDrawIndexUint32`
+feature. Index bytes may come from an earlier GPU command, so the feature
+check covers any value the draw can read from the binding.
+
+The batch holds one color and one depth image: 18 logical bytes per pixel
+of its combined validated scissor extent, O(W*H) memory independent of draw
+count. This is a logical charge, not physical allocation or residency.
+Each draw resolves O(S) scissor pixels; raster candidate work also scales
+with triangles and instances, and vertex work with vertices and instances.
+Each stage binds at most 32 buffers. Dependency planning retains one access
+kind per canonical group, so duplicate descriptors do not multiply barriers.
+The resolve adds constant host descriptor work per draw.
+
+A batch admits up to 2,097,152 vertex/index items, counting instances, and
+67,108,864 triangle/scissor pixel candidates before culling or coverage.
+These independent work caps remain unchanged when bindings grow to 64 MiB.
+An over-budget draw refuses before shader compilation; cumulative work is
+checked before staging backing data. These are bounds, not timing guarantees.
+
+Output bindings are charged five times their length, in addition to shared
+images and controls. A 3840x2160 target therefore charges about 315 MB
+(166 MB for the target and 149 MB for the images), while 1920x1080 charges
+about 79 MB. Callers need an adequate explicit budget, up to MAX_BUDGET
+(512 MiB); a 64 MiB budget does not admit a full 1080p or 4K frame.
+
+#### Full NGG programs as mesh draws (#88)
+
+A draw whose vertex program is a full (non-passthrough) NGG program, with
+the stage `GraphicsLaunch::ngg` decodes, runs as mesh draws:
+
+1. The executor first asks the scheduler whether the device draws mesh
+   shaders (`VK_EXT_mesh_shader` with `meshShader` enabled), then forms the
+   draw's subgroups with `nw_gpu::ngg::subgroup`, instance by instance, from
+   its indices (read on the host once every earlier writer in the batch has
+   published; the draw binds no index buffer) and `nw_shader::mesh::select_mesh`
+   picks `Native` or `Paired` for the device.
+2. Consecutive subgroups with the same wave count form a run. Each run is
+   one `GuestDraw` whose `GuestMesh` holds one `LaunchLayout` record per
+   subgroup, lowered with `Lowering::Mesh` for that wave count. Every run's
+   module then passes `mesh::check` against the device's queried profile
+   before admission (`Error::Mesh`, naming the rejected limit, feature or
+   missing subgroup operation bits).
+3. The driver splits a run's records into chunks of at most
+   min(`maxMeshWorkGroupCount[0]`, `maxMeshWorkGroupTotalCount`, 2^27 bytes
+   of records) workgroups, each uploaded to a launch buffer of its own and
+   bound at the module's launch binding, so a chunk's word indices start at
+   0 and stay below `LaunchLayout::max_workgroups_per_dispatch`. Each chunk
+   is a `vkCmdDrawMeshTasksEXT` into the same shared color and depth images
+   in one pass, which the same resolve converts.
+4. The stage's buffers use a `MESH_SHADER_EXT | FRAGMENT_SHADER` storage
+   scope (`MeshReadWrite`).
+
+Before binding a command, the builder checks its expanded operation count,
+aggregate work and logical byte cost. Run 257 refuses before record construction.
+A valid command that exceeds the remaining batch allowance publishes the accepted
+prefix and starts a fresh batch. An intrinsically oversized command refuses after
+that prefix publishes. Shared byte accounting includes canonical window holes,
+provisional write intent, stage controls, launch records and combined scratch
+extent. Repeated stage references count as one exact binding. No payload copies
+or publication reservations are made by this estimate.
+
+Each mesh draw holds one canonical shader read lease across its wave-count cache
+variants, after prior writers publish and before new bindings commit. The lease
+also blocks alias writers, so every run uses one code generation and resource plan.
+
+The byte preflight costs O(B log B + O + R) time and O(B) metadata per attempt,
+at most two attempts; B <= 64 unique bindings and O <= 256 prior operations.
+Repeated prefix scans can total O(O squared) within a batch. Those enforced
+bounds avoid another mutable cost cache. Initialized launch records per builder
+batch are bounded by 75,890,688 bytes, with one equally bounded command being
+formed alongside it; capacity rounding and compiler allocations are separate.
+See SERVICE_INTEGRATION_REVIEW.md for the exact-source checks and limits.
+
+Decision: a draw splits into runs of consecutive subgroups with the same
+wave count, instance-major, because Vulkan orders a mesh draw's primitives
+by workgroup and then primitive index, and the draws of a batch in
+submission order: the guest's primitive order is kept, while a module
+lowered for the widest subgroup would run idle waves. Enforced by
+`full_ngg_programs_draw_exact_pixels_as_mesh_draws` (a rectangle drawn last
+in a second run stays on top; run counts asserted).
+Decision: the work bounds charge a mesh draw `T_max` vertex items and
+primitives per workgroup (what its module may output), so they hold before
+the records are built. Enforced by the incremental `draw_work` checks in
+the executor and `validate_draw_work`.
+Decision: a device without `VK_EXT_mesh_shader` refuses a full NGG draw as
+`Error::Mesh` naming the extension, before any subgroup is formed; the
+mesh gate reads the subgroup operations each device reports, not a
+recorded profile. Enforced by
+`the_mesh_gate_uses_each_devices_queried_subgroup_operations` and the AMD
+iGPU's refusal in the draw tests.
+
+What slice 1 of the mesh lowering does not model is refused by name before
+anything runs: clip and cull distances, point size and point lists, POS1-4,
+window-space positions, primitive parameters and wave32
+(`full_ngg_draws_outside_slice_one_are_refused_by_name`).
+
+Cost: subgroup formation is O(n) per instance for n indices; a run's records
+are 2 + waves + 9·waves·64 words per subgroup, O(T) per workgroup, bounded
+by the draw work limit, and charged to the batch budget. Host work beyond
+that is one host-visible launch buffer and descriptor set per chunk.
+
+The author reported exact mesh outputs on an RTX 4070 Ti SUPER with the
+`Paired` lowering and a named extension refusal on an AMD integrated GPU.
+These are component-branch results. Integrated-tree hardware evidence and
+unverified paths are recorded in `SERVICE_INTEGRATION_REVIEW.md`.
+
+`tests/draw.rs` (GPU, validation and synchronization validation on) draws an
+authored rectangle as two triangles with an authored passthrough vertex
+program that reads positions from a buffer by vertex index, and a pixel
+program that interpolates its color. It checks exact pixels for listed,
+instanced and 16- and 32-bit indexed draws, RGBA and BGRA targets, clamped
+colors, a scissor away from the origin, zero instances and all four cull
+and face combinations, the UNORM8 conversion of 1555 boundary values, and
+1024x1024, 1920x1080 and 3840x2160 targets. It checks
+command order: positions and indices written by `WRITE_DATA` in the same
+batch just before the draws that read them, writes around the draws, a
+second draw over the first, and a flip in the same command buffer showing
+them. It reads 100 frames concurrently without a torn frame. A nonblocking
+`Memory(Busy)` refusal must leave scheduler statistics and pending publication
+unchanged before one fixture retry with the reader gated; runtime operations
+are not retried. It also checks refusals: 8-bit indices, an incomplete triangle, a target bound as a
+program buffer (exactly or in part) and missing state. The author reported
+passing the nine passthrough cases on an NVIDIA RTX 4070 Ti SUPER and AMD
+integrated GPU with core and synchronization validation. Mesh cases and
+capability refusals are described above. Integrated-tree acceptance is recorded
+separately in `SERVICE_INTEGRATION_REVIEW.md`.
+
+Before the shared images, ten deliberate mutations were each caught: the
+vertex stage dropped from the graphics storage scope and a shader scope for
+index reads (both by synchronization validation), the copy-to-resolve
+barrier never reaching compute (synchronization validation), the front face
+inverted, depth cleared to the covered value, the resolve status ignored,
+the target alias check dropped, 16- and 32-bit indices swapped
+(validation), the viewport's y flipped, and the guard-band refusal inverted
+(`src/graphics/tests.rs`). The copy barrier and the status are gone.
+
+With them, ten more were each caught: rounding by truncation, NaN giving
+255 and the below-2^-9 cutoff moved up one exponent (all three by
+`float_colors_convert_to_unorm8_by_the_documented_rule`), the pass's first
+barrier without the compute source stage (synchronization validation in
+the three tests with two draws in a batch), the images' read barrier aimed
+at the fragment stage (synchronization validation), the image extent taken
+from the scissor's size without its offset (validation, the `scissored`
+case), the 8 MiB batching limit applied to a command's own batch (the
+3840x2160 draw refused), the `ROUND_MODE` refusal dropped
+(`src/graphics/tests.rs`), a word operation's slice allowed one 256-byte
+block past one dispatch (`word_slices_fit_one_dispatch`) and a walk
+admitted up to 64 MiB (`a_walk_keeps_its_eight_mib_admission_bound`).
+
 ## Integration with concurrent work
 
 The integration branch combines Joao's #38-#41 and #42-#44 with merge commits,
@@ -509,7 +783,10 @@ Rendering completion is not presentation completion. `Scheduler::set_observer`
 reports each publication with the canonical version it created for every output
 backing, so a consumer such as a guest flip (#144,
 [GUEST_PRESENTATION.md](GUEST_PRESENTATION.md)) can read exactly that version
-before any later publication. The CLI keeps #40's `matrix` and #41's
+before any later publication. `Scheduler::set_cancellation_observer` reports, in
+the same order, each submission cancelled without publishing because of its walk
+or guest outcome, so a consumer waiting for it learns the outcome even after
+`status` has forgotten it. The CLI keeps #40's `matrix` and #41's
 `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API
 is already included here as the small prerequisite; its loader/executor changes
 remain on that PR. Independent review of costs, unsafe ownership and

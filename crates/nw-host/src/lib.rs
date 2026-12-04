@@ -10,6 +10,10 @@ use std::{
 #[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]
+pub mod entropy;
+#[cfg(windows)]
+pub mod evidence;
+#[cfg(windows)]
 pub mod exec;
 pub mod fault;
 #[cfg(feature = "fault-injection")]

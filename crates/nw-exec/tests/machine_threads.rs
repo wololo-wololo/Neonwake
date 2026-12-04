@@ -19,6 +19,8 @@ use std::time::Duration;
 mod companion_startup;
 #[path = "machine_threads/initial_abi.rs"]
 mod initial_abi;
+#[path = "machine_threads/preinit_ownership.rs"]
+mod preinit_ownership;
 
 struct CancelOnPanic<'a>(&'a Coordinator<CheckedCanonicalPort>);
 impl Drop for CancelOnPanic<'_> {
@@ -220,6 +222,11 @@ fn foreign_pool_and_machine_are_rejected_without_leaking_a_slot() {
     close(&b);
 }
 
+/// The same authored registers, unchecked, for every module position a
+/// test plans (at most 64).
+fn every(args: [u64; 6]) -> Vec<Option<nw_exec::init::CallerProfile>> {
+    vec![Some(nw_exec::init::CallerProfile::unchecked(args)); 64]
+}
 fn make_lifecycle(s: &Setup, offsets: &[u64]) -> nw_exec::init::Lifecycle {
     use nw_exec::init::{InitCaps, InitModule, Lifecycle};
     use nw_loader::container::{
@@ -299,7 +306,7 @@ fn initializers_share_tls_and_keep_the_original_argument_storage() {
         let t = GuestThread::start(&s.coordinator, &s.pool, &req, 4).unwrap();
         let args = t.entry().args;
         let out = t
-            .run_initialized(&s.machine, &mut lifecycle, args, 100)
+            .run_initialized(&s.machine, &mut lifecycle, &every(args), 100)
             .unwrap();
         assert_eq!(out.result, Ok(44 + u64::from(b'Z')));
         assert_eq!(lifecycle.state(), nw_exec::init::State::Initialized);
@@ -315,7 +322,7 @@ fn shared_budget_and_bad_constructor_prevent_process_entry() {
         let mut lifecycle = make_lifecycle(&s, &[0, 1]);
         let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
         assert!(
-            matches!(t.run_initialized(&s.machine,&mut lifecycle,[0;6],4),Err(InitError::Failed(f)) if f.error==Error::Limit)
+            matches!(t.run_initialized(&s.machine,&mut lifecycle,&every([0;6]),4),Err(InitError::Failed(f)) if f.error==Error::Limit)
         );
         assert_eq!(lifecycle.completed(), [1]);
         assert!(matches!(lifecycle.state(), State::InitFailed(_)));
@@ -324,7 +331,7 @@ fn shared_budget_and_bad_constructor_prevent_process_entry() {
         let mut lifecycle = make_lifecycle(&s, &[1]); // caller's permissive admission is not enough
         let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
         assert!(matches!(
-            t.run_initialized(&s.machine, &mut lifecycle, [0; 6], 100),
+            t.run_initialized(&s.machine, &mut lifecycle, &every([0; 6]), 100),
             Err(InitError::Unadmitted(_))
         ));
         assert_eq!(lifecycle.state(), State::InitAborted);
@@ -348,7 +355,8 @@ fn constructor_return_is_not_thread_exit_and_explicit_exit_is_not_success() {
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
             std::thread::scope(|scope| {
                 let _cancel_on_panic = CancelOnPanic(&s.coordinator);
-                let worker = scope.spawn(|| t.run_initialized(&s.machine, &mut life, [0; 6], 100));
+                let worker =
+                    scope.spawn(|| t.run_initialized(&s.machine, &mut life, &every([0; 6]), 100));
                 s.coordinator
                     .wait_for_request(Duration::from_secs(3))
                     .unwrap();
@@ -411,7 +419,7 @@ fn actual_constructor_work_and_shared_budget_scale_at_three_sizes() {
                 let budget = 4 * count as u64 + 3 - u64::from(short);
                 let started = std::time::Instant::now();
                 let result = t
-                    .run_initialized_reported(&s.machine, &mut life, [0; 6], budget)
+                    .run_initialized_reported(&s.machine, &mut life, &every([0; 6]), budget)
                     .unwrap()
                     .result;
                 if short {
@@ -460,7 +468,7 @@ fn constructor_faults_preserve_prefix_and_never_execute_main() {
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 1).unwrap();
             assert_eq!(t.errno().0 - t.tp().0, 48);
             let errno = t.errno();
-            let result = t.run_initialized(&s.machine, &mut life, [0; 6], 20);
+            let result = t.run_initialized(&s.machine, &mut life, &every([0; 6]), 20);
             assert!(
                 matches!(result,Err(InitError::Failed(f)) if f.error==expected && f.call.module==0),
                 "{result:?}"
@@ -492,7 +500,7 @@ fn external_lifecycle_progress_cannot_skip_calls_on_the_owned_thread() {
     life.finish(Ok(())).unwrap(); // This is bookkeeping, not a call on our thread.
     let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
     assert!(matches!(
-        t.run_initialized(&s.machine, &mut life, [0; 6], 100),
+        t.run_initialized(&s.machine, &mut life, &every([0; 6]), 100),
         Err(nw_exec::init::Error::Order)
     ));
     close(&s);
@@ -574,7 +582,7 @@ fn entry_owned_main_initializes_once_after_dependencies() {
             assert!(life.fini_calls().is_empty());
             let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
             let tls = GuestVa(t.entry().tp.0 - 16);
-            let result = t.run_initialized(&s.machine, &mut life, [0; 6], 100);
+            let result = t.run_initialized(&s.machine, &mut life, &every([0; 6]), 100);
             if failure {
                 assert!(matches!(result, Err(nw_exec::init::Error::Failed(_))));
                 assert!(life.completed().is_empty());
@@ -620,7 +628,7 @@ fn independent_report_constructor_failure_keeps_completed_prefix_and_local_count
         let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
         let tp = t.entry().tp;
         let failure = t
-            .run_initialized_reported(&s.machine, &mut life, [0; 6], 100)
+            .run_initialized_reported(&s.machine, &mut life, &every([0; 6]), 100)
             .unwrap_err();
         assert!(
             matches!(failure.error,init::Error::Failed(f) if f.call.module==1 && f.call.target==GuestVa(s.pc.0+96) && f.error==Error::UnsupportedInstruction)

@@ -13,6 +13,7 @@ mod native;
 mod runtime;
 pub mod services;
 mod stack_frame;
+pub mod startup;
 pub mod thread;
 pub mod tls;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -102,6 +103,17 @@ pub enum Error {
     /// unqualified identifier, an unbalanced release, or runtime image
     /// lifecycle (docs/MODULE_LIFECYCLE.md). It is the run's first stop.
     ModuleLifecycle(services::modules::Refusal),
+    /// An initializer whose caller profile checks its C `int` status
+    /// ([`init::CallerProfile::init_status`]) returned another one (#140).
+    InitStatus,
+    /// A guest called the C++ pure-virtual handler (`PureVirtualCall`),
+    /// which never returns: the program is terminated (#139). It is the
+    /// run's first stop.
+    PureVirtualCall,
+    /// A `DT_INIT` that owns a delegated shared preinit span returned without
+    /// guest instruction loads of every slot of that span, so its ownership
+    /// was not demonstrated (docs/PREINIT_OWNERSHIP.md). The call fails.
+    PreinitUnconsumed,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -153,6 +165,9 @@ impl Error {
             Self::CallbackDepth => "callback-depth",
             Self::ExitInDestructor => "exit-in-destructor",
             Self::ModuleLifecycle(refusal) => refusal.reason.code(),
+            Self::InitStatus => "init-status",
+            Self::PureVirtualCall => "pure-virtual-call",
+            Self::PreinitUnconsumed => "preinit-unconsumed",
         }
     }
 }

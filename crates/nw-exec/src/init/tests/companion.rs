@@ -292,3 +292,43 @@ fn shared_span_matches_both_replaced_inline_checks() {
         }
     }
 }
+
+#[test]
+fn startup_policy_selects_exactly_the_nonempty_shared_preinit_records() {
+    // main (nonempty preinit), owner, empty-record companion, no-record
+    // companion, owner with a repeated empty tag before its nonempty one.
+    let mut specs = graph(&[&[1, 2, 3, 4], &[], &[], &[], &[]]);
+    specs[0].records = vec![rec(DT_PREINIT_ARRAY, DATA, 1)];
+    specs[1].records = vec![rec(DT_INIT, CODE, 0), rec(DT_PREINIT_ARRAY, DATA, 1)];
+    specs[2].records = vec![rec(DT_INIT, CODE + 16, 0), rec(DT_PREINIT_ARRAY, DATA, 0)];
+    specs[3].records = vec![rec(DT_INIT_ARRAY, DATA, 1)];
+    specs[4].records = vec![
+        rec(DT_PREINIT_ARRAY, DATA, 0),
+        rec(DT_PREINIT_ARRAY, DATA + 8, 2),
+    ];
+    assert_eq!(crt_owned_shared_preinit(&modules(&specs)), [1, 4]);
+    assert!(crt_owned_shared_preinit(&[]).is_empty());
+    // The repeated tag is still the lifecycle's record refusal.
+    assert_eq!(
+        owned(&specs, &[1, 4]).unwrap_err(),
+        Error::Record { module: 4 }
+    );
+    specs[4].records.remove(0);
+    specs[0].records.clear();
+    // Selected but without a DT_INIT: no demonstrated consumer, refused.
+    assert_eq!(
+        owned(&specs, &crt_owned_shared_preinit(&modules(&specs))).unwrap_err(),
+        Error::PreinitOwnership { module: 4 }
+    );
+    specs[4].records.push(rec(DT_INIT, CODE + 32, 0));
+    let life = owned(&specs, &crt_owned_shared_preinit(&modules(&specs))).unwrap();
+    assert_eq!(
+        life.shared_preinit()
+            .iter()
+            .map(|d| (d.module, d.array.len()))
+            .collect::<Vec<_>>(),
+        [(1, 8), (4, 16)]
+    );
+    // The loader schedules no preinit call for the delegated arrays.
+    assert!(life.init_calls().iter().all(|c| c.phase != Phase::Preinit));
+}

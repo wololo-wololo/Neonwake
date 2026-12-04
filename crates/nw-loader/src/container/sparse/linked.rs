@@ -3,7 +3,7 @@
 use super::materialize::ViewPlan;
 use super::{MaterializedSegment, SparseProcessPlan, UnlinkedStorageImage};
 use crate::container::{attributes, binding, linkage, patches};
-use nw_memory::{ByteRange, CleanupFailure, GuestVa, Memory, Protection};
+use nw_memory::{BackingId, ByteRange, CleanupFailure, GuestVa, Mapping, Memory, Protection};
 use std::{cell::RefCell, ops::Range};
 pub mod services;
 pub mod tls;
@@ -69,6 +69,22 @@ pub struct Usage {
     pub mappings: usize,
     pub mapped_view_bytes: usize,
     pub mapped_view_peak_bound: usize,
+    /// Page-rounded bytes of the resolver object region, zero when no object
+    /// is bound. Counted in `mappings` and `mapped_view_bytes` too.
+    pub object_bytes: usize,
+    /// Deferred-stop policy only: `MissingProvider` dependency records accepted
+    /// as deferred instead of refusing the link. Never coverage.
+    pub deferred_dependencies: usize,
+    /// Deferred-stop policy only: requirement rows bound to deferred entries.
+    pub deferred_entries: usize,
+}
+/// The one canonical backing and read-write mapping that own every resolver
+/// object declaration of a linked image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectStorage {
+    pub range: ByteRange,
+    pub backing: BackingId,
+    pub mapping: Mapping,
 }
 /// Storage and original metadata are retained, including all unresolved startup
 /// obligations. There is deliberately no conversion to an execution capability.
@@ -83,8 +99,48 @@ pub struct DiagnosticLinkedImage<'a, A = tls::NoTls, R: services::Resolver = ser
     service_layout: services::Layout,
     service_range: Option<ByteRange>,
     service_tokens: Vec<Option<R::Token>>,
+    objects: Option<ObjectStorage>,
+    object_offsets: Vec<u64>,
+    object_tokens: Vec<Option<R::Token>>,
+    deferred_range: Option<ByteRange>,
+    /// Requirement row of each deferred entry, in entry order.
+    deferred_rows: Vec<usize>,
 }
 impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
+    /// The never-mapped deferred-stop region, when that policy bound rows.
+    pub fn deferred_range(&self) -> Option<ByteRange> {
+        self.deferred_range
+    }
+    /// The requirement row (an index into `bindings()` and the linkage
+    /// report's symbols) whose deferred entry is exactly `address`. O(1).
+    pub fn deferred_row(&self, address: GuestVa) -> Option<usize> {
+        let range = self.deferred_range?;
+        let delta = address.0.checked_sub(range.start().0)?;
+        if delta >= range.len() || !delta.is_multiple_of(binding::DEFERRED_STRIDE) {
+            return None;
+        }
+        self.deferred_rows
+            .get((delta / binding::DEFERRED_STRIDE) as usize)
+            .copied()
+    }
+    /// Requirement rows bound to deferred entries, in entry order.
+    pub fn deferred_rows(&self) -> &[usize] {
+        &self.deferred_rows
+    }
+    /// The module index and symbol-table index of requirement `row`: rows
+    /// enumerate every module's symbol table, null symbol included, in module
+    /// order, as the linkage report does. O(M) for M modules.
+    pub fn row_symbol(&self, row: usize) -> Option<(usize, usize)> {
+        let mut first = 0usize;
+        for (module, m) in self.plan().modules().iter().enumerate() {
+            let len = m.metadata().symbols().len();
+            if row < first.checked_add(len)? {
+                return Some((module, row - first));
+            }
+            first += len;
+        }
+        None
+    }
     pub fn memory(&self) -> &Memory {
         self.storage.memory()
     }
@@ -99,6 +155,12 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
     }
     pub fn tls_resolver(&self) -> &A {
         &self.adapter
+    }
+    /// Lets the retained adapter hand its exact owned state (for example its
+    /// TLS plan) to a later runtime owner instead of rebuilding it. Relocation
+    /// is complete, so this grants no relocation or execution capability.
+    pub fn tls_resolver_mut(&mut self) -> &mut A {
+        &mut self.adapter
     }
     pub fn tls_templates(&self) -> &[tls::Template] {
         &self.templates
@@ -129,6 +191,22 @@ impl<A, R: services::Resolver> DiagnosticLinkedImage<'_, A, R> {
             .get((delta / services::ENTRY_STRIDE) as usize)
             .copied()
             .flatten()?;
+        Some(services::Target {
+            owner: &self.services,
+            token,
+        })
+    }
+    /// The owned object region, present only when an import bound an object.
+    pub fn object_storage(&self) -> Option<ObjectStorage> {
+        self.objects
+    }
+    /// The bound object whose declaration starts exactly at `address`, with
+    /// its issuing resolver. Internal and unbound declarations have none.
+    pub fn object_target(&self, address: GuestVa) -> Option<services::Target<'_, R>> {
+        let storage = self.objects?;
+        let delta = address.0.checked_sub(storage.range.start().0)?;
+        let slot = self.object_offsets.binary_search(&delta).ok()?;
+        let token = self.object_tokens.get(slot).copied().flatten()?;
         Some(services::Target {
             owner: &self.services,
             token,
@@ -214,7 +292,7 @@ impl<'a> SparseProcessPlan<'a> {
         self.link_adapters_with(limits, adapter, services, layout, |_| Ok(()))
     }
     fn link_adapters_with<A: tls::Resolver, R: services::Resolver>(
-        self,
+        mut self,
         limits: Limits,
         mut adapter: A,
         services: R,
@@ -258,6 +336,23 @@ impl<'a> SparseProcessPlan<'a> {
             .map_err(Error::Services)?;
         let mut service_tokens = reserve(slots)?;
         service_tokens.resize(slots, None);
+        let object_count = services.object_count();
+        if object_count > services::MAX_OBJECTS {
+            return Err(Error::Services(services::Error::Limit).into());
+        }
+        charge(
+            &mut usage.workspace_bound,
+            object_count
+                * (size_of::<u64>()
+                    + size_of::<Option<R::Token>>()
+                    + size_of::<services::ObjectDecl<'_>>()),
+            limits.workspace,
+        )?;
+        let region = service_layout
+            .objects(&services, object_count, &self, service_range)
+            .map_err(Error::Services)?;
+        let mut object_tokens = reserve(object_count)?;
+        object_tokens.resize(object_count, None);
         let report = linkage::LinkageReport::new(
             &self,
             linkage::Limits {
@@ -272,11 +367,21 @@ impl<'a> SparseProcessPlan<'a> {
             limits.workspace,
         )?;
         let guests = services.check_guests(&report).map_err(Error::Services)?;
-        if report.dependencies().iter().enumerate().any(|(i, d)| {
-            d.outcome != linkage::Outcome::ExactCandidate
-                && !(d.outcome == linkage::Outcome::MissingProvider
-                    && services.supplies(&guests, &report, i))
-        }) {
+        // The deferred-stop policy accepts a missing provider the resolver does
+        // not supply as deferred; every other outcome still refuses.
+        let deferring = service_layout.deferred_stops().is_some();
+        for (i, d) in report.dependencies().iter().enumerate() {
+            if d.outcome == linkage::Outcome::ExactCandidate {
+                continue;
+            }
+            let missing = d.outcome == linkage::Outcome::MissingProvider;
+            if missing && services.supplies(&guests, &report, i) {
+                continue;
+            }
+            if missing && deferring {
+                usage.deferred_dependencies += 1;
+                continue;
+            }
             return Err(Error::MissingDependency.into());
         }
         // Per-report coverage facts are only for this gate.
@@ -301,6 +406,32 @@ impl<'a> SparseProcessPlan<'a> {
         bindings
             .bind_services(&services, service_range, &mut service_tokens)
             .map_err(Error::Services)?;
+        bindings
+            .bind_objects(&services, region.as_ref(), &mut object_tokens)
+            .map_err(Error::Services)?;
+        // Storage exists only when an import uses it. It is charged against the
+        // mapping, mapped-window and logical limits before any allocation.
+        let region = region.filter(|_| object_tokens.iter().any(Option::is_some));
+        let rows = if deferring {
+            bindings.deferrable_rows()
+        } else {
+            0
+        };
+        let deferred_range = service_layout
+            .deferred_range(rows, &self, service_range, region.as_ref().map(|r| r.range))
+            .map_err(Error::Services)?;
+        charge(
+            &mut usage.workspace_bound,
+            rows * size_of::<usize>(),
+            limits.workspace,
+        )?;
+        let mut deferred_rows = reserve(rows)?;
+        if let Some(range) = deferred_range {
+            bindings
+                .bind_deferred(range, &mut deferred_rows)
+                .map_err(Error::Services)?;
+        }
+        usage.deferred_entries = deferred_rows.len();
         let relocations: usize = self
             .modules
             .iter()
@@ -446,16 +577,74 @@ impl<'a> SparseProcessPlan<'a> {
             }
         }
         usage.mappings = pieces.len();
+        let (mut object_backing, mut object_view) = (0, 0);
+        if let Some(region) = &region {
+            let len = region.range.len() as usize;
+            if usage.mappings == limits.mappings {
+                return Err(Error::Limit.into());
+            }
+            usage.mappings += 1;
+            object_view =
+                nw_memory::mapped_storage_cost(self.backend, 0, len).map_err(Error::from)?;
+            charge(
+                &mut usage.mapped_view_bytes,
+                object_view,
+                limits.mapped_views,
+            )?;
+            object_backing = nw_memory::initial_storage_cost(self.backend, len)
+                .map_err(Error::from)?
+                .0;
+            self.memory_capacity = self
+                .memory_capacity
+                .checked_add(len)
+                .filter(|total| *total <= self.logical_limit)
+                .ok_or(Error::Limit)?;
+            self.object_bytes = len;
+            usage.object_bytes = len;
+        }
         usage.mapped_view_peak_bound = usage.mapped_view_bytes;
         // Create the final partition directly. Retiring temporary views via Drop
         // could hide an OS unmap error, so there are no temporary whole LOAD views.
         let phase = RefCell::new(phase);
         let expected = self.cost;
-        let (storage, ()) = self
+        let segment_views = usage.mapped_view_bytes - object_view;
+        let (storage, objects) = self
             .build_with(
-                Some((&pieces, usage.mapped_view_bytes)),
+                Some((&pieces, segment_views)),
                 |name| phase.borrow_mut()(name),
                 |memory, segments| {
+                    // The object region is complete before any relocation write
+                    // can publish its address. Gaps and the page tail stay zero.
+                    let objects = match &region {
+                        None => None,
+                        Some(region) => {
+                            phase.borrow_mut()("objects")?;
+                            let backing = memory.allocate(region.range.len() as usize)?;
+                            let mapping =
+                                memory.map(region.range, backing, 0, Protection::ReadWrite)?;
+                            for (offset, decl) in region.offsets.iter().zip(&region.declarations) {
+                                let at = GuestVa(region.range.start().0 + offset);
+                                // The layout checked these same declarations,
+                                // including the bounds of pointer targets.
+                                match decl.init {
+                                    services::ObjectInit::Bytes(bytes) => {
+                                        memory.write_exact(at, bytes)?
+                                    }
+                                    services::ObjectInit::Pointer { target, offset } => {
+                                        let value = region.range.start().0
+                                            + region.offsets[target]
+                                            + offset;
+                                        memory.write_exact(at, &value.to_le_bytes())?
+                                    }
+                                }
+                            }
+                            Some(ObjectStorage {
+                                range: region.range,
+                                backing,
+                                mapping,
+                            })
+                        }
+                    };
                     // Every old word is sampled before any relocation write. The
                     // original patch capacity includes all TLS records as well.
                     for patch in &tls_patches {
@@ -494,25 +683,28 @@ impl<'a> SparseProcessPlan<'a> {
                         }
                     }
                     let stats = memory.stats()?;
+                    let extra = usize::from(objects.is_some());
                     if segments.len() != pieces.len()
                         || stats.mappings != usage.mappings
                         || stats.mapped_view_bytes != usage.mapped_view_bytes
-                        || stats.logical_bytes != expected.logical_bytes
-                        || stats.rounded_backing_bytes != expected.rounded_backing_bytes
-                        || stats.backings != expected.mappings
+                        || stats.logical_bytes != expected.logical_bytes + usage.object_bytes
+                        || stats.rounded_backing_bytes
+                            != expected.rounded_backing_bytes + object_backing
+                        || stats.backings != expected.mappings + extra
                         || stats.pending_allocations != 0
                         || stats.pending_mappings != 0
                         || stats.pending_publications != 0
                     {
                         return Err(Error::Storage(super::Error::Layout));
                     }
-                    Ok(())
+                    Ok(objects)
                 },
             )
             .map_err(|e| BuildError {
                 cause: e.cause,
                 cleanup: e.cleanup,
             })?;
+        let object_offsets = region.map(|r| r.offsets).unwrap_or_default();
         Ok(DiagnosticLinkedImage {
             storage,
             usage,
@@ -524,12 +716,21 @@ impl<'a> SparseProcessPlan<'a> {
             service_layout,
             service_range,
             service_tokens,
+            objects,
+            object_offsets,
+            object_tokens,
+            deferred_range,
+            deferred_rows,
         })
     }
 }
 
 #[cfg(test)]
+mod deferred;
+#[cfg(test)]
 mod growth;
+#[cfg(test)]
+mod objects;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]

@@ -16,7 +16,9 @@ use nw_loader::container::sparse::{ModulePlacement, Role};
 use nw_memory::{GuestVa, Memory};
 
 mod ownership;
-pub use ownership::{DelegatedPreinit, Ownership};
+mod watch;
+pub use ownership::{DelegatedPreinit, Ownership, crt_owned_shared_preinit};
+pub(crate) use watch::SlotWatch;
 
 /// Hard upper bounds, shared with the loader so they cannot drift. A caller's
 /// [`InitCaps`] may be lower, never higher.
@@ -96,6 +98,39 @@ pub struct InitCall {
     pub target: GuestVa,
 }
 
+/// How one module's initializers are called (#140): the argument registers
+/// every one of its calls receives and, optionally, the C `int` status its
+/// DT_INIT must return. A runner takes one optional profile per module
+/// position; a module without one has no verified caller convention, so
+/// none of its initializers runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallerProfile {
+    /// RDI, RSI, RDX, RCX, R8, R9.
+    pub args: [u64; 6],
+    /// When set, the module's DT_INIT must return this status in EAX (the
+    /// psABI leaves RAX's upper half undefined for an `int`), else the call
+    /// fails with [`crate::Error::InitStatus`]. Array entries return
+    /// nothing, so their RAX is never read.
+    pub init_status: Option<i32>,
+}
+impl CallerProfile {
+    /// The companion C-library initializer: three zero arguments and status
+    /// 0. Its DT_INIT passes its first two arguments only to a nonnull
+    /// third-argument callback and otherwise returns 0, so null arguments
+    /// select the callback-free path and its status is checked, not ignored.
+    pub const C_LIBRARY: Self = Self {
+        args: [0; 6],
+        init_status: Some(0),
+    };
+    /// Authored registers whose status is not consumed.
+    pub const fn unchecked(args: [u64; 6]) -> Self {
+        Self {
+            args,
+            init_status: None,
+        }
+    }
+}
+
 /// Makes guest calls. #63 implements it over the admitted CPU profile; tests
 /// use a recording model.
 pub trait InitCaller {
@@ -115,7 +150,9 @@ pub enum Error {
     Limit,
     /// The set does not contain exactly one `Role::Main` module.
     MainModule,
-    /// Entry-owned main init/fini combined with nonempty standard main arrays.
+    /// Entry-owned main init/fini combined with nonempty standard main
+    /// arrays; or a CRT entry (`InitializedEntry::crt`) whose lifecycle is
+    /// not entry-owned, so the loader would run main's DT_INIT a second time.
     MainOwnership,
     /// Invalid shared-module preinit delegation, or no nonempty preinit/DT_INIT.
     PreinitOwnership { module: usize },
@@ -674,7 +711,9 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Runs every remaining initializer, one call at a time.
+    /// Runs every remaining initializer, one call at a time. A delegated
+    /// preinit span is not checked for consumption here; use
+    /// `GuestThread::run_initialized` for that guarantee.
     pub fn run_init(&mut self, caller: &mut impl InitCaller) -> Result<(), Error> {
         while let Some(call) = self.begin_init()? {
             self.finish(caller.call(call))?;

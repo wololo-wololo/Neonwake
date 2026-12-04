@@ -172,6 +172,11 @@ impl<'a> SparseModulePlan<'a> {
     pub fn entry(&self) -> Option<u64> {
         self.entry
     }
+    /// Biased, `LAYOUT_PAGE`-rounded address ranges this module owns, including
+    /// LOAD padding. Later placements must not intersect them.
+    pub fn pages(&self) -> &[Range<u64>] {
+        &self.pages
+    }
     pub fn reconstruction_status(&self) -> Result<usize, super::Error> {
         self.source.reconstruction_status()
     }
@@ -196,6 +201,8 @@ pub struct SparseProcessPlan<'a> {
     backend: Backend,
     memory_capacity: usize,
     logical_limit: usize,
+    /// Logical bytes added for a linked resolver object region; not headroom.
+    object_bytes: usize,
     inspection: dynamic::InspectionUsage,
     _workspace: Vec<Reservation>,
 }
@@ -228,7 +235,7 @@ impl<'a> SparseProcessPlan<'a> {
     /// Unallocated logical capacity selected for later owners, not reserved VAs
     /// or currently allocated bytes. Zero unless explicitly configured.
     pub fn memory_headroom(&self) -> usize {
-        self.memory_capacity - self.cost.logical_bytes
+        self.memory_capacity - self.cost.logical_bytes - self.object_bytes
     }
     pub fn modules(&self) -> &[PlannedModule<'a>] {
         &self.modules

@@ -106,6 +106,21 @@ pub trait MemoryPort: Send {
     /// any. It proves mapping, range and permission; contention (Busy) is
     /// only seen by the copy.
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error>;
+    /// Compares canonical backing intervals in the current frozen address
+    /// space. Ports without translation identity refuse, never compare VAs.
+    fn ranges_overlap(&self, _epoch: u64, _a: ByteRange, _b: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Whether distinct guest bytes in one range alias in the current frozen
+    /// address space. Ports without canonical identity refuse.
+    fn range_has_aliases(&self, _epoch: u64, _range: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Direction for a chunked copy, based on the frozen canonical ranges.
+    /// Refuses when a safe direction cannot be established.
+    fn copy_backwards(&self, _epoch: u64, _src: ByteRange, _dst: ByteRange) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
     /// One indivisible scalar transaction. The coordinator holds its mutex for
     /// the complete operation; unsupported ports reject before touching bytes.
     fn atomic(
@@ -800,6 +815,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: self.inner.clone(),
             slot,
             released: false,
+            watch: None,
             _not_sync: PhantomData,
         })
     }
@@ -832,6 +848,7 @@ impl<P: MemoryPort> Coordinator<P> {
             inner: self.inner.clone(),
             slot,
             released: false,
+            watch: None,
             _not_sync: PhantomData,
         })
     }
@@ -1401,6 +1418,46 @@ impl<P: MemoryPort> ServiceAccess<'_, P> {
         state.tcb.check(address, len as u64, write)?;
         state.port.check(self.epoch, address, len, write)
     }
+    /// Whether two readable ranges alias any canonical byte in this epoch.
+    pub fn ranges_overlap(&self, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
+        self.check(
+            a.start(),
+            usize::try_from(a.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        self.check(
+            b.start(),
+            usize::try_from(b.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.ranges_overlap(self.epoch, a, b)
+    }
+    /// Whether distinct guest bytes in a readable range alias in this epoch.
+    pub fn range_has_aliases(&self, range: ByteRange) -> Result<bool, Error> {
+        self.check(
+            range.start(),
+            usize::try_from(range.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.range_has_aliases(self.epoch, range)
+    }
+    /// Direction for a chunked service copy. Both complete ranges must
+    /// have passed `check`, the destination with write access.
+    pub(crate) fn copy_backwards(&self, src: ByteRange, dst: ByteRange) -> Result<bool, Error> {
+        let state = self.inner.lock();
+        if state.phase != Phase::Service {
+            return Err(Error::Closed);
+        }
+        state.port.copy_backwards(self.epoch, src, dst)
+    }
 }
 impl<P: MemoryPort> Drop for ServiceAccess<'_, P> {
     /// A service that unwinds leaves access lent: end the session.
@@ -1419,6 +1476,9 @@ pub struct Participant<P: MemoryPort> {
     inner: Arc<Inner<P>>,
     slot: usize,
     released: bool,
+    /// Armed only while a `DT_INIT` owning a delegated preinit span runs on
+    /// this participant (`thread::initialized`). Private to its thread.
+    watch: Option<crate::init::SlotWatch>,
     _not_sync: PhantomData<Cell<()>>,
 }
 impl<P: MemoryPort> Participant<P> {
@@ -1524,6 +1584,26 @@ impl<P: MemoryPort> Participant<P> {
         let mut state = self.admitted()?;
         let epoch = state.epoch;
         state.port.read(epoch, address, out)
+    }
+    /// Counts a successful guest instruction load toward an armed preinit
+    /// slot watch. One branch when none is armed. O(1).
+    #[inline]
+    pub(crate) fn note_load(&mut self, address: GuestVa, width: usize) {
+        if let Some(watch) = self.watch.as_mut() {
+            watch.note(address, width);
+        }
+    }
+    /// Arms a fresh watch, replacing none; returns the previous one, if any,
+    /// so a caller can refuse a nested arm. O(1) plus the watch's allocation.
+    pub(crate) fn arm_watch(
+        &mut self,
+        watch: crate::init::SlotWatch,
+    ) -> Option<crate::init::SlotWatch> {
+        self.watch.replace(watch)
+    }
+    /// Disarms and returns the watch. O(1).
+    pub(crate) fn take_watch(&mut self) -> Option<crate::init::SlotWatch> {
+        self.watch.take()
     }
     pub fn write(&mut self, address: GuestVa, bytes: &[u8]) -> Result<(), Error> {
         let mut state = self.admitted()?;
@@ -1945,6 +2025,57 @@ impl MemoryPort for ModelPort {
     }
     fn check(&self, epoch: u64, address: GuestVa, len: usize, write: bool) -> Result<(), Error> {
         self.resolve(epoch, address, len, write).map(|_| ())
+    }
+    fn ranges_overlap(&self, epoch: u64, a: ByteRange, b: ByteRange) -> Result<bool, Error> {
+        self.resolve(
+            epoch,
+            a.start(),
+            usize::try_from(a.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        self.resolve(
+            epoch,
+            b.start(),
+            usize::try_from(b.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let space = match &self.state {
+            PortState::Active { space, .. } | PortState::Sealed { space, .. } => space,
+            _ => return Err(Error::OutOfOrder),
+        };
+        Ok(space.overlaps(a, b)?)
+    }
+    fn range_has_aliases(&self, epoch: u64, range: ByteRange) -> Result<bool, Error> {
+        self.resolve(
+            epoch,
+            range.start(),
+            usize::try_from(range.len()).map_err(|_| Error::Limit)?,
+            false,
+        )?;
+        let space = match &self.state {
+            PortState::Active { space, .. } | PortState::Sealed { space, .. } => space,
+            _ => return Err(Error::OutOfOrder),
+        };
+        Ok(space.range_has_aliases(range)?)
+    }
+    fn copy_backwards(&self, epoch: u64, src: ByteRange, dst: ByteRange) -> Result<bool, Error> {
+        let space = match &self.state {
+            PortState::Sealed {
+                space,
+                epoch: current,
+                lent: true,
+            } => {
+                if *current != epoch {
+                    return Err(Error::StaleCapability);
+                }
+                space
+            }
+            PortState::Closed => return Err(Error::Closed),
+            _ => return Err(Error::OutOfOrder),
+        };
+        space
+            .copy_backwards(src, dst)?
+            .ok_or(Error::UnsupportedProfile)
     }
     fn claim_stack_frame(&self, epoch: u64, address: GuestVa) -> Result<StackFrameClaim, Error> {
         self.resolve(epoch, address, 16, true)?;

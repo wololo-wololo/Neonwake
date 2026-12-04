@@ -3,13 +3,14 @@
 //! Users come only from an explicit [`Profile`] that the bootstrap builds;
 //! none is invented. Devices come only from a [`Source`]: a port the source
 //! does not report connected reads as disconnected, so there is no
-//! always-connected controller. A connected device whose host window lacks
-//! focus reads as intercepted with neutral controls, so no control stays
-//! held across a focus loss.
+//! always-connected controller.
 //!
-//! Every guest record here is Neonwake's own authored layout (little
-//! endian). Binding a console import to one of them is the private
-//! requirement matrix's decision; an unproven console record stays refused.
+//! Every record follows the decoded first-launch call sites: the 4-byte
+//! user id, the 16-byte list of four u32 ids and the 128-byte device state,
+//! of which those sites prove only the connected byte. What they do not
+//! prove (a list slot with no user, any other state field, every error the
+//! site ignores) is refused or left zero, never invented. Binding a console
+//! import is the private requirement matrix's decision.
 use super::errno::Errno;
 use crate::Error;
 
@@ -17,20 +18,25 @@ use crate::Error;
 pub const USERS_MAX: usize = 4;
 /// Device ports `0..PORTS`. A profile user owns at most one port.
 pub const PORTS: u8 = 4;
-/// The user id that names no user: an unused user-list slot.
+/// An id no profile user may have, like 0: either could be a console
+/// sentinel, and which one is unproven.
 pub const NO_USER: u32 = u32::MAX;
-/// The user-list record: `USERS_MAX` u32 ids, unused slots `NO_USER`.
+/// The user-list record: `USERS_MAX` u32 ids in login order.
 pub const USER_LIST_LEN: usize = USERS_MAX * 4;
-/// The device state record; see [`Local::read`].
-pub const STATE_LEN: usize = 32;
+/// The device state record; see [`Local::read`]. The caller zeroes this
+/// many bytes before each read.
+pub const STATE_LEN: usize = 0x80;
+/// The one proven state field: the connected byte, [`CONNECTED`] or 0.
+pub const CONNECTED_AT: usize = 0x4c;
+/// The largest device handle. A handle is never negative, whether the
+/// caller reads the answer as 32 or 64 bits, because a negative answer
+/// means "no device" at the call site.
+pub const HANDLE_MAX: u32 = i32::MAX as u32;
 /// The most steps an authored fixture holds.
 pub const FIXTURE_MAX: usize = 1 << 16;
 
-/// State-record flag: the device is connected.
+/// The connected byte of a connected device.
 pub const CONNECTED: u8 = 1;
-/// State-record flag: the device is connected but the host window lacks
-/// focus, so its controls read neutral.
-pub const INTERCEPTED: u8 = 2;
 
 /// Button bits of the state record. Names are positional, not console names.
 pub mod buttons {
@@ -67,7 +73,8 @@ pub const NEUTRAL: Controls = Controls {
     triggers: [0; 2],
 };
 
-/// What a source reports for one port at one read.
+/// What a source reports for one port at one read. Only the connection
+/// reaches the guest until the state record's control fields are proven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
     /// No device is connected at the port.
@@ -130,22 +137,16 @@ impl Profile {
     }
 }
 
-/// An open device: its guest handle and how many reads it served.
-#[derive(Clone, Copy, Debug)]
-struct Open {
-    handle: u32,
-    samples: u64,
-}
-
 /// The user and device provider state of one session.
 pub struct Local {
     profile: Profile,
     source: Option<Box<dyn Source>>,
     users_ready: bool,
     input_ready: bool,
-    /// Indexed like the profile's users.
-    open: [Option<Open>; USERS_MAX],
-    /// The next device handle. Handles start at 1 and are never reused.
+    /// Each profile user's open device handle, indexed like its users.
+    open: [Option<u32>; USERS_MAX],
+    /// The next device handle. Handles start at 1, are never reused and
+    /// never exceed [`HANDLE_MAX`].
     next: u32,
 }
 impl Local {
@@ -170,6 +171,19 @@ impl Local {
         Ok(0)
     }
 
+    /// Whether `id` is a user of this console's profile, whether or not the
+    /// guest initialized its user service. O(USERS_MAX).
+    pub fn known_user(&self, id: u32) -> bool {
+        self.profile.slot(id).is_some()
+    }
+
+    /// The console's initial user as system libraries see it: the
+    /// profile's first user, whether or not the guest initialized its user
+    /// service. `None` with no user. O(1).
+    pub fn first_user(&self) -> Option<u32> {
+        self.profile.users[0].map(|(id, _)| id)
+    }
+
     /// The initial user: ENXIO before `user_init`, ENOENT with no user.
     pub fn initial_user(&self) -> Result<u32, Errno> {
         if !self.users_ready {
@@ -181,24 +195,24 @@ impl Local {
         }
     }
 
-    /// The user-list record and the user count: ENXIO before `user_init`.
-    /// An empty profile is a count of 0, not an error.
-    pub fn user_list(&self) -> Result<([u8; USER_LIST_LEN], u64), Errno> {
+    /// The user-list record: ENXIO before `user_init`, EOPNOTSUPP unless
+    /// the profile names [`USERS_MAX`] users, because the value of a slot
+    /// with no user is unproven and is never invented.
+    pub fn user_list(&self) -> Result<[u8; USER_LIST_LEN], Errno> {
         if !self.users_ready {
             return Err(Errno::ENXIO);
         }
-        let mut record = [0xff; USER_LIST_LEN];
-        let mut count = 0;
-        for (chunk, (id, _)) in record
+        let mut record = [0; USER_LIST_LEN];
+        for (chunk, user) in record
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(self.profile.users.iter().flatten())
+            .zip(self.profile.users)
         {
+            let (id, _) = user.ok_or(Errno::EOPNOTSUPP)?;
             chunk.copy_from_slice(&id.to_le_bytes());
-            count += 1;
         }
-        Ok((record, count))
+        Ok(record)
     }
 
     /// Input-service initialization: ENODEV without a host source,
@@ -215,7 +229,7 @@ impl Local {
 
     /// Opens the device of profile user `user`: ENXIO before `input_init`,
     /// EINVAL for a user outside the profile, EBUSY when that user's device
-    /// is open, EAGAIN when handles are exhausted. Opening never checks the
+    /// is open, EAGAIN past [`HANDLE_MAX`]. Opening never checks the
     /// connection: a disconnected device opens and reads disconnected.
     pub fn open(&mut self, user: u32) -> Result<u64, Errno> {
         if !self.input_ready {
@@ -226,15 +240,19 @@ impl Local {
             return Err(Errno::EBUSY);
         }
         let handle = self.next;
-        self.next = handle.checked_add(1).ok_or(Errno::EAGAIN)?;
-        self.open[slot] = Some(Open { handle, samples: 0 });
+        if handle > HANDLE_MAX {
+            return Err(Errno::EAGAIN);
+        }
+        // Cannot wrap: `handle <= HANDLE_MAX < u32::MAX`.
+        self.next = handle + 1;
+        self.open[slot] = Some(handle);
         Ok(u64::from(handle))
     }
 
     fn find(&self, handle: u64) -> Result<usize, Errno> {
         self.open
             .iter()
-            .position(|o| matches!(o, Some(o) if u64::from(o.handle) == handle))
+            .position(|o| matches!(o, Some(h) if u64::from(*h) == handle))
             .ok_or(Errno::EBADF)
     }
 
@@ -245,32 +263,17 @@ impl Local {
         Ok(0)
     }
 
-    /// Samples the device and returns its state record (EBADF if the handle
-    /// is not open):
-    ///
-    /// | Bytes | Field |
-    /// | --- | --- |
-    /// | 0..4 | buttons (u32) |
-    /// | 4..8 | sticks |
-    /// | 8..10 | triggers |
-    /// | 10 | flags: `CONNECTED`, `INTERCEPTED` |
-    /// | 11..16 | zero |
-    /// | 16..24 | this handle's sample number, from 1 (u64) |
-    /// | 24..32 | `now()`, the guest monotonic time of the read (u64) |
-    ///
-    /// Disconnected and intercepted reads have neutral controls.
-    /// `now` is called only for an open handle, before the device is
-    /// sampled; its failure ends the session.
-    pub fn read(
-        &mut self,
-        handle: u64,
-        now: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Result<[u8; STATE_LEN], Errno>, Error> {
+    /// Samples the device and returns its [`STATE_LEN`]-byte state record
+    /// (EBADF if the handle is not open): byte [`CONNECTED_AT`] is
+    /// [`CONNECTED`] while the source reports the device connected (focused
+    /// or not) and 0 otherwise; every other byte is 0. Control values are
+    /// not delivered yet because their positions are unproven, so a
+    /// connected device reads as the idle record the caller itself zeroes.
+    pub fn read(&mut self, handle: u64) -> Result<Result<[u8; STATE_LEN], Errno>, Error> {
         let slot = match self.find(handle) {
             Ok(slot) => slot,
             Err(errno) => return Ok(Err(errno)),
         };
-        let now_ns = now()?;
         let (_, port) = self.profile.users[slot].ok_or(Error::Host)?;
         let source = self.source.as_mut().ok_or(Error::Host)?;
         let sample = source.sample(port)?;
@@ -280,23 +283,10 @@ impl Local {
         {
             return Err(Error::Host);
         }
-        let (controls, flags) = match sample {
-            Sample::Disconnected => (NEUTRAL, 0),
-            Sample::Connected {
-                controls,
-                focused: true,
-            } => (controls, CONNECTED),
-            Sample::Connected { focused: false, .. } => (NEUTRAL, CONNECTED | INTERCEPTED),
-        };
-        let open = self.open[slot].as_mut().ok_or(Error::Host)?;
-        open.samples = open.samples.checked_add(1).ok_or(Error::Host)?;
         let mut record = [0; STATE_LEN];
-        record[..4].copy_from_slice(&controls.buttons.to_le_bytes());
-        record[4..8].copy_from_slice(&controls.sticks);
-        record[8..10].copy_from_slice(&controls.triggers);
-        record[10] = flags;
-        record[16..24].copy_from_slice(&open.samples.to_le_bytes());
-        record[24..32].copy_from_slice(&now_ns.to_le_bytes());
+        if let Sample::Connected { .. } = sample {
+            record[CONNECTED_AT] = CONNECTED;
+        }
         Ok(Ok(record))
     }
 }
@@ -391,10 +381,11 @@ fn due(empty: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     empty.is_none_or(|at| now.saturating_duration_since(at) >= REPROBE)
 }
 
-/// The supported host input source: XInput gamepads, ports 0 to 3. Focus
-/// is the window owner's flag; it starts unfocused, so input reaches the
-/// guest only after the host window reports focus. A connected port is
-/// read every time; an empty one again only after [`REPROBE`].
+/// The supported host input source: XInput gamepads, ports 0 to 3. Its
+/// connection drives the guest's connected byte. Focus is the window
+/// owner's flag and starts unfocused; it does not change the guest record
+/// while control values are not delivered. A connected port is read every
+/// time; an empty one again only after [`REPROBE`].
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub struct Host {
     focus: std::sync::Arc<std::sync::atomic::AtomicBool>,

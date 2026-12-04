@@ -6,18 +6,29 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
-use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
+use super::audio_context::{
+    self as context, ATTRS_LEN, BUFFER_LEN, CONTEXT, MEMORY, PARAM_LEN, PORT, PORT_ATTRS_MAX,
+    PORT_PARAM_LEN, PUSH_ARG, PortShape, SILENCE, Stage, USER, USER_KIND, require,
+};
+use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sink, Waiter};
 use super::clock;
-use super::errno::{self, Errno};
+use super::equeue::{self, Flips};
+use super::errno::{self, Bridge, Convention, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::input::{Local, Profile, STATE_LEN, USER_LIST_LEN};
 use super::marshal::checked;
 use super::modules::{Image, SystemModules};
 use super::network::Network;
 use super::process_exit::ProcessExit;
-use super::reads::{ReadPath, Reads};
-use super::sync::{Objects, Step, finished};
-use super::threads::{ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started};
+use super::queued::Queued;
+use super::reads::{Owner, ReadPath, Reads};
+use super::save_data::SaveMemory;
+use super::save_store::SaveStore;
+use super::support::{self, Entropy};
+use super::sync::{self, Objects, Step, finished};
+use super::threads::{
+    ATTR_LEN, CREATE_DETACHED, CREATE_JOINABLE, Pending, Spawn, Started, TeardownHook,
+};
 use super::vm::Vm;
 use super::vm_calls;
 use super::waits::{Handle, Kind, Limits, Outcome, WaitError, Waits};
@@ -101,7 +112,7 @@ pub enum Service {
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
     /// FreeBSD amd64 `open(path, int flags, ...) -> int`: [`Self::FileOpen`]
-    /// under the POSIX error convention (see [`Self::posix_file`]).
+    /// under the POSIX error convention (see [`Self::file_bridge`]).
     PosixOpen,
     /// FreeBSD `close(int) -> int`: [`Self::FileClose`], POSIX convention.
     PosixClose,
@@ -127,26 +138,35 @@ pub enum Service {
     ImageLoadStart,
     /// Runtime ELF image stop/unload: always stops the run; no argument is read.
     ImageStopUnload,
-    /// `() -> 0` (#136). Errors: [`Local::user_init`].
+    /// `(initialization parameters: null) -> 0` (#136). A non-null record
+    /// is refused. Errors (refused: the session ends, no code is answered):
+    /// [`Local::user_init`].
     UserInitialize,
-    /// `(user id out, 4 bytes) -> 0`. Errors: [`Local::initial_user`].
+    /// `(user id out, 4 bytes) -> 0`. Errors (refused):
+    /// [`Local::initial_user`].
     UserInitial,
-    /// `(user list out, USER_LIST_LEN bytes) -> user count`. Errors:
+    /// `(user list out, USER_LIST_LEN bytes) -> 0`. Errors (refused):
     /// [`Local::user_list`].
     UserList,
-    /// `() -> 0`. Errors: [`Local::input_init`].
+    /// `() -> 0` (#136). Errors (refused): [`Local::input_init`].
     InputInitialize,
-    /// `(user id) -> device handle`. Errors: [`Local::open`].
+    /// `(user id, type, index, parameters) -> device handle` (#136). Only
+    /// type 0, index 0 and a null parameter record are proven; any other
+    /// is refused. Errors (answered, the site skips the user):
+    /// [`Local::open`].
     InputOpen,
-    /// `(handle) -> 0`. Errors: [`Local::close`].
+    /// `(handle) -> 0` (#136). Errors (answered, the shutdown site closes
+    /// never-opened slots and ignores the answer): [`Local::close`].
     InputClose,
-    /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
+    /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
+    /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
-    /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
-    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
+    /// `(user, port type, index, granule frames, rate, data format) -> port
+    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md). A
+    /// controller-speaker port is ENODEV.
     AudioOutOpen,
-    /// `(handle, granule address or 0 to drain) -> 0`, blocking while the
-    /// port holds its depth of unplayed granules (or until drained).
+    /// `(handle, granule address or 0 to flush) -> 0`, blocking while the
+    /// port holds its depth of unplayed granules (or until flushed).
     AudioOutOutput,
     /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
     AudioOutClose,
@@ -176,16 +196,199 @@ pub enum Service {
     MemoryTypeProtect,
     /// `(address, flags, record out, record size) -> int` (#131).
     VirtualQuery,
+    /// `(hook) -> 0`: a process-wide module cleanup query hook, which takes
+    /// one 32-bit argument. One non-null registration only; the runtime
+    /// path that would call it is refused. See `docs/THREAD_EXIT_HOOK.md`.
+    ModuleCleanupQueryHookSet,
+    /// `(hook) -> 0`: a process-wide module cleanup notice hook, which takes
+    /// one 32-bit argument. Same rules as `ModuleCleanupQueryHookSet`.
+    ModuleCleanupNoticeHookSet,
+    /// `() -> argc`: the 32-bit count at the root entry's argument block,
+    /// read from the block on every call.
+    ProcessArgc,
+    /// `() -> argv`: the root entry block's inline vector, the same
+    /// writable words the entry received.
+    ProcessArgv,
+    /// Kernel `open(path, int flags, mode) -> int`: [`Self::FileOpen`] under
+    /// the SCE status convention (see [`Self::file_bridge`]).
+    KernelOpen,
+    /// Kernel `close(int) -> int`: [`Self::FileClose`], SCE status.
+    KernelClose,
+    /// Kernel `read(int, void *, size_t) -> ssize_t`: [`Self::FileRead`],
+    /// SCE status.
+    KernelRead,
+    /// Kernel `pread(int, void *, size_t, off_t) -> ssize_t`:
+    /// [`Self::FilePread`], SCE status.
+    KernelPread,
+    /// Kernel `lseek(int, off_t, int) -> off_t`: [`Self::FileSeek`], SCE
+    /// status.
+    KernelLseek,
+    /// Queued reads (`queued`), kernel side, POSIX convention:
+    /// `(prefix, paths, count, ids out, sizes out, word) -> int`, one read
+    /// id and file size per `prefix + path`. The last word is never touched.
+    QueuedResolve,
+    /// [`Self::QueuedResolve`] for an array of paths answered one by one.
+    QueuedResolveEach,
+    /// `(id, record) -> int`: always refused (EOPNOTSUPP or EBADF).
+    QueuedStat,
+    /// `(commands, priority) -> int`: runs a command buffer's records.
+    QueuedSubmit,
+    /// `(commands, priority, result out, submission out) -> int`.
+    QueuedSubmitResult,
+    /// `(submission) -> int`, blocking until that submission has run.
+    QueuedWait,
+    /// Queued reads, command library: `(commands) -> int`, a new command
+    /// buffer object. Its errors end the session (no status is known).
+    CommandsCreate,
+    /// `(commands) -> int`.
+    CommandsDestroy,
+    /// `(commands) -> int`: drops every record.
+    CommandsReset,
+    /// `(commands, base, size) -> int`: where records are written.
+    CommandsSetBuffer,
+    /// `(commands, label, value, flags) -> int`: a record that writes the
+    /// 32-bit `value` at `label` once every earlier record has run.
+    CommandsWriteLabel,
+    /// `(commands, word, word) -> int`: lets the buffer take read records.
+    ReadCommandsCreate,
+    /// `(commands, word, word) -> int`.
+    ReadCommandsDestroy,
+    /// `(commands, word, word, id, destination, len, offset) -> int`: a
+    /// record that reads `len` bytes of file `id` at `offset`.
+    ReadCommandsFile,
+    /// `(user, bus type, index, parameter) -> display handle`, over the
+    /// installed GPU provider (docs/GPU_PROVIDERS.md). Only the main output
+    /// opens; the auxiliary one is `ENODEV`.
+    DisplayOpen,
+    /// `(display) -> 0`; the display's registrations are dropped.
+    DisplayClose,
+    /// `(display, record) -> EOPNOTSUPP` for an open display: no output
+    /// state is reported, and the record is never touched.
+    DisplayOutputStatus,
+    /// `(record out, pixel format, tiling, width, height, option, 0, 0) ->
+    /// 0`, filling the [`ATTRIBUTE_LEN`]-byte attribute record.
+    DisplaySetBufferAttribute,
+    /// `(display, set, start index, entries, count, attribute record, 0, 0)
+    /// -> 0`: registers `count` buffers whose addresses lead each
+    /// [`BUFFER_ENTRY_LEN`]-byte entry, all or none.
+    DisplayRegisterBuffers,
+    /// `(display, set) -> 0`, unregistering every buffer of the set.
+    DisplayUnregisterBuffers,
+    /// `(display, buffer index or -1 for blank, flip mode, argument) -> 0`,
+    /// after every earlier submission.
+    DisplaySubmitFlip,
+    /// `(display, status record out) -> 0`, writing the
+    /// [`FLIP_STATUS_LEN`]-byte record.
+    DisplayFlipStatus,
+    /// `(submission record) -> 0` on the graphics queue; the submission is
+    /// complete when it returns, and every refusal stops the session.
+    GpuSubmitDraw,
+    /// `(compute queue, submission record) -> 0`, as `GpuSubmitDraw`.
+    GpuSubmitCompute,
+    /// `(...) -> 0`: a debug registration, which no output follows.
+    GpuDebugRegister,
+    /// Kernel `(microseconds) -> int`: sleeps the calling thread on the
+    /// guest monotonic clock; POSIX convention (see [`Self::posix`]).
+    SleepMicros,
+    /// Kernel `(queue out, name) -> int`: a new event queue. The name is a
+    /// label that is never read. POSIX convention.
+    EventQueueCreate,
+    /// Kernel `(queue) -> int`; a waiter answers ECANCELED. POSIX convention.
+    EventQueueDelete,
+    /// Kernel `(queue, events, max, count out, timeout or null) -> int`:
+    /// waits up to the `u32` microseconds the timeout points at (null never
+    /// expires) for one event, writes the count (1, or 0 with an error) and
+    /// no event record. POSIX convention; a timeout is ETIMEDOUT.
+    EventQueueWait,
+    /// `(queue, display, user data) -> 0`: the queue gets an event for
+    /// every flip the display accepts. Display family and convention.
+    DisplayAddFlipEvent,
+    /// `(handle, information out)` (#136): always EOPNOTSUPP, and nothing
+    /// is read or written, because neither the record nor the call the
+    /// sites make after a 0 answer is proven. Both sites keep their
+    /// defaults on any non-zero answer.
+    InputInformation,
+    /// `() -> 0` (#136): the host shows no splash screen, so none remains
+    /// after the call. Arguments are not read.
+    SplashHide,
+    /// `(handle, channel mask, volume array address) -> 0`.
+    AudioOutSetVolume,
+    /// `(handle, level) -> 0`: a controller-speaker mix level.
+    AudioOutSetSpeakerMix,
+    /// The context library (docs/AUDIO_OUTPUT.md, "Context library"): each
+    /// call admits exactly its recorded arguments, in the recorded order;
+    /// anything else stops the session. `() -> 0`, once.
+    AudioCtxInitialize,
+    /// `(parameter record) -> 0`. Writes nothing (the defaults are not
+    /// decoded); the record must be writable.
+    AudioCtxResetParam,
+    /// `(parameter record, size out) -> 0`, writing `audio_context::MEMORY`.
+    AudioCtxQueryMemory,
+    /// `(parameter record, memory, size, context out) -> 0`.
+    AudioCtxCreate,
+    /// `(context, attribute records, count) -> 0`. No attribute is applied.
+    AudioCtxSetAttributes,
+    /// `(kind, user out) -> 0` for the system user; EOPNOTSUPP, writing
+    /// nothing, for any other user.
+    AudioCtxUserCreate,
+    /// `(context, port parameter record, port out) -> 0`, opening the port
+    /// in the shared port table; EOPNOTSUPP, writing nothing, for a
+    /// recorded non-main record.
+    AudioCtxPortCreate,
+    /// `(port, state record) -> EOPNOTSUPP`: the record is not decoded, and
+    /// the recorded caller skips the port on any non-zero answer. EBADF
+    /// for a handle never issued.
+    AudioCtxPortGetState,
+    /// `(port, attribute entries, count 1 or 3) -> 0`: names the PCM buffer
+    /// the next pushes read, and stores two undecoded 32-bit words. EBADF
+    /// for a handle never issued.
+    AudioCtxPortSetAttributes,
+    /// `(context) -> 0`. Nothing to do: each push plays its own granule.
+    AudioCtxAdvance,
+    /// `(context, 1) -> 0`: one granule through the context port (the
+    /// named PCM buffer, read now, or silence before one is named),
+    /// blocking while the port holds its depth of unplayed granules.
+    AudioCtxPush,
+    /// `(port) -> EBADF` for a handle never issued; destroying an issued
+    /// handle is not established and stops the session.
+    AudioCtxPortDestroy,
+    /// `(command buffer, display, buffer index or -1 for blank, flip mode,
+    /// argument) -> packet`: appends a flip to the draw command buffer,
+    /// performed when the submission reaches it. Every builder answers the
+    /// address it wrote at (docs/GPU_PROVIDERS.md).
+    GpuCommandFlip,
+    /// `(command buffer, display, buffer index) -> packet`: appends nothing,
+    /// since no flipped buffer is ever still being shown.
+    GpuCommandWaitSafe,
+    /// `(command buffer, event, 0) -> packet`: appends an addressless event
+    /// of the modelled set.
+    GpuCommandEvent,
+    /// `(command buffer, dwords) -> packet`: appends NOPs filling exactly
+    /// `dwords` dwords (none for 0).
+    GpuCommandNop,
+    /// `(command buffer) -> packet`: appends a prefetch parser stall.
+    GpuCommandStall,
+    /// `(address, dwords) -> address`: writes NOPs filling exactly `dwords`
+    /// dwords at `address`, with no command buffer.
+    GpuCommandSetNop,
+    /// `(compute command buffer, event, 0) -> packet`: appends the compute
+    /// partial flush, the only event served on a compute command buffer.
+    GpuCommandComputeEvent,
+    /// `(compute command buffer, cache actions, base, size, poll interval)
+    /// -> packet`: appends an `ACQUIRE_MEM` over the requested range.
+    GpuCommandComputeAcquire,
     // Offline network family (#138, `network.rs`): console result codes.
     /// `(state out) -> 0`, writing the disconnected state.
     NetStateGet,
     /// `(code, info out) -> not connected`; writes nothing.
     NetInfoGet,
-    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
+    /// `(function, argument, id out) -> 0`, a connection-state callback
+    /// slot that owes one *disconnected* event.
     NetCallbackRegister,
-    /// `(id) -> 0`.
+    /// `(id) -> 0`; drops an owed event.
     NetCallbackUnregister,
-    /// `() -> 0`; no state change is ever owed offline.
+    /// `() -> 0` after delivering owed events as guest callbacks on the
+    /// calling thread.
     NetCallbackCheck,
     /// `(user, state out) -> 0`, writing the signed-out state.
     NpStateGet,
@@ -217,7 +420,71 @@ pub enum Service {
     NpAuthRequestAbort,
     /// `(request) -> 0`.
     NpAuthRequestDelete,
+    /// `(function, user data) -> id`, an account-state callback slot that
+    /// owes one *signed out* delivery.
+    NpStateCallbackRegister,
+    /// `(id) -> 0`; drops an owed delivery.
+    NpStateCallbackUnregister,
+    /// `() -> 0` after delivering owed account states as guest callbacks on
+    /// the calling thread.
+    NpCallbackCheck,
+    /// `(user, country out) -> signed out` or user not found; writes nothing.
+    NpAccountCountryGet,
+    // Save-data memory family (#135, `save_data.rs`): console result codes.
+    /// `(parameter) -> 0`; the parameter is not interpreted.
+    SaveDataInitialize,
+    /// `() -> 0`; prepared slots become stale.
+    SaveDataTerminate,
+    /// `(setup record, result out) -> 0`, loading the slot from the store.
+    SaveDataMemorySetup,
+    /// `(get record) -> 0`, copying slot bytes and parameter out.
+    SaveDataMemoryGet,
+    /// `(set record) -> 0`, committing the updated slot durably first.
+    SaveDataMemorySet,
+    // Support family (#139, `support.rs`): ISO C byte strings, the C++
+    // pure-virtual handler, random bytes and real-time clock conversions.
+    /// `memcpy(dst, src, n) -> dst`; overlapping ranges copy as `memmove`.
+    MemCopy,
+    /// `memset(dst, c, n) -> dst`.
+    MemFill,
+    /// `strlen(s) -> length`.
+    StrLength,
+    /// `strcmp(a, b) -> difference of the first differing bytes`.
+    StrCompare,
+    /// `strncmp(a, b, n)`, as [`Self::StrCompare`] over at most `n` bytes.
+    StrCompareBounded,
+    /// `strncpy(dst, src, n) -> dst`, padding with NULs to `n` bytes.
+    StrCopyBounded,
+    /// `strncat(dst, src, n) -> dst`.
+    StrAppendBounded,
+    /// `strstr(haystack, needle) -> match address or 0`.
+    StrFind,
+    /// `strtoul(s, end out or 0, base) -> value`; ERANGE in errno on overflow.
+    StrToUnsignedLong,
+    /// `__cxa_pure_virtual()`: never returns; the session stops.
+    PureVirtualCall,
+    /// `(buffer, size <= 64) -> 0`, filled from the installed entropy source.
+    RandomBytes,
+    /// `(tick out) -> 0`: microseconds since 0001-01-01, UTC.
+    RtcCurrentTick,
+    /// `(date out, zone minutes) -> 0`: the current date at a UTC offset.
+    RtcCurrentClock,
+    /// `(date, seconds out) -> 0 or a date error`: date to Unix seconds.
+    RtcDateToUnix,
+    /// `(date out, seconds) -> 0`: Unix seconds to a date.
+    RtcUnixToDate,
 }
+
+/// Bytes of the display buffer attribute record.
+pub const ATTRIBUTE_LEN: u32 = 24;
+/// Bytes of one buffer registration entry; its first 8 are the address.
+pub const BUFFER_ENTRY_LEN: u32 = 0x20;
+/// Bytes of the display flip status record.
+pub const FLIP_STATUS_LEN: u32 = 0x40;
+/// Bytes of a submission record.
+pub const SUBMISSION_LEN: u32 = 16;
+/// Bytes of the guest's command-buffer object (`services::commands`).
+pub const COMMAND_BUFFER_LEN: u32 = 0x38;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -261,10 +528,27 @@ const ATTRS: Arg = Arg::In {
     len: Len::Fixed(ATTR_LEN),
     null: Null::Allowed,
 };
+/// A 32-bit result word.
+const WORD32_OUT: Arg = Arg::Out {
+    len: Len::Fixed(4),
+    null: Null::Rejected,
+};
 /// A join's value destination; null means the value is not wanted.
 const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
+};
+/// A GPU submission record: commands address, dwords and flags.
+const SUBMISSION: Arg = Arg::In {
+    len: Len::Fixed(SUBMISSION_LEN),
+    null: Null::Rejected,
+};
+/// A guest command-buffer object, read and advanced by the builder services
+/// through service access; checked writable, never staged.
+const COMMAND_BUFFER: Arg = Arg::Buffer {
+    len: Len::Fixed(COMMAND_BUFFER_LEN),
+    null: Null::Rejected,
+    write: true,
 };
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
@@ -281,7 +565,14 @@ const SIZE: Ret = Ret::Int {
     width: Width::W64,
     signed: true,
 };
-/// A fixed-length output record that must not be null.
+/// A fixed-size guest record the provider reads.
+const fn record_in(len: u32) -> Arg {
+    Arg::In {
+        len: Len::Fixed(len),
+        null: Null::Rejected,
+    }
+}
+/// A fixed-size guest record the provider writes.
 const fn out(len: u32) -> Arg {
     Arg::Out {
         len: Len::Fixed(len),
@@ -291,12 +582,24 @@ const fn out(len: u32) -> Arg {
 const USER_OUT: Arg = out(4);
 const USER_LIST_OUT: Arg = out(USER_LIST_LEN as u32);
 const STATE_OUT: Arg = out(STATE_LEN as u32);
+const PARAM_IN: Arg = record_in(PARAM_LEN);
+const PARAM_OUT: Arg = out(PARAM_LEN);
+const SIZE_OUT: Arg = out(8);
+const ATTRS_IN: Arg = record_in(ATTRS_LEN);
+const PORT_PARAM_IN: Arg = record_in(PORT_PARAM_LEN);
+/// A context-library handle is 32 bits in guest memory.
+const AUDIO_HANDLE_OUT: Arg = out(4);
+const MEMORY_ARG: Arg = Arg::Buffer {
+    len: Len::Fixed(MEMORY as u32),
+    null: Null::Rejected,
+    write: true,
+};
 const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
     Signature { args, ret }
 }
 
 impl Service {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 126] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -360,10 +663,73 @@ impl Service {
         Self::MemoryProtect,
         Self::MemoryTypeProtect,
         Self::VirtualQuery,
+        Self::ModuleCleanupQueryHookSet,
+        Self::ModuleCleanupNoticeHookSet,
+        Self::ProcessArgc,
+        Self::ProcessArgv,
+        Self::KernelOpen,
+        Self::KernelClose,
+        Self::KernelRead,
+        Self::KernelPread,
+        Self::KernelLseek,
+        Self::QueuedResolve,
+        Self::QueuedResolveEach,
+        Self::QueuedStat,
+        Self::QueuedSubmit,
+        Self::QueuedSubmitResult,
+        Self::QueuedWait,
+        Self::CommandsCreate,
+        Self::CommandsDestroy,
+        Self::CommandsReset,
+        Self::CommandsSetBuffer,
+        Self::CommandsWriteLabel,
+        Self::ReadCommandsCreate,
+        Self::ReadCommandsDestroy,
+        Self::ReadCommandsFile,
+        Self::DisplayOpen,
+        Self::DisplayClose,
+        Self::DisplayOutputStatus,
+        Self::DisplaySetBufferAttribute,
+        Self::DisplayRegisterBuffers,
+        Self::DisplayUnregisterBuffers,
+        Self::DisplaySubmitFlip,
+        Self::DisplayFlipStatus,
+        Self::GpuSubmitDraw,
+        Self::GpuSubmitCompute,
+        Self::GpuDebugRegister,
+        Self::SleepMicros,
+        Self::EventQueueCreate,
+        Self::EventQueueDelete,
+        Self::EventQueueWait,
+        Self::DisplayAddFlipEvent,
+        Self::InputInformation,
+        Self::SplashHide,
+        Self::AudioOutSetVolume,
+        Self::AudioOutSetSpeakerMix,
+        Self::AudioCtxInitialize,
+        Self::AudioCtxResetParam,
+        Self::AudioCtxQueryMemory,
+        Self::AudioCtxCreate,
+        Self::AudioCtxSetAttributes,
+        Self::AudioCtxUserCreate,
+        Self::AudioCtxPortCreate,
+        Self::AudioCtxPortGetState,
+        Self::AudioCtxPortSetAttributes,
+        Self::AudioCtxAdvance,
+        Self::AudioCtxPush,
+        Self::AudioCtxPortDestroy,
+        Self::GpuCommandFlip,
+        Self::GpuCommandWaitSafe,
+        Self::GpuCommandEvent,
+        Self::GpuCommandNop,
+        Self::GpuCommandStall,
+        Self::GpuCommandSetNop,
+        Self::GpuCommandComputeEvent,
+        Self::GpuCommandComputeAcquire,
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
-    pub const NETWORK: [Self; 20] = [
+    pub const NETWORK: [Self; 24] = [
         Self::NetStateGet,
         Self::NetInfoGet,
         Self::NetCallbackRegister,
@@ -384,26 +750,94 @@ impl Service {
         Self::NpAuthRequestPoll,
         Self::NpAuthRequestAbort,
         Self::NpAuthRequestDelete,
+        Self::NpStateCallbackRegister,
+        Self::NpStateCallbackUnregister,
+        Self::NpCallbackCheck,
+        Self::NpAccountCountryGet,
+    ];
+    /// The save-data memory family (#135), kept apart like [`Self::NETWORK`].
+    pub const SAVE_DATA: [Self; 5] = [
+        Self::SaveDataInitialize,
+        Self::SaveDataTerminate,
+        Self::SaveDataMemorySetup,
+        Self::SaveDataMemoryGet,
+        Self::SaveDataMemorySet,
     ];
 
-    /// Every service: [`Self::ALL`], then [`Self::NETWORK`].
+    /// The support family (#139), kept apart like [`Self::NETWORK`].
+    pub const SUPPORT: [Self; 15] = [
+        Self::MemCopy,
+        Self::MemFill,
+        Self::StrLength,
+        Self::StrCompare,
+        Self::StrCompareBounded,
+        Self::StrCopyBounded,
+        Self::StrAppendBounded,
+        Self::StrFind,
+        Self::StrToUnsignedLong,
+        Self::PureVirtualCall,
+        Self::RandomBytes,
+        Self::RtcCurrentTick,
+        Self::RtcCurrentClock,
+        Self::RtcDateToUnix,
+        Self::RtcUnixToDate,
+    ];
+
+    /// Every service: [`Self::ALL`], [`Self::NETWORK`], [`Self::SAVE_DATA`],
+    /// then [`Self::SUPPORT`].
     pub fn each() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter().chain(Self::NETWORK)
+        Self::ALL
+            .into_iter()
+            .chain(Self::NETWORK)
+            .chain(Self::SAVE_DATA)
+            .chain(Self::SUPPORT)
     }
 
-    /// The authored file service a POSIX-convention file service runs, or
-    /// `None`. Both share one provider: descriptors, cursors, read-only
-    /// capabilities and canonical copy-out are the same. Only the error
-    /// answer differs: `-1` in the declared result width, with the code in
-    /// the calling thread's errno word (FreeBSD libc `__error()`), instead
-    /// of the negated code. Success never touches errno. O(1).
-    pub fn posix_file(self) -> Option<Self> {
+    /// Whether `queued` serves this service. O(1).
+    pub(crate) fn queued(self) -> bool {
+        matches!(
+            self,
+            Self::QueuedResolve
+                | Self::QueuedResolveEach
+                | Self::QueuedStat
+                | Self::QueuedSubmit
+                | Self::QueuedSubmitResult
+                | Self::QueuedWait
+                | Self::CommandsCreate
+                | Self::CommandsDestroy
+                | Self::CommandsReset
+                | Self::CommandsSetBuffer
+                | Self::CommandsWriteLabel
+                | Self::ReadCommandsCreate
+                | Self::ReadCommandsDestroy
+                | Self::ReadCommandsFile
+        )
+    }
+
+    /// The authored file service a bridged file service runs, and how the
+    /// bridge answers errors, or `None`. Both share one provider:
+    /// descriptors, cursors, read-only capabilities and canonical copy-out
+    /// are the same, and so is a success value. Only the error answer
+    /// differs from the authored negated code:
+    /// - [`Bridge::Posix`]: `-1` in the declared result width, with the code
+    ///   in the calling thread's errno word (FreeBSD libc `__error()`);
+    /// - [`Bridge::Status`]: the code's SCE status ([`Errno::status`]), with
+    ///   no errno write.
+    ///
+    /// O(1).
+    pub(crate) fn file_bridge(self) -> Option<(Self, Bridge)> {
+        use Bridge::{Posix, Status};
         Some(match self {
-            Self::PosixOpen => Self::FileOpen,
-            Self::PosixClose => Self::FileClose,
-            Self::PosixRead => Self::FileRead,
-            Self::PosixPread => Self::FilePread,
-            Self::PosixLseek => Self::FileSeek,
+            Self::PosixOpen => (Self::FileOpen, Posix),
+            Self::PosixClose => (Self::FileClose, Posix),
+            Self::PosixRead => (Self::FileRead, Posix),
+            Self::PosixPread => (Self::FilePread, Posix),
+            Self::PosixLseek => (Self::FileSeek, Posix),
+            Self::KernelOpen => (Self::FileOpen, Status),
+            Self::KernelClose => (Self::FileClose, Status),
+            Self::KernelRead => (Self::FileRead, Status),
+            Self::KernelPread => (Self::FilePread, Status),
+            Self::KernelLseek => (Self::FileSeek, Status),
             _ => return None,
         })
     }
@@ -495,18 +929,189 @@ impl Service {
             Self::NpAuthRequestPoll => "NpAuthRequestPoll",
             Self::NpAuthRequestAbort => "NpAuthRequestAbort",
             Self::NpAuthRequestDelete => "NpAuthRequestDelete",
+            Self::NpStateCallbackRegister => "NpStateCallbackRegister",
+            Self::NpStateCallbackUnregister => "NpStateCallbackUnregister",
+            Self::NpCallbackCheck => "NpCallbackCheck",
+            Self::NpAccountCountryGet => "NpAccountCountryGet",
+            Self::ModuleCleanupQueryHookSet => "ModuleCleanupQueryHookSet",
+            Self::ModuleCleanupNoticeHookSet => "ModuleCleanupNoticeHookSet",
+            Self::ProcessArgc => "ProcessArgc",
+            Self::ProcessArgv => "ProcessArgv",
+            Self::KernelOpen => "KernelOpen",
+            Self::KernelClose => "KernelClose",
+            Self::KernelRead => "KernelRead",
+            Self::KernelPread => "KernelPread",
+            Self::KernelLseek => "KernelLseek",
+            Self::QueuedResolve => "QueuedResolve",
+            Self::QueuedResolveEach => "QueuedResolveEach",
+            Self::QueuedStat => "QueuedStat",
+            Self::QueuedSubmit => "QueuedSubmit",
+            Self::QueuedSubmitResult => "QueuedSubmitResult",
+            Self::QueuedWait => "QueuedWait",
+            Self::CommandsCreate => "CommandsCreate",
+            Self::CommandsDestroy => "CommandsDestroy",
+            Self::CommandsReset => "CommandsReset",
+            Self::CommandsSetBuffer => "CommandsSetBuffer",
+            Self::CommandsWriteLabel => "CommandsWriteLabel",
+            Self::ReadCommandsCreate => "ReadCommandsCreate",
+            Self::ReadCommandsDestroy => "ReadCommandsDestroy",
+            Self::ReadCommandsFile => "ReadCommandsFile",
+            Self::DisplayOpen => "DisplayOpen",
+            Self::DisplayClose => "DisplayClose",
+            Self::DisplayOutputStatus => "DisplayOutputStatus",
+            Self::DisplaySetBufferAttribute => "DisplaySetBufferAttribute",
+            Self::DisplayRegisterBuffers => "DisplayRegisterBuffers",
+            Self::DisplayUnregisterBuffers => "DisplayUnregisterBuffers",
+            Self::DisplaySubmitFlip => "DisplaySubmitFlip",
+            Self::DisplayFlipStatus => "DisplayFlipStatus",
+            Self::GpuSubmitDraw => "GpuSubmitDraw",
+            Self::GpuSubmitCompute => "GpuSubmitCompute",
+            Self::GpuDebugRegister => "GpuDebugRegister",
+            Self::SleepMicros => "SleepMicros",
+            Self::EventQueueCreate => "EventQueueCreate",
+            Self::EventQueueDelete => "EventQueueDelete",
+            Self::EventQueueWait => "EventQueueWait",
+            Self::DisplayAddFlipEvent => "DisplayAddFlipEvent",
+            Self::InputInformation => "InputInformation",
+            Self::SplashHide => "SplashHide",
+            Self::AudioOutSetVolume => "AudioOutSetVolume",
+            Self::AudioOutSetSpeakerMix => "AudioOutSetSpeakerMix",
+            Self::AudioCtxInitialize => "AudioCtxInitialize",
+            Self::AudioCtxResetParam => "AudioCtxResetParam",
+            Self::AudioCtxQueryMemory => "AudioCtxQueryMemory",
+            Self::AudioCtxCreate => "AudioCtxCreate",
+            Self::AudioCtxSetAttributes => "AudioCtxSetAttributes",
+            Self::AudioCtxUserCreate => "AudioCtxUserCreate",
+            Self::AudioCtxPortCreate => "AudioCtxPortCreate",
+            Self::AudioCtxPortGetState => "AudioCtxPortGetState",
+            Self::AudioCtxPortSetAttributes => "AudioCtxPortSetAttributes",
+            Self::AudioCtxAdvance => "AudioCtxAdvance",
+            Self::AudioCtxPush => "AudioCtxPush",
+            Self::AudioCtxPortDestroy => "AudioCtxPortDestroy",
+            Self::GpuCommandFlip => "GpuCommandFlip",
+            Self::GpuCommandWaitSafe => "GpuCommandWaitSafe",
+            Self::GpuCommandEvent => "GpuCommandEvent",
+            Self::GpuCommandNop => "GpuCommandNop",
+            Self::GpuCommandStall => "GpuCommandStall",
+            Self::GpuCommandSetNop => "GpuCommandSetNop",
+            Self::GpuCommandComputeEvent => "GpuCommandComputeEvent",
+            Self::GpuCommandComputeAcquire => "GpuCommandComputeAcquire",
+            Self::SaveDataInitialize => "SaveDataInitialize",
+            Self::SaveDataTerminate => "SaveDataTerminate",
+            Self::SaveDataMemorySetup => "SaveDataMemorySetup",
+            Self::SaveDataMemoryGet => "SaveDataMemoryGet",
+            Self::SaveDataMemorySet => "SaveDataMemorySet",
+            Self::MemCopy => "MemCopy",
+            Self::MemFill => "MemFill",
+            Self::StrLength => "StrLength",
+            Self::StrCompare => "StrCompare",
+            Self::StrCompareBounded => "StrCompareBounded",
+            Self::StrCopyBounded => "StrCopyBounded",
+            Self::StrAppendBounded => "StrAppendBounded",
+            Self::StrFind => "StrFind",
+            Self::StrToUnsignedLong => "StrToUnsignedLong",
+            Self::PureVirtualCall => "PureVirtualCall",
+            Self::RandomBytes => "RandomBytes",
+            Self::RtcCurrentTick => "RtcCurrentTick",
+            Self::RtcCurrentClock => "RtcCurrentClock",
+            Self::RtcDateToUnix => "RtcDateToUnix",
+            Self::RtcUnixToDate => "RtcUnixToDate",
         }
     }
-    /// The service with exactly this stable name. O(|ALL| + |NETWORK|) bounded
+    /// The service with exactly this stable name. O(|ALL| + |NETWORK| + |SAVE_DATA| + |SUPPORT|) bounded
     /// comparisons.
     pub fn from_name(name: &[u8]) -> Option<Self> {
         Self::each().find(|s| s.name().as_bytes() == name)
     }
 
+    /// The teardown hook this service registers, if it is one.
+    pub(super) const fn teardown_hook(self) -> Option<TeardownHook> {
+        match self {
+            Self::ThreadExitHookSet => Some(TeardownHook::Thread),
+            Self::ModuleCleanupQueryHookSet => Some(TeardownHook::Query),
+            Self::ModuleCleanupNoticeHookSet => Some(TeardownHook::Notice),
+            _ => None,
+        }
+    }
+
+    /// Whether a service that is not a file bridge answers errors in the
+    /// POSIX convention ([`Bridge::Posix`]): the kernel sleep and event
+    /// queue calls, like the queued-read kernel calls. O(1).
+    pub(crate) fn posix(self) -> bool {
+        matches!(
+            self,
+            Self::SleepMicros
+                | Self::EventQueueCreate
+                | Self::EventQueueDelete
+                | Self::EventQueueWait
+        )
+    }
+
+    /// Whether this is a GPU submission or display service, run over the
+    /// installed GPU provider. O(1). The debug registration needs none.
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::DisplayOpen
+                | Self::DisplayClose
+                | Self::DisplayOutputStatus
+                | Self::DisplaySetBufferAttribute
+                | Self::DisplayRegisterBuffers
+                | Self::DisplayUnregisterBuffers
+                | Self::DisplaySubmitFlip
+                | Self::DisplayFlipStatus
+                | Self::GpuSubmitDraw
+                | Self::GpuSubmitCompute
+        )
+    }
+
+    /// Whether this is a context-library call, whose guest faults stop the
+    /// session instead of answering an errno (no status of that library is
+    /// established).
+    fn context(self) -> bool {
+        matches!(super::catalog::family(self), Self::AudioCtxInitialize)
+    }
+
+    /// Whether this is a command-buffer builder service, which writes guest
+    /// memory only and needs no provider. O(1).
+    pub const fn is_command(self) -> bool {
+        matches!(
+            self,
+            Self::GpuCommandFlip
+                | Self::GpuCommandWaitSafe
+                | Self::GpuCommandEvent
+                | Self::GpuCommandNop
+                | Self::GpuCommandStall
+                | Self::GpuCommandSetNop
+                | Self::GpuCommandComputeEvent
+                | Self::GpuCommandComputeAcquire
+        )
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
-    fn path_arg(self, i: usize) -> bool {
-        matches!(self, Self::FileOpen | Self::PathStat) && i == 0
+    pub(super) fn path_arg(self, i: usize) -> bool {
+        matches!(
+            self,
+            Self::FileOpen | Self::PathStat | Self::QueuedResolve | Self::QueuedResolveEach
+        ) && i == 0
+    }
+
+    /// Whether this service answers a decoded console call site whose error
+    /// convention is unproven: every error, a bad-argument fault included,
+    /// is then refused (`Error::UnsupportedProfile`) rather than answered
+    /// with an invented code. Success, where there is one, is 0. The open,
+    /// read and information sites branch on any failure, and the close site
+    /// ignores its answer, so those errors are answered.
+    fn refuses_errors(self) -> bool {
+        matches!(
+            self,
+            Self::UserInitialize
+                | Self::UserInitial
+                | Self::UserList
+                | Self::SplashHide
+                | Self::InputInitialize
+        )
     }
 
     /// The declared System V signature. O(1).
@@ -515,11 +1120,17 @@ impl Service {
             Self::FileOpen => signature(&[PATH, U32], STATUS),
             // C `int` flags; a mode in the variadic third register is never
             // consumed, since creation is EROFS on the read-only mounts.
-            Self::PosixOpen => signature(&[PATH, I32], STATUS),
-            Self::FileClose | Self::PosixClose => signature(&[I32], STATUS),
-            Self::FileRead | Self::PosixRead => signature(&[I32, DESTINATION, U64], SIZE),
-            Self::FilePread | Self::PosixPread => signature(&[I32, DESTINATION, U64, I64], SIZE),
-            Self::FileSeek | Self::PosixLseek => signature(&[I32, I64, I32], SIZE),
+            Self::PosixOpen | Self::KernelOpen => signature(&[PATH, I32], STATUS),
+            Self::FileClose | Self::PosixClose | Self::KernelClose => signature(&[I32], STATUS),
+            Self::FileRead | Self::PosixRead | Self::KernelRead => {
+                signature(&[I32, DESTINATION, U64], SIZE)
+            }
+            Self::FilePread | Self::PosixPread | Self::KernelPread => {
+                signature(&[I32, DESTINATION, U64, I64], SIZE)
+            }
+            Self::FileSeek | Self::PosixLseek | Self::KernelLseek => {
+                signature(&[I32, I64, I32], SIZE)
+            }
             Self::FileStat => signature(&[I32, RECORD], STATUS),
             Self::PathStat => signature(&[PATH, RECORD], STATUS),
             Self::EventCreate => signature(&[HANDLE_OUT, U32, U32], STATUS),
@@ -534,7 +1145,9 @@ impl Service {
             Self::ThreadCreate => signature(&[U64, U64, ATTRS], SIZE),
             Self::ThreadExit => signature(&[U64], Ret::Void),
             Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
-            Self::ThreadSelf | Self::ErrnoLocation => signature(&[], WORD),
+            Self::ThreadSelf | Self::ErrnoLocation | Self::ProcessArgv => signature(&[], WORD),
+            // C `int`, like the count the entry's CRT reads.
+            Self::ProcessArgc => signature(&[], STATUS),
             Self::KeyCreate => signature(&[U64], STATUS),
             Self::KeyDelete => signature(&[I32], STATUS),
             Self::KeySetValue => signature(&[I32, U64], STATUS),
@@ -543,23 +1156,49 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
-            Self::ThreadExitHookSet => signature(&[U64], STATUS),
+            Self::ThreadExitHookSet
+            | Self::ModuleCleanupQueryHookSet
+            | Self::ModuleCleanupNoticeHookSet => signature(&[U64], STATUS),
             Self::SystemModuleLoad | Self::SystemModuleUnload => signature(&[U32], STATUS),
             // Path or handle, argument count, argument vector, flags, options
             // and result pointer, as raw words: they are never decoded.
             Self::ImageLoadStart => signature(&[U64, U64, U64, U32, U64, U64], STATUS),
             Self::ImageStopUnload => signature(&[I32, U64, U64, U32, U64, U64], STATUS),
-            Self::UserInitialize | Self::InputInitialize => signature(&[], STATUS),
+            Self::UserInitialize => signature(&[U64], STATUS),
+            Self::InputInitialize | Self::SplashHide => signature(&[], STATUS),
             Self::UserInitial => signature(&[USER_OUT], STATUS),
             Self::UserList => signature(&[USER_LIST_OUT], STATUS),
-            Self::InputOpen => signature(&[U32], SIZE),
-            Self::InputClose => signature(&[U64], STATUS),
-            Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
-            Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
+            Self::InputOpen => signature(&[I32, I32, I32, U64], SIZE),
+            Self::InputClose => signature(&[I32], STATUS),
+            Self::InputRead => signature(&[I32, STATE_OUT], STATUS),
+            Self::InputInformation => signature(&[I32, U64], STATUS),
+            Self::AudioOutOpen => signature(&[I32, I32, I32, U32, U32, U32], STATUS),
             // The granule length comes from the port's format, so the
             // address is decoded as a number and checked when copied.
-            Self::AudioOutOutput => signature(&[U64, U64], STATUS),
-            Self::AudioOutClose => signature(&[U64], STATUS),
+            Self::AudioOutOutput => signature(&[I32, U64], STATUS),
+            Self::AudioOutClose => signature(&[I32], STATUS),
+            // No volume is applied (see `AudioOutSetVolume` in `answer`),
+            // so the array address is never read.
+            Self::AudioOutSetVolume => signature(&[I32, I32, U64], STATUS),
+            Self::AudioOutSetSpeakerMix => signature(&[I32, I32], STATUS),
+            Self::AudioCtxInitialize => signature(&[], STATUS),
+            Self::AudioCtxResetParam => signature(&[PARAM_OUT], STATUS),
+            Self::AudioCtxQueryMemory => signature(&[PARAM_IN, SIZE_OUT], STATUS),
+            // Validate only the fixed work area, even for an invalid size.
+            Self::AudioCtxCreate => {
+                signature(&[PARAM_IN, MEMORY_ARG, U64, AUDIO_HANDLE_OUT], STATUS)
+            }
+            Self::AudioCtxSetAttributes => signature(&[U32, ATTRS_IN, U32], STATUS),
+            // Only a create that issues a handle uses its output pointer.
+            Self::AudioCtxUserCreate => signature(&[I32, U64], STATUS),
+            Self::AudioCtxPortCreate => signature(&[U32, PORT_PARAM_IN, U64], STATUS),
+            // The state record is not decoded, so its address is not read.
+            Self::AudioCtxPortGetState => signature(&[U32, U64], STATUS),
+            // The entries' length follows from the count, so their address
+            // is decoded as a number and checked once the count is.
+            Self::AudioCtxPortSetAttributes => signature(&[U32, U64, U32], STATUS),
+            Self::AudioCtxAdvance | Self::AudioCtxPortDestroy => signature(&[U32], STATUS),
+            Self::AudioCtxPush => signature(&[U32, U32], STATUS),
             // #131: pointers are plain 64-bit addresses the provider checks
             // and copies itself, so a bad pointer is a guest fault, not EFAULT.
             Self::DirectAllocate => signature(&[I64, I64, U64, U64, I32, U64], STATUS),
@@ -585,18 +1224,132 @@ impl Service {
             | Self::NpOnlineIdGet
             | Self::NpAccountIdGet
             | Self::NpRequestPoll
-            | Self::NpAuthRequestPoll => signature(&[I32, U64], STATUS),
+            | Self::NpAuthRequestPoll
+            | Self::NpAccountCountryGet => signature(&[I32, U64], STATUS),
             Self::NetCallbackRegister => signature(&[U64, U64, U64], STATUS),
+            Self::NpStateCallbackRegister => signature(&[U64, U64], STATUS),
             Self::NetCallbackUnregister
             | Self::NpRequestDelete
             | Self::NpRequestAbort
             | Self::NpAuthRequestAbort
-            | Self::NpAuthRequestDelete => signature(&[I32], STATUS),
-            Self::NetCallbackCheck => signature(&[], STATUS),
+            | Self::NpAuthRequestDelete
+            | Self::NpStateCallbackUnregister => signature(&[I32], STATUS),
+            Self::NetCallbackCheck | Self::NpCallbackCheck => signature(&[], STATUS),
             Self::NpReachabilityCheck => signature(&[I32, I32], STATUS),
             Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
             Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
             Self::NpAuthIdTokenGet => signature(&[I32, U64, U64], STATUS),
+            // The parameter must be null and is never dereferenced.
+            Self::DisplayOpen => signature(&[I32, I32, I32, U64], STATUS),
+            Self::DisplayClose => signature(&[I32], STATUS),
+            // The output status record's layout is not decoded, so its
+            // address is a number that is never dereferenced.
+            Self::DisplayOutputStatus => signature(&[I32, U64], STATUS),
+            Self::DisplaySetBufferAttribute => signature(
+                &[
+                    Arg::Out {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U64,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            // The entries are read by the service once the count is checked.
+            Self::DisplayRegisterBuffers => signature(
+                &[
+                    I32,
+                    I32,
+                    I32,
+                    U64,
+                    I32,
+                    Arg::In {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            Self::DisplayUnregisterBuffers => signature(&[I32, I32], STATUS),
+            Self::DisplaySubmitFlip => signature(&[I32, I32, I32, I64], STATUS),
+            Self::DisplayFlipStatus => signature(
+                &[
+                    I32,
+                    Arg::Out {
+                        len: Len::Fixed(FLIP_STATUS_LEN),
+                        null: Null::Rejected,
+                    },
+                ],
+                STATUS,
+            ),
+            // The commands the record names are decoded from canonical
+            // memory by the provider, not marshalled.
+            Self::GpuSubmitDraw => signature(&[SUBMISSION], STATUS),
+            Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
+            // No argument is read: the registration has no effect.
+            Self::GpuDebugRegister => signature(&[], STATUS),
+            Self::SleepMicros => signature(&[U32], STATUS),
+            // The name is a label, never dereferenced.
+            Self::EventQueueCreate => signature(&[HANDLE_OUT, U64], STATUS),
+            Self::EventQueueDelete => signature(&[U64], STATUS),
+            // No event record is written, so the events address is a number.
+            Self::EventQueueWait => signature(
+                &[
+                    U64,
+                    U64,
+                    I32,
+                    WORD32_OUT,
+                    Arg::In {
+                        len: Len::Fixed(4),
+                        null: Null::Allowed,
+                    },
+                ],
+                STATUS,
+            ),
+            Self::DisplayAddFlipEvent => signature(&[U64, I32, U64], STATUS),
+            // A builder answers a guest address, never an error.
+            Self::GpuCommandFlip => signature(&[COMMAND_BUFFER, I32, I32, I32, I64], WORD),
+            Self::GpuCommandWaitSafe => signature(&[COMMAND_BUFFER, I32, I32], WORD),
+            Self::GpuCommandEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandNop => signature(&[COMMAND_BUFFER, U32], WORD),
+            Self::GpuCommandStall => signature(&[COMMAND_BUFFER], WORD),
+            // The address is checked by the service, for the NOPs' length.
+            Self::GpuCommandSetNop => signature(&[U64, U32], WORD),
+            Self::GpuCommandComputeEvent => signature(&[COMMAND_BUFFER, U32, U32], WORD),
+            Self::GpuCommandComputeAcquire => {
+                signature(&[COMMAND_BUFFER, U32, U64, U64, U32], WORD)
+            }
+            // Save data (#135): record pointers as plain integers; each
+            // provider checks its own nulls and copies its own records.
+            Self::SaveDataInitialize | Self::SaveDataMemoryGet | Self::SaveDataMemorySet => {
+                signature(&[U64], STATUS)
+            }
+            Self::SaveDataTerminate => signature(&[], STATUS),
+            Self::SaveDataMemorySetup => signature(&[U64, U64], STATUS),
+            // Support (#139): plain integers, so decoding never faults and
+            // each provider checks and copies its own pointers.
+            Self::MemCopy | Self::StrCopyBounded | Self::StrAppendBounded => {
+                signature(&[U64, U64, U64], WORD)
+            }
+            Self::MemFill => signature(&[U64, I32, U64], WORD),
+            Self::StrLength => signature(&[U64], WORD),
+            Self::StrCompare => signature(&[U64, U64], STATUS),
+            Self::StrCompareBounded => signature(&[U64, U64, U64], STATUS),
+            Self::StrFind => signature(&[U64, U64], WORD),
+            Self::StrToUnsignedLong => signature(&[U64, U64, I32], WORD),
+            Self::PureVirtualCall => signature(&[], Ret::Void),
+            Self::RandomBytes | Self::RtcDateToUnix => signature(&[U64, U64], STATUS),
+            Self::RtcCurrentTick => signature(&[U64], STATUS),
+            Self::RtcCurrentClock => signature(&[U64, I32], STATUS),
+            Self::RtcUnixToDate => signature(&[U64, I64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -604,6 +1357,24 @@ impl Service {
                 }],
                 WORD,
             ),
+            // Counted arrays are copied by `queued`; the last word is opaque.
+            Self::QueuedResolve | Self::QueuedResolveEach => {
+                signature(&[PATH, U64, U32, U64, U64, U64], STATUS)
+            }
+            Self::QueuedStat => signature(&[U32, U64], STATUS),
+            Self::QueuedSubmit => signature(&[U64, U32], STATUS),
+            Self::QueuedSubmitResult => signature(&[U64, U32, WORD32_OUT, WORD32_OUT], STATUS),
+            Self::QueuedWait => signature(&[U32], STATUS),
+            // A command buffer object is a key, never dereferenced.
+            Self::CommandsCreate | Self::CommandsDestroy | Self::CommandsReset => {
+                signature(&[U64], STATUS)
+            }
+            Self::CommandsSetBuffer => signature(&[U64, U64, U64], STATUS),
+            Self::CommandsWriteLabel => signature(&[U64, U64, U64, U32], STATUS),
+            Self::ReadCommandsCreate | Self::ReadCommandsDestroy => {
+                signature(&[U64, U64, U64], STATUS)
+            }
+            Self::ReadCommandsFile => signature(&[U64, U64, U64, U32, U64, U64, U64], STATUS),
         }
     }
     /// An implemented provider of this service under `key`.
@@ -665,13 +1436,19 @@ pub struct Dispatcher {
     /// The same session the host reader pool wakes. Provider state never moves
     /// between coordinators, even when their guest addresses match.
     owner: Notifier,
+    /// The admitted startup owner whose service list built the import table
+    /// (`crate::startup`); 0 for [`Self::new`].
+    startup_owner: u64,
     /// `ImportId` -> service; `None` for a weak import bound to a
     /// diagnostic trap, which stops the session when called.
     by_import: Box<[Option<Service>]>,
     // Stop reader threads before dropping the handles their jobs use.
     reads: Reads,
     files: Files,
+    queued: Queued,
     sync: Objects,
+    /// The event queues each display's flips trigger.
+    flips: Flips,
     process_exit: Option<ProcessExit>,
     /// System-module activations; qualifies nothing until a table is attached.
     modules: SystemModules,
@@ -683,6 +1460,18 @@ pub struct Dispatcher {
     vm: Option<Vm>,
     /// Offline network registrations and requests (#138): fixed tables.
     network: Network,
+    /// The root entry's argument block (argc; argv at +8), the only source
+    /// the argument getters answer from. `None` without one: a getter call
+    /// then stops the session rather than invent arguments.
+    arguments: Option<GuestVa>,
+    /// The GPU submission and display provider, once installed.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<super::gpu::Gpu>>,
+    /// Save-data memory slots (#135); no store until
+    /// [`Dispatcher::install_save_store`].
+    save_data: SaveMemory,
+    /// The random-bytes source (#139); none until [`Self::install_entropy`].
+    entropy: Option<Box<dyn Entropy>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -719,9 +1508,13 @@ pub(super) fn int(args: &Args, i: usize) -> Result<i64, Error> {
         _ => Err(Error::Host),
     }
 }
+/// The open call's port types (public declaration values): the main
+/// output, and a controller speaker, which has no host device.
+const PORT_MAIN: i64 = 0;
+const PORT_CONTROLLER_SPEAKER: i64 = 4;
 
 impl Dispatcher {
-    pub(super) fn check_start<P: MemoryPort>(
+    pub(crate) fn check_start<P: MemoryPort>(
         &self,
         coordinator: &Coordinator<P>,
     ) -> Result<(), Error> {
@@ -768,6 +1561,50 @@ impl Dispatcher {
                 (Status::Unsupported, _) => return Err(DispatchError::Binding(import)),
             };
         }
+        Self::with_imports(by_import, 0, files, clock, limits, reads)
+    }
+
+    /// The import table of an admitted startup owner (`crate::startup`): import
+    /// `i` is `services[i]`, each one resolved from its exact catalog token,
+    /// then `traps` deferred-stop imports that stop the session when called
+    /// (`MissingImport`). Every other part is as [`Self::new`]. O(I) for I
+    /// imports.
+    pub(crate) fn linked(
+        startup_owner: u64,
+        services: &[Service],
+        traps: usize,
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        let len = services
+            .len()
+            .checked_add(traps)
+            .ok_or(DispatchError::Allocation)?;
+        let mut by_import = table(len, None)?;
+        for (slot, &service) in by_import.iter_mut().zip(services) {
+            *slot = Some(service);
+        }
+        Self::with_imports(by_import, startup_owner, files, clock, limits, reads)
+    }
+
+    /// The startup owner this dispatcher's import table came from; 0 if none.
+    pub(crate) fn startup_owner(&self) -> u64 {
+        self.startup_owner
+    }
+
+    fn with_imports(
+        by_import: Box<[Option<Service>]>,
+        startup_owner: u64,
+        files: Services,
+        clock: GuestClock,
+        limits: Limits,
+        reads: ReadPath,
+    ) -> Result<Self, DispatchError> {
+        if !reads.limits.valid() {
+            return Err(DispatchError::Limits);
+        }
         let process_exit = by_import
             .iter()
             .any(|service| {
@@ -779,17 +1616,25 @@ impl Dispatcher {
             .then(ProcessExit::new);
         Ok(Self {
             owner: reads.notifier.clone(),
+            startup_owner,
             by_import,
             reads: Reads::new(reads.limits, &files, reads.notifier)
                 .map_err(|_| DispatchError::Thread)?,
             files: Files::new(files),
+            queued: Queued::default(),
             sync: Objects::new(clock, limits),
+            flips: Flips::default(),
             process_exit,
             modules: SystemModules::unissued(),
             local: Local::new(Profile::default(), None),
             audio: None,
             vm: None,
             network: Network::new(),
+            arguments: None,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+            save_data: SaveMemory::new(),
+            entropy: None,
         })
     }
 
@@ -811,7 +1656,8 @@ impl Dispatcher {
     }
 
     /// Supplies the session's local users and input source. Without it
-    /// there is no user (ENOENT) and no input source (ENODEV). Call it
+    /// there is no user (the user calls are refused) and no input source
+    /// (ENODEV). Call it
     /// before the first guest call: it replaces all user and device state.
     pub fn set_local(&mut self, local: Local) {
         self.local = local;
@@ -834,6 +1680,18 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Installs the host entropy source `RandomBytes` fills from (#139).
+    /// Without one, a random-bytes call stops the session
+    /// (`UnsupportedProfile`); it never answers with invented bytes. A
+    /// second install replaces nothing and is `Duplicate(0)`.
+    pub fn install_entropy(&mut self, entropy: Box<dyn Entropy>) -> Result<(), DispatchError> {
+        if self.entropy.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.entropy = Some(entropy);
+        Ok(())
+    }
+
     /// Gives the memory services (#131) their state. Without it a memory
     /// service call stops the session (`UnsupportedProfile`). The Vm's
     /// Memory must be the session's canonical Memory; every call checks it.
@@ -844,6 +1702,77 @@ impl Dispatcher {
     /// The memory services' state, for inspection.
     pub fn memory_services(&self) -> Option<&Vm> {
         self.vm.as_ref()
+    }
+
+    /// Installs the GPU provider the GPU submission and display services
+    /// run on, with the binding's pixel-format words: each guest format
+    /// word the attribute service accepts and the provider format it names.
+    /// Without a provider, such a call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. Each call checks
+    /// that the provider's canonical memory is the session's. A second
+    /// install replaces nothing and is `Duplicate(0)`; a repeated format
+    /// word is `Duplicate(i)` for its entry, and more than
+    /// [`super::MAX_FORMATS`] words or a zero word is `Limits`.
+    #[cfg(feature = "gpu")]
+    pub fn install_gpu(
+        &mut self,
+        provider: nw_vulkan::provider::Provider,
+        formats: &[(u64, nw_vulkan::provider::PixelFormat)],
+    ) -> Result<(), DispatchError> {
+        if self.gpu.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.gpu = Some(Box::new(super::gpu::Gpu::new(provider, formats)?));
+        Ok(())
+    }
+
+    /// Runs a GPU submission or display service over the installed
+    /// provider (`super::gpu`).
+    #[cfg(feature = "gpu")]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        service: Service,
+        request: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        let gpu = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
+        super::gpu::serve(gpu, coordinator, sealed, service, request)
+    }
+    /// Whether `display` is open on the installed provider; without one the
+    /// call stops the session, as every display service does. O(1).
+    #[cfg(feature = "gpu")]
+    fn display_open(&self, display: u32) -> Result<bool, Error> {
+        let gpu = self.gpu.as_deref().ok_or(Error::UnsupportedProfile)?;
+        Ok(gpu.provider.is_open(display))
+    }
+    /// Without the `gpu` feature no display can be open.
+    #[cfg(not(feature = "gpu"))]
+    fn display_open(&self, _: u32) -> Result<bool, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+    /// Without the `gpu` feature no provider can be installed.
+    #[cfg(not(feature = "gpu"))]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        _: &Coordinator<P>,
+        _: &mut Sealed,
+        _: Service,
+        _: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        Err(Error::UnsupportedProfile)
+    }
+
+    /// Installs the durable host store the save-data memory services use
+    /// (#135). Without one, a setup stops the session (`UnsupportedProfile`);
+    /// no save ever succeeds without durable storage. A second install
+    /// replaces nothing and is `Duplicate(0)`.
+    pub fn install_save_store(&mut self, store: SaveStore) -> Result<(), DispatchError> {
+        if self.save_data.install(store) {
+            Ok(())
+        } else {
+            Err(DispatchError::Duplicate(0))
+        }
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -962,7 +1891,7 @@ impl Dispatcher {
                         spawn.joinable,
                     );
                     // A hook is registered: this thread's end must run it.
-                    if self.sync.threads.hook.is_some() {
+                    if self.sync.threads.thread_hook().is_some() {
                         coordinator.call_at_exit(sealed, started.participant)?;
                     }
                     Ok(spawn.handle.raw())
@@ -1002,6 +1931,20 @@ impl Dispatcher {
     pub fn network_live(&self) -> (usize, usize, usize) {
         self.network.live()
     }
+    /// Save-data memory state (#135): (initialized, prepared live slots).
+    pub fn save_data_live(&self) -> (bool, usize) {
+        self.save_data.live()
+    }
+    /// Host bytes held by save-data memory slots.
+    #[cfg(test)]
+    pub(super) fn save_data_held(&self) -> usize {
+        self.save_data.held()
+    }
+    /// Live account-state callback registrations, owed state deliveries of
+    /// both callback libraries, and checks delivering now.
+    pub fn network_callbacks(&self) -> (usize, usize, usize) {
+        self.network.callbacks_live()
+    }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
         self.files.open_count()
@@ -1020,6 +1963,11 @@ impl Dispatcher {
     #[cfg(test)]
     pub(super) fn hold_reads(&mut self, held: bool) {
         self.reads.hooks.held = held;
+    }
+    /// Calls blocked until a queued submission has run.
+    #[cfg(test)]
+    pub(super) fn queued_waits(&self) -> usize {
+        self.queued.waits()
     }
     /// Seeks blocked behind a read at their descriptor offset.
     #[cfg(test)]
@@ -1070,6 +2018,7 @@ impl Dispatcher {
         self.sync.waits.has_ready()
             || self.reads.has_ready()
             || self.audio.as_ref().is_some_and(Audio::has_ready)
+            || self.queued.has_ready()
     }
     /// Removes every blocked wait and read and returns their tokens. For
     /// after `Coordinator::cancel`, `close` or `abort` only (see
@@ -1082,6 +2031,7 @@ impl Dispatcher {
         if let Some(audio) = &mut self.audio {
             tokens.extend(audio.drain());
         }
+        tokens.extend(self.queued.drain());
         Ok(tokens)
     }
 
@@ -1126,26 +2076,55 @@ impl Dispatcher {
         machine: Option<&Machine>,
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
-        match call {
-            Call::Import(request)
-                if self.service(request.import) == Some(Service::ThreadExitHookSet) =>
-            {
-                let machine = machine.ok_or(Error::UnsupportedProfile)?;
-                machine.check_session(coordinator)?;
-                return self.set_thread_hook(
-                    coordinator,
-                    sealed,
-                    participant,
-                    machine,
-                    GuestVa(request.args[0]),
-                );
+        // A network check delivering on this thread is its innermost
+        // callback sequence: its `Returned` comes first, and calls that
+        // would start another sequence inside a network callback (thread or
+        // process exit) are refused, their console behaviour there being
+        // unverified. A nested check is refused by `Network::check`.
+        if self.network.delivering(participant) {
+            match call {
+                Call::Returned { .. } => {
+                    let next = self.network.returned(participant)?;
+                    coordinator.respond(sealed, participant, next.reply)?;
+                    self.network.commit(next);
+                    return Ok(());
+                }
+                Call::Import(request)
+                    if matches!(
+                        self.service(request.import),
+                        Some(Service::ThreadExit | Service::CxaExitFinalize)
+                    ) =>
+                {
+                    return Err(Error::UnsupportedProfile);
+                }
+                // The coordinator posts no exit call inside a callback.
+                Call::Exiting { .. } => return Err(Error::OutOfOrder),
+                Call::Import(_) => {}
             }
-            // Whether process exit runs the hook for the main thread is
-            // unproven: refuse before any process callback runs.
-            Call::Exiting { .. } if self.sync.threads.hooked_main(participant)? => {
-                return Err(Error::UnsupportedProfile);
-            }
-            _ => {}
+        }
+        if let Call::Import(request) = call
+            && let Some(kind) = self
+                .service(request.import)
+                .and_then(Service::teardown_hook)
+        {
+            let machine = machine.ok_or(Error::UnsupportedProfile)?;
+            machine.check_session(coordinator)?;
+            return self.set_teardown_hook(
+                coordinator,
+                sealed,
+                participant,
+                machine,
+                kind,
+                GuestVa(request.args[0]),
+            );
+        }
+        // Whether process exit runs a registered teardown hook (for the main
+        // thread, or for module cleanup) is unproven: refuse before any
+        // process callback runs.
+        if let Call::Exiting { .. } = call
+            && self.sync.threads.hooked_main(participant)?
+        {
+            return Err(Error::UnsupportedProfile);
         }
         if let Some(process) = &mut self.process_exit
             && process.main.is_some()
@@ -1212,32 +2191,43 @@ impl Dispatcher {
         coordinator.respond(sealed, participant, step)
     }
 
-    /// Records the thread teardown hook. Only one non-null registration of
-    /// admitted guest code is supported: a null hook and any second
-    /// registration (replacement, clearing or the same value) are
-    /// `UnsupportedProfile`, because those rules are unproven. Every live
-    /// thread still in the roster gets an exit call, so the hook runs on
-    /// its later end (and the main thread's return is refused before any
-    /// process callback runs); a thread whose end is already on its way
-    /// ended before the hook existed. O(P log T) for P participant slots.
-    fn set_thread_hook<P: MemoryPort>(
+    /// Records the teardown hook `kind`. Only one non-null registration of
+    /// admitted guest code per kind is supported: a null
+    /// hook and any second registration (replacement, clearing or the same
+    /// value) are `UnsupportedProfile`, because those rules are unproven.
+    ///
+    /// Registration arms threads ([`Threads::arm`](super::threads::Threads::arm)):
+    /// the thread hook arms every live thread still in the roster, so the
+    /// hook runs on its later end; a module cleanup hook, never called here,
+    /// arms only the main thread. Either way the main thread's return is
+    /// then refused before any process callback runs. O(P log T) for P
+    /// participant slots.
+    fn set_teardown_hook<P: MemoryPort>(
         &mut self,
         coordinator: &Coordinator<P>,
         sealed: &mut Sealed,
         participant: ParticipantId,
         machine: &Machine,
+        kind: TeardownHook,
         hook: GuestVa,
     ) -> Result<(), Error> {
+        if !kind.arms_workers()
+            && self
+                .process_exit
+                .as_ref()
+                .is_some_and(ProcessExit::main_return_started)
+        {
+            return Err(Error::UnsupportedProfile);
+        }
         let threads = &mut self.sync.threads;
         threads.caller(participant)?;
-        if hook.0 == 0 || threads.hook.is_some() {
+        if hook.0 == 0 || threads.hooks[kind as usize].is_some() {
             return Err(Error::UnsupportedProfile);
         }
         machine.check_entry(hook)?;
-        threads.arm(|slot| coordinator.call_at_exit(sealed, slot))?;
-        let reply = Service::ThreadExitHookSet.signature().ret.reply(0);
-        coordinator.respond(sealed, participant, reply)?;
-        threads.hook = Some(hook);
+        threads.arm(kind, |slot| coordinator.call_at_exit(sealed, slot))?;
+        coordinator.respond(sealed, participant, STATUS.reply(0))?;
+        threads.hooks[kind as usize] = Some(hook);
         Ok(())
     }
 
@@ -1254,6 +2244,12 @@ impl Dispatcher {
             process.main = Some((participant, handle));
         }
         Ok(())
+    }
+
+    /// Only the dedicated Machine session names the root entry's argument
+    /// block, once, before the root runs.
+    pub(super) fn bind_arguments(&mut self, block: Option<GuestVa>) {
+        self.arguments = block;
     }
 
     /// The session binds resolver authority from the exact GuestThread it just
@@ -1276,8 +2272,10 @@ impl Dispatcher {
     /// [`Coordinator::respond`] (a value or a negated guest error) or, for
     /// a wait that cannot finish now, [`Coordinator::block`]. `Err` is a
     /// host failure that the driver answers with [`Coordinator::abort`]:
-    /// an unbound import or a diagnostic trap (`MissingImport`), a copy
-    /// failure, contention or a kernel failure. O(1) dispatch, then the
+    /// an unbound import or a diagnostic trap (`MissingImport`), an error
+    /// of a service that [refuses errors](Service::refuses_errors)
+    /// (`UnsupportedProfile`), a copy failure, contention or a kernel
+    /// failure. O(1) dispatch, then the
     /// provider's cost.
     fn serve<P: MemoryPort + 'static>(
         &mut self,
@@ -1294,13 +2292,45 @@ impl Dispatcher {
             let rax = vm_calls::serve(vm, coordinator, sealed, service, &request)?;
             return coordinator.respond(sealed, participant, signature.ret.reply(rax));
         }
-        // A POSIX file service runs its authored provider and answers errors
-        // through the caller's errno word, which outlives a blocked call.
-        let (service, posix) = match service.posix_file() {
-            Some(file) => (file, Some(GuestVa(self.sync.threads.errno(participant)?))),
-            None => (service, None),
+        if service.queued() {
+            let errno = GuestVa(self.sync.threads.errno(participant)?);
+            let call = super::queued::Call {
+                participant,
+                service,
+                request: &request,
+                errno,
+            };
+            return self
+                .queued
+                .serve(&mut self.files, coordinator, sealed, call);
+        }
+        // A bridged file service runs its authored provider and answers
+        // errors in its own convention; a POSIX caller's errno word outlives
+        // a blocked call. The kernel sleep and queue calls answer in the POSIX
+        // convention too.
+        let (service, convention) = match service.file_bridge() {
+            Some((file, Bridge::Posix)) => (
+                file,
+                Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
+            ),
+            Some((file, Bridge::Status)) => (file, Convention::Status),
+            None if service.posix() => (
+                service,
+                Convention::Posix(GuestVa(self.sync.threads.errno(participant)?)),
+            ),
+            None => (service, Convention::Negated),
         };
         let answer = match service {
+            // Owed state events run as guest callbacks on this thread; the
+            // check answers 0 after the last (`Network::check`).
+            Service::NetCallbackCheck | Service::NpCallbackCheck => {
+                let next = self
+                    .network
+                    .check(participant, service, self.local.first_user())?;
+                coordinator.respond(sealed, participant, next.reply)?;
+                self.network.commit(next);
+                return Ok(());
+            }
             // Refused without entering guest access: no argument is read.
             Service::ImageLoadStart => {
                 return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
@@ -1310,6 +2340,8 @@ impl Dispatcher {
                     self.modules.image(Image::StopUnload),
                 ));
             }
+            // Itanium C++ ABI: it never returns. No argument is read.
+            Service::PureVirtualCall => return Err(Error::PureVirtualCall),
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
                 // before taking the pool lock (thread admission takes pool first).
@@ -1352,7 +2384,10 @@ impl Dispatcher {
                         Ok(args) => args,
                         Err(fault) => return Ok(Err(Errno::of_fault(fault, false))),
                     };
-                    let (handle, at) = (int(&args, 0)? as u64, int(&args, 1)? as u64);
+                    let Some(handle) = audio.classic(int(&args, 0)? as u64) else {
+                        return Ok(Err(Errno::EBADF));
+                    };
+                    let at = int(&args, 1)? as u64;
                     if at == 0 {
                         return Ok(Ok((handle, false)));
                     }
@@ -1372,14 +2407,47 @@ impl Dispatcher {
                     Ok((handle, copied)) => {
                         let (ports, granule) = audio.split();
                         let granule = copied.then_some(granule);
-                        match ports
-                            .output(handle, granule, || coordinator.block(sealed, participant))?
-                        {
+                        let block = || {
+                            let token = coordinator.block(sealed, participant)?;
+                            Ok::<_, Error>(Waiter { token, push: false })
+                        };
+                        match ports.output(handle, granule, block)? {
                             Ok(audio_out::Step::Blocked) => return Ok(()),
                             Ok(audio_out::Step::Done) => Ok(0),
                             Err(errno) => Err(errno),
                         }
                     }
+                }
+            }
+            Service::AudioCtxPush => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                // The named PCM buffer is read now, at the push, into the
+                // shared scratch granule; before one is named, silence.
+                let (port, copied) = coordinator.service(sealed, |access| {
+                    let args = decode(access, &signature, &request)?
+                        .map_err(|_| Error::UnsupportedProfile)?;
+                    let port = audio.context.port(int(&args, 0)?)?;
+                    require(int(&args, 1)? == PUSH_ARG)?;
+                    let Some(at) = audio.context.buffer() else {
+                        return Ok((port, false));
+                    };
+                    audio.scratch.resize(BUFFER_LEN, 0);
+                    read_in(access, at, &mut audio.scratch)?;
+                    Ok((port, true))
+                })?;
+                let (ports, scratch) = audio.split();
+                let granule = if copied { scratch } else { &SILENCE[..] };
+                let block = || {
+                    let token = coordinator.block(sealed, participant)?;
+                    Ok::<_, Error>(Waiter { token, push: true })
+                };
+                match ports.output(port, Some(granule), block)? {
+                    Ok(audio_out::Step::Blocked) => return Ok(()),
+                    Ok(audio_out::Step::Done) => Ok(0),
+                    // A second pusher while one is blocked is not
+                    // established; a device failure is the host's.
+                    Err(Errno::EBUSY) => return Err(Error::UnsupportedProfile),
+                    Err(_) => return Err(Error::UnsupportedHost),
                 }
             }
             Service::FileRead | Service::FilePread => {
@@ -1404,7 +2472,8 @@ impl Dispatcher {
                     Plan::Answer(answer) => answer,
                     Plan::Later(call) => {
                         let token = coordinator.block(sealed, participant)?;
-                        return self.reads.start(&mut self.files, call, token, posix);
+                        let owner = Owner::Call { token, convention };
+                        return self.reads.start(&mut self.files, call, owner);
                     }
                     Plan::Now(_) => return Err(Error::Host),
                 }
@@ -1430,7 +2499,7 @@ impl Dispatcher {
                             offset,
                             whence,
                             token,
-                            posix,
+                            convention,
                         );
                     }
                 }
@@ -1501,11 +2570,134 @@ impl Dispatcher {
                     }
                 }
             }
+            Service::SleepMicros => {
+                // A 32-bit integer argument cannot fault.
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::Host)?;
+                let micros = int(&args, 0)? as u32;
+                let cookie = service as u64;
+                match self.sync.sleep(participant, micros, cookie, || {
+                    coordinator.block(sealed, participant)
+                })? {
+                    Step::Blocked => return Ok(()),
+                    Step::Answer(answer) => answer,
+                }
+            }
+            Service::EventQueueWait => {
+                match coordinator.service(sealed, |access| decode(access, &signature, &request))? {
+                    Err(fault) => Err(Errno::of_fault(fault, false)),
+                    Ok(args) => {
+                        let (raw, events, max) = (int(&args, 0)?, int(&args, 1)?, int(&args, 2)?);
+                        // Only a non-null events array and a positive count
+                        // are proven; any other shape stops the session.
+                        if events == 0 || max < 1 {
+                            return Err(Error::UnsupportedProfile);
+                        }
+                        let Some(Value::Pointer(Some(count))) = args.value(3) else {
+                            return Err(Error::Host);
+                        };
+                        let timeout = match args.input(4) {
+                            None => sync::INFINITE,
+                            Some(word) => {
+                                let word = word.try_into().map_err(|_| Error::Host)?;
+                                u64::from(u32::from_le_bytes(word)) * 1_000
+                            }
+                        };
+                        let cookie = equeue::cookie(service, count)?;
+                        let step = self.sync.wait(
+                            participant,
+                            Kind::Queue,
+                            raw as u64,
+                            Some(timeout),
+                            cookie,
+                            || coordinator.block(sealed, participant),
+                        )?;
+                        match step {
+                            Step::Blocked => return Ok(()),
+                            Step::Answer(answer) => coordinator.service(sealed, |access| {
+                                equeue::delivered(access, count, answer)
+                            })?,
+                        }
+                    }
+                }
+            }
+            Service::DisplayAddFlipEvent => {
+                // Three integer arguments cannot fault.
+                let args = coordinator
+                    .service(sealed, |access| decode(access, &signature, &request))?
+                    .map_err(|_| Error::Host)?;
+                let (raw, display) = (int(&args, 0)? as u64, int(&args, 1)? as u32);
+                // No event record is written, so user data could never come
+                // back: only the proven 0 is accepted.
+                if int(&args, 2)? != 0 {
+                    return Err(Error::UnsupportedProfile);
+                }
+                // Without a provider it stops the session before any guest
+                // error, as every display service does.
+                let open = self.display_open(display)?;
+                match self.sync.queue_handle(raw) {
+                    Err(errno) => Err(errno),
+                    Ok(_) if !open => Err(Errno::EBADF),
+                    Ok(queue) if self.flips.add(queue, display) => Ok(0),
+                    // A second source on one queue is not proven.
+                    Ok(_) => return Err(Error::UnsupportedProfile),
+                }
+            }
+            service if service.is_gpu() => {
+                #[cfg(feature = "gpu")]
+                let before = if service == Service::GpuSubmitDraw {
+                    Some(
+                        self.gpu
+                            .as_deref_mut()
+                            .ok_or(Error::UnsupportedProfile)?
+                            .flip_counts()?,
+                    )
+                } else {
+                    None
+                };
+                let result = self.gpu(coordinator, sealed, service, &request);
+                // Built flips use the same event source as direct flips.
+                // No guest runs in this sealed epoch; signal once per flip
+                // so multiple queued waiters are woken, not just the first.
+                #[cfg(feature = "gpu")]
+                if let Some(before) = before {
+                    let after = self.gpu.as_deref_mut().ok_or(Error::Host)?.flip_counts()?;
+                    for (i, (before, after)) in before.into_iter().zip(after).enumerate() {
+                        let flips = after.checked_sub(before).ok_or(Error::Host)?;
+                        if flips != 0 {
+                            self.flips
+                                .flipped_many(i as u32 + 1, flips, &mut self.sync.waits)?;
+                        }
+                    }
+                }
+                // Accepted prefix flips remain observable even if a later
+                // command refused; only then propagate the terminal error.
+                let answer = result?;
+                // The display handle, as the provider decoded it.
+                let display = request.args[0] as u32;
+                match service {
+                    Service::DisplaySubmitFlip if answer.is_ok() => {
+                        self.flips.flipped(display, &mut self.sync.waits)?;
+                    }
+                    Service::DisplayClose if answer.is_ok() => {
+                        self.flips.remove_display(display, &mut self.sync.waits)?;
+                    }
+                    _ => {}
+                }
+                answer
+            }
+            service if service.is_command() => coordinator.service(sealed, |access| {
+                super::commands::serve(access, service, &signature, &request)
+            })?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
         };
-        let rax = errno::answer(coordinator, sealed, posix, answer)?;
+        if answer.is_err() && service.refuses_errors() {
+            return Err(Error::UnsupportedProfile);
+        }
+        let rax = errno::answer(coordinator, sealed, convention, answer)?;
         coordinator.respond(sealed, participant, signature.ret.reply(rax))
     }
 
@@ -1520,6 +2712,7 @@ impl Dispatcher {
     ) -> Result<Result<u64, Errno>, Error> {
         let args = match decode(access, signature, request)? {
             Ok(args) => args,
+            Err(_) if service.context() => return Err(Error::UnsupportedProfile),
             Err(fault) => return Ok(Err(Errno::of_fault(fault, service.path_arg(fault.arg)))),
         };
         let path = || args.input(0).ok_or(Error::Host);
@@ -1547,6 +2740,18 @@ impl Dispatcher {
             Service::EventSignal => self.sync.signal(int(&args, 0)? as u64),
             Service::EventClose => self.sync.close(int(&args, 0)? as u64, Kind::Event),
             Service::MutexClose => self.sync.close(int(&args, 0)? as u64, Kind::Mutex),
+            Service::EventQueueCreate => {
+                let created = self.sync.queue()?;
+                self.created(access, &args, created)
+            }
+            Service::EventQueueDelete => {
+                let raw = int(&args, 0)? as u64;
+                let deleted = self.sync.close(raw, Kind::Queue)?;
+                if let (Ok(_), Some(queue)) = (deleted, Handle::from_raw(raw)) {
+                    self.flips.remove_queue(queue);
+                }
+                Ok(deleted)
+            }
             Service::MutexUnlock => self.sync.unlock(participant, int(&args, 0)? as u64),
             Service::ThreadDetach => {
                 let sync = &mut self.sync;
@@ -1562,6 +2767,16 @@ impl Dispatcher {
             Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
             Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
             Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
+            Service::ProcessArgc => {
+                let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
+                let mut count = [0; 4];
+                access.read(block, &mut count)?;
+                Ok(Ok(u64::from(u32::from_le_bytes(count))))
+            }
+            Service::ProcessArgv => {
+                let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
+                Ok(Ok(block.0 + 8))
+            }
             Service::PosixClockGettime => {
                 let id = int(&args, 0)? as i32;
                 let output = GuestVa(int(&args, 1)? as u64);
@@ -1590,8 +2805,55 @@ impl Dispatcher {
             | Service::PosixClose
             | Service::PosixRead
             | Service::PosixPread
-            | Service::PosixLseek => Err(Error::Host),
-            Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet => {
+            | Service::PosixLseek
+            | Service::KernelOpen
+            | Service::KernelClose
+            | Service::KernelRead
+            | Service::KernelPread
+            | Service::KernelLseek
+            // `serve` hands these to `queued`.
+            | Service::QueuedResolve
+            | Service::QueuedResolveEach
+            | Service::QueuedStat
+            | Service::QueuedSubmit
+            | Service::QueuedSubmitResult
+            | Service::QueuedWait
+            | Service::CommandsCreate
+            | Service::CommandsDestroy
+            | Service::CommandsReset
+            | Service::CommandsSetBuffer
+            | Service::CommandsWriteLabel
+            | Service::ReadCommandsCreate
+            | Service::ReadCommandsDestroy
+            | Service::ReadCommandsFile
+            // `serve` runs these over the GPU provider.
+            | Service::DisplayOpen
+            | Service::DisplayClose
+            | Service::DisplayOutputStatus
+            | Service::DisplaySetBufferAttribute
+            | Service::DisplayRegisterBuffers
+            | Service::DisplayUnregisterBuffers
+            | Service::DisplaySubmitFlip
+            | Service::DisplayFlipStatus
+            | Service::GpuSubmitDraw
+            | Service::GpuSubmitCompute
+            // `serve` runs these over the wait table.
+            | Service::SleepMicros
+            | Service::EventQueueWait
+            | Service::DisplayAddFlipEvent
+            // `serve` runs these through `super::commands`.
+            | Service::GpuCommandFlip
+            | Service::GpuCommandWaitSafe
+            | Service::GpuCommandEvent
+            | Service::GpuCommandNop
+            | Service::GpuCommandStall
+            | Service::GpuCommandSetNop
+            | Service::GpuCommandComputeEvent
+            | Service::GpuCommandComputeAcquire => Err(Error::Host),
+            // A debug registration has no effect and reads no argument; the
+            // title checks none of its answers (docs/GPU_PROVIDERS.md).
+            Service::GpuDebugRegister => Ok(Ok(0)),
+            Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet | Service::ModuleCleanupQueryHookSet | Service::ModuleCleanupNoticeHookSet => {
                 Err(Error::UnsupportedProfile)
             }
             // A 32-bit integer argument cannot fault.
@@ -1607,26 +2869,32 @@ impl Dispatcher {
                 .map_err(Error::ModuleLifecycle),
             // Refused in `serve` before decoding.
             Service::ImageLoadStart | Service::ImageStopUnload => Err(Error::Host),
-            Service::UserInitialize => Ok(self.local.user_init()),
+            // Only a null parameter record is proven; any other is refused.
+            Service::UserInitialize => match int(&args, 0)? {
+                0 => Ok(self.local.user_init()),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            Service::SplashHide => Ok(Ok(0)),
             Service::UserInitial => match self.local.initial_user() {
                 Ok(user) => deliver(access, &args, &user.to_le_bytes()),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::UserList => match self.local.user_list() {
-                Ok((record, count)) => Ok(deliver(access, &args, &record)?.map(|_| count)),
+                Ok(record) => deliver(access, &args, &record),
                 Err(errno) => Ok(Err(errno)),
             },
             Service::InputInitialize => Ok(self.local.input_init()),
-            Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
+            // Only type 0, index 0 and a null parameter record are proven.
+            Service::InputOpen => match (int(&args, 1)?, int(&args, 2)?, int(&args, 3)?) {
+                (0, 0, 0) => Ok(self.local.open(int(&args, 0)? as u32)),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            // A negative 32-bit handle widens past every handle: EBADF.
             Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
+            // The out pointer is a plain U64: it is never read or written.
+            Service::InputInformation => Ok(Err(Errno::EOPNOTSUPP)),
             Service::InputRead => {
-                let clock = &self.sync.clock;
-                let now = || {
-                    clock
-                        .read(nw_kernel::clock::Domain::Monotonic)
-                        .map_err(|_| Error::Host)
-                };
-                match self.local.read(int(&args, 0)? as u64, now)? {
+                match self.local.read(int(&args, 0)? as u64)? {
                     // Decode checked the record in this same service
                     // access; a recheck fault now would lose a consumed
                     // sample, so it ends the session instead.
@@ -1639,22 +2907,56 @@ impl Dispatcher {
             }
             Service::AudioOutOpen => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                let sample = match int(&args, 1)? {
-                    0 => Sample::S16,
-                    1 => Sample::F32,
-                    _ => return Ok(Err(Errno::EINVAL)),
-                };
-                let [channels, granule, rate] = [0, 2, 3].map(|i| int(&args, i).map(|v| v as u32));
-                Ok(Format::new(channels?, sample, granule?, rate?)
-                    .and_then(|format| audio.ports().open(format)))
+                // The user (argument 0) is not checked: a main port plays
+                // on the host device whichever user opens it.
+                match (int(&args, 1)?, int(&args, 2)?) {
+                    (PORT_CONTROLLER_SPEAKER, _) => Ok(Err(Errno::ENODEV)),
+                    (PORT_MAIN, 0) => {
+                        let [granule, rate, param] =
+                            [3, 4, 5].map(|i| int(&args, i).map(|v| v as u32));
+                        Ok(Format::from_param(param?, granule?, rate?)
+                            .and_then(|format| audio.ports().open(format)))
+                    }
+                    // Another port type or index has unestablished
+                    // behaviour: a first-stop refusal, not a guess.
+                    _ => Err(Error::UnsupportedProfile),
+                }
             }
             Service::AudioOutClose => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                Ok(audio.close(int(&args, 0)? as u64))
+                match audio.classic(int(&args, 0)? as u64) {
+                    Some(handle) => Ok(audio.close(handle)),
+                    None => Ok(Err(Errno::EBADF)),
+                }
             }
-            Service::AudioOutOutput
+            // No level is applied to a stream, so a setter on an open
+            // (main) port stops the session rather than answering a
+            // success nothing honours; on any other handle it is EBADF.
+            Service::AudioOutSetVolume | Service::AudioOutSetSpeakerMix => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                let handle = audio.classic(int(&args, 0)? as u64);
+                if handle.is_some_and(|h| audio.ports().is_open(h)) {
+                    return Err(Error::UnsupportedProfile);
+                }
+                Ok(Err(Errno::EBADF))
+            }
+            Service::AudioOutOutput | Service::AudioCtxPush => Err(Error::Host),
+            Service::AudioCtxInitialize
+            | Service::AudioCtxResetParam
+            | Service::AudioCtxQueryMemory
+            | Service::AudioCtxCreate
+            | Service::AudioCtxSetAttributes
+            | Service::AudioCtxUserCreate
+            | Service::AudioCtxPortCreate
+            | Service::AudioCtxPortGetState
+            | Service::AudioCtxPortSetAttributes
+            | Service::AudioCtxPortDestroy
+            | Service::AudioCtxAdvance => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                audio_context_call(audio, access, service, &args)
+            }
             // Served by `vm_calls::serve` before this point.
-            | Service::DirectAllocate
+            Service::DirectAllocate
             | Service::DirectAllocateMain
             | Service::DirectRelease
             | Service::DirectSize
@@ -1671,7 +2973,6 @@ impl Dispatcher {
             | Service::NetInfoGet
             | Service::NetCallbackRegister
             | Service::NetCallbackUnregister
-            | Service::NetCallbackCheck
             | Service::NpStateGet
             | Service::NpOnlineIdGet
             | Service::NpAccountIdGet
@@ -1686,10 +2987,57 @@ impl Dispatcher {
             | Service::NpAuthIdTokenGet
             | Service::NpAuthRequestPoll
             | Service::NpAuthRequestAbort
-            | Service::NpAuthRequestDelete => {
+            | Service::NpAuthRequestDelete
+            | Service::NpStateCallbackRegister
+            | Service::NpStateCallbackUnregister
+            | Service::NpAccountCountryGet => {
                 // A console result code, not a negated errno.
-                let code = self.network.call(access, service, &args)?;
+                let code = self.network.call(access, service, &args, &self.local)?;
                 Ok(Ok(u64::from(code)))
+            }
+            Service::SaveDataInitialize
+            | Service::SaveDataTerminate
+            | Service::SaveDataMemorySetup
+            | Service::SaveDataMemoryGet
+            | Service::SaveDataMemorySet => {
+                // A console result code, not a negated errno.
+                let code = self.save_data.call(access, service, &args)?;
+                Ok(Ok(u64::from(code)))
+            }
+            // A raw C value; only strtoul touches errno, and only on overflow.
+            Service::MemCopy
+            | Service::MemFill
+            | Service::StrLength
+            | Service::StrCompare
+            | Service::StrCompareBounded
+            | Service::StrCopyBounded
+            | Service::StrAppendBounded
+            | Service::StrFind
+            | Service::StrToUnsignedLong => {
+                // Only strtoul writes errno, so only it needs the word.
+                let errno = match service {
+                    Service::StrToUnsignedLong => Some(self.sync.threads.errno(participant)?),
+                    _ => None,
+                };
+                Ok(Ok(support::crt(access, service, &args, errno)?))
+            }
+            Service::RandomBytes
+            | Service::RtcCurrentTick
+            | Service::RtcCurrentClock
+            | Service::RtcDateToUnix
+            | Service::RtcUnixToDate => {
+                let code = support::console(
+                    access,
+                    service,
+                    &args,
+                    &self.sync.clock,
+                    self.entropy.as_deref_mut(),
+                )?;
+                Ok(Ok(u64::from(code)))
+            }
+            // Answered before decoding in `serve`.
+            Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
+                Err(Error::Host)
             }
         }
     }
@@ -1768,22 +3116,31 @@ impl Dispatcher {
         coordinator
             .check_service(sealed, &self.owner)
             .map_err(|error| (0, error))?;
-        let waits = self
-            .sync
-            .waits
-            .complete_ready(coordinator, sealed, |access, completion| {
-                // Only a join ends with `Joined`; its cookie is the value
-                // destination (0 for none), revalidated here.
-                if let Outcome::Joined(value) = completion.outcome {
-                    let rax = joined(access, completion.cookie, value)?.unwrap_or_else(Errno::ret);
-                    return Ok(Service::ThreadJoin.signature().ret.reply(rax));
+        let Objects { waits, threads, .. } = &mut self.sync;
+        let waits = waits.complete_ready(coordinator, sealed, |access, completion| {
+            // Only a join ends with `Joined`; its cookie is the value
+            // destination (0 for none), revalidated here.
+            if let Outcome::Joined(value) = completion.outcome {
+                let rax = joined(access, completion.cookie, value)?.unwrap_or_else(Errno::ret);
+                return Ok(Service::ThreadJoin.signature().ret.reply(rax));
+            }
+            // Other cookies name the service (`equeue::cookie`); a queue
+            // wait's also holds its count destination.
+            let service = equeue::service(completion.cookie).ok_or(Error::Host)?;
+            let mut answer = finished(completion.outcome)?;
+            if service == Service::EventQueueWait {
+                answer = equeue::delivered(access, equeue::count(completion.cookie), answer)?;
+            }
+            let rax = match answer {
+                Ok(value) => value,
+                // The waiting thread is alive: it is blocked here.
+                Err(errno) if service.posix() => {
+                    errno::posix(access, threads.errno_of(completion.thread)?, errno)?
                 }
-                let rax = finished(completion.outcome)?.unwrap_or_else(Errno::ret);
-                let service = Service::ALL
-                    .get(completion.cookie as usize)
-                    .ok_or(Error::Host)?;
-                Ok(service.signature().ret.reply(rax))
-            })?;
+                Err(errno) => errno.ret(),
+            };
+            Ok(service.signature().ret.reply(rax))
+        })?;
         let audio = match &mut self.audio {
             Some(audio) => audio
                 .complete(coordinator, sealed, |rax| {
@@ -1793,10 +3150,21 @@ impl Dispatcher {
             None => 0,
         };
         let done = waits + audio;
-        self.reads
+        let reads = self
+            .reads
             .pump(&mut self.files, coordinator, sealed)
             .map(|n| done + n)
-            .map_err(|(n, error)| (done + n, error))
+            .map_err(|(n, error)| (done + n, error))?;
+        self.queued
+            .pump(
+                &mut self.files,
+                &mut self.reads,
+                coordinator,
+                sealed,
+                &self.owner,
+            )
+            .map(|n| reads + n)
+            .map_err(|(n, error)| (reads + n, error))
     }
 }
 
@@ -1818,8 +3186,167 @@ fn joined<P: MemoryPort>(
     Ok(Ok(0))
 }
 
+/// One synchronous context-library call (every one but the push). Each is
+/// admitted only at its stage of the sequence and with exactly its
+/// recorded values (`audio_context`), or declined with a guest error
+/// (a non-main port record or a non-system user: EOPNOTSUPP; a port call
+/// on a handle never issued: EBADF); anything else, a guest fault
+/// included, stops the session (`UnsupportedProfile`), and a device that
+/// cannot open the port stops it as `UnsupportedHost`. Record sizes are
+/// bounded, and opening a port adds O(log P) for P open ports.
+fn audio_context_call<P: MemoryPort>(
+    audio: &mut Audio,
+    access: &mut ServiceAccess<'_, P>,
+    service: Service,
+    args: &Args,
+) -> Result<Result<u64, Errno>, Error> {
+    let record = |i| args.input(i).ok_or(Error::Host);
+    // A staged output that faults at write time stops the session too.
+    let write_out = |access: &mut ServiceAccess<'_, P>, bytes: &[u8]| {
+        deliver(access, args, bytes)?.map_err(|_| Error::UnsupportedProfile)?;
+        Ok::<Result<u64, Errno>, Error>(Ok(0))
+    };
+    let handle_out = |access: &ServiceAccess<'_, P>, i| {
+        let address = GuestVa(int(args, i)? as u64);
+        require(address.0 != 0 && checked(access.check(address, 4, true))?.is_ok())?;
+        Ok::<_, Error>(address)
+    };
+    let ctx = &mut audio.context;
+    // The port calls answer EBADF, before reading anything, for a handle
+    // the sequence never issued; an issued handle of another kind still
+    // stops the session below.
+    if matches!(
+        service,
+        Service::AudioCtxPortGetState
+            | Service::AudioCtxPortSetAttributes
+            | Service::AudioCtxPortDestroy
+    ) && !ctx.issued(int(args, 0)?)
+    {
+        return Ok(Err(Errno::EBADF));
+    }
+    match service {
+        Service::AudioCtxInitialize => ctx.step(Stage::Fresh, Stage::Initialized).map(|()| Ok(0)),
+        // The record was checked writable; nothing is written to it.
+        Service::AudioCtxResetParam => ctx.step(Stage::Initialized, Stage::Reset).map(|()| Ok(0)),
+        Service::AudioCtxQueryMemory => {
+            ctx.at(Stage::Reset)?;
+            require(context::param(record(0)?))?;
+            let answer = write_out(access, &MEMORY.to_le_bytes())?;
+            ctx.step(Stage::Reset, Stage::Queried)?;
+            Ok(answer)
+        }
+        Service::AudioCtxCreate => {
+            ctx.at(Stage::Queried)?;
+            require(context::param(record(0)?) && int(args, 2)? as u64 == MEMORY)?;
+            let answer = write_out(access, &CONTEXT.to_le_bytes())?;
+            ctx.step(Stage::Queried, Stage::Created)?;
+            Ok(answer)
+        }
+        Service::AudioCtxSetAttributes => {
+            ctx.at(Stage::Created)?;
+            require(int(args, 0)? == i64::from(CONTEXT) && int(args, 2)? == 2)?;
+            let values = context::attributes(record(1)?).ok_or(Error::UnsupportedProfile)?;
+            for at in values {
+                let mut byte = [0];
+                read_in(access, at, &mut byte)?;
+                require(context::attribute_value(byte[0]))?;
+            }
+            ctx.step(Stage::Created, Stage::Attributed).map(|()| Ok(0))
+        }
+        // Everything is read and checked before anything is stored, so a
+        // refused call changes nothing; `set_port` refuses a call before
+        // the port exists.
+        Service::AudioCtxPortSetAttributes => {
+            // The count only bounds the read; `port_attributes` admits
+            // exactly the recorded lists (1 or 3 entries).
+            let count = int(args, 2)?;
+            let bounded = (1..=i64::from(PORT_ATTRS_MAX)).contains(&count);
+            require(int(args, 0)? == i64::from(PORT) && bounded)?;
+            let mut records = [0; (context::ATTR_LEN * PORT_ATTRS_MAX) as usize];
+            let records = &mut records[..count as usize * context::ATTR_LEN as usize];
+            read_in(access, int(args, 1)? as u64, records)?;
+            let (buffer_at, words_at) =
+                context::port_attributes(records).ok_or(Error::UnsupportedProfile)?;
+            let mut buffer = [0; 8];
+            read_in(access, buffer_at, &mut buffer)?;
+            let buffer = u64::from_le_bytes(buffer);
+            // Checked now so a bad address stops at the call that names it;
+            // the push checks it again when it reads.
+            require(checked(access.check(GuestVa(buffer), BUFFER_LEN, false))?.is_ok())?;
+            let words = match words_at {
+                None => None,
+                Some(at) => {
+                    let mut words = [[0; 4]; 2];
+                    for (word, at) in words.iter_mut().zip(at) {
+                        read_in(access, at, word)?;
+                    }
+                    Some(words.map(u32::from_le_bytes))
+                }
+            };
+            ctx.set_port(buffer, words).map(|()| Ok(0))
+        }
+        // Any user but the system user is declined at any stage: nothing
+        // is created or written, so no stage changes.
+        Service::AudioCtxUserCreate if int(args, 0)? != USER_KIND => Ok(Err(Errno::EOPNOTSUPP)),
+        Service::AudioCtxUserCreate => {
+            ctx.at(Stage::Attributed)?;
+            let out = handle_out(access, 1)?;
+            access.write(out, &USER.to_le_bytes())?;
+            ctx.step(Stage::Attributed, Stage::User)?;
+            Ok(Ok(0))
+        }
+        Service::AudioCtxPortCreate => {
+            let shape = context::port_param(record(1)?);
+            // A recorded non-main record, after the main port and on the
+            // context, is declined: no port opens and nothing is written.
+            if shape == Some(PortShape::Declined) {
+                ctx.at_port()?;
+                require(int(args, 0)? == i64::from(CONTEXT))?;
+                return Ok(Err(Errno::EOPNOTSUPP));
+            }
+            ctx.at(Stage::User)?;
+            require(int(args, 0)? == i64::from(CONTEXT) && shape == Some(PortShape::Main))?;
+            let out = handle_out(access, 2)?;
+            let port = audio
+                .ports()
+                .open(context::format()?)
+                .map_err(|_| Error::UnsupportedHost)?;
+            // A failed device open leaves the output untouched. A failed
+            // copy after opening drops the new stream before returning.
+            if let Err(error) = access.write(out, &PORT.to_le_bytes()) {
+                audio.close(port).map_err(|_| Error::Host)?;
+                return Err(error);
+            }
+            audio.context.step(Stage::User, Stage::Port(port))?;
+            Ok(Ok(0))
+        }
+        // The handle was issued (checked above), so it is the port once
+        // it is the port's handle.
+        Service::AudioCtxPortGetState => {
+            require(int(args, 0)? == i64::from(PORT))?;
+            Ok(Err(Errno::EOPNOTSUPP))
+        }
+        // Destroying an issued handle is not established.
+        Service::AudioCtxPortDestroy => Err(Error::UnsupportedProfile),
+        Service::AudioCtxAdvance => ctx.port(int(args, 0)?).map(|_| Ok(0)),
+        _ => Err(Error::Host),
+    }
+}
+
+/// Reads `out.len()` guest bytes at `at` for a context-library call; a
+/// range that is not readable stops the session, as every guest fault of
+/// that library does. O(len).
+fn read_in<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    at: u64,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    require(checked(access.check(GuestVa(at), out.len(), false))?.is_ok())?;
+    access.read(GuestVa(at), out)
+}
+
 /// Writes one staged output, all or nothing; a fault is EFAULT.
-fn deliver<P: MemoryPort>(
+pub(super) fn deliver<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     args: &Args,
     bytes: &[u8],
@@ -1830,6 +3357,9 @@ fn deliver<P: MemoryPort>(
         .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
+#[cfg(test)]
+#[path = "dispatch_gpu_tests.rs"]
+mod gpu_tests;
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 mod tests;
