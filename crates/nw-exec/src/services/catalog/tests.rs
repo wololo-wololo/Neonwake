@@ -409,7 +409,7 @@ fn leaders() -> impl Iterator<Item = Service> {
 }
 
 #[test]
-fn gpu_services_form_a_display_and_a_submission_family() {
+fn display_submission_sleep_and_event_queue_services_form_their_families() {
     use Service::*;
     let members = |leader| {
         Service::ALL
@@ -418,8 +418,9 @@ fn gpu_services_form_a_display_and_a_submission_family() {
             .collect::<Vec<_>>()
     };
     // Each group is exactly the services its provider group performs; the
-    // unqualified calls (ring setup, flip events and rate, attribute
-    // changes) have no service to be admitted as.
+    // unqualified calls (ring setup, flip rate, attribute changes) have no
+    // service to be admitted as. The flip event registration is the display
+    // library's, so it joins the display family.
     assert_eq!(
         members(DisplayOpen),
         [
@@ -431,11 +432,18 @@ fn gpu_services_form_a_display_and_a_submission_family() {
             DisplayUnregisterBuffers,
             DisplaySubmitFlip,
             DisplayFlipStatus,
+            DisplayAddFlipEvent,
         ]
     );
     assert_eq!(
         members(GpuSubmitDraw),
         [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
+    );
+    // The kernel sleep stands alone; the event queue calls are one family.
+    assert_eq!(members(SleepMicros), [SleepMicros]);
+    assert_eq!(
+        members(EventQueueCreate),
+        [EventQueueCreate, EventQueueDelete, EventQueueWait]
     );
 }
 

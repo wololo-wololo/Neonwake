@@ -22,6 +22,7 @@ use nw_vulkan::provider::{MAX_BUFFERS, MAX_DISPLAYS, PixelFormat, Provider};
 use nw_vulkan::schedule::Scheduler;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,13 @@ const SUBMIT: u64 = DATA + 0x300;
 /// The output status record, which no service writes.
 const OUTPUT: u64 = DATA + 0x400;
 const STACK: u64 = DATA + 0xf00;
+/// The first guest thread's errno word; later threads' are below it.
+const ERRNO: u64 = DATA + 0xff8;
+/// Where a created queue handle and a queue wait's count go, and the wait's
+/// event array, which no service writes.
+const QUEUE_OUT: u64 = DATA + 0x500;
+const COUNT: u64 = DATA + 0x508;
+const EVENTS: u64 = DATA + 0x540;
 const ROM: u64 = 0x20000;
 const HOLE: u64 = 0x30000;
 const COMMANDS: u64 = 0x20_0001_0000;
@@ -51,8 +59,9 @@ const RGBA: u64 = 0xA0A0_0000_0000_0001;
 const BGRA: u64 = 0xB0B0_0000_0000_0002;
 const SYSTEM: u64 = 0xff;
 const LONG: Duration = Duration::from_secs(30);
-/// The services, in import order: import i is `GPU[i]`.
-const GPU: [Service; 11] = [
+/// The services, in import order: import i is `GPU[i]`. The event queue
+/// services come last: flip events reach them.
+const GPU: [Service; 15] = [
     Service::DisplayOpen,
     Service::DisplayClose,
     Service::DisplayOutputStatus,
@@ -64,8 +73,12 @@ const GPU: [Service; 11] = [
     Service::GpuSubmitDraw,
     Service::GpuSubmitCompute,
     Service::GpuDebugRegister,
+    Service::DisplayAddFlipEvent,
+    Service::EventQueueCreate,
+    Service::EventQueueDelete,
+    Service::EventQueueWait,
 ];
-const NIDS: [&[u8]; 11] = [
+const NIDS: [&[u8]; 15] = [
     b"nid-dopen--",
     b"nid-dclose-",
     b"nid-doutput",
@@ -77,6 +90,10 @@ const NIDS: [&[u8]; 11] = [
     b"nid-gdraw--",
     b"nid-gcomp--",
     b"nid-gdebug-",
+    b"nid-dflipev",
+    b"nid-eqnew--",
+    b"nid-eqdel--",
+    b"nid-eqwait-",
 ];
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -144,7 +161,8 @@ fn expected_frame(value: u32) -> Vec<u32> {
 /// The proven flip status fields: count, argument, pending, buffer.
 type Status = (u64, i64, i32, i32);
 
-struct Guest(Participant<CheckedCanonicalPort>);
+/// A guest thread and the address of its errno word.
+struct Guest(Participant<CheckedCanonicalPort>, u64);
 impl Guest {
     /// Calls `service` with up to six register and two stack arguments; the
     /// answer is RAX as the guest's signed value.
@@ -246,6 +264,9 @@ impl Guest {
 struct Session {
     coordinator: Arc<Coordinator<CheckedCanonicalPort>>,
     dispatcher: Dispatcher,
+    /// Guest threads attached so far, and those not yet reported exited.
+    threads: u64,
+    attached: Vec<(Handle, Arc<AtomicBool>)>,
     _kernel: Kernel,
 }
 impl Session {
@@ -292,18 +313,38 @@ impl Session {
         Self {
             coordinator,
             dispatcher,
+            threads: 0,
+            attached: Vec::new(),
             _kernel: kernel,
         }
     }
-    /// A guest thread running `body`. The GPU services keep no per-thread
-    /// state, so it is not attached as a dispatcher thread.
+    /// A guest thread running `body`, attached as a dispatcher thread with
+    /// its own errno word (queue waits block and report through it).
     fn spawn<T: Send + 'static>(
         &mut self,
         body: impl FnOnce(&mut Guest) -> T + Send + 'static,
     ) -> JoinHandle<T> {
-        let mut guest = Guest(self.coordinator.enter().unwrap());
+        // A thread whose body ended has exited, so its slot can be reused.
+        for (handle, _) in self
+            .attached
+            .extract_if(.., |(_, done)| done.load(Ordering::SeqCst))
+        {
+            self.dispatcher.exited(handle.raw(), Ok(0)).unwrap();
+        }
+        let participant = self.coordinator.enter().unwrap();
+        self.threads += 1;
+        let errno = ERRNO - 8 * self.threads;
+        let handle = self
+            .dispatcher
+            .attach(participant.id(), GuestVa(errno), false)
+            .unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        self.attached.push((handle, done.clone()));
+        let mut guest = Guest(participant, errno);
         thread::spawn(move || {
             let result = body(&mut guest);
+            // Set before the slot is released, so no new thread meets it.
+            done.store(true, Ordering::SeqCst);
             guest.0.exit();
             result
         })
@@ -311,8 +352,13 @@ impl Session {
     /// Serves epochs until `finished`. The first host failure or
     /// refusal aborts the session and is returned.
     fn run(&mut self, finished: impl Fn() -> bool) -> Result<(), Error> {
+        self.serve_until(|_| finished())
+    }
+    /// [`Self::run`] until `finished` holds of the dispatcher; each epoch
+    /// expires deadlines and completes resolved waits as the runtime does.
+    fn serve_until(&mut self, finished: impl Fn(&mut Dispatcher) -> bool) -> Result<(), Error> {
         let limit = Instant::now() + LONG;
-        while !finished() {
+        while !finished(&mut self.dispatcher) {
             assert!(Instant::now() < limit, "driver timed out");
             if self
                 .coordinator
@@ -325,11 +371,21 @@ impl Session {
                 .coordinator
                 .seal(self.coordinator.quiesce(LONG)?)
                 .map_err(|e| e.1)?;
+            let now = super::super::waits::now(self.dispatcher.clock()).map_err(|_| Error::Host)?;
+            self.dispatcher.waits().expire(now);
             let calls: Vec<_> = sealed.calls().collect();
-            let served = calls.into_iter().try_for_each(|(id, call)| {
-                self.dispatcher
-                    .answer(&self.coordinator, &mut sealed, id, call)
-            });
+            let served = calls
+                .into_iter()
+                .try_for_each(|(id, call)| {
+                    self.dispatcher
+                        .answer(&self.coordinator, &mut sealed, id, call)
+                })
+                .and_then(|()| {
+                    self.dispatcher
+                        .complete_ready(&self.coordinator, &mut sealed)
+                        .map(drop)
+                        .map_err(|e| e.1)
+                });
             match served {
                 Ok(()) => self.coordinator.resume(sealed).map_err(|e| e.1)?,
                 Err(error) => {
@@ -851,4 +907,141 @@ fn a_concurrent_status_reader_sees_whole_flips_in_order() {
         }
         s.finish();
     });
+}
+
+impl Guest {
+    /// Creates an event queue and returns its handle.
+    fn queue(&mut self) -> Result<u64, Error> {
+        assert_eq!(self.call(Service::EventQueueCreate, &[QUEUE_OUT, 0])?, 0);
+        Ok(u64::from_le_bytes(
+            self.read(QUEUE_OUT, 8).try_into().unwrap(),
+        ))
+    }
+    /// Registers `queue` for display `d`'s flips.
+    fn flip_event(&mut self, queue: u64, d: i64) -> Result<i64, Error> {
+        self.call(Service::DisplayAddFlipEvent, &[queue, d as u64, 0])
+    }
+    /// Waits on `queue` for one event (`poll`: a zero timeout, else none) and
+    /// returns (RAX, errno word, 32-bit count).
+    fn queue_wait(&mut self, queue: u64, poll: bool) -> Result<(i64, u32, u32), Error> {
+        let errno = self.1;
+        self.write(errno, &[0; 4]);
+        self.write(COUNT, &[0xee; 4]);
+        let timeout = if poll {
+            self.write(QUEUE_OUT + 0x10, &0u32.to_le_bytes());
+            QUEUE_OUT + 0x10
+        } else {
+            0
+        };
+        let rax = self.call(Service::EventQueueWait, &[queue, EVENTS, 1, COUNT, timeout])?;
+        let word = |g: &mut Self, at| u32::from_le_bytes(g.read(at, 4).try_into().unwrap());
+        Ok((rax, word(self, errno), word(self, COUNT)))
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn each_accepted_flip_wakes_one_queue_wait_with_one_event() {
+    const TIMEOUT: (i64, u32, u32) = (-1, Errno::ETIMEDOUT.0 as u32, 0);
+    const EVENT: (i64, u32, u32) = (0, 0, 1);
+    each_device(|m, provider| {
+        let mut s = Session::with(&m, provider);
+        let setup = s.spawn(|g| {
+            let d = g.open()?;
+            let q = g.queue()?;
+            assert_eq!(g.flip_event(q, d)?, 0);
+            // Again for the same display changes nothing.
+            assert_eq!(g.flip_event(q, d)?, 0);
+            // Nothing flipped yet: a poll times out with count 0.
+            assert_eq!(g.queue_wait(q, true)?, TIMEOUT);
+            Ok::<_, Error>((d, q))
+        });
+        s.run(|| setup.is_finished()).unwrap();
+        let (d, q) = setup.join().unwrap().unwrap();
+        // A waiter parks until a flip arrives; it is a blank flip here.
+        let waiter = s.spawn(move |g| g.queue_wait(q, false));
+        s.serve_until(|d| d.waits().waiting() == 1).unwrap();
+        let flipper = s.spawn(move |g| g.flip(d, -1, 7));
+        s.run(|| waiter.is_finished() && flipper.is_finished())
+            .unwrap();
+        assert_eq!(flipper.join().unwrap(), Ok(0));
+        assert_eq!(waiter.join().unwrap(), Ok(EVENT));
+        let rest = s.spawn(move |g| {
+            let mut r = Vec::new();
+            // Flips with no waiter coalesce into one pending event.
+            g.flip(d, -1, 8)?;
+            g.flip(d, -1, 9)?;
+            r.push(g.queue_wait(q, true)?);
+            r.push(g.queue_wait(q, true)?);
+            // A refused flip triggers nothing.
+            assert_eq!(g.flip(d, 5, 0)?, err(Errno::EINVAL));
+            r.push(g.queue_wait(q, true)?);
+            // Closing the display drops its pending event and registration.
+            g.flip(d, -1, 10)?;
+            assert_eq!(g.call(Service::DisplayClose, &[d as u64])?, 0);
+            r.push(g.queue_wait(q, true)?);
+            // A closed display, and a deleted queue, cannot be registered.
+            assert_eq!(g.flip_event(q, d)?, err(Errno::EBADF));
+            let again = g.open()?;
+            assert_eq!(again, d, "handles are reused");
+            g.flip(again, -1, 11)?;
+            r.push(g.queue_wait(q, true)?);
+            assert_eq!(g.flip_event(q, again)?, 0);
+            assert_eq!(g.call(Service::EventQueueDelete, &[q])?, 0);
+            assert_eq!(g.flip_event(q, again)?, err(Errno::EINVAL));
+            // The deleted queue is forgotten: a flip reaches no dead handle.
+            assert_eq!(g.flip(again, -1, 12)?, 0);
+            Ok::<_, Error>(r)
+        });
+        s.run(|| rest.is_finished()).unwrap();
+        assert_eq!(
+            rest.join().unwrap().unwrap(),
+            [EVENT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT]
+        );
+        s.finish();
+    });
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn flip_events_outside_the_proven_shapes_stop_the_session() {
+    // A second display on one queue, and user data the event would carry.
+    for (other, udata) in [(true, 0), (false, 1)] {
+        each_device(|m, provider| {
+            let mut s = Session::with(&m, provider);
+            let worker = s.spawn(move |g| {
+                let (a, b) = (g.open()?, g.open()?);
+                let q = g.queue()?;
+                assert_eq!(g.flip_event(q, a)?, 0);
+                let d = if other { b } else { a };
+                g.call(Service::DisplayAddFlipEvent, &[q, d as u64, udata])
+            });
+            assert_eq!(
+                s.run(|| worker.is_finished()),
+                Err(Error::UnsupportedProfile)
+            );
+            assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+            s.finish();
+        });
+    }
+}
+
+#[test]
+fn a_flip_event_without_a_provider_stops_the_session() {
+    // Even for a handle that is no queue: the missing provider comes first.
+    for valid in [true, false] {
+        let m = memory();
+        let mut s = Session::new(&m);
+        let worker = s.spawn(move |g| {
+            let q = g.queue()?;
+            g.flip_event(if valid { q } else { q + 1 }, 1)
+        });
+        assert_eq!(
+            s.run(|| worker.is_finished()),
+            Err(Error::UnsupportedProfile),
+            "valid {valid}"
+        );
+    }
 }

@@ -47,8 +47,8 @@ const SLICED: ReadLimits = ReadLimits {
 const MODULE: &[u8] = b"svc-module";
 const LIBRARY: &[u8] = b"svc-library";
 /// The services this catalog covers: files, sync, the POSIX and kernel
-/// files, then queued reads.
-const SERVICES: [Service; 40] = [
+/// files, queued reads, then the kernel sleep and event queues.
+const SERVICES: [Service; 44] = [
     Service::FileOpen,
     Service::FileClose,
     Service::FileRead,
@@ -89,6 +89,10 @@ const SERVICES: [Service; 40] = [
     Service::ReadCommandsCreate,
     Service::ReadCommandsDestroy,
     Service::ReadCommandsFile,
+    Service::SleepMicros,
+    Service::EventQueueCreate,
+    Service::EventQueueDelete,
+    Service::EventQueueWait,
 ];
 const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-fopen--",
@@ -131,6 +135,10 @@ const NIDS: [&[u8]; SERVICES.len()] = [
     b"nid-rnew---",
     b"nid-rdel---",
     b"nid-rfile--",
+    b"nid-sleep--",
+    b"nid-eqnew--",
+    b"nid-eqdel--",
+    b"nid-eqwait-",
 ];
 const TRAP: &[u8] = b"nid-trap---";
 /// The import id of the weak trap binding (after one per service).
@@ -2468,3 +2476,6 @@ fn a_blocked_kernel_read_reports_a_fault_as_a_status_at_completion() {
 
 #[path = "queued_tests.rs"]
 mod queued;
+
+#[path = "sleep_equeue_tests.rs"]
+mod sleep_equeue;

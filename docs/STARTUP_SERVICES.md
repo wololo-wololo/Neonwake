@@ -587,7 +587,8 @@ The abstract services listed above return the negated guest error number in RAX,
 sign-extended from
 the declared result width. The stat record is the file size (u64 LE), the mode
 `S_IFREG | 0444` (u32) and a zero u32. Semaphores, event flags, condition
-variables, sleeps, directories and module loading have no service.
+variables, directories and module loading have no service (the microsecond
+sleep and event queues are in Sleep and event queues below).
 Their imports stay `Unsupported` until the matrix shows a need for them.
 Directories are typed unsupported: a directory path is ENOENT (no directory
 object exists), `O_DIRECTORY` on a file is ENOTDIR as in FreeBSD `vn_open`,
@@ -758,6 +759,105 @@ per record; running a submission is O(1) per record plus its reads. Caps:
 `MAX_SUBMISSIONS` unrun submissions (`Limit` past each). The two halves are
 separate catalog families. Binding an import to them is still the private
 requirement matrix's decision.
+
+#### Sleep and event queues (#132)
+
+A poll loop sleeps a few microseconds between polls of a label, a shutdown
+loop sleeps longer, and the display loop waits on an event queue for its
+flips with a timeout. All of them run on the existing wait table and guest
+clock: a sleep is the table's `Wait::Sleep`, and a queue is a new
+`Kind::Queue` object, waited on like an auto-reset event that no event
+service can reach (`services::equeue`).
+
+| Service | Arguments | Result |
+| --- | --- | --- |
+| `SleepMicros` | microseconds (u32) | 0 |
+| `EventQueueCreate` | handle (`Out`, 8 bytes), name (u64, not read) | 0 |
+| `EventQueueDelete` | handle (u64) | 0 |
+| `EventQueueWait` | handle, event array (u64, never written), count asked (i32), count (`Out`, 4 bytes), timeout (`In`, 4 bytes of microseconds, or null) | 0 |
+| `DisplayAddFlipEvent` | queue handle, display (i32), user data (u64) | 0 |
+
+The four kernel services answer like the POSIX file services: `-1`, with the
+code in the calling thread's errno word. A blocked sleep or wait writes errno
+in the epoch that completes it. `DisplayAddFlipEvent` is a display library
+call: it answers a negated code, as the other display services do, and joins
+their catalog family. The sleep is a family of its own and the three queue
+calls are another.
+
+- Decision: the kernel services use the POSIX convention, not the SCE
+  status of the kernel file services, because the private call-site evidence
+  shows each caller either ignores the answer or tests it only against zero,
+  and the poll loop's wrapper is the same `-1`-and-errno wrapper as the
+  queued reads' (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero` and
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`).
+- Decision: a sleep parks on the guest clock until `now + micros`, and the
+  driver's host wait sleeps until that deadline, because the wait table
+  already expires deadlines in sealed epochs and the driver never spins; a
+  sleep of 0 answers at once (enforced by
+  `a_sleep_parks_on_the_guest_clock_until_its_deadline_and_zero_returns_at_once`
+  and, on both backends from guest code, by
+  `guest_sleeps_and_a_queue_wait_advance_the_guest_clock_on_both_backends`,
+  which reads the guest clock around the sleeps).
+- Decision: a queue holds at most one pending event, a wait consumes it, and
+  waiters wake one per event in FIFO order, because the only proven source is
+  a display flip, and the caller handles a flip by reading the flip status, so
+  several flips before one wait need to wake it only once (enforced by
+  `a_queue_holds_one_pending_event_that_one_wait_consumes_in_fifo_order`).
+- Decision: no event record is written; a wait reports only its count, 1
+  after an event and 0 after any error, because the proven caller reads the
+  count and then the flip status through the display service and never the
+  record. User data must be 0, since a record would have carried it; any other
+  value ends the session (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  checks the event array is untouched, and by
+  `flip_events_outside_the_proven_shapes_stop_the_session`).
+- Decision: the timeout is a 4-byte microsecond count read at the call, and a
+  null timeout never expires; a timeout answers `-1` with ETIMEDOUT and count
+  0, because that is the kernel's timed-out wait (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`, which
+  advances the manual clock one microsecond short of the deadline and then to
+  it).
+- Decision: the count is checked when the wait is called (EFAULT, nothing
+  consumed) and again when it completes, where an unwritable count is EFAULT
+  with nothing written, because guest memory may change between the epochs
+  (enforced by
+  `a_queue_wait_without_a_writable_count_is_efault_and_consumes_nothing`). Only
+  a non-null event array and a positive count asked are proven; anything else
+  ends the session (enforced by
+  `queue_calls_outside_the_proven_shapes_end_the_session`).
+- Decision: deleting a queue wakes its waiters with ECANCELED and count 0, as
+  closing an event does, and an unknown or deleted handle is EINVAL; an event
+  service given a queue handle is EINVAL too (enforced by
+  `an_event_queue_wait_times_out_on_the_guest_clock_with_count_zero`).
+- Decision: each flip the provider accepts, a blank one included, triggers
+  every queue registered for that display once, and a refused flip triggers
+  nothing, because an accepted flip is a completed flip in the provider
+  (enforced by `each_accepted_flip_wakes_one_queue_wait_with_one_event`).
+- Decision: a queue hears one display; registering it again for the same
+  display is a no-op, and for another display ends the session, because one
+  source per queue is all the evidence shows. A display that is not open is
+  EBADF. Closing a display drops its queues' registrations and pending events,
+  so a reused display handle never reaches them, and deleting a queue drops
+  its registration (enforced by
+  `each_accepted_flip_wakes_one_queue_wait_with_one_event`,
+  `flip_events_outside_the_proven_shapes_stop_the_session` and
+  `flips_trigger_only_the_queues_registered_for_their_display`).
+- Decision: a queue wait's completion cookie carries the count address above
+  the service index, so completion writes the count without a side table
+  (enforced by
+  `queue_wait_cookies_carry_their_count_and_plain_cookies_are_unchanged`).
+- Decision: without a GPU provider, `DisplayAddFlipEvent` ends the session
+  before any guest error, like every display service (enforced by
+  `a_flip_event_without_a_provider_stops_the_session`).
+
+Costs: a sleep, create, delete or wait is O(log N) in the wait table's N
+objects, plus O(W) for a delete's W waiters; registration is O(log Q) for Q
+registered queues; a flip adds O(k (log Q + log N)) for the display's k
+queues; closing a display is the same. Caps: queues share the wait table's
+object cap and sleeps its waiter cap (`Limit` past each, answered as EAGAIN).
+Binding an import to these services is still the private requirement matrix's
+decision.
 
 ### Contract
 

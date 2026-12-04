@@ -5,6 +5,7 @@
 pub mod catalog;
 mod clock;
 mod dispatch;
+mod equeue;
 mod errno;
 pub(crate) mod files;
 #[cfg(feature = "gpu")]

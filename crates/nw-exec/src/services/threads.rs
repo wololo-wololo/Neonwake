@@ -197,6 +197,14 @@ impl Threads {
     pub(super) fn errno(&mut self, participant: ParticipantId) -> Result<u64, Error> {
         Ok(self.record(participant)?.errno.0)
     }
+    /// The errno word of a live thread, for a blocked call answered after
+    /// its caller's epoch. O(log T).
+    pub(super) fn errno_of(&self, thread: Handle) -> Result<GuestVa, Error> {
+        self.records
+            .get(&thread)
+            .map(|record| record.errno)
+            .ok_or(Error::Host)
+    }
     /// `KeySetValue` for the calling thread. O(log T).
     pub(super) fn set(
         &mut self,

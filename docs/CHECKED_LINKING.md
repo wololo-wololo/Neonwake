@@ -66,8 +66,9 @@ scope: files; events; mutexes; the combined threads/keys/errno family; the
 POSIX-convention files (open, close, read, pread, lseek); the
 SCE-status-convention kernel files (the same five); the queued-read kernel
 calls (resolve, resolve each, stat, submit, submit with a result, wait); the
-queued-read command library (command buffer and read-record calls); display;
-and GPU submission (docs/GPU_PROVIDERS.md). Mixed
+queued-read command library (command buffer and read-record calls); display
+(with its flip event registration); GPU submission (docs/GPU_PROVIDERS.md); the
+microsecond sleep alone; and event queues (create, delete, wait). Mixed
 guest/catalog candidates reject. Family completeness compares one fixed-width
 service bit set per scope against a compile-time table, O(1) per group; a build
 assertion fails if `Service::ALL` stops being dense or outgrows that width, so a

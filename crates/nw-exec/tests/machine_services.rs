@@ -775,3 +775,6 @@ mod process_exit;
 
 #[path = "machine_services/queued_reads.rs"]
 mod queued_reads;
+
+#[path = "machine_services/sleep_equeue.rs"]
+mod sleep_equeue;

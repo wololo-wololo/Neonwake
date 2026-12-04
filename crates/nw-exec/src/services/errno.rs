@@ -8,7 +8,7 @@
 //! the session with `Coordinator::abort`.
 use super::{ArgError, Fault};
 use crate::Error;
-use crate::coordinator::{Coordinator, MemoryPort, Sealed};
+use crate::coordinator::{Coordinator, MemoryPort, Sealed, ServiceAccess};
 use nw_memory::GuestVa;
 
 /// How a bridge onto an authored service answers an error (see
@@ -50,12 +50,21 @@ pub(super) fn answer<P: MemoryPort>(
     };
     match convention {
         Convention::Negated => Ok(errno.ret()),
-        Convention::Posix(at) => coordinator.service(sealed, |access| {
-            access.write(at, &errno.0.to_le_bytes())?;
-            Ok(u64::MAX) // -1, re-extended from the declared result width.
-        }),
+        Convention::Posix(at) => coordinator.service(sealed, |access| posix(access, at, errno)),
         Convention::Status => errno.status().ok_or(Error::UnsupportedProfile),
     }
+}
+
+/// Writes `errno` to the errno word at `at` and returns the POSIX failure
+/// RAX, also for a blocked call answered in a later epoch. A failed write is
+/// a host failure.
+pub(super) fn posix<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    at: GuestVa,
+    errno: Errno,
+) -> Result<u64, Error> {
+    access.write(at, &errno.0.to_le_bytes())?;
+    Ok(u64::MAX) // -1, re-extended from the declared result width.
 }
 
 /// The SCE kernel error facility: a status is this base ORed with a FreeBSD

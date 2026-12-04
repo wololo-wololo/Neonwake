@@ -65,8 +65,11 @@ const fn family(service: Service) -> Service {
         | DisplayRegisterBuffers
         | DisplayUnregisterBuffers
         | DisplaySubmitFlip
-        | DisplayFlipStatus => DisplayOpen,
+        | DisplayFlipStatus
+        | DisplayAddFlipEvent => DisplayOpen,
         GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
+        SleepMicros => SleepMicros,
+        EventQueueCreate | EventQueueDelete | EventQueueWait => EventQueueCreate,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in
