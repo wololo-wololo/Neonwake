@@ -676,7 +676,9 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Runs every remaining initializer, one call at a time.
+    /// Runs every remaining initializer, one call at a time. A delegated
+    /// preinit span is not checked for consumption here; use
+    /// `GuestThread::run_initialized` for that guarantee.
     pub fn run_init(&mut self, caller: &mut impl InitCaller) -> Result<(), Error> {
         while let Some(call) = self.begin_init()? {
             self.finish(caller.call(call))?;

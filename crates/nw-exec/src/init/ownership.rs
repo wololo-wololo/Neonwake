@@ -20,7 +20,10 @@ pub struct Ownership<'a> {
     /// Positions of shared modules whose nonempty preinit arrays belong to
     /// their own nonzero DT_INIT. Each position must be unique. This is an
     /// explicit researched contract, not permission to skip an unknown array.
-    /// Other init/fini arrays remain loader-owned. Empty by default.
+    /// Other init/fini arrays remain loader-owned. Empty by default. Only
+    /// `GuestThread::run_initialized` checks that each owner actually reads
+    /// its span; [`super::Lifecycle::run_init`] over an arbitrary
+    /// [`super::InitCaller`] cannot observe guest loads and does not.
     pub shared_preinit: &'a [usize],
 }
 

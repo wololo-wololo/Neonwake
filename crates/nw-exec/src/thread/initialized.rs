@@ -91,16 +91,17 @@ impl<P: MemoryPort> GuestThread<P> {
         while let Some(call) = lifecycle.begin_init()? {
             // A DT_INIT that owns a delegated preinit span must read every
             // slot of it during this call (docs/PREINIT_OWNERSHIP.md).
-            let owned = lifecycle
-                .shared_preinit()
-                .iter()
-                .find(|d| {
-                    call.phase == init::Phase::Init
-                        && d.module == call.module
-                        && d.initializer == call.target
+            let owned = (call.phase == init::Phase::Init)
+                .then(|| {
+                    lifecycle
+                        .shared_preinit()
+                        .iter()
+                        .find(|d| d.module == call.module && d.initializer == call.target)
+                        .map(|d| d.array)
                 })
-                .map(|d| d.array);
+                .flatten();
             let mut execution = None;
+            let mut returned = None;
             let result = (|| {
                 if let Some(span) = owned {
                     let watch = init::SlotWatch::new(span).ok_or(Error::Limit)?;
@@ -140,15 +141,26 @@ impl<P: MemoryPort> GuestThread<P> {
                 }
                 // Every completed instruction consumed this shared budget.
                 steps += outcome.steps;
+                returned = Some(outcome);
                 Ok(())
             })();
-            // Disarmed on every path; only a returned owner is judged.
+            // Disarmed on every path; only a returned owner is judged. Its
+            // refusal keeps the returned call's evidence: it ran and retired
+            // `steps` instructions before returning to the sentinel.
             let watch = self.participant.take_watch();
-            let result = result.and_then(|()| match (owned, watch) {
-                (None, _) => Ok(()),
-                (Some(_), Some(watch)) if watch.complete() => Ok(()),
-                (Some(_), _) => Err(Error::PreinitUnconsumed),
-            });
+            let result = match (result, owned, returned) {
+                (Ok(()), Some(_), returned) if !watch.is_some_and(|w| w.complete()) => {
+                    execution = returned.map(|outcome| crate::machine::Failure {
+                        error: Error::PreinitUnconsumed,
+                        phase: crate::machine::Phase::EntryReturn,
+                        pc: RETURN_SENTINEL,
+                        steps: outcome.steps,
+                        budget_used: outcome.budget_used,
+                    });
+                    Err(Error::PreinitUnconsumed)
+                }
+                (result, _, _) => result,
+            };
             lifecycle
                 .finish(result)
                 .map_err(|error| InitializationFailure { error, execution })?;
