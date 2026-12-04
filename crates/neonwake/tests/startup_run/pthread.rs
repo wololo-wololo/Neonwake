@@ -110,7 +110,7 @@ fn fixture(wait: bool) -> (Temp, Temp) {
             ));
         }
     }
-    let slots = import_slots(&spec);
+    let slots = import_slots(&spec, &Extras::default());
     let mut g = Guest {
         code: vec![0x48, 0x83, 0xec, 0x48], // sub rsp,0x48: an aligned frame
         slots: &slots,

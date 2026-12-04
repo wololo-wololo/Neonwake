@@ -8,26 +8,7 @@ fn fixture(guard: bool, name: bool) -> Temp {
         ..Sym::import()
     });
     spec.relocs.push((6, 3));
-    let probe = bytes_with(&spec, Role::Main, &[], &Extras::default());
-    let plan = SparseProcessPlan::new(
-        &[ModuleInput {
-            bytes: &probe,
-            placement: ModulePlacement {
-                ordinal: 0,
-                role: Role::Main,
-                bias: BIAS,
-            },
-        }],
-        Backend::Model,
-        Default::default(),
-    )
-    .unwrap();
-    let slots: Vec<_> = plan.modules()[0]
-        .metadata()
-        .relocations()
-        .iter()
-        .map(|r| BIAS + r.target)
-        .collect();
+    let slots = import_slots(&spec, &Extras::default());
     let mut code = Vec::new();
     if guard {
         // Read the guard through its relocated OBJECT slot; zero entropy traps.
@@ -122,21 +103,7 @@ fn process_parameter_getter_returns_the_admitted_envelope_and_refuses_absence() 
             code: call(0),
             ..Default::default()
         };
-        let probe = bytes_with(&spec, Role::Main, &[], &extras);
-        let plan = SparseProcessPlan::new(
-            &[ModuleInput {
-                bytes: &probe,
-                placement: ModulePlacement {
-                    ordinal: 0,
-                    role: Role::Main,
-                    bias: BIAS,
-                },
-            }],
-            Backend::Model,
-            Default::default(),
-        )
-        .unwrap();
-        let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+        let slot = import_slots(&spec, &extras)[0];
         let mut code = call(slot);
         code.pop(); // keep the call's result in RAX
         code.extend_from_slice(&[
@@ -178,21 +145,7 @@ fn disabled_runtime_capabilities_return_zero() {
             code: call(0),
             ..Default::default()
         };
-        let probe = bytes_with(&spec, Role::Main, &[], &extras);
-        let plan = SparseProcessPlan::new(
-            &[ModuleInput {
-                bytes: &probe,
-                placement: ModulePlacement {
-                    ordinal: 0,
-                    role: Role::Main,
-                    bias: BIAS,
-                },
-            }],
-            Backend::Model,
-            Default::default(),
-        )
-        .unwrap();
-        let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+        let slot = import_slots(&spec, &extras)[0];
         let mut code = call(slot);
         code.pop();
         code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x74, 2, 0x0f, 0x0b, 0xc3]);
@@ -219,21 +172,7 @@ fn heap_trace_state_is_persistent_writable_and_cleaned_up() {
         code: call(0),
         ..Default::default()
     };
-    let probe = bytes_with(&spec, Role::Main, &[], &extras);
-    let plan = SparseProcessPlan::new(
-        &[ModuleInput {
-            bytes: &probe,
-            placement: ModulePlacement {
-                ordinal: 0,
-                role: Role::Main,
-                bias: BIAS,
-            },
-        }],
-        Backend::Model,
-        Default::default(),
-    )
-    .unwrap();
-    let slot = BIAS + plan.modules()[0].metadata().relocations()[0].target;
+    let slot = import_slots(&spec, &extras)[0];
     let mut code = vec![
         0x48, 0x83, 0xec, 48, 0x48, 0x89, 0xe7, 0x48, 0xc7, 0x04, 0x24, 32, 0, 0, 0, 0x48, 0xc7,
         0x44, 0x24, 8, 0x5a, 0, 0, 0,

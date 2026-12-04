@@ -34,26 +34,7 @@ fn launcher_memory_services_reserve_map_access_and_unmap_canonical_storage() {
                 "service {service} module 0x102 library 0x7 {nid}\n"
             ));
         }
-        let probe = bytes_with(&spec, Role::Main, &[], &Extras::default());
-        let plan = SparseProcessPlan::new(
-            &[ModuleInput {
-                bytes: &probe,
-                placement: ModulePlacement {
-                    ordinal: 0,
-                    role: Role::Main,
-                    bias: BIAS,
-                },
-            }],
-            Backend::Model,
-            Default::default(),
-        )
-        .unwrap();
-        let slots: Vec<_> = plan.modules()[0]
-            .metadata()
-            .relocations()
-            .iter()
-            .map(|r| BIAS + r.target)
-            .collect();
+        let slots = import_slots(&spec, &Extras::default());
         let mut code = vec![0x48, 0x83, 0xec, 0x68]; // private stack slots
         code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0]); // zero placement hint
         let invoke = |code: &mut Vec<u8>, index: usize| {

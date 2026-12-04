@@ -95,10 +95,10 @@ fn call(slot: u64) -> Vec<u8> {
     c
 }
 
-/// Every relocation target of `spec`'s module, in record order, at the
-/// command's placement.
-fn import_slots(spec: &Spec) -> Vec<u64> {
-    let probe = bytes_with(spec, Role::Main, &[], &Extras::default());
+/// Every relocation target of `spec`'s module built with `extras`, in record
+/// order, at the command's placement.
+fn import_slots(spec: &Spec, extras: &Extras) -> Vec<u64> {
+    let probe = bytes_with(spec, Role::Main, &[], extras);
     let plan = SparseProcessPlan::new(
         &[ModuleInput {
             bytes: &probe,
@@ -122,21 +122,11 @@ fn import_slots(spec: &Spec) -> Vec<u64> {
 
 /// The function slot's address in the command's placement.
 fn slot() -> u64 {
-    let probe = build(call(0));
-    let plan = SparseProcessPlan::new(
-        &[ModuleInput {
-            bytes: &probe,
-            placement: ModulePlacement {
-                ordinal: 0,
-                role: Role::Main,
-                bias: BIAS,
-            },
-        }],
-        Backend::Model,
-        Default::default(),
-    )
-    .unwrap();
-    BIAS + plan.modules()[0].metadata().relocations()[0].target
+    let extras = Extras {
+        code: call(0),
+        ..Default::default()
+    };
+    import_slots(&spec(), &extras)[0]
 }
 
 #[test]
