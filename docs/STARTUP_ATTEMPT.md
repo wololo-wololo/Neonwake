@@ -3,7 +3,7 @@
 On Windows x64, build `neonwake`, then run:
 
 ```text
-neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
+neonwake startup-check [--providers <manifest>] [--program-name <argv0>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
@@ -11,8 +11,10 @@ loader. It does not execute guest instructions. A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
-report unsupported containment. `--providers` is recognized only as the first
-argument and needs a manifest path and at least one input; otherwise usage error 2.
+report unsupported containment. `--providers` and `--program-name` are recognized
+only before the first input, each at most once and in either order; each needs a
+value and at least one input must follow. Otherwise usage error 2. The program
+name must be 1 to 4,096 printable ASCII bytes.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -62,16 +64,25 @@ construction rule such as an incomplete family, undeclared coverage or a
 conflicting association). A catalog that conflicts with the supplied guests is
 reported by the link as `services-refused`.
 
+The manifest may also name [runtime data objects](RUNTIME_DATA_IMPORTS.md).
+With any manifest the worker fills 64 stack-guard bytes from the host system
+random generator after reading it, and passes `--program-name` as the explicit `argv[0]`; it never derives one from
+an input path. Without `--program-name`, a process-name object refuses as
+`catalog-refused`; a failed random draw reports `entropy-unavailable` before any
+module input. Objects are laid out at the explicit diagnostic base `0x20000000`,
+also inside the first 4 GiB slot, and allocated only if one binds.
+
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
+120-byte `NWSTART4` record with checked codes, a provider flag matching the request,
 an attribute gate code and bounded, mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
 unresolved, catalog-bound and proven-absent rows together, and admitted attribute
 records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
-aggregate counts, provider mode (`none` or `manifest`), cleanup result and
-explicit zero guest instructions. Names,
+aggregate counts, provider mode (`none` or `manifest`), `guard_entropy`
+(`host` with a manifest, else `none`), `program_name` (`explicit` or `none`,
+never the name), cleanup result and explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
 
@@ -80,7 +91,8 @@ providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
 `uncovered_dependency_records` (missing-provider records the catalog does not
 supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
 no exact guest candidate and no catalog provider, including weak and unsupported
-rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
+rows), `catalog_bound_symbol_requirements` (catalog services) and
+`catalog_bound_object_requirements` (catalog data objects). The last four use the link's own
 coverage and service-binding rules. Without a manifest, or when the catalog refuses
 the guest set as a conflict, no coverage applies: uncovered equals missing and no
 symbol is catalog-bound. Counts stay zero for a phase that was not reached.
