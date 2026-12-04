@@ -63,6 +63,7 @@ pub(super) const fn family(service: Service) -> Service {
         | AudioCtxUserCreate
         | AudioCtxPortCreate
         | AudioCtxPortGetState
+        | AudioCtxPortSetAttributes
         | AudioCtxAdvance
         | AudioCtxPush => AudioCtxInitialize,
     }

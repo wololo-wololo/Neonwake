@@ -439,7 +439,7 @@ fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
 
 #[test]
 fn every_family_is_admitted_only_complete_in_one_scope() {
-    const MEMBER_NIDS: [&[u8]; 10] = [
+    const MEMBER_NIDS: [&[u8]; 11] = [
         b"family00001",
         b"family00002",
         b"family00003",
@@ -450,6 +450,7 @@ fn every_family_is_admitted_only_complete_in_one_scope() {
         b"family00008",
         b"family00009",
         b"family00010",
+        b"family00011",
     ];
     let build = |members: &[Service], split: bool| {
         let pairs: Vec<_> = members

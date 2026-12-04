@@ -4,9 +4,10 @@
 //! exactly the argument values and records the private requirement matrix
 //! records. Any other value or order stops the session, so nothing
 //! unestablished is admitted. The port is a port of the shared
-//! [`Ports`](super::audio_out::Ports) table, and a push plays one granule of
-//! silence on it through `Ports::output`, so its pacing comes from the same
-//! device-driven completion as every other output. See
+//! [`Ports`](super::audio_out::Ports) table. A push plays one granule on it
+//! through `Ports::output`: the PCM buffer the port attribute call last
+//! named, read at push time, or silence before any was named. Its pacing
+//! comes from the same device-driven completion as every other output. See
 //! docs/AUDIO_OUTPUT.md, "Context library".
 use super::audio_out::{Format, RATE, Sample};
 use crate::Error;
@@ -52,8 +53,22 @@ pub const MEMORY: u64 = 0x1000;
 pub const CONTEXT: u32 = 1;
 pub const USER: u32 = 2;
 pub const PORT: u32 = 3;
-/// One granule of silence in the port's format (S16 stereo): all zero.
-pub static SILENCE: [u8; (GRAIN * CHANNELS * 2) as usize] = [0; (GRAIN * CHANNELS * 2) as usize];
+/// Bytes in one granule in the port's format (S16 stereo): also the length
+/// of the PCM buffer the port attribute call names.
+pub const GRANULE_LEN: usize = (GRAIN * CHANNELS * 2) as usize;
+/// One granule of silence in the port's format: all zero.
+pub static SILENCE: [u8; GRANULE_LEN] = [0; GRANULE_LEN];
+/// The port attribute entry naming the PCM buffer: its id, and its value
+/// size (the value is a 64-bit guest address of the buffer).
+const BUFFER_ATTR: (u32, u64) = (0, 8);
+/// The two optional port attribute entries, in their recorded order: each
+/// value is a 32-bit word whose meaning is not decoded.
+const WORD_ATTRS: [u32; 2] = [8, 4];
+const WORD_SIZE: u64 = 4;
+/// The most port attribute entries one call admits: the buffer entry, then
+/// both word entries. The only other admitted count is 1 (the buffer
+/// entry alone).
+pub const PORT_ATTRS_MAX: u32 = 1 + WORD_ATTRS.len() as u32;
 
 /// The 32-bit little-endian words `w` as `B = 4 * W` bytes.
 const fn le<const W: usize, const B: usize>(w: [u32; W]) -> [u8; B] {
@@ -84,14 +99,24 @@ pub(super) enum Stage {
     Port(u64),
 }
 
-/// The context library's state: at most one of each object.
+/// The context library's state: at most one of each object, and the
+/// context port's attributes.
 pub(super) struct Context {
     stage: Stage,
+    /// The guest address of the port's PCM buffer (checked readable for
+    /// [`GRANULE_LEN`] bytes when set), which a push reads; `None` until
+    /// the first port attribute call, so a push plays silence.
+    buffer: Option<u64>,
+    /// The last values of the word attributes, in [`WORD_ATTRS`] order.
+    /// Stored as given and never interpreted: their meaning is not decoded.
+    words: Option<[u32; 2]>,
 }
 impl Default for Context {
     fn default() -> Self {
         Self {
             stage: Stage::Fresh,
+            buffer: None,
+            words: None,
         }
     }
 }
@@ -123,6 +148,25 @@ impl Context {
     pub(super) fn classic(&self, handle: u64) -> Option<u64> {
         (self.stage != Stage::Port(handle)).then_some(handle)
     }
+    /// Stores one admitted port attribute call: the PCM buffer address
+    /// replaces the last one, and the word values (when the call carries
+    /// them) replace theirs; words a call does not carry keep their last
+    /// values. Stops the session unless the port exists. O(1).
+    pub(super) fn set_port(&mut self, buffer: u64, words: Option<[u32; 2]>) -> Result<(), Error> {
+        self.at_port()?;
+        self.buffer = Some(buffer);
+        self.words = words.or(self.words);
+        Ok(())
+    }
+    /// The PCM buffer address a push reads, if one was set. O(1).
+    pub(super) fn buffer(&self) -> Option<u64> {
+        self.buffer
+    }
+    /// The stored word attribute values, in [`WORD_ATTRS`] order. O(1).
+    #[cfg(test)]
+    pub(super) fn words(&self) -> Option<[u32; 2]> {
+        self.words
+    }
 }
 
 /// `Ok` if `admitted`, else the session stop every unadmitted value gets.
@@ -140,16 +184,41 @@ pub(super) fn attributes(records: &[u8]) -> Option<[u64; 2]> {
         return None;
     };
     let [a, b] = records else { return None };
-    let value = |r: &[u8; ATTR_LEN as usize], id: u32| {
-        let word = |at: usize| r[at..].first_chunk().map(|w| u64::from_le_bytes(*w));
-        let rid = r.first_chunk().map(|w| u32::from_le_bytes(*w));
-        if rid == Some(id) && word(16) == Some(1) {
-            word(8)
-        } else {
-            None
-        }
+    Some([entry(a, ATTR_IDS[0], 1)?, entry(b, ATTR_IDS[1], 1)?])
+}
+/// The value address of one attribute record if its id is `id` and its
+/// value size is `size` (the padding after the id is not read), or `None`.
+/// The context and port attribute calls share this record layout. O(1).
+fn entry(r: &[u8; ATTR_LEN as usize], id: u32, size: u64) -> Option<u64> {
+    let word = |at: usize| r[at..].first_chunk().map(|w| u64::from_le_bytes(*w));
+    let rid = r.first_chunk().map(|w| u32::from_le_bytes(*w));
+    if rid == Some(id) && word(16) == Some(size) {
+        word(8)
+    } else {
+        None
+    }
+}
+/// The value addresses of exactly an admitted port attribute list: the
+/// buffer entry alone, or the buffer entry then the word entries in their
+/// recorded order. Returns the address of the 64-bit buffer address, and
+/// those of the two 32-bit words if present; any other list is `None`.
+/// O(1).
+pub(super) fn port_attributes(records: &[u8]) -> Option<(u64, Option<[u64; 2]>)> {
+    let (records, []) = records.as_chunks::<{ ATTR_LEN as usize }>() else {
+        return None;
     };
-    Some([value(a, ATTR_IDS[0])?, value(b, ATTR_IDS[1])?])
+    let (id, size) = BUFFER_ATTR;
+    match records {
+        [b] => Some((entry(b, id, size)?, None)),
+        [b, x, y] => Some((
+            entry(b, id, size)?,
+            Some([
+                entry(x, WORD_ATTRS[0], WORD_SIZE)?,
+                entry(y, WORD_ATTRS[1], WORD_SIZE)?,
+            ]),
+        )),
+        _ => None,
+    }
 }
 /// Whether an attribute value byte is the admitted one. O(1).
 pub(super) fn attribute_value(byte: u8) -> bool {
@@ -164,9 +233,10 @@ pub(super) fn port_param(record: &[u8]) -> bool {
         && record[PORT_ZERO..].iter().all(|&b| b == 0)
 }
 /// The port's format: S16, [`CHANNELS`], [`GRAIN`] frames at the admitted
-/// rate. The sample encoding is not decoded; it does not matter while a
-/// push plays only silence, which is all-zero in either admitted encoding,
-/// and S16 is the one every host device plays. O(1).
+/// rate. The sample encoding is inferred, not decoded: the PCM buffer a
+/// push plays is [`GRANULE_LEN`] bytes, which is 4 bytes per frame of
+/// [`GRAIN`] frames, and with [`CHANNELS`] channels that is 16 bits per
+/// sample. O(1).
 pub(super) fn format() -> Result<Format, Error> {
     Format::new(CHANNELS, Sample::S16, GRAIN, RATE).map_err(|_| Error::Host)
 }
@@ -224,6 +294,63 @@ mod tests {
         }
         assert_eq!(attributes(&good[..ATTR_LEN as usize]), None);
         assert!(attribute_value(1) && !attribute_value(0) && !attribute_value(2));
+    }
+
+    #[test]
+    fn port_attributes_admit_exactly_the_recorded_entries() {
+        let record = |id: u32, at: u64, size: u64| {
+            let mut r = [0xccu8; ATTR_LEN as usize];
+            r[..4].copy_from_slice(&id.to_le_bytes());
+            r[8..16].copy_from_slice(&at.to_le_bytes());
+            r[16..].copy_from_slice(&size.to_le_bytes());
+            r
+        };
+        let buffer = record(0, 0x10, 8);
+        let three = [buffer, record(8, 0x20, 4), record(4, 0x30, 4)].concat();
+        assert_eq!(port_attributes(&buffer), Some((0x10, None)));
+        assert_eq!(port_attributes(&three), Some((0x10, Some([0x20, 0x30]))));
+        for bad in [
+            // No entries, two entries, four entries, a partial entry.
+            vec![],
+            three[..2 * ATTR_LEN as usize].to_vec(),
+            [&three[..], &buffer[..]].concat(),
+            three[..ATTR_LEN as usize + 1].to_vec(),
+            // Another id or size on the buffer entry.
+            record(1, 0x10, 8).to_vec(),
+            record(0, 0x10, 4).to_vec(),
+            // The word entries swapped, or a word entry first.
+            [buffer, record(4, 0x20, 4), record(8, 0x30, 4)].concat(),
+            [record(8, 0x20, 4), buffer, record(4, 0x30, 4)].concat(),
+            // A word entry of another size.
+            [buffer, record(8, 0x20, 8), record(4, 0x30, 4)].concat(),
+        ] {
+            assert_eq!(port_attributes(&bad), None, "{bad:x?}");
+        }
+        // Every byte but the padding after each id is compared or used.
+        for i in (0..three.len()).filter(|i| !(4..8).contains(&(i % 0x18))) {
+            let mut p = three.clone();
+            p[i] ^= 1;
+            assert_ne!(port_attributes(&p), port_attributes(&three), "byte {i}");
+        }
+        let mut padded = three.clone();
+        padded[5] = 0;
+        padded[0x18 + 6] = 0;
+        assert_eq!(port_attributes(&padded), port_attributes(&three));
+    }
+
+    #[test]
+    fn port_attributes_replace_the_buffer_and_keep_absent_words() {
+        let mut c = Context::default();
+        assert_eq!(c.set_port(0x10, None), Err(Error::UnsupportedProfile));
+        assert_eq!(c.buffer(), None, "a refused call stores nothing");
+        c.stage = Stage::Port(7);
+        c.set_port(0x10, Some([1, 2])).unwrap();
+        assert_eq!((c.buffer(), c.words()), (Some(0x10), Some([1, 2])));
+        c.set_port(0x20, None).unwrap();
+        assert_eq!((c.buffer(), c.words()), (Some(0x20), Some([1, 2])));
+        c.set_port(0x30, Some([3, 4])).unwrap();
+        assert_eq!((c.buffer(), c.words()), (Some(0x30), Some([3, 4])));
+        assert_eq!(GRANULE_LEN, 0x400);
     }
 
     #[test]

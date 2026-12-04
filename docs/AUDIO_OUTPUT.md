@@ -202,8 +202,17 @@ evidence records the argument values one caller passes; module
 | `AudioCtxUserCreate` | kind, user out (u32) | after the attributes; the recorded kind | 0; user handle |
 | `AudioCtxPortCreate` | context, record (64 bytes), port out (u32) | after the user; the recorded record naming the user handle | 0; port handle, port opened |
 | `AudioCtxPortGetState` | port, record address | after the port | EOPNOTSUPP |
+| `AudioCtxPortSetAttributes` | port, entries (count x 24 bytes), count | after the port; the port handle; count 1 or 3; the recorded ids and value sizes; every value and the buffer readable | 0; buffer and words stored |
 | `AudioCtxAdvance` | context | after the port | 0 |
-| `AudioCtxPush` | context, 1 | after the port; one pusher at a time | 0, once a granule is queued |
+| `AudioCtxPush` | context, 1 | after the port; one pusher at a time; the named buffer readable | 0, once a granule is queued |
+
+The port attribute entries have the context attribute layout: a 32-bit
+id, 4 bytes of padding, a 64-bit value address and a 64-bit value size.
+The admitted lists are exactly:
+
+1. id 0, size 8: the value is the 64-bit guest address of the port's PCM
+   buffer, one granule (1 KiB) long;
+2. optionally after it, id 8 then id 4, each size 4: a 32-bit word.
 
 Anything else stops the session (`UnsupportedProfile`): another value,
 another order, a call repeated where the sequence admits it once, a
@@ -259,17 +268,55 @@ except the port-state answer below.
   `without_device_progress_a_push_stays_blocked`). Port-style calls
   cannot reach it: its table handle is EBADF to them (enforced by
   `port_style_calls_cannot_reach_the_context_port`).
-- Decision: a push plays one granule of silence, because the buffers
-  that carry the mix are set by the port attribute call, whose records
-  are not decoded. The sample encoding is not decoded either; silence is
-  all-zero in both admitted encodings, and S16 is the one every host
-  device plays. Silence keeps the device pacing real while no guest
-  audio is heard.
-- Decision: the tick calls (port state, advance, push) are each admitted
-  any number of times, in any order, once the port exists. The recorded
-  advance and push run on different guest threads, so their interleaving
-  is not fixed, and none of the three changes the sequence's state, so no
-  order of them can reach a state the evidence does not show.
+- Decision: a push plays the PCM buffer the last port attribute call
+  named, read from guest memory at the push (not at the attribute call),
+  through the same `Ports::output` call and the same coordinator wait,
+  because the title writes the mix into that buffer between naming it and
+  pushing, and a copy taken earlier would play stale audio (enforced by
+  `a_push_plays_the_named_buffer_read_at_push_time`, which overwrites the
+  buffer after each attribute call, depth 2 with 7 pushes against a
+  device thread). Before any buffer is named, a push plays one granule of
+  silence, as before (enforced by
+  `the_recorded_context_sequence_reaches_the_tick_and_pushes_silence`).
+- Decision: the buffer is S16 stereo, inferred, not decoded, because it
+  is 1 KiB, that is 4 bytes for each of the 256 frames of a granule, and
+  the port record names 2 channels, so a sample is 16 bits, and S16 is
+  the one admitted 16-bit encoding (enforced by
+  `port_attributes_replace_the_buffer_and_keep_absent_words`, which pins
+  the 1 KiB, and the format assertion of the push test).
+- Decision: the buffer address persists until the next attribute call
+  replaces it, so a push without a new call reads the same buffer again,
+  because the call sets an attribute of the port rather than submitting
+  one granule (enforced by the last push of
+  `a_push_plays_the_named_buffer_read_at_push_time`). The buffer is
+  checked readable when it is named, so a bad address stops at the call
+  that names it, and again at every push, so memory that stopped being
+  readable stops the session there instead of reading it.
+- Decision: the words with ids 8 and 4 are stored as given (any value)
+  and never interpreted, because their meaning is not decoded; a call
+  with the buffer entry alone keeps the last words (enforced by
+  `port_attribute_words_are_stored_uninterpreted` and
+  `port_attributes_replace_the_buffer_and_keep_absent_words`).
+- Decision: only the context port takes attributes; any other handle,
+  per-slot ports included, stops the session, because the model has one
+  port (port create is admitted once) and the private evidence shows no
+  call creating the slot ports, so a slot handle names nothing the host
+  created, and only the main port has a host stream (enforced by the
+  `Handle` cases of `any_other_port_attribute_call_stops_the_session`).
+- Decision: any other list stops the session: another count (only 1 and
+  3 are recorded), id, value size or order, and a fault on the entries,
+  a value or the buffer, and nothing is stored before every check passes
+  (enforced by `any_other_port_attribute_call_stops_the_session`, which
+  flips every id and value size byte, and by
+  `port_attributes_admit_exactly_the_recorded_entries`, which flips every
+  byte but the padding).
+- Decision: the tick calls (port attributes, port state, advance, push)
+  are each admitted any number of times, in any order, once the port
+  exists. The recorded advance and push run on different guest threads,
+  so their interleaving is not fixed, and none of the four changes the
+  sequence's state, so no order of them can reach a state the evidence
+  does not show. The attribute call changes only which buffer the next
+  push reads, and a push before any attribute call plays silence.
 - Decision: advance is a no-op answering 0, because each push already
   submits its own granule, so there is nothing left for advance to move
   (enforced by the happy-path test; a wrong context stops,
@@ -279,24 +326,13 @@ except the port-state answer below.
   record would be invented, and the recorded caller skips the port on
   any non-zero answer; refusing it would stop a session the caller
   tolerates (enforced by the happy-path test).
-- Decision: the port attribute call stays refused (its import stays a
-  diagnostic trap), because its entries carry the mix buffers and their
-  layout is not decoded: a success would drop the title's audio without
-  saying so. It has no `Service`, so a catalog cannot bind it; the
-  session stops at it (shown by `the_port_attribute_call_stays_refused`,
-  which binds it to a trap as a target's unbound import is). The
-  recorded tick calls it before advance and push, so the target's tick
-  stops the session there. Admitting it needs:
-  1. the argument list and the entry count;
-  2. each entry's layout (id, value address, any size or count field);
-  3. what each id selects, and the buffer format and length it names
-     (channels, encoding, frames), so a push can copy that buffer
-     instead of silence.
 - Still not decoded, and not needed by the admitted sequence: whether a
   push blocks for one grain or until there is room (the `Ports` depth
-  rule is used), the meaning of each attribute id and parameter word, the
-  library's status values (the "already initialized" one included), and
-  destroy calls (they stay refused).
+  rule is used), the meaning of each context attribute id, of the port
+  attribute words and of each parameter word, the sample encoding (S16
+  is inferred), how the per-slot ports are created, the library's status
+  values (the "already initialized" one included), and destroy calls
+  (they stay refused).
 
 ## Media decode contract (next PR)
 
@@ -336,9 +372,9 @@ refused until a call site places them before the first frame.
 - No host device exists yet; tests use an authored manual device. A host
   `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
 - The library status values of the port-style calls, the channel order of
-  8-channel output, and the context library's port attribute call (see
-  its decode list above, which also decides what a push plays instead of
-  silence) are not established. They need private target evidence and
+  8-channel output, the context port's sample encoding, and how the
+  context library's per-slot ports are created (a slot handle stops the
+  session) are not established. They need private target evidence and
   stay open in #137.
 - Media decode (compressed audio and video) has no provider and its imports
   stay unsupported. Its contract is above; it keeps #137 open.

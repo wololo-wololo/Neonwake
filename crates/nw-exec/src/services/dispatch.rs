@@ -7,8 +7,8 @@
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
 use super::audio_context::{
-    self as context, ATTRS_LEN, CONTEXT, MEMORY, PARAM_LEN, PORT, PORT_PARAM_LEN, PUSH_ARG,
-    SILENCE, Stage, USER, USER_KIND, require,
+    self as context, ATTRS_LEN, CONTEXT, GRANULE_LEN, MEMORY, PARAM_LEN, PORT, PORT_ATTRS_MAX,
+    PORT_PARAM_LEN, PUSH_ARG, SILENCE, Stage, USER, USER_KIND, require,
 };
 use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sink, Waiter};
 use super::clock;
@@ -133,10 +133,14 @@ pub enum Service {
     /// `(port, state record) -> EOPNOTSUPP`: the record is not decoded, and
     /// the recorded caller skips the port on any non-zero answer.
     AudioCtxPortGetState,
+    /// `(port, attribute entries, count 1 or 3) -> 0`: names the PCM buffer
+    /// the next pushes read, and stores two undecoded 32-bit words.
+    AudioCtxPortSetAttributes,
     /// `(context) -> 0`. Nothing to do: each push plays its own granule.
     AudioCtxAdvance,
-    /// `(context, 1) -> 0`: one granule of silence through the context
-    /// port, blocking while the port holds its depth of unplayed granules.
+    /// `(context, 1) -> 0`: one granule through the context port (the
+    /// named PCM buffer, read now, or silence before one is named),
+    /// blocking while the port holds its depth of unplayed granules.
     AudioCtxPush,
 }
 
@@ -228,7 +232,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -272,6 +276,7 @@ impl Service {
         Self::AudioCtxUserCreate,
         Self::AudioCtxPortCreate,
         Self::AudioCtxPortGetState,
+        Self::AudioCtxPortSetAttributes,
         Self::AudioCtxAdvance,
         Self::AudioCtxPush,
     ];
@@ -341,6 +346,9 @@ impl Service {
             Self::AudioCtxPortCreate => signature(&[U32, PORT_PARAM_IN, AUDIO_HANDLE_OUT], STATUS),
             // The state record is not decoded, so its address is not read.
             Self::AudioCtxPortGetState => signature(&[U32, U64], STATUS),
+            // The entries' length follows from the count, so their address
+            // is decoded as a number and checked once the count is.
+            Self::AudioCtxPortSetAttributes => signature(&[U32, U64, U32], STATUS),
             Self::AudioCtxAdvance => signature(&[U32], STATUS),
             Self::AudioCtxPush => signature(&[U32, U32], STATUS),
             Self::StaticTlsGetAddr => signature(
@@ -1012,16 +1020,27 @@ impl Dispatcher {
             }
             Service::AudioCtxPush => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                let args = coordinator
-                    .service(sealed, |access| decode(access, &signature, &request))?
-                    .map_err(|_| Error::UnsupportedProfile)?;
-                let port = audio.context.port(int(&args, 0)?)?;
-                require(int(&args, 1)? == PUSH_ARG)?;
+                // The named PCM buffer is read now, at the push, into the
+                // shared scratch granule; before one is named, silence.
+                let (port, copied) = coordinator.service(sealed, |access| {
+                    let args = decode(access, &signature, &request)?
+                        .map_err(|_| Error::UnsupportedProfile)?;
+                    let port = audio.context.port(int(&args, 0)?)?;
+                    require(int(&args, 1)? == PUSH_ARG)?;
+                    let Some(at) = audio.context.buffer() else {
+                        return Ok((port, false));
+                    };
+                    audio.scratch.resize(GRANULE_LEN, 0);
+                    read_in(access, at, &mut audio.scratch)?;
+                    Ok((port, true))
+                })?;
+                let (ports, scratch) = audio.split();
+                let granule = if copied { scratch } else { &SILENCE[..] };
                 let block = || {
                     let token = coordinator.block(sealed, participant)?;
                     Ok::<_, Error>(Waiter { token, push: true })
                 };
-                match audio.ports().output(port, Some(&SILENCE), block)? {
+                match ports.output(port, Some(granule), block)? {
                     Ok(audio_out::Step::Blocked) => return Ok(()),
                     Ok(audio_out::Step::Done) => Ok(0),
                     // A second pusher while one is blocked is not
@@ -1274,6 +1293,7 @@ impl Dispatcher {
             | Service::AudioCtxUserCreate
             | Service::AudioCtxPortCreate
             | Service::AudioCtxPortGetState
+            | Service::AudioCtxPortSetAttributes
             | Service::AudioCtxAdvance => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
                 audio_context_call(audio, access, service, &args)
@@ -1448,11 +1468,39 @@ fn audio_context_call<P: MemoryPort>(
             let values = context::attributes(record(1)?).ok_or(Error::UnsupportedProfile)?;
             for at in values {
                 let mut byte = [0];
-                require(checked(access.check(GuestVa(at), 1, false))?.is_ok())?;
-                access.read(GuestVa(at), &mut byte)?;
+                read_in(access, at, &mut byte)?;
                 require(context::attribute_value(byte[0]))?;
             }
             ctx.step(Stage::Created, Stage::Attributed).map(|()| Ok(0))
+        }
+        // Everything is read and checked before anything is stored, so a
+        // refused call changes nothing.
+        Service::AudioCtxPortSetAttributes => {
+            ctx.at_port()?;
+            let count = int(args, 2)?;
+            require(int(args, 0)? == i64::from(PORT) && (count == 1 || count == 3))?;
+            let mut records = [0; (context::ATTR_LEN * PORT_ATTRS_MAX) as usize];
+            let records = &mut records[..count as usize * context::ATTR_LEN as usize];
+            read_in(access, int(args, 1)? as u64, records)?;
+            let (buffer_at, words_at) =
+                context::port_attributes(records).ok_or(Error::UnsupportedProfile)?;
+            let mut buffer = [0; 8];
+            read_in(access, buffer_at, &mut buffer)?;
+            let buffer = u64::from_le_bytes(buffer);
+            // Checked now so a bad address stops at the call that names it;
+            // the push checks it again when it reads.
+            require(checked(access.check(GuestVa(buffer), GRANULE_LEN, false))?.is_ok())?;
+            let words = match words_at {
+                None => None,
+                Some(at) => {
+                    let mut words = [[0; 4]; 2];
+                    for (word, at) in words.iter_mut().zip(at) {
+                        read_in(access, at, word)?;
+                    }
+                    Some(words.map(u32::from_le_bytes))
+                }
+            };
+            ctx.set_port(buffer, words).map(|()| Ok(0))
         }
         Service::AudioCtxUserCreate => {
             ctx.at(Stage::Attributed)?;
@@ -1482,6 +1530,18 @@ fn audio_context_call<P: MemoryPort>(
         Service::AudioCtxAdvance => ctx.port(int(args, 0)?).map(|_| Ok(0)),
         _ => Err(Error::Host),
     }
+}
+
+/// Reads `out.len()` guest bytes at `at` for a context-library call; a
+/// range that is not readable stops the session, as every guest fault of
+/// that library does. O(len).
+fn read_in<P: MemoryPort>(
+    access: &mut ServiceAccess<'_, P>,
+    at: u64,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    require(checked(access.check(GuestVa(at), out.len(), false))?.is_ok())?;
+    access.read(GuestVa(at), out)
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.

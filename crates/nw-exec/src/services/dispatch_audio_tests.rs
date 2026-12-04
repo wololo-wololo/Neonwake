@@ -22,10 +22,8 @@ const PORT_NEW: ImportId = ImportId(11);
 const STATE: ImportId = ImportId(12);
 const ADVANCE: ImportId = ImportId(13);
 const PUSH: ImportId = ImportId(14);
-/// The context library's per-tick port attribute call: bound to a
-/// diagnostic trap, as it stays until its records are decoded.
 const PORT_ATTRS: ImportId = ImportId(15);
-const CONTEXT_SERVICES: [Service; 10] = [
+const CONTEXT_SERVICES: [Service; 11] = [
     Service::AudioCtxInitialize,
     Service::AudioCtxResetParam,
     Service::AudioCtxQueryMemory,
@@ -36,6 +34,7 @@ const CONTEXT_SERVICES: [Service; 10] = [
     Service::AudioCtxPortGetState,
     Service::AudioCtxAdvance,
     Service::AudioCtxPush,
+    Service::AudioCtxPortSetAttributes,
 ];
 /// Guest addresses of the context sequence's records and outputs.
 const PARAM: u64 = BUF;
@@ -48,6 +47,13 @@ const ATTR_VALUE: u64 = BUF + 0x180;
 const PORT_PARAM: u64 = BUF + 0x200;
 const STATE_RECORD: u64 = BUF + 0x300;
 const MEMORY: u64 = BUF + 0x1000;
+/// The port attribute entries, the buffer address they point to, and the
+/// two words; then the PCM buffer itself (one granule).
+const PORT_ENTRIES: u64 = BUF + 0x400;
+const PCM_PTR: u64 = BUF + 0x480;
+const WORD_A: u64 = BUF + 0x490;
+const WORD_B: u64 = BUF + 0x4a0;
+const PCM: u64 = BUF + 0x3000;
 const BACKENDS: [Backend; 2] = [Backend::Model, Backend::Host];
 /// Stereo S16, 256 frames: 1 KiB per granule.
 const GRANULE: usize = 256 * 2 * 2;
@@ -118,11 +124,11 @@ fn play(device: &Shared) -> bool {
 }
 
 /// A driver over `backend` memory whose imports are the five port-style
-/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX), the ten admitted context
-/// services (INIT to PUSH) and the PORT_ATTRS trap, with `device` installed
-/// at `depth` (or no sink at all).
+/// services (OPEN, OUTPUT, CLOSE, VOLUME, MIX) and the eleven admitted
+/// context services (INIT to PORT_ATTRS), with `device` installed at
+/// `depth` (or no sink at all).
 fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver {
-    const CONTEXT_NIDS: [&[u8]; 10] = [
+    const CONTEXT_NIDS: [&[u8]; 11] = [
         b"nid-cinit--",
         b"nid-creset-",
         b"nid-cquery-",
@@ -133,6 +139,7 @@ fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver
         b"nid-cstate-",
         b"nid-cadv---",
         b"nid-cpush--",
+        b"nid-cpattr-",
     ];
     let mut d = Driver::on(false, ReadLimits::DEFAULT, Limits::DEFAULT, 0, backend);
     let mut catalog = vec![
@@ -143,20 +150,12 @@ fn audio_driver(device: Option<&Shared>, depth: u32, backend: Backend) -> Driver
         (key(b"nid-amix---"), Service::AudioOutSetSpeakerMix),
     ];
     catalog.extend(CONTEXT_NIDS.map(key).into_iter().zip(CONTEXT_SERVICES));
-    let context = key(b"nid-cpattr-");
-    let mut providers: Vec<_> = catalog.iter().map(|&(k, s)| s.provider(k)).collect();
-    providers.push(Provider {
-        key: context,
-        signature: Service::FileClose.signature(),
-        status: Status::DiagnosticTrap,
-    });
+    let providers: Vec<_> = catalog.iter().map(|&(k, s)| s.provider(k)).collect();
     let registry = Registry::new(&providers).unwrap();
-    let mut imports: Vec<_> = catalog
+    let imports = catalog
         .iter()
-        .map(|(k, _)| import(k.nid, Linkage::MissingProvider))
-        .collect();
-    imports.push(import(context.nid, Linkage::UnresolvedWeakPolicy));
-    let bindings = check(&registry, imports.into_iter()).unwrap();
+        .map(|(k, _)| import(k.nid, Linkage::MissingProvider));
+    let bindings = check(&registry, imports).unwrap();
     let services = d.kernel.services();
     let clock = GuestClock::new(services.clone(), NonZeroU64::new(1_000_000_000).unwrap());
     d.dispatcher = Dispatcher::new(
@@ -623,21 +622,206 @@ fn padding_is_not_read() {
     }
 }
 
-/// The per-tick port attribute call stays refused: after the admitted
-/// sequence, the title's tick stops the session there.
+/// One port attribute entry: id, 4 padding bytes (never read), value
+/// address, value size.
+fn entry(id: u32, at: u64, size: u64) -> Vec<u8> {
+    [
+        &id.to_le_bytes()[..],
+        &[0xcc; 4],
+        &at.to_le_bytes(),
+        &size.to_le_bytes(),
+    ]
+    .concat()
+}
+/// The recorded port attribute entries naming the PCM buffer `pcm`
+/// (through its address at PCM_PTR), then the two words if `words` is
+/// given.
+fn port_entries(g: &mut Guest, pcm: u64, words: Option<[u32; 2]>) -> Vec<u8> {
+    put(g, PCM_PTR, &pcm.to_le_bytes());
+    let mut entries = entry(0, PCM_PTR, 8);
+    if let Some([a, b]) = words {
+        put(g, WORD_A, &a.to_le_bytes());
+        put(g, WORD_B, &b.to_le_bytes());
+        entries.extend(entry(8, WORD_A, 4));
+        entries.extend(entry(4, WORD_B, 4));
+    }
+    entries
+}
+/// Calls the port attribute service on `port` with `entries` at
+/// PORT_ENTRIES and their own count.
+fn set_port(g: &mut Guest, port: u64, entries: &[u8]) -> Result<i64, Error> {
+    put(g, PORT_ENTRIES, entries);
+    let count = (entries.len() / 0x18) as u64;
+    g.raw(PORT_ATTRS, &[port, PORT_ENTRIES, count])
+}
+/// A granule whose every byte depends on its position and on `tick`.
+fn pattern(tick: usize) -> Vec<u8> {
+    (0..GRANULE)
+        .map(|i| (i * 7 + tick * 13 + 1) as u8)
+        .collect()
+}
+
+/// The recorded tick, as the title runs it: name the PCM buffer (with or
+/// without the two words), then port state, advance and push. Each push
+/// plays the buffer's bytes as they are at the push (written after the
+/// attribute call), through the shared port table at depth 2 against a
+/// device thread; a push with no new attribute call reads the same buffer
+/// again.
 #[test]
-fn the_port_attribute_call_stays_refused() {
+fn a_push_plays_the_named_buffer_read_at_push_time() {
+    const TICKS: usize = 6;
     for backend in BACKENDS {
         let device = Shared::default();
-        let error = stopped(
-            &device,
-            |g| {
-                sequence(g, Bad::None, 0)?;
-                g.raw(PORT_ATTRS, &[3, STATE_RECORD])
-            },
-            backend,
+        let mut d = audio_driver(Some(&device), 2, backend);
+        let guest = d.guests(1).pop().unwrap();
+        let worker = d.spawn(guest, |g| {
+            let r = sequence(g, Bad::None, 0)?;
+            let (ctx, port) = (r[1] as u64, r[3] as u64);
+            let mut answers = Vec::new();
+            for tick in 0..TICKS {
+                let words = (tick % 2 == 1).then_some([tick as u32, u32::MAX]);
+                g.fill(PCM, GRANULE, 0xee);
+                let entries = port_entries(g, PCM, words);
+                answers.push(set_port(g, port, &entries)?);
+                answers.push(g.raw(STATE, &[port, STATE_RECORD])?);
+                answers.push(g.raw(ADVANCE, &[ctx])?);
+                put(g, PCM, &pattern(tick));
+                answers.push(g.raw(PUSH, &[ctx, 1])?);
+            }
+            put(g, PCM, &pattern(TICKS));
+            answers.push(g.raw(PUSH, &[ctx, 1])?);
+            Ok::<_, Error>(answers)
+        });
+        let (stop, device_thread) = player(&device);
+        let result = d.run(1);
+        stop.store(true, Ordering::SeqCst);
+        device_thread.join().unwrap();
+        result.unwrap();
+        let answers = worker.join().unwrap().unwrap();
+        let eopnotsupp = err(Errno::EOPNOTSUPP);
+        for tick in answers[..4 * TICKS].chunks(4) {
+            assert_eq!(tick, [0, eopnotsupp, 0, 0]);
+        }
+        assert_eq!(answers[4 * TICKS..], [0]);
+        let words = d.dispatcher.audio.as_ref().unwrap().context.words();
+        assert_eq!(words, Some([5, u32::MAX]), "the last words given");
+        let dev = device.lock().unwrap();
+        let format = dev.format.unwrap();
+        assert_eq!(
+            (format.channels(), format.sample(), format.granule()),
+            (2, Sample::S16, 256)
         );
-        assert_eq!(error, Error::MissingImport);
+        let expected: Vec<_> = (0..=TICKS).map(pattern).collect();
+        assert_eq!(dev.granules, expected);
+    }
+}
+
+/// A read-only buffer is a valid source (it is only read), and the two
+/// words are stored as given, any value, never interpreted; a call with
+/// the buffer entry alone keeps them.
+#[test]
+fn port_attribute_words_are_stored_uninterpreted() {
+    for backend in BACKENDS {
+        let device = Shared::default();
+        device.lock().unwrap().eager = true;
+        let mut d = audio_driver(Some(&device), 1, backend);
+        let r = d.solo(|g| {
+            let r = sequence(g, Bad::None, 0)?;
+            let (ctx, port) = (r[1] as u64, r[3] as u64);
+            let entries = port_entries(g, PCM, Some([0, 0x8000_0001]));
+            let first = set_port(g, port, &entries)?;
+            let entries = port_entries(g, ROM, None);
+            let second = set_port(g, port, &entries)?;
+            Ok::<_, Error>([first, second, g.raw(PUSH, &[ctx, 1])?])
+        });
+        assert_eq!(r, Ok([0; 3]));
+        let context = &d.dispatcher.audio.as_ref().unwrap().context;
+        assert_eq!(context.words(), Some([0, 0x8000_0001]));
+        assert_eq!(context.buffer(), Some(ROM));
+        assert_eq!(device.lock().unwrap().granules, [vec![0; GRANULE]]);
+    }
+}
+
+/// One deviation from the recorded port attribute call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadAttr {
+    /// Called before the port exists (right after initialize).
+    Early,
+    /// Another handle: the context, a slot port the model never created,
+    /// zero.
+    Handle(u64),
+    /// Another count over the three recorded entries.
+    Count(u64),
+    /// Flips one byte of the three recorded entries.
+    Byte(usize),
+    EntriesFault,
+    PointerFault,
+    /// The named PCM buffer at this address.
+    Buffer(u64),
+    WordFault,
+}
+
+/// Every other port attribute call stops the session as unsupported, and
+/// a stopped call queues nothing.
+#[test]
+fn any_other_port_attribute_call_stops_the_session() {
+    let mut cases = vec![
+        BadAttr::Early,
+        BadAttr::Handle(u64::from(CONTEXT)),
+        BadAttr::Handle(u64::from(PORT) + 1),
+        BadAttr::Handle(0),
+        BadAttr::Count(0),
+        BadAttr::Count(2),
+        BadAttr::Count(4),
+        BadAttr::EntriesFault,
+        BadAttr::PointerFault,
+        BadAttr::Buffer(HOLE),
+        BadAttr::Buffer(0),
+        // Runs past the end of its mapping.
+        BadAttr::Buffer(DATA + 4096 - 16),
+        BadAttr::WordFault,
+    ];
+    // Each entry's id and value size bytes.
+    cases.extend(
+        (0..0x48)
+            .filter(|i| matches!(i % 0x18, 0..4 | 16..24))
+            .map(BadAttr::Byte),
+    );
+    for backend in BACKENDS {
+        for &bad in &cases {
+            let device = Shared::default();
+            let body = move |g: &mut Guest| {
+                if bad == BadAttr::Early {
+                    g.raw(INIT, &[])?;
+                    let entries = port_entries(g, PCM, None);
+                    return set_port(g, u64::from(PORT), &entries);
+                }
+                let port = sequence(g, Bad::None, 0)?[3] as u64;
+                let pcm = match bad {
+                    BadAttr::Buffer(at) => at,
+                    _ => PCM,
+                };
+                let mut entries = port_entries(g, pcm, Some([1, 2]));
+                let (mut handle, mut count, mut at) = (port, 3, PORT_ENTRIES);
+                let hole = HOLE.to_le_bytes();
+                match bad {
+                    BadAttr::Handle(h) => handle = h,
+                    BadAttr::Count(n) => count = n,
+                    BadAttr::Byte(i) => entries[i] ^= 1,
+                    BadAttr::EntriesFault => at = HOLE,
+                    BadAttr::PointerFault => entries[8..16].copy_from_slice(&hole),
+                    BadAttr::WordFault => entries[0x38..0x40].copy_from_slice(&hole),
+                    _ => {}
+                }
+                // A fourth admissible-looking entry, for the count of 4.
+                entries.extend(entry(0, PCM_PTR, 8));
+                put(g, PORT_ENTRIES, &entries);
+                g.raw(PORT_ATTRS, &[handle, at, count])
+            };
+            let error = stopped(&device, body, backend);
+            assert_eq!(error, Error::UnsupportedProfile, "{bad:?}");
+            assert!(device.lock().unwrap().granules.is_empty(), "{bad:?}");
+        }
     }
 }
 
