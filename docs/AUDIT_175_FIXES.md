@@ -177,3 +177,35 @@ required behaviour, and fails today.
 
 **Cost.** The check is O(k log M) for k removed aliases and M mappings, with no
 allocation. Each probe lease is dropped at once.
+
+## Validation
+
+Measured at source revision `742498fe`; the commit that adds this section
+changes only documentation. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
+1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`).
+Khronos validation and synchronization validation are on for the hardware tests,
+and every one of them asserts zero messages.
+
+- **Formatting and lints.** `cargo fmt --check` passes. Clippy with
+  `-D warnings` passes for all targets on Windows and on
+  `x86_64-unknown-linux-gnu`.
+- **Workspace tests.** Debug and release each: 1492 passed, 0 failed, 113
+  ignored by default. The ignored tests include the S3 open-limit test, which
+  fails today as stated.
+- **Hardware suites.** With ignored tests included: `screen::tests` 13,
+  `present::tests` 8, `--test scheduling` 3 and `display::` 18 pass, none
+  ignored.
+- **Replay and status.** `neonwake --status` and
+  `neonwake replay fixtures/synthetic/compute-alias.nwfix` pass.
+- **Mutations.** 23 compiled mutations of these fixes are caught by their tests.
+  Three first survived and were caught after a test was added: a foreign
+  backing at the buffer's own offset (S4), a leaked backing on a probe refusal
+  (S3), and refusing every late flip as cancelled (S2). Four more fail to build:
+  two each for A3 and N1, including a refusal left out of the table.
+- **Stress.** 100 fresh processes per profile run the display audit tests, the
+  two screen hardware tests, the `Vm` tests and the session `Busy` test: 400
+  processes and 2300 passes each in debug and release, no failures, with the
+  open-limit test ignored 100 times. Test executables were unchanged by hash.
+
+These are authored checks. They do not show that the target title starts,
+presents a frame or plays.
