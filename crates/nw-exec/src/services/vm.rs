@@ -37,10 +37,19 @@ pub const PROT_CPU_WRITE: u16 = 0x02;
 pub const PROT_CPU_EXEC: u16 = 0x04;
 pub const PROT_GPU_READ: u16 = 0x10;
 pub const PROT_GPU_WRITE: u16 = 0x20;
+/// Auxiliary read permission metadata; does not grant CPU access.
+pub const PROT_AUX_READ: u16 = 0x40;
+/// Auxiliary write permission metadata; implies auxiliary read.
+pub const PROT_AUX_WRITE: u16 = 0x80;
 /// Every defined guest protection bit (CPU, GPU and two further agents).
 pub const PROT_DEFINED: u16 = 0x3f7;
-/// The bits the subset models: CPU read/write and GPU read/write.
-pub const PROT_MODELLED: u16 = PROT_CPU_READ | PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE;
+/// CPU read/write plus retained GPU and auxiliary permission metadata.
+pub const PROT_MODELLED: u16 = PROT_CPU_READ
+    | PROT_CPU_WRITE
+    | PROT_GPU_READ
+    | PROT_GPU_WRITE
+    | PROT_AUX_READ
+    | PROT_AUX_WRITE;
 
 /// Explicit sizes of one process's memory services.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -25,8 +25,12 @@ fn map_protection_normalises_write_and_refuses_unmodelled_bits() {
     assert_eq!(map_prot(0x400, false), Err(EINVAL));
     assert_eq!(map_prot(0x5, true), Err(EINVAL));
     assert_eq!(map_prot(0x5, false), Err(UNSUPPORTED));
-    // The other agents' bits are defined but not modelled.
-    for bit in [0x40, 0x80, 0x100, 0x200] {
+    // Auxiliary permissions are retained independently of CPU permissions.
+    for (input, output) in [(0x40, 0x40), (0x80, 0xc0), (0x82, 0xc3), (0xf2, 0xf3)] {
+        assert_eq!(map_prot(input, true), Ok(output));
+    }
+    // ACP permissions remain outside the qualified subset.
+    for bit in [0x100, 0x200] {
         assert_eq!(map_prot(bit, true), Err(UNSUPPORTED), "{bit:#x}");
     }
 }
