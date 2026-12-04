@@ -95,6 +95,8 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     /// File exists: `O_CREAT | O_EXCL` on an existing file.
     pub const EEXIST: Self = Self(17);
+    /// No such device: a display output that is not provided.
+    pub const ENODEV: Self = Self(19);
     /// Not a directory: `O_DIRECTORY` on a regular file.
     pub const ENOTDIR: Self = Self(20);
     /// Invalid argument: bad flags, whence, offsets, lengths or sync handles.
@@ -112,6 +114,9 @@ impl Errno {
     pub const ETIMEDOUT: Self = Self(60);
     /// File name too long: a path or component above PATH_MAX or NAME_MAX.
     pub const ENAMETOOLONG: Self = Self(63);
+    /// Stale handle: a display buffer whose range was unmapped or remapped
+    /// since it was registered.
+    pub const ESTALE: Self = Self(70);
     /// Value too large: a file offset that would not fit in `off_t`.
     pub const EOVERFLOW: Self = Self(84);
     /// Operation canceled: the sync object was closed while waited on.

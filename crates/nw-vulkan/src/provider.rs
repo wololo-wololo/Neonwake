@@ -1,0 +1,306 @@
+//! GPU submission and display provider backends on the ordered executor
+//! (#141 on #142's handoff).
+//!
+//! These are the handlers the guest services of `nw_exec` call. They take
+//! typed arguments; the guest-facing signatures, records and answers are
+//! the services' (see `docs/GPU_PROVIDERS.md`). A submission is decoded
+//! from canonical memory at its fetch point and executed on Vulkan through
+//! [`Executor`]; it is complete only once its effects are published. A
+//! registered display buffer is a checked canonical range; a flip is
+//! accepted only for a registered, still-mapped buffer, after every earlier
+//! submission published, and records the backing version it shows.
+//!
+//! Not done: presenting a flipped buffer to a host window, vblank timing
+//! and asynchronous completion (submissions complete before they return).
+
+use crate::schedule::Scheduler;
+use crate::submission::{self, Executor, Report};
+use nw_gpu::decode::{self, Queue};
+use nw_memory::{ByteRange, GuestVa, Mapping, Memory};
+
+/// Displays one provider opens at once.
+pub const MAX_DISPLAYS: usize = 4;
+/// Buffers registered per display.
+pub const MAX_BUFFERS: usize = 16;
+/// Largest display buffer edge, in pixels.
+pub const MAX_EXTENT: u32 = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// No open display has this handle.
+    InvalidDisplay,
+    /// The index is out of range or holds no buffer.
+    InvalidBuffer,
+    /// The index already holds a buffer.
+    BufferInUse,
+    /// The registered range was unmapped or remapped since registration.
+    StaleBuffer,
+    /// Attributes outside the supported set or limits.
+    InvalidAttributes,
+    /// The buffer's range is not mapped readable in one mapping.
+    InvalidRange(nw_memory::Error),
+    Capacity,
+    Decode(decode::Error),
+    Execute(submission::Error),
+}
+
+/// Pixel formats a display buffer can have. Others are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// 8-bit R, G, B, A in byte order.
+    Rgba8,
+    /// 8-bit B, G, R, A in byte order.
+    Bgra8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attributes {
+    pub width: u32,
+    pub height: u32,
+    /// Row pitch in pixels; at least `width`.
+    pub pitch: u32,
+    pub format: PixelFormat,
+}
+
+impl Attributes {
+    /// Bytes of a buffer with these attributes, or `None` outside limits.
+    fn bytes(self) -> Option<u64> {
+        let ok = (1..=MAX_EXTENT).contains(&self.width)
+            && (1..=MAX_EXTENT).contains(&self.height)
+            && (self.width..=MAX_EXTENT).contains(&self.pitch);
+        ok.then(|| u64::from(self.pitch) * u64::from(self.height) * 4)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Registered {
+    mapping: Mapping,
+    range: ByteRange,
+    attributes: Attributes,
+}
+
+/// The last accepted flip of a display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flip {
+    /// The buffer shown, or `None` for a blank flip.
+    pub shown: Option<Shown>,
+    /// The caller's flip argument, returned unchanged.
+    pub argument: u64,
+    /// The submission count when the flip was accepted.
+    pub after: u64,
+}
+
+/// The buffer a flip shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub index: u32,
+    /// The buffer's canonical backing version when the flip was accepted:
+    /// it includes every earlier submission's writes.
+    pub version: u64,
+}
+
+#[derive(Debug, Default)]
+struct Display {
+    buffers: [Option<Registered>; MAX_BUFFERS],
+    flips: u64,
+    last: Option<Flip>,
+}
+
+/// One queue's submission and display state.
+pub struct Provider {
+    scheduler: Scheduler,
+    executor: Executor,
+    displays: [Option<Display>; MAX_DISPLAYS],
+    /// Submissions accepted, each complete before `submit` returned.
+    submitted: u64,
+}
+
+impl Provider {
+    pub fn new(scheduler: Scheduler) -> Self {
+        let executor = Executor::new(scheduler.device_waves());
+        Self {
+            scheduler,
+            executor,
+            displays: Default::default(),
+            submitted: 0,
+        }
+    }
+
+    pub fn scheduler(&mut self) -> &mut Scheduler {
+        &mut self.scheduler
+    }
+
+    fn memory(&self) -> &Memory {
+        self.scheduler.memory()
+    }
+
+    /// Opens a display and returns its handle. O(MAX_DISPLAYS).
+    pub fn open_display(&mut self) -> Result<u32, Error> {
+        let slot = self
+            .displays
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Capacity)?;
+        self.displays[slot] = Some(Display::default());
+        Ok(slot as u32 + 1)
+    }
+
+    /// Closes a display, dropping its registrations. A closed handle is
+    /// invalid until it is returned by a later open.
+    pub fn close_display(&mut self, display: u32) -> Result<(), Error> {
+        let slot = self.slot(display)?;
+        self.displays[slot] = None;
+        Ok(())
+    }
+
+    /// Whether `display` is an open display's handle. O(1).
+    pub fn is_open(&self, display: u32) -> bool {
+        self.slot(display).is_ok()
+    }
+
+    fn slot(&self, display: u32) -> Result<usize, Error> {
+        let slot = (display as usize).wrapping_sub(1);
+        match self.displays.get(slot) {
+            Some(Some(_)) => Ok(slot),
+            _ => Err(Error::InvalidDisplay),
+        }
+    }
+
+    fn display(&mut self, display: u32) -> Result<&mut Display, Error> {
+        let slot = self.slot(display)?;
+        self.displays[slot].as_mut().ok_or(Error::InvalidDisplay)
+    }
+
+    /// Registers the buffer at `address` with `attributes` as `index` of
+    /// `display`. Its whole range must be mapped readable in one mapping.
+    /// O(log M) for M mappings.
+    pub fn register_buffer(
+        &mut self,
+        display: u32,
+        index: u32,
+        address: GuestVa,
+        attributes: Attributes,
+    ) -> Result<(), Error> {
+        let bytes = attributes.bytes().ok_or(Error::InvalidAttributes)?;
+        let range = ByteRange::new(address, bytes).map_err(Error::InvalidRange)?;
+        let mapping = self.memory().resolve(range).map_err(Error::InvalidRange)?;
+        // A read lease proves the range is readable now.
+        self.memory()
+            .try_lease_read(mapping)
+            .map_err(Error::InvalidRange)?;
+        let d = self.display(display)?;
+        let entry = d
+            .buffers
+            .get_mut(index as usize)
+            .ok_or(Error::InvalidBuffer)?;
+        if entry.is_some() {
+            return Err(Error::BufferInUse);
+        }
+        *entry = Some(Registered {
+            mapping,
+            range,
+            attributes,
+        });
+        Ok(())
+    }
+
+    pub fn unregister_buffer(&mut self, display: u32, index: u32) -> Result<(), Error> {
+        let d = self.display(display)?;
+        match d.buffers.get_mut(index as usize) {
+            Some(entry @ Some(_)) => {
+                *entry = None;
+                Ok(())
+            }
+            _ => Err(Error::InvalidBuffer),
+        }
+    }
+
+    pub fn attributes(&mut self, display: u32, index: u32) -> Result<Attributes, Error> {
+        let d = self.display(display)?;
+        d.buffers
+            .get(index as usize)
+            .copied()
+            .flatten()
+            .map(|r| r.attributes)
+            .ok_or(Error::InvalidBuffer)
+    }
+
+    /// Decodes the `dwords` of commands at `commands` from canonical memory
+    /// and executes them in order. Every earlier submission has published,
+    /// so this is the commands' fetch point. Returns the submission number
+    /// and what it did; on failure nothing after the refused command ran.
+    pub fn submit(
+        &mut self,
+        queue: Queue,
+        commands: GuestVa,
+        dwords: u32,
+    ) -> Result<(u64, Report), Error> {
+        let decoded =
+            decode::decode(self.memory(), queue, commands, dwords).map_err(Error::Decode)?;
+        let report = self
+            .executor
+            .execute(&mut self.scheduler, &decoded)
+            .map_err(Error::Execute)?;
+        self.submitted += 1;
+        Ok((self.submitted, report))
+    }
+
+    /// Whether submission `id` completed: every accepted submission did
+    /// before `submit` returned. An id never returned is not complete.
+    pub fn completed(&self, id: u64) -> bool {
+        (1..=self.submitted).contains(&id)
+    }
+
+    /// Flips `display` to buffer `index`, after every earlier submission.
+    /// Fails with [`Error::StaleBuffer`] if its range was unmapped or
+    /// remapped since registration, and with [`Error::InvalidRange`] while
+    /// it can't be read (`Busy` under a CPU writer's lease). O(log M).
+    pub fn flip(&mut self, display: u32, index: u32, argument: u64) -> Result<Flip, Error> {
+        let slot = self.slot(display)?;
+        let registered = self.displays[slot]
+            .as_ref()
+            .and_then(|d| d.buffers.get(index as usize).copied().flatten())
+            .ok_or(Error::InvalidBuffer)?;
+        let current = self.memory().resolve(registered.range);
+        if current.ok() != Some(registered.mapping) {
+            return Err(Error::StaleBuffer);
+        }
+        // Only a retired mapping is stale; a busy one (a CPU writer holds it)
+        // is a transient refusal, not a changed buffer.
+        let lease = self
+            .memory()
+            .try_lease_read(registered.mapping)
+            .map_err(|e| match e {
+                nw_memory::Error::StaleMapping => Error::StaleBuffer,
+                e => Error::InvalidRange(e),
+            })?;
+        let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
+        self.record(slot, Some(Shown { index, version }), argument)
+    }
+
+    /// Flips `display` to no buffer (a blank output), after every earlier
+    /// submission. O(1).
+    pub fn blank(&mut self, display: u32, argument: u64) -> Result<Flip, Error> {
+        let slot = self.slot(display)?;
+        self.record(slot, None, argument)
+    }
+
+    /// Records an accepted flip of the open display in `slot`.
+    fn record(&mut self, slot: usize, shown: Option<Shown>, argument: u64) -> Result<Flip, Error> {
+        let flip = Flip {
+            shown,
+            argument,
+            after: self.submitted,
+        };
+        let d = self.displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
+        d.flips += 1;
+        d.last = Some(flip);
+        Ok(flip)
+    }
+
+    /// Flips accepted on `display` and the last one.
+    pub fn flip_status(&mut self, display: u32) -> Result<(u64, Option<Flip>), Error> {
+        let d = self.display(display)?;
+        Ok((d.flips, d.last))
+    }
+}

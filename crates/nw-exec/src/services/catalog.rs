@@ -34,7 +34,7 @@ pub struct Catalog {
 /// The set of services one scope supplies: one bit per [`Service`]
 /// discriminant. Services past `Mask::BITS` do not build (see `fits`);
 /// widening this type is then the whole change.
-type Mask = u64;
+type Mask = u128;
 /// The abstract family of `service`, named by its leader: one of its own
 /// members, by convention the first declared. A new family is one new arm
 /// naming its own leader, so there is no family number to pick and two
@@ -58,6 +58,15 @@ const fn family(service: Service) -> Service {
         | CommandsWriteLabel | ReadCommandsCreate | ReadCommandsDestroy | ReadCommandsFile => {
             CommandsCreate
         }
+        DisplayOpen
+        | DisplayClose
+        | DisplayOutputStatus
+        | DisplaySetBufferAttribute
+        | DisplayRegisterBuffers
+        | DisplayUnregisterBuffers
+        | DisplaySubmitFlip
+        | DisplayFlipStatus => DisplayOpen,
+        GpuSubmitDraw | GpuSubmitCompute | GpuDebugRegister => GpuSubmitDraw,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

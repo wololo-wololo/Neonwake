@@ -409,6 +409,37 @@ fn leaders() -> impl Iterator<Item = Service> {
 }
 
 #[test]
+fn gpu_services_form_a_display_and_a_submission_family() {
+    use Service::*;
+    let members = |leader| {
+        Service::ALL
+            .into_iter()
+            .filter(|s| family(*s) == leader)
+            .collect::<Vec<_>>()
+    };
+    // Each group is exactly the services its provider group performs; the
+    // unqualified calls (ring setup, flip events and rate, attribute
+    // changes) have no service to be admitted as.
+    assert_eq!(
+        members(DisplayOpen),
+        [
+            DisplayOpen,
+            DisplayClose,
+            DisplayOutputStatus,
+            DisplaySetBufferAttribute,
+            DisplayRegisterBuffers,
+            DisplayUnregisterBuffers,
+            DisplaySubmitFlip,
+            DisplayFlipStatus,
+        ]
+    );
+    assert_eq!(
+        members(GpuSubmitDraw),
+        [GpuSubmitDraw, GpuSubmitCompute, GpuDebugRegister]
+    );
+}
+
+#[test]
 fn family_masks_partition_every_service_exactly_as_the_runtime_fold() {
     // The pre-#132 runtime fold, in the mask's width, is the oracle of the
     // const table: each leader's entry is exactly its family, every other

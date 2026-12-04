@@ -257,6 +257,24 @@ pub(crate) unsafe fn storage_set_layout(
     Ok(set_layout)
 }
 
+/// A buffer range bound as one storage descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct Bound {
+    pub buffer: Buffer,
+    pub offset: u64,
+    pub range: u64,
+}
+
+impl Bound {
+    pub fn whole(buffer: Buffer) -> Self {
+        Self {
+            buffer,
+            offset: 0,
+            range: buffer.size as u64,
+        }
+    }
+}
+
 /// A descriptor set of `set_layout` holding `buffers`, from a new pool.
 ///
 /// # Safety
@@ -271,6 +289,24 @@ pub(crate) unsafe fn storage_set(
     gpu: &mut Gpu,
     set_layout: vk::DescriptorSetLayout,
     buffers: &[Buffer],
+) -> Result<vk::DescriptorSet, Error> {
+    let bound: Vec<Bound> = buffers.iter().copied().map(Bound::whole).collect();
+    // SAFETY: each whole buffer is a range from offset 0, which is aligned,
+    // of at most `2^27` bytes, by this function's precondition.
+    unsafe { storage_set_ranges(gpu, set_layout, &bound) }
+}
+
+/// [`storage_set`] binding a range of each buffer.
+///
+/// # Safety
+///
+/// As [`storage_set`], for each range's buffer; and each range must be
+/// nonempty, lie inside its buffer, start at a multiple of
+/// `minStorageBufferOffsetAlignment` and hold at most `2^27` bytes.
+pub(crate) unsafe fn storage_set_ranges(
+    gpu: &mut Gpu,
+    set_layout: vk::DescriptorSetLayout,
+    buffers: &[Bound],
 ) -> Result<vk::DescriptorSet, Error> {
     let kind = vk::DescriptorType::STORAGE_BUFFER;
     let sizes = [vk::DescriptorPoolSize {
@@ -299,8 +335,9 @@ pub(crate) unsafe fn storage_set(
         .iter()
         .map(|b| {
             vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(b.size as u64)
+                .buffer(b.buffer.handle)
+                .offset(b.offset)
+                .range(b.range)
         })
         .collect();
     let writes: Vec<_> = (0u32..)
@@ -316,7 +353,7 @@ pub(crate) unsafe fn storage_set(
     // SAFETY: `vkUpdateDescriptorSets` needs a live set that is not in use,
     // matching bindings, and live, bound buffers with storage usage and valid
     // ranges. The set is new, the precondition gives one binding per buffer,
-    // and each whole buffer from offset 0 is within the minimum range limit.
+    // and each range is aligned, inside its buffer and within the range limit.
     unsafe { gpu.device().update_descriptor_sets(&writes, &[]) };
     crate::gpu::injected(crate::gpu::Call::Descriptor)?;
     Ok(sets[0])
@@ -439,11 +476,44 @@ pub(crate) unsafe fn record_dispatch(
     indirect: Option<Buffer>,
     groups: u32,
 ) -> Result<(), Error> {
+    let bound: Vec<Bound> = buffers.iter().copied().map(Bound::whole).collect();
+    // SAFETY: this function's preconditions, with whole buffers as ranges
+    // and the indirect command at offset 0.
+    unsafe {
+        record_dispatch_ranges(
+            gpu,
+            commands,
+            pipeline,
+            &bound,
+            push,
+            indirect.map(|b| (b, 0)),
+            [groups, 1, 1],
+        )
+    }
+}
+
+/// [`record_dispatch`] with buffer ranges, three group counts and an
+/// indirect command at an offset.
+///
+/// # Safety
+///
+/// As [`record_dispatch`], with [`storage_set_ranges`]'s conditions on each
+/// range; `indirect`'s offset must be a multiple of 4 with 12 bytes after it
+/// in the buffer, and without it each of `groups` must be at most 65535.
+pub(crate) unsafe fn record_dispatch_ranges(
+    gpu: &mut Gpu,
+    commands: vk::CommandBuffer,
+    pipeline: ComputePipeline,
+    buffers: &[Bound],
+    push: &[u32],
+    indirect: Option<(Buffer, u64)>,
+    groups: [u32; 3],
+) -> Result<(), Error> {
     debug_assert_eq!(pipeline.bindings as usize, buffers.len());
     debug_assert_eq!(pipeline.push as usize, push.len() * 4);
     // SAFETY: `compute_pipeline` made the layout with `storage_set_layout` and
-    // one binding per buffer, and the precondition bounds the buffers.
-    let sets = [unsafe { storage_set(gpu, pipeline.set_layout, buffers) }?];
+    // one binding per range, and the precondition bounds the ranges.
+    let sets = [unsafe { storage_set_ranges(gpu, pipeline.set_layout, buffers) }?];
     let bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
     let bind_point = vk::PipelineBindPoint::COMPUTE;
     let device = gpu.device();
@@ -470,10 +540,10 @@ pub(crate) unsafe fn record_dispatch(
                 &bytes,
             );
         }
-        if let Some(arguments) = indirect {
-            device.cmd_dispatch_indirect(commands, arguments.handle, 0);
+        if let Some((arguments, offset)) = indirect {
+            device.cmd_dispatch_indirect(commands, arguments.handle, offset);
         } else {
-            device.cmd_dispatch(commands, groups, 1, 1);
+            device.cmd_dispatch(commands, groups[0], groups[1], groups[2]);
         }
     }
     Ok(())

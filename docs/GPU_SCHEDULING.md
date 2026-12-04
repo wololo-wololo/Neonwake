@@ -262,6 +262,117 @@ commands/shaders, first-access residency, broader alias/image conversions,
 native CPU interception and all title gameplay/performance gates remain #4-#6,
 #17/#19/#21 and the [playability contract](PLAYABILITY.md).
 
+## Ordered guest submissions (#142)
+
+`nw_vulkan::submission::Executor::execute(&mut scheduler, &decoded)` runs one
+[decoded](GPU_COMMANDS.md) submission on the scheduler's queue against
+canonical memory, in command order. It replaces none of the contract above.
+It adds two operations and the code that turns commands into them:
+
+- `Operation::Guest { launch }` runs a translated guest compute module. Its
+  `GuestLaunch` holds the module (`Arc<Lowered>`), its control words, the
+  binding of each module buffer and direct or indirect groups. Each module
+  buffer is bound as an exact descriptor range of its group's buffer. A
+  range the device can't bind at its V# base (offset not a multiple of
+  `minStorageBufferOffsetAlignment`) is refused. Indirect groups are checked
+  on the GPU by `guard.comp`'s new mode 2 (each axis at most 65,535) and read
+  as the dispatch executes. The host-visible control buffer is read after
+  completion: a nonzero status (`GuestStatus`) or rejected indirect groups
+  (`GuestGroups`) cancel the batch unpublished, like a walk outcome, and
+  leave the scheduler and memory usable.
+- `Operation::Write { target, data }` writes `WRITE_DATA` and release values
+  with `vkCmdUpdateBuffer`, using a transfer-write scope.
+
+For each command, the executor:
+
+| Command | Execution |
+| --- | --- |
+| `SetRegisters`, `ClearState` | None. `nw_gpu::ordered::Ordered` answers each later command's register state. |
+| `Dispatch` | `Ordered::compute_launch` gives the state when the command processor reached it. The wave lowering is selected for the device, so wave64 is `Paired` on a 32-lane device and `Native` on a 64-lane one. The code is compiled through `ModuleCache`, and descriptors are read from canonical memory (`nw_shader::memory::materialize_with`). V# ranges and indirect arguments become bindings. |
+| `WriteData` | `Write` |
+| `Release` with data | The batch is flushed and published, then `Write`: publication across backings is not atomic, so whoever sees the release value already sees every earlier output |
+| `Copy`, `Fill` | The existing `Copy` and `Fill` |
+| `Release` interrupt | Reported in `Report::interrupts` once its batch, and so all earlier work, has published |
+| `Event`, `Acquire` | None: every operation already waits on the conflicting accesses before it, and batches publish in order |
+| `Wait` | The batch is flushed and published, then the condition is checked on canonical memory. A false condition is `WaitUnsatisfied`: nothing on this queue can make it true. |
+| `Draw` | Refused (`Unsupported`). Graphics launches are a later slice. |
+
+Authority is per operation. Register state comes from the command's own
+position. Code and descriptor words are read only after every earlier
+command that writes them has published: the batch is flushed first when it
+writes the code range or any descriptor word the materializer read. Work the
+scheduler still holds when `execute` starts (an earlier batch that timed
+out, or another caller's) is published first. When a command is refused, the
+batch before it is still published, as the command processor would have
+executed it. Nothing after it runs. A refusal the GPU detects (`GuestStatus`,
+`GuestGroups`) cancels its whole batch, so `Error::Schedule` and
+`Error::Timeout` name the batch's first command: every command before the
+error's `command` is published and none from it on.
+
+Batches follow the scheduler's limits (256 operations, 64 bindings, 8 MiB).
+An exactly repeated range shares one binding, and its write intent is
+merged. A range partially overlapping one already bound flushes the batch
+first, because the scheduler rejects overlapping outputs. Each batch is
+admitted only after the previous one published. It snapshots canonical
+bytes at admission, so a later batch can't read stale input.
+
+Caches stay subordinate to canonical ownership. `ModuleCache` revalidates
+code against canonical memory on every lookup. Each batch creates its own
+pipeline per distinct module and keeps the module's `Arc` until it retires.
+The pipeline is retired with the batch's other objects, after completion
+(`retained_device_objects` returns to 0). Persistent pipeline caching is
+#15's work (#118).
+
+Decision: every module buffer is bound writable. The resource plan has no
+per-buffer write flag, and a guest program may write any buffer it binds.
+Unchanged bytes are published back, and the scheduler's version check
+catches concurrent CPU writes. A read-only guest mapping therefore fails at
+admission. Narrowing this needs write intent from the plan. Enforced by
+`validate_operations` refusing a guest buffer binding without write.
+
+Decision: descriptors are read live through a recording reader, not from a
+snapshot. The executor knows the reads' execution point (everything earlier
+has published or is checked against the batch's outputs), and a snapshot
+would need the descriptor range before planning finds it. Enforced by
+`ordered_dispatches_use_their_own_state_hazards_and_indirect_arguments`,
+whose V#s change between dispatches.
+
+Limits refused explicitly in this slice: images, samplers, device-address
+(FLAT) accesses, deferred or bindless tables, candidate buffers, zero-length
+V#s, misaligned binding offsets, `TG_SIZE_EN`/scratch/trap launches,
+workgroups of more than 2^32 threads (`Wave`), draws,
+and aliased overlapping outputs across backings (scheduler `Invalid`).
+
+Cost, for C commands, V register values and b bindings in a batch: O(V log V)
+to index the registers, O(log V) per launch, O(log b) per bound range, plus
+compilation on a cache miss and the scheduler's admission per batch. A
+dispatch allocates its control words and binding list, which are needed for
+its operation.
+
+`tests/submission.rs` (GPU, validation and synchronization validation on)
+runs an authored frame. A `WRITE_DATA` writes the input. Three dispatches
+change V#s and an addend between them: B is written then read, and A is
+read then written by a later dispatch. The third dispatch takes its groups
+from arguments a `WRITE_DATA` in the same submission wrote. A release
+interrupt comes last. The frame runs at wave64 and wave32 on both local
+devices and checks every output. The tests also check that a reused
+program hits the cache and changed code recompiles, and these refusals:
+an unsatisfied wait after earlier work published, rejected indirect groups
+that leave nothing published and the scheduler usable, and missing launch
+state after earlier work published. Eight deliberate mutations were each
+caught: guest buffer accesses or indirect reads dropped from barrier
+tracking, a wrong update-write stage (caught by synchronization
+validation), inverted status check, no flush before a refusal, a shifted
+workgroup-ID SGPR, an unknown shared-VGPR count, and a V# extent that
+ignored stride.
+
+The independent review added three checks, each with its mutation caught: a
+release write publishes in its own batch after the earlier work (the frame
+reports two tokens), a GPU-detected refusal names the batch's first command,
+work the scheduler still held is published before `execute` reads memory
+(`work_the_scheduler_still_holds_publishes_before_memory_is_read`), and a
+thread count that would wrap to 64 is refused rather than wrapped.
+
 ## Integration with concurrent work
 
 #38-#41 are merged into `main`, and this branch merges them:

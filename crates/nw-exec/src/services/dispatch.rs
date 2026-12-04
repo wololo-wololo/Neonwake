@@ -156,7 +156,47 @@ pub enum Service {
     /// `(commands, word, word, id, destination, len, offset) -> int`: a
     /// record that reads `len` bytes of file `id` at `offset`.
     ReadCommandsFile,
+    /// `(user, bus type, index, parameter) -> display handle`, over the
+    /// installed GPU provider (docs/GPU_PROVIDERS.md). Only the main output
+    /// opens; the auxiliary one is `ENODEV`.
+    DisplayOpen,
+    /// `(display) -> 0`; the display's registrations are dropped.
+    DisplayClose,
+    /// `(display, record) -> EOPNOTSUPP` for an open display: no output
+    /// state is reported, and the record is never touched.
+    DisplayOutputStatus,
+    /// `(record out, pixel format, tiling, width, height, option, 0, 0) ->
+    /// 0`, filling the [`ATTRIBUTE_LEN`]-byte attribute record.
+    DisplaySetBufferAttribute,
+    /// `(display, set, start index, entries, count, attribute record, 0, 0)
+    /// -> 0`: registers `count` buffers whose addresses lead each
+    /// [`BUFFER_ENTRY_LEN`]-byte entry, all or none.
+    DisplayRegisterBuffers,
+    /// `(display, set) -> 0`, unregistering every buffer of the set.
+    DisplayUnregisterBuffers,
+    /// `(display, buffer index or -1 for blank, flip mode, argument) -> 0`,
+    /// after every earlier submission.
+    DisplaySubmitFlip,
+    /// `(display, status record out) -> 0`, writing the
+    /// [`FLIP_STATUS_LEN`]-byte record.
+    DisplayFlipStatus,
+    /// `(submission record) -> 0` on the graphics queue; the submission is
+    /// complete when it returns, and every refusal stops the session.
+    GpuSubmitDraw,
+    /// `(compute queue, submission record) -> 0`, as `GpuSubmitDraw`.
+    GpuSubmitCompute,
+    /// `(...) -> 0`: a debug registration, which no output follows.
+    GpuDebugRegister,
 }
+
+/// Bytes of the display buffer attribute record.
+pub const ATTRIBUTE_LEN: u32 = 24;
+/// Bytes of one buffer registration entry; its first 8 are the address.
+pub const BUFFER_ENTRY_LEN: u32 = 0x20;
+/// Bytes of the display flip status record.
+pub const FLIP_STATUS_LEN: u32 = 0x40;
+/// Bytes of a submission record.
+pub const SUBMISSION_LEN: u32 = 16;
 
 const I32: Arg = Arg::Int {
     width: Width::W32,
@@ -205,6 +245,11 @@ const VALUE_OUT: Arg = Arg::Out {
     len: Len::Fixed(8),
     null: Null::Allowed,
 };
+/// A GPU submission record: commands address, dwords and flags.
+const SUBMISSION: Arg = Arg::In {
+    len: Len::Fixed(SUBMISSION_LEN),
+    null: Null::Rejected,
+};
 /// A full 64-bit value: a handle, a key value or an address.
 const WORD: Ret = Ret::Int {
     width: Width::W64,
@@ -225,7 +270,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 65] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -280,6 +325,17 @@ impl Service {
         Self::ReadCommandsCreate,
         Self::ReadCommandsDestroy,
         Self::ReadCommandsFile,
+        Self::DisplayOpen,
+        Self::DisplayClose,
+        Self::DisplayOutputStatus,
+        Self::DisplaySetBufferAttribute,
+        Self::DisplayRegisterBuffers,
+        Self::DisplayUnregisterBuffers,
+        Self::DisplaySubmitFlip,
+        Self::DisplayFlipStatus,
+        Self::GpuSubmitDraw,
+        Self::GpuSubmitCompute,
+        Self::GpuDebugRegister,
     ];
 
     /// Whether `queued` serves this service. O(1).
@@ -331,6 +387,24 @@ impl Service {
         })
     }
 
+    /// Whether this is a GPU submission or display service, run over the
+    /// installed GPU provider. O(1). The debug registration needs none.
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::DisplayOpen
+                | Self::DisplayClose
+                | Self::DisplayOutputStatus
+                | Self::DisplaySetBufferAttribute
+                | Self::DisplayRegisterBuffers
+                | Self::DisplayUnregisterBuffers
+                | Self::DisplaySubmitFlip
+                | Self::DisplayFlipStatus
+                | Self::GpuSubmitDraw
+                | Self::GpuSubmitCompute
+        )
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     pub(super) fn path_arg(self, i: usize) -> bool {
@@ -380,6 +454,63 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
+            // The parameter must be null and is never dereferenced.
+            Self::DisplayOpen => signature(&[I32, I32, I32, U64], STATUS),
+            Self::DisplayClose => signature(&[I32], STATUS),
+            // The output status record's layout is not decoded, so its
+            // address is a number that is never dereferenced.
+            Self::DisplayOutputStatus => signature(&[I32, U64], STATUS),
+            Self::DisplaySetBufferAttribute => signature(
+                &[
+                    Arg::Out {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U64,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            // The entries are read by the service once the count is checked.
+            Self::DisplayRegisterBuffers => signature(
+                &[
+                    I32,
+                    I32,
+                    I32,
+                    U64,
+                    I32,
+                    Arg::In {
+                        len: Len::Fixed(ATTRIBUTE_LEN),
+                        null: Null::Rejected,
+                    },
+                    U32,
+                    U32,
+                ],
+                STATUS,
+            ),
+            Self::DisplayUnregisterBuffers => signature(&[I32, I32], STATUS),
+            Self::DisplaySubmitFlip => signature(&[I32, I32, I32, I64], STATUS),
+            Self::DisplayFlipStatus => signature(
+                &[
+                    I32,
+                    Arg::Out {
+                        len: Len::Fixed(FLIP_STATUS_LEN),
+                        null: Null::Rejected,
+                    },
+                ],
+                STATUS,
+            ),
+            // The commands the record names are decoded from canonical
+            // memory by the provider, not marshalled.
+            Self::GpuSubmitDraw => signature(&[SUBMISSION], STATUS),
+            Self::GpuSubmitCompute => signature(&[U32, SUBMISSION], STATUS),
+            // No argument is read: the registration has no effect.
+            Self::GpuDebugRegister => signature(&[], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -472,6 +603,9 @@ pub struct Dispatcher {
     queued: Queued,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// The GPU submission and display provider, once installed.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<super::gpu::Gpu>>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -578,7 +712,56 @@ impl Dispatcher {
             queued: Queued::default(),
             sync: Objects::new(clock, limits),
             process_exit,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
+    }
+
+    /// Installs the GPU provider the GPU submission and display services
+    /// run on, with the binding's pixel-format words: each guest format
+    /// word the attribute service accepts and the provider format it names.
+    /// Without a provider, such a call stops the session
+    /// (`UnsupportedProfile`); it never succeeds silently. Each call checks
+    /// that the provider's canonical memory is the session's. A second
+    /// install replaces nothing and is `Duplicate(0)`; a repeated format
+    /// word is `Duplicate(i)` for its entry, and more than
+    /// [`super::MAX_FORMATS`] words or a zero word is `Limits`.
+    #[cfg(feature = "gpu")]
+    pub fn install_gpu(
+        &mut self,
+        provider: nw_vulkan::provider::Provider,
+        formats: &[(u64, nw_vulkan::provider::PixelFormat)],
+    ) -> Result<(), DispatchError> {
+        if self.gpu.is_some() {
+            return Err(DispatchError::Duplicate(0));
+        }
+        self.gpu = Some(Box::new(super::gpu::Gpu::new(provider, formats)?));
+        Ok(())
+    }
+
+    /// Runs a GPU submission or display service over the installed
+    /// provider (`super::gpu`).
+    #[cfg(feature = "gpu")]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        coordinator: &Coordinator<P>,
+        sealed: &mut Sealed,
+        service: Service,
+        request: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        let gpu = self.gpu.as_deref_mut().ok_or(Error::UnsupportedProfile)?;
+        super::gpu::serve(gpu, coordinator, sealed, service, request)
+    }
+    /// Without the `gpu` feature no provider can be installed.
+    #[cfg(not(feature = "gpu"))]
+    fn gpu<P: MemoryPort>(
+        &mut self,
+        _: &Coordinator<P>,
+        _: &mut Sealed,
+        _: Service,
+        _: &Request,
+    ) -> Result<Result<u64, Errno>, Error> {
+        Err(Error::UnsupportedProfile)
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -1145,6 +1328,7 @@ impl Dispatcher {
                     }
                 }
             }
+            service if service.is_gpu() => self.gpu(coordinator, sealed, service, &request)?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -1254,7 +1438,21 @@ impl Dispatcher {
             | Service::CommandsWriteLabel
             | Service::ReadCommandsCreate
             | Service::ReadCommandsDestroy
-            | Service::ReadCommandsFile => Err(Error::Host),
+            | Service::ReadCommandsFile
+            // `serve` runs these over the GPU provider.
+            | Service::DisplayOpen
+            | Service::DisplayClose
+            | Service::DisplayOutputStatus
+            | Service::DisplaySetBufferAttribute
+            | Service::DisplayRegisterBuffers
+            | Service::DisplayUnregisterBuffers
+            | Service::DisplaySubmitFlip
+            | Service::DisplayFlipStatus
+            | Service::GpuSubmitDraw
+            | Service::GpuSubmitCompute => Err(Error::Host),
+            // A debug registration has no effect and reads no argument; the
+            // title checks none of its answers (docs/GPU_PROVIDERS.md).
+            Service::GpuDebugRegister => Ok(Ok(0)),
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
         }
     }
@@ -1386,7 +1584,7 @@ fn joined<P: MemoryPort>(
 }
 
 /// Writes one staged output, all or nothing; a fault is EFAULT.
-fn deliver<P: MemoryPort>(
+pub(super) fn deliver<P: MemoryPort>(
     access: &mut ServiceAccess<'_, P>,
     args: &Args,
     bytes: &[u8],
@@ -1397,6 +1595,9 @@ fn deliver<P: MemoryPort>(
         .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
+#[cfg(test)]
+#[path = "dispatch_gpu_tests.rs"]
+mod gpu_tests;
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 mod tests;

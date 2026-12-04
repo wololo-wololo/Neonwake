@@ -198,17 +198,36 @@ pub fn materialize(
     ),
     Error,
 > {
+    materialize_with(plan, user_data, &|address| snapshot.read_u32(address))
+}
+
+/// [`materialize`] reading descriptor words through `read`, which returns
+/// `None` for a word it cannot supply. The caller owns the reads' timing: an
+/// executor reads canonical memory at the launch's execution point, after
+/// every earlier command that could write those words has published. As with
+/// a snapshot, any missing word fails with [`Error::MissingDescriptorData`].
+pub fn materialize_with(
+    plan: &resources::ShaderResourcePlan,
+    user_data: &[u32],
+    read: &(dyn Fn(u64) -> Option<u32> + Sync),
+) -> Result<
+    (
+        resources::ResourceSnapshot,
+        resources::ResourceSpecialization,
+    ),
+    Error,
+> {
     if user_data.len() < plan.user_data_count() as usize || user_data.len() > 128 {
         return Err(Error::InvalidUserData);
     }
-    crate::stack::with_large_stack(|| materialize_checked(plan, user_data, snapshot))
+    crate::stack::with_large_stack(|| materialize_checked(plan, user_data, read))
         .map_err(|_| Error::NoLargeStack)?
 }
 
 fn materialize_checked(
     plan: &resources::ShaderResourcePlan,
     user_data: &[u32],
-    snapshot: &Snapshot,
+    source: &(dyn Fn(u64) -> Option<u32> + Sync),
 ) -> Result<
     (
         resources::ResourceSnapshot,
@@ -218,7 +237,7 @@ fn materialize_checked(
 > {
     let missing = std::cell::Cell::new(false);
     let read = |address| {
-        let value = snapshot.read_u32(address);
+        let value = source(address);
         if value.is_none() {
             missing.set(true);
         }

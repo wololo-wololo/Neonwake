@@ -2,12 +2,14 @@
 layout(local_size_x = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Source { uint source[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer Checked { uint checked[]; };
-layout(push_constant) uniform Parameters { uint first; uint limit; uint draw; } p;
+// mode 0: one-axis dispatch, x <= limit; 1: draw; 2: guest dispatch, each axis <= limit.
+layout(push_constant) uniform Parameters { uint first; uint limit; uint mode; } p;
 void main() {
     uint x = source[p.first], y = source[p.first+1], z = source[p.first+2];
-    uint w = p.draw != 0 ? source[p.first+3] : 0;
-    bool valid = p.draw != 0 ? (x <= 3 && y <= 1 && z <= 3-x && w == 0)
-                            : (x <= p.limit && y == 1 && z == 1);
+    uint w = p.mode == 1 ? source[p.first+3] : 0;
+    bool valid = p.mode == 1 ? (x <= 3 && y <= 1 && z <= 3-x && w == 0)
+               : p.mode == 2 ? (x <= p.limit && y <= p.limit && z <= p.limit)
+                             : (x <= p.limit && y == 1 && z == 1);
     checked[0] = valid ? x : 0;
     checked[1] = valid ? y : 0;
     checked[2] = valid ? z : 0;
