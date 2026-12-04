@@ -171,6 +171,19 @@ impl Local {
         Ok(0)
     }
 
+    /// Whether `id` is a user of this console's profile, whether or not the
+    /// guest initialized its user service. O(USERS_MAX).
+    pub fn known_user(&self, id: u32) -> bool {
+        self.profile.slot(id).is_some()
+    }
+
+    /// The console's initial user as system libraries see it: the
+    /// profile's first user, whether or not the guest initialized its user
+    /// service. `None` with no user. O(1).
+    pub fn first_user(&self) -> Option<u32> {
+        self.profile.users[0].map(|(id, _)| id)
+    }
+
     /// The initial user: ENXIO before `user_init`, ENOENT with no user.
     pub fn initial_user(&self) -> Result<u32, Errno> {
         if !self.users_ready {

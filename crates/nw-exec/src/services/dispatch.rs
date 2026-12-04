@@ -382,11 +382,13 @@ pub enum Service {
     NetStateGet,
     /// `(code, info out) -> not connected`; writes nothing.
     NetInfoGet,
-    /// `(function, argument, id out) -> 0`, a connection-state callback slot.
+    /// `(function, argument, id out) -> 0`, a connection-state callback
+    /// slot that owes one *disconnected* event.
     NetCallbackRegister,
-    /// `(id) -> 0`.
+    /// `(id) -> 0`; drops an owed event.
     NetCallbackUnregister,
-    /// `() -> 0`; no state change is ever owed offline.
+    /// `() -> 0` after delivering owed events as guest callbacks on the
+    /// calling thread.
     NetCallbackCheck,
     /// `(user, state out) -> 0`, writing the signed-out state.
     NpStateGet,
@@ -418,6 +420,16 @@ pub enum Service {
     NpAuthRequestAbort,
     /// `(request) -> 0`.
     NpAuthRequestDelete,
+    /// `(function, user data) -> id`, an account-state callback slot that
+    /// owes one *signed out* delivery.
+    NpStateCallbackRegister,
+    /// `(id) -> 0`; drops an owed delivery.
+    NpStateCallbackUnregister,
+    /// `() -> 0` after delivering owed account states as guest callbacks on
+    /// the calling thread.
+    NpCallbackCheck,
+    /// `(user, country out) -> signed out` or user not found; writes nothing.
+    NpAccountCountryGet,
     // Save-data memory family (#135, `save_data.rs`): console result codes.
     /// `(parameter) -> 0`; the parameter is not interpreted.
     SaveDataInitialize,
@@ -717,7 +729,7 @@ impl Service {
     ];
     /// The offline network family (#138), kept apart from [`Self::ALL`] so
     /// tables indexed by core services stay unchanged.
-    pub const NETWORK: [Self; 20] = [
+    pub const NETWORK: [Self; 24] = [
         Self::NetStateGet,
         Self::NetInfoGet,
         Self::NetCallbackRegister,
@@ -738,6 +750,10 @@ impl Service {
         Self::NpAuthRequestPoll,
         Self::NpAuthRequestAbort,
         Self::NpAuthRequestDelete,
+        Self::NpStateCallbackRegister,
+        Self::NpStateCallbackUnregister,
+        Self::NpCallbackCheck,
+        Self::NpAccountCountryGet,
     ];
     /// The save-data memory family (#135), kept apart like [`Self::NETWORK`].
     pub const SAVE_DATA: [Self; 5] = [
@@ -913,6 +929,10 @@ impl Service {
             Self::NpAuthRequestPoll => "NpAuthRequestPoll",
             Self::NpAuthRequestAbort => "NpAuthRequestAbort",
             Self::NpAuthRequestDelete => "NpAuthRequestDelete",
+            Self::NpStateCallbackRegister => "NpStateCallbackRegister",
+            Self::NpStateCallbackUnregister => "NpStateCallbackUnregister",
+            Self::NpCallbackCheck => "NpCallbackCheck",
+            Self::NpAccountCountryGet => "NpAccountCountryGet",
             Self::ModuleCleanupQueryHookSet => "ModuleCleanupQueryHookSet",
             Self::ModuleCleanupNoticeHookSet => "ModuleCleanupNoticeHookSet",
             Self::ProcessArgc => "ProcessArgc",
@@ -1204,14 +1224,17 @@ impl Service {
             | Self::NpOnlineIdGet
             | Self::NpAccountIdGet
             | Self::NpRequestPoll
-            | Self::NpAuthRequestPoll => signature(&[I32, U64], STATUS),
+            | Self::NpAuthRequestPoll
+            | Self::NpAccountCountryGet => signature(&[I32, U64], STATUS),
             Self::NetCallbackRegister => signature(&[U64, U64, U64], STATUS),
+            Self::NpStateCallbackRegister => signature(&[U64, U64], STATUS),
             Self::NetCallbackUnregister
             | Self::NpRequestDelete
             | Self::NpRequestAbort
             | Self::NpAuthRequestAbort
-            | Self::NpAuthRequestDelete => signature(&[I32], STATUS),
-            Self::NetCallbackCheck => signature(&[], STATUS),
+            | Self::NpAuthRequestDelete
+            | Self::NpStateCallbackUnregister => signature(&[I32], STATUS),
+            Self::NetCallbackCheck | Self::NpCallbackCheck => signature(&[], STATUS),
             Self::NpReachabilityCheck => signature(&[I32, I32], STATUS),
             Self::NpAccountAgeGet => signature(&[I32, I32, U64], STATUS),
             Self::NpAuthCodeGet => signature(&[I32, U64, U64, U64], STATUS),
@@ -1917,6 +1940,11 @@ impl Dispatcher {
     pub(super) fn save_data_held(&self) -> usize {
         self.save_data.held()
     }
+    /// Live account-state callback registrations, owed state deliveries of
+    /// both callback libraries, and checks delivering now.
+    pub fn network_callbacks(&self) -> (usize, usize, usize) {
+        self.network.callbacks_live()
+    }
     /// Open guest file descriptors.
     pub fn open_files(&self) -> usize {
         self.files.open_count()
@@ -2048,6 +2076,32 @@ impl Dispatcher {
         machine: Option<&Machine>,
     ) -> Result<(), Error> {
         coordinator.check_service(sealed, &self.owner)?;
+        // A network check delivering on this thread is its innermost
+        // callback sequence: its `Returned` comes first, and calls that
+        // would start another sequence inside a network callback (thread or
+        // process exit) are refused, their console behaviour there being
+        // unverified. A nested check is refused by `Network::check`.
+        if self.network.delivering(participant) {
+            match call {
+                Call::Returned { .. } => {
+                    let next = self.network.returned(participant)?;
+                    coordinator.respond(sealed, participant, next.reply)?;
+                    self.network.commit(next);
+                    return Ok(());
+                }
+                Call::Import(request)
+                    if matches!(
+                        self.service(request.import),
+                        Some(Service::ThreadExit | Service::CxaExitFinalize)
+                    ) =>
+                {
+                    return Err(Error::UnsupportedProfile);
+                }
+                // The coordinator posts no exit call inside a callback.
+                Call::Exiting { .. } => return Err(Error::OutOfOrder),
+                Call::Import(_) => {}
+            }
+        }
         if let Call::Import(request) = call
             && let Some(kind) = self
                 .service(request.import)
@@ -2267,6 +2321,16 @@ impl Dispatcher {
             None => (service, Convention::Negated),
         };
         let answer = match service {
+            // Owed state events run as guest callbacks on this thread; the
+            // check answers 0 after the last (`Network::check`).
+            Service::NetCallbackCheck | Service::NpCallbackCheck => {
+                let next = self
+                    .network
+                    .check(participant, service, self.local.first_user())?;
+                coordinator.respond(sealed, participant, next.reply)?;
+                self.network.commit(next);
+                return Ok(());
+            }
             // Refused without entering guest access: no argument is read.
             Service::ImageLoadStart => {
                 return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
@@ -2909,7 +2973,6 @@ impl Dispatcher {
             | Service::NetInfoGet
             | Service::NetCallbackRegister
             | Service::NetCallbackUnregister
-            | Service::NetCallbackCheck
             | Service::NpStateGet
             | Service::NpOnlineIdGet
             | Service::NpAccountIdGet
@@ -2924,9 +2987,12 @@ impl Dispatcher {
             | Service::NpAuthIdTokenGet
             | Service::NpAuthRequestPoll
             | Service::NpAuthRequestAbort
-            | Service::NpAuthRequestDelete => {
+            | Service::NpAuthRequestDelete
+            | Service::NpStateCallbackRegister
+            | Service::NpStateCallbackUnregister
+            | Service::NpAccountCountryGet => {
                 // A console result code, not a negated errno.
-                let code = self.network.call(access, service, &args)?;
+                let code = self.network.call(access, service, &args, &self.local)?;
                 Ok(Ok(u64::from(code)))
             }
             Service::SaveDataInitialize
@@ -2970,7 +3036,9 @@ impl Dispatcher {
                 Ok(Ok(u64::from(code)))
             }
             // Answered before decoding in `serve`.
-            Service::PureVirtualCall => Err(Error::Host),
+            Service::NetCallbackCheck | Service::NpCallbackCheck | Service::PureVirtualCall => {
+                Err(Error::Host)
+            }
         }
     }
 

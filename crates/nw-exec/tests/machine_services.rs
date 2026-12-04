@@ -846,6 +846,8 @@ mod crt_profile;
 mod memory_services;
 #[path = "machine_services/module_lifecycle.rs"]
 mod module_lifecycle;
+#[path = "machine_services/network_callbacks.rs"]
+mod network_callbacks;
 #[path = "machine_services/queued_reads.rs"]
 mod queued_reads;
 #[path = "machine_services/thread_hook.rs"]

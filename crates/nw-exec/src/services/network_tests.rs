@@ -17,6 +17,7 @@ use nw_kernel::{GuestClock, Kernel};
 use nw_loader::container::linkage::Outcome as Linkage;
 use nw_loader::container::sparse::linked::services::Error as CatalogError;
 use nw_memory::{Backend, ByteRange, GuestVa, Memory, Protection};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,12 +58,25 @@ fn catalog() -> Vec<(ProviderKey<'static>, Service)> {
         .map(|(i, &s)| (key(i), s))
         .collect()
 }
-fn registry() -> Registry {
-    let providers: Vec<_> = catalog().iter().map(|&(k, s)| s.provider(k)).collect();
-    Registry::new(&providers).unwrap()
-}
+/// Whole thread and process-exit families, bound after the network ones by
+/// [`Driver::with_exit_services`]; their imports follow the network imports.
+const EXIT_SERVICES: [Service; 12] = [
+    Service::ThreadCreate,
+    Service::ThreadExit,
+    Service::ThreadJoin,
+    Service::ThreadDetach,
+    Service::ThreadSelf,
+    Service::KeyCreate,
+    Service::KeyDelete,
+    Service::KeySetValue,
+    Service::KeyGetValue,
+    Service::ErrnoLocation,
+    Service::CxaExitRegister,
+    Service::CxaExitFinalize,
+];
 fn import_of(service: Service) -> ImportId {
-    ImportId(Service::NETWORK.iter().position(|&s| s == service).unwrap() as u32)
+    let all = Service::NETWORK.iter().chain(&EXIT_SERVICES);
+    ImportId(all.into_iter().position(|&s| s == service).unwrap() as u32)
 }
 /// A result code as the sign-extended 32-bit value a guest reads in RAX.
 fn code(value: u32) -> i64 {
@@ -78,7 +92,17 @@ fn memory() -> Memory {
     memory
 }
 
-struct Guest(Participant<ModelPort>);
+/// A guest function a test places at a callback entry.
+type Handler = fn(&mut Guest, [u64; 6]) -> Result<u64, Error>;
+
+/// A scripted guest thread: its participant, every callback the services
+/// asked it to run (entry, arguments) in order, and the functions at some
+/// entries. An entry without one returns 0 at once.
+struct Guest(
+    Participant<ModelPort>,
+    Vec<(u64, [u64; 6])>,
+    BTreeMap<u64, Handler>,
+);
 impl Guest {
     fn call(&mut self, service: Service, args: &[u64]) -> Result<i64, Error> {
         let mut regs = [0; 6];
@@ -88,9 +112,22 @@ impl Guest {
             args: regs,
             rsp: GuestVa(STACK),
         };
-        match self.0.call(request)? {
-            Reply::Return { rax, .. } => Ok(rax as i64),
-            Reply::Exit { .. } | Reply::Callback { .. } => Err(Error::Host),
+        let mut reply = self.0.call(request)?;
+        // Runs callbacks on this thread until the import's answer, as the
+        // native runtime does (`runtime::follow`).
+        loop {
+            match reply {
+                Reply::Return { rax, .. } => return Ok(rax as i64),
+                Reply::Exit { .. } => return Err(Error::Host),
+                Reply::Callback { entry, args } => {
+                    self.1.push((entry.0, args));
+                    let rax = match self.2.get(&entry.0).copied() {
+                        Some(handler) => handler(self, args)?,
+                        None => 0,
+                    };
+                    reply = self.0.returned(rax)?;
+                }
+            }
         }
     }
     fn fill(&mut self, at: u64, len: usize) {
@@ -132,9 +169,25 @@ struct Driver {
 }
 impl Driver {
     fn new() -> Self {
+        Self::with(catalog())
+    }
+    /// The network services plus whole thread and process-exit families.
+    fn with_exit_services() -> Self {
+        let mut pairs = catalog();
+        let start = pairs.len();
+        pairs.extend(
+            EXIT_SERVICES
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (key(start + i), s)),
+        );
+        Self::with(pairs)
+    }
+    fn with(pairs: Vec<(ProviderKey<'static>, Service)>) -> Self {
         let kernel = Kernel::new(true);
-        let registry = registry();
-        let imports = catalog().into_iter().map(|(k, _)| Import {
+        let providers: Vec<_> = pairs.iter().map(|&(k, s)| s.provider(k)).collect();
+        let registry = Registry::new(&providers).unwrap();
+        let imports = pairs.iter().map(|&(k, _)| Import {
             defined: false,
             identity: Some((k, STT_FUNC)),
             outcome: Linkage::MissingProvider,
@@ -146,7 +199,7 @@ impl Driver {
         let dispatcher = Dispatcher::new(
             &registry,
             &bindings,
-            &catalog(),
+            &pairs,
             kernel.services(),
             GuestClock::new(kernel.services(), NonZeroU64::MIN),
             Limits::DEFAULT,
@@ -166,7 +219,10 @@ impl Driver {
     }
     fn guests(&self, count: usize) -> Vec<Guest> {
         (0..count)
-            .map(|_| Guest(self.coordinator.enter().unwrap()))
+            .map(|_| {
+                let participant = self.coordinator.enter().unwrap();
+                Guest(participant, Vec::new(), BTreeMap::new())
+            })
             .collect()
     }
     fn spawn<T: Send + 'static>(
@@ -369,9 +425,9 @@ fn faulting_outputs_end_the_session_and_change_no_state() {
 }
 
 #[test]
-fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
+fn connection_callbacks_are_bounded_slots_that_each_owe_one_event() {
     let mut d = Driver::new();
-    let (results, ids) = d.solo(|g| {
+    let (results, ids, delivered) = d.solo(|g| {
         let mut r = vec![
             g.call(Service::NetCallbackRegister, &[0, 0, OUT]),
             g.call(Service::NetCallbackRegister, &[0x4000, 0, 0]),
@@ -389,10 +445,14 @@ fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
             g.call(Service::NetCallbackUnregister, &[(-1i64) as u64]),
             g.call(Service::NetCallbackUnregister, &[3]),
             g.call(Service::NetCallbackUnregister, &[3]),
-            g.call(Service::NetCallbackRegister, &[0x4000, 0, PARAM]),
+            g.call(Service::NetCallbackRegister, &[0x5000, 9, PARAM]),
         ]);
         ids.push(g.word32(PARAM));
-        (r, ids)
+        // Slot 3's first registration was delivered and freed; its new one
+        // owes its own event. Nothing else is owed after that.
+        r.push(g.call(Service::NetCallbackCheck, &[]));
+        r.push(g.call(Service::NetCallbackCheck, &[]));
+        (r, ids, g.1.clone())
     });
     let mut expected = vec![code(net::INVALID_ADDR), code(net::INVALID_ADDR), 0];
     expected.extend([0; NET_CALLBACKS]);
@@ -404,12 +464,22 @@ fn connection_callbacks_are_bounded_slots_that_never_fire_offline() {
         0,
         code(net::ID_NOT_FOUND),
         0,
+        0,
+        0,
     ]);
     assert_eq!(ok(results), expected);
     // Zero-based slots, and the lowest free slot is reused.
     assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 3]);
     assert_eq!(d.dispatcher.network_live(), (NET_CALLBACKS, 0, 0));
-    // No callback was ever invoked: every reply was a return.
+    // The first check had nothing registered. The second delivered each of
+    // the eight registrations once, lowest slot first, as (disconnected,
+    // argument); the third only the new registration; the last nothing.
+    let mut expected: Vec<_> = (0..NET_CALLBACKS as u64)
+        .map(|i| (0x4000, [net::EVENT_DISCONNECTED, i, 0, 0, 0, 0]))
+        .collect();
+    expected.push((0x5000, [net::EVENT_DISCONNECTED, 9, 0, 0, 0, 0]));
+    assert_eq!(delivered, expected);
+    assert_eq!(d.dispatcher.network_callbacks(), (0, 0, 0));
 }
 
 #[test]
@@ -924,11 +994,11 @@ fn network_families_must_be_bound_whole_in_one_scope() {
     assert_eq!(build(&catalog()), Ok(()));
     // Single-service queries bind alone.
     let all = catalog();
-    for single in [0, 1, 5, 6, 7] {
+    for single in [0, 1, 5, 6, 7, 23] {
         assert_eq!(build(&all[single..=single]), Ok(()), "{:?}", all[single].1);
     }
     // A family that shares a table refuses when partial.
-    for (start, len) in [(2, 3), (8, 6), (14, 6)] {
+    for (start, len) in [(2, 3), (8, 6), (14, 6), (20, 3)] {
         assert_eq!(build(&all[start..start + len]), Ok(()));
         assert_eq!(
             build(&all[start..start + len - 1]),
@@ -967,3 +1037,6 @@ fn the_manifest_selects_network_services_by_name() {
         Err(manifest::ManifestError::Catalog(CatalogError::Ownership))
     ));
 }
+
+#[path = "network_callback_tests.rs"]
+mod callbacks;

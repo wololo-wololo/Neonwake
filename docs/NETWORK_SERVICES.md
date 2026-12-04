@@ -34,7 +34,7 @@ That is L2/L4 launch evidence.
 
 ## Services
 
-`Service::NETWORK` lists 20 abstract services, kept apart from `Service::ALL`
+`Service::NETWORK` lists 24 abstract services, kept apart from `Service::ALL`
 so tables indexed by the core services stay unchanged. The manifest selects them
 by name like any other service (`Service::each()` covers both lists). Binding a
 console identity to one is the private manifest's decision.
@@ -45,6 +45,8 @@ console identity to one is the private manifest's decision.
 | | `NetInfoGet` | none |
 | Connection callbacks | `NetCallbackRegister`, `NetCallbackUnregister`, `NetCallbackCheck` | 8 slots |
 | Account state | `NpStateGet` | none |
+| Account-state callbacks | `NpStateCallbackRegister`, `NpStateCallbackUnregister`, `NpCallbackCheck` | 8 slots |
+| Account country | `NpAccountCountryGet` | the local profile (read only) |
 | | `NpOnlineIdGet` | none |
 | | `NpAccountIdGet` | none |
 | Identity requests | `NpRequestCreate`, `NpRequestDelete`, `NpRequestPoll`, `NpRequestAbort`, `NpReachabilityCheck`, `NpAccountAgeGet` | 32 requests |
@@ -53,7 +55,7 @@ console identity to one is the private manifest's decision.
 As with the existing families, a family that shares a table must be bound
 whole, in one module/library/version scope (`Ownership` otherwise). Each query
 without shared state is its own single-service family. The completeness mask
-is now 128 bits wide, and a compile-time assertion keeps the service count
+covers 256 bits (`Mask([u128; 2])`), and a compile-time assertion keeps the service count
 within it.
 
 ## Behaviour
@@ -80,13 +82,17 @@ Codes are written as the console's unsigned hexadecimal values.
 - `NetCallbackRegister(function, argument, id)`
   - Null function or id: `0x80412107`.
   - Otherwise writes the lowest free zero-based slot to `id` and returns 0.
+    The registration owes one *disconnected* event (1).
   - With all 8 slots taken: `0x80412103`.
 - `NetCallbackUnregister(id)`
   - An id outside 0 to 7: `0x80412105`.
   - An empty slot: `0x80412104`.
-- `NetCallbackCheck()` returns 0 and invokes nothing, because the state never
-  changes offline. Sources conflict on this: one emulator delivers one initial
-  *disconnected* event after registration.
+  - Otherwise frees the slot and drops its owed event.
+- `NetCallbackCheck()` delivers each owed event once, as a guest callback
+  `function(1, argument)` on the calling thread, lowest slot first, and then
+  returns 0. Later checks deliver nothing, because the state never changes
+  offline. See [callback delivery](#callback-delivery) and the
+  [acceptance plan](NETWORK_ACCEPTANCE_PLAN.md) for the sources.
 
 **Account state**
 
@@ -96,8 +102,63 @@ Codes are written as the console's unsigned hexadecimal values.
 - `NpOnlineIdGet(user, out)` and `NpAccountIdGet(user, out)`
   - User `-1` or null out: `0x80550003`.
   - Otherwise `0x80550006` (signed out). The output is never written.
-- User existence is not modelled yet. No user service exists, so every user id
-  other than `-1` is treated as a local, signed-out user.
+- These getters do not check that the user exists. Every user id other than
+  `-1` is treated as a local, signed-out user.
+
+**Account-state callbacks and country**
+
+- `NpStateCallbackRegister(function, user data)`
+  - Null function: `0x80550003`.
+  - A function already in any slot: `0x80550008`, checked before fullness.
+  - With all 8 slots taken: `0x8055001D`.
+  - Otherwise returns the id `slot + 1` (lowest free slot). The registration
+    owes one *signed out* delivery.
+- `NpStateCallbackUnregister(id)`
+  - An id outside 1 to 8: `0x80550015`. One source answers `0x80550003`;
+    this follows the library-binary reading.
+  - An empty slot: `0x80550009`.
+  - Otherwise frees the slot and drops its owed delivery.
+- `NpCallbackCheck()` delivers each owed registration once, as
+  `function(user, 1, user data)` on the calling thread, then returns 0. The
+  user is the console's initial user: the first user of the session's local
+  profile, whether or not the guest initialized its user service. If a
+  delivery is owed and the profile has no user, the session ends with
+  `UnsupportedProfile` before any callback runs. No truthful user id exists.
+  The reachability and premium callbacks of the same library are not bound,
+  so this check owes them nothing.
+- `NpAccountCountryGet(user, country)`
+  - Null country, or user `-1`: `0x80550003`.
+  - A user of the local profile: `0x80550006` (signed out).
+  - Any other id: `0x80550007` (user not found).
+  - The output is never written. Registered users who are not logged in are
+    not modelled: only the profile's users are known.
+
+### Callback delivery
+
+A check uses the coordinator's guest callbacks (`Reply::Callback`, then
+`Call::Returned`), the same protocol as thread-key destructors and
+process-exit handlers. The executor checks each entry against admitted code
+when it runs it.
+
+- A check delivers the registrations that were owed when it began, one
+  callback per epoch.
+- Each delivery is consumed before the guest runs. A re-entrant call never
+  sees it twice, and a fault or cancellation inside the callback does not
+  deliver it again.
+- A slot unregistered during the check is skipped.
+- A registration made during the check waits for the next check.
+- The callback's own RAX is ignored.
+- Several threads may check at once. Each owed event is delivered exactly
+  once in total, on the thread whose check took it.
+- While a check delivers on a thread, it is that thread's innermost callback
+  sequence. These calls on that thread end the session with
+  `UnsupportedProfile`, because their console behaviour there is unverified:
+  - another check of either library;
+  - a thread exit;
+  - an explicit process-exit finalization.
+
+  Other calls inside a callback are ordinary calls.
+- Nesting is bounded by the coordinator's callback depth.
 
 **Requests**
 
@@ -143,8 +204,22 @@ Per-call checks, in order:
 - the out-of-range checks for the identity family come from one source;
 - signed-out outputs are left untouched rather than zeroed (neither choice
   fabricates data);
-- the callback slot count comes from one source;
 - `NpAuthCodeGet` does not null-check or write `issuer` (one source decides this);
+- the connection callback slot count comes from one source;
+- **initial connection event**: two emulators that model delivery give a
+  registration the current state once (one per registration, one once
+  globally); two stubs never deliver. Delivery once per registration follows
+  the first and the account library's binary-read rule. It differs from the
+  global variant only for a registration made after an earlier check;
+- the account-state unregister range code follows the library-binary reading
+  over one emulator's code;
+- the account-country *user not found* code rests on one source's console
+  measurement; the *signed out* answer for known users is emulator consensus;
+- the account callbacks' user argument is the initial user, from the
+  library-binary reading only;
+- a check on any thread delivers every owed registration, including ones
+  made on other threads; no source scopes delivery to the registering
+  thread;
 - **asynchronous deferral**: a data call on a request returns 0 and the poll
   reports `0x80550006`. One source derives this for reachability and the
   authorization calls; for the account-age query, two other sources answer
@@ -164,18 +239,26 @@ is unverified), and FreeBSD semantics describe every socket call, but a
 truthful model needs a descriptor table shared with files, blocking datagram
 receive and `select`. Imports of those calls therefore stay unbound and fail the
 strict link. Nothing falls back to host sockets. Loopback is unsupported, not
-emulated.
+emulated. The [acceptance plan](NETWORK_ACCEPTANCE_PLAN.md#5-local-loopback)
+records the reasons and what would change that.
 
 ## Costs
 
 Every call is O(1) apart from one scan of a fixed table: at most 32 identity
-slots, 16 authorization slots or 8 callback slots. Each call makes at most two
+slots, 16 authorization slots or 8 callback slots (plus up to two 8-slot scans on
+account-state callback registration, and the bounded local-user list scan of up to 4
+slots on `NpAccountCountryGet`). Each call makes at most two
 guest reads (an 8-byte size word and a record of at most 40 bytes) and one
 4-byte guest write, and no heap allocation. The tables are part of the
-`Dispatcher` value: two arrays of at most 32 slots and 8 flags, created
-without allocation. Catalog validation keeps its existing bounds. The family
-and completeness checks cost O(|ALL| + |NETWORK|) per family for a 50-service
-enum, and `Service::from_name` costs O(50) bounded comparisons.
+`Dispatcher` value: two request arrays of at most 32 slots, two 8-slot
+registration arrays and one in-progress check per participant slot (64),
+all fixed-size and created without allocation. Catalog validation keeps its
+existing bounds: compile-time `COMPLETE` construction is O(|ALL| + |NETWORK| +
+|SAVE_DATA| + |SUPPORT|) across a 170-service enum, runtime `complete(f)` is O(1),
+`Catalog::new` groups sorted providers in O(P log P), and `Service::from_name` costs
+O(170) bounded comparisons.
+A check scans at most 8 slots per delivered callback, so it costs
+O(8 * (owed + 1)) and one epoch per callback plus one.
 
 There is no guest-sized input. Table sizes are fixed caps checked before every
 insertion, so there is no growth curve to measure. The tests count the
@@ -186,8 +269,9 @@ answer-in-one-epoch behaviour instead.
 Authored tests in `services/network_tests.rs` run real participant threads over
 the model-port coordinator.
 
-- **Failure:** every argument check and table limit for each of the 20 services,
-  in the documented order. Unverified info codes end the session. Faulting
+- **Failure:** every argument check and table limit for the 24 network services
+  (20 in `network_tests.rs` plus the 4 callback/country services in
+  `network_callback_tests.rs`), in the documented order. Unverified info codes end the session. Faulting
   outputs, parameters and polled results end the session and leave no
   registration or request behind.
 - **Timeout:** every service answers in the epoch it is called in, and no
@@ -202,6 +286,28 @@ the model-port coordinator.
   slots are taken and four calls answer `0x80412103`.
 - **Catalog:** whole families and single queries bind; partial or split
   families refuse; the manifest selects the services by name.
+- **Callbacks** (`services/network_callback_tests.rs`):
+  - exact callback arguments, each owed event delivered once, lowest slot
+    first, and one epoch per callback;
+  - unregister before and during a check, and registration during a check;
+  - nested checks, thread exit and process-exit finalization inside a
+    callback refused;
+  - a faulting callback ends the session, and its event stays consumed;
+  - an owed account delivery without a local user is refused before any
+    callback runs;
+  - concurrent checks on six threads deliver each event exactly once;
+  - cancellation inside a callback ends the check without a hang or a wait
+    token;
+  - every account-state argument check and limit, and account country for
+    known and unknown users, with the output never written;
+  - a high-bit user id is one user for delivery and country, and a
+    registration on another thread during a check waits for the next check.
+- **Machine sessions** (`tests/machine_services/network_callbacks.rs`, model
+  and native backends): authored guest code registers, checks and receives
+  both callback kinds with the console values; a check inside a process-exit
+  handler or a thread-key destructor returns into it; process-exit
+  finalization or thread exit inside a network callback is refused before any
+  handler or destructor runs.
 
 See the pull request for compiled mutations, 100-repetition threaded runs and
 the private before/after aggregate counts on the real inputs.
@@ -210,8 +316,8 @@ the private before/after aggregate counts on the real inputs.
 
 - No offline result is a hardware measurement of this console generation.
   They are agreements between independent public sources, graded in the plan.
-- Account-state callbacks, the reachability and premium callbacks, the
-  connection result query, user-specific country queries, transport pools,
+- The reachability and premium callbacks, the
+  connection result query, transport pools,
   resolvers, TLS/HTTP contexts, sockets, web-API contexts, dialogs, and the
   local trophy, activity and entitlement services are not bound. Their imports
   still block a strict link.
