@@ -215,6 +215,25 @@ fn provider_manifest_covers_both_namespaces_and_binds_the_service() {
     );
     assert_eq!(fs::read(&manifest.0).unwrap(), before);
     assert_eq!(fs::read(&input.0).unwrap(), original);
+    // A weak reference without a guest candidate is blocked without the
+    // manifest and counted as bound once the catalog implements it.
+    let mut weak = importer();
+    weak.symbols[0].binding = 2;
+    let weak = Input::new(&bytes(&weak, Role::Main));
+    let text = run(&[&weak]);
+    assert!(
+        text.contains(r#""weak_gate":"classified","weak_bound_records":0,"weak_absent_records":0,"weak_blocked_records":1,"#),
+        "{text}"
+    );
+    let text = run_with(Some(&manifest), &[&weak]);
+    assert!(
+        text.contains(r#""phase":"execution-admission","reason":"execution-policy-unverified""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""unresolved_weak_records":1,"uncovered_dependency_records":0,"unresolved_symbol_requirements":0,"catalog_bound_symbol_requirements":1,"attribute_gate":"admitted","admitted_attribute_records":0,"weak_gate":"classified","weak_bound_records":1,"weak_absent_records":0,"weak_blocked_records":0,"#),
+        "{text}"
+    );
 }
 
 #[test]
