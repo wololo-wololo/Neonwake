@@ -87,7 +87,8 @@ flip refuses or skips as before. The memory provider keeps creating fresh
 mappings for split pieces; giving them the old handle would need a mapping
 identity that does not include its range.
 
-**Limit.** The capture needs one mapping that covers the whole buffer. A
+**Limit (since lifted, see [DISPLAY_GAPS_PLAN.md](DISPLAY_GAPS_PLAN.md), G2).**
+The capture needs one mapping that covers the whole buffer. A
 buffer split across several mappings, for example by a protection change of a
 page inside it, is refused with `Memory(OutOfBounds)` for a `Current` flip,
 and an `After` flip is skipped unless one published write covers the buffer,

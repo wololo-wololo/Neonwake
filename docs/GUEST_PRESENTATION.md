@@ -29,6 +29,14 @@ The written bytes are exactly the backing's bytes at that version, whatever a
 CPU writer does afterwards. Backing versions count every write to any part of a
 backing, so a version alone cannot tell whether a frame's own bytes changed.
 
+`Scheduler::set_cancellation_observer` installs a second observer. It is called
+once for each submission cancelled without publishing because of its walk or
+guest outcome, with the token and the error, in retirement order with the
+publications. `status` keeps only the last 1024 cancelled outcomes and then
+answers `StaleToken`. The cancellation observer reports every cancellation
+that retires while it is installed, however late the display looks; install it
+before any flip waits for a producer, as for the publication observer.
+
 ## Display model
 
 `nw_vulkan::display::Display` has no unsafe code and is cross-platform. One
@@ -38,14 +46,19 @@ observer. The model itself never waits.
 - **Registration.** There are 16 slots and 4 attribute groups. A group's
   `Attributes` give the byte order (`Bgra8Srgb` is packed A8R8G8B8, and
   `Rgba8Srgb` is packed A8B8G8R8), the tiling, the width, the height and the pitch
-  in pixels. Each buffer is `pitch * height * 4` bytes and must lie inside one
-  live mapping. Its canonical backing and offset are recorded at registration.
-  Each capture resolves the address again and checks that one mapping covering
-  the buffer still names that backing and offset, so edits of other pages do
-  not affect it. If the address is unmapped or names other bytes, the flip is
-  refused or skipped. So is a buffer that now spans several mappings, for
-  example after a protection change inside it, with `Memory(OutOfBounds)`,
-  although its canonical bytes are unchanged.
+  in pixels. Each buffer is `pitch * height * 4` bytes of one canonical
+  backing at contiguous offsets. Its backing and offset are recorded at
+  registration. Each capture resolves the address again, piece by piece: each
+  piece is the mapping that holds the next byte, and it must name that backing
+  at the offset that continues the previous piece. So edits of other pages do
+  not affect a buffer, and neither does a protection change inside it, which
+  splits it across mappings of the same bytes. If part of the address is
+  unmapped (`Memory(OutOfBounds)`), names other bytes (`Stale`) or cannot be
+  read (`Memory(Permission)`), the flip is refused or skipped. Each piece is
+  leased before its backing is compared, so a piece of another backing that a
+  publication or CPU writer holds reads as `Memory(Busy)` until it is released,
+  and as `Stale` after. A buffer reached
+  through more than `MAX_PIECES` (64) mappings is refused with `Capacity`.
 - **Refusals at registration.** Tiled layouts, a pitch below the width, extents
   above 8192, buffers over 64 MiB, occupied slots and a full group table are
   refused. So are buffers that share canonical bytes with another registered
@@ -73,6 +86,11 @@ observer. The model itself never waits.
     `MissedPublication`, because its bytes were not captured. A waiting flip
     whose submission published while the observer was not installed fails the
     display with `MissedPublication`.
+  - `display.cancellation_observer()` records each waiting flip whose
+    submission is cancelled, when the scheduler cancels it. Without it, the
+    display learns about a cancellation from `status` when it pumps, which
+    fails the display with `Producer(StaleToken)` once the scheduler has
+    forgotten the outcome.
 - **Skipped flips.** If a frame cannot be captured, the flip completes as
   `Outcome::Skipped` with the reason, and nothing is presented for it. This
   happens when a buffer that no written range covers is held by a CPU writer at
@@ -143,6 +161,18 @@ copied unchanged, so they reach the display as encoded.
   timeout. Nothing else in the screen waits.
 - **Minimized window.** A window with no area completes flips as `Hidden`
   without presenting anything.
+- **Dropping.** Dropping the screen first retires presentations in show order,
+  without waiting, while each one's timeline value has been reached and its
+  present fence has signaled; it stops at the first that has not. It then
+  releases everything if no presentation remains and the device timeline has
+  reached its last submission, and otherwise keeps every object until the
+  process exits. Readback images of frames retired this way are not
+  downloaded.
+- **New swapchain images.** A swapchain is stale until its image query
+  succeeds, so a failed query is followed by another replacement, never by a
+  frame on a swapchain without images. This matters to callers that drive the
+  screen directly: through `Display`, any failed `show` already stops the
+  display.
 - **Failures.** Any failure whose completion is unknown marks the device as
   uncertain. The device, surface and window are then kept until the process
   exits. Other failures, such as an unsupported frame size, leave the screen
@@ -160,7 +190,7 @@ standard timeout.
 | --- | --- |
 | Register buffers or change attributes | `register_buffers` or `change_attributes`, after #141 maps the guest format code to `PixelFormat`; unknown codes, tiling and compression metadata are refused there. `Memory(Busy)` means retry after a scheduler poll |
 | CPU flip | `submit_flip` with `FlipSource::Current`. #141 maps `QueueFull`, `InvalidIndex` and `Memory(Busy)` to guest errors or retries |
-| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token. A flip queued after its submission was cancelled is refused with `ProducerCancelled`; one queued before is skipped |
+| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`, and `display.cancellation_observer()` with `Scheduler::set_cancellation_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token. A flip queued after its submission was cancelled is refused with `ProducerCancelled`; one queued before is skipped |
 | Scheduler progress | Any scheduler poll, then `Display::pump` |
 | Flip status and events | `status()` and `take_events()`; `Outcome::Skipped` reports a flip that showed nothing |
 | Wait until safe to render | Wait while `in_use(slot)` |
@@ -180,7 +210,9 @@ refuse these.
 - A flip whose producer was cancelled without publishing, because its walk
   found no leaf or stopped at a cap, is skipped with
   `Error::ProducerCancelled`. Later flips continue. A flip queued after the
-  cancellation is refused with the same error. Every other producer failure,
+  cancellation is refused with the same error, or with
+  `Producer(StaleToken)` once the scheduler has forgotten it. Every other
+  producer failure,
   including a nonzero guest status or group count that the scheduler also
   cancels, stops the display for the flips already waiting on it; a flip
   queued after such a failure is refused with `Error::Producer`.
@@ -189,15 +221,19 @@ refuse these.
 
 For a frame of B bytes, on P <= 4 pending flips and W <= 4 waiting flips:
 
-- **Capture.** One copy of B bytes, from the written range or under a lease.
-  Pixel vectors of shown frames are reused, and at most 4 are kept.
+- **Capture.** One copy of B bytes, from the written range or under leases.
+  A capture under leases resolves k <= 64 mapping pieces in O(k log M) for M
+  mappings, and holds one small vector of k leases while it copies. Pixel
+  vectors of shown frames are reused, and at most 4 are kept.
+- **Cancellation observer.** O(W) per cancelled submission for W waiting
+  flips, and nothing when it is not installed.
 - **Observer.** O(W + R) per publication for R written ranges, plus the
   captures. The scheduler builds the written-range list only when an observer is
   installed.
 - **Queue work.** `submit_flip` takes O(1) plus the capture, and `pump` takes
   O(P) per retired, captured or shown flip.
-- **Registration.** O(S^2) overlap checks, where S <= 16 slots, and one read
-  lease per buffer.
+- **Registration.** O(S^2) overlap checks, where S <= 16 slots, and the read
+  leases of each buffer's mapping pieces, released at once.
 - **Presenting.** One host copy of B bytes into staging, and one GPU copy, or one
   copy and one blit.
 - **Allocations.** A slot's staging buffer is replaced when its frame size

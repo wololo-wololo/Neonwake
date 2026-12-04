@@ -509,7 +509,10 @@ Rendering completion is not presentation completion. `Scheduler::set_observer`
 reports each publication with the canonical version it created for every output
 backing, so a consumer such as a guest flip (#144,
 [GUEST_PRESENTATION.md](GUEST_PRESENTATION.md)) can read exactly that version
-before any later publication. The CLI keeps #40's `matrix` and #41's
+before any later publication. `Scheduler::set_cancellation_observer` reports, in
+the same order, each submission cancelled without publishing because of its walk
+or guest outcome, so a consumer waiting for it learns the outcome even after
+`status` has forgotten it. The CLI keeps #40's `matrix` and #41's
 `vulkan-present` beside `replay-gpu`. #42's identical nonblocking read-lease API
 is already included here as the small prerequisite; its loader/executor changes
 remain on that PR. Independent review of costs, unsafe ownership and
