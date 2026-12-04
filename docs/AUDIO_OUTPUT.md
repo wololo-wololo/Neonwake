@@ -103,6 +103,66 @@ is O(1). Retained memory is at most one granule per port
   every other value is refused rather than approximated
   (`format_admits_exact_subset_only` covers every boundary).
 
+## Qualification against the target
+
+The private requirement matrix lists two console audio output surfaces: a
+port-style library (open, output, close and two level setters) and a newer
+context library (initialization, contexts, ports attached to a context,
+per-user outputs, submission by push and advance, and spatial setup). It
+lists no initialization import for the port-style library.
+
+- Decision: no initialization service in this family, and an open is valid
+  as the first audio call of a session, because the target imports no
+  port-style initialization at all, so it cannot call one before opening
+  (enforced by `the_first_call_of_a_session_opens_a_port_without_an_init`).
+- Decision: the three services keep this repository's own conventions
+  (negated errno, handle from 1) and bind no console import yet, because the
+  console argument order, format encoding, handle encoding and error
+  convention are not established from call sites. Neither is whether either
+  surface is reached before the first frame. The SCE kernel status
+  convention (#132) is not adopted here: no audio call site has been decoded
+  yet, and the kernel's status table only covers the kernel facility, so it
+  cannot stand in for another library's statuses unless a call site shows
+  that it does.
+- Decision: the context library stays refused, and its first-frame subset
+  (context create, port create, push and advance, destroy) is the next
+  qualification step. It must run on this port model (one `Ports` table,
+  device-driven completion), never on a second implementation, because two
+  tables would let the same device be driven by two completion rules.
+
+## Media decode contract (next PR)
+
+From the private import matrix and the content containers, read statically:
+
+- **Movies.** The movie archive holds one third-party compressed video
+  format. Its decoder, including its embedded audio track decoder, is
+  statically linked into the target's own executable. No host decode import
+  is needed for it: it runs as guest code, so its output lands in guest
+  memory for the title's own GPU and audio paths. Its needs are general CPU,
+  thread, file and GPU services, not a media provider, unless a call site
+  shows it handing work to the codec batch library below.
+- **System player.** The target also imports the console's media player
+  library (open a source, select streams, start, pause, seek, pull decoded
+  audio and video). The executable names one standard container extension
+  for it, but no such container is found in the top-level archives. It is
+  a host decoder (no guest-supplied implementation). Until a call site shows
+  it runs before the first frame, it stays a first-stop refusal; a provider
+  would need a reviewed host decoder dependency (docs/DEPENDENCIES.md).
+- **Game audio.** The title's own audio engine decodes through the console
+  codec batch library (initialize, register a codec module, create an
+  instance, batch decode and wait). Which codec it registers is an argument
+  of the register call and is not established; the audio archive's entry
+  table is not readable statically. A provider needs that codec identified
+  from the register call site, then a decoder for that codec only.
+- **DSP.** A second batch library supplies transforms and convolution
+  reverb. It decodes nothing; a provider is host math over guest buffers.
+- **Voice chat.** Not media decode, and not needed offline.
+
+The next PR therefore needs no movie decoder. It needs, in this order,
+call-site evidence for the codec batch library's register and decode calls,
+then a provider for that one codec; the system player and DSP libraries stay
+refused until a call site places them before the first frame.
+
 ## Limits
 
 - No host device exists yet; tests use an authored manual device. A host
@@ -112,4 +172,4 @@ is O(1). Retained memory is at most one granule per port
   reached before the first screen are not established. They need private
   target evidence and stay open in #137.
 - Media decode (compressed audio and video) has no provider and its imports
-  stay unsupported. It is a separate contract and keeps #137 open.
+  stay unsupported. Its contract is above; it keeps #137 open.

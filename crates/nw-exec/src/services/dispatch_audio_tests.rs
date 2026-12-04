@@ -330,3 +330,23 @@ fn device_progress_without_a_blocked_caller_seals_no_epoch() {
         "no caller waits for this progress"
     );
 }
+
+/// The target imports no initialization call for port-style output, so the
+/// first audio call a session makes is an open, and it must succeed on a
+/// fresh dispatcher with nothing before it.
+#[test]
+fn the_first_call_of_a_session_opens_a_port_without_an_init() {
+    let device = Shared::default();
+    let mut d = audio_driver(Some(&device), 1);
+    assert!(device.lock().unwrap().wake.is_none(), "no stream before");
+    let r = d.solo(|g| {
+        let h = g.raw(OPEN, &STEREO_S16)?;
+        Ok::<_, Error>([h, g.raw(OUTPUT, &[h as u64, BUF])?])
+    });
+    let [handle, output] = r.unwrap();
+    assert!(handle > 0, "the open answered a handle");
+    assert_eq!(output, 0);
+    let dev = device.lock().unwrap();
+    assert!(dev.wake.is_some(), "the open opened a device stream");
+    assert_eq!(dev.granules.len(), 1);
+}
