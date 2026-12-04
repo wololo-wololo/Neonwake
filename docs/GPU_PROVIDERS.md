@@ -45,7 +45,8 @@ they are not a console ABI claim (see [Binding](#binding)).
 
 Records are little-endian and checked by the marshalling layer before the
 provider runs: a null, unmapped or (for output) read-only record is
-`EFAULT`.
+`EFAULT`. A record of any other length than declared is a marshalling bug
+and stops the session (`Host`).
 
 - Attribute record, `ATTRIBUTES_LEN` (16) bytes, read: width, height and
   pitch in pixels, then the format (0 RGBA8, 1 BGRA8), each a `u32`. Any
@@ -56,15 +57,21 @@ provider runs: a null, unmapped or (for output) read-only record is
 
 The queue is 0 (graphics) or 1 (compute); any other value is `EINVAL` and
 submits nothing. The commands are not a marshalled buffer: the provider
-decodes them from canonical memory at their fetch point.
+decodes them from canonical memory at their fetch point. An unreadable
+submitted buffer (unmapped, empty, overflowing, forbidden) is `EFAULT` and
+one under a writer's lease `EBUSY`, since decoding refuses
+before anything runs; a fault inside the command stream is a refusal.
 
 A call decodes its arguments through checked service access, then runs the
 provider while the epoch is sealed, so no guest thread runs beside it. Each
 call first checks that the provider's memory is the session's canonical
 memory (`Coordinator::check_memory`). An accepted submission has published
 all of its work when it is answered, so the guest reads its results on
-return; every failed submission stops the session, so the guest never
-resumes beside GPU writes.
+return; every other failed submission stops the session, so the guest
+never resumes beside GPU writes. When a failed submission cannot prove that
+none of its work is still pending (a timed-out or failed batch), the
+service closes canonical memory admission before answering, as a dropped
+GPU phase does, so no later publication reaches guest memory.
 
 Answers:
 
@@ -74,11 +81,11 @@ Answers:
 | Invalid index or empty slot, bad attributes | `EINVAL` |
 | Occupied index; buffer under a CPU writer's lease | `EBUSY` |
 | Buffer unmapped or remapped since registration | `ESTALE` |
-| Unmapped, empty or overflowing buffer range | `EFAULT` |
+| Unmapped, empty, overflowing or forbidden buffer or command range | `EFAULT` |
 | Display capacity | `EAGAIN` |
-| Decode refusal, or a command the executor does not run (draws, unsatisfied waits, unmodelled launches, GPU-detected guest faults) | the session stops: `UnsupportedProfile` |
-| Scheduler failure or timeout | the session stops: `Host` |
-| Memory failure other than the above | the session stops: `Memory` |
+| Other decode refusal, or a command the executor does not run (draws, unsatisfied waits, unmodelled launches, GPU-detected guest faults) | the session stops: `UnsupportedProfile` |
+| Scheduler failure or timeout | the session stops: `Host`, admission closed |
+| Memory failure other than the above (also in decoding or a shader fetch) | the session stops: `Memory` |
 | No provider installed (or no `gpu` feature) | the session stops: `UnsupportedProfile` |
 | Provider over another address space | the session stops: `StaleCapability` |
 
@@ -90,9 +97,11 @@ detection, and the answer is pinned by the error table test.
 
 - Decision: the eight services have the repository's own signatures and
   records, because no call site of the target's GPU or display imports was
-  decoded (see [Binding](#binding)), so no console signature is proven
-  (enforced by the catalog's exact-signature gate,
-  `provider_status_signature_handlers_family_and_manifest_are_separate_gates`).
+  decoded (see [Binding](#binding)), so no console signature is proven.
+  Each is pinned written out (enforced by
+  `the_eight_gpu_signatures_are_pinned`); a console import can only be
+  bound under the catalog's exact-signature gate
+  (`provider_status_signature_handlers_family_and_manifest_are_separate_gates`).
 - Decision: two families, display and submission, each named by its first
   member, because they are separate provider groups and a scope must supply
   a family whole (enforced by
@@ -104,6 +113,20 @@ detection, and the answer is pinned by the error table test.
   would invent codes (enforced by
   `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`,
   `invalid_and_stale_resources_are_guest_errors`).
+- Decision: an unreadable submitted command buffer is `EFAULT`, while a
+  fault inside the stream it names is a refusal, because the first is a bad
+  pointer argument the decoder rejects before anything runs, and the second
+  is a command the guest built (enforced by
+  `resource_errors_are_guest_codes_and_refused_commands_stop_the_session`,
+  `invalid_and_stale_resources_are_guest_errors`).
+- Decision: a failed submission that cannot prove its work drained closes
+  memory admission, rather than entering a coordinator GPU phase, because
+  the provider executes synchronously inside the sealed service epoch and a
+  GPU phase would need a second epoch per call; closing admission is what a
+  dropped GPU phase does with pending work, and the session stops anyway.
+  This path needs a GPU timeout to reach, which no test provokes; a refused
+  draw takes it with nothing pending and the session's terminal drain
+  still succeeds (`a_draw_the_executor_refuses_stops_the_session_after_earlier_commands`).
 - Decision: a command the decoder or executor refuses stops the session,
   because GPU work has no error return to answer, and the commands before it
   already published in order (enforced by
@@ -122,14 +145,16 @@ detection, and the answer is pinned by the error table test.
   `the_flip_status_record_holds_the_count_and_the_last_flip`).
 - Decision: a missing provider stops the session rather than answering an
   error, because no fallback can perform the work (enforced by
-  `install_is_checked_once_and_a_call_without_a_provider_stops_the_session`,
-  `a_second_provider_is_not_installed`).
+  `a_call_without_a_provider_stops_the_session`, which also runs without the
+  `gpu` feature, where the services stay in the catalog so a scope's
+  admission does not depend on a build feature; a second install is refused
+  by `a_second_provider_is_not_installed`).
 - Decision: no service for the two debug registrations, tessellation ring
   setup, vblank waits, flip events, flip rate or buffer attribute changes,
   because their signatures and record layouts are not qualified, and a no-op
-  would skip any output the guest relies on (enforced by
-  `gpu_services_form_a_display_and_a_submission_family`, which pins both
-  families' members).
+  would skip any output the guest relies on. This is an absence, not a
+  check: `gpu_services_form_a_display_and_a_submission_family` pins both
+  families' members, so adding one is a visible change.
 
 ### Binding
 
@@ -187,18 +212,23 @@ validation and synchronization validation on, and no validation message.
 - `invalid_and_stale_resources_are_guest_errors`: bad and closed handles, bad
   and unregistered indices, unknown formats, short pitches, null, unmapped
   and read-only records, unmapped and oversized ranges, double registration,
-  an unknown queue (nothing submitted) and display capacity.
+  an unknown queue (nothing submitted), an unmapped command buffer
+  (`EFAULT`, the session goes on) and display capacity.
 - `a_draw_the_executor_refuses_stops_the_session_after_earlier_commands`,
   `malformed_commands_stop_the_session_before_anything_runs`: the session
   stops; a write before the draw is published, and nothing of a submission
   that fails to decode is.
 - `a_provider_over_another_address_space_is_refused`,
   `a_second_provider_is_not_installed`,
-  `install_is_checked_once_and_a_call_without_a_provider_stops_the_session`
-  (no device needed).
+  `a_call_without_a_provider_stops_the_session` and
+  `the_eight_gpu_signatures_are_pinned` (the last two need no device or
+  feature).
 - `a_concurrent_status_reader_sees_whole_flips_in_order` (threaded): one
-  guest renders and flips while another polls the status record; every
-  record is one whole flip and counts only grow.
+  guest renders and flips while another polls the status record through
+  shared epochs; each record names the frame whose argument and index it
+  reports, and counts only grow. Calls within one sealed epoch are served
+  one at a time, so a torn record cannot occur by construction; the test
+  checks ordering across epochs, not tearing.
 
 `crates/nw-exec/src/services/gpu_tests.rs` pins the records and the error
 table without a device.

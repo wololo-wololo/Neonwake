@@ -226,6 +226,22 @@ impl Service {
         Self::GpuCompleted,
     ];
 
+    /// Whether this is a GPU submission or display service, run over the
+    /// installed GPU provider. O(1).
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::DisplayOpen
+                | Self::DisplayClose
+                | Self::DisplayRegisterBuffer
+                | Self::DisplayUnregisterBuffer
+                | Self::DisplayFlip
+                | Self::DisplayFlipStatus
+                | Self::GpuSubmit
+                | Self::GpuCompleted
+        )
+    }
+
     /// Whether argument `i` is a path, so that an unterminated string is
     /// ENAMETOOLONG rather than EINVAL.
     fn path_arg(self, i: usize) -> bool {
@@ -1050,14 +1066,7 @@ impl Dispatcher {
                     }
                 }
             }
-            Service::DisplayOpen
-            | Service::DisplayClose
-            | Service::DisplayRegisterBuffer
-            | Service::DisplayUnregisterBuffer
-            | Service::DisplayFlip
-            | Service::DisplayFlipStatus
-            | Service::GpuSubmit
-            | Service::GpuCompleted => self.gpu(coordinator, sealed, service, &request)?,
+            service if service.is_gpu() => self.gpu(coordinator, sealed, service, &request)?,
             _ => coordinator.service(sealed, |access| {
                 self.call(access, service, &signature, &request, participant)
             })?,
@@ -1282,7 +1291,7 @@ pub(super) fn deliver<P: MemoryPort>(
         .map_err(|fault| Errno::of_fault(fault, false)))
 }
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(test)]
 #[path = "dispatch_gpu_tests.rs"]
 mod gpu_tests;
 #[cfg(test)]

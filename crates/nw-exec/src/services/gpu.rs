@@ -15,8 +15,10 @@ use super::dispatch::{FLIP_STATUS_LEN, Service, deliver, int};
 use super::errno::Errno;
 use crate::Error;
 use crate::coordinator::{Coordinator, MemoryPort, Request, Sealed};
-use nw_gpu::decode::Queue;
+use nw_gpu::decode::{Queue, Reason};
 use nw_memory::{Error as MemoryError, GuestVa};
+use nw_shader::memory::Error as ShaderMemory;
+use nw_shader::module_cache::Error as ModuleError;
 use nw_vulkan::provider::{self, Attributes, Flip, PixelFormat, Provider};
 use nw_vulkan::schedule::Error as ScheduleError;
 use nw_vulkan::submission::Error as Execution;
@@ -44,7 +46,7 @@ pub(super) fn serve<P: MemoryPort>(
         Service::DisplayOpen => provider.open_display().map(u64::from),
         Service::DisplayClose => provider.close_display(u32_arg(0)?).map(|()| 0),
         Service::DisplayRegisterBuffer => {
-            let Some(attributes) = attributes(args.input(3).ok_or(Error::Host)?) else {
+            let Some(attributes) = attributes(args.input(3).ok_or(Error::Host)?)? else {
                 return Ok(Err(Errno::EINVAL));
             };
             let address = GuestVa(int(&args, 2)? as u64);
@@ -71,9 +73,11 @@ pub(super) fn serve<P: MemoryPort>(
                 1 => Queue::Compute,
                 _ => return Ok(Err(Errno::EINVAL)),
             };
-            provider
-                .submit(queue, GuestVa(int(&args, 1)? as u64), u32_arg(2)?)
-                .map(|(id, _)| id)
+            let submitted = provider.submit(queue, GuestVa(int(&args, 1)? as u64), u32_arg(2)?);
+            if submitted.is_err() {
+                quarantine(provider);
+            }
+            submitted.map(|(id, _)| id)
         }
         Service::GpuCompleted => Ok(u64::from(provider.completed(int(&args, 0)? as u64))),
         _ => return Err(Error::Host),
@@ -81,23 +85,38 @@ pub(super) fn serve<P: MemoryPort>(
     answer.map_or_else(guest_error, |value| Ok(Ok(value)))
 }
 
+/// A failed submission stops the session. If the scheduler cannot prove
+/// that none of its work is still pending (a timed-out or failed batch),
+/// canonical memory admission is closed, as a dropped GPU phase does, so
+/// no later publication reaches it.
+fn quarantine(provider: &mut Provider) {
+    let scheduler = provider.scheduler();
+    let memory = scheduler.memory().clone();
+    if scheduler.cpu_readmission(&memory, &[]) != Ok(true) {
+        // Admission closes even while leases remain (`Busy`); the session
+        // ends either way, so the result adds nothing.
+        let _ = memory.shutdown();
+    }
+}
+
 /// The attribute record ([`super::ATTRIBUTES_LEN`] bytes), or `None` for an
-/// unknown format. Limits are the provider's to check.
-fn attributes(record: &[u8]) -> Option<Attributes> {
+/// unknown format. Limits are the provider's to check. Any other length is
+/// a marshalling bug, a host failure.
+fn attributes(record: &[u8]) -> Result<Option<Attributes>, Error> {
     let [width, height, pitch, format] = *record.as_chunks::<4>().0 else {
-        return None;
+        return Err(Error::Host);
     };
     let format = match u32::from_le_bytes(format) {
         0 => PixelFormat::Rgba8,
         1 => PixelFormat::Bgra8,
-        _ => return None,
+        _ => return Ok(None),
     };
-    Some(Attributes {
+    Ok(Some(Attributes {
         width: u32::from_le_bytes(width),
         height: u32::from_le_bytes(height),
         pitch: u32::from_le_bytes(pitch),
         format,
-    })
+    }))
 }
 
 /// The flip status record ([`FLIP_STATUS_LEN`] bytes).
@@ -110,10 +129,26 @@ fn flip_status(flips: u64, last: Option<Flip>) -> [u8; FLIP_STATUS_LEN as usize]
     record
 }
 
+/// The guest's answer to a memory error about a range it named: busy is
+/// transient (`EBUSY`), an unmapped, forbidden, empty or overflowing range
+/// is a bad pointer (`EFAULT`). `None` for a host failure.
+fn guest_range(error: MemoryError) -> Option<Errno> {
+    match error {
+        MemoryError::Busy => Some(Errno::EBUSY),
+        MemoryError::EmptyRange
+        | MemoryError::Overflow
+        | MemoryError::OutOfBounds
+        | MemoryError::Permission => Some(Errno::EFAULT),
+        _ => None,
+    }
+}
+
 /// A provider error as the guest's answer, or the session's stop:
 /// - a bad handle, index, attribute set or range is a guest error, and so
 ///   is a busy buffer (transient) and a stale one (unmapped or remapped);
-/// - a command the decoder or executor does not run is a refusal
+/// - an unreadable submitted command buffer is a bad pointer: decoding
+///   refuses it before anything runs;
+/// - any other command the decoder or executor does not run is a refusal
 ///   (`UnsupportedProfile`), as is GPU-detected guest misbehaviour;
 /// - a scheduler, timeout or memory failure is a host failure.
 fn guest_error(error: provider::Error) -> Result<Result<u64, Errno>, Error> {
@@ -121,24 +156,35 @@ fn guest_error(error: provider::Error) -> Result<Result<u64, Errno>, Error> {
     Ok(Err(match error {
         E::InvalidDisplay => Errno::EBADF,
         E::InvalidBuffer | E::InvalidAttributes => Errno::EINVAL,
-        E::BufferInUse | E::InvalidRange(MemoryError::Busy) => Errno::EBUSY,
+        E::BufferInUse => Errno::EBUSY,
         E::StaleBuffer => Errno::ESTALE,
         E::Capacity => Errno::EAGAIN,
-        E::InvalidRange(
-            MemoryError::EmptyRange
-            | MemoryError::Overflow
-            | MemoryError::OutOfBounds
-            | MemoryError::Permission,
-        ) => Errno::EFAULT,
-        E::InvalidRange(error) => return Err(Error::Memory(error)),
-        E::Decode(_) => return Err(Error::UnsupportedProfile),
+        E::InvalidRange(error) => guest_range(error).ok_or(Error::Memory(error))?,
+        E::Decode(error) => return decode_refusal(error),
         E::Execute(error) => return Err(execution(error)),
     }))
+}
+
+/// A decode refusal: `EFAULT`/`EBUSY` for the submitted buffer's own
+/// range, a host failure for a host memory error anywhere, else a refusal.
+fn decode_refusal(error: nw_gpu::decode::Error) -> Result<Result<u64, Errno>, Error> {
+    match error.reason {
+        Reason::Memory { error: memory, .. } => match (error.at, guest_range(memory)) {
+            (None, Some(errno)) => Ok(Err(errno)),
+            (Some(_), Some(_)) => Err(Error::UnsupportedProfile),
+            (_, None) => Err(Error::Memory(memory)),
+        },
+        _ => Err(Error::UnsupportedProfile),
+    }
 }
 
 /// Why a submission stopped the session.
 fn execution(error: Execution) -> Error {
     match error {
+        Execution::Module {
+            error: ModuleError::Memory(ShaderMemory::Memory(error)),
+            ..
+        } if guest_range(error).is_none() => Error::Memory(error),
         Execution::Launch { .. }
         | Execution::Wave { .. }
         | Execution::Module { .. }

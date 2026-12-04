@@ -16,11 +16,21 @@ fn the_attribute_record_is_four_little_endian_words_with_two_formats() {
         pitch: 2048,
         format,
     };
-    assert_eq!(attributes(&record(0)), Some(expected(PixelFormat::Rgba8)));
-    assert_eq!(attributes(&record(1)), Some(expected(PixelFormat::Bgra8)));
+    assert_eq!(
+        attributes(&record(0)),
+        Ok(Some(expected(PixelFormat::Rgba8)))
+    );
+    assert_eq!(
+        attributes(&record(1)),
+        Ok(Some(expected(PixelFormat::Bgra8)))
+    );
     for unknown in [2, 0x100, u32::MAX] {
-        assert_eq!(attributes(&record(unknown)), None);
+        assert_eq!(attributes(&record(unknown)), Ok(None));
     }
+    // Marshalling hands over exactly the declared length; anything else is
+    // a host bug, never a guest EINVAL.
+    assert_eq!(attributes(&record(0)[..12]), Err(Error::Host));
+    assert_eq!(attributes(&[0; 20]), Err(Error::Host));
     assert_eq!(
         super::super::ATTRIBUTES_LEN as usize,
         record(0).len(),
@@ -71,11 +81,45 @@ fn resource_errors_are_guest_codes_and_refused_commands_stop_the_session() {
         stop(E::InvalidRange(MemoryError::Poisoned)),
         Error::Memory(MemoryError::Poisoned)
     );
-    let decode = nw_gpu::decode::Error {
-        at: None,
-        reason: Reason::UnsupportedOpcode(0x2D),
+    let decode = |at, reason| E::Decode(nw_gpu::decode::Error { at, reason });
+    assert_eq!(
+        stop(decode(None, Reason::UnsupportedOpcode(0x2D))),
+        Error::UnsupportedProfile
+    );
+    // The submitted buffer's own range is the guest's pointer: nothing ran.
+    let memory = |error| Reason::Memory { address: 0, error };
+    assert_eq!(
+        guest(decode(None, memory(MemoryError::OutOfBounds))),
+        Errno::EFAULT
+    );
+    // A fault inside the command stream is a refused command; a host
+    // memory failure anywhere is a host failure.
+    let inner = Some(nw_gpu::decode::Location {
+        buffer: 0,
+        offset: 0,
+    });
+    assert_eq!(
+        stop(decode(inner, memory(MemoryError::OutOfBounds))),
+        Error::UnsupportedProfile
+    );
+    assert_eq!(
+        stop(decode(None, memory(MemoryError::Poisoned))),
+        Error::Memory(MemoryError::Poisoned)
+    );
+    let module = |error| {
+        E::Execute(Execution::Module {
+            command: 0,
+            error: ModuleError::Memory(ShaderMemory::Memory(error)),
+        })
     };
-    assert_eq!(stop(E::Decode(decode)), Error::UnsupportedProfile);
+    assert_eq!(
+        stop(module(MemoryError::Shutdown)),
+        Error::Memory(MemoryError::Shutdown)
+    );
+    assert_eq!(
+        stop(module(MemoryError::OutOfBounds)),
+        Error::UnsupportedProfile
+    );
     let refusals = [
         Execution::Unsupported {
             command: 1,

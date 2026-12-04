@@ -2,17 +2,23 @@
 //! call through a canonical coordinator into the dispatcher and the
 //! installed provider, which executes on Vulkan with validation and
 //! synchronization validation on. Keys, NIDs, records and commands are
-//! authored; no target data is used.
+//! authored; no target data is used. Only the no-provider test runs
+//! without the `gpu` feature.
+#![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 use super::*;
 use crate::coordinator::{AddressMode, CheckedCanonicalPort, Participant, Reply, Wakeup};
 use crate::services::ReadLimits;
 use crate::services::preflight::{Import, check};
+#[cfg(feature = "gpu")]
 use nw_gpu::authoring::{copy, fill, packet, release, write_data};
+#[cfg(feature = "gpu")]
 use nw_gpu::pm4::op;
 use nw_kernel::Kernel;
 use nw_loader::container::linkage::Outcome as Linkage;
 use nw_memory::{ByteRange, Memory, Protection};
+#[cfg(feature = "gpu")]
 use nw_vulkan::provider::{MAX_DISPLAYS, Provider};
+#[cfg(feature = "gpu")]
 use nw_vulkan::schedule::Scheduler;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -85,6 +91,7 @@ fn memory() -> Memory {
     m
 }
 
+#[cfg(feature = "gpu")]
 /// Runs `test` once per supported device, with fresh memory and a provider
 /// over it: a session's end closes its memory.
 fn each_device(mut test: impl FnMut(Memory, Provider)) {
@@ -100,6 +107,7 @@ fn each_device(mut test: impl FnMut(Memory, Provider)) {
     assert!(devices > 0, "no supported Vulkan device");
 }
 
+#[cfg(feature = "gpu")]
 /// A frame's commands: copy the source into the frame, overwrite its first
 /// 16 pixels with `value`, then release `flag`.
 fn frame(value: u32, flag: u32) -> Vec<u32> {
@@ -169,7 +177,7 @@ struct Session {
     _kernel: Kernel,
 }
 impl Session {
-    fn new(memory: &Memory, provider: Option<Provider>) -> Self {
+    fn new(memory: &Memory) -> Self {
         let key = |nid| ProviderKey {
             module: b"gpu-module",
             library: b"gpu-library",
@@ -196,7 +204,7 @@ impl Session {
             )
             .unwrap(),
         );
-        let mut dispatcher = Dispatcher::new(
+        let dispatcher = Dispatcher::new(
             &registry,
             &bindings,
             &catalog,
@@ -209,9 +217,6 @@ impl Session {
             },
         )
         .unwrap();
-        if let Some(provider) = provider {
-            dispatcher.install_gpu(provider).unwrap();
-        }
         Self {
             coordinator,
             dispatcher,
@@ -263,10 +268,19 @@ impl Session {
         }
         Ok(())
     }
+    /// A session with `provider` installed.
+    #[cfg(feature = "gpu")]
+    fn with(memory: &Memory, provider: Provider) -> Self {
+        let mut s = Self::new(memory);
+        s.dispatcher.install_gpu(provider).unwrap();
+        s
+    }
+    #[cfg(feature = "gpu")]
     fn provider(&mut self) -> &mut Provider {
         self.dispatcher.gpu.as_deref_mut().unwrap()
     }
     /// No validation message, then the scheduler's terminal drain.
+    #[cfg(feature = "gpu")]
     fn finish(mut self) {
         let scheduler = self.provider().scheduler();
         assert_eq!(scheduler.validation_messages(), Vec::<String>::new());
@@ -279,9 +293,10 @@ fn err(errno: Errno) -> i64 {
 }
 
 #[test]
-fn install_is_checked_once_and_a_call_without_a_provider_stops_the_session() {
+fn a_call_without_a_provider_stops_the_session() {
+    // Without the `gpu` feature no provider can be installed at all.
     let m = memory();
-    let mut s = Session::new(&m, None);
+    let mut s = Session::new(&m);
     let worker = s.spawn(|g| g.call(Service::DisplayOpen, &[]));
     assert_eq!(
         s.run(|| worker.is_finished()),
@@ -289,6 +304,57 @@ fn install_is_checked_once_and_a_call_without_a_provider_stops_the_session() {
     );
 }
 
+#[test]
+fn the_eight_gpu_signatures_are_pinned() {
+    // Written out, not shared with the table: a changed width, sign, record
+    // length or null rule must fail here as well as in the table.
+    let u32_ = Arg::Int {
+        width: Width::W32,
+        signed: false,
+    };
+    let u64_ = Arg::Int {
+        width: Width::W64,
+        signed: false,
+    };
+    let status = Ret::Int {
+        width: Width::W32,
+        signed: true,
+    };
+    let size = Ret::Int {
+        width: Width::W64,
+        signed: true,
+    };
+    let attributes = Arg::In {
+        len: Len::Fixed(16),
+        null: Null::Rejected,
+    };
+    let flip_status = Arg::Out {
+        len: Len::Fixed(24),
+        null: Null::Rejected,
+    };
+    let expected: [(Service, &[Arg], Ret); 8] = [
+        (Service::DisplayOpen, &[], status),
+        (Service::DisplayClose, &[u32_], status),
+        (
+            Service::DisplayRegisterBuffer,
+            &[u32_, u32_, u64_, attributes],
+            status,
+        ),
+        (Service::DisplayUnregisterBuffer, &[u32_, u32_], status),
+        (Service::DisplayFlip, &[u32_, u32_, u64_], status),
+        (Service::DisplayFlipStatus, &[u32_, flip_status], status),
+        (Service::GpuSubmit, &[u32_, u64_, u32_], size),
+        (Service::GpuCompleted, &[u64_], status),
+    ];
+    assert_eq!(GPU.map(Service::is_gpu), [true; 8]);
+    assert_eq!(Service::ALL.iter().filter(|s| s.is_gpu()).count(), 8);
+    for (service, args, ret) in expected {
+        let signature = service.signature();
+        assert_eq!((signature.args, signature.ret), (args, ret), "{service:?}");
+    }
+}
+
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_second_provider_is_not_installed() {
@@ -300,7 +366,7 @@ fn a_second_provider_is_not_installed() {
             .find(|(_, p)| p.is_supported())
             .unwrap();
         let extra = Provider::new(Scheduler::new(m.clone(), index, 8, 64 << 20).unwrap());
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         assert_eq!(
             s.dispatcher.install_gpu(extra),
             Err(DispatchError::Duplicate(0))
@@ -309,11 +375,12 @@ fn a_second_provider_is_not_installed() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn submitted_commands_render_registered_buffers_that_flip_in_order() {
     each_device(|m, provider| {
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         let worker = s.spawn(|g| {
             let mut r = Vec::new();
             let d = g.call(Service::DisplayOpen, &[])?;
@@ -352,11 +419,12 @@ fn submitted_commands_render_registered_buffers_that_flip_in_order() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn invalid_and_stale_resources_are_guest_errors() {
     each_device(|m, provider| {
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         let worker = s.spawn(|g| {
             use Service::*;
             let d = g.call(DisplayOpen, &[])?;
@@ -386,6 +454,9 @@ fn invalid_and_stale_resources_are_guest_errors() {
             r.push(register(g, &RGBA_16X8, FRAME)?);
             // An unknown queue is EINVAL and submits nothing.
             r.push(g.call(GpuSubmit, &[2, COMMANDS, 1])?);
+            // An unmapped command buffer is a bad pointer (EFAULT): decoding
+            // refuses it before anything runs, and the session goes on.
+            r.push(g.call(GpuSubmit, &[0, HOLE, 4])?);
             r.push(g.call(GpuCompleted, &[1])?);
             // A stale index: unregistered, it neither flips nor unregisters.
             r.push(g.call(DisplayUnregisterBuffer, &[du, 0])?);
@@ -424,6 +495,7 @@ fn invalid_and_stale_resources_are_guest_errors() {
                 0,
                 ebusy,
                 einval,
+                efault,
                 0,
                 0,
                 einval,
@@ -439,12 +511,13 @@ fn invalid_and_stale_resources_are_guest_errors() {
     });
 }
 
+#[cfg(feature = "gpu")]
 /// Submits a marker write, then `commands`, which the provider refuses.
 /// The session stops; the marker is published only if `published` (the
 /// commands decoded, so the command processor ran up to the refused one).
 fn refused(queue: u64, commands: Vec<u32>, published: bool) {
     each_device(|m, provider| {
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         let marked = [write_data(FLAG, &[0xAB]), commands.clone()].concat();
         let worker = s.spawn(move |g| g.submit(queue, &marked));
         assert_eq!(
@@ -460,6 +533,7 @@ fn refused(queue: u64, commands: Vec<u32>, published: bool) {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_draw_the_executor_refuses_stops_the_session_after_earlier_commands() {
@@ -474,19 +548,21 @@ fn a_draw_the_executor_refuses_stops_the_session_after_earlier_commands() {
     );
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn malformed_commands_stop_the_session_before_anything_runs() {
     refused(1, packet(op::DISPATCH_DIRECT, &[1, 1]), false);
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_provider_over_another_address_space_is_refused() {
     // The provider runs over its own fresh memory, not the session's.
     each_device(|_other, provider| {
         let m = memory();
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         let worker = s.spawn(|g| g.call(Service::DisplayOpen, &[]));
         assert_eq!(s.run(|| worker.is_finished()), Err(Error::StaleCapability));
         assert_eq!(worker.join().unwrap(), Err(Error::Closed));
@@ -496,14 +572,18 @@ fn a_provider_over_another_address_space_is_refused() {
 }
 
 /// Threaded: one guest renders and flips frames while another polls the
-/// flip status. Every status it sees is a whole flip: the count names the
-/// frame whose argument and buffer index it reports, and counts only grow.
+/// flip status, through epochs that serve both guests' calls. Each record
+/// the reader gets names the frame whose argument and buffer index it
+/// reports, and counts only grow, so the reader sees the writer's flips in
+/// submission order across epochs. Within one sealed epoch calls are served
+/// one at a time, so a torn record cannot occur by construction.
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn a_concurrent_status_reader_sees_whole_flips_in_order() {
     const FRAMES: u32 = 6;
     each_device(|m, provider| {
-        let mut s = Session::new(&m, Some(provider));
+        let mut s = Session::with(&m, provider);
         // The display and buffer exist before either guest calls.
         let setup = s.spawn(|g| {
             let d = g.call(Service::DisplayOpen, &[])?;

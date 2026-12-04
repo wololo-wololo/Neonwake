@@ -49,11 +49,11 @@ impl Errno {
     pub const EOPNOTSUPP: Self = Self(45);
     /// Operation timed out: a sync wait reached its deadline.
     pub const ETIMEDOUT: Self = Self(60);
+    /// File name too long: a path or component above PATH_MAX or NAME_MAX.
+    pub const ENAMETOOLONG: Self = Self(63);
     /// Stale handle: a display buffer whose range was unmapped or remapped
     /// since it was registered.
     pub const ESTALE: Self = Self(70);
-    /// File name too long: a path or component above PATH_MAX or NAME_MAX.
-    pub const ENAMETOOLONG: Self = Self(63);
     /// Value too large: a file offset that would not fit in `off_t`.
     pub const EOVERFLOW: Self = Self(84);
     /// Operation canceled: the sync object was closed while waited on.
