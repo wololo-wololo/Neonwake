@@ -507,7 +507,8 @@ viewport and scissor, cull state, vertex and instance counts and an optional
 16- or 32-bit index binding. The driver records it with `draw.rs`:
 
 1. The pipeline is made once per batch for each module pair and cull state,
-   after `guest::graphics_support` and the descriptor limits accept both
+   after `guest::graphics_support` (for a mesh module, `mesh::check` and
+   `guest::mesh_pixel_support`) and the descriptor limits accept both
    modules with the features enabled at device creation. It retires with
    the batch.
 2. The draw renders into the batch's `R32G32B32A32_UINT` color image (the
@@ -631,6 +632,66 @@ tool's and the nw-exec service tests') draws at most about 1.7 million
 pixels a batch: a caller that draws display-sized frames passes a budget up
 to `MAX_BUDGET`.
 
+#### Full NGG programs as mesh draws (#88)
+
+A draw whose vertex program is a full (non-passthrough) NGG program, with
+the stage `GraphicsLaunch::ngg` decodes, runs as mesh draws:
+
+1. The executor first asks the scheduler whether the device draws mesh
+   shaders (`VK_EXT_mesh_shader` with `meshShader` enabled), then forms the
+   draw's subgroups with `nw_gpu::ngg::subgroup`, instance by instance, from
+   its indices (read on the host once every earlier writer in the batch has
+   published; the draw binds no index buffer) and `nw_shader::mesh::select_mesh`
+   picks `Native` or `Paired` for the device.
+2. Consecutive subgroups with the same wave count form a run. Each run is
+   one `GuestDraw` whose `GuestMesh` holds one `LaunchLayout` record per
+   subgroup, lowered with `Lowering::Mesh` for that wave count. Every run's
+   module then passes `mesh::check` against the device's queried profile
+   before admission (`Error::Mesh`, naming the rejected limit, feature or
+   missing subgroup operation bits).
+3. The driver splits a run's records into chunks of at most
+   min(`maxMeshWorkGroupCount[0]`, `maxMeshWorkGroupTotalCount`, 2^27 bytes
+   of records) workgroups, each uploaded to a launch buffer of its own and
+   bound at the module's launch binding, so a chunk's word indices start at
+   0 and stay below `LaunchLayout::max_workgroups_per_dispatch`. Each chunk
+   is a `vkCmdDrawMeshTasksEXT` into the same shared color and depth images
+   in one pass, which the same resolve converts.
+4. The stage's buffers use a `MESH_SHADER_EXT | FRAGMENT_SHADER` storage
+   scope (`MeshReadWrite`).
+
+Decision: a draw splits into runs of consecutive subgroups with the same
+wave count, instance-major, because Vulkan orders a mesh draw's primitives
+by workgroup and then primitive index, and the draws of a batch in
+submission order: the guest's primitive order is kept, while a module
+lowered for the widest subgroup would run idle waves. Enforced by
+`full_ngg_programs_draw_exact_pixels_as_mesh_draws` (a rectangle drawn last
+in a second run stays on top; run counts asserted).
+Decision: the work bounds charge a mesh draw `T_max` vertex items and
+primitives per workgroup (what its module may output), so they hold before
+the records are built. Enforced by the incremental `draw_work` checks in
+the executor and `validate_draw_work`.
+Decision: a device without `VK_EXT_mesh_shader` refuses a full NGG draw as
+`Error::Mesh` naming the extension, before any subgroup is formed; the
+mesh gate reads the subgroup operations each device reports, not a
+recorded profile. Enforced by
+`the_mesh_gate_uses_each_devices_queried_subgroup_operations` and the AMD
+iGPU's refusal in the draw tests.
+
+What slice 1 of the mesh lowering does not model is refused by name before
+anything runs: clip and cull distances, point size and point lists, POS1-4,
+window-space positions, primitive parameters and wave32
+(`full_ngg_draws_outside_slice_one_are_refused_by_name`).
+
+Cost: subgroup formation is O(n) per instance for n indices; a run's records
+are 2 + waves + 9·waves·64 words per subgroup, O(T) per workgroup, bounded
+by the draw work limit, and charged to the batch budget. Host work beyond
+that is one host-visible launch buffer and descriptor set per chunk.
+
+On this PC the RTX 4070 Ti SUPER (driver 0x9b460000, 32-lane subgroups)
+draws every case with the `Paired` lowering. The AMD iGPU (0x164e) does not
+expose `VK_EXT_mesh_shader`, so it refuses them by that name; `Native`
+wave64 mesh draws are unverified on hardware here.
+
 `tests/draw.rs` (GPU, validation and synchronization validation on) draws an
 authored rectangle as two triangles with an authored passthrough vertex
 program that reads positions from a buffer by vertex index, and a pixel
@@ -644,10 +705,11 @@ batch just before the draws that read them, writes around the draws, a
 second draw over the first, and a flip in the same command buffer showing
 them. It reads 100 frames concurrently without a torn frame, and checks
 refusals: 8-bit indices, an incomplete triangle, a target bound as a
-program buffer (exactly or in part) and missing state. All nine tests in
-`tests/draw.rs`, #201's three included, pass on both local devices (NVIDIA
-RTX 4070 Ti SUPER and the AMD iGPU) with validation and synchronization
-validation on.
+program buffer (exactly or in part) and missing state. The nine
+passthrough tests in `tests/draw.rs`, #201's three included, pass on both
+local devices (NVIDIA RTX 4070 Ti SUPER and the AMD iGPU) with validation
+and synchronization validation on; the three mesh tests are described
+above.
 
 Before the shared images, ten deliberate mutations were each caught: the
 vertex stage dropped from the graphics storage scope and a shader scope for

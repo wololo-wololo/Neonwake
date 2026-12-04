@@ -1468,6 +1468,7 @@ fn guest_triangle() -> GuestDraw {
         vertices: 3,
         instances: 1,
         indices: None,
+        mesh: None,
     }
 }
 
@@ -1632,6 +1633,11 @@ fn repeated_draw_bindings_keep_one_dependency_per_access_pair() {
 
 #[test]
 fn draw_work_caps_each_draw_and_the_batch() {
+    // A vertex draw's work, as `GuestDraw::work` computes it.
+    let draw_work = |vertices: u32, instances: u32, scissor| {
+        let (v, i) = (u64::from(vertices), u64::from(instances));
+        draw_work((v * i, v.div_ceil(3) * i), scissor)
+    };
     let vertex_cap = MAX_DRAW_VERTEX_WORK as u32;
     assert_eq!(
         draw_work(vertex_cap, 1, [0; 2]),

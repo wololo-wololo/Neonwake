@@ -78,6 +78,32 @@ impl NggRegister {
         Self::SpiShaderIdxFormat,
     ];
 
+    /// The register's name in gfx103.json.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SpiShaderPgmRsrc1Gs => "SPI_SHADER_PGM_RSRC1_GS",
+            Self::SpiShaderPgmRsrc2Gs => "SPI_SHADER_PGM_RSRC2_GS",
+            Self::SpiShaderPgmLoEs => "SPI_SHADER_PGM_LO_ES",
+            Self::SpiShaderPgmHiEs => "SPI_SHADER_PGM_HI_ES",
+            Self::VgtShaderStagesEn => "VGT_SHADER_STAGES_EN",
+            Self::GeCntl => "GE_CNTL",
+            Self::GeNggSubgrpCntl => "GE_NGG_SUBGRP_CNTL",
+            Self::GeMaxOutputPerSubgroup => "GE_MAX_OUTPUT_PER_SUBGROUP",
+            Self::VgtGsOnchipCntl => "VGT_GS_ONCHIP_CNTL",
+            Self::VgtPrimitiveType => "VGT_PRIMITIVE_TYPE",
+            Self::VgtGsOutPrimType => "VGT_GS_OUT_PRIM_TYPE",
+            Self::VgtPrimitiveidEn => "VGT_PRIMITIVEID_EN",
+            Self::PaClVteCntl => "PA_CL_VTE_CNTL",
+            Self::PaSuScModeCntl => "PA_SU_SC_MODE_CNTL",
+            Self::PaScModeCntl0 => "PA_SC_MODE_CNTL_0",
+            Self::PaClVsOutCntl => "PA_CL_VS_OUT_CNTL",
+            Self::PaClNggCntl => "PA_CL_NGG_CNTL",
+            Self::SpiVsOutConfig => "SPI_VS_OUT_CONFIG",
+            Self::SpiShaderPosFormat => "SPI_SHADER_POS_FORMAT",
+            Self::SpiShaderIdxFormat => "SPI_SHADER_IDX_FORMAT",
+        }
+    }
+
     /// The register's space and dword offset in it: gfx103.json's byte
     /// address minus the space base (SH 0xB000, context 0x28000, uconfig
     /// 0x30000), divided by 4.

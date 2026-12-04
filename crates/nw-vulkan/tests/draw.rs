@@ -175,6 +175,7 @@ fn setup(positions: u64, records: u32, color: [f32; 4], cull: u32, bgra: bool) -
         pixel_user_data: Vec::new(),
         instance_index: false,
         cull,
+        ngg: None,
     }
 }
 
@@ -1014,4 +1015,456 @@ fn display_sized_targets_are_drawn_exactly() {
         ran += 1;
     }
     assert!(ran > 0, "no device ran a guest draw");
+}
+
+// Full NGG programs drawn as mesh draws (#88).
+
+const NGG: u64 = 0x30_0050_0000;
+const NGG_VERTICES: u64 = 0x30_0060_0000;
+/// The corners for indexed NGG draws, after the listed vertices.
+const NGG_CORNERS: u64 = NGG_VERTICES + 0x1000;
+/// Bytes of one vertex record: the clip-space position, then the color.
+const NGG_STRIDE: u32 = 32;
+/// LDS the NGG program needs for 128 vertices: word 0, padding to byte 16
+/// and 32 bytes a vertex slot, in 512-byte blocks.
+const NGG_LDS_BLOCKS: u32 = 9;
+
+/// EXEC = the first n lanes for the count at bit `at` of s3, saving EXEC
+/// in s[26:27]: `s_bfe_u64` with a 7-bit width is exact for 0 and 64.
+fn ngg_wave_mask(at: u32) -> Vec<u32> {
+    vec![
+        sop2(0x27, 22, 3, LITERAL), // s_bfe_u32 s22, s3, (at, 8)
+        at | 8 << 16,
+        sop2(0x1E, 23, 22, inline_u32(16)), // s_lshl_b32 s23, s22, 16
+        sop2(0x29, 24, inline_neg(1), 23),  // s_bfe_u64 s[24:25], -1, s23
+        sop1(0x24, 26, 24),                 // s_and_saveexec_b64 s[26:27], s[24:25]
+    ]
+}
+
+/// A full (non-passthrough) NGG program, wave64, whose vertices cross
+/// threads and waves through LDS. Thread t = wave (s3[27:24]) × 64 +
+/// `v_mbcnt`. Wave 0 stores `gs_tg_info` (s2) at LDS word 0; each vertex
+/// thread loads its vertex record (v5, from the V# in s[8:11]) and stores
+/// it at slot V - 1 - t. After `s_barrier` vertex thread t reads slot t
+/// (vertex V - 1 - t's record, from another wave when V > 64), every
+/// thread reads the counts back, wave 0 sends GS_ALLOC_REQ with
+/// M0 = V | P << 12, vertex thread t exports the record it read as pos0
+/// and param0, and each primitive thread exports its corners mirrored to
+/// V - 1 - c. A wrong LDS mapping moves the triangles. (The lowering
+/// orders each LDS instruction across the waves, so dropping the
+/// `s_barrier` gives one legal interleaving with the same pixels.)
+fn ngg_program() -> Vec<u32> {
+    let mut code = vec![sop2(0x27, 20, 3, LITERAL), 24 | 4 << 16]; // s20: wave
+    code.extend(vop3(0x365, 10, inline_neg(1), inline_u32(0), 0)); // v_mbcnt_lo_u32_b32
+    code.extend(vop3(0x366, 10, inline_neg(1), vgpr(10), 0)); // v_mbcnt_hi_u32_b32
+    code.push(sop2(0x1E, 21, 20, inline_u32(6))); // s_lshl_b32 s21, s20, 6
+    code.push(vop2(0x25, 10, 21, 10)); // v_add_nc_u32 v10, s21, v10: t
+    let mut broadcast = vec![
+        vop1(OP_V_MOV_B32, 11, 2),             // v_mov_b32 v11, s2
+        vop1(OP_V_MOV_B32, 12, inline_u32(0)), // v_mov_b32 v12, 0
+    ];
+    broadcast.extend(ds(0x0D, 0, 12, 11, 0, 0, 0)); // ds_write_b32 v12, v11
+    code.push(sopc(0x06, 20, inline_u32(0))); // s_cmp_eq_u32 s20, 0
+    code.push(branch(SOPP_CBRANCH_SCC0, broadcast.len() as i32));
+    code.extend(broadcast);
+    // Vertex threads store their record at slot V - 1 - t.
+    code.extend(ngg_wave_mask(0));
+    for c in 0..8 {
+        // buffer_load_dword v(40 + c), v5, s[8:11], idxen offset:4c
+        code.extend(mubuf(
+            OP_BUFFER_LOAD_DWORD,
+            40 + c,
+            5,
+            2,
+            inline_u32(0),
+            4 * c,
+            true,
+            false,
+            false,
+        ));
+    }
+    code.push(sopp(0x0C, 0)); // s_waitcnt 0
+    code.extend([sop2(0x27, 33, 2, LITERAL), 12 | 9 << 16]); // s_bfe_u32 s33, s2: V
+    code.push(sop2(0x01, 32, 33, inline_u32(1))); // s_sub_u32 s32, s33, 1
+    code.push(vop2(0x26, 15, 32, 10)); // v_sub_nc_u32 v15, s32, v10
+    code.push(vop2(0x1A, 15, inline_u32(5), 15)); // v_lshlrev_b32 v15, 5, v15
+    for c in 0..8 {
+        code.extend(ds(0x0D, 0, 15, 40 + c, 0, 16 + 4 * c, 0)); // ds_write_b32
+    }
+    code.push(sop1(0x04, EXEC_LO, 26)); // s_mov_b64 exec, s[26:27]
+    code.push(sopp(0x0C, 0)); // s_waitcnt 0
+    code.push(sopp(0x0A, 0)); // s_barrier
+    // Vertex thread t reads slot t, which thread V - 1 - t wrote.
+    code.extend(ngg_wave_mask(0));
+    code.push(vop2(0x1A, 16, inline_u32(5), 10)); // v_lshlrev_b32 v16, 5, v10
+    for c in 0..8 {
+        code.extend(ds(0x36, 20 + c, 16, 0, 0, 16 + 4 * c, 0)); // ds_read_b32
+    }
+    code.push(sopp(0x0C, 0));
+    code.push(sop1(0x04, EXEC_LO, 26));
+    code.push(vop1(OP_V_MOV_B32, 12, inline_u32(0)));
+    code.extend(ds(0x36, 14, 12, 0, 0, 0, 0)); // ds_read_b32 v14, v12
+    code.push(sopp(0x0C, 0));
+    code.push(vop1(0x02, 28, vgpr(14))); // v_readfirstlane_b32 s28, v14
+    code.extend([sop2(0x27, 33, 28, LITERAL), 12 | 9 << 16]); // V
+    code.extend([sop2(0x27, 34, 28, LITERAL), 22 | 9 << 16]); // P
+    code.push(sop2(0x1E, 31, 34, inline_u32(12))); // s_lshl_b32 s31, s34, 12
+    code.push(sop2(0x10, M0, 33, 31)); // s_or_b32 m0, s33, s31
+    code.push(sop2(0x01, 32, 33, inline_u32(1))); // s_sub_u32 s32, s33, 1
+    code.push(sopc(0x06, 20, inline_u32(0))); // s_cmp_eq_u32 s20, 0
+    code.push(branch(SOPP_CBRANCH_SCC0, 1));
+    code.push(sopp(0x10, u32::from(nw_shader::mesh::GS_ALLOC_REQ))); // s_sendmsg
+    // Vertex exports: slot t.
+    code.extend(ngg_wave_mask(0));
+    code.extend(exp(12, 0xF, [20, 21, 22, 23], true, false)); // exp pos0
+    code.extend(exp(32, 0xF, [24, 25, 26, 27], false, false)); // exp param0
+    code.push(sop1(0x04, EXEC_LO, 26));
+    // Primitive exports: corners a | b << 16 (v0) and c (v1), mirrored.
+    code.extend(ngg_wave_mask(8));
+    code.extend([vop2(0x1B, 30, LITERAL, 0), 0xFFFF]); // v_and_b32 v30, 0xffff, v0
+    code.push(vop2(0x26, 30, 32, 30)); // v_sub_nc_u32 v30, s32, v30
+    code.push(vop2(0x16, 31, inline_u32(16), 0)); // v_lshrrev_b32 v31, 16, v0
+    code.push(vop2(0x26, 31, 32, 31)); // v_sub_nc_u32 v31, s32, v31
+    code.push(vop2(0x1A, 31, inline_u32(10), 31)); // v_lshlrev_b32 v31, 10, v31
+    code.push(vop2(0x26, 32, 32, 1)); // v_sub_nc_u32 v32, s32, v1
+    code.push(vop2(0x1A, 32, inline_u32(20), 32)); // v_lshlrev_b32 v32, 20, v32
+    code.push(vop2(0x1C, 30, vgpr(30), 31)); // v_or_b32 v30, v30, v31
+    code.push(vop2(0x1C, 30, vgpr(30), 32)); // v_or_b32 v30, v30, v32
+    code.extend(exp(20, 0x1, [30, 0, 0, 0], true, false)); // exp prim
+    code.push(sop1(0x04, EXEC_LO, 26));
+    code.push(S_ENDPGM);
+    code
+}
+
+/// A vertex record at target pixel (x, y) (the viewport maps 64x16).
+fn ngg_vertex((x, y): (u32, u32), color: [f32; 4]) -> [f32; 8] {
+    let [r, g, b, a] = color;
+    [
+        x as f32 / 32.0 - 1.0,
+        1.0 - y as f32 / 8.0,
+        0.5,
+        1.0,
+        r,
+        g,
+        b,
+        a,
+    ]
+}
+
+/// The two clockwise triangles of the rectangle `x0..x1` by `y0..y1`.
+fn ngg_rectangle((x0, x1): (u32, u32), (y0, y1): (u32, u32), color: [f32; 4]) -> Vec<[f32; 8]> {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)]
+        .map(|p| ngg_vertex(p, color))
+        .to_vec()
+}
+
+/// 34 listed triangles: 16 red strips 2 pixels wide over x < 32, y < 8,
+/// then a green rectangle over x 8..16, drawn last.
+fn ngg_strips() -> Vec<[f32; 8]> {
+    let mut v: Vec<_> = (0..16)
+        .flat_map(|i| ngg_rectangle((2 * i, 2 * i + 2), (0, 8), RED))
+        .collect();
+    v.extend(ngg_rectangle((8, 16), (0, 8), GREEN));
+    v
+}
+
+/// What [`ngg_strips`] leaves: red, with the green rectangle on top.
+fn ngg_strips_expected() -> Vec<u32> {
+    let mut pixels = expected(RGBA_RED);
+    for y in 0..8 {
+        pixels[y * WIDTH as usize + 8..y * WIDTH as usize + 16].fill(RGBA_GREEN);
+    }
+    pixels
+}
+
+fn ngg_words(vertices: &[[f32; 8]]) -> Vec<u32> {
+    vertices.iter().flatten().map(|f| f.to_bits()).collect()
+}
+
+fn ngg_memory() -> Memory {
+    let m = memory_with(8 << 20, &[(NGG, 4096), (NGG_VERTICES, 8192)]);
+    m.write_exact(GuestVa(NGG), &bytes(&ngg_program())).unwrap();
+    m.write_exact(GuestVa(NGG_VERTICES), &bytes(&ngg_words(&ngg_strips())))
+        .unwrap();
+    let corners = [(0, 0), (32, 0), (32, 8), (0, 8)].map(|p| ngg_vertex(p, GREEN));
+    m.write_exact(GuestVa(NGG_CORNERS), &bytes(&ngg_words(&corners)))
+        .unwrap();
+    m
+}
+
+/// The draw state of the NGG program over `records` records at `base`,
+/// with subgroups of at most `subgroup` vertices and primitives.
+fn ngg_setup(base: u64, records: u32, subgroup: u32) -> DrawSetup {
+    let v = buffer_descriptor(base, NGG_STRIDE, records, 0x1101_6FAC);
+    DrawSetup {
+        vertex: NGG,
+        vertex_user_data: v.to_vec(),
+        ngg: Some(NggSetup {
+            lds_blocks: NGG_LDS_BLOCKS,
+            subgroup,
+        }),
+        ..setup(base, records, RED, 0, false)
+    }
+}
+
+/// [`ngg_strips`] drawn with `instances` instances, after `extra` state.
+fn ngg_listed_with(subgroup: u32, instances: u32, extra: &[u32]) -> Vec<u32> {
+    let n = ngg_strips().len() as u32;
+    [
+        draw_state(&ngg_setup(NGG_VERTICES, n, subgroup)),
+        extra.to_vec(),
+        num_instances(instances),
+        draw_auto(n),
+    ]
+    .concat()
+}
+
+fn ngg_listed(subgroup: u32, instances: u32) -> Vec<u32> {
+    ngg_listed_with(subgroup, instances, &[])
+}
+
+/// The green corners drawn through six indices.
+fn ngg_indexed(wide: bool) -> Vec<u32> {
+    [
+        draw_state(&ngg_setup(NGG_CORNERS, 4, 96)),
+        num_instances(1),
+        index_type(u32::from(wide)),
+        draw_indexed(INDICES, 6),
+    ]
+    .concat()
+}
+
+/// Whether the device has no mesh shaders: then a full NGG draw is
+/// refused by that name, before anything runs.
+fn no_mesh(m: &Memory, device: usize, result: &Result<Report, Error>) -> bool {
+    use nw_vulkan::mesh::Rejection;
+    let Err(Error::Mesh {
+        rejection: Rejection::Extension("VK_EXT_mesh_shader"),
+        ..
+    }) = result
+    else {
+        return false;
+    };
+    assert_eq!(read(m, TARGET, PIXELS), vec![SENTINEL; PIXELS]);
+    eprintln!("device {device}: refused, VK_EXT_mesh_shader is not supported");
+    true
+}
+
+/// Decision: a full NGG program draws as mesh draws, one per run of
+/// subgroups with the same wave count, in the guest's subgroup order
+/// (instance-major). Its vertices cross threads and waves through LDS
+/// behind `s_barrier`, and the pixels are exact on every device: one
+/// subgroup of two waves, two runs (two waves, then one), two instances
+/// (four runs), five one-wave subgroups in one run, and 16- and 32-bit
+/// indices. The green rectangle drawn last stays on top, so runs and
+/// workgroups keep the guest's primitive order.
+#[test]
+#[ignore = "requires Vulkan, VK_EXT_mesh_shader and synchronization validation"]
+fn full_ngg_programs_draw_exact_pixels_as_mesh_draws() {
+    let m = ngg_memory();
+    let mut ran = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        // (name, commands, mesh draws, pixels)
+        let cases: Vec<(&str, Vec<u32>, usize, Vec<u32>)> = vec![
+            ("one subgroup", ngg_listed(128, 1), 1, ngg_strips_expected()),
+            ("two runs", ngg_listed(96, 1), 2, ngg_strips_expected()),
+            ("instanced", ngg_listed(96, 2), 4, ngg_strips_expected()),
+            (
+                "one-wave subgroups",
+                ngg_listed(21, 1),
+                1,
+                ngg_strips_expected(),
+            ),
+            ("indexed16", ngg_indexed(false), 1, expected(RGBA_GREEN)),
+            ("indexed32", ngg_indexed(true), 1, expected(RGBA_GREEN)),
+        ];
+        let mut skipped = false;
+        for (name, words, mesh_draws, pixels) in cases {
+            clear_target(&m);
+            write_indices(&m, name == "indexed32");
+            let decoded = decode_graphics(&m, &words);
+            let result = executor.execute(&mut scheduler, &decoded);
+            if no_mesh(&m, device, &result) {
+                skipped = true;
+                break;
+            }
+            let report = result.unwrap_or_else(|e| panic!("device {device} {name}: {e:?}"));
+            assert_eq!(
+                (report.draws, report.mesh_draws),
+                (1, mesh_draws),
+                "device {device} {name}"
+            );
+            let got = read(&m, TARGET, PIXELS);
+            let wrong = (0..PIXELS).find(|&i| got[i] != pixels[i]);
+            assert_eq!(
+                wrong.map(|i| (i % WIDTH as usize, i / WIDTH as usize, got[i], pixels[i])),
+                None,
+                "device {device} {name}: first wrong pixel (x, y, got, want)"
+            );
+            assert!(
+                scheduler.validation_messages().is_empty(),
+                "device {device} {name}: {:?}",
+                scheduler.validation_messages()
+            );
+        }
+        if skipped {
+            continue;
+        }
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0, "batch retired");
+        eprintln!("device {device}: passed");
+        ran += 1;
+    }
+    assert!(ran > 0, "no device drew a full NGG program");
+}
+
+/// Decision: what slice 1 of the mesh lowering does not model is refused
+/// by name before anything is recorded, and the target keeps its bytes:
+/// clip and cull distances, point size and point lists, POS1-4,
+/// window-space positions, primitive parameters, and wave32.
+#[test]
+#[ignore = "requires Vulkan, VK_EXT_mesh_shader and synchronization validation"]
+fn full_ngg_draws_outside_slice_one_are_refused_by_name() {
+    use nw_gpu::decode::RegSpace::Context;
+    use nw_gpu::graphics::reg;
+    use nw_gpu::ngg::NggRegister;
+    let m = ngg_memory();
+    let (space, prim_type) = NggRegister::VgtGsOutPrimType.location();
+    let cases: Vec<(&str, Vec<u32>, &[&str])> = vec![
+        (
+            "clip distance",
+            set_registers(&[(Context, reg::PA_CL_VS_OUT_CNTL, 1)]),
+            &["PA_CL_VS_OUT_CNTL", "CLIP_DIST_ENA"],
+        ),
+        (
+            "cull distance",
+            set_registers(&[(Context, reg::PA_CL_VS_OUT_CNTL, 1 << 8)]),
+            &["PA_CL_VS_OUT_CNTL", "CULL_DIST_ENA"],
+        ),
+        (
+            "point size",
+            set_registers(&[(Context, reg::PA_CL_VS_OUT_CNTL, 1 << 16)]),
+            &["PA_CL_VS_OUT_CNTL", "USE_VTX_POINT_SIZE"],
+        ),
+        (
+            "point list",
+            set_registers(&[(space, prim_type, 0)]),
+            &["VGT_GS_OUT_PRIM_TYPE", "PA_SU_POINT_SIZE"],
+        ),
+        (
+            "pos1",
+            set_registers(&[(Context, reg::SPI_SHADER_POS_FORMAT, 4 | 4 << 4)]),
+            &["SPI_SHADER_POS_FORMAT", "POS1_EXPORT_FORMAT"],
+        ),
+        (
+            "window space",
+            set_registers(&[(Context, reg::PA_CL_VTE_CNTL, 0x300)]),
+            &["PA_CL_VTE_CNTL"],
+        ),
+        (
+            "primitive parameters",
+            set_registers(&[(Context, reg::SPI_VS_OUT_CONFIG, 1 << 8)]),
+            &["SPI_VS_OUT_CONFIG", "PRIM_EXPORT_COUNT"],
+        ),
+    ];
+    let mut ran = 0;
+    for (device, mut scheduler) in schedulers(&m) {
+        let mut executor = Executor::new(scheduler.device_waves());
+        clear_target(&m);
+        let result = executor.execute(&mut scheduler, &decode_graphics(&m, &ngg_listed(96, 1)));
+        if no_mesh(&m, device, &result) {
+            continue;
+        }
+        result.unwrap();
+        let mut wave32 = ngg_setup(NGG_VERTICES, ngg_strips().len() as u32, 96);
+        wave32.wave32 = true;
+        let wave32 = [draw_state(&wave32), num_instances(1), draw_auto(6)].concat();
+        let all = cases
+            .iter()
+            .map(|(name, extra, fields)| (*name, ngg_listed_with(96, 1, extra), *fields))
+            .chain([("wave32", wave32, &["GS_W32_EN"][..])]);
+        for (name, words, fields) in all {
+            clear_target(&m);
+            let result = executor.execute(&mut scheduler, &decode_graphics(&m, &words));
+            let error = format!("{:?}", result.expect_err(name));
+            assert!(
+                fields.iter().any(|f| error.contains(f)),
+                "device {device} {name}: {error}"
+            );
+            assert_eq!(read(&m, TARGET, PIXELS), vec![SENTINEL; PIXELS], "{name}");
+        }
+        assert!(scheduler.validation_messages().is_empty());
+        scheduler.finish().unwrap();
+        eprintln!("device {device}: passed");
+        ran += 1;
+    }
+    assert!(ran > 0, "no device drew a full NGG program");
+}
+
+/// Decision: the mesh gate reads the subgroup operations each device
+/// reports (`VkPhysicalDeviceVulkan11Properties`), not a recorded
+/// profile, and names any operation a module needs that the device lacks.
+#[test]
+#[ignore = "requires Vulkan"]
+fn the_mesh_gate_uses_each_devices_queried_subgroup_operations() {
+    use ash::vk::SubgroupFeatureFlags as Ops;
+    use nw_vulkan::mesh::{Rejection, Requirements};
+    let m = memory();
+    let profiles = nw_vulkan::discover().unwrap();
+    for (device, scheduler) in schedulers(&m) {
+        let Some(details) = profiles[device].details.as_ref() else {
+            continue;
+        };
+        eprintln!(
+            "device {device} ({:04x}:{:04x}): subgroup operations {:#x}, stages {:#x}, mesh {}",
+            profiles[device].vendor,
+            profiles[device].device,
+            details.subgroup_operations,
+            details.subgroup_stages,
+            details.mesh.is_some()
+        );
+        // What a lowered module that shuffles asks for.
+        let needs = (Ops::BASIC | Ops::BALLOT | Ops::SHUFFLE).as_raw();
+        let required = Requirements {
+            local_size: [64, 1, 1],
+            output_vertices: 64,
+            output_primitives: 64,
+            output_components: 8,
+            vertex_output_bytes: 32,
+            primitive_output_bytes: 0,
+            shared_memory_bytes: 0,
+            zero_initialize_workgroup_memory: false,
+            subgroup_size: None,
+            full_subgroups: false,
+            subgroup_operations: needs,
+            maximal_reconvergence: false,
+        };
+        let mesh_stage = ash::vk::ShaderStageFlags::MESH_EXT.as_raw();
+        let want = if details.mesh.as_ref().is_none_or(|m| !m.mesh_shader) {
+            continue;
+        } else if details.subgroup_stages & mesh_stage == 0 {
+            Err(Rejection::Stage("subgroupSupportedStages"))
+        } else if needs & !details.subgroup_operations != 0 {
+            Err(Rejection::SubgroupOperations {
+                missing: needs & !details.subgroup_operations,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(scheduler.mesh_check(&required), want, "device {device}");
+        if want.is_ok() {
+            // An operation no device reports is named as missing.
+            let absent = 1 << 30;
+            let more = Requirements {
+                subgroup_operations: needs | absent,
+                ..required
+            };
+            assert_eq!(
+                scheduler.mesh_check(&more),
+                Err(Rejection::SubgroupOperations { missing: absent }),
+                "device {device}"
+            );
+        }
+    }
 }

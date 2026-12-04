@@ -60,6 +60,9 @@ pub enum Error {
     /// A guest indirect dispatch asked for more groups than the host runs
     /// on an axis. Its batch is cancelled unpublished.
     GuestGroups,
+    /// The device cannot run a mesh draw's module (#88): the first mesh
+    /// constraint it fails, from its queried profile.
+    Mesh(crate::mesh::Rejection),
 }
 impl Error {
     /// Whether this is a walk's own result rather than a failure of the run:
@@ -199,6 +202,52 @@ pub struct GuestDraw {
     /// The index binding and whether its indices are 32-bit (else 16-bit):
     /// exactly `vertices` of them.
     pub indices: Option<(usize, bool)>,
+    /// A mesh draw (#88): `vertex` is a mesh module, run once per launch
+    /// record; `vertices`, `instances` and `indices` are unused (0, 0 and
+    /// `None`).
+    pub mesh: Option<GuestMesh>,
+}
+
+/// The launch records of a mesh draw, in workgroup order: record `r` is
+/// `records[r * words..(r + 1) * words]`, read by the `r`th workgroup
+/// (`nw_shader::mesh::LaunchLayout`, `words` its `words()`).
+#[derive(Clone, Debug)]
+pub struct GuestMesh {
+    pub records: Vec<u32>,
+    pub words: u32,
+}
+
+impl GuestMesh {
+    pub fn workgroups(&self) -> usize {
+        self.records.len() / self.words.max(1) as usize
+    }
+}
+
+impl GuestDraw {
+    /// The draw's vertex-pipeline items and primitives, for the work
+    /// bounds ([`draw_work`]): every vertex of every instance and one
+    /// primitive per three, or for a mesh draw `T_max` of each per
+    /// workgroup (what the module may output).
+    pub(crate) fn work(&self) -> (u64, u64) {
+        let instances = u64::from(self.instances);
+        match &self.mesh {
+            None => {
+                let vertices = u64::from(self.vertices);
+                (vertices * instances, vertices.div_ceil(3) * instances)
+            }
+            Some(mesh) => {
+                let threads = self
+                    .vertex
+                    .module
+                    .module
+                    .interface()
+                    .mesh
+                    .map_or(0, |m| u64::from(m.max_threads));
+                let items = mesh.workgroups() as u64 * threads;
+                (items, items)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +286,8 @@ pub enum Access {
     /// Storage reads and writes by vertex and fragment shaders.
     GraphicsReadWrite,
     IndexRead,
+    /// Storage reads and writes by mesh and fragment shaders (#88).
+    MeshReadWrite,
 }
 impl Access {
     fn writes(self) -> bool {
@@ -248,6 +299,7 @@ impl Access {
                 | Self::ImageCopyWrite
                 | Self::UpdateWrite
                 | Self::GraphicsReadWrite
+                | Self::MeshReadWrite
         )
     }
 }
@@ -419,12 +471,17 @@ fn accesses(op: Operation, guest: &Guest) -> Vec<(usize, Access)> {
         Operation::Write { target, .. } => vec![(target, Access::UpdateWrite)],
         Operation::GuestDraw { draw } => match guest.draws.get(draw) {
             Some(d) => {
+                let access = if d.mesh.is_some() {
+                    Access::MeshReadWrite
+                } else {
+                    Access::GraphicsReadWrite
+                };
                 let mut a: Vec<_> = d
                     .vertex
                     .buffers
                     .iter()
                     .chain(&d.pixel.buffers)
-                    .map(|&b| (b, Access::GraphicsReadWrite))
+                    .map(|&b| (b, access))
                     .collect();
                 // `resolve.comp` writes the target.
                 a.push((d.target, Access::ComputeReadWrite));
@@ -698,16 +755,13 @@ fn prepare(
 
 /// Bounds draw work independent of the bytes retained by the batch. One
 /// triangle can cover the entire scissor even if other triangles cover it too.
+/// `(vertex_work, primitives)` is [`GuestDraw::work`].
 pub(crate) fn draw_work(
-    vertices: u32,
-    instances: u32,
+    (vertex_work, primitives): (u64, u64),
     scissor: [u32; 2],
 ) -> Result<(u64, u64), Error> {
-    let vertices = u64::from(vertices);
-    let instances = u64::from(instances);
-    let vertex_work = vertices * instances;
     let [width, height] = scissor.map(u64::from);
-    let raster_work = (vertices.div_ceil(3) * instances)
+    let raster_work = primitives
         .checked_mul(width * height)
         .ok_or(Error::Capacity)?;
     if vertex_work > MAX_DRAW_VERTEX_WORK || raster_work > MAX_DRAW_RASTER_WORK {
@@ -723,7 +777,7 @@ fn validate_draw_work(operations: &[Operation], guest: &Guest) -> Result<(), Err
         if let Operation::GuestDraw { draw } = op {
             let d = guest.draws.get(draw).ok_or(Error::Invalid)?;
             let [_, _, width, height] = d.scissor;
-            let (vertices, raster) = draw_work(d.vertices, d.instances, [width, height])?;
+            let (vertices, raster) = draw_work(d.work(), [width, height])?;
             vertices_left = vertices_left.checked_sub(vertices).ok_or(Error::Capacity)?;
             raster_left = raster_left.checked_sub(raster).ok_or(Error::Capacity)?;
         }
@@ -843,14 +897,31 @@ fn validate_draw(
 ) -> Result<(), Error> {
     use nw_shader::ssa::Stage;
     use nw_shader::wave::WaveLowering;
-    let stages = [
-        (&d.vertex, Stage::Vertex, WaveLowering::LaneWave),
-        (&d.pixel, Stage::Pixel, WaveLowering::QuadWave),
-    ];
     let (v, p) = (
         d.vertex.module.module.interface(),
         d.pixel.module.module.interface(),
     );
+    // A mesh module runs the lowering its device selection chose (`Native`
+    // or `Paired`), with records of its own layout.
+    let geometry = match &d.mesh {
+        None if v.mesh.is_some() => return Err(Error::Invalid),
+        None => (Stage::Vertex, WaveLowering::LaneWave),
+        Some(mesh) => {
+            let layout = v.mesh.ok_or(Error::Invalid)?.layout;
+            if mesh.words != layout.words()
+                || mesh.records.is_empty()
+                || !mesh.records.len().is_multiple_of(mesh.words as usize)
+                || d.indices.is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            (Stage::Geometry, v.wave_lowering.ok_or(Error::Invalid)?)
+        }
+    };
+    let stages = [
+        (&d.vertex, geometry.0, geometry.1),
+        (&d.pixel, Stage::Pixel, WaveLowering::QuadWave),
+    ];
     // The pipeline's one color attachment, and only attributes the vertex
     // module exports.
     if p.targets != 1 || p.params & !v.params != 0 {
@@ -1141,11 +1212,12 @@ impl<D: Driver> Core<D> {
                 }),
                 // The control buffers; the batch's draw images are charged
                 // once below.
-                Operation::GuestDraw { draw } => plan
-                    .guest
-                    .draws
-                    .get(*draw)
-                    .map_or(0, |d| (d.vertex.control.len() + d.pixel.control.len()) * 4),
+                Operation::GuestDraw { draw } => plan.guest.draws.get(*draw).map_or(0, |d| {
+                    (d.vertex.control.len()
+                        + d.pixel.control.len()
+                        + d.mesh.as_ref().map_or(0, |m| m.records.len()))
+                        * 4
+                }),
                 Operation::Walk { .. } => {
                     // Atlas, table words/encoding/device copy, and guard/device/
                     // CPU readback. Metadata and allocation padding are separate.
@@ -1476,6 +1548,20 @@ impl Scheduler {
     /// The device's wave facts, for selecting guest wave lowerings.
     pub fn device_waves(&self) -> nw_shader::wave::DeviceWaves {
         self.core.driver.device_waves()
+    }
+    /// Whether the device runs a mesh module with `requirements` (#88):
+    /// [`crate::mesh::check`] on its queried profile, with `meshShader`
+    /// enabled on this scheduler's device. O(1).
+    pub fn mesh_check(
+        &self,
+        requirements: &crate::mesh::Requirements,
+    ) -> Result<(), crate::mesh::Rejection> {
+        self.core.driver.mesh_check(requirements)
+    }
+    /// Whether the device draws mesh shaders at all (#88): it has
+    /// `VK_EXT_mesh_shader` with `meshShader` enabled. O(1).
+    pub fn mesh_shaders(&self) -> Result<(), crate::mesh::Rejection> {
+        self.core.driver.mesh_shaders()
     }
     /// Whether the device can present a display buffer of each provider pixel
     /// format, indexed by `format as usize`.

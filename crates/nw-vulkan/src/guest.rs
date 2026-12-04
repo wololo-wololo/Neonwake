@@ -703,6 +703,40 @@ pub(crate) fn graphics_support(
     Ok(())
 }
 
+/// [`graphics_support`] for a mesh module `m` (#88) and pixel module `p`
+/// with one target: the pixel module's waves, features and limits, and
+/// the float controls and 64-bit integers of both. The mesh stage's own
+/// workgroup, output, subgroup and reconvergence needs are
+/// [`crate::mesh::check`]'s.
+pub(crate) fn mesh_pixel_support(
+    profile: &Profile,
+    limits: &vk::PhysicalDeviceLimits,
+    m: &Interface,
+    p: &Interface,
+) -> Result<(), Error> {
+    let details = profile.details.as_ref().ok_or(Error::UnsupportedDevice)?;
+    let feature = |name| has_feature(details, name);
+    if !runs_waves(details, p, vk::ShaderStageFlags::FRAGMENT) {
+        return Err(Error::UnsupportedWave);
+    }
+    let pixel_components = 4 * (32 - p.params.leading_zeros()) + p.pixel_builtin_components;
+    let pixel_outputs = u64::from(p.targets.count_ones()) + 1 + u64::from(p.buffers);
+    let supported = 1 <= limits.max_color_attachments
+        && 1 <= limits.max_fragment_output_attachments
+        && pixel_components <= limits.max_fragment_input_components
+        && pixel_outputs <= u64::from(limits.max_fragment_combined_output_resources)
+        && feature("fragmentStoresAndAtomics")
+        && feature("shaderDemoteToHelperInvocation")
+        && (!p.barycentric || feature("fragmentShaderBarycentric"))
+        && (!m.int64 || feature("shaderInt64"))
+        && has_float_controls(details, m)
+        && has_float_controls(details, p);
+    if !supported {
+        return Err(Error::UnsupportedDevice);
+    }
+    Ok(())
+}
+
 fn graphics_limits(
     limits: &vk::PhysicalDeviceLimits,
     vertex: &Interface,

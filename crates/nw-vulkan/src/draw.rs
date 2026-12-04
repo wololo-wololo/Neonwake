@@ -34,15 +34,21 @@ pub(crate) struct Raster {
 /// Creates the pipeline of a guest draw: `vertex` and `pixel` drawing
 /// triangle lists to one `COLOR` attachment and a `DEPTH` attachment that
 /// every fragment writes 0 to (test `ALWAYS`), with dynamic viewport and
-/// scissor, `raster`'s culling and no blending.
+/// scissor, `raster`'s culling and no blending. A mesh module (#88) in
+/// place of `vertex` makes a mesh pipeline instead, with its required
+/// subgroup size and full subgroups, whose set 0 also holds the launch
+/// buffer at the module's `launch_binding`.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `vertex` is a vertex module and `pixel` a
-/// pixel module from the `nw_shader` emitter that `gpu`'s device supports
-/// with the features they need enabled ([`crate::guest::graphics_support`]
-/// with one target), that `pixel` exports exactly color target 0 and reads
-/// only params `vertex` exports, and that `1 + buffers` of each is within
+/// The caller must ensure that `vertex` is a vertex or mesh module and
+/// `pixel` a pixel module from the `nw_shader` emitter that `gpu`'s device
+/// supports with the features they need enabled ([`crate::guest::graphics_support`]
+/// with one target for a vertex module; for a mesh module
+/// [`crate::mesh::check`] of its requirements, `meshShader` enabled, and the
+/// pixel module's own support), that `pixel` exports exactly color target 0
+/// and reads only params `vertex` exports, and that the bindings of each
+/// (`1 + buffers`, and the launch binding of a mesh module) are within
 /// `maxPerStageDescriptorStorageBuffers`.
 ///
 /// On success, the handles remain live until their owner retires the
@@ -52,10 +58,18 @@ pub(crate) unsafe fn draw_pipeline(
     (vertex, pixel): (&Module, &Module),
     raster: Raster,
 ) -> Result<DrawPipeline, Error> {
-    let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
+    let mesh = vertex.interface().mesh_requirements();
+    let geometry = if mesh.is_some() {
+        vk::ShaderStageFlags::MESH_EXT
+    } else {
+        vk::ShaderStageFlags::VERTEX
+    };
+    let stages = [geometry, vk::ShaderStageFlags::FRAGMENT];
     let mut sets = [vk::DescriptorSetLayout::null(); 2];
     for (k, (module, stage)) in [vertex, pixel].into_iter().zip(stages).enumerate() {
-        let bindings = FIRST_BUFFER_BINDING + module.interface().buffers;
+        // A mesh module's launch buffer follows its plan buffers.
+        let launch = u32::from(module.interface().mesh.is_some());
+        let bindings = FIRST_BUFFER_BINDING + module.interface().buffers + launch;
         // SAFETY: the precondition bounds `bindings`, which counts the
         // control binding, so it is at least 1.
         sets[k] = unsafe { storage_set_layout(gpu, bindings, stage) }?;
@@ -73,10 +87,18 @@ pub(crate) unsafe fn draw_pipeline(
             .module(module)
             .name(c"main")
     };
-    let stages = [
-        stage(vk::ShaderStageFlags::VERTEX, modules.0),
-        stage(vk::ShaderStageFlags::FRAGMENT, modules.1),
-    ];
+    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+    let mut first = stage(geometry, modules.0);
+    if let Some(m) = mesh {
+        if m.full_subgroups {
+            first = first.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        }
+        if let Some(size) = m.subgroup_size {
+            required.required_subgroup_size = size;
+            first = first.push_next(&mut required);
+        }
+    }
+    let stages = [first, stage(vk::ShaderStageFlags::FRAGMENT, modules.1)];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -114,10 +136,16 @@ pub(crate) unsafe fn draw_pipeline(
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&formats)
         .depth_attachment_format(DEPTH);
-    let infos = [vk::GraphicsPipelineCreateInfo::default()
+    let info = vk::GraphicsPipelineCreateInfo::default();
+    // A mesh pipeline has no vertex input or input assembly state.
+    let info = if mesh.is_some() {
+        info
+    } else {
+        info.vertex_input_state(&vertex_input)
+            .input_assembly_state(&assembly)
+    };
+    let infos = [info
         .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&assembly)
         .viewport_state(&viewport)
         .rasterization_state(&rasterization)
         .multisample_state(&multisample)
@@ -130,7 +158,11 @@ pub(crate) unsafe fn draw_pipeline(
     // points with matching interfaces, complete state within limits, and
     // `dynamicRendering`, as there is no render pass. The emitter gives the
     // vertex module a `main` vertex entry point with no vertex inputs,
-    // writing the position and a `u32x4` output per param, and the pixel
+    // writing the position and a `u32x4` output per param (a mesh module a
+    // `main` mesh entry point writing the same per-vertex outputs and
+    // triangle indices, whose required subgroup size, full subgroups and
+    // `meshShader` the precondition's `mesh::check` covers; it has no
+    // vertex input or assembly state), and the pixel
     // module a `main` fragment entry point reading per-vertex `u32x4` inputs
     // at params the vertex module writes and writing a `u32x4` output at
     // location 0 only (the precondition), which matches the one integer
@@ -219,6 +251,10 @@ pub(crate) struct Pass {
     pub instances: u32,
     /// The index buffer, the offset of its first index and its type.
     pub indices: Option<(Buffer, u64, vk::IndexType)>,
+    /// A mesh pipeline's draws (#88), in order: each binds its set 0 (the
+    /// stage's buffers and one chunk of launch records) and launches that
+    /// many workgroups. Empty for a vertex pipeline.
+    pub mesh: Vec<(vk::DescriptorSet, u32)>,
 }
 
 /// Records `pass`: the targets' `area` cleared to 0 and depth 1.0, the draw,
@@ -232,7 +268,8 @@ pub(crate) struct Pass {
 ///   rendering;
 /// - `pipeline` came from [`draw_pipeline`] on `gpu`, and `sets` are live
 ///   sets of its set layouts whose buffers the draw only accesses inside,
-///   their earlier writes made visible to vertex and fragment shaders;
+///   their earlier writes made visible to the pipeline's vertex or mesh
+///   shader and its fragment shader;
 /// - `targets` came from [`targets`] on `gpu`, `area` is nonempty and inside
 ///   their extent, `scissor` inside `area` or empty, and `viewport` within
 ///   the viewport limits with zero depths;
@@ -245,10 +282,18 @@ pub(crate) struct Pass {
 ///   `vertices` indices of its type from its offset, a multiple of the
 ///   index size, its earlier writes made visible to index reads. A UINT32
 ///   binding requires enabled `fullDrawIndexUint32`.
+/// - for a mesh pipeline, `mesh` holds `VK_EXT_mesh_shader`'s commands for
+///   `gpu`'s device (made with `meshShader` enabled), `pass.mesh` is
+///   nonempty, `indices` is `None`, and each entry's set is a live set of
+///   set layout 0 whose launch records cover its count of workgroups, a
+///   count from 1 to `maxMeshWorkGroupCount[0]` and
+///   `maxMeshWorkGroupTotalCount`; `sets[0]` is the first entry's set. For
+///   a vertex pipeline `pass.mesh` is empty.
 pub(crate) unsafe fn record_pass(
     gpu: &mut Gpu,
     commands: vk::CommandBuffer,
     pass: &Pass,
+    mesh: Option<&ash::ext::mesh_shader::Device>,
 ) -> Result<(), Error> {
     let color_write = (
         Stage::COLOR_ATTACHMENT_OUTPUT,
@@ -368,7 +413,10 @@ pub(crate) unsafe fn record_pass(
     //    state set: `draw_pipeline` made it for `COLOR` and `DEPTH`, the
     //    sets match its layouts (precondition), and the viewport and
     //    scissor, its only dynamic state, are set here within limits. An
-    //    indexed draw reads `vertices` indices inside its buffer.
+    //    indexed draw reads `vertices` indices inside its buffer. A mesh
+    //    pipeline is drawn only with `cmd_draw_mesh_tasks` (the precondition
+    //    gives a nonempty `pass.mesh` and the extension's commands), and a
+    //    vertex pipeline only with `cmd_draw`/`cmd_draw_indexed`.
     // 4. The second barrier, outside rendering, makes the attachment writes
     //    visible to compute sampled reads and moves both images to
     //    `SHADER_READ_ONLY_OPTIMAL`, valid for their `SAMPLED` usage.
@@ -379,12 +427,27 @@ pub(crate) unsafe fn record_pass(
         device.cmd_bind_descriptor_sets(commands, bind, pass.pipeline.layout, 0, &pass.sets, &[]);
         device.cmd_set_viewport(commands, 0, &[pass.viewport]);
         device.cmd_set_scissor(commands, 0, &[pass.scissor]);
-        match pass.indices {
-            Some((buffer, offset, kind)) => {
+        match (mesh, pass.indices) {
+            // 5. Each mesh draw rebinds set 0 to its chunk's records, with
+            //    set 1 still bound (compatible layout), within the counts.
+            (Some(mesh), _) if !pass.mesh.is_empty() => {
+                for &(set, workgroups) in &pass.mesh {
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        bind,
+                        pass.pipeline.layout,
+                        0,
+                        &[set],
+                        &[],
+                    );
+                    mesh.cmd_draw_mesh_tasks(commands, workgroups, 1, 1);
+                }
+            }
+            (_, Some((buffer, offset, kind))) => {
                 device.cmd_bind_index_buffer(commands, buffer.handle, offset, kind);
                 device.cmd_draw_indexed(commands, pass.vertices, pass.instances, 0, 0, 0);
             }
-            None => device.cmd_draw(commands, pass.vertices, pass.instances, 0, 0),
+            (_, None) => device.cmd_draw(commands, pass.vertices, pass.instances, 0, 0),
         }
         device.cmd_end_rendering(commands);
         device.cmd_pipeline_barrier2(commands, &to_read);
