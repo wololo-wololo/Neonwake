@@ -36,6 +36,9 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     /// File exists: `O_CREAT | O_EXCL` on an existing file.
     pub const EEXIST: Self = Self(17);
+    /// Operation not supported by device: an audio port type that has no
+    /// host device (docs/AUDIO_OUTPUT.md).
+    pub const ENODEV: Self = Self(19);
     /// Not a directory: `O_DIRECTORY` on a regular file.
     pub const ENOTDIR: Self = Self(20);
     /// Invalid argument: bad flags, whence, offsets, lengths or sync handles.

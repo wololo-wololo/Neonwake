@@ -33,6 +33,11 @@ pub const GRANULE_BYTES_MAX: usize = (GRANULE_MAX * 8 * 4) as usize;
 pub const MAX_PORTS: usize = 32;
 /// The most unplayed granules one port may hold.
 pub const MAX_DEPTH: u32 = 8;
+/// The largest handle: handles are answered in a 32-bit signed result, so
+/// a larger one would read as a negative error. A negative handle argument
+/// (a refused open's answer), sign-extended to u64, is above it and so
+/// names no port: EBADF, never another port.
+pub const MAX_HANDLE: u64 = i32::MAX as u64;
 
 /// One sample's encoding. Little-endian, interleaved by frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,20 @@ impl Format {
     /// Bytes in one granule: at most 2048 * 8 * 4 = 64 KiB (`MAX_COPY`).
     pub fn granule_bytes(self) -> usize {
         (self.granule * self.channels * self.sample.bytes()) as usize
+    }
+    /// The format an open call's data-format word `param` names, with
+    /// `granule` frames at `rate`. The word's admitted values are 0 to 5:
+    /// mono, stereo and 8 channels, each as S16 (0 to 2) then F32 (3 to
+    /// 5). Every other word is EINVAL, like any value outside
+    /// [`Format::new`]'s subset. O(1).
+    pub fn from_param(param: u32, granule: u32, rate: u32) -> Result<Self, Errno> {
+        let sample = match param {
+            0..=2 => Sample::S16,
+            3..=5 => Sample::F32,
+            _ => return Err(Errno::EINVAL),
+        };
+        let channels = [1, 2, 8][(param % 3) as usize];
+        Self::new(channels, sample, granule, rate)
     }
 }
 
@@ -216,10 +235,11 @@ impl<T> Ports<T> {
         })
     }
     /// Opens a device stream and returns a new handle. EAGAIN at
-    /// MAX_PORTS, EOPNOTSUPP if the device refuses the format, EIO if it
-    /// fails. A refused open creates no handle. O(log P).
+    /// MAX_PORTS or once MAX_HANDLE handles were issued, EOPNOTSUPP if the
+    /// device refuses the format, EIO if it fails. A refused open creates
+    /// no handle. O(log P).
     pub fn open(&mut self, format: Format) -> Result<u64, Errno> {
-        if self.ports.len() >= MAX_PORTS {
+        if self.ports.len() >= MAX_PORTS || self.next > MAX_HANDLE {
             return Err(Errno::EAGAIN);
         }
         let stream = self
@@ -240,6 +260,10 @@ impl<T> Ports<T> {
             },
         );
         Ok(handle)
+    }
+    /// Whether `handle` names an open port. O(log P).
+    pub fn is_open(&self, handle: u64) -> bool {
+        self.ports.contains_key(&handle)
     }
     /// The bytes one output on `handle` copies from the guest. EBADF for an
     /// unknown or closed handle. O(log P).

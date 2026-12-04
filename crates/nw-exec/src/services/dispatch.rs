@@ -6,7 +6,7 @@
 //! identical. The dispatcher maps each preflight binding (its position is
 //! the [`ImportId`]) to a service once, so a call costs one O(1) index
 //! before the provider's own work.
-use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sample, Sink};
+use super::audio_out::{self, Audio, Format, MAX_DEPTH, Sink};
 use super::clock;
 use super::errno::Errno;
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
@@ -95,14 +95,19 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
-    /// `(channels, sample (0 S16, 1 F32), granule frames, rate) -> port
-    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md).
+    /// `(user, port type, index, granule frames, rate, data format) -> port
+    /// handle`, over the installed audio sink (docs/AUDIO_OUTPUT.md). A
+    /// controller-speaker port is ENODEV.
     AudioOutOpen,
-    /// `(handle, granule address or 0 to drain) -> 0`, blocking while the
-    /// port holds its depth of unplayed granules (or until drained).
+    /// `(handle, granule address or 0 to flush) -> 0`, blocking while the
+    /// port holds its depth of unplayed granules (or until flushed).
     AudioOutOutput,
     /// `(handle) -> 0`; a caller blocked on the port gets ECANCELED.
     AudioOutClose,
+    /// `(handle, channel mask, volume array address) -> 0`.
+    AudioOutSetVolume,
+    /// `(handle, level) -> 0`: a controller-speaker mix level.
+    AudioOutSetSpeakerMix,
 }
 
 const I32: Arg = Arg::Int {
@@ -167,7 +172,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 35] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -201,6 +206,8 @@ impl Service {
         Self::AudioOutOpen,
         Self::AudioOutOutput,
         Self::AudioOutClose,
+        Self::AudioOutSetVolume,
+        Self::AudioOutSetSpeakerMix,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -240,11 +247,15 @@ impl Service {
             Self::PosixClockGettime => signature(&[I32, U64], STATUS),
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
-            Self::AudioOutOpen => signature(&[U32, U32, U32, U32], SIZE),
+            Self::AudioOutOpen => signature(&[I32, I32, I32, U32, U32, U32], STATUS),
             // The granule length comes from the port's format, so the
             // address is decoded as a number and checked when copied.
-            Self::AudioOutOutput => signature(&[U64, U64], STATUS),
-            Self::AudioOutClose => signature(&[U64], STATUS),
+            Self::AudioOutOutput => signature(&[I32, U64], STATUS),
+            Self::AudioOutClose => signature(&[I32], STATUS),
+            // No volume is applied (see `AudioOutSetVolume` in `answer`),
+            // so the array address is never read.
+            Self::AudioOutSetVolume => signature(&[I32, I32, U64], STATUS),
+            Self::AudioOutSetSpeakerMix => signature(&[I32, I32], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -359,6 +370,10 @@ fn int(args: &Args, i: usize) -> Result<i64, Error> {
         _ => Err(Error::Host),
     }
 }
+/// The open call's port types (public declaration values): the main
+/// output, and a controller speaker, which has no host device.
+const PORT_MAIN: i64 = 0;
+const PORT_CONTROLLER_SPEAKER: i64 = 4;
 
 impl Dispatcher {
     pub(super) fn check_start<P: MemoryPort>(
@@ -1104,18 +1119,34 @@ impl Dispatcher {
             Service::CxaExitRegister | Service::CxaExitFinalize => Err(Error::UnsupportedProfile),
             Service::AudioOutOpen => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
-                let sample = match int(&args, 1)? {
-                    0 => Sample::S16,
-                    1 => Sample::F32,
-                    _ => return Ok(Err(Errno::EINVAL)),
-                };
-                let [channels, granule, rate] = [0, 2, 3].map(|i| int(&args, i).map(|v| v as u32));
-                Ok(Format::new(channels?, sample, granule?, rate?)
-                    .and_then(|format| audio.ports().open(format)))
+                // The user (argument 0) is not checked: a main port plays
+                // on the host device whichever user opens it.
+                match (int(&args, 1)?, int(&args, 2)?) {
+                    (PORT_CONTROLLER_SPEAKER, _) => Ok(Err(Errno::ENODEV)),
+                    (PORT_MAIN, 0) => {
+                        let [granule, rate, param] =
+                            [3, 4, 5].map(|i| int(&args, i).map(|v| v as u32));
+                        Ok(Format::from_param(param?, granule?, rate?)
+                            .and_then(|format| audio.ports().open(format)))
+                    }
+                    // Another port type or index has unestablished
+                    // behaviour: a first-stop refusal, not a guess.
+                    _ => Err(Error::UnsupportedProfile),
+                }
             }
             Service::AudioOutClose => {
                 let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
                 Ok(audio.close(int(&args, 0)? as u64))
+            }
+            // No level is applied to a stream, so a setter on an open
+            // (main) port stops the session rather than answering a
+            // success nothing honours; on any other handle it is EBADF.
+            Service::AudioOutSetVolume | Service::AudioOutSetSpeakerMix => {
+                let audio = self.audio.as_mut().ok_or(Error::UnsupportedProfile)?;
+                if audio.ports().is_open(int(&args, 0)? as u64) {
+                    return Err(Error::UnsupportedProfile);
+                }
+                Ok(Err(Errno::EBADF))
             }
             Service::AudioOutOutput => Err(Error::Host),
         }

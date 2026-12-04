@@ -151,8 +151,8 @@ impl Drop for Tree {
     }
 }
 
-fn memory(huge: usize) -> Memory {
-    let memory = Memory::with_backend((4 << 20) + huge, Backend::Model);
+fn memory(huge: usize, backend: Backend) -> Memory {
+    let memory = Memory::with_backend((4 << 20) + huge, backend);
     for (start, len, protection) in [
         (DATA, 4096, Protection::ReadWrite),
         (ROM, 4096, Protection::Read),
@@ -236,13 +236,23 @@ impl Driver {
         Self::with(manual_clock, ReadLimits::DEFAULT, Limits::DEFAULT, 0)
     }
     fn with(manual_clock: bool, reads: ReadLimits, limits: Limits, huge: usize) -> Self {
+        Self::on(manual_clock, reads, limits, huge, Backend::Model)
+    }
+    /// [`Self::with`] over guest memory of the given backend.
+    fn on(
+        manual_clock: bool,
+        reads: ReadLimits,
+        limits: Limits,
+        huge: usize,
+        backend: Backend,
+    ) -> Self {
         let tree = Tree::new();
         let kernel = Kernel::new(manual_clock);
         let services = kernel.services();
         services.mount_files("app", tree.manifest()).unwrap();
         let clock = GuestClock::new(services.clone(), NonZeroU64::new(1_000_000_000).unwrap());
         let registry = registry();
-        let memory = memory(huge);
+        let memory = memory(huge, backend);
         let port = ModelPort::new(memory.clone());
         let coordinator =
             Arc::new(Coordinator::start(port, AddressMode::CheckedTranslated).unwrap());
@@ -429,8 +439,11 @@ fn the_import_table_follows_preflight_bindings_and_rejects_bad_catalogs() {
     );
     let kernel = Kernel::new(true);
     let clock = || GuestClock::new(kernel.services(), NonZeroU64::MIN);
-    let coordinator =
-        Coordinator::start(ModelPort::new(memory(0)), AddressMode::CheckedTranslated).unwrap();
+    let coordinator = Coordinator::start(
+        ModelPort::new(memory(0, Backend::Model)),
+        AddressMode::CheckedTranslated,
+    )
+    .unwrap();
     let build = |catalog: &[(ProviderKey<'static>, Service)]| {
         Dispatcher::new(
             &registry,

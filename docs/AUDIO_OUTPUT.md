@@ -40,17 +40,37 @@ import to them is the private requirement matrix's decision.
 
 ## Services
 
-`Service::AudioOutOpen`, `AudioOutOutput` and `AudioOutClose` form one
-catalog family. They run over the sink a driver installs with
-`Dispatcher::install_audio(sink, depth)`. Without a sink, a call to any of
-them stops the session (`UnsupportedProfile`), never a guest success.
+`Service::AudioOutOpen`, `AudioOutOutput`, `AudioOutClose`,
+`AudioOutSetVolume` and `AudioOutSetSpeakerMix` form one catalog family,
+shaped as the port-style library's declared calls. They run over the sink
+a driver installs with `Dispatcher::install_audio(sink, depth)`. Without
+a sink, a call to any of them stops the session (`UnsupportedProfile`),
+never a guest success.
 
 | Service | Arguments | Result |
 | --- | --- | --- |
-| `AudioOutOpen` | channels (u32), sample (u32: 0 S16, 1 F32, else EINVAL), granule frames (u32), rate (u32) | handle (i64), or a negated errno |
-| `AudioOutOutput` | handle (u64), granule address (u64; 0 drains) | 0 (int), or a negated errno |
-| `AudioOutClose` | handle (u64) | 0 (int), or a negated errno |
+| `AudioOutOpen` | user (i32), port type (i32), index (i32), granule frames (u32), rate (u32), data format word (u32) | handle (int, 1 to `i32::MAX`), or a negated errno |
+| `AudioOutOutput` | handle (i32), granule address (u64; 0 flushes) | 0 (int), or a negated errno |
+| `AudioOutClose` | handle (i32) | 0 (int), or a negated errno |
+| `AudioOutSetVolume` | handle (i32), channel mask (i32), volume array address (u64) | EBADF, or a session stop |
+| `AudioOutSetSpeakerMix` | handle (i32), level (i32) | EBADF, or a session stop |
 
+- Open, by port type and index:
+  - type 4 (controller speaker), any index: ENODEV. No format is read and
+    no stream is opened.
+  - type 0 (main), index 0: the data format word names the layout (0 to 2:
+    mono, stereo, 8 channels as S16; 3 to 5: the same as F32; else
+    EINVAL), then `Format::new` and `Ports::open` as above. The user is
+    not checked: a main port plays on the host device whoever opens it.
+  - any other type or index: the session stops (`UnsupportedProfile`).
+- A handle argument is 32 bits. A negative one names no port (EBADF), so
+  a refused open's answer passed back to output, close or a setter is
+  EBADF and never reaches another port. `Ports` issues handles up to
+  `i32::MAX` and then answers EAGAIN, so a handle is never read as an
+  error.
+- Output with address 0 is the flush (the drain above): done once every
+  queued granule played. Flush, then close, ends a port with nothing
+  unplayed dropped.
 - Output checks the handle first (EBADF). It then checks the whole granule
   for read permission (EFAULT if any byte is unmapped or unreadable;
   read-only memory is a valid source), and copies it in one checked read
@@ -75,8 +95,8 @@ first-stop host failure, enforced by
 
 ## Costs
 
-For P <= 32 open ports and B <= 64 KiB granule bytes: `open`, `close` and
-`granule_bytes` are O(log P); `output` is O(log P + B), and only a port's
+For P <= 32 open ports and B <= 64 KiB granule bytes: `open`, `close`,
+`granule_bytes`, `is_open` and both level setters are O(log P); `output` is O(log P + B), and only a port's
 first block makes a fallible B-byte allocation (the port keeps that copy
 buffer for later blocks); `progress` and `drain` are O(P) and `has_pending`
 is O(1). Retained memory is at most one granule per port
@@ -115,20 +135,84 @@ lists no initialization import for the port-style library.
   as the first audio call of a session, because the target imports no
   port-style initialization at all, so it cannot call one before opening
   (enforced by `the_first_call_of_a_session_opens_a_port_without_an_init`).
-- Decision: the three services keep this repository's own conventions
-  (negated errno, handle from 1) and bind no console import yet, because the
-  console argument order, format encoding, handle encoding and error
-  convention are not established from call sites. Neither is whether either
-  surface is reached before the first frame. The SCE kernel status
-  convention (#132) is not adopted here: no audio call site has been decoded
-  yet, and the kernel's status table only covers the kernel facility, so it
-  cannot stand in for another library's statuses unless a call site shows
-  that it does.
-- Decision: the context library stays refused, and its first-frame subset
-  (context create, port create, push and advance, destroy) is the next
-  qualification step. It must run on this port model (one `Ports` table,
-  device-driven completion), never on a second implementation, because two
-  tables would let the same device be driven by two completion rules.
+
+Private call-site evidence for both surfaces is kept with the requirement
+matrix. Only the contract each decision needs is stated here.
+
+### Port-style library
+
+- Decision: the services take the declared argument shapes (open with
+  user, type, index, granule, rate and data format; 32-bit handles; flush
+  as an output of no buffer; the two level setters), because the private
+  evidence matches them. Results keep this repository's own convention
+  (negated errno, handle from 1), because no library status value is
+  established, and a negated errno is negative in the declared 32-bit
+  result as a status would be (enforced by
+  `a_controller_speaker_open_is_enodev_and_its_answer_names_no_port`,
+  which checks the answer is negative in both widths, and by
+  `guest_errors_are_typed_and_touch_no_device`).
+- Decision: a controller-speaker open answers ENODEV, a documented "no
+  such device" negative answer, because the host has no controller
+  speaker, and the alternative (accept the port and discard its granules)
+  is a fake handle whose outputs would complete with no device progress,
+  which the issue's acceptance rules out (enforced by `a_controller_speaker_open_is_enodev_and_its_answer_names_no_port`:
+  every later call on that answer is EBADF, the session continues, and no
+  stream opens).
+- Decision: a port type other than main or controller speaker, or a main
+  port at a non-zero index, stops the session, because their behaviour on
+  the host is not established; a guest error there could silently drop
+  audio a target relies on (enforced by
+  `an_unestablished_port_type_or_index_stops_the_session`).
+- Decision: data format words 0 to 5 only; the 8-channel words with a
+  standard channel order and every flag bit are EINVAL, consistent with
+  the format decision above (enforced by
+  `format_word_names_exactly_six_layouts`).
+- Decision: the two level setters apply no level. On an open port they
+  stop the session; elsewhere (a controller-speaker open's answer
+  included) they are EBADF. A success would claim a level no stream
+  honours (enforced by
+  `a_level_setter_on_an_open_port_stops_the_session` and the ENODEV test).
+- Decision: handles stop at `i32::MAX` (then EAGAIN), because the result
+  is a 32-bit signed int and a larger handle would read as an error
+  (enforced by `handles_stop_at_the_largest_positive_int`).
+
+### Context library
+
+The declared context lifecycle is: initialization, a context parameter
+reset, a memory-size query, context creation in caller-supplied memory,
+context attributes, users, ports attached to a context, and per tick a
+push, an advance and port attribute updates.
+
+- Decision: the whole library stays refused, initialization included,
+  because admitting initialization alone reaches no further: every path
+  past it needs the context calls, which stay refused, so the session
+  would stop one call later with nothing gained. It would also make this family's first library status answer (the "already
+  initialized" status) before the context calls' status convention is
+  established, and a success nothing uses is a blanket success (enforced
+  by `a_context_library_call_stops_the_session_before_any_port`).
+- Decision: once admitted, the context port runs on this port model (one
+  `Ports` table, device-driven completion): a push submits one granule
+  through `Ports::output` and blocks at `depth` exactly as an output does.
+  There is no second ring or table, because two would let the same device
+  be driven by two completion rules.
+- Decode still needed before any of it is admitted:
+  1. the context parameter record: its size, which fields the reset
+     writes, and which a caller then sets (grain, channel layout, queue
+     depth);
+  2. the memory-size query: the size and alignment it answers for those
+     parameters, and that the guest memory stays owned by the context
+     until destroy;
+  3. the context attribute ids and their value records;
+  4. user creation's argument and the user handle's width;
+  5. the port parameter record: its size, its type and format fields and
+     where the user handle sits;
+  6. the port attribute ids and value records used per tick, and the port
+     state record;
+  7. push: whether it blocks until one grain of room exists (the
+     `Ports::output` depth rule) or until a grain has played, and the
+     grain size; and what advance does without a push;
+  8. the status values each call answers, the "already initialized" one
+     included.
 
 ## Media decode contract (next PR)
 
@@ -167,9 +251,9 @@ refused until a call site places them before the first frame.
 
 - No host device exists yet; tests use an authored manual device. A host
   `Sink` needs its own dependency review (docs/DEPENDENCIES.md).
-- The guest return values, handle encoding and error codes of the console
-  imports, the channel order of 8-channel output and whether output is
-  reached before the first screen are not established. They need private
-  target evidence and stay open in #137.
+- The library status values of the port-style calls, the channel order of
+  8-channel output and the whole context library (see its decode list
+  above) are not established. They need private target evidence and stay
+  open in #137.
 - Media decode (compressed audio and video) has no provider and its imports
   stay unsupported. Its contract is above; it keeps #137 open.
