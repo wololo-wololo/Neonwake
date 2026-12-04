@@ -161,6 +161,23 @@ impl SystemModules {
         })
     }
 
+    /// A table issued by no catalog: it qualifies nothing. Catalog
+    /// generations start at 1, so it is never `issued_by` one. O(1), no
+    /// allocation.
+    pub(crate) fn unissued() -> Self {
+        Self {
+            generation: 0,
+            ids: Box::default(),
+            active: Box::default(),
+            first_stop: None,
+        }
+    }
+
+    /// Whether a catalog issued this table.
+    pub(crate) fn attached(&self) -> bool {
+        self.generation != 0
+    }
+
     /// Whether this table was checked against exactly `catalog`. Coverage
     /// checked against one catalog says nothing about another, so an owner
     /// attaching the table must check this first. O(1).

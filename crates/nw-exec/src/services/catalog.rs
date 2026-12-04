@@ -52,6 +52,12 @@ const fn family(service: Service) -> Service {
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         PosixOpen | PosixClose | PosixRead | PosixPread | PosixLseek => PosixOpen,
         ThreadExitHookSet => ThreadExitHookSet,
+        // Each lifecycle service is its own family: a title may import any
+        // one of them without the others (docs/MODULE_LIFECYCLE.md).
+        SystemModuleLoad => SystemModuleLoad,
+        SystemModuleUnload => SystemModuleUnload,
+        ImageLoadStart => ImageLoadStart,
+        ImageStopUnload => ImageStopUnload,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

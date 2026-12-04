@@ -769,5 +769,7 @@ mod static_tls;
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
 
+#[path = "machine_services/module_lifecycle.rs"]
+mod module_lifecycle;
 #[path = "machine_services/thread_hook.rs"]
 mod thread_hook;

@@ -10,6 +10,7 @@ use super::clock;
 use super::errno::{self, Errno};
 use super::files::{Files, PATH_MAX, Plan, STAT_LEN, SeekPlan};
 use super::marshal::checked;
+use super::modules::{Image, SystemModules};
 use super::process_exit::ProcessExit;
 use super::reads::{ReadPath, Reads};
 use super::sync::{Objects, Step, finished};
@@ -112,6 +113,15 @@ pub enum Service {
     /// arguments on each later exiting thread before its key destructors.
     /// One non-null registration only; see `docs/THREAD_EXIT_HOOK.md`.
     ThreadExitHookSet,
+    /// `(system-module identifier) -> 0`, activating providers the catalog
+    /// already covers; anything else stops the run (docs/MODULE_LIFECYCLE.md).
+    SystemModuleLoad,
+    /// `(system-module identifier) -> 0`, releasing one activation.
+    SystemModuleUnload,
+    /// Runtime ELF image load/start: always stops the run; no argument is read.
+    ImageLoadStart,
+    /// Runtime ELF image stop/unload: always stops the run; no argument is read.
+    ImageStopUnload,
 }
 
 const I32: Arg = Arg::Int {
@@ -176,7 +186,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 40] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -213,6 +223,10 @@ impl Service {
         Self::PosixPread,
         Self::PosixLseek,
         Self::ThreadExitHookSet,
+        Self::SystemModuleLoad,
+        Self::SystemModuleUnload,
+        Self::ImageLoadStart,
+        Self::ImageStopUnload,
     ];
 
     /// The authored file service a POSIX-convention file service runs, or
@@ -273,6 +287,11 @@ impl Service {
             Self::CxaExitRegister => signature(&[U64, U64, U64], STATUS),
             Self::CxaExitFinalize => signature(&[U64], Ret::Void),
             Self::ThreadExitHookSet => signature(&[U64], STATUS),
+            Self::SystemModuleLoad | Self::SystemModuleUnload => signature(&[U32], STATUS),
+            // Path or handle, argument count, argument vector, flags, options
+            // and result pointer, as raw words: they are never decoded.
+            Self::ImageLoadStart => signature(&[U64, U64, U64, U32, U64, U64], STATUS),
+            Self::ImageStopUnload => signature(&[I32, U64, U64, U32, U64, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -309,6 +328,8 @@ pub enum DispatchError {
     Limits,
     /// A host reader thread could not start.
     Thread,
+    /// A system-module table from another catalog, or a second table.
+    ModuleTable,
     Allocation,
 }
 impl DispatchError {
@@ -321,6 +342,7 @@ impl DispatchError {
             Self::Binding(_) => "dispatch-binding-invalid",
             Self::Limits => "dispatch-limits-invalid",
             Self::Thread => "dispatch-thread-failed",
+            Self::ModuleTable => "dispatch-module-table-invalid",
             Self::Allocation => "dispatch-allocation-failed",
         }
     }
@@ -346,6 +368,8 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// System-module activations; qualifies nothing until a table is attached.
+    modules: SystemModules,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -448,7 +472,25 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            modules: SystemModules::unissued(),
         })
+    }
+
+    /// Attaches the system-module table, once, after checking that it was
+    /// built against exactly the `catalog` passed here. The dispatcher keeps
+    /// no catalog of its own, so the caller must pass the catalog whose
+    /// providers it was built from. Until then every system-module
+    /// identifier is unqualified. O(1).
+    pub fn attach_system_modules(
+        &mut self,
+        catalog: &super::catalog::Catalog,
+        table: SystemModules,
+    ) -> Result<(), DispatchError> {
+        if self.modules.attached() || !table.issued_by(catalog) {
+            return Err(DispatchError::ModuleTable);
+        }
+        self.modules = table;
+        Ok(())
     }
 
     /// The service bound to `import`, if it is implemented. O(1).
@@ -891,6 +933,15 @@ impl Dispatcher {
             None => (service, None),
         };
         let answer = match service {
+            // Refused without entering guest access: no argument is read.
+            Service::ImageLoadStart => {
+                return Err(Error::ModuleLifecycle(self.modules.image(Image::LoadStart)));
+            }
+            Service::ImageStopUnload => {
+                return Err(Error::ModuleLifecycle(
+                    self.modules.image(Image::StopUnload),
+                ));
+            }
             Service::StaticTlsGetAddr => {
                 // Copy through sealed canonical access, then release its lock
                 // before taking the pool lock (thread admission takes pool first).
@@ -1138,6 +1189,19 @@ impl Dispatcher {
             Service::CxaExitRegister | Service::CxaExitFinalize | Service::ThreadExitHookSet => {
                 Err(Error::UnsupportedProfile)
             }
+            // A 32-bit integer argument cannot fault.
+            Service::SystemModuleLoad => self
+                .modules
+                .load(int(&args, 0)? as u32)
+                .map(|()| Ok(0))
+                .map_err(Error::ModuleLifecycle),
+            Service::SystemModuleUnload => self
+                .modules
+                .unload(int(&args, 0)? as u32)
+                .map(|()| Ok(0))
+                .map_err(Error::ModuleLifecycle),
+            // Refused in `serve` before decoding.
+            Service::ImageLoadStart | Service::ImageStopUnload => Err(Error::Host),
         }
     }
 
