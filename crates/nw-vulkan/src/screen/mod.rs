@@ -163,6 +163,11 @@ impl Drop for WindowScreen {
         // `retire` or `finish` keeps only work whose completion is unknown.
         // A failed check marks the screen failed, and everything is kept.
         if !self.failed {
+            // Nobody can take captures of frames retired here, so they are not
+            // downloaded. Their buffers stay owned by their batches.
+            for busy in self.slots.iter_mut().filter_map(|slot| slot.busy.as_mut()) {
+                busy.readback = None;
+            }
             let _ = self.retire_finished(&mut Vec::new());
         }
         let presenting = self

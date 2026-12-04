@@ -784,8 +784,14 @@ fn window_frame(screen: &mut WindowScreen, value: u32) -> crate::display::Frame 
 #[test]
 #[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
 fn dropping_after_finished_presentations_releases_the_device() {
+    for readback in [false, true] {
+        dropping_after_finished_presentation(readback);
+    }
+}
+
+fn dropping_after_finished_presentation(readback: bool) {
     LEAKED.set(false);
-    let mut screen = WindowScreen::new(0, SIZE, false).unwrap();
+    let mut screen = WindowScreen::new(0, SIZE, readback).unwrap();
     let frame = window_frame(&mut screen, 4);
     let id = crate::display::FlipId(1);
     assert_eq!(show(&mut screen, id, &frame), Shown::Presented);
