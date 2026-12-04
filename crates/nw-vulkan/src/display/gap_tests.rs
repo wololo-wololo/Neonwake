@@ -83,3 +83,145 @@ fn without_the_cancellation_observer_a_forgotten_outcome_stays_terminal() {
         Err(Error::Producer(schedule::Error::StaleToken))
     );
 }
+
+/// Replaces the buffers' one mapping with pieces of `piece` bytes each, of
+/// the same backing at their own offsets, and returns them.
+fn split(f: &mut Fixture, piece: u64, protection: Protection) -> Vec<Mapping> {
+    let backing = f.version().0;
+    f.memory.unmap(f.mapping).unwrap();
+    let pieces: Vec<Mapping> = (0..2 * BUFFER / piece)
+        .map(|i| {
+            f.memory
+                .map(
+                    ByteRange::new(GuestVa(BASE + i * piece), piece).unwrap(),
+                    backing,
+                    i * piece,
+                    protection,
+                )
+                .unwrap()
+        })
+        .collect();
+    f.mapping = pieces[0];
+    pieces
+}
+
+#[test]
+fn a_buffer_split_across_mappings_of_its_own_bytes_is_still_captured() {
+    let mut f = fixture(2);
+    f.memory
+        .write_exact(GuestVa(BASE), &pixels(0x0707_0707))
+        .unwrap();
+    // As a protection change of a page inside the buffer does: the buffer's
+    // bytes are now reached through two mappings, at contiguous offsets.
+    let pieces = split(&mut f, BUFFER / 2, Protection::ReadWrite);
+    let version = f.version();
+    f.flip(Some(0), FlipSource::Current, 1);
+    // A producer that writes only the first piece: the frame is read under
+    // leases of both pieces at its publication.
+    f.mapping = pieces[0];
+    let token = f.fill_bytes(BASE, BUFFER / 2, 0x0808_0808);
+    f.flip(Some(0), FlipSource::After(token), 2);
+    f.complete();
+    f.pump();
+    let status = f.release(2);
+    assert_eq!((status.completed, status.skipped), (2, 0));
+    let shown = &f.display.screen().shown;
+    assert_eq!(shown[0].2, pixels(0x0707_0707));
+    assert_eq!(shown[0].3, Some(version));
+    let half = BUFFER as usize / 2;
+    assert_eq!(&shown[1].2[..half], &pixels(0x0808_0808)[..half]);
+    assert_eq!(&shown[1].2[half..], &pixels(0x0707_0707)[half..]);
+    assert_eq!(shown[1].3, Some((version.0, version.1 + 1)));
+}
+
+#[test]
+fn split_buffers_refuse_holes_other_bytes_and_too_many_pieces() {
+    let request = |index| FlipRequest {
+        index: Some(index),
+        source: FlipSource::Current,
+        argument: 0,
+    };
+    // A hole inside the buffer.
+    let mut f = fixture(2);
+    let pieces = split(&mut f, BUFFER / 2, Protection::ReadWrite);
+    f.memory.unmap(pieces[1]).unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(0), &f.core),
+        Err(Error::Memory(nw_memory::Error::OutOfBounds))
+    );
+    // A piece of the same backing at another offset.
+    let backing = f.version().0;
+    let swapped = f
+        .memory
+        .map(
+            ByteRange::new(GuestVa(BASE + BUFFER / 2), BUFFER / 2).unwrap(),
+            backing,
+            BUFFER + BUFFER / 2,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(0), &f.core),
+        Err(Error::Stale)
+    );
+    f.memory.unmap(swapped).unwrap();
+    // A piece of another backing at the right offset.
+    let other = f.memory.allocate(2 * BUFFER as usize).unwrap();
+    f.memory
+        .map(
+            ByteRange::new(GuestVa(BASE + BUFFER / 2), BUFFER / 2).unwrap(),
+            other,
+            BUFFER / 2,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(0), &f.core),
+        Err(Error::Stale)
+    );
+    // A piece the CPU cannot read is refused, never read around.
+    let mut f = fixture(2);
+    let pieces = split(&mut f, BUFFER / 2, Protection::ReadWrite);
+    f.memory.protect(pieces[1], Protection::None).unwrap();
+    assert_eq!(
+        f.display.submit_flip(request(0), &f.core),
+        Err(Error::Memory(nw_memory::Error::Permission))
+    );
+    // More pieces than one capture leases.
+    let mut f = fixture(2);
+    let bytes = (MAX_PIECES as u64 + 1) * 4;
+    let a = Attributes {
+        width: (bytes / 4) as u32,
+        height: 1,
+        pitch: (bytes / 4) as u32,
+        ..attributes()
+    };
+    let backing = f.memory.allocate(bytes as usize).unwrap();
+    let start = 0x80000;
+    let whole = f
+        .memory
+        .map(
+            ByteRange::new(GuestVa(start), bytes).unwrap(),
+            backing,
+            0,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+    f.display.register_buffers(4, &[GuestVa(start)], a).unwrap();
+    f.memory.unmap(whole).unwrap();
+    for i in 0..=MAX_PIECES as u64 {
+        f.memory
+            .map(
+                ByteRange::new(GuestVa(start + i * 4), 4).unwrap(),
+                backing,
+                i * 4,
+                Protection::ReadWrite,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        f.display.submit_flip(request(4), &f.core),
+        Err(Error::Capacity)
+    );
+    assert_eq!(f.display.status().submitted, 0);
+}

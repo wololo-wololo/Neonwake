@@ -35,6 +35,9 @@ pub const MAX_EXTENT: u32 = 8192;
 pub const MAX_FRAME_BYTES: usize = 64 << 20;
 /// Completion events kept until taken; older ones are dropped and counted.
 pub const MAX_EVENTS: usize = 64;
+/// Mappings one capture reads a buffer through. A buffer whose bytes are
+/// reached through more is refused with [`Error::Capacity`].
+pub const MAX_PIECES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -59,8 +62,9 @@ pub enum Error {
     /// queued, or published while the display's observer was not installed,
     /// so the bytes it produced were not captured.
     MissedPublication,
-    /// The buffer's canonical version is older than the one its producer
-    /// published.
+    /// The buffer's address no longer names its registered canonical bytes,
+    /// or names bytes that are not one contiguous range of one backing, or
+    /// holds a version older than the one its producer published.
     Stale,
     Memory(nw_memory::Error),
     /// The producer submission failed. Terminal.
@@ -337,27 +341,70 @@ fn blank() -> Frame {
     }
 }
 
-/// Leases the one live mapping that holds `range` for reading, and returns
-/// the lease with the canonical backing, its version and the backing offset
-/// of `range`. O(log M) for M mappings. Refused with `Memory(Busy)` while a
-/// publication or a CPU writer owns the backing.
-fn lease_range(
-    memory: &Memory,
-    range: ByteRange,
-) -> Result<(CpuLease, BackingId, u64, usize), Error> {
-    let mapping = memory.resolve(range)?;
-    let lease = memory.try_lease_read(mapping)?;
-    let (backing, version) = lease.backing_version()?;
-    let relative = range.start().0 - mapping.range().start().0;
-    let offset = usize::try_from(relative)
-        .ok()
-        .and_then(|r| lease.backing_offset().checked_add(r))
-        .ok_or(Error::Capacity)?;
-    Ok((lease, backing, version, offset))
+/// A buffer's range leased for reading: one lease per mapping that holds a
+/// piece of it, in address order, all of one backing at contiguous offsets.
+struct Leased {
+    pieces: Vec<(CpuLease, ByteRange)>,
+    backing: BackingId,
+    version: u64,
+    /// Canonical offset of the range's first byte.
+    offset: usize,
 }
 
-/// Reads the buffer's current canonical bytes under a read lease, through
-/// whichever mapping holds its range now. Bytes of another backing or offset
+/// Leases the live mappings that hold `range` for reading, without waiting.
+/// Each piece is the mapping that holds the next byte; every piece must name
+/// the first piece's backing at the offset that continues it, or the range is
+/// `Stale`. Read leases of one backing coexist and exclude writers, so every
+/// piece reads one version. A hole is `Memory(OutOfBounds)`, more than
+/// [`MAX_PIECES`] mappings is `Capacity`, and a publication or CPU writer that
+/// owns the backing is `Memory(Busy)`. O(k log M) for k pieces and M mappings.
+fn lease_range(memory: &Memory, range: ByteRange) -> Result<Leased, Error> {
+    let start = range.start().0;
+    // `ByteRange::new` refused a range whose end overflows.
+    let end = start + range.len();
+    let mut pieces: Vec<(CpuLease, ByteRange)> = Vec::new();
+    let mut first: Option<(BackingId, u64, usize)> = None;
+    let mut at = start;
+    while at < end {
+        if pieces.len() == MAX_PIECES {
+            return Err(Error::Capacity);
+        }
+        let mapping = memory.resolve(ByteRange::new(GuestVa(at), 1)?)?;
+        let held = mapping.range();
+        let piece_end = (held.start().0 + held.len()).min(end);
+        let lease = memory.try_lease_read(mapping)?;
+        let (backing, version) = lease.backing_version()?;
+        let offset = usize::try_from(at - held.start().0)
+            .ok()
+            .and_then(|r| lease.backing_offset().checked_add(r))
+            .ok_or(Error::Capacity)?;
+        match first {
+            None => first = Some((backing, version, offset)),
+            Some((expected, _, base)) => {
+                // `at - start` is below the range's length, which fits a
+                // buffer of at most `MAX_FRAME_BYTES`.
+                let continues = usize::try_from(at - start)
+                    .ok()
+                    .and_then(|r| base.checked_add(r));
+                if backing != expected || continues != Some(offset) {
+                    return Err(Error::Stale);
+                }
+            }
+        }
+        pieces.push((lease, ByteRange::new(GuestVa(at), piece_end - at)?));
+        at = piece_end;
+    }
+    let (backing, version, offset) = first.ok_or(Error::Memory(nw_memory::Error::EmptyRange))?;
+    Ok(Leased {
+        pieces,
+        backing,
+        version,
+        offset,
+    })
+}
+
+/// Reads the buffer's current canonical bytes under read leases, through
+/// whichever mappings hold its range now. Bytes of another backing or offset
 /// are `Stale`.
 fn read_current(
     memory: &Memory,
@@ -365,17 +412,22 @@ fn read_current(
     target: Target,
     attributes: Attributes,
 ) -> Result<Frame, Error> {
-    let (lease, backing, version, offset) = lease_range(memory, target.range)?;
-    if backing != target.backing || offset != target.offset {
+    let leased = lease_range(memory, target.range)?;
+    if leased.backing != target.backing || leased.offset != target.offset {
         return Err(Error::Stale);
     }
     let mut pixels = spare.pop().unwrap_or_default();
     pixels.resize(target.range.len() as usize, 0);
-    lease.read(target.range.start(), &mut pixels)?;
+    let start = target.range.start().0;
+    for (lease, piece) in &leased.pieces {
+        // Pieces lie inside the target's range, in order.
+        let at = (piece.start().0 - start) as usize;
+        lease.read(piece.start(), &mut pixels[at..at + piece.len() as usize])?;
+    }
     Ok(Frame {
         attributes: Some(attributes),
         pixels,
-        version: Some((backing, version)),
+        version: Some((leased.backing, leased.version)),
     })
 }
 
@@ -527,16 +579,17 @@ impl<S: Screen> Display<S> {
         error
     }
 
-    /// Resolves a buffer of `bytes` at `address` to one live mapping and its
-    /// canonical bytes. Refused with `Memory(Busy)` while a publication or a
-    /// CPU writer owns the backing.
+    /// Resolves a buffer of `bytes` at `address` to its canonical bytes, held
+    /// by one or more live mappings of one backing at contiguous offsets.
+    /// Refused with `Memory(Busy)` while a publication or a CPU writer owns
+    /// the backing.
     fn resolve(&self, address: GuestVa, bytes: usize) -> Result<Target, Error> {
         let range = ByteRange::new(address, bytes as u64)?;
-        let (_, backing, _, offset) = lease_range(&self.memory, range)?;
+        let leased = lease_range(&self.memory, range)?;
         Ok(Target {
             range,
-            backing,
-            offset,
+            backing: leased.backing,
+            offset: leased.offset,
         })
     }
 
