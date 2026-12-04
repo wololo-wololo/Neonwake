@@ -594,7 +594,17 @@ impl Executor {
             if !batch.operations.is_empty() {
                 for &a in &reads {
                     let word = ByteRange::new(GuestVa(a), 4).map_err(memory_error)?;
-                    let mapping = memory.resolve(word).map_err(memory_error)?;
+                    let mapping = match memory.resolve(word) {
+                        Ok(mapping) => mapping,
+                        Err(nw_memory::Error::OutOfBounds) => {
+                            // The exact read succeeded, but a word spanning
+                            // mappings cannot be compared as one interval.
+                            // Publish the prefix before reading it again.
+                            stale = true;
+                            break;
+                        }
+                        Err(error) => return Err(memory_error(error)),
+                    };
                     if batch
                         .outputs_overlap(memory, mapping, word)
                         .map_err(memory_error)?
@@ -606,8 +616,8 @@ impl Executor {
             }
             if stale {
                 self.flush(scheduler, batch, command, report)?;
-                // Flush empties the batch; this retry cannot encounter
-                // another unpublished writer from the same command prefix.
+                // Flush empties the batch, so the retry has no pending prefix
+                // to compare, including when a word spans mappings.
                 continue;
             }
             break materialized

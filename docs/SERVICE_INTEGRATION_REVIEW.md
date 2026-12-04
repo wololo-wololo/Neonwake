@@ -26,6 +26,9 @@ in merge ancestry:
 - Command builders check canonical backing offsets before writes, including
   object/output overlap and output ranges that alias themselves. Adjacent
   nonoverlapping canonical bytes remain accepted.
+- GPU code and descriptor reads account for pending writes through canonical
+  aliases. A provisional descriptor failure is retried after a preceding writer
+  publishes; readable words split across mappings use the same bounded retry.
 - Built display flips notify registered queues, including accepted prefix flips
   before a later command fails. Each waiting caller receives its event; excess
   events coalesce without work proportional to the guest flip count.
@@ -46,7 +49,10 @@ records, with bounded submission overhead. Allocation/charge probes cover
 mapping counts. Event delivery is bounded by the registered queues and actual
 parked waiters, then one coalesced pending event per queue; it is independent of
 an arbitrarily large excess flip count. Audio records and handles remain fixed
-size; port lookup/insertion is bounded by the existing 32-port cap.
+size; port lookup/insertion is bounded by the existing 32-port cap. GPU code
+and descriptor hazard queries cost O(log M + B), with B at most 64 batch
+bindings; a flush empties the batch so descriptor materialization retries at
+most once for the current command prefix.
 
 ## Acceptance limits
 

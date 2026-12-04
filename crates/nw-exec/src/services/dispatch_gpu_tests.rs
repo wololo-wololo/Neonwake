@@ -2085,7 +2085,11 @@ fn accepted_prefix_flip_notifies_even_when_a_later_flip_is_refused() {
             .flip_counts()
             .unwrap();
         assert_eq!(counts[display as usize - 1], 1, "the prefix was accepted");
-        assert_eq!(s.dispatcher.waits().waiting(), 0);
+        assert_eq!(
+            s.dispatcher.waits().waiting(),
+            1,
+            "resolved wait awaits completion"
+        );
         assert!(
             s.dispatcher.waits().has_ready(),
             "the accepted flip resolved its waiter"

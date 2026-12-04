@@ -297,15 +297,30 @@ fn code_written_through_an_alias_runs_after_the_barrier() {
 #[test]
 #[ignore = "requires Vulkan and synchronization validation"]
 fn stale_descriptor_pointer_errors_retry_after_the_alias_writer_publishes() {
+    check_descriptor_pointer_retry(false);
+}
+
+#[test]
+#[ignore = "requires Vulkan and synchronization validation"]
+fn split_descriptor_word_retries_after_the_alias_writer_publishes() {
+    check_descriptor_pointer_retry(true);
+}
+
+fn check_descriptor_pointer_retry(split_word: bool) {
     const TABLE: u64 = 0x10_0070_0000;
     const ALIAS: u64 = 0x10_0080_0000;
     let m = memory();
     let backing = m.allocate(4096).unwrap();
-    for base in [TABLE, ALIAS] {
+    let table_views: &[(u64, u64, u64)] = if split_word {
+        &[(TABLE, 0, 2), (TABLE + 2, 2, 4094)]
+    } else {
+        &[(TABLE, 0, 4096)]
+    };
+    for (base, offset, len) in table_views.iter().copied().chain([(ALIAS, 0, 4096)]) {
         m.map(
-            ByteRange::new(GuestVa(base), 4096).unwrap(),
+            ByteRange::new(GuestVa(base), len).unwrap(),
             backing,
-            0,
+            offset,
             Protection::ReadWrite,
         )
         .unwrap();
@@ -351,8 +366,15 @@ fn stale_descriptor_pointer_errors_retry_after_the_alias_writer_publishes() {
             // write publishes the pointer that materialization must retry.
             let words = [write_data(ALIAS, &[C as u32, (C >> 32) as u32]), launch].concat();
             let decoded = decode_submission(&m, &words);
+            m.write_exact(GuestVa(B), &bytes(&[0xDEAD_BEEF; WORDS]))
+                .unwrap();
             let report = executor.execute(&mut scheduler, &decoded).unwrap();
             assert_eq!(report.dispatches, 1);
+            assert_eq!(
+                report.tokens.len(),
+                2,
+                "producer and dispatch publish separately"
+            );
             assert_eq!(
                 read(&m, B, WORDS),
                 input.iter().map(|value| value + 17).collect::<Vec<_>>(),

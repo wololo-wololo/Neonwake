@@ -332,6 +332,38 @@ mod tests {
     }
 
     #[test]
+    fn self_overlap_matches_a_byte_identity_oracle_at_increasing_sizes() {
+        const BASE: u64 = 0x1000;
+        const SPAN: u64 = 8;
+        for count in [8, 16, 32] {
+            for repeats in [false, true] {
+                let m = Memory::new(1024);
+                let backings = [m.allocate(256).unwrap(), m.allocate(256).unwrap()];
+                let mut bytes = std::collections::BTreeSet::new();
+                let mut expected = false;
+                for i in 0..count {
+                    let backing = backings[(i % 2) as usize];
+                    let offset = if repeats && i == count - 1 {
+                        // The last odd map shares the first odd map's offset.
+                        (count - 2) * SPAN
+                    } else {
+                        (count - 1 - i) * SPAN
+                    };
+                    let range = ByteRange::new(GuestVa(BASE + i * SPAN), SPAN).unwrap();
+                    m.map(range, backing, offset, Protection::Read).unwrap();
+                    for byte in offset..offset + SPAN {
+                        expected |= !bytes.insert((backing, byte));
+                    }
+                }
+                let snapshot = m.snapshot_mappings(count as usize).unwrap();
+                let whole = ByteRange::new(GuestVa(BASE), count * SPAN).unwrap();
+                assert_eq!(expected, repeats);
+                assert_eq!(snapshot.range_has_aliases(whole), Ok(expected));
+            }
+        }
+    }
+
+    #[test]
     fn table_is_frozen_until_last_snapshot_but_bytes_use_separate_ownership() {
         for backend in [Backend::Model, Backend::Host] {
             let m = Memory::with_backend(64, backend);
