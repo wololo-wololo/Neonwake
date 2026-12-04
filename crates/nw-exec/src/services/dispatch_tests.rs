@@ -2680,6 +2680,34 @@ fn process_parameter_getter_rejects_replaced_and_foreign_storage() {
 }
 
 #[test]
+fn process_parameter_getter_answers_the_bound_envelope_address() {
+    let memory = memory(0, Backend::Model);
+    let range = ByteRange::new(GuestVa(ROM + 0x100), 64).unwrap();
+    let mapping = memory.resolve(range).unwrap();
+    let mut d = Driver::over(memory.clone(), false, ReadLimits::DEFAULT, Limits::DEFAULT);
+    d.dispatcher.process_parameters = Some((memory, mapping, range));
+    assert_eq!(d.dispatcher.process_parameters(), Some(range.start()));
+    let start = range.start().0 as i64;
+    d.solo(move |g| {
+        // Arguments are not read; the same address answers every call.
+        assert_eq!(
+            g.call(Service::ProcessParameters, &[7, 8, 9]).unwrap(),
+            start
+        );
+        assert_eq!(g.call(Service::ProcessParameters, &[]).unwrap(), start);
+    });
+}
+
+#[test]
+fn process_parameter_getter_stops_without_an_envelope() {
+    let mut d = Driver::new(false);
+    let guest = d.guests(1).pop().unwrap();
+    let worker = d.spawn(guest, |g| g.call(Service::ProcessParameters, &[]));
+    assert_eq!(d.run(1), Err(Error::UnsupportedProfile));
+    assert_eq!(worker.join().unwrap(), Err(Error::Closed));
+}
+
+#[test]
 fn application_heap_registration_retains_live_guest_table_and_clears() {
     let mut d = Driver::new(false);
     d.solo(|g| {

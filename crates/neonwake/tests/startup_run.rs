@@ -95,10 +95,15 @@ fn call(slot: u64) -> Vec<u8> {
 
 /// The function slot's address in the command's placement.
 fn slot() -> u64 {
-    let probe = build(call(0));
+    relocation_target(&build(call(0)), 0)
+}
+
+/// The address relocation `index` patches when `probe` is placed like the
+/// command's first input.
+fn relocation_target(probe: &[u8], index: usize) -> u64 {
     let plan = SparseProcessPlan::new(
         &[ModuleInput {
-            bytes: &probe,
+            bytes: probe,
             placement: ModulePlacement {
                 ordinal: 0,
                 role: Role::Main,
@@ -109,7 +114,7 @@ fn slot() -> u64 {
         Default::default(),
     )
     .unwrap();
-    BIAS + plan.modules()[0].metadata().relocations()[0].target
+    BIAS + plan.modules()[0].metadata().relocations()[index].target
 }
 
 #[test]

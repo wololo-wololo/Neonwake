@@ -41,6 +41,14 @@ const STOP_BASE: u64 = 0x2000_0000;
 /// Catalog data storage, above the entire 64 MiB deferred-stop range and
 /// below the thread pool. Kept separate from startup-check's object layout.
 const OBJECT_BASE: u64 = 0x3000_0000;
+// The largest deferred-stop region ends at or below the object region, and
+// the largest object region ends at or below the pool, for every input.
+const _: () = assert!(
+    STOP_BASE + MAX_DEFERRED_ENTRIES * nw_loader::container::binding::DEFERRED_STRIDE
+        <= OBJECT_BASE
+        && OBJECT_BASE + nw_loader::container::sparse::linked::services::MAX_OBJECT_BYTES
+            <= POOL_BASE
+);
 /// Persistent runtime state, outside the pool and all module slots.
 const RUNTIME_BASE: u64 = 0x5000_0000;
 /// Explicit virtual-memory arena; linking rejects any image overlap.
