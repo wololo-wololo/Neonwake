@@ -804,3 +804,45 @@ fn dropping_after_finished_presentations_releases_the_device() {
     drop(screen);
     assert!(!LEAKED.get(), "finished work was quarantined");
 }
+
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU, validation and a desktop"]
+fn a_failed_image_query_replaces_the_swapchain_at_the_next_frame() {
+    LEAKED.set(false);
+    let mut screen = WindowScreen::new(0, SIZE, true).unwrap();
+    let first = window_frame(&mut screen, 5);
+    let id = crate::display::FlipId(1);
+    assert_eq!(show(&mut screen, id, &first), Shown::Presented);
+    // As a replacement made only for the byte order: the swapchain is not
+    // stale, and its image query fails.
+    let caps = screen.capabilities().unwrap();
+    let format = screen.chain.as_ref().unwrap().format;
+    assert!(!screen.stale);
+    let error = vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+    FAULT.set(Some(Fault::Call(Call::SwapchainImages, error)));
+    assert_eq!(screen.recreate(&caps, format), Err(Error::from(error)));
+    assert_eq!(FAULT.get(), None);
+    let recreated = screen.stats().recreated;
+    let second = window_frame(&mut screen, 6);
+    let id = crate::display::FlipId(2);
+    assert_eq!(show(&mut screen, id, &second), Shown::Presented);
+    assert_eq!(screen.stats().recreated, recreated + 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        screen.retire(&mut done).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let captures = screen.take_captures();
+    let last = captures.last().unwrap();
+    assert_eq!(last.id, id);
+    assert_eq!(
+        at(last, 0, 0),
+        pixel(color(6), PixelFormat::Bgra8Srgb, last.format)
+    );
+    screen.finish().unwrap();
+    assert!(screen.messages().is_empty(), "{:#?}", screen.messages());
+    drop(screen);
+    assert!(!LEAKED.get());
+}

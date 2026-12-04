@@ -6,7 +6,7 @@ use super::WindowScreen;
 use super::record::Transfer;
 use crate::Error;
 use crate::display::{Attributes, FlipId, Frame, PixelFormat};
-use crate::gpu::{Buffer, Object};
+use crate::gpu::{Buffer, Call, Object, injected};
 
 pub(super) struct Chain {
     pub(super) handle: vk::SwapchainKHR,
@@ -131,6 +131,10 @@ impl WindowScreen {
             extent: caps.current_extent,
             format,
         });
+        // Until its images are known, the swapchain must be replaced before
+        // use, even when the one it replaced was not stale.
+        self.stale = true;
+        injected(Call::SwapchainImages)?;
         // SAFETY: `handle` is a live swapchain of this device.
         let images = unsafe { self.swapchain_fns.get_swapchain_images(handle) }?;
         if let Some(chain) = &mut self.chain {
