@@ -105,14 +105,21 @@ pub enum Service {
     /// `(user list out, USER_LIST_LEN bytes) -> 0`. Errors (refused):
     /// [`Local::user_list`].
     UserList,
-    /// `() -> 0`. Errors: [`Local::input_init`].
+    /// `() -> 0` (#136). Errors (refused): [`Local::input_init`].
     InputInitialize,
-    /// `(user id) -> device handle`. Errors: [`Local::open`].
+    /// `(user id, type, index, parameters) -> device handle` (#136). Only
+    /// type 0, index 0 and a null parameter record are proven; any other
+    /// is refused. Errors (answered, the site skips the user):
+    /// [`Local::open`].
     InputOpen,
-    /// `(handle) -> 0`. Errors: [`Local::close`].
+    /// `(handle) -> 0` (#136). Errors (refused): [`Local::close`].
     InputClose,
-    /// `(handle, state out, STATE_LEN bytes) -> 0`. Errors: [`Local::read`].
+    /// `(handle, state out, STATE_LEN bytes) -> 0` (#136). Errors
+    /// (answered, the site skips the frame): [`Local::read`].
     InputRead,
+    /// `(handle, information out) -> 0` (#136): always refused, because
+    /// the information record is unproven beyond one field read.
+    InputInformation,
     /// `() -> 0` (#136): the host shows no splash screen, so none remains
     /// after the call. Arguments are not read.
     SplashHide,
@@ -190,7 +197,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -228,6 +235,7 @@ impl Service {
         Self::InputOpen,
         Self::InputClose,
         Self::InputRead,
+        Self::InputInformation,
         Self::SplashHide,
     ];
 
@@ -244,7 +252,13 @@ impl Service {
     fn refuses_errors(self) -> bool {
         matches!(
             self,
-            Self::UserInitialize | Self::UserInitial | Self::UserList | Self::SplashHide
+            Self::UserInitialize
+                | Self::UserInitial
+                | Self::UserList
+                | Self::SplashHide
+                | Self::InputInitialize
+                | Self::InputClose
+                | Self::InputInformation
         )
     }
 
@@ -283,9 +297,10 @@ impl Service {
             Self::InputInitialize | Self::SplashHide => signature(&[], STATUS),
             Self::UserInitial => signature(&[USER_OUT], STATUS),
             Self::UserList => signature(&[USER_LIST_OUT], STATUS),
-            Self::InputOpen => signature(&[U32], SIZE),
-            Self::InputClose => signature(&[U64], STATUS),
-            Self::InputRead => signature(&[U64, STATE_OUT], STATUS),
+            Self::InputOpen => signature(&[I32, I32, I32, U64], SIZE),
+            Self::InputClose => signature(&[I32], STATUS),
+            Self::InputRead => signature(&[I32, STATE_OUT], STATUS),
+            Self::InputInformation => signature(&[I32, U64], STATUS),
             Self::StaticTlsGetAddr => signature(
                 &[Arg::In {
                     len: Len::Fixed(16),
@@ -1113,16 +1128,16 @@ impl Dispatcher {
                 Err(errno) => Ok(Err(errno)),
             },
             Service::InputInitialize => Ok(self.local.input_init()),
-            Service::InputOpen => Ok(self.local.open(int(&args, 0)? as u32)),
+            // Only type 0, index 0 and a null parameter record are proven.
+            Service::InputOpen => match (int(&args, 1)?, int(&args, 2)?, int(&args, 3)?) {
+                (0, 0, 0) => Ok(self.local.open(int(&args, 0)? as u32)),
+                _ => Err(Error::UnsupportedProfile),
+            },
+            // A negative 32-bit handle widens past every handle: EBADF.
             Service::InputClose => Ok(self.local.close(int(&args, 0)? as u64)),
+            Service::InputInformation => Err(Error::UnsupportedProfile),
             Service::InputRead => {
-                let clock = &self.sync.clock;
-                let now = || {
-                    clock
-                        .read(nw_kernel::clock::Domain::Monotonic)
-                        .map_err(|_| Error::Host)
-                };
-                match self.local.read(int(&args, 0)? as u64, now)? {
+                match self.local.read(int(&args, 0)? as u64)? {
                     // Decode checked the record in this same service
                     // access; a recheck fault now would lose a consumed
                     // sample, so it ends the session instead.

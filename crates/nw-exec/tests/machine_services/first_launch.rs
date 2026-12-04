@@ -99,3 +99,150 @@ fn an_unproven_list_slot_ends_the_session_on_both_backends() {
         }
     }
 }
+
+/// The device calls in the shape of the decoded sites: initialization,
+/// one open per user with type 0, index 0 and null parameters, a state
+/// read into a 128-byte record, then (optionally) the controller
+/// information call, then close. Argument bits above each 32-bit int are
+/// set, as a caller may leave them.
+mod pad {
+    use super::*;
+    use nw_exec::services::input::{CONNECTED, Controls, Fixture, NEUTRAL, Sample, Step};
+
+    const SERVICES: [Service; 5] = [
+        Service::InputInitialize,
+        Service::InputOpen,
+        Service::InputRead,
+        Service::InputClose,
+        Service::InputInformation,
+    ];
+    const USER: u32 = 0x22;
+    const STATE: u64 = 0x200;
+    const INFO: u64 = 0x300;
+    /// The decoded record size and connected-byte offset, written out
+    /// rather than taken from the constants under test.
+    const RECORD: usize = 0x80;
+    const FLAG: usize = 0x4c;
+    const HIGH: u64 = 0xdead_beef_0000_0000;
+
+    fn prologue(data: u64, information: bool) -> Code {
+        let mut asm = Code::default();
+        asm.begin();
+        asm.call(0);
+        asm.save_rax(data + RESULTS);
+        asm.imm(7, HIGH | u64::from(USER));
+        asm.imm(6, HIGH); // type 0
+        asm.imm(2, HIGH); // index 0
+        asm.imm(1, 0); // null parameters
+        asm.call(1);
+        asm.save_rax(data + RESULTS + 8);
+        asm.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
+        asm.imm(6, data + STATE);
+        asm.call(2);
+        asm.save_rax(data + RESULTS + 16);
+        if information {
+            asm.load_rax(data + RESULTS + 8);
+            asm.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
+            asm.imm(6, data + INFO);
+            asm.call(4);
+            asm.save_rax(data + RESULTS + 32);
+        }
+        asm.load_rax(data + RESULTS + 8);
+        asm.emit(&[0x48, 0x89, 0xc7]); // mov rdi,rax
+        asm.call(3);
+        asm.save_rax(data + RESULTS + 24);
+        asm.end();
+        asm
+    }
+
+    fn local(steps: &[Step]) -> Local {
+        Local::new(
+            Profile::new(&[(USER, 0)]).unwrap(),
+            Some(Box::new(Fixture::new(steps).unwrap())),
+        )
+    }
+
+    fn connected_at_first_read() -> [Step; 1] {
+        let controls = Controls {
+            buttons: 1,
+            sticks: [0; 4],
+            triggers: [255; 2],
+        };
+        [Step {
+            port: 0,
+            at: 0,
+            sample: Sample::Connected {
+                controls,
+                focused: true,
+            },
+        }]
+    }
+
+    #[test]
+    fn pad_calls_deliver_only_the_connected_byte_on_both_backends() {
+        let unfocused = [Step {
+            port: 0,
+            at: 0,
+            sample: Sample::Connected {
+                controls: NEUTRAL,
+                focused: false,
+            },
+        }];
+        let cases: [(&[Step], u8); 3] = [
+            (&connected_at_first_read(), CONNECTED),
+            (&unfocused, CONNECTED),
+            (&[], 0),
+        ];
+        for native in [false, true] {
+            for (steps, want) in cases {
+                let s = Setup::new(
+                    native,
+                    1,
+                    SERVICES.len(),
+                    &[0xa5; PAGE as usize],
+                    |_, data, _| prologue(data, false),
+                );
+                let mut dispatcher = s.dispatcher(&SERVICES, false);
+                dispatcher.set_local(local(steps));
+                assert_eq!(s.run(dispatcher, RUN), Ok(0), "native {native}");
+                s.done(None);
+                let mut results = [0; 32];
+                s.read(RESULTS, &mut results);
+                let word =
+                    |i: usize| u64::from_le_bytes(results[i * 8..i * 8 + 8].try_into().unwrap());
+                assert_eq!([word(0), word(1), word(2), word(3)], [0, 1, 0, 0]);
+                let mut state = [0; RECORD + 8];
+                s.read(STATE, &mut state);
+                assert_eq!(state[RECORD..], [0xa5; 8], "nothing past the record");
+                let flag = std::mem::take(&mut state[FLAG]);
+                assert_eq!(flag, want, "native {native}");
+                assert_eq!(state[..RECORD], [0; RECORD], "every other byte zero");
+            }
+        }
+    }
+
+    #[test]
+    fn controller_information_ends_the_session_on_both_backends() {
+        for native in [false, true] {
+            let s = Setup::new(
+                native,
+                1,
+                SERVICES.len(),
+                &[0xa5; PAGE as usize],
+                |_, data, _| prologue(data, true),
+            );
+            let mut dispatcher = s.dispatcher(&SERVICES, false);
+            dispatcher.set_local(local(&connected_at_first_read()));
+            let refused = Error::UnsupportedProfile;
+            assert_eq!(s.run(dispatcher, RUN), Err(refused), "native {native}");
+            s.done(Some(refused));
+            let mut info = [0; 16];
+            s.read(INFO, &mut info);
+            assert_eq!(info, [0xa5; 16], "a refused call writes nothing");
+            let unset = u64::from_le_bytes([0xa5; 8]);
+            assert_eq!(s.word(RESULTS + 16), 0, "the read before it answered");
+            assert_eq!(s.word(RESULTS + 32), unset);
+            assert_eq!(s.word(RESULTS + 24), unset, "close never ran");
+        }
+    }
+}

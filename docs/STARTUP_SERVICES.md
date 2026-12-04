@@ -488,9 +488,12 @@ an assertion:
   "not available" result; the host imports they reach stay unbound**
   (enforced by `required_imports_bind_only_to_implemented_providers`:
   preflight blocks a required import with no implemented provider).
-- **Decision: the device services keep their authored layout and bind no
-  console import, because no device call site is decoded yet** (enforced
-  by the same preflight rule: the private matrix binds no device import).
+- **Decision: the device services take the decoded pad shapes (see
+  "Local users and input devices"), because the call sites are now
+  decoded; what they leave unproven is left zero or refused** (enforced by
+  `device_calls_follow_their_decoded_shapes_and_handle_lifetimes` and,
+  from real guest instructions on both memory backends,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends`).
 Each decision is enforced in `waits.rs`, proved by the tests named in it and
 guarded by a mutation that those tests catch (see Evidence).
 
@@ -1918,7 +1921,8 @@ authored fixtures (`Fixture`). `Dispatcher::set_local` supplies it to a
 session; without it there is no user and no input source. Three
 families serve it (led by `UserInitialize`, `InputInitialize` and
 `SplashHide`, each admitted only complete in one scope, over the #132
-`u64` family mask):
+`u64` family mask). Every argument shown as a 32-bit int ignores the
+register bits above it:
 
 | Service | Arguments | Result |
 | --- | --- | --- |
@@ -1927,45 +1931,49 @@ families serve it (led by `UserInitialize`, `InputInitialize` and
 | `UserInitial` | user id (`Out`, 4 bytes) | 0 |
 | `UserList` | list (`Out`, 16 bytes) | 0 |
 | `InputInitialize` | none | 0 |
-| `InputOpen` | user id (u32) | device handle (i64) |
-| `InputClose` | handle (u64) | 0 |
-| `InputRead` | handle (u64), state (`Out`, 32 bytes) | 0 |
+| `InputOpen` | user id (i32), type (i32, only 0), index (i32, only 0), parameter record (u64, only null) | device handle (i64, 1 to `i32::MAX`) |
+| `InputClose` | handle (i32) | 0 |
+| `InputRead` | handle (i32), state (`Out`, 128 bytes) | 0 |
+| `InputInformation` | handle (i32), information (u64) | refused |
 
 Outputs are non-null and checked before the provider runs, so a bad
 record is EFAULT and consumes no device sample. Decode and the write
 share one service access, so the write-time recheck cannot fault; if it
 did after a sample was taken, the session ends rather than lose the
 sample. `InputOpen` does not need `UserInitialize`: the two families are
-independent, and it accepts any profile user id. The clock is read only
-for an open handle. `InputRead` stamps the guest monotonic clock.
+independent, and it accepts any profile user id.
 
-The splash and user services follow the decoded first-launch call sites
-(the private requirement matrix holds the evidence): one splash call and
-three user calls in the main thread's prologue, before its frame loop.
-Those sites ignore every result, so no error code is proven, and every
-error of these four services, a bad record pointer included, is refused
-(`UnsupportedProfile` ends the session) instead of answered. The device
-services and their records are still Neonwake's own authored layout,
-bound to no console import, and answer the negated codes below. The
-private requirement matrix maps a console import to a service only with
-exact evidence; an unproven console record stays refused (its import
-stays `Unsupported` or missing). No other UI or system-dialog operation is
-provided, so none can report success.
+Every service here follows a decoded first-launch call site (the private
+requirement matrix holds the evidence). The splash call and three user
+calls run in the main thread's prologue, before its frame loop; the pad
+calls are initialization, one open per positive user id, a state read
+and a controller-information call at startup and on every frame, and
+close at shutdown. A site that ignores a result proves no error code, so
+every error of `SplashHide`, the user services, `InputInitialize` and
+`InputClose`, a bad record pointer included, is refused
+(`UnsupportedProfile` ends the session) instead of answered. The open
+and read sites branch on any error (a negative open skips that user, a
+non-zero read skips the frame), so those two answer the negated codes
+below. `InputInformation` is always refused, and an open of any other
+type, index or parameter record is refused. The private requirement
+matrix maps a console import to a service only with exact evidence; an
+unproven console record stays refused. No other UI or system-dialog
+operation is provided, so none can report success.
 
 | Operation | Result |
 | --- | --- |
 | `user_init` | 0; EALREADY when repeated (refused) |
 | `initial_user` | the profile's first user id; ENXIO before `user_init`, ENOENT with no user (refused) |
 | `user_list` | a 16-byte record of the 4 profile user ids in login order; ENXIO before `user_init`, EOPNOTSUPP with fewer than 4 users (refused) |
-| `input_init` | 0; ENODEV without a host source, EALREADY when repeated |
-| `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN when handles run out |
-| `close(handle)` | 0; EBADF if not open |
-| `read(handle, now)` | the 32-byte state record; EBADF if not open |
+| `input_init` | 0; ENODEV without a host source, EALREADY when repeated (refused) |
+| `open(user)` | a device handle; ENXIO before `input_init`, EINVAL for a user outside the profile, EBUSY when that user's device is open, EAGAIN past `HANDLE_MAX` |
+| `close(handle)` | 0; EBADF if not open (refused) |
+| `read(handle)` | the 128-byte state record; EBADF if not open |
 
-The state record is buttons (u32), sticks `[lx, ly, rx, ry]` (0 to 255, 128
-centred, y down; neutral when disconnected or intercepted), triggers `[l, r]`, flags (`CONNECTED` 1, `INTERCEPTED`
-2), five zero bytes, the handle's sample number from 1 (u64) and the
-guest monotonic time of the read (u64).
+The state record is 128 zero bytes except byte `0x4c` (`CONNECTED_AT`),
+which is 1 (`CONNECTED`) while the source reports the device connected
+and 0 otherwise. That byte is the only field whose position the call
+sites prove.
 
 ### Decisions
 
@@ -1976,22 +1984,53 @@ guest monotonic time of the read (u64).
   `profiles_are_checked_and_never_invented`). User names and other
   profile fields have no operation.
 - **Decision: a device opens whatever its connection, and a disconnected
-  port reads with flags 0 rather than failing,
-  because the guest must observe disconnect and reconnect through the
-  same handle; a port with no source report never connects. Its
-  controls read neutral (sticks centred), so a guest that ignores the
-  flags sees no held stick** (enforced
-  by `no_device_is_always_connected` and
-  `reads_follow_the_fixture_connection_and_focus`).
-- **Decision: an unfocused connected device reads `CONNECTED |
-  INTERCEPTED` with neutral controls, and the host source starts
-  unfocused, because input must not reach the guest without the window
-  and no control may stay held across a focus loss** (enforced by
-  `reads_follow_the_fixture_connection_and_focus` and
+  port reads with the connected byte 0 and answer 0 rather than failing,
+  because the call site reads that byte (a proven branch) while a
+  non-zero answer's code would be invented; the guest observes
+  disconnect and reconnect through the same handle, and a port with no
+  source report never connects** (enforced by
+  `no_device_is_always_connected` and
+  `reads_deliver_only_the_fixture_connection`).
+- **Decision: the state record is written whole with only the connected
+  byte set and every other byte zero, rather than refused, because
+  refusing would end the first launch at its first state read, while
+  zero is exactly what the caller writes before each read; no button,
+  stick or trigger value is delivered until its position is proven, so
+  the title sees a connected, idle pad (a held control is never
+  invented)** (enforced by `reads_deliver_only_the_fixture_connection`,
+  `device_calls_follow_their_decoded_shapes_and_handle_lifetimes` and
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends`, which
+  each check all 128 bytes and the bytes past them).
+- **Decision: the connected byte follows the source's connection only,
+  focused or not, because focus gates control values and none are
+  delivered; the host XInput source still drives it** (enforced by
+  `reads_deliver_only_the_fixture_connection`,
+  `pad_calls_deliver_only_the_connected_byte_on_both_backends` and
   `the_host_source_reports_connection_and_focus`).
-- **Decision: handles start at 1, are never reused and are one per
-  profile user, because a stale handle must not reach a reopened
-  device** (enforced by `handles_are_per_user_and_never_reused`).
+- **Decision: the controller-information call is always refused, because
+  the site reads a field of its record only after a 0 answer and then
+  calls a further device import, and neither that field nor that import
+  is proven; answering 0 would invent both, and a non-zero answer's code
+  would be invented. A first launch therefore stops at its first
+  information call until that record is decoded** (enforced by
+  `controller_information_is_refused` and
+  `controller_information_ends_the_session_on_both_backends`).
+- **Decision: an open with a type, index or parameter record other than
+  0, 0 and null is refused, because only that shape is proven** (enforced
+  by `an_unproven_open_shape_is_refused`).
+- **Decision: init and close errors are refused while open and read
+  errors are answered, because only the open and read sites are shown
+  branching on a failure** (enforced by
+  `without_a_source_input_initialization_is_refused`,
+  `a_repeated_input_initialization_is_refused`,
+  `closing_a_handle_that_is_not_open_is_refused` and
+  `device_calls_before_initialization_answer_open_and_read_but_refuse_close`).
+- **Decision: handles start at 1, are never reused, are one per profile
+  user and never exceed `i32::MAX`, because a stale handle must not
+  reach a reopened device and a negative open answer means "no device"
+  whether it is read as 32 or 64 bits** (enforced by
+  `handles_are_per_user_and_never_reused` and
+  `handles_stay_non_negative_as_32_bit_ints`).
 - **Decision: a source failure or undefined button bits are host
   failures that end the session, never guest codes** (enforced by
   `host_source_failures_end_the_session_not_the_guest_call`).
@@ -2017,12 +2056,14 @@ checked before allocation); building one is O(F) time and memory.
 
 ### Limits
 
-- Only the four first-launch shapes above are evidence-backed. The
-  device services are Neonwake's abstract ABI; no console device import
-  is bound to one, and no console device ABI is claimed.
+- Only the shapes above are evidence-backed. No button, stick, trigger,
+  timestamp or other state field is delivered, and the
+  controller-information call is refused, until their layouts are
+  proven.
 - Only XInput gamepads on Windows x86-64; no keyboard and mouse, motion,
   touch, light, vibration or other host. No window owns the focus flag
-  yet, so the host source reads intercepted until one does: the only
+  yet, so the host source reports unfocused until one does (which will
+  gate control values once they are delivered): the only
   window in the tree is the `nw-vulkan` presentation check, which is not
   a session window. The session's host window owner sets the `Host`
   focus flag when it gains focus and clears it when it loses it.

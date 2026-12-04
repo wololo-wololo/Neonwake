@@ -51,7 +51,7 @@ const fn family(service: Service) -> Service {
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
         UserInitialize | UserInitial | UserList => UserInitialize,
-        InputInitialize | InputOpen | InputClose | InputRead => InputInitialize,
+        InputInitialize | InputOpen | InputClose | InputRead | InputInformation => InputInitialize,
         SplashHide => SplashHide,
     }
 }

@@ -82,6 +82,7 @@ const NIDS: [&[u8]; Service::ALL.len()] = [
     b"nid-svc-35-",
     b"nid-svc-36-",
     b"nid-svc-37-",
+    b"nid-svc-38-",
 ];
 /// Entry addresses of the scripted bodies (never executed as code).
 const E_RET: u64 = 0x5000_0000;
@@ -1740,8 +1741,8 @@ fn static_tls_late_exit_preserves_reused_slot_owner_and_never_reattaches_old_tok
 mod local {
     use super::*;
     use crate::services::input::{
-        CONNECTED, Controls, Fixture, Local, Profile, STATE_LEN, Sample, Step, USER_LIST_LEN,
-        buttons,
+        CONNECTED, CONNECTED_AT, Controls, Fixture, Local, Profile, STATE_LEN, Sample, Step,
+        USER_LIST_LEN, buttons,
     };
 
     const REC: u64 = DATA + 0x400;
@@ -1873,22 +1874,92 @@ mod local {
         }
     }
 
-    #[test]
-    fn without_a_source_no_device_is_invented() {
-        let mut d = Driver::new(Limits::DEFAULT);
-        let main = d.main(|g| {
-            assert_eq!(g.call(Service::InputInitialize, &[])?, err(Errno::ENODEV));
-            assert_eq!(g.call(Service::InputOpen, &[1])?, err(Errno::ENXIO));
-            assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
-            assert_eq!(g.call(Service::InputClose, &[1])?, err(Errno::EBADF));
-            Ok(0)
-        });
-        d.finish(main).unwrap();
-        d.close_clean();
+    /// Fills the state destination and the 8 bytes past it with 0xa5.
+    fn dirty(g: &mut Guest) -> Result<(), End> {
+        for at in (0..STATE_LEN as u64 + 8).step_by(8) {
+            g.put(REC + at, u64::from_le_bytes([0xa5; 8]))?;
+        }
+        Ok(())
+    }
+
+    /// The connected byte of the record at REC, after checking that every
+    /// other record byte is zero and nothing past the record was written.
+    fn connected(g: &mut Guest) -> Result<u8, End> {
+        let mut r = bytes(g, STATE_LEN + 8)?;
+        assert_eq!(r[STATE_LEN..], [0xa5; 8], "nothing past the record");
+        r.truncate(STATE_LEN);
+        let flag = std::mem::take(&mut r[CONNECTED_AT]);
+        assert_eq!(r, [0; STATE_LEN], "only the connected byte is set");
+        Ok(flag)
+    }
+
+    /// `(user, type 0, index 0, null parameters)`.
+    fn open(g: &mut Guest, user: u64) -> Result<i64, End> {
+        g.call(Service::InputOpen, &[user, 0, 0, 0])
     }
 
     #[test]
-    fn users_and_devices_follow_their_abi_and_handle_lifetimes() {
+    fn without_a_source_input_initialization_is_refused() {
+        refused(users(&FOUR), |g| g.call(Service::InputInitialize, &[]));
+    }
+
+    #[test]
+    fn a_repeated_input_initialization_is_refused() {
+        refused(devices(Fixture::new(&[]).unwrap()), |g| {
+            assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+            g.call(Service::InputInitialize, &[])
+        });
+    }
+
+    #[test]
+    fn device_calls_before_initialization_answer_open_and_read_but_refuse_close() {
+        refused(devices(Fixture::new(&[]).unwrap()), |g| {
+            assert_eq!(open(g, 0x52)?, err(Errno::ENXIO));
+            assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
+            g.call(Service::InputClose, &[1])
+        });
+    }
+
+    #[test]
+    fn an_unproven_open_shape_is_refused() {
+        for (kind, index, param) in [(1, 0, 0), (0, 1, 0), (0, 0, REC), (u32::MAX as u64, 0, 0)] {
+            refused(devices(Fixture::new(&[]).unwrap()), move |g| {
+                assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+                g.call(Service::InputOpen, &[0x52, kind, index, param])
+            });
+        }
+    }
+
+    #[test]
+    fn closing_a_handle_that_is_not_open_is_refused() {
+        for handle in [1, 2, u32::MAX as u64] {
+            refused(devices(Fixture::new(&[]).unwrap()), move |g| {
+                assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+                assert_eq!(open(g, 0x52)?, 1);
+                assert_eq!(g.call(Service::InputClose, &[1])?, 0);
+                g.call(Service::InputClose, &[handle])
+            });
+        }
+    }
+
+    #[test]
+    fn controller_information_is_refused() {
+        refused(devices(Fixture::new(&[]).unwrap()), |g| {
+            assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
+            let h = open(g, 0x52)?;
+            g.call(Service::InputInformation, &[h as u64, REC])
+        });
+    }
+
+    fn devices(fixture: Fixture) -> Local {
+        Local::new(
+            Profile::new(&[(0x7000_0051, 2), (0x52, 0)]).unwrap(),
+            Some(Box::new(fixture)),
+        )
+    }
+
+    #[test]
+    fn device_calls_follow_their_decoded_shapes_and_handle_lifetimes() {
         let mut d = Driver::new(Limits::DEFAULT);
         let fixture = Fixture::new(&[
             Step {
@@ -1906,63 +1977,46 @@ mod local {
             },
         ])
         .unwrap();
-        // The manual guest clock stands still at a known nonzero instant.
-        const NOW: u64 = 7_000_000_123;
-        d._kernel
-            .services()
-            .advance(Duration::from_nanos(NOW))
-            .unwrap();
-        d.dispatcher.set_local(Local::new(
-            Profile::new(&[(0x7000_0051, 2), (0x52, 0)]).unwrap(),
-            Some(Box::new(fixture)),
-        ));
+        d.dispatcher.set_local(devices(fixture));
         let main = d.main(|g| {
-            assert_eq!(g.call(Service::InputOpen, &[0x52])?, err(Errno::ENXIO));
+            assert_eq!(open(g, 0x52)?, err(Errno::ENXIO));
             // Devices do not need the user family initialized.
             assert_eq!(g.call(Service::InputInitialize, &[])?, 0);
-            assert_eq!(g.call(Service::InputOpen, &[0x53])?, err(Errno::EINVAL));
-            // The user id is a u32: high bits are not part of it.
-            let first = g.call(Service::InputOpen, &[0xabcd_7000_0051])?;
+            assert_eq!(open(g, 0x53)?, err(Errno::EINVAL));
+            // Every argument but the parameter pointer is a 32-bit int:
+            // bits above it are not part of it.
+            let first = g.call(
+                Service::InputOpen,
+                &[0xabcd_7000_0051, 0xffff_ffff_0000_0000, 1 << 32, 0],
+            )?;
             assert_eq!(first, 1);
+            assert_eq!(open(g, 0x7000_0051)?, err(Errno::EBUSY));
+            // The handle is a 32-bit int too, so these bits name handle 1.
+            dirty(g)?;
+            let high = 0xffff_ffff_0000_0001;
+            assert_eq!(g.call(Service::InputRead, &[high, REC])?, 0);
+            assert_eq!(connected(g)?, 0, "disconnected before the step");
+            // A negative handle names no device.
+            let negative = u64::from(u32::MAX);
             assert_eq!(
-                g.call(Service::InputOpen, &[0x7000_0051])?,
-                err(Errno::EBUSY)
+                g.call(Service::InputRead, &[negative, REC])?,
+                err(Errno::EBADF)
             );
-            let record = |g: &mut Guest| -> Result<(u32, u8, u64), End> {
-                let r = bytes(g, STATE_LEN)?;
-                Ok((
-                    u32::from_le_bytes(r[..4].try_into().unwrap()),
-                    r[10],
-                    u64::from_le_bytes(r[16..24].try_into().unwrap()),
-                ))
-            };
-            // Handles are full 64-bit values: high bits name no handle.
-            let high = 1 | 1 << 32;
-            assert_eq!(g.call(Service::InputRead, &[high, REC])?, err(Errno::EBADF));
-            assert_eq!(g.call(Service::InputClose, &[high])?, err(Errno::EBADF));
-            assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
-            assert_eq!(record(g)?, (0, 0, 1), "disconnected before the step");
-            // The stamp is the session's guest monotonic clock at the read.
-            assert_eq!(bytes(g, STATE_LEN)?[24..32], NOW.to_le_bytes());
             // A refused destination does not consume a sample.
             assert_eq!(g.call(Service::InputRead, &[1, ROM])?, err(Errno::EFAULT));
             assert_eq!(g.call(Service::InputRead, &[1, 0])?, err(Errno::EFAULT));
+            dirty(g)?;
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
-            assert_eq!(record(g)?, (PRESS.buttons, CONNECTED, 2));
-            assert_eq!(bytes(g, 10)?[4..10], [10, 20, 30, 40, 50, 60]);
+            assert_eq!(connected(g)?, CONNECTED, "pressed, yet only connected");
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
+            dirty(g)?;
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, 0);
-            assert_eq!(record(g)?, (0, 0, 4), "disconnected again");
+            assert_eq!(connected(g)?, 0, "disconnected again");
 
             assert_eq!(g.call(Service::InputClose, &[1])?, 0);
-            assert_eq!(g.call(Service::InputClose, &[1])?, err(Errno::EBADF));
             assert_eq!(g.call(Service::InputRead, &[1, REC])?, err(Errno::EBADF));
-            assert_eq!(
-                g.call(Service::InputOpen, &[0x7000_0051])?,
-                2,
-                "never reused"
-            );
-            assert_eq!(g.call(Service::InputOpen, &[0x52])?, 3);
+            assert_eq!(open(g, 0x7000_0051)?, 2, "never reused");
+            assert_eq!(open(g, 0x52)?, 3);
             assert_eq!(g.call(Service::InputClose, &[2])?, 0);
             assert_eq!(g.call(Service::InputClose, &[3])?, 0);
             Ok(0)
