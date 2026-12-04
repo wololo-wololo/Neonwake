@@ -94,6 +94,12 @@ pub enum Service {
     CxaExitRegister,
     /// Itanium process finalization: (DSO or zero for all) -> void.
     CxaExitFinalize,
+    /// `() -> argc`: the 32-bit count at the root entry's argument block,
+    /// read from the block on every call.
+    ProcessArgc,
+    /// `() -> argv`: the root entry block's inline vector, the same
+    /// writable words the entry received.
+    ProcessArgv,
 }
 
 const I32: Arg = Arg::Int {
@@ -158,7 +164,7 @@ const fn signature(args: &'static [Arg], ret: Ret) -> Signature {
 }
 
 impl Service {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::FileOpen,
         Self::FileClose,
         Self::FileRead,
@@ -189,6 +195,8 @@ impl Service {
         Self::StaticTlsGetAddr,
         Self::CxaExitRegister,
         Self::CxaExitFinalize,
+        Self::ProcessArgc,
+        Self::ProcessArgv,
     ];
 
     /// Whether argument `i` is a path, so that an unterminated string is
@@ -219,7 +227,9 @@ impl Service {
             Self::ThreadCreate => signature(&[U64, U64, ATTRS], SIZE),
             Self::ThreadExit => signature(&[U64], Ret::Void),
             Self::ThreadJoin => signature(&[U64, VALUE_OUT], STATUS),
-            Self::ThreadSelf | Self::ErrnoLocation => signature(&[], WORD),
+            Self::ThreadSelf | Self::ErrnoLocation | Self::ProcessArgv => signature(&[], WORD),
+            // C `int`, like the count the entry's CRT reads.
+            Self::ProcessArgc => signature(&[], STATUS),
             Self::KeyCreate => signature(&[U64], STATUS),
             Self::KeyDelete => signature(&[I32], STATUS),
             Self::KeySetValue => signature(&[I32, U64], STATUS),
@@ -301,6 +311,10 @@ pub struct Dispatcher {
     files: Files,
     sync: Objects,
     process_exit: Option<ProcessExit>,
+    /// The root entry's argument block (argc; argv at +8), the only source
+    /// the argument getters answer from. `None` without one: a getter call
+    /// then stops the session rather than invent arguments.
+    arguments: Option<GuestVa>,
 }
 
 fn table<T: Clone>(len: usize, fill: T) -> Result<Box<[T]>, DispatchError> {
@@ -406,6 +420,7 @@ impl Dispatcher {
             files: Files::new(files),
             sync: Objects::new(clock, limits),
             process_exit,
+            arguments: None,
         })
     }
 
@@ -755,6 +770,12 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Only the dedicated Machine session names the root entry's argument
+    /// block, once, before the root runs.
+    pub(super) fn bind_arguments(&mut self, block: Option<GuestVa>) {
+        self.arguments = block;
+    }
+
     /// The session binds resolver authority from the exact GuestThread it just
     /// attached/adopted, before launching it. External drivers do not gain it
     /// merely by supplying a participant id and an errno address.
@@ -999,6 +1020,16 @@ impl Dispatcher {
             Service::KeyDelete => Ok(self.sync.threads.keys.delete(int(&args, 0)?).map(|()| 0)),
             Service::KeyGetValue => Ok(Ok(self.sync.threads.get(participant, int(&args, 0)?)?)),
             Service::ErrnoLocation => Ok(Ok(self.sync.threads.errno(participant)?)),
+            Service::ProcessArgc => {
+                let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
+                let mut count = [0; 4];
+                access.read(block, &mut count)?;
+                Ok(Ok(u64::from(u32::from_le_bytes(count))))
+            }
+            Service::ProcessArgv => {
+                let block = self.arguments.ok_or(Error::UnsupportedProfile)?;
+                Ok(Ok(block.0 + 8))
+            }
             Service::PosixClockGettime => {
                 let id = int(&args, 0)? as i32;
                 let output = GuestVa(int(&args, 1)? as u64);

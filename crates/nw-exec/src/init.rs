@@ -96,6 +96,39 @@ pub struct InitCall {
     pub target: GuestVa,
 }
 
+/// How one module's initializers are called (#140): the argument registers
+/// every one of its calls receives and, optionally, the C `int` status its
+/// DT_INIT must return. A runner takes one optional profile per module
+/// position; a module without one has no verified caller convention, so
+/// none of its initializers runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallerProfile {
+    /// RDI, RSI, RDX, RCX, R8, R9.
+    pub args: [u64; 6],
+    /// When set, the module's DT_INIT must return this status in EAX (the
+    /// psABI leaves RAX's upper half undefined for an `int`), else the call
+    /// fails with [`crate::Error::InitStatus`]. Array entries return
+    /// nothing, so their RAX is never read.
+    pub init_status: Option<i32>,
+}
+impl CallerProfile {
+    /// The companion C-library initializer: three zero arguments and status
+    /// 0. Its DT_INIT passes its first two arguments only to a nonnull
+    /// third-argument callback and otherwise returns 0, so null arguments
+    /// select the callback-free path and its status is checked, not ignored.
+    pub const C_LIBRARY: Self = Self {
+        args: [0; 6],
+        init_status: Some(0),
+    };
+    /// Authored registers whose status is not consumed.
+    pub const fn unchecked(args: [u64; 6]) -> Self {
+        Self {
+            args,
+            init_status: None,
+        }
+    }
+}
+
 /// Makes guest calls. #63 implements it over the admitted CPU profile; tests
 /// use a recording model.
 pub trait InitCaller {

@@ -51,6 +51,12 @@ caller needs it. The existing runner still takes explicit supplied arguments;
 no guessed argc/argv/envp, callback, parameter pointer or status interpretation
 is installed. Shared-preinit ownership does not settle those separate questions.
 
+Update for #140: one concrete caller is now decoded. The runner takes one
+optional `CallerProfile` per module position, and a module with a planned call
+and no profile is refused before any call runs. Only the companion C-library
+initializer's profile (zero arguments, checked status 0) is admitted. See
+[remaining startup evidence](STARTUP_TCB_ARGUMENT_EVIDENCE.md#caller-profiles-admitted-from-private-call-site-decoding).
+
 ## Acceptance
 
 Use independently authored model and actual Machine cases. Prove a delegated

@@ -55,7 +55,7 @@ fn reported_session_preserves_constructor_identity_and_completed_prefix() {
                 InitializedEntry {
                     entry: s.entry(),
                     lifecycle: &mut life,
-                    constructor_args: [0; 6],
+                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
                 },
                 RUN,
             );

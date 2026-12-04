@@ -98,6 +98,9 @@ pub enum Error {
     /// was already running key destructors: libthr panics there, so the
     /// session stops (#67).
     ExitInDestructor,
+    /// An initializer whose caller profile checks its C `int` status
+    /// ([`init::CallerProfile::init_status`]) returned another one (#140).
+    InitStatus,
 }
 impl From<nw_memory::Error> for Error {
     fn from(value: nw_memory::Error) -> Self {
@@ -148,6 +151,7 @@ impl Error {
             Self::KeyDestructor(_) => "key-destructor",
             Self::CallbackDepth => "callback-depth",
             Self::ExitInDestructor => "exit-in-destructor",
+            Self::InitStatus => "init-status-unexpected",
         }
     }
 }

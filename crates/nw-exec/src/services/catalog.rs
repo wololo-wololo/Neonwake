@@ -50,6 +50,7 @@ const fn family(service: Service) -> Service {
         PosixClockGettime => PosixClockGettime,
         StaticTlsGetAddr => StaticTlsGetAddr,
         CxaExitRegister | CxaExitFinalize => CxaExitRegister,
+        ProcessArgc | ProcessArgv => ProcessArgc,
     }
 }
 /// Whether every service fits the mask, `Service::ALL` is dense in

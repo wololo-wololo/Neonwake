@@ -97,7 +97,7 @@ fn an_unproven_word_in_a_constructor_prevents_the_entry() {
         let s = setup(&code, native, 1);
         let mut life = make_lifecycle(&s, &[32]);
         let t = GuestThread::start(&s.coordinator, &s.pool, &request(s.pc), 0).unwrap();
-        let out = t.run_initialized(&s.machine, &mut life, [0; 6], 100);
+        let out = t.run_initialized(&s.machine, &mut life, &every([0; 6]), 100);
         assert!(
             matches!(out, Err(nw_exec::init::Error::Failed(f)) if Err::<u64, _>(f.error) == UNPROVEN)
         );
@@ -207,7 +207,7 @@ fn constructors_receive_only_supplied_registers_never_the_entry_block() {
             let t = GuestThread::start(&s.coordinator, &s.pool, &req, 0).unwrap();
             assert_ne!(t.entry().args[2], supplied[2]);
             let out = t
-                .run_initialized(&s.machine, &mut life, supplied, 100)
+                .run_initialized(&s.machine, &mut life, &every(supplied), 100)
                 .unwrap();
             assert_eq!(out.result, Ok((u64::from(b'E') << 32) + supplied[2]));
             close(&s);

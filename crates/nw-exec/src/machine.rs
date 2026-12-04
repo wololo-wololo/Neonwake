@@ -103,6 +103,24 @@ pub struct Machine {
     imports: BTreeMap<GuestVa, ImportId>,
 }
 
+/// The authored no-op cleanup procedure (#140): one `ret`. A host that has
+/// no cleanup of its own writes these bytes into an executable range it owns
+/// and retains for the Machine (a [`Machine::from_ranges`] extent), then
+/// passes their address to [`Machine::cleanup`]. Calling it changes no guest
+/// state; loader-owned finalization stays with `init::Lifecycle`.
+pub const CLEANUP_STUB: [u8; 1] = [0xc3];
+
+/// A callable cleanup procedure, admitted by [`Machine::cleanup`]: never
+/// null, never an import slot. Only the Machine that admitted it may run
+/// the entry that receives it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cleanup(GuestVa);
+impl Cleanup {
+    pub fn address(self) -> GuestVa {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Continue,
@@ -134,6 +152,19 @@ impl Machine {
         self.range(entry.0)
             .map(|_| ())
             .map_err(|_| Error::MissingFunction)
+    }
+
+    /// The cleanup procedure a CRT process entry receives in RSI (#140), if
+    /// `at` is callable here: nonzero, in retained code and not an import
+    /// slot. The admitted CRT registers it with the guest C library's
+    /// `atexit` without a null test, so a null or unmapped one is refused
+    /// before the entry starts. O(log R) for R code ranges.
+    pub fn cleanup(&self, at: GuestVa) -> Result<Cleanup, Error> {
+        if at.0 == 0 {
+            return Err(Error::MissingFunction);
+        }
+        self.check_entry(at)?;
+        Ok(Cleanup(at))
     }
 
     pub fn new(

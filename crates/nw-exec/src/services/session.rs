@@ -32,8 +32,32 @@ pub struct RunLimits {
 pub struct InitializedEntry<'a> {
     pub entry: EntryRequest<'a>,
     pub lifecycle: &'a mut init::Lifecycle,
-    /// Explicit arguments for each constructor's selected ABI.
-    pub constructor_args: [u64; 6],
+    /// Each module's caller profile, by module position; a module with a
+    /// planned call and no profile is refused before any call runs.
+    pub profiles: &'a [Option<init::CallerProfile>],
+}
+impl<'a> InitializedEntry<'a> {
+    /// The main-CRT startup (#140): [`EntryRequest::crt_process`] after the
+    /// loader-owned initializers. The CRT calls main's DT_INIT itself, so a
+    /// lifecycle that would also run it (any main owner but
+    /// [`init::MainOwner::EntryOwnsInitFini`]) is
+    /// [`init::Error::MainOwnership`]. O(1).
+    pub fn crt(
+        target: GuestVa,
+        argv: &'a [&'a [u8]],
+        cleanup: crate::machine::Cleanup,
+        lifecycle: &'a mut init::Lifecycle,
+        profiles: &'a [Option<init::CallerProfile>],
+    ) -> Result<Self, init::Error> {
+        if lifecycle.main_owner() != init::MainOwner::EntryOwnsInitFini {
+            return Err(init::Error::MainOwnership);
+        }
+        Ok(Self {
+            entry: EntryRequest::crt_process(target, argv, cleanup),
+            lifecycle,
+            profiles,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,11 +211,11 @@ pub fn run_initialized_machine_session_reported(
         pool,
         &startup.entry,
         limits,
-        Some((startup.lifecycle, startup.constructor_args)),
+        Some((startup.lifecycle, startup.profiles)),
     )
 }
 
-type Initializers<'a> = (&'a mut init::Lifecycle, [u64; 6]);
+type Initializers<'a> = (&'a mut init::Lifecycle, &'a [Option<init::CallerProfile>]);
 
 fn run_session(
     machine: &Machine,
@@ -291,6 +315,8 @@ impl Session<'_> {
             })?;
         self.dispatcher.bind_tls(&guest)?;
         self.dispatcher.bind_process_main(guest.id(), root)?;
+        self.dispatcher
+            .bind_arguments(entry.block_address(&guest.entry()));
         let tag = root.raw();
         workers.launch(tag, guest, initializers)?;
         Ok(tag)
@@ -510,8 +536,8 @@ impl<'scope, 'env> Workers<'scope, 'env> {
             .spawn_scoped(self.scope, move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     match initializers {
-                        Some((lifecycle, args)) => guest
-                            .run_initialized_reported(machine, lifecycle, args, budget)
+                        Some((lifecycle, profiles)) => guest
+                            .run_initialized_reported(machine, lifecycle, profiles, budget)
                             .map_err(|failure| StartupFailure {
                                 cause: StartupError::Initialization(failure.error),
                                 execution: failure.execution.map(|failure| GuestFailure {

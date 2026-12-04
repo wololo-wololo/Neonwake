@@ -674,7 +674,7 @@ fn initialized_session_runs_constructor_services_and_propagates_a_failed_call() 
                 InitializedEntry {
                     entry: s.entry(),
                     lifecycle: &mut lifecycle,
-                    constructor_args: [0; 6],
+                    profiles: &[Some(nw_exec::init::CallerProfile::unchecked([0; 6])); 2],
                 },
                 RUN,
             );
@@ -765,3 +765,6 @@ mod static_tls;
 
 #[path = "machine_services/process_exit.rs"]
 mod process_exit;
+
+#[path = "machine_services/crt_profile.rs"]
+mod crt_profile;
