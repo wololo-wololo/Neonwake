@@ -8,6 +8,91 @@ const DESTINATION: u32 = 0x5555_aaaa;
 const UNRELATED: u32 = 0x9876_4321;
 
 #[test]
+fn byte_budget_checks_canonical_holes_and_write_promotion_without_committing() {
+    let memory = Memory::with_backend(100, Backend::Model);
+    let backing = memory.allocate(100).unwrap();
+    let mut batch = Batch::default();
+    let ranges: Vec<_> = [(0x1000, 0), (0x2000, 96)]
+        .into_iter()
+        .map(|(address, offset)| {
+            let range = ByteRange::new(GuestVa(address), 4).unwrap();
+            memory
+                .map(range, backing, offset, Protection::ReadWrite)
+                .unwrap();
+            assert!(matches!(
+                batch.bind(&memory, range, false, 0),
+                Ok(Bound::Index(_))
+            ));
+            range
+        })
+        .collect();
+    assert!(
+        batch
+            .fits_budget(&[], &[], OperationCost::default(), 300)
+            .unwrap()
+    );
+    let promotion = [(ranges[0], true)];
+    assert!(
+        !batch
+            .fits_budget(&[0], &promotion, OperationCost::default(), 499)
+            .unwrap()
+    );
+    assert!(
+        batch
+            .fits_budget(&[0], &promotion, OperationCost::default(), 500)
+            .unwrap()
+    );
+    assert!(batch.bindings.iter().all(|binding| !binding.write));
+    assert_eq!(memory.stats().unwrap().pending_publications, 0);
+
+    // Two virtual aliases occupy one four-byte canonical window, but prepare
+    // still checks their eight raw binding bytes against available / 3.
+    let alias = ByteRange::new(GuestVa(0x3000), 4).unwrap();
+    memory
+        .map(alias, backing, 0, Protection::ReadWrite)
+        .unwrap();
+    let mut aliases = Batch::default();
+    for range in [ranges[0], alias] {
+        assert!(matches!(
+            aliases.bind(&memory, range, false, 0),
+            Ok(Bound::Index(_))
+        ));
+    }
+    assert!(
+        !aliases
+            .fits_budget(&[], &[], OperationCost::default(), 23)
+            .unwrap()
+    );
+    assert!(
+        aliases
+            .fits_budget(&[], &[], OperationCost::default(), 24)
+            .unwrap()
+    );
+
+    // Both stages can refer to the same buffers: references are not unique
+    // bindings. Their write intent still upgrades the canonical window once.
+    let mut repeated = Batch::default();
+    assert!(matches!(
+        repeated.bind(&memory, ranges[0], false, 0),
+        Ok(Bound::Index(0))
+    ));
+    let indices = vec![0; MAX_BINDINGS + 1];
+    let mut references = vec![(ranges[0], false); indices.len()];
+    references[MAX_BINDINGS].1 = true;
+    assert!(
+        !repeated
+            .fits_budget(&indices, &references, OperationCost::default(), 19)
+            .unwrap()
+    );
+    assert!(
+        repeated
+            .fits_budget(&indices, &references, OperationCost::default(), 20)
+            .unwrap()
+    );
+    assert!(!repeated.bindings[0].write);
+}
+
+#[test]
 fn mesh_run_variants_share_one_pinned_program_generation() {
     use nw_gpu::ngg::{OutputPrimitive, Passthrough, ProvokingVertex};
     use nw_shader::testing::{

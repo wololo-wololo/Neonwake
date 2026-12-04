@@ -17,8 +17,8 @@
 
 use crate::schedule::{
     Binding, DrawWork, Error as ScheduleError, GuestDraw, GuestGroups, GuestLaunch, GuestMesh,
-    GuestStage, MAX_BINDINGS, MAX_BYTES, MAX_OPERATIONS, Operation, Scheduler, Status, Token,
-    draw_work,
+    GuestStage, MAX_BINDINGS, MAX_BYTES, MAX_OPERATIONS, Operation, OperationCost, Scheduler,
+    Status, Token, canonical_bytes, draw_work, operation_cost,
 };
 use nw_gpu::builder::Flip;
 use nw_gpu::decode::{Compare, Decoded, Draw, Groups, IndexType, Op};
@@ -221,6 +221,44 @@ impl Canonical {
 }
 
 impl Batch {
+    /// Check provisional writes without changing accepted binding intent.
+    /// Canonical windows include holes and all aliases of a writable backing.
+    /// O(B log B + O + R) time, O(B) metadata; B <= 64, O <= 256.
+    /// R counts stage references, which may repeat the same binding.
+    fn fits_budget(
+        &self,
+        indices: &[usize],
+        ranges: &[(ByteRange, bool)],
+        incoming: OperationCost,
+        available: usize,
+    ) -> Result<bool, ScheduleError> {
+        if self.bindings.len() > MAX_BINDINGS {
+            return Err(ScheduleError::Capacity);
+        }
+        let mut writes = [false; MAX_BINDINGS];
+        for (write, binding) in writes.iter_mut().zip(&self.bindings) {
+            *write = binding.write;
+        }
+        for (&index, &(_, write)) in indices.iter().zip(ranges) {
+            *writes.get_mut(index).ok_or(ScheduleError::Invalid)? |= write;
+        }
+        let (raw, input, output) = canonical_bytes(
+            self.canonical
+                .iter()
+                .zip(writes)
+                .map(|(range, write)| (range.backing, range.start, range.end, write)),
+        )?;
+        let cost = operation_cost(&self.operations, &self.launches, &self.draws, None)?
+            .checked_add(incoming)?;
+        // prepare also caps both the raw binding sum and canonical windows
+        // before any payload allocation, even when aliases reduce input size.
+        Ok(raw <= MAX_BYTES
+            && input <= MAX_BYTES
+            && raw <= available / 3
+            && input <= available / 3
+            && cost.bytes(input, output)? <= available)
+    }
+
     /// The index of a binding of exactly `range`, adding one if no bound
     /// range overlaps it. `mark` is the number of bindings the batch held
     /// before the current command: new ranges join a nonempty batch only
@@ -620,6 +658,27 @@ impl Executor {
         ranges: &[(ByteRange, bool)],
         report: &mut Report,
     ) -> Result<Vec<usize>, Error> {
+        self.bind_ranges_cost(
+            scheduler,
+            batch,
+            command,
+            ranges,
+            OperationCost::default(),
+            report,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_ranges_cost(
+        &mut self,
+        scheduler: &mut Scheduler,
+        batch: &mut Batch,
+        command: usize,
+        ranges: &[(ByteRange, bool)],
+        incoming: OperationCost,
+        report: &mut Report,
+    ) -> Result<Vec<usize>, Error> {
+        let mut budget_refusal = false;
         for attempt in 0..2 {
             let mark = batch.bindings.len();
             let mut indices = Vec::with_capacity(ranges.len());
@@ -637,10 +696,15 @@ impl Executor {
                 }
             }
             if indices.len() == ranges.len() {
-                for (&index, &(_, write)) in indices.iter().zip(ranges) {
-                    batch.bindings[index].write |= write;
+                budget_refusal = !batch
+                    .fits_budget(&indices, ranges, incoming, scheduler.available_budget())
+                    .unwrap_or(false);
+                if !budget_refusal {
+                    for (&index, &(_, write)) in indices.iter().zip(ranges) {
+                        batch.bindings[index].write |= write;
+                    }
+                    return Ok(indices);
                 }
-                return Ok(indices);
             }
             batch.truncate(mark);
             if attempt == 0 {
@@ -649,7 +713,11 @@ impl Executor {
         }
         Err(Error::Unsupported {
             command,
-            what: "overlapping or oversized ranges within one command",
+            what: if budget_refusal {
+                "command byte budget"
+            } else {
+                "overlapping or oversized ranges within one command"
+            },
         })
     }
 
@@ -707,7 +775,13 @@ impl Executor {
             });
         }
         let control = resources.control(command, &lowered, launch.user_data())?;
-        let indices = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let cost =
+            OperationCost::compute(control.len(), matches!(launch.groups, Groups::Indirect(_)))
+                .map_err(|_| Error::Unsupported {
+                    command,
+                    what: "command byte budget",
+                })?;
+        let indices = self.bind_ranges_cost(scheduler, batch, command, &ranges, cost, report)?;
         let groups = match launch.groups {
             Groups::Direct(g) => GuestGroups::Direct(g),
             Groups::Indirect(_) => GuestGroups::Indirect(indices[buffers]),
@@ -877,6 +951,17 @@ impl Executor {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let pixel_control = pr.control(command, &pixel, p.user_data())?;
+        let command_cost = runs
+            .iter()
+            .try_fold(OperationCost::default(), |total, (_, mesh, control)| {
+                total.checked_add(OperationCost::draw(
+                    control.len(),
+                    pixel_control.len(),
+                    mesh.as_ref().map_or(0, |mesh| mesh.records.len()),
+                    scissor,
+                )?)
+            })
+            .map_err(|_| unsupported("command byte budget"))?;
         let command_work =
             runs.iter()
                 .try_fold(DrawWork::default(), |total, (module, mesh, _)| {
@@ -905,7 +990,8 @@ impl Executor {
         {
             self.flush(scheduler, batch, command, report)?;
         }
-        let bound = self.bind_ranges(scheduler, batch, command, &ranges, report)?;
+        let bound =
+            self.bind_ranges_cost(scheduler, batch, command, &ranges, command_cost, report)?;
         // Binding can only leave this batch unchanged or flush it. Either
         // case has no more work than the preflight just accepted.
         batch.draw_work = batch

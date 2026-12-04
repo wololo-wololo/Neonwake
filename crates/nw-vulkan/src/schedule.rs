@@ -6,6 +6,12 @@ use nw_memory::{BackingId, ByteRange, Completion, CpuLease, Mapping, Memory, Pub
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod cost;
+#[cfg(test)]
+use cost::draw_image_bytes;
+use cost::include_draw_extent;
+pub(crate) use cost::{OperationCost, canonical_bytes, operation_cost};
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -919,27 +925,11 @@ fn validate_operations(plan: &Plan) -> Result<Option<[u32; 2]>, Error> {
                 validate_draw(d, slice)?;
                 // This pass visits at most MAX_OPERATIONS admitted operations.
                 // Repeated references share images, but still count as work.
-                let size = extent.get_or_insert([1, 1]);
-                let [x, y, width, height] = d.scissor;
-                if width != 0 && height != 0 {
-                    size[0] = size[0].max(x.checked_add(width).ok_or(Error::Invalid)?);
-                    size[1] = size[1].max(y.checked_add(height).ok_or(Error::Invalid)?);
-                }
+                include_draw_extent(&mut extent, d.scissor)?;
             }
         }
     }
     Ok(extent)
-}
-
-/// One raw-color and one coverage image, charged once for the admitted extent.
-fn draw_image_bytes(extent: Option<[u32; 2]>) -> Result<usize, Error> {
-    match extent {
-        None => Ok(0),
-        Some([width, height]) => (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(16 + 2))
-            .ok_or(Error::Capacity),
-    }
 }
 
 /// A draw's stages, target, scissor, viewport and indices are consistent
@@ -1249,46 +1239,13 @@ impl<D: Driver> Core<D> {
             .filter(|(_, output)| **output)
             .map(|(input, _)| input.len())
             .sum();
-        let extra: usize = operations
-            .iter()
-            .map(|op| match op {
-                Operation::Draw { arguments, .. } => {
-                    64 * 64 * 4 + if arguments.is_some() { 40 } else { 0 }
-                }
-                Operation::DispatchIndirect { .. } => 40,
-                // The control buffer, and an indirect guard with its readback.
-                Operation::Guest { launch } => plan.guest.launches.get(*launch).map_or(0, |l| {
-                    l.control.len() * 4
-                        + if matches!(l.groups, GuestGroups::Indirect(_)) {
-                            40
-                        } else {
-                            0
-                        }
-                }),
-                // The control buffers; the batch's draw images are charged
-                // once below.
-                Operation::GuestDraw { draw } => plan.guest.draws.get(*draw).map_or(0, |d| {
-                    (d.vertex.control.len()
-                        + d.pixel.control.len()
-                        + d.mesh.as_ref().map_or(0, |m| m.records.len()))
-                        * 4
-                }),
-                Operation::Walk { .. } => {
-                    // Atlas, table words/encoding/device copy, and guard/device/
-                    // CPU readback. Metadata and allocation padding are separate.
-                    bytes + plan.table.as_ref().map_or(0, |t| t.words.len() * 4 * 3) + 60
-                }
-                _ => 0,
-            })
-            .sum();
-        // One color and one depth image shared by the batch's draws: 16 and
-        // 2 bytes a pixel.
-        let images = draw_image_bytes(plan.draw_extent())?;
-        let bytes = bytes
-            .checked_mul(3)
-            .and_then(|b| b.checked_add(output.checked_mul(2)?))
-            .and_then(|b| b.checked_add(extra)?.checked_add(images))
-            .ok_or(Error::Capacity)?;
+        let cost = operation_cost(
+            operations,
+            &plan.guest.launches,
+            &plan.guest.draws,
+            plan.table.as_ref().map(|table| (bytes, table.words.len())),
+        )?;
+        let bytes = cost.bytes(bytes, output)?;
         if bytes > self.budget.saturating_sub(self.stats.live_bytes) {
             return Err(Error::Capacity);
         }
@@ -1640,6 +1597,10 @@ impl Scheduler {
     }
     pub fn stats(&self) -> Stats {
         self.core.stats
+    }
+    /// Internal builder admission only; no allocation or ownership is reserved.
+    pub(crate) fn available_budget(&self) -> usize {
+        self.core.budget.saturating_sub(self.core.stats.live_bytes)
     }
     /// Nonblocking shutdown. Timeout retains every live resource; call again
     /// after progress. Dropping does not publish or manufacture completion.

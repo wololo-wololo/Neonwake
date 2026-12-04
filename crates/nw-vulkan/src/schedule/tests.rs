@@ -2,6 +2,121 @@ use super::*;
 use nw_memory::{Backend, GuestVa, Protection};
 
 #[test]
+fn logical_cost_counts_canonical_windows_and_provisional_writes_at_bounded_sizes() {
+    for count in [1, 8, 64] {
+        // Repeated aliases, holes, multiple identities and mixed write intent.
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                let start = (i / 8 * 16 + i % 2 * 4) as u64;
+                (i % 4, start, start + 4, i % 7 == 0)
+            })
+            .collect();
+        let visits = std::cell::Cell::new(0);
+        let result = canonical_bytes(
+            entries
+                .iter()
+                .copied()
+                .inspect(|_| visits.set(visits.get() + 1)),
+        )
+        .unwrap();
+        // Independent byte enumeration finds each backing's allocated window;
+        // gaps still cost storage, and any output makes the entire window readback.
+        let (mut input, mut output) = (0, 0);
+        for id in 0..4 {
+            let occupied: Vec<_> = (0..256u64)
+                .filter(|byte| {
+                    entries
+                        .iter()
+                        .any(|&(key, start, end, _)| key == id && (start..end).contains(byte))
+                })
+                .collect();
+            if let (Some(first), Some(last)) = (occupied.first(), occupied.last()) {
+                let len = (last - first + 1) as usize;
+                input += len;
+                if entries.iter().any(|&(key, _, _, write)| key == id && write) {
+                    output += len;
+                }
+            }
+        }
+        assert_eq!(result, (count * 4, input, output));
+        assert_eq!(visits.get(), count);
+        let operations: Vec<_> = (0..count)
+            .map(|i| Operation::Draw {
+                vertices: 0,
+                target: 1,
+                arguments: (i % 2 == 0).then_some(2),
+            })
+            .collect();
+        let cost = operation_cost(&operations, &[], &[], None).unwrap();
+        assert_eq!(
+            cost.bytes(input, output).unwrap(),
+            input * 3 + output * 2 + count * 16384 + count.div_ceil(2) * 40
+        );
+        eprintln!("logical cost: {count} canonical visits, {count} operation visits");
+    }
+    let visits = std::cell::Cell::new(0);
+    assert_eq!(
+        canonical_bytes(
+            std::iter::repeat((0, 0, 4, false)).inspect(|_| visits.set(visits.get() + 1))
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(visits.get(), MAX_BINDINGS + 1);
+    assert!(matches!(
+        operation_cost(
+            &vec![
+                Operation::Fill {
+                    target: 0,
+                    value: 0
+                };
+                MAX_OPERATIONS + 1
+            ],
+            &[],
+            &[],
+            None
+        ),
+        Err(Error::Capacity)
+    ));
+}
+
+#[test]
+fn logical_cost_checks_auxiliary_arithmetic_and_combined_scratch() {
+    let a = OperationCost::draw(2, 3, 5, [0, 0, 100, 1]).unwrap();
+    let b = OperationCost::draw(7, 11, 13, [0, 0, 1, 100]).unwrap();
+    assert_eq!(a.bytes(0, 0).unwrap(), 40 + 1800);
+    assert_eq!(a.checked_add(b).unwrap().bytes(0, 0).unwrap(), 164 + 180000);
+    assert_eq!(
+        OperationCost::draw(0, 0, 0, [u32::MAX, u32::MAX, 0, 1])
+            .unwrap()
+            .bytes(0, 0),
+        Ok(18)
+    );
+    assert!(matches!(
+        OperationCost::draw(0, 0, 0, [u32::MAX, 0, 1, 1]),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        OperationCost::draw(usize::MAX, 1, 0, [0; 4]),
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        OperationCost::compute(usize::MAX, true),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(OperationCost::compute(4, true).unwrap().bytes(8, 4), Ok(88));
+    assert_eq!(
+        OperationCost::default().bytes(usize::MAX, 0),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        OperationCost::default().bytes(0, usize::MAX),
+        Err(Error::Capacity)
+    );
+    assert_eq!(canonical_bytes([(0, 4, 4, true)]), Err(Error::Invalid));
+    assert_eq!(canonical_bytes([(0, 8, 4, true)]), Err(Error::Invalid));
+}
+
+#[test]
 fn cpu_readmission_requires_fresh_health_publication_and_retirement() {
     for failure in 0..4 {
         let (memory, binding, _) = fixture(Backend::Model);

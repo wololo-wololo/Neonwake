@@ -1688,3 +1688,54 @@ fn mesh_byte_budget_splits_individually_admissible_commands() {
     }
     assert!(ran > 0, "no device exercised mesh byte-budget splitting");
 }
+
+/// A later transfer must account for mesh records already retained by the
+/// batch, even though the transfer adds no control or launch-record bytes.
+#[test]
+#[ignore = "requires Vulkan, VK_EXT_mesh_shader and synchronization validation"]
+fn mesh_byte_budget_splits_before_a_later_transfer() {
+    let m = ngg_memory();
+    const FILL_BYTES: usize = 32 * 1024;
+    let range = ByteRange::new(GuestVa(LARGE), FILL_BYTES as u64).unwrap();
+    let backing = m.allocate(FILL_BYTES).unwrap();
+    m.map(range, backing, 0, Protection::ReadWrite).unwrap();
+    let mut ran = 0;
+    for device in 0..nw_vulkan::discover().unwrap().len() {
+        let Ok(mut scheduler) = Scheduler::new(m.clone(), device, 2, 256 << 10) else {
+            continue;
+        };
+        if scheduler.mesh_shaders().is_err() {
+            continue;
+        }
+        clear_target(&m);
+        m.write_exact(GuestVa(LARGE), &vec![0; FILL_BYTES]).unwrap();
+        let words = [
+            ngg_listed(128, 32),
+            fill(LARGE, 0x1234_abcd, FILL_BYTES as u32),
+        ]
+        .concat();
+        let report = Executor::new(scheduler.device_waves())
+            .execute(&mut scheduler, &decode_graphics(&m, &words))
+            .unwrap_or_else(|error| panic!("device {device}: {error:?}"));
+        assert_eq!(
+            (report.mesh_draws, report.transfers, report.tokens.len()),
+            (1, 1, 2)
+        );
+        assert_eq!(read(&m, TARGET, PIXELS), ngg_strips_expected());
+        assert_eq!(
+            read(&m, LARGE, FILL_BYTES / 4),
+            vec![0x1234_abcd; FILL_BYTES / 4]
+        );
+        assert_eq!(scheduler.stats().published, 2);
+        assert_eq!(scheduler.stats().live_batches, 0);
+        assert_eq!(m.stats().unwrap().pending_publications, 0);
+        assert!(scheduler.validation_messages().is_empty());
+        scheduler.finish().unwrap();
+        assert_eq!(scheduler.retained_device_objects(), 0);
+        ran += 1;
+    }
+    assert!(
+        ran > 0,
+        "no device exercised transfer admission after a mesh draw"
+    );
+}
