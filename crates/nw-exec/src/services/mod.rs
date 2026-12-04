@@ -23,8 +23,11 @@ mod preflight;
 mod process_exit;
 mod queued;
 mod reads;
+pub mod save_data;
+pub mod save_store;
 mod session;
 mod signature;
+pub mod support;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
@@ -49,6 +52,7 @@ pub use preflight::{
 };
 pub use process_exit::MAX_PROCESS_EXIT_CALLBACKS;
 pub use reads::{ReadLimits, ReadPath};
+pub(crate) use session::validate_run_request;
 pub use session::{
     GuestFailure, InitializedEntry, RunLimits, StartupError, StartupFailure,
     run_initialized_machine_session, run_initialized_machine_session_reported, run_machine_session,

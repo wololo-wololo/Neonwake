@@ -70,6 +70,8 @@ macro_rules! corpus {
                     memory.protect(old, Protection::ReadWrite),
                     Err(Error::StaleMapping)
                 );
+                assert_eq!(memory.protection(old), Err(Error::StaleMapping));
+                assert_eq!(memory.protection(new), Ok(Protection::Read));
                 memory.unmap(new).unwrap();
                 memory.free(backing).unwrap();
                 let replacement = memory.allocate(8).unwrap();
@@ -87,11 +89,13 @@ macro_rules! corpus {
                 let m = memory
                     .map(range(20, 8), backing, 0, Protection::Read)
                     .unwrap();
+                assert_eq!(memory.protection(m), Ok(Protection::Read));
                 assert_eq!(
                     memory.lease(m).unwrap().write(GuestVa(20), &[9]),
                     Err(Error::Permission)
                 );
                 memory.protect(m, Protection::ReadWrite).unwrap();
+                assert_eq!(memory.protection(m), Ok(Protection::ReadWrite));
                 let mut lease = memory.lease(m).unwrap();
                 assert_eq!(lease.write(GuestVa(27), &[1, 2]), Err(Error::OutOfBounds));
                 assert_eq!(lease.backing_version().unwrap().1, 0);
@@ -100,6 +104,7 @@ macro_rules! corpus {
                 assert_eq!(bytes, [0; 8]);
                 drop(lease);
                 memory.protect(m, Protection::None).unwrap();
+                assert_eq!(memory.protection(m), Ok(Protection::None));
                 assert_eq!(
                     memory.lease(m).unwrap().read(GuestVa(20), &mut [0]),
                     Err(Error::Permission)

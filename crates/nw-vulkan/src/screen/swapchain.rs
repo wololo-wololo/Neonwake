@@ -6,7 +6,7 @@ use super::WindowScreen;
 use super::record::Transfer;
 use crate::Error;
 use crate::display::{Attributes, FlipId, Frame, PixelFormat};
-use crate::gpu::{Buffer, Object};
+use crate::gpu::{Buffer, Call, Object, injected};
 
 pub(super) struct Chain {
     pub(super) handle: vk::SwapchainKHR,
@@ -86,8 +86,8 @@ impl WindowScreen {
             self.wait_slot(index)?;
         }
         let count = match caps.max_image_count {
-            0 => caps.min_image_count + 1,
-            max => (caps.min_image_count + 1).min(max),
+            0 => caps.min_image_count.saturating_add(1),
+            max => caps.min_image_count.saturating_add(1).min(max),
         };
         let old = self.chain.take();
         let info = vk::SwapchainCreateInfoKHR::default()
@@ -121,7 +121,10 @@ impl WindowScreen {
                 self.stats.out_of_date += 1;
                 return Ok(false);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                self.stale = true;
+                return Err(e.into());
+            }
         };
         self.stats.recreated += u64::from(replaced);
         // Stored at once, so that teardown destroys it if a later step fails.
@@ -131,6 +134,10 @@ impl WindowScreen {
             extent: caps.current_extent,
             format,
         });
+        // Until its images are known, the swapchain must be replaced before
+        // use, even when the one it replaced was not stale.
+        self.stale = true;
+        injected(Call::SwapchainImages)?;
         // SAFETY: `handle` is a live swapchain of this device.
         let images = unsafe { self.swapchain_fns.get_swapchain_images(handle) }?;
         if let Some(chain) = &mut self.chain {

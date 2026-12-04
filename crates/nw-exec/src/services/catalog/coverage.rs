@@ -819,6 +819,8 @@ fn catalog_binds_implemented_weak_references_and_never_proves_absence() {
         assert_eq!(summary.unresolved_symbols, usize::from(!bound));
         assert_eq!(summary.absent_weak_symbols, 0);
         let catalog = build(&[MODULE], &[], &[]).unwrap();
+        let main = &plan.modules()[0];
+        let target = main.layout().placement().bias + main.metadata().relocations()[0].target;
         let result = checked(&inputs).link_diagnostic_with_services(
             Default::default(),
             tls::NoTls,
@@ -827,10 +829,19 @@ fn catalog_binds_implemented_weak_references_and_never_proves_absence() {
         );
         if bound {
             let image = result.unwrap();
-            assert!(matches!(
-                image.bindings()[1],
-                nw_loader::container::binding::Resolution::Service { .. }
-            ));
+            let nw_loader::container::binding::Resolution::Service { entry, .. } =
+                image.bindings()[1]
+            else {
+                panic!("{:?}", image.bindings()[1]);
+            };
+            // The weak reference's JUMP_SLOT holds the service entry.
+            let mut word = [0; 8];
+            image
+                .memory()
+                .read_exact(GuestVa(target), &mut word)
+                .unwrap();
+            assert_eq!(u64::from_le_bytes(word), entry.0);
+            assert!(entry.0 >= 0x6000_0000);
             image.close().unwrap();
         } else {
             assert_eq!(

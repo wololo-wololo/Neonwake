@@ -34,6 +34,12 @@ pub enum Call {
         expect(dead_code, reason = "Windows presentation check only")
     )]
     PresentWait,
+    /// The image query of a new swapchain.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "Windows presentation check only")
+    )]
+    SwapchainImages,
     Finish,
     Flush,
     Invalidate,

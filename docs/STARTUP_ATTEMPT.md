@@ -3,16 +3,21 @@
 On Windows x64, build `neonwake`, then run:
 
 ```text
-neonwake startup-check [--providers <manifest>] <main-file> [companion-files...]
+neonwake startup-check [--providers <manifest>] [--program-name <argv0>] <main-file> [companion-files...]
 ```
 
 This command checks how far the supplied files reach in the existing diagnostic
-loader. It does not execute guest instructions. A successful worker protocol is
+loader. It does not execute guest instructions. The separate, explicitly selected
+`startup-run --deferred-stops` diagnostic executes them under deferred stops; see
+[BOUNDED_STARTUP.md](BOUNDED_STARTUP.md). A successful worker protocol is
 distinct from a successful game launch: the public command returns 3 (untested)
 for every completed admission result, including a successfully linked diagnostic
 image. Zero or more than 16 inputs returns usage error 2. Other hosts explicitly
-report unsupported containment. `--providers` is recognized only as the first
-argument and needs a manifest path and at least one input; otherwise usage error 2.
+report unsupported containment. `--providers` and `--program-name` are recognized
+only before the first input, each at most once and in either order; each needs a
+value and at least one input must follow. Otherwise usage error 2. The program
+name must be at most 4,096 printable ASCII bytes; an empty name is explicit
+and gives an empty process name, as an empty `argv[0]` does in the FreeBSD CRT.
 
 The parent launches its own installed executable through
 [`nw_host::worker`](WORKER_CONTAINMENT.md), with a 60-second observation deadline
@@ -62,16 +67,31 @@ construction rule such as an incomplete family, undeclared coverage or a
 conflicting association). A catalog that conflicts with the supplied guests is
 reported by the link as `services-refused`.
 
+The manifest may also name [runtime data objects](RUNTIME_DATA_IMPORTS.md).
+With any manifest the worker fills 64 stack-guard bytes from the host system
+random generator after reading it and before parsing it, and passes `--program-name` as the explicit `argv[0]`; it never derives one from
+an input path. Without `--program-name`, a process-name object refuses as
+`catalog-refused`; a failed random draw reports `entropy-unavailable` before any
+module input. Objects are laid out at the explicit diagnostic base `0x20000000`,
+also inside the first 4 GiB slot, and allocated only if one binds.
+
 The parent requires normal observed exit 0, no termination request, both output
 streams closed, zero discarded bytes, empty stderr, and one exact versioned
-112-byte `NWSTART3` record with checked codes, a provider flag matching the request,
-an attribute gate code and bounded, mutually consistent counts (for example,
+160-byte `NWSTART5` record with checked codes, a provider flag matching the request,
+an attribute gate code in byte 11, program-name/entropy flags in bytes 12–13,
+an admission preview code in byte 14, a weak gate code in byte 15, and bounded,
+mutually consistent counts (for example,
 uncovered records never exceed missing ones, preflight weak rows never exceed the
-unresolved, catalog-bound and proven-absent rows together, and admitted attribute
-records equal raw ones exactly when the gate is `admitted`). It never echoes arbitrary worker
+unresolved, catalog-bound and proven-absent rows together, admitted attribute
+records equal raw ones exactly when the gate is `admitted`, and weak bound and
+blocked counts are zero unless the strict plan was evaluated, that is, unless the
+weak gate is `classified` or `absent-weak-use`). The record
+passes only from the worker to its own parent, which is the same executable, so
+the weak gate keeps the 112-byte `NWSTART3` size and version. It never echoes arbitrary worker
 output or OS error text. The JSON contains only the admission phase, reason,
-aggregate counts, provider mode (`none` or `manifest`), cleanup result and
-explicit zero guest instructions. Names,
+aggregate counts, provider mode (`none` or `manifest`), `guard_entropy`
+(`host` only after a successful host draw, else `none`), `program_name` (`explicit` or `none`,
+never the name), cleanup result and explicit zero guest instructions. Names,
 paths, addresses, registers, hashes and input bytes are not emitted. Deadline,
 abnormal exit and incomplete protocol remain distinct failures to obtain evidence.
 
@@ -80,19 +100,43 @@ providers before coverage), `raw_attribute_records`, `unresolved_weak_records`,
 `uncovered_dependency_records` (missing-provider records the catalog does not
 supply), `unresolved_symbol_requirements` (undefined, non-null requirements with
 no exact guest candidate and no catalog provider, including weak and unsupported
-rows) and `catalog_bound_symbol_requirements`. The last three use the link's own
-coverage and service-binding rules. Without a manifest, or when the catalog refuses
+rows), `catalog_bound_symbol_requirements` (catalog services),
+`support_bound_symbol_requirements` (the catalog-bound requirements whose
+provider is a [support service](SUPPORT_IMPORTS.md), never more than the
+catalog-bound ones), and `catalog_bound_object_requirements` (catalog data
+objects). The remaining summary counts use the link's own coverage and
+service-binding rules. Without a manifest, or when the catalog refuses
 the guest set as a conflict, no coverage applies: uncovered equals missing and no
-symbol is catalog-bound. Counts stay zero for a phase that was not reached.
+symbol is catalog- or support-bound. Counts stay zero for a phase that was not reached.
 
 The [attribute and weak policy](ATTRIBUTE_WEAK_POLICY.md) is reported from the
 link's own classifiers, independently of the dependency gate: `attribute_gate`
 (`admitted`, `not-evaluated` or the first refusal code), `admitted_attribute_records`,
-`weak_bound_records` (weak definitions, weak-involved exact candidates and
-catalog-bound weak references), `weak_absent_records` (proven-absent weak
-functions resolving to zero) and `weak_blocked_records` (weak rows still refused).
-A link that passes the dependency gate and then refuses an attribute reports
-reason `attributes-refused`.
+`weak_gate`, `weak_bound_records` (weak definitions, weak-involved exact
+candidates and catalog-bound weak references), `weak_absent_records`
+(proven-absent weak functions resolving to zero) and `weak_blocked_records` (weak
+rows still refused). `weak_gate` is `classified` when the strict binding plan
+classified every row and every relocation use of a proven-absent weak symbol is
+one the link admits; `absent-weak-use` when such a use would be refused (the
+counts are kept); `weak-binding-limit` or `weak-binding-allocation` when the
+strict plan itself refused, with bound and blocked counts unknown and reported as
+zero; and `not-evaluated` when an earlier phase stopped. A refused weak
+classification is therefore never read as "no weak rows". The worker refuses
+with `linkage-invariant` if the strict plan and the coverage summary disagree on
+proven-absent rows; the proven-absent count itself comes from the coverage
+summary and is reported with every gate, so that record still decodes. A link that passes the dependency gate and then refuses an
+attribute reports reason `attributes-refused`; one that refuses an absent-weak
+use reports `patches-refused`.
+
+The [startup owner's](STARTUP_OWNERSHIP.md) admission rules are projected onto the
+declared layout before linking, because the real inputs cannot link yet:
+`admission_preview` (`within-profile`, `code-limit`, `split-code`, a
+`parameter-*` refusal or `not-evaluated`), `executable_loads` and `executable_bytes` (initialized bytes of
+executable LOADs), and the main module's `process_parameter_bytes` and
+`relocated_parameter_fields` (both zero when absent or refused). The preview uses
+the default code limits. It is not admission: final views, live permissions,
+relocated values, catalog tokens, pool placement and capacity need a linked image,
+and the diagnostic link here is still closed before any execution gate.
 
 ## Work and memory bounds
 
@@ -103,6 +147,9 @@ detection. Plans borrow these buffers. Inspecting counts makes one linear pass
 over the retained module, dependency and symbol records. A manifest adds an
 O(B) read of at most 1 MiB, its parse and catalog construction (see
 [the costs](DEPENDENCY_COVERAGE.md#costs)), and one guest check and summary pass.
+The admission preview reparses each input's headers and reads at most two 64 KiB
+parameter envelopes per module, then makes one pass over LOADs and one
+relocation scan per envelope.
 
 The command inherits the loader's bounded metadata inspection, sorted linkage
 indexes, strict binding and relocation costs; see

@@ -632,6 +632,7 @@ fn authorization_requests_never_produce_a_code_or_token() {
         let neg = (-1i64) as u64;
         r.extend([
             g.call(Service::NpAuthCodeGet, &[code_id, p, 0, out]),
+            // `code_id` was already consumed above, so this returns INVALID_ARGUMENT.
             g.call(Service::NpAuthCodeGet, &[code_id, p, out, 0]),
             g.call(Service::NpAuthCodeGet, &[neg, p, out, out]),
             g.call(Service::NpAuthRequestPoll, &[neg, OUT]),
@@ -676,6 +677,41 @@ fn authorization_requests_never_produce_a_code_or_token() {
     assert_eq!(polled, [np::SIGNED_OUT, np::SIGNED_OUT]);
     assert!(untouched, "no code, issuer or token bytes are produced");
     assert_eq!(d.dispatcher.network_live(), (0, 0, AUTH_REQUESTS - 1));
+}
+
+/// Only the code output is checked: a null issuer pointer on an unused
+/// request still consumes it and defers the signed-out result, while a null
+/// code output refuses without consuming the request.
+#[test]
+fn a_null_issuer_is_not_checked_but_a_null_code_is() {
+    let mut d = Driver::new();
+    let (results, polled) = d.solo(|g| {
+        let c = g.create_param(auth::REQUEST_PARAM_SIZE);
+        let id = g.call(Service::NpAuthRequestCreate, &[c]).unwrap() as u64;
+        let id2 = g.call(Service::NpAuthRequestCreate, &[c]).unwrap() as u64;
+        let p = g.param(auth::CODE_PARAM_SIZE, 1, &[ROM, ROM]);
+        g.fill(OUT, 16);
+        let r = [
+            g.call(Service::NpAuthCodeGet, &[id, p, 0, OUT]),
+            g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
+            g.call(Service::NpAuthCodeGet, &[id, p, OUT, 0]),
+            g.call(Service::NpAuthRequestPoll, &[id, OUT + 8]),
+            g.call(Service::NpAuthCodeGet, &[id2, p, OUT, HOLE]),
+        ];
+        (r, (g.bytes(OUT, 8), g.word32(OUT + 8)))
+    });
+    assert_eq!(
+        results.map(Result::unwrap),
+        [
+            code(auth::INVALID_ARGUMENT),
+            code(auth::INVALID_ID),
+            0,
+            0,
+            0
+        ]
+    );
+    assert_eq!(polled, (vec![FILL; 8], np::SIGNED_OUT));
+    assert_eq!(d.dispatcher.network_live(), (0, 0, 2));
 }
 
 /// Timeout coverage: no network call ever blocks or waits for time. Each
@@ -915,13 +951,14 @@ fn network_families_must_be_bound_whole_in_one_scope() {
 
 #[test]
 fn the_manifest_selects_network_services_by_name() {
-    // Every service, core and network, round-trips through its unique name.
+    // Every service, core, network and support, round-trips through its
+    // unique name.
     let mut names = std::collections::BTreeSet::new();
     for service in Service::each() {
         assert!(names.insert(service.name()), "{service:?}");
         assert_eq!(Service::from_name(service.name().as_bytes()), Some(service));
     }
-    assert_eq!(names.len(), Service::ALL.len() + Service::NETWORK.len());
+    assert_eq!(names.len(), Service::each().count());
     let text = b"service NetStateGet net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";
     assert!(manifest::parse(text, 1 << 20).is_ok());
     let partial = b"service NetCallbackCheck net 0x101 net 0x1 ABCDEFGHIJK\nmodule net 0x101\n";

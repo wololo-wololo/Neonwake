@@ -55,6 +55,7 @@ dependencies = [
  "nw-exec",
  "nw-gpu",
  "nw-host",
+ "nw-kernel",
  "nw-loader",
  "nw-memory",
  "nw-replay",

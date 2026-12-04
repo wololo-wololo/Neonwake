@@ -197,9 +197,12 @@ impl Service {
 /// Every guest check runs before any change; a topology change runs as one
 /// [`Coordinator::edit_service`] transaction; an output is checked before
 /// the change and written after it. `Err` ends the session: a host failure,
-/// a guest pointer fault, or a refusal of behaviour outside the subset
-/// (`UnsupportedProfile`, `Limit`). O(log N + k) planning for N areas and k
-/// touched, plus the edit's O(M log M) refreeze for M mappings.
+/// a guest pointer fault, a refusal of behaviour outside the subset
+/// (`UnsupportedProfile`, `Limit`), or `Busy` when another owner holds
+/// memory the change needs (no canonical change; the session driver then
+/// ends the coordinator with `Busy`).
+/// O(log N + k) planning for N areas and k touched, plus the edit's
+/// O(M log M) refreeze for M mappings.
 pub(super) fn serve<P: MemoryPort + 'static>(
     vm: &mut Vm,
     coordinator: &Coordinator<P>,
@@ -217,8 +220,7 @@ pub(super) fn serve<P: MemoryPort + 'static>(
     let plan = match plan(vm, coordinator, sealed, service, &args)? {
         Ok(plan) => plan,
         Err(Refusal::Guest(errno)) => Plan::Answer(Err(errno)),
-        Err(Refusal::Unsupported) => return Err(Error::UnsupportedProfile),
-        Err(Refusal::Limit) => return Err(Error::Limit),
+        Err(refusal) => return Err(stop(refusal)),
     };
     match plan {
         Plan::Answer(answer) => Ok(answer.unwrap_or_else(code)),
@@ -228,8 +230,7 @@ pub(super) fn serve<P: MemoryPort + 'static>(
             // the change touches is refused rather than undone afterwards.
             let refused = match vm.audit(Some(&change)) {
                 Err(error) => Some(Error::Memory(error)),
-                Ok(Err(Refusal::Limit)) => Some(Error::Limit),
-                Ok(Err(_)) => Some(Error::UnsupportedProfile),
+                Ok(Err(refusal)) => Some(stop(refusal)),
                 Ok(Ok(())) => out.and_then(|(at, _)| {
                     match coordinator.service(sealed, |access| access.check(GuestVa(at), 8, true)) {
                         Err(error) => Some(error),
@@ -244,23 +245,33 @@ pub(super) fn serve<P: MemoryPort + 'static>(
                 let _ = vm.abandon(change);
                 return Err(error);
             }
-            if vm.needs_edit(&change) {
+            // A refusal from `apply` made no canonical change and freed its
+            // backing, so the edit itself ends cleanly and refreezes. `Busy`
+            // (another owner holds the memory) cannot be answered to the
+            // guest and no caller retries a call, so the session driver
+            // still stops and the coordinator ends failed with `Busy`, a
+            // typed stop rather than a failed edit.
+            let applied = if vm.needs_edit(&change) {
                 let mut pending = Some(change);
                 let edited = coordinator.edit_service(sealed, |memory| {
                     let change = pending.take().ok_or(Error::Host)?;
                     Ok(vm.apply(memory, change)?)
                 });
-                if let Err(error) = edited {
-                    // Refused before the edit ran (`apply` frees its own).
-                    if let Some(change) = pending {
-                        let _ = vm.abandon(change);
+                match edited {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        // Refused before the edit ran (`apply` frees its own).
+                        if let Some(change) = pending {
+                            let _ = vm.abandon(change);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             } else {
                 let memory = vm.memory().clone();
-                vm.apply(&memory, change)?;
-            }
+                vm.apply(&memory, change)?
+            };
+            applied.map_err(stop)?;
             if let Some((at, value)) = out {
                 coordinator.service(sealed, |access| {
                     access.write(GuestVa(at), &value.to_le_bytes())
@@ -268,6 +279,15 @@ pub(super) fn serve<P: MemoryPort + 'static>(
             }
             Ok(0)
         }
+    }
+}
+
+/// The session error for a refusal that is not a guest error.
+fn stop(refusal: Refusal) -> Error {
+    match refusal {
+        Refusal::Limit => Error::Limit,
+        Refusal::Busy => Error::Busy,
+        Refusal::Guest(_) | Refusal::Unsupported => Error::UnsupportedProfile,
     }
 }
 

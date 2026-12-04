@@ -455,6 +455,19 @@ impl Memory {
             }
         }
     }
+    /// The size of a live backing: `UnknownBacking` once it was freed, so an
+    /// owner can check a backing it records before mapping it. Grants no
+    /// byte access. O(log B) for B backings.
+    pub fn backing_size(&self, id: BackingId) -> Result<usize, Error> {
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        s.backings
+            .get(&id)
+            .map(|b| b.size)
+            .ok_or(Error::UnknownBacking)
+    }
     pub fn free(&self, id: BackingId) -> Result<(), Error> {
         let mut s = lock(&self.0.space)?;
         let b = s.backings.get(&id).ok_or(Error::UnknownBacking)?;
@@ -550,6 +563,22 @@ impl Memory {
             Some(Slot::Pending(p)) if *p == m => Err(Error::Busy),
             _ => Err(Error::StaleMapping),
         }
+    }
+    /// The mapping's current protection, as copies check it. A read of the live
+    /// table, not a retained declaration: a later `protect` changes the answer.
+    /// O(log n). A stale or pending mapping is refused like other lookups.
+    pub fn protection(&self, mapping: Mapping) -> Result<Protection, Error> {
+        let s = lock(&self.0.space)?;
+        if s.closing {
+            return Err(Error::Shutdown);
+        }
+        Ok(
+            match Self::entry(&s, mapping)?.protection.load(Ordering::Acquire) {
+                0 => Protection::None,
+                1 => Protection::Read,
+                _ => Protection::ReadWrite,
+            },
+        )
     }
     /// O(log n) lookup. Cross-mapping copies use read_exact/write_exact.
     pub fn resolve(&self, range: ByteRange) -> Result<Mapping, Error> {

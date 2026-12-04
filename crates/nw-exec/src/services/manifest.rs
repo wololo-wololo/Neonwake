@@ -8,7 +8,7 @@
 //! linked image keep borrowing those bytes until the process exits.
 use super::{
     MAX_NAME, MAX_PROVIDERS, ProviderKey, Registry, RegistryError, Service,
-    catalog::{Catalog, Coverage, ElfCoverage, GuestNeeded},
+    catalog::{Catalog, Coverage, DataObject, ElfCoverage, GuestNeeded, ObjectValues},
 };
 use nw_loader::container::{linkage::is_nid, sparse::linked::services::Error};
 use std::{fmt, ops::Range};
@@ -27,7 +27,7 @@ pub enum Refusal {
     Directive,
     /// Wrong number of fields for the directive.
     Arity,
-    /// An unknown service name.
+    /// An unknown service or data object name.
     Service,
     /// An empty or overlong module, library or SONAME.
     Name,
@@ -142,6 +142,16 @@ fn duplicate<T, K: Ord>(
 /// allocation-free counting pass checks line, entry and association caps before
 /// any entry storage is reserved. `workspace` bounds the catalog's own charge.
 pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestError> {
+    parse_with(text, workspace, ObjectValues::default())
+}
+/// As `parse`, with the explicit initial values that `object` directives need
+/// (docs/RUNTIME_DATA_IMPORTS.md). An `object` line whose value is absent
+/// refuses with `ManifestError::Catalog(Error::Unsupported)`.
+pub fn parse_with(
+    text: &'static [u8],
+    workspace: usize,
+    values: ObjectValues<'_>,
+) -> Result<Catalog, ManifestError> {
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(refuse(0, Refusal::Limit));
     }
@@ -161,7 +171,7 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
         let count = match fields.next() {
             None => continue,
             Some(t) if t.starts_with(b"#") => continue,
-            Some(b"service") => &mut services,
+            Some(b"service" | b"object") => &mut services,
             Some(b"module") => &mut modules,
             Some(b"guest-needed") => &mut guests,
             Some(b"elf") => {
@@ -191,8 +201,13 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
         };
         let mut next = || fields.next().ok_or(refuse(line, Refusal::Arity));
         match directive {
-            b"service" => {
-                let service = Service::from_name(next()?).ok_or(refuse(line, Refusal::Service))?;
+            b"service" | b"object" => {
+                let kind = next()?;
+                let service = if directive == b"service" {
+                    Kind::Service(Service::from_name(kind).ok_or(refuse(line, Refusal::Service))?)
+                } else {
+                    Kind::Object(DataObject::from_name(kind).ok_or(refuse(line, Refusal::Service))?)
+                };
                 let module = name(next()?, line)?;
                 let module_version = version(next()?, line)?;
                 let library = name(next()?, line)?;
@@ -228,7 +243,7 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
                     line,
                 ));
             }
-            // Pass 1 admitted only four directives; this is `elf`.
+            // Pass 1 admitted only five directives; this is `elf`.
             _ => {
                 let soname = name(next()?, line)?;
                 let start = pairs.len();
@@ -262,8 +277,22 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
     }
     duplicate(&mut sonames, |(s, _, _)| *s, |e| e.2)?;
 
-    let mut providers = reserve(keys.len())?;
-    providers.extend(keys.iter().map(|&(key, service, _)| service.provider(key)));
+    // Services and objects share one key space, so a repeated key above is a
+    // duplicate whichever directive each line used.
+    let object_lines = keys
+        .iter()
+        .filter(|(_, kind, _)| matches!(kind, Kind::Object(_)))
+        .count();
+    let mut objects = reserve(object_lines)?;
+    objects.extend(keys.iter().filter_map(|&(key, kind, _)| match kind {
+        Kind::Object(object) => Some((key, object)),
+        Kind::Service(_) => None,
+    }));
+    let mut providers = reserve(keys.len() - object_lines)?;
+    providers.extend(keys.iter().filter_map(|&(key, kind, _)| match kind {
+        Kind::Service(service) => Some(service.provider(key)),
+        Kind::Object(_) => None,
+    }));
     let registry = Registry::new(&providers).map_err(|e| {
         ManifestError::Catalog(match e {
             RegistryError::TooManyProviders => Error::Limit,
@@ -272,8 +301,11 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
         })
     })?;
     drop(providers);
-    let mut handlers = reserve(keys.len())?;
-    handlers.extend(keys.iter().map(|&(key, service, _)| (key, service)));
+    let mut handlers = reserve(keys.len() - objects.len())?;
+    handlers.extend(keys.iter().filter_map(|&(key, kind, _)| match kind {
+        Kind::Service(service) => Some((key, service)),
+        Kind::Object(_) => None,
+    }));
     drop(keys);
     let mut associated = reserve(pairs.len())?;
     associated.extend(pairs.iter().map(|&(c, _)| c));
@@ -290,7 +322,20 @@ pub fn parse(text: &'static [u8], workspace: usize) -> Result<Catalog, ManifestE
     guest.extend(needed.iter().map(|&(g, _)| g));
     drop(needed);
     Catalog::new(registry, &handlers, &declared, &elf, &guest, workspace)
+        .and_then(|catalog| {
+            if objects.is_empty() {
+                Ok(catalog)
+            } else {
+                catalog.with_objects(&objects, values, workspace)
+            }
+        })
         .map_err(ManifestError::Catalog)
+}
+/// What one `service` or `object` line selects.
+#[derive(Clone, Copy)]
+enum Kind {
+    Service(Service),
+    Object(DataObject),
 }
 
 #[cfg(test)]

@@ -63,10 +63,24 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// Creates and shows a window of outer size `(width, height)`.
-    pub(crate) fn new((width, height): (i32, i32)) -> Result<Self, Error> {
-        let class = wide("NeonwakePresentationCheck");
-        let title = wide("Neonwake presentation check");
+    /// Creates and shows a presentation check window of outer size
+    /// `(width, height)`.
+    pub(crate) fn new(size: (i32, i32)) -> Result<Self, Error> {
+        Self::with_names(
+            size,
+            "NeonwakePresentationCheck",
+            "Neonwake presentation check",
+        )
+    }
+
+    /// As [`Self::new`], with its own window class and title.
+    pub(crate) fn with_names(
+        (width, height): (i32, i32),
+        class: &str,
+        title: &str,
+    ) -> Result<Self, Error> {
+        let class = wide(class);
+        let title = wide(title);
         // SAFETY: `GetModuleHandleW` with a null name returns this program's
         // module, and has no other requirements.
         let instance = unsafe { GetModuleHandleW(ptr::null()) };

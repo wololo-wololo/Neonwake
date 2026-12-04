@@ -24,7 +24,9 @@ fn load<P: MemoryPort>(
     width: usize,
 ) -> Result<u64, Error> {
     let mut bytes = [0; 8];
-    p.read(access(r.tcb, address, width, false)?, &mut bytes[..width])?;
+    let at = access(r.tcb, address, width, false)?;
+    p.read(at, &mut bytes[..width])?;
+    p.note_load(at, width);
     Ok(u64::from_le_bytes(bytes))
 }
 fn write<P: MemoryPort>(
@@ -221,22 +223,21 @@ pub(super) fn execute<P: MemoryPort>(
                 }
             }
         }
+        Op::Add if i.locked => {
+            let value = read(b, p, r)?;
+            let old = p.atomic(
+                access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
+                width,
+                AtomicOp::Add(value),
+            )?;
+            let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
+            next.flags = flags;
+        }
         Op::Nop => {}
         _ => {
             let old = read(a, p, r)?;
             let value = read(b, p, r)?;
             let (result, flags) = match i.op {
-                Op::Add if i.locked => {
-                    let old = p.atomic(
-                        access(r.tcb, a.address(&r.gpr, r.fs, r.gs)?, width, true)?,
-                        width,
-                        AtomicOp::Add(value),
-                    )?;
-                    let (_, flags) = arithmetic(r.flags, old, value, false, width, false);
-                    next.flags = flags;
-                    commit_scalar(r, &next);
-                    return Ok(event);
-                }
                 Op::Add | Op::Adc => arithmetic(
                     r.flags,
                     old,

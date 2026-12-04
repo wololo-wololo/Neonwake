@@ -1051,9 +1051,11 @@ pub struct Token {
 pub struct Published<'a> {
     pub token: Token,
     pub outputs: &'a [(BackingId, u64)],
-    /// The bytes this publication wrote, by canonical backing offset. They are
-    /// exactly those bytes at the listed output version, whatever a CPU writer
-    /// does to the backing afterwards.
+    /// The bytes this publication wrote, by canonical backing offset, as
+    /// maximal contiguous runs: a range written through several overlapping
+    /// or adjacent bindings is one run. They are exactly those bytes at the
+    /// listed output version, whatever a CPU writer does to the backing
+    /// afterwards.
     pub writes: &'a [Written<'a>],
 }
 /// Bytes one publication wrote at canonical `offset` of `backing`.
@@ -1063,9 +1065,43 @@ pub struct Written<'a> {
     pub offset: usize,
     pub bytes: &'a [u8],
 }
+/// A publication's written bytes as maximal contiguous runs. Parts are
+/// disjoint tails in canonical order, so overlapping or adjacent write
+/// bindings yield several parts; a part continues the previous run only when
+/// it is adjacent both in the staging bytes and in the backing. O(parts).
+/// Ownership validated every part's extent before publishing.
+fn written<'a>(parts: &[Vec<Part>], bytes: &'a [Vec<u8>]) -> Vec<Written<'a>> {
+    // (backing, canonical offset, group, staging offset, length)
+    let mut runs: Vec<(BackingId, usize, usize, usize, usize)> = Vec::new();
+    for part in parts.iter().flatten() {
+        if let Some(run) = runs.last_mut()
+            && run.0 == part.backing
+            && run.2 == part.group
+            && run.3 + run.4 == part.offset
+            && run.1 + run.4 == part.at
+        {
+            run.4 += part.len;
+            continue;
+        }
+        runs.push((part.backing, part.at, part.group, part.offset, part.len));
+    }
+    runs.into_iter()
+        .map(|(backing, offset, group, start, len)| Written {
+            backing,
+            offset,
+            bytes: &bytes[group][start..start + len],
+        })
+        .collect()
+}
 /// Called once for each published submission, on every path that publishes:
 /// polls, CPU readmission and shutdown.
 pub type Observer = Box<dyn FnMut(Published<'_>) + Send>;
+/// Called once for each submission cancelled without publishing because of
+/// its walk or guest outcome (the errors `status` reports for it), in
+/// retirement order: after every earlier publication or cancellation and
+/// before any later one. `status` keeps only the last [`MAX_WALK_OUTCOMES`]
+/// outcomes; this report is not lost when an outcome is forgotten.
+pub type CancellationObserver = Box<dyn FnMut(Token, Error) + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Submitted,
@@ -1106,6 +1142,7 @@ pub(crate) struct Core<D: Driver> {
     rejected: BTreeMap<u64, Error>,
     forgotten: u64,
     observer: Option<Observer>,
+    cancellations: Option<CancellationObserver>,
 }
 impl<D: Driver> Core<D> {
     #[cfg(test)]
@@ -1156,6 +1193,7 @@ impl<D: Driver> Core<D> {
             rejected: BTreeMap::new(),
             forgotten: 0,
             observer: None,
+            cancellations: None,
         })
     }
     pub fn submit(
@@ -1301,6 +1339,13 @@ impl<D: Driver> Core<D> {
     pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
         std::mem::replace(&mut self.observer, observer)
     }
+    /// Replaces the cancellation observer and returns the previous one.
+    pub fn set_cancellation_observer(
+        &mut self,
+        observer: Option<CancellationObserver>,
+    ) -> Option<CancellationObserver> {
+        std::mem::replace(&mut self.cancellations, observer)
+    }
     pub fn poll(&mut self) -> Result<Stats, Error> {
         if let Some(e) = self.failure {
             return Err(e);
@@ -1345,6 +1390,15 @@ impl<D: Driver> Core<D> {
                     {
                         self.forgotten = value;
                     }
+                    // After the outcome is recorded, so `status` answers it
+                    // even if the observer unwinds.
+                    if let Some(observer) = &mut self.cancellations {
+                        let token = Token {
+                            epoch: self.epoch,
+                            value: p.value,
+                        };
+                        observer(token, e);
+                    }
                 }
                 Ok(bytes) => {
                     self.stats.published += 1;
@@ -1352,17 +1406,7 @@ impl<D: Driver> Core<D> {
                     // Runs before any later submission publishes. Ownership
                     // validated every part's extent before publishing.
                     if let Some(observer) = &mut self.observer {
-                        let writes: Vec<Written<'_>> = p
-                            .ownership
-                            .parts
-                            .iter()
-                            .flatten()
-                            .map(|part| Written {
-                                backing: part.backing,
-                                offset: part.at,
-                                bytes: &bytes[part.group][part.offset..part.offset + part.len],
-                            })
-                            .collect();
+                        let writes = written(&p.ownership.parts, &bytes);
                         observer(Published {
                             token: Token {
                                 epoch: self.epoch,
@@ -1591,6 +1635,18 @@ impl Scheduler {
     /// it, capture them there.
     pub fn set_observer(&mut self, observer: Option<Observer>) -> Option<Observer> {
         self.core.set_observer(observer)
+    }
+    /// Replaces the cancellation observer and returns the previous one. Every
+    /// path that retires work calls it once for each submission cancelled
+    /// without publishing because of its walk or guest outcome, in submission
+    /// order with the publications. Unlike `status`, which forgets old
+    /// outcomes, it reports every one, so a consumer waiting for a submission
+    /// learns that it will never publish however late it looks.
+    pub fn set_cancellation_observer(
+        &mut self,
+        observer: Option<CancellationObserver>,
+    ) -> Option<CancellationObserver> {
+        self.core.set_cancellation_observer(observer)
     }
     pub fn status(&self, token: Token) -> Result<Status, Error> {
         self.core.status(token)

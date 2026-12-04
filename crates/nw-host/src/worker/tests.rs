@@ -26,9 +26,55 @@ fn fixture_park() {
     }
 }
 
+#[test]
+#[ignore = "started by the worker supervisor tests"]
+fn fixture_commit() {
+    if std::env::args().nth(2).as_deref() != Some("worker::tests::fixture_commit") {
+        return;
+    }
+    // Commit 256 MiB, then report whether the allocation was granted.
+    let mut bytes: Vec<u8> = Vec::new();
+    let granted = bytes.try_reserve_exact(256 << 20).is_ok();
+    if granted {
+        bytes.resize(256 << 20, 1);
+    }
+    print!("{}", if granted { "committed" } else { "refused" });
+    std::io::stdout().flush().unwrap();
+}
+
+#[test]
+fn the_job_memory_limit_refuses_a_larger_commit_and_zero_is_invalid() {
+    let binary = std::env::current_exe().unwrap();
+    let args = [
+        OsStr::new("--exact"),
+        OsStr::new("worker::tests::fixture_commit"),
+        OsStr::new("--ignored"),
+        OsStr::new("--nocapture"),
+        OsStr::new("--quiet"),
+    ];
+    let limits = Limits {
+        timeout: Duration::from_secs(30),
+        capture_bytes: 4096,
+    };
+    let contains = |report: &Report, needle: &[u8]| {
+        report
+            .stdout
+            .bytes
+            .windows(needle.len())
+            .any(|w| w == needle)
+    };
+    let limited = run_worker_with_memory(&binary, &args, limits, 128 << 20).unwrap();
+    assert!(contains(&limited, b"refused"), "{limited:?}");
+    assert!(!contains(&limited, b"committed"), "{limited:?}");
+    let open = run_worker(&binary, &args, limits).unwrap();
+    assert!(contains(&open, b"committed"), "{open:?}");
+    let zero = run_worker_with_memory(&binary, &args, limits, 0).unwrap_err();
+    assert_eq!(zero.stage, LaunchStage::Input);
+}
+
 fn suspend_fixture() -> Worker {
     let (binary, args) = script();
-    let (child, pipes) = windows::spawn(&binary, &args).unwrap();
+    let (child, pipes) = windows::spawn(&binary, &args, None).unwrap();
     child.verify_job().unwrap();
     Worker {
         child,

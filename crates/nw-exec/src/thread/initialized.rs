@@ -33,6 +33,11 @@ impl<P: MemoryPort> GuestThread<P> {
     /// process frame is kept intact: constructors use a lower frame, below its
     /// red zone, on the same thread, TLS and coordinator participant.
     ///
+    /// A `DT_INIT` that owns a delegated shared preinit span
+    /// ([`Lifecycle::shared_preinit`]) must also have read every slot of that
+    /// span with guest instruction loads before it returns; otherwise the call
+    /// fails with [`Error::PreinitUnconsumed`] and the entry never starts.
+    ///
     /// Every constructor must actually return with a balanced stack. An explicit
     /// thread exit, cancellation, fault or exhausted shared budget records the
     /// failing call and prevents process entry. Intermediate returns never invoke
@@ -89,7 +94,19 @@ impl<P: MemoryPort> GuestThread<P> {
             }
         }
         while let Some(call) = lifecycle.begin_init()? {
+            // A DT_INIT that owns a delegated preinit span must read every
+            // slot of it during this call (docs/PREINIT_OWNERSHIP.md).
+            let owned = (call.phase == init::Phase::Init)
+                .then(|| {
+                    lifecycle
+                        .shared_preinit()
+                        .iter()
+                        .find(|d| d.module == call.module && d.initializer == call.target)
+                        .map(|d| d.array)
+                })
+                .flatten();
             let mut execution = None;
+            let mut returned = None;
             let result = (|| {
                 // Checked for every planned call above.
                 let profile = profile_of(call.module).ok_or(Error::Host)?;
@@ -103,6 +120,12 @@ impl<P: MemoryPort> GuestThread<P> {
                 }
                 self.participant
                     .write(GuestVa(rsp), &RETURN_SENTINEL.0.to_le_bytes())?;
+                if let Some(span) = owned {
+                    let watch = init::SlotWatch::new(span).ok_or(Error::Limit)?;
+                    if self.participant.arm_watch(watch).is_some() {
+                        return Err(Error::Reentry);
+                    }
+                }
                 let entry = Entry {
                     pc: call.target,
                     rsp: GuestVa(rsp),
@@ -131,8 +154,26 @@ impl<P: MemoryPort> GuestThread<P> {
                 }
                 // Every completed instruction consumed this shared budget.
                 steps += outcome.steps;
+                returned = Some(outcome);
                 Ok(())
             })();
+            // Disarmed on every path; only a returned owner is judged. Its
+            // refusal keeps the returned call's evidence: it ran and retired
+            // `steps` instructions before returning to the sentinel.
+            let watch = self.participant.take_watch();
+            let result = match (result, owned, returned) {
+                (Ok(()), Some(_), returned) if !watch.is_some_and(|w| w.complete()) => {
+                    execution = returned.map(|outcome| crate::machine::Failure {
+                        error: Error::PreinitUnconsumed,
+                        phase: crate::machine::Phase::EntryReturn,
+                        pc: RETURN_SENTINEL,
+                        steps: outcome.steps,
+                        budget_used: outcome.budget_used,
+                    });
+                    Err(Error::PreinitUnconsumed)
+                }
+                (result, _, _) => result,
+            };
             lifecycle
                 .finish(result)
                 .map_err(|error| InitializationFailure { error, execution })?;

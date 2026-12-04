@@ -108,8 +108,10 @@ policy can delegate selected shared preinit spans to their retained DT_INIT.
 It checks and records the exact relocated aligned span and initializer, without
 reading slots or pre-admitting their targets. Canonical execution checks actual
 CRT reads/calls; the policy itself proves no mapped coverage or execution.
-See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). Other arrays and main ownership
-retain their separate rules.
+See [COMPANION_STARTUP.md](COMPANION_STARTUP.md). The researched console startup
+selection of every nonempty shared array, and the run-time check that its
+`DT_INIT` reads every slot, are in [PREINIT_OWNERSHIP.md](PREINIT_OWNERSHIP.md).
+Other arrays and main ownership retain their separate rules.
 
 ## State machine
 

@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 nw-exec = { path = "../nw-exec" }
 nw-host = { path = "../nw-host" }
+nw-kernel = { path = "../nw-kernel" }
 nw-gpu = { path = "../nw-gpu" }
 nw-loader = { path = "../nw-loader" }
 nw-memory = { path = "../nw-memory" }

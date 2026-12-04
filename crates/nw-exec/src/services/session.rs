@@ -259,6 +259,26 @@ pub fn run_initialized_machine_session_reported(
 
 type Initializers<'a> = (&'a mut init::Lifecycle, &'a [Option<init::CallerProfile>]);
 
+/// Validates the pure run request bounds and entry kind before starting a session.
+pub(crate) fn validate_run_request(
+    entry: &EntryRequest<'_>,
+    limits: RunLimits,
+) -> Result<Instant, Error> {
+    let now = Instant::now();
+    if limits.steps_per_thread == 0
+        || limits.timeout.is_zero()
+        || limits.quiescence_timeout.is_zero()
+        || now.checked_add(limits.quiescence_timeout).is_none()
+    {
+        return Err(Error::Limit);
+    }
+    let deadline = now.checked_add(limits.timeout).ok_or(Error::Limit)?;
+    if entry.kind != EntryKind::Call {
+        return Err(Error::UnsupportedProfile);
+    }
+    Ok(deadline)
+}
+
 fn run_session(
     machine: &Machine,
     coordinator: &Coordinator<CheckedCanonicalPort>,
@@ -268,18 +288,7 @@ fn run_session(
     limits: RunLimits,
     initializers: Option<Initializers<'_>>,
 ) -> Result<crate::machine::Summary, StartupFailure> {
-    let now = Instant::now();
-    if limits.steps_per_thread == 0
-        || limits.timeout.is_zero()
-        || limits.quiescence_timeout.is_zero()
-        || now.checked_add(limits.quiescence_timeout).is_none()
-    {
-        return Err(Error::Limit.into());
-    }
-    let deadline = now.checked_add(limits.timeout).ok_or(Error::Limit)?;
-    if entry.kind != EntryKind::Call {
-        return Err(Error::UnsupportedProfile.into());
-    }
+    let deadline = validate_run_request(entry, limits)?;
     machine.check_entry(entry.target)?;
     machine.check_session(coordinator)?;
     dispatcher.check_start(coordinator)?;

@@ -20,11 +20,22 @@ publication and before any later one. It receives a `Published` value:
 - each output backing with the canonical version this publication created
   (the admission version plus one, because a version-checked publication
   advances its backing exactly once);
-- each range it wrote, as a canonical backing offset and the bytes written.
+- the bytes it wrote, as maximal contiguous runs, each a canonical backing
+  offset and its bytes. A range written through several overlapping or adjacent
+  bindings is one run, so a buffer the submission wrote completely is always
+  covered by a single run.
 
 The written bytes are exactly the backing's bytes at that version, whatever a
 CPU writer does afterwards. Backing versions count every write to any part of a
 backing, so a version alone cannot tell whether a frame's own bytes changed.
+
+`Scheduler::set_cancellation_observer` installs a second observer. It is called
+once for each submission cancelled without publishing because of its walk or
+guest outcome, with the token and the error, in retirement order with the
+publications. `status` keeps only the last 1024 cancelled outcomes and then
+answers `StaleToken`. The cancellation observer reports every cancellation
+that retires while it is installed, however late the display looks; install it
+before any flip waits for a producer, as for the publication observer.
 
 ## Display model
 
@@ -35,8 +46,19 @@ observer. The model itself never waits.
 - **Registration.** There are 16 slots and 4 attribute groups. A group's
   `Attributes` give the byte order (`Bgra8Srgb` is packed A8R8G8B8, and
   `Rgba8Srgb` is packed A8B8G8R8), the tiling, the width, the height and the pitch
-  in pixels. Each buffer is `pitch * height * 4` bytes and must lie inside one
-  live mapping. Its canonical backing and offset are recorded at registration.
+  in pixels. Each buffer is `pitch * height * 4` bytes of one canonical
+  backing at contiguous offsets. Its backing and offset are recorded at
+  registration. Each capture resolves the address again, piece by piece: each
+  piece is the mapping that holds the next byte, and it must name that backing
+  at the offset that continues the previous piece. So edits of other pages do
+  not affect a buffer, and neither does a protection change inside it, which
+  splits it across mappings of the same bytes. If part of the address is
+  unmapped (`Memory(OutOfBounds)`), names other bytes (`Stale`) or cannot be
+  read (`Memory(Permission)`), the flip is refused or skipped. Each piece is
+  leased before its backing is compared, so a piece of another backing that a
+  publication or CPU writer holds reads as `Memory(Busy)` until it is released,
+  and as `Stale` after. A buffer reached
+  through more than `MAX_PIECES` (64) mappings is refused with `Capacity`.
 - **Refusals at registration.** Tiled layouts, a pitch below the width, extents
   above 8192, buffers over 64 MiB, occupied slots and a full group table are
   refused. So are buffers that share canonical bytes with another registered
@@ -64,6 +86,11 @@ observer. The model itself never waits.
     `MissedPublication`, because its bytes were not captured. A waiting flip
     whose submission published while the observer was not installed fails the
     display with `MissedPublication`.
+  - `display.cancellation_observer()` records each waiting flip whose
+    submission is cancelled, when the scheduler cancels it. Without it, the
+    display learns about a cancellation from `status` when it pumps, which
+    fails the display with `Producer(StaleToken)` once the scheduler has
+    forgotten the outcome.
 - **Skipped flips.** If a frame cannot be captured, the flip completes as
   `Outcome::Skipped` with the reason, and nothing is presented for it. This
   happens when a buffer that no written range covers is held by a CPU writer at
@@ -93,10 +120,15 @@ observer. The model itself never waits.
 ## Window screen
 
 `nw_vulkan::screen::WindowScreen` implements `Screen` on Windows. It opens its own
-window and its own validated device, which needs `VK_EXT_swapchain_maintenance1`
-present fences. It presents with FIFO and UNORM swapchain images in the sRGB
-color space. The guest's sRGB-encoded bytes are copied unchanged, so they reach
-the display as encoded.
+window and its own device, which needs `VK_EXT_swapchain_maintenance1` present
+fences. Validation is an explicit choice: `WindowScreen::new` enables the
+Khronos validation layer, as tests and diagnostics need, and
+`WindowScreen::with_validation` takes `Validation::Enabled` or
+`Validation::Disabled`, so a host without the layer can present.
+`WindowScreen::validation` reports the choice the instance was created with;
+without validation no message can be reported. It presents with FIFO and UNORM
+swapchain images in the sRGB color space. The guest's sRGB-encoded bytes are
+copied unchanged, so they reach the display as encoded.
 
 - **Slots.** Two frames can be in flight. Each slot has a reusable staging
   buffer, a staging image that exists only for scaled frames, an acquire
@@ -129,6 +161,18 @@ the display as encoded.
   timeout. Nothing else in the screen waits.
 - **Minimized window.** A window with no area completes flips as `Hidden`
   without presenting anything.
+- **Dropping.** Dropping the screen first retires presentations in show order,
+  without waiting, while each one's timeline value has been reached and its
+  present fence has signaled; it stops at the first that has not. It then
+  releases everything if no presentation remains and the device timeline has
+  reached its last submission, and otherwise keeps every object until the
+  process exits. Readback images of frames retired this way are not
+  downloaded.
+- **New swapchain images.** A swapchain is stale until its image query
+  succeeds, so a failed query is followed by another replacement, never by a
+  frame on a swapchain without images. This matters to callers that drive the
+  screen directly: through `Display`, any failed `show` already stops the
+  display.
 - **Failures.** Any failure whose completion is unknown marks the device as
   uncertain. The device, surface and window are then kept until the process
   exits. Other failures, such as an unsupported frame size, leave the screen
@@ -137,7 +181,7 @@ the display as encoded.
   kept for `take_captures`, up to 16 images. This is for diagnostics only.
 
 `Gpu::enqueue_with` adds binary semaphore waits and signals to the existing
-timeline submission. `Gpu::wait_value` waits for a timeline value with the
+timeline submission. `Gpu::wait` waits for a timeline value with the
 standard timeout.
 
 ## Interfaces for #141 and #142
@@ -146,7 +190,7 @@ standard timeout.
 | --- | --- |
 | Register buffers or change attributes | `register_buffers` or `change_attributes`, after #141 maps the guest format code to `PixelFormat`; unknown codes, tiling and compression metadata are refused there. `Memory(Busy)` means retry after a scheduler poll |
 | CPU flip | `submit_flip` with `FlipSource::Current`. #141 maps `QueueFull`, `InvalidIndex` and `Memory(Busy)` to guest errors or retries |
-| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token |
+| GPU-ordered flip | #142 installs `display.observer()` once with `Scheduler::set_observer`, and `display.cancellation_observer()` with `Scheduler::set_cancellation_observer`. For each flip packet it submits the work before the packet, then calls `submit_flip` with `FlipSource::After(token)` before the scheduler can publish that token. A flip queued after its submission was cancelled is refused with `ProducerCancelled`; one queued before is skipped |
 | Scheduler progress | Any scheduler poll, then `Display::pump` |
 | Flip status and events | `status()` and `take_events()`; `Outcome::Skipped` reports a flip that showed nothing |
 | Wait until safe to render | Wait while `in_use(slot)` |
@@ -163,20 +207,33 @@ refuse these.
   so this is never a data hazard.
 - Hidden flips complete at once, so a minimized window does not pace the guest.
 - A skipped flip shows nothing new; the guest still sees it complete.
+- A flip whose producer was cancelled without publishing, because its walk
+  found no leaf or stopped at a cap, is skipped with
+  `Error::ProducerCancelled`. Later flips continue. A flip queued after the
+  cancellation is refused with the same error, or with
+  `Producer(StaleToken)` once the scheduler has forgotten it. Every other
+  producer failure,
+  including a nonzero guest status or group count that the scheduler also
+  cancels, stops the display for the flips already waiting on it; a flip
+  queued after such a failure is refused with `Error::Producer`.
 
 ## Costs
 
 For a frame of B bytes, on P <= 4 pending flips and W <= 4 waiting flips:
 
-- **Capture.** One copy of B bytes, from the written range or under a lease.
-  Pixel vectors of shown frames are reused, and at most 4 are kept.
-- **Observer.** O(W + R) per publication for R written ranges, plus the
-  captures. The scheduler builds the written-range list only when an observer is
-  installed.
+- **Capture.** One copy of B bytes, from the written range or under leases.
+  A capture under leases resolves k <= 64 mapping pieces in O(k log M) for M
+  mappings, and holds one small vector of k leases while it copies. Pixel
+  vectors of shown frames are reused, and at most 4 are kept.
+- **Cancellation observer.** O(W) per cancelled submission for W waiting
+  flips, and nothing when it is not installed.
+- **Observer.** O(W * (O + R)) per publication (where W <= 4) for W waiting flips,
+  O output backings and R written ranges, plus one copy per captured frame. The
+  scheduler builds the written-range list only when an observer is installed.
 - **Queue work.** `submit_flip` takes O(1) plus the capture, and `pump` takes
   O(P) per retired, captured or shown flip.
-- **Registration.** O(S^2) overlap checks, where S <= 16 slots, and one read
-  lease per buffer.
+- **Registration.** O(S^2) overlap checks, where S <= 16 slots, and the read
+  leases of each buffer's mapping pieces, released at once.
 - **Presenting.** One host copy of B bytes into staging, and one GPU copy, or one
   copy and one blit.
 - **Allocations.** A slot's staging buffer is replaced when its frame size
@@ -195,29 +252,47 @@ representation, are performance work (#13/#15).
 
 ## Validation
 
-Source revision `11f36809`. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
-1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`).
-Khronos validation and synchronization validation are on, and every hardware
-test asserts zero messages.
+Measured on source revision `d4d73a8f`. It contains main `cc79ac10`, #189
+(`5391fa4b`), #191 (`97eedaad`) and the fixes in
+[DISPLAY_GAPS_PLAN.md](DISPLAY_GAPS_PLAN.md). That plan also records the
+earlier per-revision runs. Windows 11, RTX 5090, driver 617.42, Vulkan SDK
+1.4.363.1, implicit layers disabled (`VK_LOADER_LAYERS_DISABLE=~implicit~`),
+and `VK_LAYER_PATH` set to the SDK's layer manifests. Khronos validation and
+synchronization validation are on, and every hardware test asserts zero
+messages.
 
 - **Formatting and lints.** `cargo fmt --check` passes. Clippy with
   `-D warnings` passes for all targets on Windows and on
   `x86_64-unknown-linux-gnu`.
-- **Workspace tests.** Debug and release each: 1168 passed, 0 failed, 77
-  ignored by default.
-- **Explicit GPU suites.** `cargo test -p nw-vulkan -p nw-replay -- --include-ignored --test-threads=1`
-  passes 155 tests, with none ignored, in debug and in release. That includes
-  the 10 hardware presentation tests.
+- **Workspace tests.** `cargo test --workspace --locked`, debug and release:
+  each 1501 passed, 0 failed, 115 ignored by default. Main has 1485 passed.
+- **Explicit GPU suites.** `cargo test -p nw-vulkan -p nw-replay -- --include-ignored --test-threads=1`:
+  239 passed and 0 ignored, in debug and in release. That includes 15 window
+  screen tests, 8 presentation-check tests and every display test.
 - **Replay and status.** `neonwake replay fixtures/synthetic/compute-alias.nwfix`
   and `neonwake --status` pass.
-- **Mutations.** 21 compiled mutations are caught: 14 in the model and
-  scheduler, and 7 in the window screen.
-- **Stress.** 100 fresh processes per profile run the 27 display, scheduler
-  observer and screen tests, including hardware. That is 2,700 passes in debug
-  and 2,700 in release, with no failures or ignored tests, and the source and
-  executable hashes were unchanged.
-- **Independent review.** It found no blockers. Its findings are addressed in
-  `11f36809`.
+- **Mutations.** 14 compiled mutations of the gap fixes are caught by their
+  tests: 5 for cancellation reports, 6 for split buffers, and 1 each for the
+  recording order, the screen drop and the stale swapchain. The restored tree
+  passes. Mutations of the earlier fixes are recorded in this page's history
+  and in AUDIT_175_FIXES.md.
+- **Stress.** 100 fresh processes per profile ran the 9 new tests, including
+  the two hardware screen tests: 900 passes in debug and 900 in release, with
+  no failures. Source and executable hashes were unchanged.
+- **Excluded runs.**
+  - One debug GPU-suite run at the earlier revision `25e3ef30` ended with an
+    access violation in `nw-vulkan --test guest`, during
+    `partial_waves_match_independent_expectations`. That binary does not
+    contain this branch's changes: its fault point is compiled only into the
+    library's own unit tests. Five single runs and three full runs of the same
+    executable passed, and so did both final GPU suites. The cause is unknown;
+    the log is kept with the local evidence.
+  - One release workspace run stopped because the drive that holds `TEMP` was
+    full (OS error 112). It was rerun with `TEMP` on another drive.
+- **Independent review.** A separate review approved the four fixes. Its
+  findings were fixed in later commits: the piece limit is now tested exactly,
+  a cancellation is recorded before its observer runs, a dropped screen
+  skips readback downloads, and the documentation was corrected.
 
 ## Not yet shown
 

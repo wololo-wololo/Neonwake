@@ -19,6 +19,8 @@ use std::time::Duration;
 mod companion_startup;
 #[path = "machine_threads/initial_abi.rs"]
 mod initial_abi;
+#[path = "machine_threads/preinit_ownership.rs"]
+mod preinit_ownership;
 
 struct CancelOnPanic<'a>(&'a Coordinator<CheckedCanonicalPort>);
 impl Drop for CancelOnPanic<'_> {

@@ -302,3 +302,85 @@ fn parsing_scales_to_the_entry_limit() {
         );
     }
 }
+
+#[test]
+fn object_directives_select_qualified_objects_with_explicit_values() {
+    use crate::services::catalog::{DataObject, GUARD_BYTES, ObjectValues};
+    for object in DataObject::ALL {
+        assert_eq!(
+            DataObject::from_name(object.name().as_bytes()),
+            Some(object)
+        );
+    }
+    assert_eq!(DataObject::from_name(b"stackguard"), None);
+    let guard = [0x11; GUARD_BYTES];
+    let values = ObjectValues {
+        guard: Some(&guard),
+        argv0: Some(b"/x/run"),
+    };
+    let text = with_files(
+        "object StackGuard module 0x102 library 0x7 HIJKLMNOPQR\n\
+         object\tProcessName module 0x102 library 0x7 IJKLMNOPQRS\n",
+    );
+    let catalog = parse_with(text, 1 << 20, values).unwrap();
+    assert_eq!(catalog.object_count(), 3);
+    // The same text without explicit values is refused, never defaulted.
+    assert_eq!(
+        parse(text, 1 << 20).err(),
+        Some(ManifestError::Catalog(
+            nw_loader::container::sparse::linked::services::Error::Unsupported
+        ))
+    );
+    // Objects alone build a catalog with no services.
+    let alone = leak("object StackGuard module 0x102 library 0x7 HIJKLMNOPQR\n".into());
+    assert_eq!(
+        parse_with(alone, 1 << 20, values).unwrap().object_count(),
+        1
+    );
+    for (text, line, refusal) in [
+        (
+            with_files("object Unknown module 0x102 library 0x7 HIJKLMNOPQR\n"),
+            8,
+            Refusal::Service,
+        ),
+        (
+            with_files("object FileOpen module 0x102 library 0x7 HIJKLMNOPQR\n"),
+            8,
+            Refusal::Service,
+        ),
+        (
+            with_files("service StackGuard module 0x102 library 0x7 HIJKLMNOPQR\n"),
+            8,
+            Refusal::Service,
+        ),
+        (
+            with_files("object StackGuard module 0x102 library 0x7\n"),
+            8,
+            Refusal::Arity,
+        ),
+        (
+            with_files("object StackGuard module 0x102 library 0x7 HIJKLMNOPQR x\n"),
+            8,
+            Refusal::Arity,
+        ),
+        (
+            with_files("object StackGuard module 0x102 library 0x7 short\n"),
+            8,
+            Refusal::Nid,
+        ),
+        // A service and an object never share one key.
+        (
+            with_files("object StackGuard module 0x102 library 0x7 ABCDEFGHIJK\n"),
+            8,
+            Refusal::Duplicate,
+        ),
+    ] {
+        match parse_with(text, 1 << 20, values) {
+            Err(ManifestError::Line {
+                line: l,
+                refusal: r,
+            }) => assert_eq!((l, r), (line, refusal)),
+            other => panic!("expected a line refusal, got {:?}", other.map(|_| ())),
+        }
+    }
+}

@@ -128,7 +128,8 @@ Per-call checks, in order:
 - Poll: a null result is an invalid argument.
 - `NpAuthCodeGet(request, param, code, issuer)` and
   `NpAuthIdTokenGet(request, param, token)`:
-  1. A null param or null output is `0x80550301`.
+  1. A null param, or a null code or token output, is `0x80550301`. The
+     issuer pointer is neither checked nor written (one source decides this).
   2. The size word must be `0x20` or `0x28` respectively, else `0x80550302`.
   3. A user id of `-1`, any null client id, secret or scope pointer, or a
      request id of 0 or below is `0x80550301`.
@@ -143,6 +144,7 @@ Per-call checks, in order:
 - signed-out outputs are left untouched rather than zeroed (neither choice
   fabricates data);
 - the callback slot count comes from one source;
+- `NpAuthCodeGet` does not null-check or write `issuer` (one source decides this);
 - **asynchronous deferral**: a data call on a request returns 0 and the poll
   reports `0x80550006`. One source derives this for reachability and the
   authorization calls; for the account-age query, two other sources answer
