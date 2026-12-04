@@ -37,7 +37,7 @@ const MAIN_OUTPUT: i64 = 0;
 /// The auxiliary output's bus type, answered `ENODEV`.
 const AUXILIARY_OUTPUT: i64 = 1;
 /// The buffer options the attribute service accepts. They are carried in
-/// the record, not interpreted: nothing presents the buffer's pixels.
+/// the record, not interpreted as color conversion by the optional capture path.
 const OPTIONS: [i64; 2] = [0, 0x20];
 /// The first compute queue word; queue `n` (0..=0xff) is `0x20 + 8n`.
 const COMPUTE_QUEUES: u32 = 0x20;
@@ -422,6 +422,7 @@ fn guest_error(error: provider::Error) -> Answer {
         E::StaleBuffer => Errno::ESTALE,
         E::Capacity => Errno::EAGAIN,
         E::InvalidRange(error) => guest_range(error).ok_or(Error::Memory(error))?,
+        E::Capture(_) | E::Shutdown => return Err(Error::Host),
         E::Decode(error) => return decode_refusal(error),
         E::Execute(error) => return Err(execution(error)),
     }))
@@ -465,6 +466,7 @@ fn execution(error: Execution) -> Error {
         // A flip the commands carry has no answer of its own: a host memory
         // failure stays one, and any other refusal stops the session.
         Execution::Flip { error, .. } => match *error {
+            provider::Error::Capture(_) | provider::Error::Shutdown => Error::Host,
             provider::Error::InvalidRange(error) if guest_range(error).is_none() => {
                 Error::Memory(error)
             }

@@ -187,6 +187,41 @@ pub struct Frame {
     pub version: Option<(BackingId, u64)>,
 }
 
+impl Frame {
+    /// Capture one already-registered mapping through the display's canonical
+    /// lease/copy path. Retain the identity lease across the copy so pixels and
+    /// version cannot come from different publications. No presentation occurs.
+    pub(crate) fn capture_registered(
+        memory: &Memory,
+        mapping: nw_memory::Mapping,
+        range: ByteRange,
+        attributes: Attributes,
+    ) -> Result<Self, Error> {
+        if attributes.bytes()? as u64 != range.len() {
+            return Err(Error::InvalidAttributes);
+        }
+        if memory.resolve(range)? != mapping {
+            return Err(Error::Stale);
+        }
+        let lease = memory.try_lease_read(mapping)?;
+        let (backing, _) = lease.backing_version()?;
+        let offset = lease
+            .backing_offset()
+            .checked_add((range.start().0 - mapping.range().start().0) as usize)
+            .ok_or(Error::Capacity)?;
+        read_current(
+            memory,
+            &mut Vec::new(),
+            Target {
+                range,
+                backing,
+                offset,
+            },
+            attributes,
+        )
+    }
+}
+
 /// What a screen did with a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {

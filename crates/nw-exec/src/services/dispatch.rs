@@ -2257,7 +2257,14 @@ impl Dispatcher {
         let stopped = self.reads.stop();
         let drained = self.drain().map(drop);
         let closed = self.files.close_remaining();
-        stopped.and(drained).and(closed)
+        #[cfg(feature = "gpu")]
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_or(Ok(()), |gpu| gpu.provider.finish().map_err(|_| Error::Host));
+        #[cfg(not(feature = "gpu"))]
+        let gpu = Ok(());
+        stopped.and(drained).and(closed).and(gpu)
     }
 
     /// Answers one call of a sealed epoch ([`Sealed::calls`]), the drivers'

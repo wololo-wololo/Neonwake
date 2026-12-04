@@ -10,7 +10,8 @@
 //! accepted only for a registered, still-mapped buffer, after every earlier
 //! submission published, and records the backing version it shows. A flip
 //! a submission carries ([`nw_gpu::builder`]) is the same flip, performed
-//! once every earlier command of that submission published.
+//! once every earlier command of that submission published. Optional capture
+//! uses the same ordered flip point and the display module's canonical copy path.
 //! A
 //! buffer's size is its pitch times its height times its format's bytes per
 //! pixel, and its format must be one the device can present
@@ -20,7 +21,9 @@
 //! and asynchronous completion (submissions complete before they return).
 
 use crate::schedule::Scheduler;
+mod capture;
 use crate::submission::{self, Executor, Report};
+pub use capture::{Capture, CaptureStatus};
 use nw_gpu::decode::{self, Queue};
 use nw_memory::{ByteRange, GuestVa, Mapping, Memory};
 
@@ -49,6 +52,8 @@ pub enum Error {
     /// The buffer's range is not mapped readable in one mapping.
     InvalidRange(nw_memory::Error),
     Capacity,
+    Capture(crate::display::Error),
+    Shutdown,
     Decode(decode::Error),
     Execute(submission::Error),
 }
@@ -192,6 +197,8 @@ type Displays = [Option<Display>; MAX_DISPLAYS];
 /// One queue's submission and display state.
 pub struct Provider {
     scheduler: Scheduler,
+    capture: Option<Capture>,
+    finished: Option<Result<(), crate::schedule::Error>>,
     executor: Executor,
     displays: Displays,
     /// Submissions accepted, each complete before `submit` returned.
@@ -208,11 +215,42 @@ impl Provider {
         let displayable = scheduler.display_formats();
         Self {
             scheduler,
+            capture: None,
+            finished: None,
             executor,
             displays: Default::default(),
             submitted: 0,
             displayable,
         }
+    }
+
+    /// Select bounded offscreen capture before any display or submission exists.
+    /// Only linear sRGB RGBA8/BGRA8 layouts are admitted in this mode.
+    pub fn enable_capture(&mut self) -> Result<Capture, Error> {
+        if self.capture.is_some()
+            || self.displays.iter().any(Option::is_some)
+            || self.submitted != 0
+            || self.finished.is_some()
+        {
+            return Err(Error::BufferInUse);
+        }
+        let capture = Capture::default();
+        self.capture = Some(capture.clone());
+        Ok(capture)
+    }
+
+    /// Stop admission and finish the scheduler before canonical storage closes.
+    /// A failed finish remains failed; Drop never turns it into a success.
+    pub fn finish(&mut self) -> Result<(), crate::schedule::Error> {
+        if let Some(result) = self.finished {
+            return result;
+        }
+        let result = self.scheduler.finish();
+        self.finished = Some(result);
+        if let Some(capture) = &self.capture {
+            capture.finished(result.is_ok());
+        }
+        result
     }
 
     /// Whether the device can present a display buffer of `format`
@@ -231,6 +269,9 @@ impl Provider {
 
     /// Opens a display and returns its handle. O(MAX_DISPLAYS).
     pub fn open_display(&mut self) -> Result<u32, Error> {
+        if self.finished.is_some() {
+            return Err(Error::Shutdown);
+        }
         let slot = self
             .displays
             .iter()
@@ -269,7 +310,15 @@ impl Provider {
         address: GuestVa,
         attributes: Attributes,
     ) -> Result<(), Error> {
+        if self.finished.is_some() {
+            return Err(Error::Shutdown);
+        }
         let bytes = attributes.bytes().ok_or(Error::InvalidAttributes)?;
+        if self.capture.is_some() {
+            capture::attributes(attributes)?
+                .bytes()
+                .map_err(Error::Capture)?;
+        }
         // Checked with the attributes, before the display, as the other
         // attribute and range errors are; the registration service checks
         // the handle first, so a guest sees `EBADF` for a closed display.
@@ -333,12 +382,16 @@ impl Provider {
         commands: GuestVa,
         dwords: u32,
     ) -> Result<(u64, Report), Error> {
+        if self.finished.is_some() {
+            return Err(Error::Shutdown);
+        }
         let decoded =
             decode::decode(self.memory(), queue, commands, dwords).map_err(Error::Decode)?;
         let Self {
             scheduler,
             executor,
             displays,
+            capture,
             submitted,
             ..
         } = self;
@@ -348,6 +401,7 @@ impl Provider {
                 show(
                     memory,
                     displays,
+                    capture.as_ref(),
                     flip.display,
                     flip.index,
                     flip.argument,
@@ -361,6 +415,9 @@ impl Provider {
             })
             .map_err(Error::Execute)?;
         *submitted = after;
+        if let Some(capture) = capture {
+            capture.submitted(after);
+        }
         Ok((after, report))
     }
 
@@ -390,10 +447,14 @@ impl Provider {
     /// for -1, and [`Error::InvalidBuffer`] for any other index of an open
     /// display. The display is checked first. O(log M).
     pub fn show(&mut self, display: u32, index: i32, argument: u64) -> Result<Flip, Error> {
+        if self.finished.is_some() {
+            return Err(Error::Shutdown);
+        }
         let memory = self.scheduler.memory();
         show(
             memory,
             &mut self.displays,
+            self.capture.as_ref(),
             display,
             index,
             argument,
@@ -405,6 +466,14 @@ impl Provider {
     pub fn flip_status(&mut self, display: u32) -> Result<(u64, Option<Flip>), Error> {
         let d = self.display(display)?;
         Ok((d.flips, d.last))
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        // Also covers launcher refusal before the session takes ownership.
+        // Scheduler failure keeps its existing quarantine/drop semantics.
+        let _ = self.finish();
     }
 }
 
@@ -425,6 +494,7 @@ fn slot(displays: &Displays, display: u32) -> Result<usize, Error> {
 fn show(
     memory: &Memory,
     displays: &mut Displays,
+    capture: Option<&Capture>,
     display: u32,
     index: i32,
     argument: u64,
@@ -433,7 +503,12 @@ fn show(
     let slot = slot(displays, display)?;
     let d = displays[slot].as_mut().ok_or(Error::InvalidDisplay)?;
     let shown = match index {
-        BLANK => None,
+        BLANK => {
+            if let Some(capture) = capture {
+                capture.blank();
+            }
+            None
+        }
         ..BLANK => return Err(Error::InvalidBuffer),
         _ => {
             let registered = d
@@ -454,6 +529,17 @@ fn show(
                     e => Error::InvalidRange(e),
                 })?;
             let (_, version) = lease.backing_version().map_err(Error::InvalidRange)?;
+            if let Some(capture) = capture {
+                // The retained lease also pins the accepted flip's version.
+                let frame = crate::display::Frame::capture_registered(
+                    memory,
+                    registered.mapping,
+                    registered.range,
+                    capture::attributes(registered.attributes)?,
+                )
+                .map_err(Error::Capture)?;
+                capture.accept(frame);
+            }
             Some(Shown {
                 index: index as u32,
                 version,
@@ -472,3 +558,7 @@ fn show(
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "provider/capture_tests.rs"]
+mod capture_tests;
