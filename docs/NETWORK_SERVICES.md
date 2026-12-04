@@ -249,8 +249,8 @@ guest reads (an 8-byte size word and a record of at most 40 bytes) and one
 4-byte guest write, and no heap allocation. The tables are part of the
 `Dispatcher` value: two request arrays of at most 32 slots, two 8-slot
 registration arrays and one in-progress check per participant slot (64),
-about 2.5 KiB in all, created without allocation. Catalog validation keeps its existing bounds. The family
-and completeness checks cost O(|ALL| + |NETWORK|) per family for an
+all fixed-size and created without allocation. Catalog validation keeps its
+existing bounds. The family and completeness checks cost O(|ALL| + |NETWORK|) per family for an
 87-service enum, and `Service::from_name` costs O(87) bounded comparisons.
 A check scans at most 8 slots per delivered callback, so it costs
 O(8 * (owed + 1)) and one epoch per callback plus one.
