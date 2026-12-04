@@ -581,7 +581,11 @@ fn the_largest_authored_import_id_reaches_the_provider() {
         let machine = &s.machine;
         let entry = s.entry;
         let worker = scope.spawn(move || machine.run(p, entry, 16));
-        if s.c.wait_for_request(Duration::from_secs(3)).unwrap().is_request() {
+        if s.c
+            .wait_for_request(Duration::from_secs(3))
+            .unwrap()
+            .is_request()
+        {
             let quiesced = s.c.quiesce(Duration::from_secs(3)).unwrap();
             let mut sealed = s.c.seal(quiesced).map_err(|e| e.1).unwrap();
             let (who, request) = sealed.requests().next().unwrap();
