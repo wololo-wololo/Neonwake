@@ -981,7 +981,7 @@ fn after_port(
     call(g, r[1] as u64, r[2] as u32)
 }
 /// A port create on `ctx` with `record`.
-fn create(g: &mut Guest, ctx: u64, record: &[u8]) -> Result<i64, Error> {
+fn port_create(g: &mut Guest, ctx: u64, record: &[u8]) -> Result<i64, Error> {
     put(g, SLOT_PARAM, record);
     g.raw(PORT_NEW, &[ctx, SLOT_PARAM, SLOT_OUT])
 }
@@ -995,28 +995,28 @@ fn issued_handles_and_unrecorded_creates_still_stop_the_session() {
     let cases: [(&str, Body); 10] = [
         ("slot before the main port", |g| {
             g.raw(INIT, &[])?;
-            create(g, u64::from(CONTEXT), &port_record(SLOT_HEAD, USER))
+            port_create(g, u64::from(CONTEXT), &port_record(SLOT_HEAD, USER))
         }),
         ("slot on another context", |g| {
             after_port(g, |g, ctx, user| {
-                create(g, ctx + 1, &port_record(SLOT_HEAD, user))
+                port_create(g, ctx + 1, &port_record(SLOT_HEAD, user))
             })
         }),
         ("slot with a non-zero tail", |g| {
             after_port(g, |g, ctx, user| {
                 let mut record = port_record(SLOT_HEAD, user);
                 record[0x3f] = 1;
-                create(g, ctx, &record)
+                port_create(g, ctx, &record)
             })
         }),
         ("an unrecorded head", |g| {
             after_port(g, |g, ctx, user| {
-                create(g, ctx, &port_record([0x100, 0x100, 48_000, 2], user))
+                port_create(g, ctx, &port_record([0x100, 0x100, 48_000, 2], user))
             })
         }),
         ("a second main port", |g| {
             after_port(g, |g, ctx, user| {
-                create(g, ctx, &port_record([0, 0x800, 48_000, 2], user))
+                port_create(g, ctx, &port_record([0, 0x800, 48_000, 2], user))
             })
         }),
         ("destroy the context", |g| {

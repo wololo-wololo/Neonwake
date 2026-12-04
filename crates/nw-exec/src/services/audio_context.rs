@@ -6,8 +6,9 @@
 //! unestablished is admitted, except three recorded refusals: a port of a
 //! recorded non-main shape and a user other than the system user are
 //! declined with an error, and a port call on a handle never issued is
-//! EBADF (see [`PortShape`] and [`Context::issued`]). The port is a port of the shared
-//! [`Ports`](super::audio_out::Ports) table. A push plays one granule on it
+//! EBADF (see [`PortShape`] and [`Context::issued`]). The port is a port
+//! of the shared [`Ports`](super::audio_out::Ports) table. A push plays
+//! one granule on it
 //! through `Ports::output`: the PCM buffer the port attribute call last
 //! named, read at push time, or silence before any was named. Its pacing
 //! comes from the same device-driven completion as every other output. See
